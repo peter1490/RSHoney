@@ -99,16 +99,39 @@ its collections) changes nothing: the last good one stays, `console_refused` is 
 with the record, is logged and reported (rsh-api serves it as `refused`).
 
 The two lists (known scanners and allow-list) are applied apart from that set: a refused set does
-not stop a new allow entry from applying. When the lists themselves cannot be taken whole (an
-entry that cannot be read, more than `max_records` in either), which addresses are allowed is not
-known: **no indicator is published** (`console_lists_unavailable`: a new one is refused, one
-waiting stays) until they can. The publish stage sets the gauge `console_lists_unavailable`, the
-reason is logged and reported (`console_refused` is 1), and the labels go on from the last lists
-read. While the store does not answer, the last records stay.
+not stop a new allow entry from applying. Networks and names are read by the functions the API
+writes them with (`rsh_alert::console::values`), so what the API takes is what is applied. The
+API takes at most 10,000 entries of each list; the workers read up to 20,000 (`list_bound`), for
+what was stored before that limit or written at once through several API instances.
+
+**A record that cannot be read** (one stored before the API checked it) does not stop every
+publication: what it might have allowed is held back, and the rest goes on.
+
+| Record | Held back from the feeds |
+|---|---|
+| a known scanner with an unreadable network | every address and network, and URLs on one, until the scanner expires |
+| an unreadable `network` allow entry | every address and network, and URLs on one |
+| a `domain` entry written like a name that is not one (`xn--a.example.com`) | that name, every name under or above it, and URLs on them |
+| any other unreadable `domain` entry | every name, and URLs on a name |
+| a `hash` entry without a known algorithm, a `fingerprint` without a method | every file hash, every client fingerprint |
+| an entry that does not say its kind, more allow entries than are read | everything |
+| more known scanners than are read | every address and network |
+
+An IPv4-mapped network with a prefix under 96 (`::ffff:192.0.2.0/24`) reads two ways: both are
+listed, and it is reported. The reason for this choice: an entry protects something from being
+blocked, a publication cannot be taken back, and holding a value back can. Where a record says
+what it is about, the values it cannot concern are still safe to send.
+
+While something is held back, a new indicator it covers is refused (`console_lists_unavailable`)
+and one already waiting stays. The publish stage sets the gauge `console_lists_unavailable`;
+what is held back and the record at fault are logged, reported (`console_refused` is 1) and
+served by rsh-api as `refused` on the allow-list entries, the feeds and the console's alert
+records. The labels go on from the lists read. While the store does not answer, the last
+records stay.
 
 **Reports.** Each alert lane writes what it runs to the actor-state namespace
 `alert_config_reports`: the load time, the revision of each console rule, the destinations
-alerts can reach, and why a set was refused. The report expires after `report_ttl_secs`; a
+alerts can reach, why a set was refused and what the lists hold back. The report expires after `report_ttl_secs`; a
 stopping lane removes it. rsh-api answers `enforced` and accepts routes from the reports of all
 live instances. Reports are written, and the records read, by background tasks: a store that does
 not answer holds back neither events nor alerts (one report write is in flight per lane at most,

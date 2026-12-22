@@ -170,13 +170,13 @@ pub const HANDOFFS: &[Handoff] = &[
         "known_scanner",
         "scanners, for this API's response guard and the pipeline's stages",
         "rsh-workers/src/console/mod.rs",
-        "collection(\"known_scanner\")",
+        "list(\"known_scanner\")",
     ),
     read(
         "allow_entry",
         "the allow-list, for what this API serves and what the pipeline publishes",
         "rsh-workers/src/console/mod.rs",
-        "collection(\"allow_entry\")",
+        "list(\"allow_entry\")",
     ),
     // Not taken up yet.
     unread("persona", "personas for the nodes"),

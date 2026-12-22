@@ -11,6 +11,8 @@
 //! refuses a filter over anything else, and turns the filter into a [`Matcher`] that
 //! [`mutes_of`] applies to a rule pack.
 
+pub mod values;
+
 use regex::escape;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -98,6 +100,10 @@ pub struct RunReport {
     /// one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
+    /// The part of that which concerns the known-scanner and allow lists: what cannot be
+    /// read of them, and what is therefore not published.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lists_refused: Option<String>,
 }
 
 /// Deepest nesting of a [`Matcher`] that is applied. The conditions it becomes are bounded

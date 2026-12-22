@@ -45,7 +45,9 @@ use crate::error::{ApiError, ErrorCode};
 use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
 use crate::macros::api_enum;
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
-use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
+use crate::modules::detection::routing::{
+    Cidr, KnownScanner, cidr_contains, listed_networks, parse_cidr,
+};
 use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
 use crate::modules::fleet::state::{self, EngageKillSwitch};
 use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
@@ -595,7 +597,10 @@ impl AllowList for MemoryAllowList {
                     if e.kind != AllowKind::Network {
                         continue;
                     }
-                    if parse_cidr(&e.value).is_some_and(|net| cidr_contains(net, ip)) {
+                    if listed_networks(&e.value)
+                        .into_iter()
+                        .any(|net| cidr_contains(net, ip))
+                    {
                         return Ok(Some(AllowHit {
                             list: "allow_list".into(),
                             reference: e.id.to_string(),

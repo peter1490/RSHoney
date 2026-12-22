@@ -14,8 +14,8 @@ justify them; the allow-list; disclosure packages for vendors and CERTs. Status:
 | `decideFeedPublication` *(new)* | `POST /api/v1/feeds/{id}/decision` | `feeds.publish`, `If-Match` | the second person approves or rejects external publication |
 | `listFeedEntries` | `GET /api/v1/feeds/{id}/entries` | `read` | page of `PublishedEntry` |
 | `addFeedEntries` | `POST /api/v1/feeds/{id}/entries` | `feeds.publish` | **200** `SubmitReport`: accepted (or merged) and refused entries, each refusal with its reason (stub said 201: nothing is necessarily created) |
-| `listAllowEntries` | `GET /api/v1/allow-list` | `read` | page of `AllowView` |
-| `createAllowEntry` | `POST /api/v1/allow-list` | `feeds.publish` | 201 `AllowView` |
+| `listAllowEntries` | `GET /api/v1/allow-list` | `read` | page of `AllowView` (`refused`: what the workers hold back, as on the feeds) |
+| `createAllowEntry` | `POST /api/v1/allow-list` | `feeds.publish` | 201 `AllowView`; network and name in their one form or 422; at most 10,000 entries |
 | `listDisclosures` | `GET /api/v1/disclosures` | `read` | page of `DisclosureView` |
 | `createDisclosure` | `POST /api/v1/disclosures` | `intel.write` | 201 `DisclosureView`, pending approval (people only) |
 | `getDisclosure` *(new)* | `GET /api/v1/disclosures/{id}` | `read` | `DisclosureView`, ETag |

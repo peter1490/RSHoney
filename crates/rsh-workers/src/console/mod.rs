@@ -25,7 +25,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use parking_lot::RwLock;
-use rsh_alert::console::{Matcher, REPORT_FORMAT, REPORT_NAMESPACE, RunReport};
+use rsh_alert::console::{Matcher, REPORT_FORMAT, REPORT_NAMESPACE, RunReport, values};
 use rsh_base::Env;
 use rsh_store::StoreError;
 use rsh_store::actor_state::CasActorStateStore;
@@ -37,7 +37,7 @@ use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 
 pub use engine::{Built, build, refusal_of};
-pub use lists::{Allowed, Lists, Scanner};
+pub use lists::{Allowed, Holds, Lists, Scanner};
 
 /// `store.console`: the console's configuration and lists.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,8 +54,18 @@ pub struct ConsoleSettings {
     pub report_ttl_secs: u64,
     /// Deadline of one read of everything, milliseconds.
     pub load_timeout_ms: u64,
-    /// Most records read per collection; more refuses the set.
+    /// Most records read per collection; more refuses the set. Not the allow-list and the
+    /// known scanners, whose bound is [`ConsoleSettings::list_bound`].
     pub max_records: usize,
+    /// Most allow-list entries, and most known scanners, read. The API refuses a write
+    /// beyond [`values::MAX_LIST_ENTRIES`]; twice that is read, so that writes made at once
+    /// and records kept from before stop nothing. Not configurable.
+    #[serde(skip, default = "list_bound")]
+    pub list_bound: usize,
+}
+
+fn list_bound() -> usize {
+    values::MAX_LIST_ENTRIES.saturating_mul(2)
 }
 
 impl Default for ConsoleSettings {
@@ -67,6 +77,7 @@ impl Default for ConsoleSettings {
             report_ttl_secs: 30,
             load_timeout_ms: 10_000,
             max_records: 10_000,
+            list_bound: list_bound(),
         }
     }
 }
@@ -170,8 +181,8 @@ pub struct ConsoleSnapshot {
     /// Rules, routes, windows and suppressions that cannot be read, or too many of them: the
     /// engine's set is then refused as a whole. The lists are applied all the same.
     pub problems: Vec<String>,
-    /// Why the lists are not the whole of what the store holds (an entry that cannot be read,
-    /// or more entries than are taken): nothing is then published to a feed.
+    /// What of the lists cannot be read (a record, or more records than are read), and what
+    /// is therefore not published ([`Lists::holds`]).
     pub lists_problem: Option<String>,
 }
 
@@ -182,8 +193,9 @@ type Collection<T> = Result<Vec<T>, String>;
 struct Read {
     snapshot: ConsoleSnapshot,
     fingerprint: [u8; 32],
-    /// A list could not be taken at all: the ones read before stay, for the labels.
-    keep_lists: bool,
+    /// There were too many of a list to read: the one read before stays.
+    keep_scanners: bool,
+    keep_allow: bool,
 }
 
 struct Current {
@@ -302,7 +314,8 @@ impl ConsoleFeed {
         let Read {
             mut snapshot,
             fingerprint,
-            keep_lists,
+            keep_scanners,
+            keep_allow,
         } = tokio::time::timeout(deadline, self.read())
             .await
             .map_err(|_| "reading the console's records timed out".to_owned())??;
@@ -312,14 +325,17 @@ impl ConsoleFeed {
             return Ok(false);
         }
         snapshot.generation = c.snapshot.generation.saturating_add(1);
-        if keep_lists {
-            snapshot.lists = c.snapshot.lists.clone();
+        if keep_scanners || keep_allow {
+            let lists = Arc::make_mut(&mut snapshot.lists);
+            if keep_scanners {
+                lists.scanners.clone_from(&c.snapshot.lists.scanners);
+            }
+            if keep_allow {
+                lists.allow.clone_from(&c.snapshot.lists.allow);
+            }
         }
         if let Some(why) = &snapshot.lists_problem {
-            tracing::error!(
-                reason = %why,
-                "the console's lists cannot be loaded: nothing is published to a feed"
-            );
+            tracing::error!(reason = %why, "the console's lists cannot be read whole");
         }
         c.snapshot = Arc::new(snapshot);
         c.confirmed_at_ms = read_at;
@@ -330,11 +346,25 @@ impl ConsoleFeed {
     /// `Err` when the store did not give them; the inner `Err` when there are too many.
     async fn collection(&self, name: &str) -> Result<Collection<ApiRecord>, String> {
         let max = self.0.settings.max_records;
+        self.up_to(name, max, " (store.console.max_records)").await
+    }
+
+    /// The same for the allow-list and the known scanners, which have their own bound.
+    async fn list(&self, name: &str) -> Result<Collection<ApiRecord>, String> {
+        self.up_to(name, self.0.settings.list_bound, "").await
+    }
+
+    async fn up_to(
+        &self,
+        name: &str,
+        max: usize,
+        setting: &str,
+    ) -> Result<Collection<ApiRecord>, String> {
         match api_records(self.0.state.as_ref(), name, max).await {
             Ok(records) => Ok(Ok(records)),
-            Err(StoreError::LimitExceeded { .. }) => Ok(Err(format!(
-                "{name}: more than {max} records (store.console.max_records)"
-            ))),
+            Err(StoreError::LimitExceeded { .. }) => {
+                Ok(Err(format!("{name}: more than {max} records{setting}")))
+            }
             Err(e) => Err(format!("{name}: {e}")),
         }
     }
@@ -440,28 +470,45 @@ impl ConsoleFeed {
         }
 
         let mut lists = Lists::default();
-        let (mut unloaded, mut keep_lists) = (Vec::new(), false);
-        let scanners = taken(self.collection("known_scanner").await?, &mut unloaded);
-        keep_lists |= !unloaded.is_empty();
-        mark_all(&mut h, "known_scanner", &scanners);
-        for r in &scanners {
-            let spec = r.value.get("spec").unwrap_or(&Value::Null);
-            if let Err(e) = lists.add_scanner(spec) {
-                unloaded.push(format!("known_scanner {}: {e}", r.key));
+        let mut unloaded = Vec::new();
+        let (mut keep_scanners, mut keep_allow) = (false, false);
+        match self.list("known_scanner").await? {
+            Ok(records) => {
+                mark_all(&mut h, "known_scanner", &records);
+                for r in &records {
+                    let spec = r.value.get("spec").unwrap_or(&Value::Null);
+                    if let Err(e) = lists.add_scanner(spec) {
+                        unloaded.push(format!("known_scanner {}: {e}", r.key));
+                    }
+                }
+            }
+            Err(why) => {
+                keep_scanners = true;
+                lists.holds.all_scanners();
+                unloaded.push(why);
             }
         }
         // Allow-list records are the entry itself (no `spec`/`meta` wrapping).
-        let allow = self.collection("allow_entry").await?;
-        keep_lists |= allow.is_err();
-        let allow = taken(allow, &mut unloaded);
-        mark_all(&mut h, "allow_entry", &allow);
-        for r in &allow {
-            if let Err(e) = lists.add_allow(&r.value) {
-                unloaded.push(format!("allow_entry {}: {e}", r.key));
+        match self.list("allow_entry").await? {
+            Ok(records) => {
+                mark_all(&mut h, "allow_entry", &records);
+                for r in &records {
+                    if let Err(e) = lists.add_allow(&r.value) {
+                        unloaded.push(format!("allow_entry {}: {e}", r.key));
+                    }
+                }
+            }
+            Err(why) => {
+                keep_allow = true;
+                lists.holds.everything = true;
+                unloaded.push(why);
             }
         }
+        out.lists_problem = (!unloaded.is_empty()).then(|| {
+            let held = lists.holds.describe().map(|what| format!("{what}: "));
+            format!("{}{}", held.unwrap_or_default(), engine::message(&unloaded))
+        });
         out.lists = Arc::new(lists);
-        out.lists_problem = (!unloaded.is_empty()).then(|| engine::message(&unloaded));
 
         let suppressions = match self.suppressions().await? {
             Ok(s) => s,
@@ -497,7 +544,8 @@ impl ConsoleFeed {
         Ok(Read {
             snapshot: out,
             fingerprint: h.finalize().into(),
-            keep_lists,
+            keep_scanners,
+            keep_allow,
         })
     }
 
@@ -529,6 +577,7 @@ impl ConsoleFeed {
         loaded_at_ms: i64,
         rules: &BTreeMap<String, u64>,
         refused: Option<&str>,
+        lists_refused: Option<&str>,
     ) -> Result<(), String> {
         if !self.reporting() {
             return Ok(());
@@ -548,6 +597,7 @@ impl ConsoleFeed {
                 .cloned()
                 .unwrap_or_default(),
             refused: refused.map(str::to_owned),
+            lists_refused: lists_refused.map(str::to_owned),
         };
         let body = serde_json::to_vec(&report).map_err(|e| e.to_string())?;
         self.0

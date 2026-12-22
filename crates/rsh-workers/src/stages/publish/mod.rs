@@ -686,6 +686,12 @@ impl Publish {
                     out.extend(self.refusal(origin, Some(name), &subject, "indicator", &code));
                     continue;
                 }
+                (None, Some(_)) if self.screen.holds_back(&e.value) => {
+                    let code = console::UNAVAILABLE;
+                    cx.count(&reason_counter(code), 1);
+                    out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));
+                    continue;
+                }
                 (None, Some(entry)) => entry,
                 (None, None) => {
                     cx.count("refused_feed_dropped", 1);

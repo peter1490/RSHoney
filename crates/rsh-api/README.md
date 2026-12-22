@@ -248,9 +248,18 @@ deleting what is stored keeps working.
 - The engines take the console's alert records as a set: one record they cannot take holds back
   every change. Rules, suppressions, routes, windows and known scanners then carry `refused`,
   the engine's reason naming the record at fault (from any instance, at most 4096 characters).
-  It is absent when the engines take the set, and when no worker reports. Allow-list entries do
-  not carry it: a refused set does not hold the allow-list back. An allow-list or scanner record
-  that cannot be read does stop publishing to feeds, and the same field says so.
+  It is absent when the engines take the set, and when no worker reports. A refused set does not
+  hold the allow-list back.
+- Known scanners and allow-list networks and names are read by the functions the workers read
+  them with (`rsh_alert::console::values`): a value is stored in its one form
+  (`192.0.2.0/24 ` as `192.0.2.0/24`, a bare address as a host network, names in lower case)
+  or refused (`422`), so an `xn--` label that does not decode, a numeric last label and an
+  IPv4-mapped network with a prefix under 96 are not taken. Each list takes at most 10,000
+  entries (`422 policy_violation`).
+- A record stored before those checks may be one the workers cannot read. They then hold back
+  what it might allow (`rsh-workers` README) and allow-list entries and feeds carry `refused`,
+  naming what is held back and the record. It concerns what the workers deliver: this server
+  goes on serving what was published through it.
 
 **Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
 for somebody else to read, with the file that reads it or none yet; a test fails on a store that

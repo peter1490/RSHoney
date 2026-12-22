@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use rsh_alert::console::values;
 use rsh_core::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -757,7 +758,8 @@ pub fn check(
     })
 }
 
-/// Validates and canonicalises an allow-list matcher; returns the canonical value.
+/// Validates and canonicalises an allow-list matcher; returns the canonical value. A network
+/// and a name are read by [`rsh_alert::console::values`], as the workers read them.
 pub fn canonical_allow_value(
     kind: AllowKind,
     value: &str,
@@ -766,17 +768,27 @@ pub fn canonical_allow_value(
     policy: &GuardPolicy,
 ) -> Result<String, String> {
     let ik = match kind {
-        AllowKind::Network => IndicatorKind::Network,
-        AllowKind::Domain => IndicatorKind::Domain,
         AllowKind::Hash => IndicatorKind::FileHash,
         AllowKind::Fingerprint => IndicatorKind::ClientFingerprint,
+        // Networks and names are read by the functions the workers read them with.
+        AllowKind::Network | AllowKind::Domain => {
+            if algorithm.is_some() {
+                return Err("`algorithm` applies to file hashes only".into());
+            }
+            if method.is_some() {
+                return Err("`method` applies to client fingerprints only".into());
+            }
+            return match kind {
+                AllowKind::Network => values::network(value)
+                    .map(|n| n.to_string())
+                    .map_err(|e| e.to_string()),
+                // A top-level name is taken: it only makes the guard stricter.
+                _ => values::name(value)
+                    .ok_or_else(|| "not a domain name (ASCII or punycode)".into()),
+            };
+        }
     };
-    // A domain allow entry may be a top-level name (it only makes the guard stricter).
-    let relaxed = GuardPolicy {
-        min_domain_labels: 1,
-        ..policy.clone()
-    };
-    canonicalize(ik, value, algorithm, method, &relaxed).map(|c| c.value())
+    canonicalize(ik, value, algorithm, method, policy).map(|c| c.value())
 }
 
 /// Whether an allow-list category describes the organisation itself or a partner.

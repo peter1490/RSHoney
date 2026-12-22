@@ -8,8 +8,9 @@
 //! An indicator is held against them when it is accepted, again while it waits, and before
 //! every delivery attempt (see `GatedSink`), so a retry, a restored queue and the submission
 //! after a checkpoint are all judged by the same lists. One that is allow-listed is
-//! withdrawn; while the console's lists were never read, or cannot be loaded whole, none is
-//! sent. A send that already succeeded is not recalled.
+//! withdrawn; while the console's lists were never read none is sent, and one that a record
+//! of the lists which cannot be read might allow is held back ([`Holds`]). A send that
+//! already succeeded is not recalled.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use rsh_publish::compiler::RejectionReason;
 use rsh_publish::indicator::{IndicatorValue, SourceClass};
 use rsh_publish::{FeedCompiler, IndicatorCandidate, Timestamp};
 
-use crate::console::ConsoleFeed;
+use crate::console::{ConsoleFeed, Holds};
 
 /// The reason an indicator is refused while the console's lists cannot be applied.
 pub(super) const UNAVAILABLE: &str = "console_lists_unavailable";
@@ -32,7 +33,7 @@ pub(super) enum Verdict {
     Clear,
     /// The lists forbid it.
     Forbidden,
-    /// The lists cannot be applied: it is not sent until they can.
+    /// The lists cannot say: it is not sent until they can.
     Unknown,
 }
 
@@ -55,6 +56,8 @@ struct Compiled {
     generation: u64,
     expires_at_ms: Option<i64>,
     compilers: BTreeMap<String, Arc<FeedCompiler>>,
+    /// What is held back for what could not be read of the lists.
+    holds: Holds,
 }
 
 impl Screen {
@@ -85,12 +88,9 @@ impl Screen {
         if c.version > 0 && generation == c.generation && !expired {
             return c;
         }
-        // Never read, or not the whole of what the store holds: which addresses are allowed
-        // is not known, and nothing may be published.
-        let loaded = self.feed.is_none()
-            || snapshot
-                .as_ref()
-                .is_some_and(|s| s.generation > 0 && s.lists_problem.is_none());
+        // Never read: which addresses are allowed is not known, and nothing may be
+        // published.
+        let loaded = self.feed.is_none() || generation > 0;
         let entries = match &snapshot {
             Some(s) => s.lists.never_blocked(now),
             None => Vec::new(),
@@ -124,18 +124,29 @@ impl Screen {
             }
         }
         c.compilers = compilers;
+        c.holds = snapshot
+            .as_ref()
+            .map(|s| s.lists.holds.clone())
+            .unwrap_or_default();
         c.generation = generation;
         c.expires_at_ms = snapshot.and_then(|s| s.lists.next_expiry(now));
         c.version = c.version.saturating_add(1);
         c
     }
 
-    /// Whether the console's lists cannot be applied, so that nothing is published.
+    /// Whether something is not published because the console's lists cannot be applied.
     pub(super) fn unavailable(&self) -> bool {
+        let now = self.now().unix_millis();
         self.feed.as_ref().is_some_and(|f| {
             let snapshot = f.current().0;
-            snapshot.generation == 0 || snapshot.lists_problem.is_some()
+            snapshot.generation == 0 || snapshot.lists.holds.any(now)
         })
+    }
+
+    /// Whether `value` is held back for what could not be read of the lists.
+    pub(super) fn holds_back(&self, value: &IndicatorValue) -> bool {
+        let now = self.now().unix_millis();
+        self.current().holds.covers(value, now)
     }
 
     /// Changes when the lists do: what waits to be sent must then be judged again.
@@ -144,7 +155,7 @@ impl Screen {
     }
 
     /// The compiler of destination `name` with the lists in force, `Err` while they cannot
-    /// be applied.
+    /// be applied at all. [`Screen::holds_back`] says what else waits.
     pub(super) fn compiler(&self, name: &str) -> Result<Arc<FeedCompiler>, &'static str> {
         self.current()
             .compilers
@@ -178,6 +189,8 @@ impl Screen {
             .any(|r| matches!(r.reason, RejectionReason::AllowListed { .. }));
         if listed {
             Verdict::Forbidden
+        } else if self.holds_back(value) {
+            Verdict::Unknown
         } else {
             Verdict::Clear
         }

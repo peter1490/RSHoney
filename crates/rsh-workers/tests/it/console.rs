@@ -950,14 +950,10 @@ async fn the_digest_of_a_deleted_route_goes_to_its_destination_alone() {
 }
 
 /// A console that takes `max_records` records of each collection.
-fn small_console(env: &Arc<TestEnv>, max_records: usize) -> Console {
+fn small_console(env: &Arc<TestEnv>, settings: ConsoleSettings) -> Console {
     let clock: Arc<dyn Env> = env.clone();
     let state: Arc<dyn StateStore> = Arc::new(MemoryStateStore::new(clock.clone()));
     let docs: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(clock.clone()));
-    let settings = ConsoleSettings {
-        max_records,
-        ..ConsoleSettings::default()
-    };
     let feed = ConsoleFeed::new(state.clone(), docs.clone(), clock, settings);
     Console { state, docs, feed }
 }
@@ -1036,7 +1032,13 @@ fn refused_unloaded(h: &Harness) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_allow_list_keeps_working_while_the_alert_set_is_refused() {
     let env = support::test_env(533);
-    let console = small_console(&env, 1);
+    let console = small_console(
+        &env,
+        ConsoleSettings {
+            max_records: 1,
+            ..ConsoleSettings::default()
+        },
+    );
     console.feed.refresh().await.expect("read");
     let rx = sp::Receiver::start().await;
     let (mut h, sid, decoy) = feeding(&env, &console, &rx, 31..=32).await;
@@ -1068,10 +1070,136 @@ async fn the_allow_list_keeps_working_while_the_alert_set_is_refused() {
     h.finish().await.expect("stopped");
 }
 
+/// Records written before the API refused them, or by something else: each holds back what it
+/// might allow, and only one that says nothing about that holds back everything.
+/// [`propose`], the session's client also showing `ja3`.
+async fn propose_fingerprint(h: &mut Harness, sid: &str, decoy: &str, n: u64, ja3: &str) {
+    let mut ev = http(sid, &format!("198.18.{n}.1"), decoy, n as i64, n);
+    let tls = ev.tls.get_or_insert_with(Default::default);
+    tls.client.get_or_insert_with(Default::default).ja3 = Some(ja3.to_owned());
+    h.send_event(&ev, FARM).await.expect("sent");
+    h.settle().await.expect("settled");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_record_holds_only_what_it_might_allow() {
+    let env = support::test_env(535);
+    let console = console(&env);
+    // A name no publisher reads, a network with a space, and one that reads two ways.
+    console
+        .write(
+            "allow_entry",
+            1,
+            json!({"category": "partner", "kind": "domain",
+                   "value": "xn--a.partner-site.com"}),
+        )
+        .await;
+    console
+        .write(
+            "known_scanner",
+            2,
+            json!({"spec": {"name": "survey", "networks":
+                            ["::ffff:198.18.51.0/24", "198.18.52.0/24 "]}}),
+        )
+        .await;
+    console.feed.refresh().await.expect("read");
+    console.feed.start_reporting();
+    let rx = sp::Receiver::start().await;
+    let script = sp::script();
+    let decoy = support::decoy_id(&env);
+    // One session an event: a session has one source.
+    let sids: std::collections::BTreeMap<u64, String> =
+        (51..=58).map(|n| (n, support::session_id(&env))).collect();
+    let sid = |n: u64| sids[&n].as_str();
+    // 54, 55, 57 and 58 are client fingerprints: nothing about an allowed address or name
+    // concerns them.
+    let ja3 = |n: u64| format!("{n:032x}");
+    for n in [51, 52, 53, 56] {
+        script.lock().insert(
+            sp::event_id(n),
+            vec![sp::indicator(
+                "ipv4",
+                &format!("198.18.{n}.1"),
+                0.9,
+                &[sid(n)],
+            )],
+        );
+    }
+    for n in [54, 55, 57, 58] {
+        script.lock().insert(
+            sp::event_id(n),
+            vec![sp::indicator("ja3", &ja3(n), 0.9, &[sid(n)])],
+        );
+    }
+    let dest = sp::webhook("feed", &rx.url(), &["indicators"], "green");
+    let state = MemoryStateBackend::new();
+    let mut h = publishing(&env, &console, &script, &state, dest, 50).await;
+    let has = |value: &str| published(&rx).iter().any(|v| v == value);
+
+    for n in 51..=53 {
+        propose(&mut h, sid(n), &decoy, n).await;
+    }
+    propose_fingerprint(&mut h, sid(54), &decoy, 54, &ja3(54)).await;
+    propose_fingerprint(&mut h, sid(55), &decoy, 55, &ja3(55)).await;
+    until(&h, &env, || {
+        has("198.18.53.1") && has(&ja3(54)) && has(&ja3(55))
+    })
+    .await;
+    let mut sent = published(&rx);
+    sent.sort();
+    assert_eq!(sent, [ja3(54), ja3(55), "198.18.53.1".to_owned()]);
+    until_reported(
+        &h,
+        &env,
+        &console,
+        Some("names related to xn--a.partner-site.com"),
+    )
+    .await;
+    let why = refused_report(&console).await.expect("said");
+    assert!(why.contains("known_scanner r2"), "{why}");
+    assert!(why.contains("read as 198.18.51.0/24 and ::/24"), "{why}");
+
+    // A network that cannot be read at all: every address waits, the rest goes on.
+    console.allow(3, "nope").await;
+    console.feed.refresh().await.expect("read");
+    until_reported(&h, &env, &console, Some("addresses and networks")).await;
+    propose(&mut h, sid(56), &decoy, 56).await;
+    propose_fingerprint(&mut h, sid(57), &decoy, 57, &ja3(57)).await;
+    until(&h, &env, || has(&ja3(57))).await;
+    assert!(!has("198.18.56.1"), "{:?}", published(&rx));
+    assert!(refused_unloaded(&h), "{:?}", decisions(&h));
+
+    // A record that does not say what it is about: everything waits.
+    console
+        .write(
+            "allow_entry",
+            4,
+            json!({"category": "partner", "kind": "planet", "value": "x"}),
+        )
+        .await;
+    console.feed.refresh().await.expect("read");
+    until_reported(&h, &env, &console, Some("nothing is published to feeds")).await;
+    propose_fingerprint(&mut h, sid(58), &decoy, 58, &ja3(58)).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert!(!has(&ja3(58)), "{:?}", published(&rx));
+    h.finish().await.expect("stopped");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn publishing_stops_while_the_allow_list_cannot_be_loaded() {
     let env = support::test_env(534);
-    let console = small_console(&env, 1);
+    let console = small_console(
+        &env,
+        ConsoleSettings {
+            list_bound: 1,
+            ..ConsoleSettings::default()
+        },
+    );
     console.allow(1, "198.18.41.0/24").await;
     console.feed.refresh().await.expect("read");
     let rx = sp::Receiver::start().await;
@@ -1099,7 +1227,7 @@ async fn publishing_stops_while_the_allow_list_cannot_be_loaded() {
     until(&h, &env, || !published(&rx).is_empty()).await;
     assert_eq!(published(&rx), ["198.18.44.1"]);
 
-    // An entry that cannot be read stops it too, and is named.
+    // A network that cannot be read holds every address, and is named.
     console.remove("allow_entry", 2).await;
     console
         .write(

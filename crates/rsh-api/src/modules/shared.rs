@@ -87,6 +87,11 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn fields() -> &'static FieldSet;
     /// Fills server-assigned parts of a new resource (identifier).
     fn prepare_new(&mut self, _ctx: &Ctx) {}
+    /// Most values of this kind a creation may bring the repository to.
+    const LIMIT: Option<usize> = None;
+    /// Rewrites a body in the one form it is stored in, before it is checked. What it cannot
+    /// read it leaves for [`Resource::validate`] to refuse.
+    fn canonicalise(&mut self) {}
     /// Checks a resource before it is written.
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
         Ok(())
@@ -153,6 +158,16 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
 /// The repository port of `R`.
 pub fn repo_of<R: Resource>(ctx: &Ctx) -> Result<Arc<dyn Repository<Stored<R>>>, ApiError> {
     ctx.port::<dyn Repository<Stored<R>>>()
+}
+
+/// Refuses one more value of a kind of which `held` are stored and at most `max` are taken.
+pub fn check_room(held: usize, max: usize, kind: &str) -> Result<(), ApiError> {
+    if held >= max {
+        return Err(ApiError::new(ErrorCode::PolicyViolation).detail(format!(
+            "at most {max} {kind} entries are taken: remove one first"
+        )));
+    }
+    Ok(())
 }
 
 /// The in-memory default repository of `R`.
@@ -303,6 +318,7 @@ pub async fn create_resource<R: Resource>(
 ) -> Result<Response, ApiError> {
     R::check_applicable(&ctx)?;
     spec.prepare_new(&ctx);
+    spec.canonicalise();
     spec.check_new(&ctx)?;
     spec.validate(&ctx)?;
     spec.check_reachable(&ctx).await?;
@@ -310,6 +326,9 @@ pub async fn create_resource<R: Resource>(
     let repo = repo_of::<R>(&ctx)?;
     if repo.get(&key).await?.is_some() {
         return Err(ApiError::new(ErrorCode::AlreadyExists));
+    }
+    if let Some(max) = R::LIMIT {
+        check_room(repo.scan_readable(max).await?.len(), max, R::KIND)?;
     }
     let stored = Stored {
         spec,
@@ -326,9 +345,10 @@ pub async fn replace_resource<R: Resource>(
     ctx: Ctx,
     if_match: IfMatch,
     ApiPath(key): ApiPath<String>,
-    ApiJson(spec): ApiJson<R>,
+    ApiJson(mut spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
     R::check_applicable(&ctx)?;
+    spec.canonicalise();
     let current = load_for_write::<R>(&ctx, &key).await?;
     if_match.check(&etag(R::KIND, &key, current.revision))?;
     if spec.key() != key {

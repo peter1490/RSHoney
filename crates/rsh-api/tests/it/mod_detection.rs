@@ -564,6 +564,7 @@ async fn disabling_the_last_alert_destination_is_said() {
                 .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
                 .collect(),
             refused: None,
+            lists_refused: None,
         })
     };
     let live = Arc::new(MemoryLiveAlertConfig::default());
@@ -626,6 +627,7 @@ async fn a_refused_configuration_is_said_where_it_is_written() {
             rules: BTreeMap::new(),
             channels: [("siem".to_owned(), "intake".to_owned())].into(),
             refused: refused.map(str::to_owned),
+            lists_refused: None,
         })
     };
     let live = Arc::new(MemoryLiveAlertConfig::default());
@@ -713,6 +715,7 @@ async fn routes_windows_and_scanners() {
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .into(),
         refused: None,
+        lists_refused: None,
     }));
     let port = live.clone();
     let w = World::new(move |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
@@ -1326,6 +1329,7 @@ async fn a_rule_is_enforced_only_while_the_engine_runs_that_revision() {
             rules: [("live.login".to_owned(), revision)].into(),
             channels: BTreeMap::new(),
             refused: None,
+            lists_refused: None,
         }));
     };
     loads(written, stored.revision);

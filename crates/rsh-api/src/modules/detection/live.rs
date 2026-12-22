@@ -35,6 +35,9 @@ pub struct LoadedAlertConfig {
     /// Why an instance refuses what the console holds now, naming the record. That instance
     /// keeps what it last took, so nothing written since is in force on it.
     pub refused: Option<String>,
+    /// What an instance holds back from its feeds because it cannot read part of the
+    /// known-scanner and allow lists, and why.
+    pub lists_refused: Option<String>,
 }
 
 impl LoadedAlertConfig {
@@ -48,9 +51,19 @@ impl LoadedAlertConfig {
 /// Why the running engines refuse the console's configuration, for the views that show it.
 /// `None` when they take it, or when nothing can say.
 pub async fn refusal(ctx: &Ctx) -> Option<String> {
+    loaded(ctx).await?.refused
+}
+
+/// What the workers hold back from the feeds they deliver because they cannot read part of the
+/// known-scanner and allow lists. `None` when they read them, or when nothing can say.
+pub async fn lists_refusal(ctx: &Ctx) -> Option<String> {
+    loaded(ctx).await?.lists_refused
+}
+
+async fn loaded(ctx: &Ctx) -> Option<LoadedAlertConfig> {
     let live = ctx.port::<dyn LiveAlertConfig>().ok()?;
     match live.loaded().await {
-        Ok(loaded) => loaded?.refused,
+        Ok(loaded) => loaded,
         Err(e) => {
             tracing::warn!(error = ?e, "what the alert engine runs is not known");
             None

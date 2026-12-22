@@ -249,6 +249,11 @@ only what it matches:
 
 ## The console's records (`console`)
 
+`console::values` reads the networks and names of the known-scanner and allow lists, for the API
+that stores them and the workers that apply them: one function each, one stored form
+(`network` → `address/prefix`, `name` → lower case), and `MAX_LIST_ENTRIES`. `covered` gives
+both readings of an IPv4-mapped network stored before it was refused.
+
 rsh-api stores what analysts configure and rsh-workers gives it to the engine; both use the
 same conversion, so what the API accepts is what the engine is given.
 

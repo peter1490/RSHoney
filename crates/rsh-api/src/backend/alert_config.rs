@@ -75,16 +75,21 @@ fn unread(e: PortError) -> ApiError {
 /// What all of `reports` run; `None` without any report.
 fn common(reports: &[Option<RunReport>]) -> Option<LoadedAlertConfig> {
     // One instance's refusal is worth saying, whatever the others report.
-    let refused: Option<String> = reports
-        .iter()
-        .flatten()
-        .find_map(|r| r.refused.as_deref())
-        .map(|r| r.chars().take(MAX_REFUSAL).collect());
+    let said = |of: fn(&RunReport) -> Option<&str>| -> Option<String> {
+        reports
+            .iter()
+            .flatten()
+            .find_map(of)
+            .map(|r| r.chars().take(MAX_REFUSAL).collect())
+    };
+    let refused = said(|r| r.refused.as_deref());
+    let lists_refused = said(|r| r.lists_refused.as_deref());
     let nothing = |channels| LoadedAlertConfig {
         loaded_at: Timestamp::UNIX_EPOCH,
         rules: BTreeMap::new(),
         channels,
         refused: refused.clone(),
+        lists_refused: lists_refused.clone(),
     };
     let mut reports = reports.iter();
     let Some(first) = reports.next()? else {
@@ -108,6 +113,7 @@ fn common(reports: &[Option<RunReport>]) -> Option<LoadedAlertConfig> {
             rules,
             channels,
             refused,
+            lists_refused,
         }),
         _ => Some(nothing(channels)),
     }
@@ -131,6 +137,7 @@ mod tests {
             rules: rules.iter().map(|(k, v)| ((*k).to_owned(), *v)).collect(),
             channels: BTreeMap::new(),
             refused: None,
+            lists_refused: None,
         })
     }
 
@@ -209,5 +216,14 @@ mod tests {
         let long = common(&[refusing(&"x".repeat(2 * MAX_REFUSAL))]).expect("one");
         assert_eq!(long.refused.map(|r| r.len()), Some(MAX_REFUSAL));
         assert_eq!(common(&[report(5_000, &[])]).expect("one").refused, None);
+
+        // What an instance holds back from its feeds is its own field.
+        let holding = report(4_000, &[]).map(|mut r| {
+            r.lists_refused = Some("x".repeat(2 * MAX_REFUSAL));
+            r
+        });
+        let held = common(&[report(5_000, &[]), holding]).expect("two");
+        assert_eq!(held.lists_refused.map(|r| r.len()), Some(MAX_REFUSAL));
+        assert_eq!(held.refused, None);
     }
 }

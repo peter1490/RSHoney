@@ -22,6 +22,7 @@ use crate::macros::api_enum;
 use crate::modules::shared::{Resource, repo_of};
 
 use super::live::{LiveAlertConfig, refusal};
+use rsh_alert::console::values;
 use super::rules::parse_duration;
 
 /// A network: address and prefix length.
@@ -762,10 +763,21 @@ pub struct KnownScanner {
 }
 
 impl KnownScanner {
-    /// Parsed networks.
+    /// The networks, as the workers read them: both readings of an IPv4-mapped value stored
+    /// before such a value was refused.
     pub fn parsed(&self) -> Vec<Cidr> {
-        self.networks.iter().filter_map(|n| parse_cidr(n)).collect()
+        self.networks.iter().flat_map(|n| listed_networks(n)).collect()
     }
+}
+
+/// The networks a stored value of the lists covers ([`rsh_alert::console::values::covered`]);
+/// none when it cannot be told.
+pub fn listed_networks(value: &str) -> Vec<Cidr> {
+    values::covered(value)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| (n.addr, n.prefix))
+        .collect()
 }
 
 impl Resource for KnownScanner {
@@ -775,6 +787,14 @@ impl Resource for KnownScanner {
         their alerts up to `high`, and none of their addresses is published to a blocking \
         feed. `block_source` refuses the source.";
     const KIND: &'static str = "known_scanner";
+    const LIMIT: Option<usize> = Some(values::MAX_LIST_ENTRIES);
+    fn canonicalise(&mut self) {
+        for n in &mut self.networks {
+            if let Ok(read) = values::network(n) {
+                *n = read.to_string();
+            }
+        }
+    }
     fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(refusal(ctx))
     }
@@ -815,12 +835,9 @@ impl Resource for KnownScanner {
             return Err(ApiError::invalid_field("networks", "1 to 1024 networks"));
         }
         for (i, n) in self.networks.iter().enumerate() {
-            let Some((ip, len)) = parse_cidr(n) else {
-                return Err(ApiError::invalid_field(
-                    format!("networks[{i}]"),
-                    "an address or a network",
-                ));
-            };
+            let read = values::network(n)
+                .map_err(|e| ApiError::invalid_field(format!("networks[{i}]"), e.to_string()))?;
+            let (ip, len) = (read.addr, read.prefix);
             let min = if ip.is_ipv4() {
                 MIN_PREFIX_V4
             } else {

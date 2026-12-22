@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::guard::{GuardPolicy, canonical_allow_value, valid_tag};
+use crate::modules::detection::live::lists_refusal;
 use super::model::{
     AllowEntry, AllowPatch, Audience, EntryPatch, Feed, FeedOrigin, FeedPatch, PublishedEntry,
     WithdrawEntries,
@@ -493,7 +494,8 @@ async fn update_allow(
             .after(&next),
     )
     .await?;
-    let v = AllowView::of(allow_repo(&ctx)?.update(&key, cur.revision, next).await?);
+    let stored = allow_repo(&ctx)?.update(&key, cur.revision, next).await?;
+    let v = AllowView::of(stored, lists_refusal(&ctx).await);
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 

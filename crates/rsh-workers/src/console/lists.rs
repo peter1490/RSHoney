@@ -1,7 +1,14 @@
 //! The console's known-scanner and allow lists, as the pipeline matches them.
+//!
+//! A network or a name is read by the functions the API writes them with
+//! ([`rsh_alert::console::values`]). A record that cannot be read does not stop every
+//! publication: what it might have covered is held back ([`Holds`]), and only when that
+//! cannot be told, everything.
 
 use std::net::IpAddr;
 
+use rsh_alert::console::values;
+use rsh_publish::indicator::{IndicatorValue, UrlHost};
 use rsh_publish::net::Cidr;
 use rsh_publish::{AllowCategory, AllowEntry, AllowMatcher};
 use serde::Deserialize;
@@ -9,6 +16,121 @@ use serde_json::Value;
 
 /// Longest list value looked at, bytes.
 const MAX_VALUE: usize = 2048;
+
+/// Most names named in a reason.
+const NAMED: usize = 8;
+
+/// What is not published because a record of the lists cannot be read: what it might allow.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Holds {
+    /// Everything: the allow-list is not whole, or one of its records says nothing about
+    /// what it covers.
+    pub everything: bool,
+    /// Every address and network, and URLs on them (an unreadable allow entry of a network).
+    pub addresses: bool,
+    /// The same, for unreadable known scanners, until the last of them expires
+    /// (`i64::MAX`: none of them expires).
+    pub scanners_until_ms: Option<i64>,
+    /// Every name, and URLs on them.
+    pub names: bool,
+    /// Names equal to, under or above one of these, which are written like names and are
+    /// not.
+    pub related_names: Vec<String>,
+    /// Every file hash.
+    pub file_hashes: bool,
+    /// Every client fingerprint.
+    pub fingerprints: bool,
+}
+
+/// Whether one of the names is the other or a parent of it.
+fn related(a: &str, b: &str) -> bool {
+    let under = |a: &str, b: &str| {
+        a.strip_suffix(b)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    };
+    under(a, b) || under(b, a)
+}
+
+impl Holds {
+    fn addresses_at(&self, now_ms: i64) -> bool {
+        self.addresses || self.scanners_until_ms.is_some_and(|until| until > now_ms)
+    }
+
+    fn name(&self, name: &str) -> bool {
+        self.names || self.related_names.iter().any(|n| related(name, n))
+    }
+
+    /// Whether anything is held back at `now_ms`.
+    #[must_use]
+    pub fn any(&self, now_ms: i64) -> bool {
+        self.everything
+            || self.addresses_at(now_ms)
+            || self.names
+            || !self.related_names.is_empty()
+            || self.file_hashes
+            || self.fingerprints
+    }
+
+    /// Whether `value` is held back at `now_ms`.
+    #[must_use]
+    pub fn covers(&self, value: &IndicatorValue, now_ms: i64) -> bool {
+        self.everything
+            || match value {
+                IndicatorValue::Address { .. } | IndicatorValue::Network { .. } => {
+                    self.addresses_at(now_ms)
+                }
+                IndicatorValue::Domain { value } => self.name(value),
+                IndicatorValue::Url { .. } => match value.url_host() {
+                    Some(UrlHost::Address(_)) => self.addresses_at(now_ms),
+                    Some(UrlHost::Domain(d)) => self.name(&d),
+                    None => self.any(now_ms),
+                },
+                IndicatorValue::FileHash { .. } => self.file_hashes,
+                IndicatorValue::ClientFingerprint { .. } => self.fingerprints,
+            }
+    }
+
+    /// Holds the addresses until `until_ms`, for a known scanner that cannot be read.
+    fn scanner(&mut self, until_ms: Option<i64>) {
+        let until = until_ms.unwrap_or(i64::MAX);
+        self.scanners_until_ms = Some(self.scanners_until_ms.map_or(until, |t| t.max(until)));
+    }
+
+    /// Holds every address: too many known scanners to read them all.
+    pub(super) fn all_scanners(&mut self) {
+        self.scanner(None);
+    }
+
+    /// What an operator is told is not published; `None` when nothing is held.
+    #[must_use]
+    pub fn describe(&self) -> Option<String> {
+        if self.everything {
+            return Some("nothing is published to feeds".to_owned());
+        }
+        let mut what = Vec::new();
+        if self.addresses || self.scanners_until_ms.is_some() {
+            what.push("addresses and networks".to_owned());
+        }
+        if self.names {
+            what.push("domain names".to_owned());
+        } else if !self.related_names.is_empty() {
+            let names: Vec<&str> = self
+                .related_names
+                .iter()
+                .take(NAMED)
+                .map(String::as_str)
+                .collect();
+            what.push(format!("names related to {}", names.join(", ")));
+        }
+        if self.file_hashes {
+            what.push("file hashes".to_owned());
+        }
+        if self.fingerprints {
+            what.push("client fingerprints".to_owned());
+        }
+        (!what.is_empty()).then(|| format!("not published to feeds: {}", what.join(", ")))
+    }
+}
 
 /// A scanner the console lists.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,6 +159,8 @@ pub struct Lists {
     pub scanners: Vec<Scanner>,
     /// Allow-list entries.
     pub allow: Vec<Allowed>,
+    /// What is held back for what could not be read.
+    pub holds: Holds,
 }
 
 #[derive(Deserialize)]
@@ -68,62 +192,141 @@ fn category_of(name: &str) -> AllowCategory {
     }
 }
 
+/// The networks a stored value covers, pushed to `into`; `Err` says what is wrong with it
+/// (`into` then holds the readings it may have had, or nothing).
+fn networks_of(value: &str, into: &mut Vec<Cidr>) -> Result<(), String> {
+    let known = values::covered(value).unwrap_or_default();
+    into.extend(
+        known
+            .iter()
+            .filter_map(|n| Cidr::parse(&n.to_string()).ok()),
+    );
+    match values::network(value) {
+        Ok(_) => Ok(()),
+        Err(e) if known.is_empty() => Err(format!("{value:.64}: {e}")),
+        Err(e) => {
+            let both: Vec<String> = known.iter().map(ToString::to_string).collect();
+            Err(format!("{value:.64}: {e}; read as {}", both.join(" and ")))
+        }
+    }
+}
+
 impl Lists {
-    /// Adds the scanner in `spec` (a stored `KnownScanner`); `Err` says why it cannot be read.
+    /// Adds the scanner in `spec` (a stored `KnownScanner`). `Err` says what of it cannot be
+    /// read; what that may cover is held back.
     pub fn add_scanner(&mut self, spec: &Value) -> Result<(), String> {
-        let s = StoredScanner::deserialize(spec).map_err(|e| e.to_string())?;
-        let mut networks = Vec::new();
+        let s = match StoredScanner::deserialize(spec) {
+            Ok(s) => s,
+            Err(e) => {
+                self.holds.scanner(None);
+                return Err(e.to_string());
+            }
+        };
+        let expires_at_ms = s.expires_at.map(|t| t.unix_millis());
+        let (mut networks, mut wrong) = (Vec::new(), Vec::new());
         for n in &s.networks {
-            networks.push(Cidr::parse(n).map_err(|e| format!("{e}: {:.64}", n))?);
+            let before = networks.len();
+            if let Err(e) = networks_of(n, &mut networks) {
+                wrong.push(e);
+                if networks.len() == before {
+                    self.holds.scanner(expires_at_ms);
+                }
+            }
         }
-        if networks.is_empty() {
-            return Err("no network".into());
+        if !networks.is_empty() {
+            self.scanners.push(Scanner {
+                name: s.name.chars().take(128).collect(),
+                networks,
+                expires_at_ms,
+            });
+        } else if s.networks.is_empty() {
+            wrong.push("no network".to_owned());
         }
-        self.scanners.push(Scanner {
-            name: s.name.chars().take(128).collect(),
-            networks,
-            expires_at_ms: s.expires_at.map(|t| t.unix_millis()),
-        });
-        Ok(())
+        if wrong.is_empty() {
+            Ok(())
+        } else {
+            Err(wrong.join("; "))
+        }
     }
 
-    /// Adds the entry in `spec` (a stored `AllowEntry`); `Err` says why it cannot be read.
+    /// Adds the entry in `spec` (a stored `AllowEntry`). `Err` says why it cannot be read;
+    /// what it may cover is then held back.
     pub fn add_allow(&mut self, spec: &Value) -> Result<(), String> {
-        let s = StoredAllow::deserialize(spec).map_err(|e| e.to_string())?;
+        let s = match StoredAllow::deserialize(spec) {
+            Ok(s) => s,
+            Err(e) => {
+                self.holds.everything = true;
+                return Err(e.to_string());
+            }
+        };
         if s.value.len() > MAX_VALUE {
+            match s.kind.as_str() {
+                "network" => self.holds.addresses = true,
+                "domain" => self.holds.names = true,
+                "hash" => self.holds.file_hashes = true,
+                "fingerprint" => self.holds.fingerprints = true,
+                _ => self.holds.everything = true,
+            }
             return Err("value too long".into());
         }
-        let matcher = match s.kind.as_str() {
-            "network" => AllowMatcher::Network {
-                value: Cidr::parse(&s.value).map_err(|e| e.to_string())?,
-            },
-            "domain" => {
-                rsh_publish::indicator::canonical_domain(&s.value, 1)
-                    .map_err(|_| "not a domain name".to_owned())?;
-                AllowMatcher::Domain { value: s.value }
+        let mut wrong = Ok(());
+        let matchers = match s.kind.as_str() {
+            "network" => {
+                let mut networks = Vec::new();
+                wrong = networks_of(&s.value, &mut networks);
+                self.holds.addresses |= networks.is_empty();
+                networks
+                    .into_iter()
+                    .map(|value| AllowMatcher::Network { value })
+                    .collect()
             }
-            "hash" => AllowMatcher::Hash {
-                algorithm: s
-                    .algorithm
-                    .and_then(|a| serde_json::from_value(a).ok())
-                    .ok_or_else(|| "no digest algorithm".to_owned())?,
-                value: s.value,
+            "domain" => match values::name(&s.value) {
+                Some(value) => vec![AllowMatcher::Domain { value }],
+                None => {
+                    match values::labels(&s.value).filter(|l| l.parse::<IpAddr>().is_err()) {
+                        Some(written) => self.holds.related_names.push(written),
+                        None => self.holds.names = true,
+                    }
+                    return Err(format!("not a domain name: {:.64}", s.value));
+                }
             },
-            "fingerprint" => AllowMatcher::Fingerprint {
-                method: s.method.ok_or_else(|| "no fingerprint method".to_owned())?,
-                value: s.value,
-            },
-            other => return Err(format!("unknown kind {other:.32}")),
+            "hash" => {
+                let Some(algorithm) = s.algorithm.and_then(|a| serde_json::from_value(a).ok())
+                else {
+                    self.holds.file_hashes = true;
+                    return Err("no digest algorithm".into());
+                };
+                vec![AllowMatcher::Hash {
+                    algorithm,
+                    value: s.value,
+                }]
+            }
+            "fingerprint" => {
+                let Some(method) = s.method else {
+                    self.holds.fingerprints = true;
+                    return Err("no fingerprint method".into());
+                };
+                vec![AllowMatcher::Fingerprint {
+                    method,
+                    value: s.value,
+                }]
+            }
+            other => {
+                self.holds.everything = true;
+                return Err(format!("unknown kind {other:.32}"));
+            }
         };
-        self.allow.push(Allowed {
-            category: s.category.chars().take(32).collect(),
-            entry: AllowEntry {
-                category: category_of(&s.category),
-                matcher,
-                note: String::new(),
-            },
-        });
-        Ok(())
+        for matcher in matchers {
+            self.allow.push(Allowed {
+                category: s.category.chars().take(32).collect(),
+                entry: AllowEntry {
+                    category: category_of(&s.category),
+                    matcher,
+                    note: String::new(),
+                },
+            });
+        }
+        wrong
     }
 
     /// The scanner listing `ip` at `now_ms`.
@@ -162,11 +365,13 @@ impl Lists {
             .collect()
     }
 
-    /// The next time at which a scanner entry ends after `now_ms`.
+    /// The next time at which a scanner entry, or what is held back for one, ends after
+    /// `now_ms`.
     pub fn next_expiry(&self, now_ms: i64) -> Option<i64> {
         self.scanners
             .iter()
             .filter_map(|s| s.expires_at_ms)
+            .chain(self.holds.scanners_until_ms.filter(|t| *t < i64::MAX))
             .filter(|e| *e > now_ms)
             .min()
     }
@@ -225,5 +430,113 @@ mod tests {
         ] {
             assert!(l.add_allow(&bad).is_err(), "{bad}");
         }
+    }
+
+    fn domain(v: &str) -> IndicatorValue {
+        IndicatorValue::Domain { value: v.into() }
+    }
+
+    fn url(v: &str) -> IndicatorValue {
+        IndicatorValue::Url { value: v.into() }
+    }
+
+    fn address(v: &str) -> IndicatorValue {
+        IndicatorValue::Address { value: ip(v) }
+    }
+
+    fn fingerprint() -> IndicatorValue {
+        IndicatorValue::ClientFingerprint {
+            method: "ja3".into(),
+            value: "ab".into(),
+        }
+    }
+
+    #[test]
+    fn a_name_that_cannot_be_read_holds_its_relatives_only() {
+        let mut l = Lists::default();
+        l.add_allow(&json!({"category": "partner", "kind": "domain",
+                            "value": "xn--a.partner-site.com"}))
+            .expect_err("not a name");
+        let holds = &l.holds;
+        // The name, what is under it and what it is under; nothing else.
+        for held in [
+            domain("xn--a.partner-site.com"),
+            domain("www.xn--a.partner-site.com"),
+            domain("partner-site.com"),
+            url("http://partner-site.com/x"),
+        ] {
+            assert!(holds.covers(&held, 0), "{held:?}");
+        }
+        for free in [
+            domain("other-site.com"),
+            domain("site.com.example"),
+            domain("notpartner-site.com"),
+            url("http://other-site.com/x"),
+            url("http://192.0.2.1/x"),
+            address("192.0.2.1"),
+            fingerprint(),
+        ] {
+            assert!(!holds.covers(&free, 0), "{free:?}");
+        }
+        // What is not even written like a name could be any name.
+        l.add_allow(&json!({"category": "partner", "kind": "domain", "value": "a b"}))
+            .expect_err("not a name");
+        assert!(l.holds.covers(&domain("other-site.com"), 0));
+        assert!(!l.holds.covers(&address("192.0.2.1"), 0));
+    }
+
+    #[test]
+    fn a_scanner_that_cannot_be_read_holds_addresses_until_it_expires() {
+        let mut l = Lists::default();
+        l.add_scanner(&json!({"name": "a", "networks": ["nope"],
+                              "expires_at": "2026-01-02T00:00:00Z"}))
+            .expect_err("unreadable");
+        let before = 1_767_225_600_000; // 2026-01-01
+        let after = before + 2 * 86_400_000;
+        assert!(l.holds.covers(&address("192.0.2.1"), before));
+        assert!(l.holds.covers(&url("http://192.0.2.1/x"), before));
+        assert!(!l.holds.covers(&domain("example.com"), before));
+        assert_eq!(l.next_expiry(before), Some(before + 86_400_000));
+        assert!(!l.holds.any(after));
+    }
+
+    #[test]
+    fn a_network_that_reads_two_ways_is_listed_both_ways_and_reported() {
+        let mut l = Lists::default();
+        let why = l
+            .add_allow(&json!({"category": "partner", "kind": "network",
+                               "value": "::ffff:192.0.2.0/24"}))
+            .expect_err("two readings");
+        assert!(why.contains("read as 192.0.2.0/24 and ::/24"), "{why}");
+        assert_eq!(l.allow_of(ip("192.0.2.7")), Some("partner"));
+        assert_eq!(l.allow_of(ip("::1")), Some("partner"));
+        // Both readings are listed, so nothing else has to wait.
+        assert_eq!(l.holds, Holds::default());
+    }
+
+    #[test]
+    fn what_is_said_of_holds() {
+        assert_eq!(Holds::default().describe(), None);
+        let everything = Holds {
+            everything: true,
+            ..Holds::default()
+        };
+        assert_eq!(
+            everything.describe().as_deref(),
+            Some("nothing is published to feeds")
+        );
+        let some = Holds {
+            addresses: true,
+            related_names: vec!["example.com".into()],
+            fingerprints: true,
+            ..Holds::default()
+        };
+        assert_eq!(
+            some.describe().as_deref(),
+            Some(
+                "not published to feeds: addresses and networks, \
+                 names related to example.com, client fingerprints"
+            )
+        );
     }
 }
