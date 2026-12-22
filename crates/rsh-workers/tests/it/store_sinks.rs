@@ -675,6 +675,128 @@ async fn cluster_changes_become_actors_campaigns_and_links() {
     assert_eq!(rows[0].record.actor_id, Some(one.record.id));
 }
 
+/// A merged campaign's members are its survivor's from then on: none stays with the campaign
+/// that was taken in, whose row keeps what it said; taking it out again gives them back.
+#[tokio::test]
+async fn a_campaign_merge_leaves_nobody_in_the_absorbed_campaign() {
+    let env = env(23);
+    let (backends, sinks) = direct(&env);
+    let ms = TEST_START_UNIX_SECS * 1000;
+    let started = |seq: u64, name: &str, actor: &str, vuln: &str, after: i64| {
+        Derived::stored(
+            format!("cluster:{seq}:campaign_started"),
+            cluster_finding(
+                "campaign_started",
+                json!({"seq": seq, "type": "campaign_started", "campaign": name,
+                       "themes": [{"type": "vuln", "value": vuln}],
+                       "actors": [actor], "started": ms}),
+                after,
+            ),
+        )
+    };
+    let state = |name: &str, vuln: &str, members: Value| {
+        json!({"campaign": name, "ongoing": true, "started": ms, "last_seen": ms + 60_000,
+               "themes": [{"type": "vuln", "value": vuln}], "members": members,
+               "complete": true})
+    };
+    let member = |actor: &str| json!({"actor": actor, "role": "participant"});
+    let merged = Derived::stored(
+        "cluster:3:campaign_ended",
+        cluster_finding(
+            "campaign_ended",
+            json!({"seq": 3, "type": "campaign_ended", "campaign": "cmp_000002",
+            "last_seen": ms + 60_000,
+            "campaigns": [
+                {"campaign": "cmp_000002", "merged_into": "cmp_000001"},
+                state("cmp_000001", "CVE-2026-0001",
+                      json!([member("act_000001"), member("act_000002")])),
+            ]}),
+            120,
+        ),
+    );
+    let before = [
+        started(1, "cmp_000001", "act_000001", "CVE-2026-0001", 0),
+        started(2, "cmp_000002", "act_000002", "CVE-2026-0002", 30),
+    ];
+    sinks.derived.write(&before).await.unwrap();
+    sinks
+        .derived
+        .write(std::slice::from_ref(&merged))
+        .await
+        .unwrap();
+
+    let members = || async {
+        let actors = backends.state.list_all::<Actor>(vec![], 10).await.unwrap();
+        let mut out: Vec<(String, String)> = backends
+            .state
+            .list_all::<ActorLink>(vec![], 20)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|l| l.record.target_kind == "campaign")
+            .filter_map(|l| {
+                let actor = actors.iter().find(|a| a.record.id == l.record.actor_id)?;
+                Some((l.record.target.clone(), actor.record.label.clone()))
+            })
+            .collect();
+        out.sort();
+        out
+    };
+    let row = |c: &str, a: &str| (c.to_owned(), a.to_owned());
+    let survivors = [
+        row("cmp_000001", "act_000001"),
+        row("cmp_000001", "act_000002"),
+    ];
+    assert_eq!(members().await, survivors);
+    let campaigns = backends
+        .state
+        .list_all::<Campaign>(vec![], 10)
+        .await
+        .unwrap();
+    let absorbed = campaigns
+        .iter()
+        .find(|c| c.record.name == "cmp_000002")
+        .unwrap();
+    assert_eq!(absorbed.record.status, CampaignStatus::Dormant);
+    assert!(
+        absorbed
+            .record
+            .tags
+            .contains(&"vuln:CVE-2026-0002".to_owned()),
+        "{:?}",
+        absorbed.record.tags
+    );
+    // A redelivery changes nothing.
+    sinks
+        .derived
+        .write(std::slice::from_ref(&merged))
+        .await
+        .unwrap();
+    assert_eq!(members().await, survivors);
+
+    let split = Derived::stored(
+        "cluster:4:campaign_split",
+        cluster_finding(
+            "campaign_split",
+            json!({"seq": 4, "type": "campaign_split", "campaign": "cmp_000001",
+            "split_off": ["cmp_000002"], "cause": {"by": "undo"},
+            "campaigns": [
+                state("cmp_000001", "CVE-2026-0001", json!([member("act_000001")])),
+                state("cmp_000002", "CVE-2026-0002", json!([member("act_000002")])),
+            ]}),
+            180,
+        ),
+    );
+    sinks.derived.write(&[split]).await.unwrap();
+    assert_eq!(
+        members().await,
+        [
+            row("cmp_000001", "act_000001"),
+            row("cmp_000002", "act_000002"),
+        ]
+    );
+}
+
 /// A split moves actors with no event of their own: the stored membership of every campaign
 /// named is replaced by what the change says it holds.
 #[tokio::test]

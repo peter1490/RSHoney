@@ -320,6 +320,9 @@ pub enum Projection {
     Campaign(CampaignSpec),
     /// `campaigns` and the `actor_links` of one campaign, replaced.
     CampaignState(Box<CampaignStateSpec>),
+    /// The `actor_links` of a campaign that another one took in, removed: its members are the
+    /// other's. Its row stays.
+    CampaignAbsorbed(String),
     /// `actor_links`.
     ActorLink(LinkSpec),
     /// `objects`.
@@ -348,7 +351,9 @@ impl Projection {
             Projection::Indicator(_) => "published_indicators",
             Projection::TokenTrip(_) => "honeytoken_trips",
             Projection::Actor(_) => "actors",
-            Projection::Campaign(_) | Projection::CampaignState(_) => "campaigns",
+            Projection::Campaign(_)
+            | Projection::CampaignState(_)
+            | Projection::CampaignAbsorbed(_) => "campaigns",
             Projection::ActorLink(_) => "actor_links",
             Projection::Object(_) => "objects",
             Projection::Session(_) => "sessions",
@@ -753,7 +758,10 @@ fn cluster(f: &FindingRecord, key: &str) -> Vec<Projection> {
     if matches!(ty, "campaign_split" | "campaign_ended") {
         let states = d.get("campaigns").and_then(Value::as_array);
         for c in states.into_iter().flatten().take(MAX_CAMPAIGN_STATES) {
-            if let Some(state) = campaign_state(c, at, key) {
+            if c.get("merged_into").is_some() {
+                let name = c.get("campaign").and_then(Value::as_str).and_then(ident);
+                out.extend(name.map(Projection::CampaignAbsorbed));
+            } else if let Some(state) = campaign_state(c, at, key) {
                 out.push(Projection::CampaignState(Box::new(state)));
             }
         }

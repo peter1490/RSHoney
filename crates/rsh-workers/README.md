@@ -533,8 +533,11 @@ Assumed, not verified against a production system:
   at TLP red: publishing is the publish stage's decision, not the store's.
 - A `campaign_split`, and a `campaign_ended` for a campaign merged into another, carry what each
   campaign concerned holds (`campaigns` in the finding's detail); the sink replaces the row's
-  status, dates and themes and the membership links with it. A descriptor that names any
-  `campaign_*` finding gets `campaign_split` (at `informational` unless it says otherwise).
+  status, dates and themes and the membership links with it. A campaign that was merged into
+  another is named with `merged_into`: its membership links are removed and its row keeps its
+  dates and themes, `dormant`. A descriptor that names any `campaign_*` finding gets
+  `campaign_split` (at `informational` unless it says otherwise). Actor links to a campaign
+  absorbed before this was done stay until the campaign is split again.
 - Actors created from cluster changes get confidence 0.5; `campaign_ended` sets a campaign
   `dormant` (an analyst closes it); an alert row's id derives from the alert id and its first
   firing time.

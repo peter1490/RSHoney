@@ -270,6 +270,18 @@ impl StoreDerivedSink {
                 Projection::Actor(s) => self.actor(s).await.map(|(_, o)| o),
                 Projection::Campaign(s) => self.campaign(s).await,
                 Projection::CampaignState(s) => self.campaign_state(s).await,
+                Projection::CampaignAbsorbed(name) => {
+                    let nobody = BTreeMap::new();
+                    self.drop_campaign_links(name, &nobody, true)
+                        .await
+                        .map(|(removed, _)| {
+                            if removed {
+                                RowOutcome::Written
+                            } else {
+                                RowOutcome::Unchanged
+                            }
+                        })
+                }
                 Projection::ActorLink(s) => self.link(s).await,
                 Projection::Object(s) => self.object(s).await,
                 Projection::Session(r) => self.session_row(r).await,
@@ -1292,41 +1304,11 @@ impl StoreDerivedSink {
                 wanted.insert(id, (actor.as_str(), role.as_str()));
             }
         }
-        let mut query = ListQuery::new(self.state.limits().max_list_rows.max(1))
-            .when(Cond::Eq(
-                "target_kind".into(),
-                SqlValue::Text("campaign".into()),
-            ))
-            .when(Cond::Eq("target".into(), SqlValue::Text(s.name.clone())));
-        let mut stored = Vec::new();
-        loop {
-            let page = self.state.list::<ActorLink>(&query).await?;
-            stored.extend(page.items);
-            match page.next {
-                Some(next) if stored.len() < MAX_CAMPAIGN_LINKS => query.after = Some(next),
-                _ => break,
-            }
-        }
-        let mut kept = HashSet::new();
-        for l in stored {
-            let actor = l.record.actor_id;
-            let stays = match wanted.get(&actor) {
-                Some((_, role)) => *role == l.record.relation,
-                None => !s.complete,
-            };
-            if stays {
-                kept.insert(actor);
-                continue;
-            }
-            match self
-                .state
-                .delete::<ActorLink>(self.actor_name(), l.record.id, l.meta.revision)
-                .await
-            {
-                // Already gone: a replay, or another writer.
-                Ok(_) | Err(StoreError::NotFound { .. }) => outcome = RowOutcome::Written,
-                Err(e) => return Err(e),
-            }
+        let (removed, kept) = self
+            .drop_campaign_links(&s.name, &wanted, s.complete)
+            .await?;
+        if removed {
+            outcome = RowOutcome::Written;
         }
         for (actor, (cluster, role)) in wanted {
             if kept.contains(&actor) {
@@ -1348,6 +1330,54 @@ impl StoreDerivedSink {
             }
         }
         Ok(outcome)
+    }
+
+    /// Removes the `actor_links` of campaign `name` that `wanted` (actor → cluster identifier
+    /// and role) does not account for; unless `complete`, those of actors it does not name
+    /// stay. Answers whether any was removed, and the wanted actors already linked as said.
+    async fn drop_campaign_links(
+        &self,
+        name: &str,
+        wanted: &BTreeMap<Id<core::Actor>, (&str, &str)>,
+        complete: bool,
+    ) -> Result<(bool, HashSet<Id<core::Actor>>), StoreError> {
+        let mut query = ListQuery::new(self.state.limits().max_list_rows.max(1))
+            .when(Cond::Eq(
+                "target_kind".into(),
+                SqlValue::Text("campaign".into()),
+            ))
+            .when(Cond::Eq("target".into(), SqlValue::Text(name.to_owned())));
+        let mut stored = Vec::new();
+        loop {
+            let page = self.state.list::<ActorLink>(&query).await?;
+            stored.extend(page.items);
+            match page.next {
+                Some(next) if stored.len() < MAX_CAMPAIGN_LINKS => query.after = Some(next),
+                _ => break,
+            }
+        }
+        let (mut removed, mut kept) = (false, HashSet::new());
+        for l in stored {
+            let actor = l.record.actor_id;
+            let stays = match wanted.get(&actor) {
+                Some((_, role)) => *role == l.record.relation,
+                None => !complete,
+            };
+            if stays {
+                kept.insert(actor);
+                continue;
+            }
+            match self
+                .state
+                .delete::<ActorLink>(self.actor_name(), l.record.id, l.meta.revision)
+                .await
+            {
+                // Already gone: a replay, or another writer.
+                Ok(_) | Err(StoreError::NotFound { .. }) => removed = true,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((removed, kept))
     }
 
     async fn link(&self, s: &LinkSpec) -> Result<RowOutcome, StoreError> {

@@ -125,9 +125,9 @@ fn add_actor_revisions(detail: &mut Value, engine: &Clusterer, max: usize) {
 }
 
 /// What the campaigns a change divided or joined hold now: a split moves actors without a
-/// `campaign_actor_joined`, and a merged campaign's members are its survivor's from then on,
-/// so whoever keeps membership has to replace it with this (rsh-cluster README). `None` for
-/// every other change.
+/// `campaign_actor_joined`, and a merged campaign's members are its survivor's from then on
+/// (it is named with `merged_into`: it holds nobody), so whoever keeps membership has to
+/// replace it with this (rsh-cluster README). `None` for every other change.
 fn campaign_states(change: &Change, engine: &Clusterer) -> Option<Value> {
     let ids: Vec<&CampaignId> = match change {
         Change::CampaignSplit {
@@ -140,8 +140,11 @@ fn campaign_states(change: &Change, engine: &Clusterer) -> Option<Value> {
             if survivor == *campaign {
                 return None;
             }
+            let absorbed = json!({"campaign": campaign, "merged_into": survivor});
             return Some(Value::Array(
-                state_of(engine, &survivor).into_iter().collect(),
+                std::iter::once(absorbed)
+                    .chain(state_of(engine, &survivor))
+                    .collect(),
             ));
         }
         _ => return None,
@@ -418,5 +421,73 @@ mod tests {
             assert!(state["ongoing"].is_boolean() && state["started"].is_u64());
         }
         assert_ne!(states[0]["members"][0], states[1]["members"][0]);
+    }
+
+    #[test]
+    fn a_merge_says_that_the_absorbed_campaign_holds_nobody() {
+        use std::sync::Arc;
+
+        use rsh_base::TestEnv;
+        use rsh_cluster::{
+            Activity, AnalystAction, AnalystOp, ClusterConfig, EventRef, Observation, Stage,
+        };
+
+        const T0: u64 = 1_767_225_600;
+        let env = Arc::new(TestEnv::new(T0, 7));
+        let mut engine = Clusterer::new(ClusterConfig::default(), env).expect("engine");
+        for (name, vuln, secs) in [
+            ("source:s1", "CVE-2026-0001", 0),
+            ("source:s2", "CVE-2026-0002", 3600),
+        ] {
+            let at = rsh_cluster::Timestamp::from_secs(T0 + secs);
+            let mut o = Observation::new(SourceId::new(name).expect("source"), at);
+            o.event = EventRef::new(format!("ses_{secs}")).expect("event");
+            let o = o.with_activity(Activity {
+                vulns: vec![vuln.into()],
+                stage: Some(Stage::Check),
+                ..Activity::default()
+            });
+            engine.ingest(o).expect("ingested");
+        }
+        let campaigns: Vec<CampaignId> = engine.campaigns().into_iter().map(|c| c.id).collect();
+        assert_eq!(campaigns.len(), 2);
+        let done = engine
+            .apply(AnalystOp::new(
+                "analyst",
+                "one operator",
+                AnalystAction::MergeCampaigns {
+                    campaigns: campaigns.clone(),
+                },
+            ))
+            .expect("merged");
+        let survivor = engine.resolve_campaign(&campaigns[1]).expect("known");
+        let absorbed = campaigns
+            .iter()
+            .find(|c| **c != survivor)
+            .expect("the other one");
+        let output = Output {
+            link_types: BTreeMap::new(),
+            default_link_type: "link".into(),
+            findings: [("campaign_ended".to_owned(), Severity::Low)].into(),
+            publish_links: false,
+            publish_findings: false,
+            max_listed: 8,
+        };
+        let detail = output
+            .records(&done.changes, &engine)
+            .into_iter()
+            .find_map(|d| match d.record {
+                DerivedRecord::Finding(f) if f.kind == "campaign_ended" => Some(f.detail),
+                _ => None,
+            })
+            .expect("an ended finding");
+        let states = detail["campaigns"].as_array().expect("states");
+        assert_eq!(states.len(), 2, "{detail}");
+        assert_eq!(
+            states[0],
+            json!({"campaign": absorbed, "merged_into": survivor})
+        );
+        assert_eq!(states[1]["campaign"], survivor.as_str());
+        assert_eq!(states[1]["members"].as_array().map(Vec::len), Some(2));
     }
 }
