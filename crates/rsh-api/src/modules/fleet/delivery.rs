@@ -241,8 +241,7 @@ pub async fn catalogue(
     let takes_development = takes_development(ctx, node).await?;
     for profile in refs.into_iter().take(MAX_ENTRIES) {
         let key = profile.to_string();
-        let (Some(release), Some(version)) =
-            (releases.get(&key).await?, versions.get(&key).await?)
+        let (Some(release), Some(version)) = (releases.get(&key).await?, versions.get(&key).await?)
         else {
             continue;
         };
@@ -387,7 +386,9 @@ pub async fn post_report(
     let repo = ctx.port::<dyn Repository<NodeContent>>()?;
     // What a leaving node says is kept with its record: its name may be another node's.
     let current = match &leaving {
-        Some((_, content)) => content.clone().map(|value| Versioned { revision: 0, value }),
+        Some((_, content)) => content
+            .clone()
+            .map(|value| Versioned { revision: 0, value }),
         None => repo.get(&node).await?,
     };
     let now = ctx.now();
@@ -407,7 +408,13 @@ pub async fn post_report(
         unrecorded = unrecorded.saturating_add(1);
     } else {
         // Unchanged, it is the last of those that were not recorded.
-        record(&ctx, &node, &report, unrecorded.saturating_sub(u32::from(unchanged))).await?;
+        record(
+            &ctx,
+            &node,
+            &report,
+            unrecorded.saturating_sub(u32::from(unchanged)),
+        )
+        .await?;
         recorded_at = Some(now);
         unrecorded = 0;
     }
@@ -562,8 +569,11 @@ impl FromRequest<AppState> for BundleBody {
 }
 
 fn refused(path: &str, message: impl Into<String>) -> ApiError {
-    ApiError::new(ErrorCode::ValidationFailed)
-        .fields([FieldProblem::new(Location::Body, path, message.into())])
+    ApiError::new(ErrorCode::ValidationFailed).fields([FieldProblem::new(
+        Location::Body,
+        path,
+        message.into(),
+    )])
 }
 
 /// The decoded files, within `limits`.
@@ -572,7 +582,10 @@ fn decode(
     limits: &BundleLimits,
 ) -> Result<BTreeMap<String, Bytes>, ApiError> {
     if upload.files.len() > limits.files {
-        return Err(refused("files", format!("more than {} files", limits.files)));
+        return Err(refused(
+            "files",
+            format!("more than {} files", limits.files),
+        ));
     }
     let mut out = BTreeMap::new();
     let mut total = 0u64;
@@ -612,7 +625,10 @@ fn check_bundle(
             .get("signature.yaml")
             .is_some_and(|s| u64::try_from(s.len()).is_ok_and(|n| n > MAX_SIGNATURE_BYTES))
     {
-        return Err(refused("files", "manifest.yaml or signature.yaml is too large"));
+        return Err(refused(
+            "files",
+            "manifest.yaml or signature.yaml is too large",
+        ));
     }
     let bundle = Bundle::from_files(files, &LoadOptions::default()).map_err(|e| {
         let found: Vec<FieldProblem> = e

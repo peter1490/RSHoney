@@ -15,15 +15,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
-use crate::modules::admin::settings::AlertSessionCoverage;
-use crate::modules::cases::{cover, kept_evidence, session_coverage, shield};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::SuppressionId;
 use crate::list::FieldSet;
 use crate::list::filter::{Filter, FilterLimits, Predicate, Term};
 use crate::macros::api_enum;
+use crate::modules::admin::settings::AlertSessionCoverage;
 use crate::modules::cases::CaseDirectory;
+use crate::modules::cases::{cover, kept_evidence, session_coverage, shield};
 use crate::modules::shared::{Resource, Stored, repo_source};
 use crate::store::{Repository, Versioned};
 

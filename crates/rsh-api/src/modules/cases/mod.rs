@@ -48,8 +48,7 @@ use crate::store::{Repository, StoreError, Versioned};
 use model::*;
 use ports::{
     ArtifactNames, CaseToolSync, EvidenceItem, EvidenceJob, EvidencePackager, EvidenceRequest,
-    MemoryCaseTool,
-    MemoryEvidencePackager, RemoteCase,
+    MemoryCaseTool, MemoryEvidencePackager, RemoteCase,
 };
 
 /// Module description.
@@ -308,8 +307,7 @@ pub struct SyncResult {
 
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
-    let cases =
-        r.repository::<Case>("case", 100_000);
+    let cases = r.repository::<Case>("case", 100_000);
     let env = r.env();
     r.port(|| Arc::new(RepoCaseDirectory::new(cases, env)) as Arc<dyn CaseDirectory>);
     r.repository::<EvidenceExport>("evidence_export", 100_000);
@@ -461,7 +459,7 @@ pub fn register(r: &mut Registrar) {
             .ok::<SyncResult>(202, "The case and its state in the case tool.")
             .etag()
             .error(ErrorCode::Conflict)
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         sync_case,
     );
 }
@@ -643,10 +641,7 @@ pub(crate) async fn session_coverage(ctx: &Ctx, alert: &Alert) -> Option<AlertSe
 
 /// Why the case `id` keeps its evidence whatever one person says: on legal hold, or closed and
 /// inside its legal period.
-pub(crate) async fn kept_evidence(
-    ctx: &Ctx,
-    id: CaseId,
-) -> Result<Option<&'static str>, ApiError> {
+pub(crate) async fn kept_evidence(ctx: &Ctx, id: CaseId) -> Result<Option<&'static str>, ApiError> {
     let Some(case) = repo(ctx)?.get(&id.to_string()).await?.map(|v| v.value) else {
         return Ok(None);
     };
@@ -659,9 +654,7 @@ pub(crate) async fn kept_evidence(
     let until = match (case.retain_until, case.closed_at) {
         (Some(until), _) => Some(until),
         // Closed before the date was recorded: the period runs from the closure.
-        (None, Some(closed)) => {
-            kept_until(closed, settings_in_force(ctx).await?.case_legal_days)
-        }
+        (None, Some(closed)) => kept_until(closed, settings_in_force(ctx).await?.case_legal_days),
         (None, None) => None,
     };
     Ok(until
@@ -781,13 +774,7 @@ async fn update_case(
     if_match.check(&etag("case", &key, cur.revision))?;
     let mut next = cur.value.clone();
     let legal_days = settings_in_force(&ctx).await?.case_legal_days;
-    if !apply_update(
-        &mut next,
-        body,
-        ctx.now(),
-        &ctx.principal().id,
-        legal_days,
-    )? {
+    if !apply_update(&mut next, body, ctx.now(), &ctx.principal().id, legal_days)? {
         return Err(ApiError::invalid_field("body", "nothing to change"));
     }
     // A case reopened is evidence again. A case closed releases nothing now.
@@ -1196,10 +1183,7 @@ async fn export_evidence(
             }
         }
     }
-    let status = packager
-        .status(&export.job)
-        .await
-        .map_err(port_down)?;
+    let status = packager.status(&export.job).await.map_err(port_down)?;
     let view = EvidenceExportView { export, status };
     Ok((StatusCode::ACCEPTED, axum::Json(view)).into_response())
 }
@@ -1333,7 +1317,10 @@ mod tests {
             resolution: Some("done".into()),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, close, now, "user:b", 395).ok(), Some(true));
+        assert_eq!(
+            apply_update(&mut c, close, now, "user:b", 395).ok(),
+            Some(true)
+        );
         assert_eq!(c.status, CaseStatus::Closed);
         assert_eq!(c.closed_at, Some(now));
         assert_eq!(c.retain_until, kept_until(now, 395));
@@ -1342,7 +1329,10 @@ mod tests {
             status: Some(CaseStatus::Investigating),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, reopen, now, "user:b", 395).ok(), Some(true));
+        assert_eq!(
+            apply_update(&mut c, reopen, now, "user:b", 395).ok(),
+            Some(true)
+        );
         assert_eq!(c.resolution, None);
         assert_eq!(c.closed_at, None);
         assert_eq!(c.retain_until, None);
@@ -1357,7 +1347,10 @@ mod tests {
             status: Some(CaseStatus::Investigating),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, same, now, "user:b", 395).ok(), Some(false));
+        assert_eq!(
+            apply_update(&mut c, same, now, "user:b", 395).ok(),
+            Some(false)
+        );
         let stray = UpdateCase {
             resolution: Some("x".into()),
             ..UpdateCase::default()

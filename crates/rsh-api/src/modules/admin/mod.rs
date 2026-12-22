@@ -175,7 +175,7 @@ fn integration_routes(r: &mut Registrar) {
             }))
             .ok::<i::IntegrationView>(201, "The integration (without secrets).")
             .etag()
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         i::create,
     );
     r.add(
@@ -282,7 +282,7 @@ fn settings_routes(r: &mut Registrar) {
             .ok::<s::RetentionView>(200, "The settings.")
             .etag()
             .error(ErrorCode::ApprovalRequired)
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         s::replace_retention,
     );
     r.add(
@@ -456,7 +456,7 @@ fn backup_routes(r: &mut Registrar) {
             .ok::<b::BackupView>(202, "Started.")
             .etag()
             .error(ErrorCode::Conflict)
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         b::start,
     );
     r.add(

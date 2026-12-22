@@ -510,10 +510,7 @@ pub trait RetentionApplier: Send + Sync + 'static {
     fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Shield, String>>;
 
     /// Reads the stores back: the reasons `s` is not in force, empty when it is.
-    fn drift<'a>(
-        &'a self,
-        s: &'a RetentionSettings,
-    ) -> BoxFuture<'a, Result<Vec<String>, String>>;
+    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>>;
 
     /// The periods the deployment's configuration gives the stores, in force until one is set
     /// here (`None`: the documented defaults).
@@ -544,10 +541,7 @@ impl RetentionApplier for MemoryRetentionApplier {
         })
     }
 
-    fn drift<'a>(
-        &'a self,
-        s: &'a RetentionSettings,
-    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
+    fn drift<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<Vec<String>, String>> {
         Box::pin(async move {
             Ok(if self.applied.lock().last() == Some(s) {
                 Vec::new()
@@ -573,11 +567,7 @@ fn in_force(ctx: &Ctx, v: Option<&Versioned<RetentionRecord>>) -> RetentionSetti
         ctx.state
             .port::<dyn RetentionApplier>()
             .and_then(|a| a.baseline())
-            .or_else(|| {
-                ctx.state
-                    .port::<dyn RetentionGuard>()
-                    .map(|g| g.baseline())
-            })
+            .or_else(|| ctx.state.port::<dyn RetentionGuard>().map(|g| g.baseline()))
             .unwrap_or_default()
     })
 }
@@ -1015,13 +1005,10 @@ pub async fn write_sso(
     } else {
         repo.update(CURRENT, base, rec).await?
     };
-    applier
-        .apply(&v.value.settings)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "single sign-on settings stored but not applied");
-            ApiError::unavailable()
-        })?;
+    applier.apply(&v.value.settings).await.map_err(|e| {
+        tracing::error!(error = %e, "single sign-on settings stored but not applied");
+        ApiError::unavailable()
+    })?;
     Ok(v)
 }
 

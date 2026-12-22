@@ -9,9 +9,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId};
-use crate::modules::admin::settings::AlertSessionCoverage;
 use crate::list::FieldSet;
 use crate::macros::api_enum;
+use crate::modules::admin::settings::AlertSessionCoverage;
 
 api_enum! {
     /// State of a case.

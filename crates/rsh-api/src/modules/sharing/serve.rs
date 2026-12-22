@@ -19,9 +19,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::guard::{GuardPolicy, allow_match, canonicalize, protection};
-use super::model::{
-    AllowEntry, Audience, Feed, HashAlgorithm, IndicatorKind, PublishedEntry, Tlp,
-};
+use super::model::{AllowEntry, Audience, Feed, HashAlgorithm, IndicatorKind, PublishedEntry, Tlp};
 use super::opsec::{OpsecFilter, filter_for};
 use super::ports::{MAX_ALLOW_ENTRIES, Tombstone};
 use crate::app::Ctx;

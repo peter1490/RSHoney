@@ -39,14 +39,12 @@ use crate::list::filter::{Filter, Predicate, Term};
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::repo_source;
 use crate::modules::sharing::check_text;
-use crate::modules::sharing::opsec::{
-    INTERNALS_PERMISSION, OpsecInventory, authorise_internals,
-};
+use crate::modules::sharing::opsec::{INTERNALS_PERMISSION, OpsecInventory, authorise_internals};
 use crate::store::{Repository, Versioned};
 use model::*;
 use render::{JobStatus, MemoryReportRenderer, RenderJob, RenderState, ReportRenderer, next_run};
-pub use schedule::{MemoryScheduleRunner, ScheduleRunner};
 use schedule::{MemoryReportNotifier, ReportEventPayload, ReportNotifier, ReportRun};
+pub use schedule::{MemoryScheduleRunner, ScheduleRunner};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -242,14 +240,12 @@ fn view(v: Versioned<Report>, status: JobStatus) -> ReportView {
 /// Reports with internals are not listed to a caller who may not read them; the count and the
 /// pages leave them out too.
 fn without_internals() -> Option<Filter> {
-    report_fields()
-        .get("include_internals")
-        .map(|(field, _)| {
-            Filter::Term(Term {
-                field: Some(field),
-                predicate: Predicate::Bool(false),
-            })
+    report_fields().get("include_internals").map(|(field, _)| {
+        Filter::Term(Term {
+            field: Some(field),
+            predicate: Predicate::Bool(false),
         })
+    })
 }
 
 async fn list_reports(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {

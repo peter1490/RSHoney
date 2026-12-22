@@ -25,11 +25,11 @@ use super::ports::{CaseToolSync, RemoteCase};
 use super::{changed, check_assignee, cover, head, kept_until, load, port_down, repo, shield};
 use crate::app::{AppState, Ctx};
 use crate::audit::AuditEvent;
-use crate::modules::admin::settings::settings_in_force;
 use crate::authz::Permission;
 use crate::backend::lease::{Lease, LeaseRecord};
 use crate::error::{ApiError, clip};
 use crate::ids::CaseItemId;
+use crate::modules::admin::settings::settings_in_force;
 use crate::store::{Repository, StoreError, Versioned};
 
 /// The collection of what was last agreed with the tool, one document a case.
@@ -81,12 +81,7 @@ fn has_text(i: &CaseItem) -> bool {
 }
 
 /// Whether the tool's value of one field is to be taken.
-fn take<T: PartialEq>(
-    ours: &T,
-    base: Option<(&T, &T)>,
-    theirs: &T,
-    theirs_newer: bool,
-) -> bool {
+fn take<T: PartialEq>(ours: &T, base: Option<(&T, &T)>, theirs: &T, theirs_newer: bool) -> bool {
     match base {
         Some((local, remote)) => theirs != remote && (ours == local || theirs_newer),
         None => theirs_newer,
@@ -278,11 +273,7 @@ pub(crate) async fn synchronise(
     let mut tries = 0usize;
     // A case the tool reopens is evidence again: before it is stored.
     let reopens = cur.value.status == CaseStatus::Closed && next.status != CaseStatus::Closed;
-    let may_write = if reopens {
-        shield(ctx).await
-    } else {
-        Ok(None)
-    };
+    let may_write = if reopens { shield(ctx).await } else { Ok(None) };
     let (shielded, written) = match may_write {
         Err(e) => (None, Err(e)),
         Ok(shielded) => {

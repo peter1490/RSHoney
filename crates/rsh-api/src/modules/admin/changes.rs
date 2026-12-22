@@ -22,12 +22,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::integrations::{ForwardingOperation, apply_forwarding, forwarding_state};
-use crate::modules::cases::{hold_revision, release_hold};
 use super::settings::{
     CURRENT, RETENTION_KIND, RetentionApplier, RetentionGuard, RetentionSettings, SSO_KIND,
-    SsoApplier,
-    SsoSettings, current_retention, current_sso, validate_retention, validate_sso, write_retention,
-    write_sso,
+    SsoApplier, SsoSettings, current_retention, current_sso, validate_retention, validate_sso,
+    write_retention, write_sso,
 };
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
@@ -40,6 +38,7 @@ use crate::ids::{ApprovalId, IntegrationId};
 use crate::list::export::ListSource;
 use crate::list::filter::{Filter, Predicate, Term};
 use crate::list::{FieldSet, ListQuery, PageOut};
+use crate::modules::cases::{hold_revision, release_hold};
 use crate::store::Versioned;
 
 /// Kind name (audit objects, entity tags).
@@ -357,9 +356,8 @@ async fn apply(
 pub struct AdminChangeExecutor(pub ApprovalKind);
 
 fn parse(kind: ApprovalKind, change: &serde_json::Value) -> Result<AdminChange, ApiError> {
-    let c: AdminChange = serde_json::from_value(change.clone()).map_err(|e| {
-        ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 160))
-    })?;
+    let c: AdminChange = serde_json::from_value(change.clone())
+        .map_err(|e| ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 160)))?;
     if c.approval_kind() != kind {
         return Err(ApiError::invalid_field(
             "change.kind",
@@ -457,7 +455,11 @@ async fn load(ctx: &Ctx, id: ApprovalId) -> Result<Versioned<ApprovalRequest>, A
     Ok(v)
 }
 
-fn answer(status: StatusCode, v: &Versioned<ApprovalRequest>, now: Timestamp) -> Result<Response, ApiError> {
+fn answer(
+    status: StatusCode,
+    v: &Versioned<ApprovalRequest>,
+    now: Timestamp,
+) -> Result<Response, ApiError> {
     let out = AdminChangeView::of(v, now)?;
     Ok(tagged(status, &out.etag.clone(), &out))
 }

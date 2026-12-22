@@ -127,7 +127,9 @@ pub async fn refuse_internals(
     match authors.get(author).await {
         Err(_) => Some("what the author holds cannot be read"),
         Ok(None) => Some("what the author holds is not known"),
-        Ok(Some(s)) if !s.value.holds_internals => Some("the author no longer has deception.manage"),
+        Ok(Some(s)) if !s.value.holds_internals => {
+            Some("the author no longer has deception.manage")
+        }
         Ok(Some(s))
             if now
                 .duration_since(s.value.seen_at)

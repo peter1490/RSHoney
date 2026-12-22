@@ -770,7 +770,9 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         let (status, reasons) = node_status(n.state, t, expected, &policy, now);
         let content = reported.remove(&n.name);
         let age = content.as_ref().map(|c| {
-            let age = now.unix_seconds().saturating_sub(c.reported_at.unix_seconds());
+            let age = now
+                .unix_seconds()
+                .saturating_sub(c.reported_at.unix_seconds());
             u64::try_from(age).unwrap_or(0)
         });
         let report = content.as_ref().map(|c| &c.report);
@@ -838,14 +840,19 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             leaving: false,
         });
     }
-    let stale = i64::try_from(policy.node_stale_after_minutes.saturating_mul(60))
-        .unwrap_or(i64::MAX);
+    let stale =
+        i64::try_from(policy.node_stale_after_minutes.saturating_mul(60)).unwrap_or(i64::MAX);
     let mut going: Vec<(leaving::Leaving, bool)> = leaving::standing(&ctx)
         .await?
         .into_iter()
         .map(|l| (l, true))
         .collect();
-    going.extend(leaving::unrecorded(&ctx).await?.into_iter().map(|l| (l, false)));
+    going.extend(
+        leaving::unrecorded(&ctx)
+            .await?
+            .into_iter()
+            .map(|l| (l, false)),
+    );
     for ((_, v), recorded) in going {
         let l = v.value;
         let mut reasons = leaving::waiting_for(&ctx, &l).await?;
@@ -863,7 +870,9 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             .max(l.kill.as_ref().map(|k| k.reported_at));
         let silent = heard.is_none_or(|h| now.unix_seconds() - h.unix_seconds() >= stale);
         let age = l.content.as_ref().map(|c| {
-            let age = now.unix_seconds().saturating_sub(c.reported_at.unix_seconds());
+            let age = now
+                .unix_seconds()
+                .saturating_sub(c.reported_at.unix_seconds());
             u64::try_from(age).unwrap_or(0)
         });
         nodes.push(NodeHealth {

@@ -25,9 +25,7 @@ use serde_json::json;
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
-use crate::backend::audit_forward::{
-    AcceptedBreak, AuditCursor, MAX_ACCEPTED_BREAKS,
-};
+use crate::backend::audit_forward::{AcceptedBreak, AuditCursor, MAX_ACCEPTED_BREAKS};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::IntegrationId;
@@ -557,10 +555,7 @@ pub(super) async fn list(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, Ap
             let repo = repo.clone();
             let cursors = cursors.clone();
             Box::pin(async move {
-                let mut page = repo
-                    .list(&q)
-                    .await?
-                    .map(|(_, v)| IntegrationView::of(&v));
+                let mut page = repo.list(&q).await?.map(|(_, v)| IntegrationView::of(&v));
                 for item in &mut page.items {
                     *item = with_forwarding(cursors.as_ref(), item.clone()).await?;
                 }
@@ -655,9 +650,8 @@ pub(super) async fn reset_forwarding(
             .and_then(|v| v.value.broken.clone())
             .filter(|b| b.seq == seq)
             .ok_or_else(|| {
-                ApiError::new(ErrorCode::Conflict).detail(
-                    "forwarding has not stopped at a break at that record: see `broken_at`",
-                )
+                ApiError::new(ErrorCode::Conflict)
+                    .detail("forwarding has not stopped at a break at that record: see `broken_at`")
             })?;
         next.accepted.retain(|a| a.at.seq != seq);
         if next.accepted.len() >= MAX_ACCEPTED_BREAKS {
