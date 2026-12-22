@@ -195,15 +195,24 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   when a case was recorded.
 - **A delete is one mutation on one day partition** (`ALTER TABLE .. DELETE IN PARTITION ID`,
   `mutations_sync = 0`). `pending_deletes` counts what can still remove a row of the events
-  table, whoever sent it: the unfinished delete mutations (`system.mutations`) and, when there
-  are none, the mutation tasks still running on the table (`system.merges`). `cancel_deletes`
+  table, whoever sent it: the delete statements the server still works on, which have
+  registered nothing yet (`system.processes`), else the unfinished delete mutations
+  (`system.mutations`), else the mutation tasks still running on the table (`system.merges`),
+  read in that order. `cancel_deletes`
   kills the mutations (`KILL MUTATION .. SYNC`). A killed one leaves `system.mutations` at once,
   while a running task of it goes on and commits, so whoever needs the rows waits for zero.
   Zero is two looks 100 ms apart: the pause is for a part given to a delete whose task is not
-  listed yet. Rows already removed stay removed.
+  listed yet. That holds only where a delete is chosen when a thread is free to start it:
+  `delete_preconditions` reads `background_pool_size`, the task slots
+  (`system.metrics`), `number_of_free_entries_in_pool_to_execute_mutation` (the server's, or
+  the table's own) and refuses a server with more task slots than threads where the setting
+  does not keep them below the thread count. With the default ratio of 2 slots a thread, the
+  setting must be above `background_pool_size`: the default, 20, covers up to 19 threads. Rows
+  already removed stay removed.
 - **Grants of the ClickHouse user** (on its database `<db>`):
   `SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`,
-  `SELECT ON system.merges`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`.
+  `system.merges`, `system.processes`, `system.server_settings`,
+  `system.merge_tree_settings` and `system.metrics`. `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`.
   `SYSTEM TTL MERGES` is no longer used. The test `retention_grants` runs the whole flow with
   exactly these.
 - **Ingest.** A bounded queue (back-pressure: `submit` waits, `try_submit` fails). Batches are
@@ -328,10 +337,33 @@ These are the interpretations, and they are assumptions:
   held case (state flag and object lock).
   A capture that cannot be deleted is counted and named in the report (`failed`, `failures`)
   and the walk goes on; five deletes in a row that do not answer end it.
-- **Recordings do not expire yet.** The job deletes what an `objects` row of kind `capture`
-  names, and nothing in the product writes such a row: the recordings the farm uploads are kept
-  until someone removes them. The bucket rule of older versions, which expired uploads tagged
-  `expirable` (not the farm's default), is removed.
+- **Recordings** (`jobs/recordings.rs`, migration 0007). `register_recording` writes a
+  `recordings` row from a session's last event; a redelivery writes nothing. A listing step
+  reads the manifest (bounded, digest checked, through the caller's `ManifestReader`) and
+  writes `recording_objects`. Expiry removes a listed recording past `captures_days` unless a
+  case refers to its session, the caller says it is followed, one of its files is flagged or
+  held, or an alert above low severity names it (alerts are read however long after the
+  session they were raised). Of what it names, an object goes only when no other recording,
+  stored-file record or case names it and the caller does not keep it; objects first, rows
+  after, so a crash leaves work to redo. A stored-file record of the artifacts or samples
+  kind keeps the recording's copy unless that bucket has the bytes too.
+  - Nothing is deleted while a recording more than a day old is not listed. After 7 days it is
+    `unreadable`; every digest its bytes show is recorded, so nothing it may hold goes.
+  - An object written before registration began, or written or offered again less than 7 days
+    ago, stays. The S3 and memory stores mark an upload they skip (`seen/` keys,
+    `ObjectStoreExt::seen_again`). Farm nodes must be built with this crate for the mark to
+    exist. A delete that lands between an uploader's mark and its second look is the window
+    left: the uploader then writes the object again.
+  - `set_case_legal_hold` lists and locks the recordings of a case's sessions and reports how
+    many are not listed. `erase_source` removes the source's recordings, those of held cases
+    apart. `count_unnamed_step` counts objects that no row names; they are never deleted.
+  - Not covered: a manifest that never arrives names nothing; bodies the recorder stores after
+    sealing the manifest are unnamed; an alert whose list was cut and that is not grouped by
+    source or decoy holds only its listed sessions; more than 500,000 sessions named by alerts
+    above low severity, and nothing is deleted. Rows of kept recordings are looked at again
+    daily.
+  - A capture with an `objects` row of kind `capture` is still expired by the older job below;
+    no component writes such a row.
 - A delete of events that another caller stops (`cancel_deletes`) fails for whoever waits for
   it: ClickHouse answers a killed synchronous mutation with HTTP 500 (tried on 26.8), so an
   erasure interrupted that way is not completed: its request is left `failed`, with the reason
@@ -405,6 +437,8 @@ These are the interpretations, and they are assumptions:
     data, ranked, inet, array and case-insensitive orders, nulls last, every page size from 1
     to 3, and aggregates.
   - Audit permissions (`rsh_app` gets 42501, the owner is blocked by the trigger).
+  - The recording jobs as `rsh_app`: register twice, list, preview, expire with a shared
+    object and a late high alert (the object store is the double).
   - Concurrent updates: one winner, nine `Conflict`.
   - Audit tamper detection.
   - A read-only database and a missing table answer `Unavailable` through the port. A real
@@ -420,17 +454,20 @@ These are the interpretations, and they are assumptions:
     marker, and refuses under a legal hold or a governance retention.
   - Hash mismatch detected after tampering behind the store's back (single and multipart
     objects).
+  - A capture offered again is marked (single and multipart, plain and object-lock bucket);
+    marks are not listed as objects and go with their object.
   - Lifecycle applies and reads back (`retention_drift` reports a changed policy and is empty
     again once applied).
   - Wrong secret → `Forbidden`.
 
 Not verified: AWS S3 itself (SSE-KMS, object-lock compliance mode, lifecycle transitions),
 ClickHouse cold-volume moves (they need a storage policy). A replicated or sharded ClickHouse:
-`system.mutations` and `system.merges` are read on the server that answers only. The 100 ms
-between the two looks of `pending_deletes` was not tried against a task held back between being
-chosen and being listed. It rests on `number_of_free_entries_in_pool_to_execute_mutation` at
-its default, 20: with less than half the pool set aside, a mutation can be chosen while no
-thread is free to list it. An
+`system.processes`, `system.mutations` and `system.merges` are read on the server that answers
+only. A statement still on its way to the server is in none of them. The 100 ms between the two
+looks of `pending_deletes` was not tried against a task held back between being chosen and
+being listed. The pool condition of `delete_preconditions` comes from how ClickHouse 26.8 picks
+a mutation; by hand, a pool of 24 threads with the setting at 20 and all threads busy lost rows
+45 s after "none" in 4 of 5 rounds, and 24 did not in 5. The exact boundary was not measured. An
 `OPTIMIZE .. FINAL` typed by hand over several partitions while the rules are being removed
 might carry the old rules into the parts it has not reached yet: not tried.
 
@@ -457,7 +494,7 @@ might carry the old rules into the parts it has not reached yet: not tried.
 - `_session_daily` gives the session lists at scale, but the console reads the PostgreSQL
   `sessions` rows (one per session) for the detail and lists today; moving the lists is the
   API's change. A session spanning midnight has one row per day; the query merges them.
-- The generated init SQL in `deploy/dev/init/` was regenerated up to migration 0006, the
+- The generated init SQL in `deploy/dev/init/` was regenerated up to migration 0007, the
   roll-ups and the references table (`RSH_UPDATE_SQL=1 cargo test --test ddl_fresh`);
   regenerate it after any new migration.
 - Both keyed-document stores implement rsh-core's `ActorStateStore` revision methods

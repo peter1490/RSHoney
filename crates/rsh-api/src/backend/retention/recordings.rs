@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rsh_core::Timestamp;
@@ -181,12 +182,20 @@ impl StoreRetention {
         let jobs = self.jobs(policy);
         let mut walk = jobs.listing_walk();
         while !walk.done() {
-            if !self.keep(lease).await? {
+            if self.halting() || !self.keep(lease).await? {
                 break;
             }
-            if let Err(e) = jobs.list_recordings_step(&mut walk).await {
-                problems.push(format!("recordings not read: {e}"));
-                break;
+            // Deletes nothing, so it can be left at any point when the server stops.
+            match self
+                .unless_halted(jobs.list_recordings_step(&mut walk))
+                .await
+            {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    problems.push(format!("recordings not read: {e}"));
+                    break;
+                }
+                None => break,
             }
         }
         Ok(())
@@ -327,7 +336,13 @@ impl StoreRetention {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
-            let Some((lock, policy)) = self.step(settings, started_with).await? else {
+            if self.halting() {
+                return Ok(PassEnd::Stopped);
+            }
+            let Some(step) = self.unless_halted(self.step(settings, started_with)).await else {
+                return Ok(PassEnd::Stopped);
+            };
+            let Some((lock, policy)) = step? else {
                 return Ok(PassEnd::Changed);
             };
             // With the buckets of files: a file listed by the pipeline leaves the recording
@@ -467,12 +482,19 @@ impl StoreRetention {
             done: false,
         };
         for _ in 0..COUNT_PAGES {
-            if walk.done || self.halting_for_recordings() || !self.keep(lease).await? {
+            // A protection that waits, or a server that stops, ends the count of this pass:
+            // it goes on with the next.
+            let wanted = self.waiting.load(Ordering::SeqCst) > 0;
+            if walk.done || wanted || self.halting() || !self.keep(lease).await? {
                 break;
             }
-            if let Err(e) = jobs.count_unnamed_step(&mut walk).await {
-                problems.push(format!("stored objects not counted: {e}"));
-                break;
+            match self.unless_halted(jobs.count_unnamed_step(&mut walk)).await {
+                Some(Ok(())) => {}
+                Some(Err(e)) => {
+                    problems.push(format!("stored objects not counted: {e}"));
+                    break;
+                }
+                None => break,
             }
         }
         self.change_recordings_record(|r| {
@@ -493,11 +515,6 @@ impl StoreRetention {
         })
         .await?;
         Ok(())
-    }
-
-    /// A protection that waits ends the count of this pass; it goes on with the next.
-    fn halting_for_recordings(&self) -> bool {
-        self.waiting.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// What the console shows of the recordings.

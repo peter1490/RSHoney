@@ -6445,7 +6445,7 @@
         "description": "One capability.",
         "properties": {
           "configured": {
-            "description": "Whether an adapter stands behind it. A configured one can still miss a part (a sharing\npartner without a connector), which the operation then says.",
+            "description": "Whether an adapter stands behind it. A configured one can still miss a part (a sharing\npartner without a connector), which the operation then says. `fidelity_lab` and\n`lab_replay` are not configured until a lab worker is registered: nothing would take\ntheir jobs.",
             "type": "boolean"
           },
           "detail": {
@@ -6457,7 +6457,7 @@
             "type": "string"
           },
           "operations": {
-            "description": "The operations that answer `501 not_configured` without it.",
+            "description": "The operations that answer `501 not_configured` without it. Where only the lab worker\nis missing, what is recorded stays readable and is not listed.",
             "items": {
               "$ref": "#/components/schemas/DependentOperation"
             },
@@ -22336,6 +22336,25 @@
         },
         "type": "object"
       },
+      "NotCovered": {
+        "additionalProperties": false,
+        "description": "Data that retention does not act on.",
+        "properties": {
+          "reason": {
+            "description": "Why, and what that means.",
+            "type": "string"
+          },
+          "what": {
+            "description": "The kind of data.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "what",
+          "reason"
+        ],
+        "type": "object"
+      },
       "NoteId": {
         "description": "Note identifier: `not_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^not_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -25512,6 +25531,33 @@
         ],
         "type": "object"
       },
+      "RecordingsView": {
+        "additionalProperties": false,
+        "description": "What no period removes in the captures bucket.",
+        "properties": {
+          "unnamed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnnamedObjects"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored objects that no recording or record names, at the last whole count (counted at\nmost daily): recordings from before they were registered or whose last event was lost,\nand files the platform built. They are never deleted."
+          },
+          "unreadable": {
+            "description": "Recordings whose manifest cannot be read: what they name is kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unreadable"
+        ],
+        "type": "object"
+      },
       "ReferenceResponse": {
         "description": "A reference response, served as data.",
         "properties": {
@@ -26565,6 +26611,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "recordings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordingsView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the passes know of the session recordings in the captures bucket."
           }
         },
         "required": [
@@ -26580,6 +26637,13 @@
         "additionalProperties": false,
         "description": "What settings would delete.",
         "properties": {
+          "not_covered": {
+            "description": "What the periods do not reach: none of it is in `would_delete`.",
+            "items": {
+              "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
+          },
           "settings": {
             "$ref": "#/components/schemas/RetentionSettings",
             "description": "The settings counted: those in force, with the periods of the request."
@@ -26615,7 +26679,7 @@
             "type": "integer"
           },
           "captures_days": {
-            "description": "Packet captures of unflagged sessions, days.",
+            "description": "Session recordings, days: those of sessions that no case refers to, that nothing\nfollows or flags and that no alert above low severity names. Each stored file goes when\nno other recording, record or case names it.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -26739,6 +26803,13 @@
               }
             ],
             "description": "The last expiry pass of the stores, when one ran."
+          },
+          "not_covered": {
+            "description": "What the periods, legal holds and erasure do not reach. Absent when they reach all.",
+            "items": {
+              "$ref": "#/components/schemas/NotCovered"
+            },
+            "type": "array"
           },
           "revision": {
             "description": "Revision (0 until first changed).",
@@ -32768,6 +32839,34 @@
         },
         "required": [
           "reason"
+        ],
+        "type": "object"
+      },
+      "UnnamedObjects": {
+        "additionalProperties": false,
+        "description": "A count of the objects that nothing names.",
+        "properties": {
+          "bytes": {
+            "description": "Their size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "counted_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the count ended."
+          },
+          "objects": {
+            "description": "Objects.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "objects",
+          "bytes",
+          "counted_at"
         ],
         "type": "object"
       },
