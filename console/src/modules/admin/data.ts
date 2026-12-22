@@ -9,9 +9,11 @@ import {
   useApiMutation,
   useApiQuery,
   useExport,
+  mayHaveBeenDone,
   useInvalidateModules,
   useSecretMutation,
 } from '@/api';
+import { quoteValue } from '@/lib/query';
 import type {
   AdminChange,
   IntegrationSpec,
@@ -255,6 +257,36 @@ export function useDeleteIntegration() {
     ...m,
     run: (id: string, etag: string) => m.mutateAsync({ path: { id }, ifMatch: etag }),
   };
+}
+
+/** Sends the audit log to one destination again from its first record. */
+export function useResetAuditForwarding() {
+  const invalidate = useInvalidateModules();
+  const m = useApiMutation('resetAuditForwarding', {
+    // The reset may have been made although the answer was a failure: read the status again.
+    onError: (error) => {
+      if (mayHaveBeenDone(error)) void invalidate(['admin']);
+    },
+  });
+  return {
+    ...m,
+    run: (id: string, reason: string, acceptBreakAt: number | null) =>
+      m.mutateAsync({ path: { id }, body: { reason, accept_break_at: acceptBreakAt } }),
+  };
+}
+
+/** The audit records of the resets of one destination: who accepted a break, when and why. */
+export function useBreakRecords(id: string, enabled: boolean) {
+  return useApiQuery(
+    'listAuditRecords',
+    {
+      query: {
+        q: `action:"integrations.audit_forwarding.reset" AND object_id:${quoteValue(id)}`,
+        limit: 200,
+      },
+    },
+    { enabled },
+  );
 }
 
 // --- Retention and single sign-on ----------------------------------------------------------
