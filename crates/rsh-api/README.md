@@ -665,7 +665,8 @@ cluster descriptor (fixtures written from memory) in the proof.
   does not say why it is not enforced (add `not_enforced` to the contract when the console and
   CLI copies are regenerated). The events a shorter period deletes go with the next pass, which
   a change asks for at once. The rules lock is a lease of 600 s: a single step of a pass that
-  runs longer could overlap a change.
+  runs longer could overlap a change. An alert lists its first 64 sessions (the pipeline's
+  bound, `rsh-workers`): a case that refers to the alert keeps those, not the later ones.
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
