@@ -31,7 +31,8 @@ impl Drop for ControlPlane {
     }
 }
 
-async fn control_plane(document: Vec<u8>) -> ControlPlane {
+/// A TLS server for 127.0.0.1 and the PEM of the CA that signed it.
+pub(crate) fn server_tls() -> (tokio_rustls::TlsAcceptor, String) {
     let fail = |e: &dyn std::fmt::Display| -> ! { panic!("{e}") };
     let mut ca_params =
         rcgen::CertificateParams::new(Vec::<String>::new()).unwrap_or_else(|e| fail(&e));
@@ -59,7 +60,12 @@ async fn control_plane(document: Vec<u8>) -> ControlPlane {
             PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der())),
         )
         .unwrap_or_else(|e| fail(&e));
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+    (tokio_rustls::TlsAcceptor::from(Arc::new(server)), ca.pem())
+}
+
+async fn control_plane(document: Vec<u8>) -> ControlPlane {
+    let fail = |e: &dyn std::fmt::Display| -> ! { panic!("{e}") };
+    let (acceptor, ca_pem) = server_tls();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| fail(&e));
@@ -114,7 +120,7 @@ async fn control_plane(document: Vec<u8>) -> ControlPlane {
     });
     ControlPlane {
         port,
-        ca_pem: ca.pem(),
+        ca_pem,
         seen,
         task,
     }

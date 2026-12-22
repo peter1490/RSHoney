@@ -111,6 +111,8 @@ rsa = { version = "0.10.0", default-features = false, features = ["std", "encodi
 
 [dev-dependencies]
 proptest = { workspace = true }
+# The manual clock of the kill-switch timing test.
+tokio = { workspace = true, features = ["test-util"] }
 # The engines' reference-conversation runners, included in place by the replay tests.
 regex = { workspace = true }
 tempfile = { workspace = true }

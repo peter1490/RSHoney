@@ -237,7 +237,8 @@ fn register_actions(r: &mut Registrar) {
         .describe(
             "Each action needs its own permission: `replay_in_lab` deception.manage or \
                  cases.write; `draft_rule` detection.write; `open_case` cases.write; \
-                 `block_source` feeds.publish; `watch` data.read; `end_session` killswitch.trigger; \
+                 `block_source` feeds.publish; `watch` data.read; `end_session` killswitch.trigger \
+                 (it engages a session kill switch, whose id is the `command`); \
                  `hand_over_to_twin` deception.manage and an enabled twin policy on the decoy. \
                  `block_source` never blocks protected ranges, the platform's own addresses or \
                  allow-listed sources (`policy_violation`, the detail starts with the guard-rail \

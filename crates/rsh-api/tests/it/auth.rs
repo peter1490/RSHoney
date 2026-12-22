@@ -440,9 +440,10 @@ async fn node_credentials_reach_node_routes_only() {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     let r = h.get("/api/v1/auth/whoami", &node).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    // Authorised: nothing is published yet, so 404 (the fleet tests cover a real pull).
+    // Authorised: the kill list exists from the first start, empty (the fleet tests cover one
+    // with switches in it).
     let r = h.get("/api/v1/nodes/kill-switches", &node).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     h.contract().check("pullKillSwitches", &r);
     // A node token never stands in for a person: no API key, no grant, no rotation.
     for (method, path) in [
@@ -504,7 +505,7 @@ async fn node_credentials_reach_node_routes_only() {
     assert_eq!(r.json["node"]["name"], "farm-a");
     for t in [&node, &node2] {
         let r = h.get("/api/v1/nodes/kill-switches", t).await;
-        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     }
     // A credential rotates once.
     let list = h.get("/api/v1/node-credentials", &eng).await;
@@ -531,7 +532,7 @@ async fn node_credentials_reach_node_routes_only() {
     let r = h.get("/api/v1/nodes/kill-switches", &node).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED, "the old token expired");
     let r = h.get("/api/v1/nodes/kill-switches", &node2).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     // Revoked: refused.
     let r = h.get("/api/v1/node-credentials", &eng).await;
     let etag = etag_of(&r, &cred2);

@@ -399,7 +399,25 @@ async fn ending_and_handing_over_follow_the_session_and_the_twin_policy() {
             .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(r.json["status"], "queued");
-    assert!(r.json["command"].is_string());
+    // What ends it: a session switch in the signed list, which sensors and farm nodes apply.
+    let switch = r.json["command"].as_str().unwrap().to_owned();
+    let got =
+        w.h.get(&format!("/api/v1/kill-switches/{switch}"), &ana)
+            .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(got.json["scope"], "session");
+    assert_eq!(got.json["target"], sid.to_string());
+    assert_eq!(got.json["state"], "engaged");
+    let published =
+        w.h.app
+            .port::<dyn Repository<rsh_api::modules::fleet::model::Published>>()
+            .unwrap()
+            .get(rsh_api::modules::fleet::state::KILL_KEY)
+            .await
+            .unwrap()
+            .expect("no kill list published");
+    let list = &published.value.documents["all"].payload;
+    assert!(list.contains(&sid.to_string()), "{list}");
     let r =
         w.h.post(&act(sid, "end_session"), &ana, reason.clone())
             .await;

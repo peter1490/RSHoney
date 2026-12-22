@@ -14,7 +14,7 @@ from `rsh_base::Env`.
 | `event` | The event envelope (ECS names plus `rshoney.*`), typed per-dataset payloads, the flat projection |
 | `schema` | JSON Schema generation (`schemas/event.schema.json`) and field-path listing |
 | `persona` | Typed persona fact sheet, YAML loading with precise errors, dotted-path facts, consistency checker |
-| `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, ed25519 signing |
+| `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, the kill list, ed25519 signing |
 | `ports` | Object-safe async traits `EventSink`, `ObjectStore`, `ActorStateStore` (with optional revisions and compare-and-swap), `SecretBox`, plus in-memory doubles |
 | `ocsf` | OCSF exporter driven by the mapping table (`schemas/ocsf-mapping.yaml`, bundled as `data/ocsf-mapping.yaml`) |
 | `vocab` | `Severity` (docs/05 §6), `SourceClass` (docs/06 §4.4), `ResponseSource`, `Fidelity`, `AttackStage`, `ExposureClass` |
@@ -328,11 +328,27 @@ certificates or addresses, and honey accounts without a password or a service.
 
 ## Fleet
 
-`DesiredState {generation, issued_at, decoys, sensors, farm_nodes, twin_pools}` is what the admin
+`DesiredState {generation, issued_at, decoys, sensors, farm_nodes, twin_pools, internal_ranges}` is what the admin
 backend publishes and nodes apply. `validate(now)` reports duplicates, address conflicts,
 addresses not owned by the sensor, unknown sensor groups or twin pools, surface conflicts,
-exposure or controlled callbacks without the required approvals (docs/05 §7), expired callbacks,
-inert twin policies and inverted pool sizes.
+exposure, loosened egress (a fetch proxy or a fake internet) or controlled callbacks without the
+required approvals (docs/05 §7), expired callbacks, inert twin policies and inverted pool sizes.
+
+A decoy is internet-facing when its class says so or any of its addresses is public:
+`is_internal_address` takes private, loopback, link-local, unique-local and documentation
+ranges (and the organisation's `internal_ranges`, a field of the desired state) as internal and
+everything else, carrier-grade NAT included, as public. `validate` asks for two exposure
+approvers on that basis (`Decoy::is_internet_facing`).
+
+Two fields express kill switches in the desired state, and both are absent from the JSON when
+off: `twins_disabled` (no twins, the replica keeps serving) and `Sensor.killed` (the sensor loses
+its authorisation; `state: down` keeps meaning unreachable).
+
+The kill list (`fleet::kill`): `KillList {generation, issued_at, engaged: [{id, scope, target}]}`,
+document kind `rshoney.kill-switches.v1`, scopes `session`, `decoy`, `sensor`, `sensor_group`,
+`twin_farm` and `global`. It is complete (an unlisted switch is released), `engaged` is required,
+unknown fields are ignored, and a scope a node does not know reads as `unknown`: it stops
+everything instead of refusing the list. `issued_at` is what nodes age the list by.
 
 Signing: `SignedDocument {kind, key_id, payload, signature}`. The signed message is
 `"rshoney signed document\0" + kind + "\0" + payload`, so a signature for one document kind is

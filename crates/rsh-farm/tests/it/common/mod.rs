@@ -24,10 +24,11 @@ use rsh_core::{ExposureClass, Timestamp};
 use rsh_farm::NodeConfig;
 use rsh_farm::config::BundleLocation;
 use rsh_farm::frontend::{Endpoint, Frontend};
+use rsh_farm::kill_list::KillListSource;
 use rsh_farm::node::{Node, NodeHandle, NodeOptions};
 use rsh_farm::services::Service;
 use rsh_recorder::{MemorySink, ObjectSink, Sha256Digest};
-use rsh_twin::ContainmentProbe;
+use rsh_twin::{ContainmentProbe, TwinDriver};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -260,6 +261,7 @@ impl Fleet {
                 addresses,
                 tunnel_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
                 state: NodeState::Active,
+                killed: false,
             }],
             farm_nodes: vec![FarmNode {
                 name: NODE.into(),
@@ -269,6 +271,8 @@ impl Fleet {
                 labels: Default::default(),
             }],
             twin_pools: self.twin_pools.clone(),
+            twins_disabled: false,
+            internal_ranges: vec![],
         }
     }
 
@@ -348,6 +352,10 @@ pub struct FarmOpts {
     pub twin_pools: Vec<TwinPoolSpec>,
     /// Builds the decoys from the fleet (used when `decoys` is `None`).
     pub decoys_from: Option<DecoysFrom>,
+    /// Kill-list source, instead of the control plane's.
+    pub kill_source: Option<Arc<dyn KillListSource>>,
+    /// Twin driver, instead of the configured one.
+    pub twin_driver: Option<Arc<dyn TwinDriver>>,
 }
 
 impl Default for FarmOpts {
@@ -362,6 +370,8 @@ impl Default for FarmOpts {
             write_state: true,
             twin_pools: Vec::new(),
             decoys_from: None,
+            kill_source: None,
+            twin_driver: None,
         }
     }
 }
@@ -406,6 +416,8 @@ impl Farm {
         options.services = opts.services;
         options.twin_probes = opts.twin_probes;
         options.frontend = opts.frontend;
+        options.kill_source = opts.kill_source;
+        options.twin_driver = opts.twin_driver;
         let node = Node::start(config, options)
             .await
             .unwrap_or_else(|e| panic!("node start: {e}"));

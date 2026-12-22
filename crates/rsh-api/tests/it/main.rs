@@ -19,6 +19,7 @@ mod contract;
 mod detection;
 mod dev_key;
 mod fleet;
+mod fleet_kill;
 mod limits;
 mod matrix;
 mod mod_actors;
@@ -56,6 +57,8 @@ mod store {
     mod dev_key;
     #[path = "../fleet.rs"]
     mod fleet;
+    #[path = "../fleet_kill.rs"]
+    mod fleet_kill;
     #[path = "../limits.rs"]
     mod limits;
     #[path = "../matrix.rs"]

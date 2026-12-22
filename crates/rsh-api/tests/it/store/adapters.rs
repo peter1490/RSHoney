@@ -582,7 +582,7 @@ async fn secrets_never_rest_in_clear_text() {
     secrets.push(r.json["value"].as_str().unwrap().to_owned());
     // The node token works end to end against the adapters, on node routes only.
     let r = h.get("/api/v1/nodes/kill-switches", &node).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = h.get("/api/v1/decoys", &node).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     // Nothing at rest holds them: documents, typed rows, audit details.

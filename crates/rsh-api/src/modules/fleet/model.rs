@@ -151,6 +151,15 @@ impl Resource for Sensor {
         });
         &SET
     }
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if self.killed {
+            return Err(ApiError::invalid_field(
+                "killed",
+                "set by kill switches (POST /api/v1/kill-switches)",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl Resource for FarmNode {
@@ -418,13 +427,13 @@ api_enum! {
         Session => "session",
         /// One decoy (paused).
         Decoy => "decoy",
-        /// One sensor (marked down; its decoys stop answering).
+        /// One sensor (marked down and its authorisation withdrawn; its decoys stop answering).
         Sensor => "sensor",
-        /// Every decoy of a sensor group (paused).
+        /// Every decoy of a sensor group (paused) and its sensors (authorisation withdrawn).
         SensorGroup => "sensor_group",
-        /// The twin farm (farm nodes marked down).
+        /// The twin farm (no twins; the replicas go on).
         TwinFarm => "twin_farm",
-        /// Everything (every decoy paused, every farm node down).
+        /// Everything (every decoy paused, every farm node down, every sensor withdrawn).
         Global => "global",
     }
 }
@@ -469,6 +478,153 @@ pub struct KillSwitch {
     /// Approval that released it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_approval: Option<crate::ids::ApprovalId>,
+    /// The states engaging it changed, which releasing it puts back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<PriorState>,
+    /// The first signed kill list that carries the switch's current state; absent while no
+    /// published list does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_list_generation: Option<u64>,
+    /// Why the signed kill list could not be published at the last change. Nodes do not have
+    /// the change until a later publication (the next one, or the next node pull), which
+    /// clears this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
+    /// Why the desired state could not be published at the last change; cleared by the next
+    /// publication. The kill list does not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state_error: Option<String>,
+    /// Records that could not be changed (or, on release, put back). What is published
+    /// follows the switches, not the records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_changed: Vec<String>,
+    /// Said when the switch covers nothing that is deployed now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// Decoys that stay paused when the switch is released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_paused: Option<KeepPaused>,
+    /// Whether each node applies the switch's current state, from what nodes report. Filled
+    /// when the switch is served; not stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeApplication>,
+}
+
+/// Decoys a release leaves paused instead of putting back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeepPaused {
+    /// Every decoy the switch paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// These decoys (at most 10 000).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub decoys: std::collections::BTreeSet<String>,
+}
+
+impl KeepPaused {
+    /// Whether decoy `id` stays paused.
+    pub fn keeps(&self, id: &str) -> bool {
+        self.all || self.decoys.contains(id)
+    }
+
+    /// Both: what either keeps paused.
+    pub fn add(&mut self, other: &KeepPaused) {
+        self.all |= other.all;
+        self.decoys.extend(other.decoys.iter().cloned());
+    }
+}
+
+/// The state an object had before a kill switch changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PriorState {
+    /// `decoy:<id>`, `sensor:<id>` or `farm_node:<name>`.
+    pub object: String,
+    /// Lifecycle or node state it returns to.
+    pub state: String,
+}
+
+api_enum! {
+    /// Whether a node applies a kill switch's current state.
+    pub enum NodeApplicationStatus {
+        /// It reported a kill list that carries it.
+        Applied => "applied",
+        /// It polls, and has not reported such a list.
+        Pending => "pending",
+        /// Nothing was heard from it for 90 seconds, or ever; what it applied when last heard
+        /// is in `generation` and `reported_at`.
+        Silent => "silent",
+        /// It reports a list newer than the published one: the control plane was restored
+        /// from a backup or lost data. It keeps what it has and only adds; releases do not
+        /// reach it until the generation is moved past it (the runbook).
+        Ahead => "ahead",
+    }
+}
+
+/// One node's standing on a kill switch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeApplication {
+    /// `farm_node:<name>` or `sensor:<id>`.
+    pub node: String,
+    /// Standing.
+    pub status: NodeApplicationStatus,
+    /// Generation of the kill list it last reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// What it said of its list: `applied`, `stale`, `refused`, `unreachable`, `missing`, or
+    /// `unknown` for a word this control plane does not know (a newer node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_status: Option<String>,
+    /// When it last reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<Timestamp>,
+}
+
+/// What a node last said about its kill list (stored per node).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeKillReport {
+    /// `farm_node:<name>` or `sensor:<id>`.
+    pub node: String,
+    /// Generation applied.
+    pub generation: u64,
+    /// Its standing, as it spells it.
+    pub status: String,
+    /// When.
+    pub reported_at: Timestamp,
+    /// Generation of the last desired state telling this retired or deleted sensor to stop
+    /// that it fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_document: Option<u64>,
+}
+
+/// An object of the fleet that a publication left out because it does not validate, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOut {
+    /// `decoy:<id>`, `sensor:<id>`, `farm_node:<name>` or `twin_pool:<name>`.
+    pub object: String,
+    /// What was found (`address_conflict`, `callback_expired`…).
+    pub code: rsh_core::fleet::FleetIssueCode,
+    /// The finding.
+    pub message: String,
+}
+
+/// The organisation's own public ranges that count as internal (one record, changed only by
+/// two persons).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InternalRanges {
+    /// Ranges, as `address/prefix`.
+    pub ranges: Vec<String>,
+    /// Who asked for the last change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    /// Who approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    /// When it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<Timestamp>,
 }
 
 /// Filterable fields of kill switches.
@@ -513,8 +669,22 @@ pub struct Published {
     pub issued_by: String,
     /// Signing key.
     pub key_id: String,
-    /// Documents by audience: `farm` (complete state), `group:<sensor group>` (sensors).
+    /// Documents by audience: `farm` (complete state), `group:<sensor group>` (sensors),
+    /// `sensor:<id>` (a sensor that must stop).
     pub documents: BTreeMap<String, SignedDocument>,
+    /// When the documents were signed last, by the clock of the instance that did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at: Option<Timestamp>,
+    /// The `issued_at` in the documents, when they were signed again after `issued_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated_at: Option<Timestamp>,
+    /// What the desired state leaves out because it does not validate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    /// Kill list: the first generation that carried the stop of each retired or deleted
+    /// sensor, by sensor id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: BTreeMap<String, u64>,
 }
 
 /// Why signing failed.

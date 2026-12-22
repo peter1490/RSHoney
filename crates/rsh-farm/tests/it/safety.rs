@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 /// Whether a connection to `addr` gets no answer (refused, reset or closed).
-async fn no_answer(addr: SocketAddr) -> bool {
+pub(crate) async fn no_answer(addr: SocketAddr) -> bool {
     let Ok(mut s) = TcpStream::connect(addr).await else {
         return true;
     };
@@ -54,7 +54,7 @@ async fn until_answer(addr: SocketAddr) -> Vec<u8> {
 }
 
 /// Waits until the peer closes `s` (EOF or error).
-async fn closed(s: &mut TcpStream) -> bool {
+pub(crate) async fn closed(s: &mut TcpStream) -> bool {
     let mut buf = [0u8; 256];
     loop {
         match tokio::time::timeout(Duration::from_secs(5), s.read(&mut buf)).await {

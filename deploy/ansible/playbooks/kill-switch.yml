@@ -1,16 +1,23 @@
 ---
 # Infrastructure kill switches (docs/07; deploy/runbooks/kill-switches.md).
-# Independent of the application: they work even if rsh-farm, rsh-twin or the
-# control plane misbehave. Target: in force within 60 s.
+# Independent of the control plane and its database. Target: in force within 60 s.
 #
-#   kill_scope=decoy  kill_addresses=[...]  drop every packet to or from these
-#                                           decoy addresses on the farm nodes
-#   kill_scope=sensor kill_addresses=[...]  drop the tunnels of these sensors
-#                                           (their public addresses) at the hub
-#   kill_scope=zone   kill_zone=decoy-plane cut the decoy plane: farm hub and
-#                                           TUNs drop, twin bridges cut
-#   kill_scope=all                          both, on every farm and twin host
-#   kill_scope=clear                        lift every kill (after review)
+#   kill_scope=decoy  kill_decoys=[dcy_...]  one file per decoy in rsh-farm's decoy
+#                                            kill directory on the farm nodes. With
+#                                            kill_addresses=[...] also a drop rule, which
+#                                            only matches packets the host itself carries,
+#                                            never those inside a sensor tunnel.
+#   kill_scope=sensor kill_addresses=[...]   drop the tunnels of these sensors
+#                                            (their public addresses) at the hub
+#   kill_scope=zone                          cut the decoy plane: farm hub port dropped
+#                                            and rsh-farm's node kill file, twin bridges cut
+#   kill_scope=all                           the same, on every farm and twin host
+#   kill_scope=clear                         lift every kill (after review)
+#
+# Every measure is tried whatever the others did, the drop rules first; the run fails at the
+# end and says what was not done. Drop rules added by hand (the runbook's `nft add`) are
+# read from the live table and kept. A value that is not an address or a decoy id is left
+# out and named; the others are acted on.
 #
 # Sensors have no SSH: the hub drop silences them within seconds; powering
 # them off is the provider step in the runbook.
@@ -21,51 +28,284 @@
   strategy: free
   vars:
     kill_scope: ""
+    kill_decoys: []
     kill_addresses: []
     kill_zone: decoy-plane
     kill_file: /etc/nftables.d/10-rsh-kill.nft
+    kill_hub_port: "{{ farm_hub_port | default(51820) }}"
+    # What rsh-farm reads: safety.kill_file and safety.decoy_kill_dir of farm.yaml.
+    kill_node_file: "{{ farm_state_dir | default('/var/lib/rsh-farm') }}/KILL"
+    kill_decoy_dir: "{{ farm_state_dir | default('/var/lib/rsh-farm') }}/kill"
+    kill_farm_yaml_path: "{{ farm_config_dir | default('/etc/rsh/farm') }}/farm.yaml"
+    # A decoy id becomes a file name: nothing but the id form.
+    kill_decoy_form: "^dcy_[0-9a-hjkmnp-tv-z]{26}$"
+    kill_good_decoys: "{{ kill_decoys | select('match', kill_decoy_form) | list }}"
+    kill_good_addresses: "{{ kill_addresses | map('rsh_kill_address') | select | unique | list }}"
+    kill_bad: >-
+      {{ (kill_decoys | reject('match', kill_decoy_form) | map('string') | list)
+         + (kill_addresses | rsh_kill_refused) }}
   tasks:
     - name: Check the request
       ansible.builtin.assert:
         that:
           - kill_scope in ['decoy', 'sensor', 'zone', 'all', 'clear']
-          - kill_scope not in ['decoy', 'sensor'] or kill_addresses | length > 0
-          - kill_addresses | select('match', '^(0\.0\.0\.0|::)/0$') | list | length == 0
+          - kill_decoys is sequence and kill_decoys is not string
+          - kill_addresses is sequence and kill_addresses is not string
+        fail_msg: >-
+          Bad request: kill_scope is decoy (needs kill_decoys, a list of dcy_ ids), sensor
+          (needs kill_addresses), zone, all or clear.
         quiet: true
-      run_once: true
 
-    - name: Read the current kill state
-      ansible.builtin.slurp:
-        src: "{{ kill_file }}"
-      register: kill_current
-      failed_when: false
+    - name: Check there is something to act on
+      ansible.builtin.assert:
+        that:
+          - kill_scope != 'decoy' or kill_good_decoys | length > 0
+          - kill_scope != 'sensor' or kill_good_addresses | length > 0
+        fail_msg: >-
+          NOTHING WAS STOPPED. kill_scope={{ kill_scope }} has nothing usable to act on.
+          Refused: {{ kill_bad | join(', ') | default('none', true) }}
+        quiet: true
 
-    - name: Compute the new kill state
+    - name: Start the list of what did not work
       ansible.builtin.set_fact:
-        kill_state_addresses: >-
-          {{ [] if kill_scope == 'clear' else
-             (((kill_current.content | default('') | b64decode) | regex_findall('# kill-address (\S+)')) + kill_addresses) | unique }}
-        kill_state_plane: >-
-          {{ kill_scope in ['zone', 'all'] or
-             (kill_scope in ['decoy', 'sensor'] and ('# kill-plane on' in (kill_current.content | default('') | b64decode))) }}
+        kill_failures: []
 
-    - name: Write and load the kill table (one atomic nft transaction)
-      ansible.builtin.template:
-        src: "{{ playbook_dir }}/../roles/base/templates/rsh-kill.nft.j2"
-        dest: "{{ kill_file }}"
-        owner: root
-        group: root
-        mode: "0640"
-        validate: /usr/sbin/nft -c -f %s
-      register: kill_written
+    # First, because it needs nothing written on the host and cuts at once.
+    - name: Drop it on this host now
+      block:
+        - name: Read the live kill table
+          ansible.builtin.command: /usr/sbin/nft -j list table inet rsh_kill
+          register: kill_listing
+          changed_when: false
+          failed_when: false
+          check_mode: false
 
-    - name: Load it now
-      ansible.builtin.command:
-        cmd: /usr/sbin/nft -f {{ kill_file }}
-      changed_when: kill_written.changed
+        - name: Read the recorded kill state
+          ansible.builtin.slurp:
+            src: "{{ kill_file }}"
+          register: kill_current
+          failed_when: false
+
+        - name: Merge the live table, the record and the request
+          vars:
+            kill_live: >-
+              {{ kill_listing.stdout | rsh_kill_live(kill_hub_port) if kill_listing.rc == 0
+                 else {'addresses': [], 'hub_dropped': false,
+                       'complete': 'No such file or directory' in kill_listing.stderr} }}
+            kill_record: "{{ kill_current.content | default('') | b64decode }}"
+          ansible.builtin.set_fact:
+            # A table that cannot be read whole is only added to.
+            kill_replace: "{{ kill_scope == 'clear' or kill_live.complete }}"
+            kill_state_addresses: >-
+              {{ [] if kill_scope == 'clear' else
+                 ((kill_record | regex_findall('# kill-address (\S+)'))
+                  + kill_live.addresses + kill_good_addresses) | unique }}
+            kill_state_plane: >-
+              {{ kill_scope in ['zone', 'all'] or
+                 (kill_scope in ['decoy', 'sensor']
+                  and ('# kill-plane on' in kill_record or kill_live.hub_dropped)) }}
+
+        - name: Load the kill table (one atomic nft transaction)
+          ansible.builtin.command:
+            cmd: /usr/sbin/nft -f -
+            stdin: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/../roles/base/templates/rsh-kill.nft.j2') }}"
+          changed_when: false
+      rescue:
+        - name: Note that the drop rules are not loaded
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['drop rules NOT loaded: '
+                 ~ (ansible_failed_result.stderr | default(ansible_failed_result.msg, true))] }}
+
+    - name: Note a live table that was only added to
+      ansible.builtin.set_fact:
+        kill_failures: >-
+          {{ kill_failures + ['the live kill table could not be read whole: added to it, nothing replaced'] }}
+      when: not (kill_replace | default(true) | bool)
+
+    - name: Record the state, so that a reboot keeps it
+      block:
+        - name: Write the kill table file
+          vars:
+            kill_replace: true
+          ansible.builtin.template:
+            src: "{{ playbook_dir }}/../roles/base/templates/rsh-kill.nft.j2"
+            dest: "{{ kill_file }}"
+            owner: root
+            group: root
+            mode: "0640"
+            validate: /usr/sbin/nft -c -f %s
+          when: kill_state_addresses is defined
+      rescue:
+        - name: Note that the state is not recorded
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['NOT recorded in ' ~ kill_file ~ ', a reboot loses it: '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
+    # Empty files: they take no space, so a full disk does not keep them from being made.
+    # Owned by root and readable by all: rsh-farm reads them whatever its user is called.
+    - name: Stop these decoys in rsh-farm itself
+      when: "'farm' in group_names and kill_scope == 'decoy'"
+      block:
+        - name: Create the decoy kill directory
+          ansible.builtin.file:
+            path: "{{ kill_decoy_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0755"
+
+        - name: Make one kill file per decoy
+          ansible.builtin.file:
+            path: "{{ kill_decoy_dir }}/{{ item }}"
+            state: touch
+            owner: root
+            group: root
+            mode: "0644"
+            access_time: preserve
+            modification_time: preserve
+          loop: "{{ kill_good_decoys }}"
+      rescue:
+        - name: Note the decoys rsh-farm was not told about
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['decoy kill files NOT all made in ' ~ kill_decoy_dir ~ ': '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
+    - name: Stop the whole node in rsh-farm itself
+      when: "'farm' in group_names and kill_scope in ['zone', 'all']"
+      block:
+        - name: Make the node kill file
+          ansible.builtin.file:
+            path: "{{ kill_node_file }}"
+            state: touch
+            owner: root
+            group: root
+            mode: "0644"
+            access_time: preserve
+            modification_time: preserve
+      rescue:
+        - name: Note that the node kill file is missing
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['node kill file NOT made (' ~ kill_node_file ~ '): '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
+    - name: Lift the kill files of rsh-farm
+      when: "'farm' in group_names and kill_scope == 'clear'"
+      block:
+        - name: List the decoy kill files
+          ansible.builtin.find:
+            paths: "{{ kill_decoy_dir }}"
+            hidden: true
+          register: kill_decoy_files
+
+        - name: Remove them (the directory stays, rsh-farm watches it)
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: absent
+          loop: "{{ kill_decoy_files.files }}"
+          loop_control:
+            label: "{{ item.path }}"
+
+        - name: Remove the node kill file
+          ansible.builtin.file:
+            path: "{{ kill_node_file }}"
+            state: absent
+          register: kill_node_lifted
+
+        # A node kill closes the twin gate until an operator re-arms it: this is that step.
+        - name: Restart rsh-farm after a node kill
+          ansible.builtin.systemd_service:
+            name: rsh-farm
+            state: restarted
+          when: kill_node_lifted is changed
+          tags: [service]
+      rescue:
+        - name: Note that not everything was lifted
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['NOT all lifted: ' ~ (ansible_failed_result.msg | default('unknown error'))] }}
 
     - name: Contain the twins as well (agent stopped, bridges down)
       when: kill_scope in ['zone', 'all'] and 'twin_host' in group_names
-      ansible.builtin.systemd_service:
-        name: rsh-twin-contain.service
-        state: started
+      block:
+        - name: Start the containment unit
+          ansible.builtin.systemd_service:
+            name: rsh-twin-contain.service
+            state: started
+          tags: [service]
+      rescue:
+        - name: Note that the twins are not contained
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['twins NOT contained (rsh-twin-contain): '
+                 ~ (ansible_failed_result.msg | default('unknown error'))] }}
+
+    - name: Check that rsh-farm reads the kill files
+      when: "'farm' in group_names and kill_scope in ['decoy', 'zone', 'all']"
+      block:
+        - name: Read the farm configuration
+          ansible.builtin.slurp:
+            src: "{{ kill_farm_yaml_path }}"
+          register: kill_farm_yaml
+          failed_when: false
+
+        - name: Compare it with where the files are
+          vars:
+            kill_safety: >-
+              {{ (kill_farm_yaml.content | default('') | b64decode | from_yaml | default({}, true)).safety
+                 | default({}, true) }}
+          ansible.builtin.set_fact:
+            kill_read: >-
+              {{ kill_safety.decoy_kill_dir | default('') == kill_decoy_dir
+                 and kill_safety.kill_file | default('') == kill_node_file }}
+
+        - name: Say what rsh-farm would ignore
+          vars:
+            kill_hint: >-
+              rsh-farm does not read the kill files: {{ kill_farm_yaml_path }} needs
+              safety.decoy_kill_dir={{ kill_decoy_dir }} and safety.kill_file={{ kill_node_file }}.
+          ansible.builtin.debug:
+            # For zone and all the hub drop cuts the plane without the files.
+            msg: "Plane cut; but {{ kill_hint }}"
+          when: kill_scope != 'decoy' and not (kill_read | bool)
+
+        - name: Note a decoy that was not stopped
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['DECOY NOT STOPPED HERE. rsh-farm does not read the kill files: '
+                 ~ kill_farm_yaml_path ~ ' needs safety.decoy_kill_dir=' ~ kill_decoy_dir
+                 ~ ' and safety.kill_file=' ~ kill_node_file
+                 ~ '. Use the console kill switch, `systemctl stop rsh-farm`, or kill_scope=zone.'] }}
+          when: kill_scope == 'decoy' and not (kill_read | bool)
+      rescue:
+        - name: Note that the configuration could not be checked
+          ansible.builtin.set_fact:
+            kill_failures: >-
+              {{ kill_failures + ['could not check that rsh-farm reads the kill files ('
+                 ~ kill_farm_yaml_path ~ ')'] }}
+
+    - name: Say what did not work
+      ansible.builtin.fail:
+        msg: >-
+          {{ ['NOT EVERYTHING WAS DONE ON THIS HOST.'] + kill_failures
+             + ((kill_bad | length > 0)
+                | ternary(['refused, not an address or a decoy id: ' ~ kill_bad | join(', ')], [])) }}
+      when: kill_failures | length > 0 or kill_bad | length > 0
+
+# A wrong inventory (or -i) matches no farm node and would otherwise end well.
+- name: Check that the inventory has farm nodes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Require at least one host in the group farm
+      ansible.builtin.assert:
+        that: groups['farm'] | default([]) | length > 0
+        fail_msg: >-
+          NOTHING WAS STOPPED ON ANY FARM NODE: this inventory has no host in the group
+          `farm`. Check -i.
+        quiet: true

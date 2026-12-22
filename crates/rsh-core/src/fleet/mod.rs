@@ -3,15 +3,19 @@
 //! converging on it.
 //!
 //! [`DesiredState::validate`] checks references and safety rules (an internet-facing decoy
-//! needs two approvers, a controlled callback needs two approvers and an expiry, addresses are
-//! owned by a sensor of the decoy's group…). [`signing`] signs and verifies the serialised
-//! document with Ed25519.
+//! needs two approvers, loosened egress needs two approvers, a controlled callback needs an
+//! expiry, addresses are owned by a sensor of the decoy's group…). [`signing`] signs and
+//! verifies the serialised document with Ed25519. [`kill`] is the second signed document: the
+//! kill switches that are engaged, which nodes apply whatever the desired state says.
 
+pub mod kill;
 pub mod signing;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::ops::Not;
 
+use ipnet::IpNet;
 use rsh_base::Transport;
 use serde::{Deserialize, Serialize};
 
@@ -265,7 +269,54 @@ pub struct Decoy {
     pub labels: BTreeMap<String, String>,
 }
 
+/// Whether `address` can only be reached from inside: a private (RFC 1918), unique local
+/// (RFC 4193), loopback, link-local or documentation (RFC 5737, 3849, 9637) address, or one of
+/// `internal`, the organisation's own ranges. An IPv4-mapped address is the IPv4 address it
+/// names. Everything else counts as reachable from the Internet, shared address space (RFC
+/// 6598) included: who else is on it is not known.
+pub fn is_internal_address(address: IpAddr, internal: &[IpNet]) -> bool {
+    let address = match address {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(address, IpAddr::V4),
+        v4 => v4,
+    };
+    let special = match address {
+        IpAddr::V4(a) => {
+            a.is_private() || a.is_loopback() || a.is_link_local() || a.is_documentation()
+        }
+        IpAddr::V6(a) => {
+            a.is_loopback()
+                || a.is_unique_local()
+                || a.is_unicast_link_local()
+                || in_prefix(a, Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0), 32)
+                || in_prefix(a, Ipv6Addr::new(0x3fff, 0, 0, 0, 0, 0, 0, 0), 20)
+        }
+    };
+    special || internal.iter().any(|n| n.contains(&address))
+}
+
+/// Whether `a` starts with the first `bits` bits of `prefix`.
+fn in_prefix(a: Ipv6Addr, prefix: Ipv6Addr, bits: u32) -> bool {
+    let mask = u128::MAX
+        .checked_shl(128u32.saturating_sub(bits))
+        .unwrap_or(0);
+    u128::from(a) & mask == u128::from(prefix) & mask
+}
+
 impl Decoy {
+    /// The first address that can be reached from the Internet ([`is_internal_address`]).
+    pub fn public_address(&self, internal: &[IpNet]) -> Option<IpAddr> {
+        self.addresses
+            .iter()
+            .copied()
+            .find(|a| !is_internal_address(*a, internal))
+    }
+
+    /// Whether the decoy counts as Internet-facing: its class says so, or one of its
+    /// addresses is not internal, whatever the class says.
+    pub fn is_internet_facing(&self, internal: &[IpNet]) -> bool {
+        self.exposure.is_internet_facing() || self.public_address(internal).is_some()
+    }
+
     /// Distinct approvers for `scope`.
     pub fn approvers(&self, scope: ApprovalScope) -> BTreeSet<&str> {
         self.approvals
@@ -314,6 +365,10 @@ pub struct Sensor {
     pub tunnel_public_key: String,
     /// State.
     pub state: NodeState,
+    /// A kill switch covers it: it loses its authorisation and its live sessions end. This is
+    /// not `state`: a sensor that is merely unreachable is `down` and keeps both.
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub killed: bool,
 }
 
 /// A farm node.
@@ -408,6 +463,14 @@ pub struct DesiredState {
     /// Twin pools.
     #[serde(default)]
     pub twin_pools: Vec<TwinPoolSpec>,
+    /// The twin farm is switched off: no session gets a twin and running twins are frozen,
+    /// while the replica keeps serving (docs/07 §2.4).
+    #[serde(default, skip_serializing_if = "Not::not")]
+    pub twins_disabled: bool,
+    /// The organisation's own public ranges that count as internal
+    /// ([`is_internal_address`]). Changed only by two persons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub internal_ranges: Vec<IpNet>,
 }
 
 closed_enum! {
@@ -431,6 +494,8 @@ closed_enum! {
         ExposureNotApproved => "exposure_not_approved",
         /// A controlled callback lacks two distinct egress approvers.
         CallbackNotApproved => "callback_not_approved",
+        /// A fetch proxy or a fake internet lacks two distinct egress approvers.
+        EgressNotApproved => "egress_not_approved",
         /// A controlled callback is configured on an internal decoy.
         CallbackOnInternalDecoy => "callback_on_internal_decoy",
         /// A controlled callback has expired.
@@ -584,14 +649,34 @@ impl DesiredState {
                     }
                 }
             }
-            if d.exposure.is_internet_facing()
+            if d.is_internet_facing(&self.internal_ranges)
                 && d.lifecycle.is_exposed()
                 && d.approvers(ApprovalScope::Exposure).len() < 2
             {
+                let why = match d.public_address(&self.internal_ranges) {
+                    Some(a) if !d.exposure.is_internet_facing() => format!(
+                        "{a} is not in a private or internal range, so the decoy is \
+                         internet-facing whatever its class says: it needs two distinct \
+                         exposure approvers"
+                    ),
+                    _ => format!("{} decoy needs two distinct exposure approvers", d.exposure),
+                };
+                push(C::ExposureNotApproved, format!("{path}.approvals"), why);
+            }
+            let loosened = if d.egress.fetch_proxy.is_some() {
+                Some("fetch_proxy")
+            } else if d.egress.mode == EgressMode::FakeInternet {
+                Some("mode")
+            } else {
+                None
+            };
+            if let Some(field) = loosened
+                && d.approvers(ApprovalScope::Egress).len() < 2
+            {
                 push(
-                    C::ExposureNotApproved,
-                    format!("{path}.approvals"),
-                    format!("{} decoy needs two distinct exposure approvers", d.exposure),
+                    C::EgressNotApproved,
+                    format!("{path}.egress.{field}"),
+                    "egress other than deny-all needs two distinct egress approvers".into(),
                 );
             }
             if let Some(cb) = &d.egress.controlled_callback {

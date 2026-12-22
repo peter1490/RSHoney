@@ -27,23 +27,23 @@ use tokio::io::AsyncWriteExt;
 /// A datagram service whose replies repeat the payload `factor` times after `delay`, and
 /// whose timer returns what the test queued.
 #[derive(Default)]
-struct TickService {
+pub(crate) struct TickService {
     factor: usize,
     delay: Duration,
     instances: Mutex<HashMap<u16, Arc<TickInstance>>>,
     shutdowns: Arc<AtomicUsize>,
 }
 
-struct TickInstance {
+pub(crate) struct TickInstance {
     factor: usize,
     delay: Duration,
-    queued: Mutex<Vec<DatagramOut>>,
+    pub(crate) queued: Mutex<Vec<DatagramOut>>,
     ticks: AtomicUsize,
     shutdowns: Arc<AtomicUsize>,
 }
 
 impl TickService {
-    fn instance(&self, port: u16) -> Arc<TickInstance> {
+    pub(crate) fn instance(&self, port: u16) -> Arc<TickInstance> {
         self.instances
             .lock()
             .get(&port)
@@ -112,7 +112,7 @@ impl ServiceInstance for TickInstance {
     }
 }
 
-fn udp(port: u16) -> Surface {
+pub(crate) fn udp(port: u16) -> Surface {
     Surface {
         port,
         transport: Transport::Udp,
@@ -130,7 +130,7 @@ fn http(port: u16) -> Surface {
     }
 }
 
-fn peer(a: u8, b: u8, port: u16) -> SocketAddr {
+pub(crate) fn peer(a: u8, b: u8, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, a, b)), port)
 }
 

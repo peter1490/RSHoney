@@ -331,6 +331,7 @@ async fn rotation_moves_a_burned_decoy_through_a_signed_desired_state() {
     assert!(r.text().contains("unknown_world"), "{}", r.text());
 
     // Rotation: new addresses and persona, `rotating`, a new signed desired state.
+    let (before, _) = signed_state(&fx).await;
     let r = rotate(h, &dee, &dcy, good.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     check(h, "rotateDecoy", &r);
@@ -338,10 +339,15 @@ async fn rotation_moves_a_burned_decoy_through_a_signed_desired_state() {
     assert_eq!(r.json["decoy"]["spec"]["addresses"], json!([EU[1]]));
     assert_eq!(r.json["previous"]["addresses"], json!([EU[0]]));
     assert_eq!(r.json["previous"]["persona"], fx.personas[0].as_str());
-    assert_eq!(r.json["publication"]["generation"], 1, "{}", r.text());
+    assert_eq!(
+        r.json["publication"]["generation"],
+        before + 1,
+        "{}",
+        r.text()
+    );
     assert!(audited(h, "fleet.decoy.rotate", "user:dee"));
     let (generation, state) = signed_state(&fx).await;
-    assert_eq!(generation, 1);
+    assert_eq!(generation, before + 1);
     let d = decoy_in(&state, &dcy).unwrap();
     assert_eq!(d["addresses"], json!([EU[1]]));
     assert_eq!(d["persona"], fx.personas[1].as_str());
@@ -389,6 +395,7 @@ async fn rotation_moves_a_burned_decoy_through_a_signed_desired_state() {
     .await;
     assert_eq!(r.code(), "policy_violation", "{}", r.text());
     assert!(r.text().contains("as many addresses"), "{}", r.text());
+    let (before, _) = signed_state(&fx).await;
     let r = rotate(
         h,
         &dee,
@@ -403,7 +410,12 @@ async fn rotation_moves_a_burned_decoy_through_a_signed_desired_state() {
         r.text()
     );
     assert_eq!(r.json["decoy"]["spec"]["exposure"], "internal");
-    assert_eq!(r.json["publication"]["generation"], 2, "{}", r.text());
+    assert_eq!(
+        r.json["publication"]["generation"],
+        before + 1,
+        "{}",
+        r.text()
+    );
 }
 
 #[tokio::test]
@@ -421,6 +433,8 @@ async fn health_reports_burn_status_and_node_state() {
         .post("/api/v1/desired-state/publish", &dee, json!({}))
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // Every change to a deployed decoy published already; this is the latest.
+    let generation = r.json["generation"].as_u64().unwrap();
     let now = common::env_now(&h.env);
     let ago = |s: u64| -> rsh_core::Timestamp {
         rsh_core::Timestamp::from_unix_seconds(now.unix_seconds() - i64::try_from(s).unwrap())
@@ -461,7 +475,7 @@ async fn health_reports_burn_status_and_node_state() {
         &eu,
         NodeTelemetry {
             last_report_at: Some(ago(30)),
-            applied_generation: Some(1),
+            applied_generation: Some(generation),
             active_sessions: Some(3),
             error: None,
         },
@@ -470,7 +484,7 @@ async fn health_reports_burn_status_and_node_state() {
         &us,
         NodeTelemetry {
             last_report_at: Some(ago(30)),
-            applied_generation: Some(0),
+            applied_generation: Some(generation - 1),
             ..NodeTelemetry::default()
         },
     );
@@ -495,7 +509,7 @@ async fn health_reports_burn_status_and_node_state() {
     assert_eq!(r.json["decoys"][0]["id"], tagged.as_str(), "worst first");
     assert_eq!(r.json["totals"]["burned"], 1);
     assert_eq!(r.json["totals"]["exposed"], 4);
-    assert_eq!(r.json["published_generation"], 1);
+    assert_eq!(r.json["published_generation"], generation);
     let node = |id: &str| {
         r.json["nodes"]
             .as_array()

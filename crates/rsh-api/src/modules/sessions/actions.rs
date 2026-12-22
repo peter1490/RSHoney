@@ -11,7 +11,7 @@
 //! | `open_case` | `cases.write` | [`CaseOpener`] (cases) |
 //! | `block_source` | `feeds.publish` | guard rails, then [`BlockingFeed`] (`rsh-publish`) |
 //! | `watch` | `data.read` | a pin of the live module |
-//! | `end_session` | `killswitch.trigger` | [`SessionControl`] (farm and sensor control) |
+//! | `end_session` | `killswitch.trigger` | a session kill switch (the signed kill list), and [`SessionControl`] when configured |
 //! | `hand_over_to_twin` | `deception.manage` + the decoy's approved twin policy | [`SessionControl`] (`rsh-twin`) |
 //!
 //! Blocking goes through guard rails that the caller cannot override: built-in protected
@@ -46,6 +46,8 @@ use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
 use crate::macros::api_enum;
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
+use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
+use crate::modules::fleet::state::{self, EngageKillSwitch};
 use crate::modules::live::pins::{Pin, PinTargetKind, create_pin};
 use crate::modules::shared::Stored;
 use crate::modules::sharing::model::{AllowEntry, AllowKind};
@@ -121,7 +123,8 @@ pub struct SessionActionResult {
     /// `watch`: the pin (see `getPin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinId>,
-    /// `end_session`, `hand_over_to_twin`: the control command reference.
+    /// `end_session`: the session kill switch (`getKillSwitch` shows which nodes applied it);
+    /// `hand_over_to_twin`: the control command reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
@@ -1155,6 +1158,8 @@ async fn control(
         }
         cmd.twin_pool = policy.pool.clone();
         cmd.max_session_seconds = Some(policy.max_session_seconds);
+    } else {
+        return end_session(ctx, cmd).await;
     }
     ctx.audit(audit_for(
         action,
@@ -1163,12 +1168,7 @@ async fn control(
     ))
     .await?;
     let port = ctx.port::<dyn SessionControl>()?;
-    let outcome = if action == SessionAction::EndSession {
-        port.end(cmd).await
-    } else {
-        port.hand_over(cmd).await
-    }
-    .map_err(port_down)?;
+    let outcome = port.hand_over(cmd).await.map_err(port_down)?;
     match outcome {
         ControlOutcome::Sent(reference) => {
             let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
@@ -1178,6 +1178,58 @@ async fn control(
         ControlOutcome::NotLive => Err(ApiError::new(ErrorCode::Conflict)
             .detail("the session is not running (ended or already handed over)")),
     }
+}
+
+/// `end_session`. What ends a running session is a session kill switch: the signed kill list
+/// carries it to the sensors and farm nodes, which close the session within one poll. A
+/// configured control channel is told as well, which can only be sooner.
+async fn end_session(ctx: &Ctx, cmd: ControlCommand) -> Result<SessionActionResult, ApiError> {
+    let action = SessionAction::EndSession;
+    let id = cmd.session;
+    let target = id.to_string();
+    let switches = ctx.port::<dyn Repository<KillSwitch>>()?;
+    let ending = switches
+        .scan(MAX_GUARD_SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, k)| k.value)
+        .find(|k| {
+            k.state == KillSwitchState::Engaged
+                && k.scope == KillSwitchScope::Session
+                && k.target.as_deref() == Some(target.as_str())
+        });
+    if let Some(k) = ending {
+        return Err(ApiError::new(ErrorCode::Conflict).detail(format!(
+            "the session is already being ended (kill switch {})",
+            k.id
+        )));
+    }
+    ctx.audit(audit_for(action, id, json!({ "decoy": cmd.decoy_id })))
+        .await?;
+    let switch = state::engage(
+        ctx,
+        EngageKillSwitch {
+            scope: KillSwitchScope::Session,
+            target: Some(target),
+            reason: cmd.reason.clone(),
+        },
+    )
+    .await?;
+    if let Ok(port) = ctx.port::<dyn SessionControl>()
+        && let Err(e) = port.end(cmd).await
+    {
+        tracing::warn!(error = %e, "session control channel did not take the command");
+    }
+    if let Some(e) = &switch.publication_error {
+        // Not `queued`: no node has been told.
+        return Err(ApiError::unavailable().detail(format!(
+            "kill switch {} is recorded, but the kill list could not be published: {e}",
+            switch.id
+        )));
+    }
+    let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
+    out.command = Some(switch.id.to_string());
+    Ok(out)
 }
 
 #[cfg(test)]
