@@ -2,19 +2,20 @@
 //! the fleet stores and a telemetry snapshot (port [`FleetTelemetry`], fed by the metrics
 //! pipeline, the burn monitor and node reports), judged by thresholds from [`HealthPolicy`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::Json;
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
-use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, NodeState, Sensor};
+use rsh_core::fleet::catalogue::{NodeCatalogue, NodeReport};
+use rsh_core::fleet::{Decoy, DesiredState, FarmNode, LifecycleState, NodeState, Sensor};
 use rsh_core::vocab::ExposureClass;
 use rsh_core::{DecoyId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::delivery::{self, NodeContent};
-use super::model::{DEVELOPMENT_RELEASES_LABEL, Published};
+use super::model::{DEVELOPMENT_RELEASES_LABEL, ProfileVersion, Published};
 use super::state;
 use crate::app::Ctx;
 use crate::error::ApiError;
@@ -234,6 +235,9 @@ pub struct NodeHealth {
     /// Farm nodes: the releases the node says it runs, and what it could not get.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<NodeContent>,
+    /// How old that report is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_age_seconds: Option<u64>,
 }
 
 /// Counts.
@@ -396,27 +400,110 @@ pub fn node_status(
     (NodeHealthStatus::Ok, Vec::new())
 }
 
-/// A node that says it could not build a decoy as published is behind.
+/// Most reasons of one kind about a node's content.
+const MAX_CONTENT_REASONS: usize = 5;
+/// Nodes send an unchanged report every ten minutes: one twice that old says nothing about now.
+const CONTENT_STALE_SECONDS: u64 = 20 * 60;
+
+/// What `report` says that differs from what farm node `node` was published.
+async fn differences(
+    ctx: &Ctx,
+    published: Option<&Published>,
+    node: &str,
+    report: &NodeReport,
+) -> Result<Vec<String>, ApiError> {
+    let Some(published) = published else {
+        return Ok(Vec::new());
+    };
+    let catalogue: Option<NodeCatalogue> = published
+        .catalogues
+        .get(node)
+        .and_then(|d| serde_json::from_str(&d.payload).ok());
+    let versions = repo_of::<ProfileVersion>(ctx)?;
+    let mut out = Vec::new();
+    for r in &report.releases {
+        if out.len() >= MAX_CONTENT_REASONS {
+            break;
+        }
+        // The release the catalogue names, else the registered one the node has a file of.
+        let named = catalogue
+            .as_ref()
+            .and_then(|c| c.releases.iter().find(|e| e.profile == r.profile))
+            .map(|e| e.manifest.sha256);
+        let expected = match named {
+            Some(sha) => Some(sha),
+            None => versions
+                .get(&r.profile.to_string())
+                .await?
+                .map(|v| v.value.spec.bundle_sha256),
+        };
+        match expected {
+            Some(sha) if sha == r.bundle_sha256 => {}
+            Some(_) => out.push(format!(
+                "runs another bundle of {} than the published one",
+                r.profile
+            )),
+            None => out.push(format!("runs {}, which is not registered", r.profile)),
+        }
+    }
+    let given: Option<BTreeSet<DecoyId>> = published
+        .documents
+        .get(&state::farm_audience(node))
+        .and_then(|d| serde_json::from_str::<DesiredState>(&d.payload).ok())
+        .map(|s| s.decoys.iter().map(|d| d.id).collect());
+    if let Some(given) = given {
+        let unknown: BTreeSet<DecoyId> = report
+            .releases
+            .iter()
+            .flat_map(|r| r.decoys.iter().copied())
+            .chain(report.failed.iter().map(|f| f.decoy))
+            .filter(|d| !given.contains(d))
+            .collect();
+        if !unknown.is_empty() {
+            out.push(format!("names {} decoys it was not given", unknown.len()));
+        }
+    }
+    Ok(out)
+}
+
+/// A node that says it lacks content or could not build a decoy, that reports something else
+/// than it was published, or whose report is old, is behind.
 fn with_content(
     status: NodeHealthStatus,
     mut reasons: Vec<String>,
-    content: Option<&NodeContent>,
+    report: Option<&NodeReport>,
+    age: Option<u64>,
+    differences: Vec<String>,
 ) -> (NodeHealthStatus, Vec<String>) {
-    let Some(report) = content.map(|c| &c.report) else {
+    let Some(report) = report else {
         return (status, reasons);
     };
-    if !report.problems.is_empty() {
+    let before = reasons.len();
+    for p in report.problems.iter().take(MAX_CONTENT_REASONS) {
+        reasons.push(format!(
+            "{} {}: {}",
+            p.kind.as_str(),
+            crate::error::clip(&p.name, 100),
+            p.code.as_str()
+        ));
+    }
+    if report.problems.len() > MAX_CONTENT_REASONS {
         reasons.push(format!("{} content problems", report.problems.len()));
     }
-    if report.failed.is_empty() {
-        return (status, reasons);
+    if !report.failed.is_empty() {
+        reasons.push(format!(
+            "{} decoys not built as published",
+            report.failed.len()
+        ));
     }
-    reasons.push(format!(
-        "{} decoys not built as published",
-        report.failed.len()
-    ));
+    reasons.extend(differences);
+    if let Some(age) = age.filter(|a| *a >= CONTENT_STALE_SECONDS) {
+        reasons.push(format!("content report is {} minutes old", age / 60));
+    }
     let status = match status {
-        NodeHealthStatus::Ok | NodeHealthStatus::Unknown => NodeHealthStatus::Lagging,
+        NodeHealthStatus::Ok | NodeHealthStatus::Unknown if reasons.len() > before => {
+            NodeHealthStatus::Lagging
+        }
         other => other,
     };
     (status, reasons)
@@ -447,11 +534,12 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
     let now = ctx.now();
     let policy = ctx.port::<HealthPolicy>()?.as_ref().clone();
     let snap = ctx.port::<dyn FleetTelemetry>()?.snapshot().await?;
-    let published = ctx
+    let publication = ctx
         .port::<dyn Repository<Published>>()?
         .get(state::DESIRED_KEY)
         .await?
-        .map(|p| p.value.generation);
+        .map(|p| p.value);
+    let published = publication.as_ref().map(|p| p.generation);
     let mut totals = HealthTotals::default();
     let mut decoys = Vec::new();
     for (_, v) in repo_of::<Decoy>(&ctx)?.scan(SCAN).await? {
@@ -501,6 +589,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             reasons,
             telemetry: t.cloned(),
             content: None,
+            content_age_seconds: None,
         });
     }
     let mut reported = delivery::reports(&ctx).await?;
@@ -512,7 +601,16 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         let t = snap.nodes.get(&n.name);
         let (status, reasons) = node_status(n.state, t, published, &policy, now);
         let content = reported.remove(&n.name);
-        let (status, mut reasons) = with_content(status, reasons, content.as_ref());
+        let age = content.as_ref().map(|c| {
+            let age = now.unix_seconds().saturating_sub(c.reported_at.unix_seconds());
+            u64::try_from(age).unwrap_or(0)
+        });
+        let report = content.as_ref().map(|c| &c.report);
+        let other = match report {
+            Some(report) => differences(&ctx, publication.as_ref(), &n.name, report).await?,
+            None => Vec::new(),
+        };
+        let (status, mut reasons) = with_content(status, reasons, report, age, other);
         // An operator's choice that lifts a protection stays in view.
         if let Some(why) = n.labels.get(DEVELOPMENT_RELEASES_LABEL) {
             reasons.push(format!(
@@ -530,6 +628,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             reasons,
             telemetry: t.cloned(),
             content,
+            content_age_seconds: age,
         });
     }
     totals.nodes = u64::try_from(nodes.len()).unwrap_or(u64::MAX);

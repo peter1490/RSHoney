@@ -1481,3 +1481,68 @@ async fn a_promoted_or_withdrawn_version_reaches_the_nodes_at_their_next_pull() 
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(releases_after_a_pull(&fx).await, 0);
 }
+
+async fn farm_health(fx: &Fx) -> Value {
+    let r = fx.h.get("/api/v1/fleet/health", &fx.dee).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    fx.h.contract().check("getFleetHealth", &r);
+    r.json["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .find(|n| n["id"] == "farm-1")
+        .expect("farm-1")
+        .clone()
+}
+
+#[tokio::test]
+async fn health_compares_a_node_report_with_what_the_node_was_published() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    let decoy = deploy(&fx).await;
+    let release = |sha: &str, decoys: Value| {
+        json!([{"profile": PROFILE, "bundle_sha256": sha, "source": "delivered",
+                "decoys": decoys}])
+    };
+    let published = manifest_sha(&fx.files);
+    let other = Sha256Digest::of(b"another bundle").to_hex();
+    let stranger = "dcy_01h455vb4pex5vsknk084sn02q";
+    let send = |releases: Value, problems: Value| {
+        let fx = &fx;
+        async move {
+            let report = json!({"releases": releases, "problems": problems, "failed": []});
+            let r = fx.h.post("/api/v1/nodes/report", &fx.node, report).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            farm_health(fx).await
+        }
+    };
+    let reasons = |row: &Value| row["reasons"].to_string();
+
+    // What it was published: nothing to say beyond the missing telemetry.
+    let row = send(release(&published, json!([decoy])), json!([])).await;
+    assert_eq!(row["status"], "unknown", "{row}");
+    assert_eq!(row["content_age_seconds"], 0, "{row}");
+
+    let row = send(release(&other, json!([decoy])), json!([])).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert!(reasons(&row).contains("another bundle of"), "{row}");
+
+    let row = send(release(&published, json!([decoy, stranger])), json!([])).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert!(reasons(&row).contains("1 decoys it was not given"), "{row}");
+
+    // A refused release alone, with nothing failed, is enough.
+    let problem = json!([{"kind": "release", "name": PROFILE, "code": "bad_signature"}]);
+    let row = send(release(&published, json!([decoy])), problem).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert!(reasons(&row).contains("bad_signature"), "{row}");
+
+    // An old report is shown as old.
+    let row = send(release(&published, json!([decoy])), json!([])).await;
+    assert_eq!(row["status"], "unknown", "{row}");
+    fx.h.env.advance(Duration::from_secs(25 * 60));
+    let row = farm_health(&fx).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert_eq!(row["content_age_seconds"], 25 * 60, "{row}");
+    assert!(reasons(&row).contains("25 minutes old"), "{row}");
+}

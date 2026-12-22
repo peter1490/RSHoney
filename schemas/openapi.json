@@ -20196,6 +20196,15 @@
             ],
             "description": "Farm nodes: the releases the node says it runs, and what it could not get."
           },
+          "content_age_seconds": {
+            "description": "How old that report is.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "group": {
             "description": "Sensor group (sensors).",
             "type": [

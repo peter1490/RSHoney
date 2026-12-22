@@ -31,7 +31,7 @@ publishes too.
 |---|---|---|---|
 | `pullNodeCatalogue` | `GET /api/v1/nodes/catalogue` | farm node token | The node's signed catalogue of the last publication (`rshoney.node-catalogue.v1`); `404` when none. |
 | `pullNodeObject` | `GET /api/v1/nodes/objects/{sha256}` | farm node token | One object the node's published catalogue names, or a file of one of its releases, as published: a persona replaced since is served as it was, until another publication. `no-store`. |
-| `reportNodeContent` | `POST /api/v1/nodes/report` | farm node token | Which release each decoy runs, what could not be taken, which decoys are not built. `204`. Audited `nodes.content.report`. Shown as `content` in `getFleetHealth`; problems make the node `lagging`. |
+| `reportNodeContent` | `POST /api/v1/nodes/report` | farm node token | Which release each decoy runs, what could not be taken, which decoys are not built. `204`. Audited `nodes.content.report`. Shown as `content` in `getFleetHealth`, with its age; see below. |
 | `uploadProfileBundle` | `PUT /api/v1/profile-versions/{id}/bundle` | `deception.manage` | Body `{files: {path: base64}}`. The manifest must be the registered `bundle_sha256`; the bundle is loaded as a node loads it, and must be the version it is uploaded to. Limits: 32 MiB body, 24 MiB of files, 16 MiB a file, 2000 files. Files go to the profiles bucket. |
 
 - A publication signs, for each registered farm node, its desired state (`farm:<node>`) and
@@ -55,6 +55,10 @@ publishes too.
   `403`. A node still running then keeps what it holds, gets no later kill switch, and stops
   everything once its last list is `dark_after_ms` old (a day): set it `down` and let it stop
   before removing it.
+- `getFleetHealth` compares a node's report with what that node was published. It is
+  `lagging`, with the reason, when it lacks content, did not build a decoy, runs another
+  bundle than the published (or registered) one, names a decoy it was not given, or its
+  report is 20 minutes old (nodes send an unchanged one every 10).
 - A catalogue names releases of `canary` and `fleet` versions: an upload alone reaches no
   node. A `development` version goes only to a farm node whose label
   `rsh.development-releases` gives the reason (1 to 500 characters, audited with the node,
