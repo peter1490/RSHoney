@@ -1240,6 +1240,14 @@ impl ShellEngine {
         if let Some(n) = reading {
             self.pop_fd_input(n, depth);
         }
+        // A line longer than a variable holds: the command line ends rather than go on
+        // with a part of it.
+        if chars.iter().map(|c| c.0.len_utf8()).sum::<usize>()
+            > self.ctx.limits.max_variable_bytes.max(4096)
+        {
+            self.ctx.meter.overrun();
+            return Outcome::status(self.status);
+        }
         o.status = i32::from(!complete);
         let whole = |c: &[(char, bool)]| c.iter().map(|c| c.0).collect::<String>();
         if vars.is_empty() && array.is_none() {

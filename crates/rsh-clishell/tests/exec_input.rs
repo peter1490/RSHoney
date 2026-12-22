@@ -610,6 +610,33 @@ async fn a_file_past_the_file_limit_fails_like_a_full_disk() {
 
 /// A count or a checksum of the client's bytes is of all of them, whatever their number;
 /// where that cannot be, the command ends as killed. A wrong result is never printed.
+/// A word, a substitution or a line longer than a variable holds ends the command line: no
+/// command runs on its first part.
+#[tokio::test]
+async fn what_does_not_fit_a_word_is_not_used_in_part() {
+    let max = Limits::default().max_variable_bytes;
+    let data = vec![b'a'; max + 1];
+    let long = "b".repeat(max + 1);
+    for command in [
+        "echo \"$(cat)\" > /tmp/out".to_owned(),
+        "x=$(cat); echo ${#x} > /tmp/out".to_owned(),
+        "for w in $(cat); do echo $w > /tmp/out; done".to_owned(),
+        "read x; echo $x > /tmp/out".to_owned(),
+        format!("echo {long} > /tmp/out"),
+    ] {
+        let mut s = session();
+        let r = run_in(&mut s, &command, &[&data]).await;
+        let short = &command[..command.len().min(40)];
+        assert_eq!(r.result.exit_status, 137, "{short}: {}", r.err());
+        assert_eq!(file_of_any_size(s, "/tmp/out"), None, "{short}");
+    }
+    // What just fits is all there.
+    let r = run("x=$(cat); echo ${#x}", &[&data[..max]]).await;
+    assert_eq!(r.out().trim(), max.to_string(), "{}", r.err());
+    let r = run("read x; echo ${#x}", &[&data[..max]]).await;
+    assert_eq!(r.out().trim(), max.to_string(), "{}", r.err());
+}
+
 #[tokio::test]
 async fn counts_and_checksums_are_of_everything_or_not_given() {
     let limit = Limits::default().max_file_bytes;
@@ -700,18 +727,22 @@ async fn a_continued_line_is_joined_however_the_script_arrives() {
 async fn a_long_here_document_is_run_whole() {
     let line = "echo not-a-command >> /tmp/no; AAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n";
     let body = line.repeat(120_000 / line.len());
-    let script = format!("cat > /tmp/payload <<'EOF'\n{body}EOF\necho done\n");
-    for shell in ["sh", "bash"] {
-        let mut s = session();
-        let parts: Vec<&[u8]> = script.as_bytes().chunks(32 * 1024).collect();
-        let r = run_in(&mut s, shell, &parts).await;
-        assert_eq!(r.out(), "done\n", "{shell}: {}", r.err());
-        assert_eq!(r.result.exit_status, 0, "{shell}");
-        assert_eq!(
-            file_of_any_size(s, "/tmp/payload").map(|f| f.len()),
-            Some(body.len()),
-            "{shell}"
-        );
+    // Also longer than a variable may be: a here-document is data, bounded as a file.
+    let longer = line.repeat(3 * Limits::default().max_variable_bytes / line.len());
+    for (quoted, body) in [("'EOF'", &body), ("'EOF'", &longer), ("EOF", &longer)] {
+        let script = format!("cat > /tmp/payload <<{quoted}\n{body}EOF\necho done\n");
+        for shell in ["sh", "bash"] {
+            let mut s = session();
+            let parts: Vec<&[u8]> = script.as_bytes().chunks(32 * 1024).collect();
+            let r = run_in(&mut s, shell, &parts).await;
+            assert_eq!(r.out(), "done\n", "{shell}: {}", r.err());
+            assert_eq!(r.result.exit_status, 0, "{shell}");
+            assert_eq!(
+                file_of_any_size(s, "/tmp/payload").map(|f| f.len()),
+                Some(body.len()),
+                "{shell}"
+            );
+        }
     }
     // Longer than what can be held: the shell is killed and runs none of it.
     let limits = Limits {

@@ -1698,7 +1698,7 @@ impl ShellEngine {
             match rd.op {
                 RedirOp::HereDoc { .. } => {
                     let data = match &rd.body {
-                        Some(w) => self.expand_flat(w, out, io).await,
+                        Some(w) => self.expand_data(w, out, io).await,
                         None => Vec::new(),
                     };
                     if rd.fd == 0 {
@@ -1711,7 +1711,7 @@ impl ShellEngine {
                 }
                 RedirOp::HereString => {
                     let mut data = match &rd.target {
-                        Some(w) => self.expand_flat(w, out, io).await,
+                        Some(w) => self.expand_data(w, out, io).await,
                         None => Vec::new(),
                     };
                     data.push(b'\n');
