@@ -539,7 +539,10 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
   the operation's name (`createDisclosure`, `createFeed`, `checkCredentialValidity`…), the module's
   own object its named action (`sharing.disclosure.request`, `sharing.feed.request_external`,
   `credentials.validity_check.request`, `profiles.version.override_request`), both naming the
-  approval.
+  approval. On a route that lets any of several permissions in (the approval routes, the
+  kill switch), the records of a two-person step name the permission, mode and grant that
+  `Approvals::authorise` accepted, not those of the first permission the caller holds. A
+  refusal names no mode when it is about another permission than the route's decision.
 - **Profiles.** A version is registered in `development`; `canary` and `fleet` are reached
   only through `promoteProfileVersion` (fidelity gate, two-person override); replacement
   changes the channel only to `withdrawn`.

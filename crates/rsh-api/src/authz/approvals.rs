@@ -293,7 +293,9 @@ impl Approvals {
         } else {
             ctx.require(p).await?
         };
-        Self::accepts(decision, p)
+        let decision = Self::accepts(decision, p)?;
+        ctx.record_under(&decision);
+        Ok(decision)
     }
 
     /// Whether `decision` lets a person take part in a change needing `permission`.
@@ -443,6 +445,15 @@ impl Approvals {
         }
         let mut next = req.clone();
         next.status = ApprovalStatus::Cancelled;
+        // Withdrawing one's own request asks for nothing more; the record still names the
+        // permission the request was about, if the requester holds it.
+        let held = ctx
+            .state
+            .authz()
+            .decide_permission(ctx.principal(), req.kind.permission(), ctx.now())
+            .await
+            .unwrap_or(Decision::Authenticated);
+        ctx.record_under(&held);
         ctx.audit_write(
             AuditEvent::object("approval", id)
                 .before(req)

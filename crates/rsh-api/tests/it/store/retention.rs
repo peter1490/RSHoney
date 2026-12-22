@@ -647,6 +647,59 @@ async fn a_legal_hold_is_set_by_one_administrator_and_lifted_by_two() {
     }
 }
 
+#[tokio::test]
+async fn an_approval_route_records_the_permission_of_the_change_not_the_first_one_held() {
+    let w = world().await;
+    let case = case_with(&w, &[]).await;
+    let ada = w.h.token("ada", &["admin"]);
+    let bob = w.h.token("bob", &["admin"]);
+    let hold = format!("/api/v1/cases/{case}/legal-hold");
+    let r = w.h.post(&hold, &ada, json!({"reason": "complaint"})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r =
+        w.h.post(
+            "/api/v1/admin/changes",
+            &ada,
+            json!({"change": {"kind": "legal_hold_release", "case_id": case},
+                   "reason": "the ruling is final"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // Decided and executed on the routes any deciding permission opens: an admin's first is
+    // `decoys.expose`, held with a second approver.
+    let approval = format!("/api/v1/approvals/{}", r.json["id"].as_str().unwrap());
+    let r = w.h.get(&approval, &bob).await;
+    let r =
+        w.h.call_with(
+            Method::POST,
+            &format!("{approval}/approve"),
+            Some(&bob),
+            Some(json!({})),
+            &[("if-match", &r.etag())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r =
+        w.h.post(&format!("{approval}/execute"), &ada, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let audit = w
+        .backend
+        .shared()
+        .state()
+        .audit_records(0, 1000)
+        .await
+        .unwrap();
+    for action in ["approval.approve", "approval.claim", "admin.change.execute"] {
+        let a = audit.iter().find(|a| a.action == action).expect(action);
+        let a = serde_json::to_value(a).unwrap();
+        assert!(a.to_string().contains("admin.manage"), "{a}");
+        assert!(!a.to_string().contains("decoys.expose"), "{a}");
+        assert!(!a.to_string().contains("two_person"), "{a}");
+    }
+}
+
 /// Cannot release the stored objects of a case.
 struct Stuck(Arc<StoreRetention>);
 
