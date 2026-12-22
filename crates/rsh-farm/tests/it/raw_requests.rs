@@ -3,7 +3,6 @@
 
 use std::time::Duration;
 
-use rsh_recorder::{ArtifactKind, SessionManifest};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -11,8 +10,6 @@ use tokio::net::TcpStream;
 use crate::common;
 
 use common::*;
-
-const MARK: &str = "access=credential";
 
 fn str_at<'a>(e: &'a Value, p: &str) -> Option<&'a str> {
     e.pointer(p).and_then(Value::as_str)
@@ -22,28 +19,12 @@ fn capture<'a>(e: &'a Value, key: &str) -> Option<&'a Value> {
     e.pointer(&format!("/rshoney/capture/{key}"))
 }
 
-/// The verified manifest of the session `summary` ends.
-fn manifest_of(farm: &Farm, summary: &Value) -> SessionManifest {
-    let digest = str_at(summary, "/rshoney/capture/manifest_sha256")
-        .unwrap_or_else(|| panic!("no manifest in {summary}"));
-    let bytes = farm
-        .object(digest)
-        .unwrap_or_else(|| panic!("manifest not stored"));
-    let key = farm.node().manifest_key();
-    rsh_recorder::verify_manifest_json(&bytes, std::slice::from_ref(&key))
-        .unwrap_or_else(|e| panic!("manifest: {e}"))
-}
-
 /// The labels of the body artifacts whose digest is `sha`.
-fn labels(manifest: &SessionManifest, sha: &str) -> Vec<String> {
-    manifest
-        .artifacts
+fn labels(artifacts: &[(String, String)], sha: &str) -> Vec<String> {
+    artifacts
         .iter()
-        .filter(|a| a.sha256.to_hex() == sha)
-        .filter_map(|a| match &a.kind {
-            ArtifactKind::Body { label, .. } => label.clone(),
-            _ => None,
-        })
+        .filter(|(d, _)| d == sha)
+        .map(|(_, l)| l.clone())
         .collect()
 }
 
@@ -82,7 +63,7 @@ async fn requests_are_kept_byte_for_byte_and_marked_when_they_hold_a_credential(
     assert_events_valid(&events);
     let http = of_dataset(&events, "rshoney.http");
     assert_eq!(http.len(), 3, "{http:?}");
-    let manifest = manifest_of(&farm, summaries(&events)[0]);
+    let manifest = artifact_labels(&farm, &events);
     for (event, sent, marked) in [
         (http[0], &plain, false),
         (http[1], &login, true),
@@ -112,11 +93,15 @@ async fn requests_are_kept_byte_for_byte_and_marked_when_they_hold_a_credential(
             .unwrap_or_default();
         let named = labels(&manifest, sha);
         assert_eq!(named.len(), 1, "{named:?}");
-        assert_eq!(named[0].ends_with(MARK), marked, "{named:?}");
+        assert_eq!(named[0].ends_with(CREDENTIAL_MARK), marked, "{named:?}");
     }
     // The login's body object holds the password too: it is marked like the request.
     let body = str_at(http[1], "/rshoney/capture/request_body_sha256").unwrap_or_default();
-    assert!(labels(&manifest, body).iter().all(|l| l.ends_with(MARK)));
+    assert!(
+        labels(&manifest, body)
+            .iter()
+            .all(|l| l.ends_with(CREDENTIAL_MARK))
+    );
     // The stored objects are not events: no other event than the credential's has the
     // password.
     for e in &events {
@@ -210,7 +195,7 @@ async fn an_http2_request_is_kept_in_its_http1_form_and_says_so() {
     assert_events_valid(&events);
     let http = of_dataset(&events, "rshoney.http");
     assert_eq!(http.len(), 2, "{http:?}");
-    let manifest = manifest_of(&farm, summaries(&events)[0]);
+    let manifest = artifact_labels(&farm, &events);
     for (event, line, marked) in [
         (http[0], "GET /favicon.ico HTTP/1.1\r\n", false),
         (http[1], "POST /api/login HTTP/1.1\r\n", true),
@@ -236,7 +221,11 @@ async fn an_http2_request_is_kept_in_its_http1_form_and_says_so() {
             assert!(bytes.ends_with(password.as_bytes()), "{bytes:?}");
             let body = str_at(event, "/rshoney/capture/request_body_sha256").unwrap_or_default();
             assert_eq!(farm.object(body).as_deref(), Some(password.as_bytes()));
-            assert!(labels(&manifest, body).iter().all(|l| l.ends_with(MARK)));
+            assert!(
+                labels(&manifest, body)
+                    .iter()
+                    .all(|l| l.ends_with(CREDENTIAL_MARK))
+            );
         }
     }
     farm.stop().await;

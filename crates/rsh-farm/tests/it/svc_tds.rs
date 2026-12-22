@@ -173,6 +173,8 @@ async fn logins_batches_and_procedure_calls_become_events() {
         .object(record)
         .unwrap_or_else(|| panic!("login record not stored"));
     assert!(!stored.is_empty());
+    // Its passwords are zeroed and it has no federated token.
+    assert_eq!(l.pointer("/rshoney/db/record/access"), None);
     assert_eq!(db_commands(&events, "PreLogin").len(), 3);
 
     // Every request is an event, answered as the descriptor said.
@@ -440,6 +442,14 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
             assert!(!p.contains(password), "{password}: {p}");
         }
     }
+    // A statement stored for what it does to the host still holds its password: marked.
+    let labels = artifact_labels(&farm, &events);
+    assert!(
+        labels
+            .iter()
+            .any(|(_, l)| l == &format!("tds-statement;{CREDENTIAL_MARK}")),
+        "{labels:?}"
+    );
     farm.stop().await;
 }
 

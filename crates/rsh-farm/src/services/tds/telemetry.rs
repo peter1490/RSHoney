@@ -36,6 +36,7 @@ use super::dbcommon::{
 use super::descriptor::HOST_CATEGORIES;
 use crate::events::{Basis, annotate_response};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::redact::{
     Reported, SQL_TOKENS, Written, cut_bytes, declared, password_argument, trim_cut,
 };
@@ -789,16 +790,19 @@ impl Bridge {
             serde_json::to_value(&login.issues).unwrap_or(Value::Null),
         );
         let ctx = self.ctx.clone();
+        // The record's passwords are zeroed; a federated token in it is not.
+        let holds = login.features.iter().any(|f| f.fed_auth().is_some())
+            || self.guard.auth().contains_password(raw);
         self.pump.store(
-            body_meta("tds-login7", "application/octet-stream"),
+            body_meta(
+                &access::label("tds-login7", holds),
+                "application/octet-stream",
+            ),
             raw.to_vec(),
             Box::new(move |stored: Option<StoredObject>| {
                 let mut d = d;
                 if let Some(s) = stored {
-                    d.extra.insert(
-                        "record".into(),
-                        serde_json::to_value(s.object_ref()).unwrap_or(Value::Null),
-                    );
+                    d.extra.insert("record".into(), marked_object(&s, holds));
                 }
                 vec![ctx.emitter.event(Payload::Database(d))]
             }),
@@ -839,8 +843,13 @@ impl Bridge {
             extra,
         };
         let ctx = self.ctx.clone();
+        let holds = self.guard.auth().contains_password(&bytes);
+        let mut info = info;
+        if holds {
+            info.extra.push(("access".to_owned(), json!("credential")));
+        }
         self.pump.store(
-            body_meta("tds-bulk-load", "application/json"),
+            body_meta(&access::label("tds-bulk-load", holds), "application/json"),
             bytes,
             Box::new(move |stored: Option<StoredObject>| {
                 vec![file_event(&ctx, &info, stored.as_ref())]
@@ -1024,21 +1033,34 @@ impl Bridge {
         }
         let ctx = self.ctx.clone();
         let guard = self.guard.clone();
+        // A statement that writes a password, or holds one of the decoy's, is marked.
+        let holds =
+            !written.secrets().is_empty() || self.guard.auth().contains_password(text.as_bytes());
         let request = HostRequest {
             via: via.to_owned(),
             written,
             facts: host,
             targets,
             answer: answer.clone(),
+            holds,
         };
         self.pump.store(
-            body_meta("tds-statement", "application/sql"),
+            body_meta(&access::label("tds-statement", holds), "application/sql"),
             text.into_bytes(),
             Box::new(move |stored: Option<StoredObject>| {
                 host_events(&ctx, &guard, &request, stored.as_ref())
             }),
         );
     }
+}
+
+/// The reference of a stored object, saying so when it holds a credential.
+fn marked_object(stored: &StoredObject, holds: bool) -> Value {
+    let mut object = serde_json::to_value(stored.object_ref()).unwrap_or(Value::Null);
+    if holds && let Some(o) = object.as_object_mut() {
+        o.insert("access".into(), "credential".into());
+    }
+    object
 }
 
 /// Says in the event that a password was cut from it, and which kind.
@@ -1061,6 +1083,8 @@ struct HostRequest {
     facts: Vec<Fact>,
     targets: Vec<Target>,
     answer: AnswerInfo,
+    /// The stored statement holds a credential.
+    holds: bool,
 }
 
 fn host_events(
@@ -1075,9 +1099,10 @@ fn host_events(
         facts,
         targets,
         answer,
+        holds,
     } = request;
     let mut out = Vec::new();
-    let object = stored.map(|s| serde_json::to_value(s.object_ref()).unwrap_or(Value::Null));
+    let object = stored.map(|s| marked_object(s, *holds));
     let reported = ctx.emitter.reported();
     let categories: Vec<String> = facts.iter().map(|f| label(&f.category, "")).collect();
     for f in facts {

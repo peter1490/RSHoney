@@ -347,7 +347,12 @@ an object that holds, or may hold, a credential has `access=credential` at the e
 label, and its event says `rshoney.capture.request_access: credential`. That is a request
 with a reported credential, an `Authorization`, `Proxy-Authorization` or `Cookie` field, a
 login field or URL password of the profile, or a persona password; and every HTTP/2 body
-longer than what is held, which is stored before it can be read. **What the API has to do
+longer than what is held, which is stored before it can be read. The SQL services mark what
+they store alike: a captured statement (PostgreSQL, MySQL) or the statement of a host request
+(SQL Server) that writes a password or holds one of the decoy's (the event's file or
+`statement` object says `access: credential`), a bulk load that holds one, the MySQL
+handshake response (it holds the client's answer), and a SQL Server login record with a
+federated token (its passwords are zeroed; the token is not). **What the API has to do
 with it:** serve a marked object in clear (the replay view included) only to who may read
 clear passwords (`credentials.cleartext`), and audit it as a reveal; keep it out of
 exports and disclosures otherwise. The mark is a lower bound (a secret nothing recognised is

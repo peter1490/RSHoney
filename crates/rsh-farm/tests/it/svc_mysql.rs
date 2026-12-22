@@ -131,6 +131,11 @@ async fn greeting_from_the_persona_then_caching_sha2_over_tls_and_queries() {
         .object(sha)
         .unwrap_or_else(|| panic!("handshake response not stored: {h}"));
     assert!(packet.windows(7).any(|w| w == b"appuser"), "{packet:?}");
+    // It holds the client's answer to the challenge.
+    assert_eq!(
+        str_at(h, "/rshoney/db/handshake_packet/access"),
+        "credential"
+    );
     assert_eq!(of_dataset(&v, "rshoney.tls").len(), 1, "{v:?}");
     assert_eq!(db_events(&v, "COM_PING").len(), 1, "{v:?}");
     assert_eq!(db_events(&v, "COM_INIT_DB").len(), 2, "{v:?}");
@@ -550,6 +555,18 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
         assert!(
             p.contains("\"rshoney.credential\"") || !p.contains("Attacker-pw-8"),
             "{p}"
+        );
+    }
+    // The stored statements still hold the passwords: marked, here and in the manifest.
+    let labels = artifact_labels(&farm, &v);
+    for f in &files {
+        assert_eq!(str_at(f, "/rshoney/artifact/access"), "credential", "{f}");
+        let sha = str_at(f, "/rshoney/artifact/object/sha256");
+        assert!(
+            labels
+                .iter()
+                .any(|(d, l)| d == sha && l.ends_with(CREDENTIAL_MARK)),
+            "{labels:?}"
         );
     }
     let credentials = of_dataset(&v, "rshoney.credential");

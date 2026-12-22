@@ -38,6 +38,7 @@ use super::descriptor::{CapturedAnswer, CapturedSpec, SessionLimits};
 use super::sqlcommon::{EventPush, EventQueue, FileFacts, cap, file_event, store_bytes};
 use super::tables::{ActorTables, TableAnswer, parse as parse_table};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::redact::{SQL_TOKENS, Written};
 use crate::shared::text::wire_cap;
 
@@ -148,16 +149,23 @@ impl SessionResponder {
         let keep = bytes.len().min(self.captured.max_statement_bytes);
         let classes: Vec<String> = c.classes.iter().map(|x| class_label(*x)).collect();
         let label = format!("postgres-statement:{}", classes.join(","));
+        // A target may be a connection string or a URL that holds a password.
+        let written = Written::in_statement(&Dialect::POSTGRES, bytes, SQL_TOKENS);
+        // A statement that writes a password, or holds one of the decoy's, is marked.
+        let holds = !written.secrets().is_empty()
+            || self
+                .ctx
+                .emitter
+                .redactor()
+                .is_some_and(|a| a.contains_password(bytes));
         let stored = store_bytes(
             &self.ctx,
             BodyRole::Upload,
-            &label,
+            &access::label(&label, holds),
             "text/plain",
             bytes.get(..keep).unwrap_or_default(),
         )
         .await;
-        // A target may be a connection string or a URL that holds a password.
-        let written = Written::in_statement(&Dialect::POSTGRES, bytes, SQL_TOKENS);
         let reported = self.ctx.emitter.reported();
         let mut extra = Map::new();
         extra.insert("classes".into(), json!(classes));
@@ -175,6 +183,9 @@ impl SessionResponder {
         extra.insert("statement_cut".into(), json!(keep < bytes.len()));
         extra.insert("path".into(), json!(super::sqlcommon::label(&path, "path")));
         extra.insert("captured".into(), json!("statement"));
+        if holds {
+            extra.insert("access".into(), json!("credential"));
+        }
         let event = file_event(
             &self.ctx,
             "postgresql",

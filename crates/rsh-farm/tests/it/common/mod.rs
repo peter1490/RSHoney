@@ -863,3 +863,30 @@ pub fn published_contains(farm: &Farm, text: &str) -> bool {
         .iter()
         .any(|m| String::from_utf8_lossy(&m.payload).contains(text))
 }
+
+/// The mark of a stored object that holds a credential, at the end of its label.
+pub const CREDENTIAL_MARK: &str = "access=credential";
+
+/// The labels of the stored bodies of every session ended so far, with their digests, from
+/// the verified manifests.
+pub fn artifact_labels(farm: &Farm, events: &[serde_json::Value]) -> Vec<(String, String)> {
+    let key = farm.node().manifest_key();
+    let mut out = Vec::new();
+    for summary in summaries(events) {
+        let digest = summary
+            .pointer("/rshoney/capture/manifest_sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("no manifest in {summary}"));
+        let bytes = farm
+            .object(digest)
+            .unwrap_or_else(|| panic!("manifest not stored"));
+        let manifest = rsh_recorder::verify_manifest_json(&bytes, std::slice::from_ref(&key))
+            .unwrap_or_else(|e| panic!("manifest: {e}"));
+        for a in manifest.artifacts {
+            if let rsh_recorder::ArtifactKind::Body { label, .. } = a.kind {
+                out.push((a.sha256.to_hex(), label.unwrap_or_default()));
+            }
+        }
+    }
+    out
+}

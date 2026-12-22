@@ -326,6 +326,14 @@ async fn host_statements_are_captured_stored_and_answered_never_run() {
         "{texts:?}"
     );
     assert!(texts.iter().any(|t| t.contains("plpython3u")), "{texts:?}");
+    // Only the statement that holds a password is marked.
+    for (f, text) in files.iter().zip(&texts) {
+        assert_eq!(
+            f.pointer("/rshoney/artifact/access").is_some(),
+            text.contains("password="),
+            "{f}"
+        );
+    }
     assert!(
         texts.iter().any(|t| t.contains("dblink_connect")),
         "{texts:?}"

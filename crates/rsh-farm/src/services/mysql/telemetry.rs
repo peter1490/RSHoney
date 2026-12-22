@@ -40,6 +40,7 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::text::bounded_json;
 
 /// `system` of the database events and service of the credential events (the engine's
@@ -314,16 +315,18 @@ impl Translator {
                 if let Some(s) = store_bytes(
                     &self.ctx,
                     BodyRole::Other,
-                    "mysql-handshake-response",
+                    // It holds the client's answer to the challenge.
+                    &access::label("mysql-handshake-response", true),
                     "application/octet-stream",
                     &raw,
                 )
                 .await
                 {
-                    d.extra.insert(
-                        "handshake_packet".into(),
-                        serde_json::to_value(s.object_ref()).unwrap_or(Value::Null),
-                    );
+                    let mut object = serde_json::to_value(s.object_ref()).unwrap_or(Value::Null);
+                    if let Some(o) = object.as_object_mut() {
+                        o.insert("access".into(), "credential".into());
+                    }
+                    d.extra.insert("handshake_packet".into(), object);
                 }
                 self.emit_db(d).await;
             }
