@@ -59,7 +59,9 @@ dev demo and the k8s ConfigMaps) and has the binary that reads it parse it; it
 also checks every command line and `RSH_*` variable against the binaries.
 `config-render` and `runbooks` run the platform's own binaries. Set
 `RSH_BIN_DIR` to a cargo `target/debug` directory that has them; without it they
-are built (`tests/bins.sh`). `twin-egress` and `role-convergence` start
+are built (`tests/bins.sh`). `config-render` runs them in a Linux container:
+elsewhere, set `RSH_BIN_DIR` to Linux builds and `RSH_HOST_BIN_DIR` to local
+ones of `rsh-edge` and `rsh-api`. `twin-egress` and `role-convergence` start
 privileged containers, and `role-convergence` mounts the Docker socket:
 `RSH_DEPLOY_NO_PRIVILEGED=1` skips both on a machine where that is not
 acceptable. CI runs them.
@@ -98,6 +100,16 @@ Nothing in this directory runs `apply` by itself.
 
 ## Tests and evidence
 
+On 23 December 2026, macOS arm64 with Docker Desktop: **25 PASS, 0 FAIL, 1
+SKIP** (`docker-daemon`: no `dockerd`), `twin-egress` included. `config-render`
+ran with Linux binaries of this checkout. `runbooks` passed in a Linux
+container with the same binaries (20 runbooks, 141 commands, routes and
+alerts). `role-convergence` was not run. The single-host deployment was started
+from nothing and checked through its API ([compose/README](compose/README.md#verified)),
+and `dev/demo/demo.sh e2e` passed ([dev/README](dev/README.md)).
+
+The table below is the run of 22 December on x86_64.
+
 `deploy/validate.sh` on an x86_64 machine (22 December 2026, binaries built from
 this checkout, `RSH_DEPLOY_NO_PRIVILEGED=1`): **24 PASS, 0 FAIL, 2 SKIP**. The
 skips are the two checks that start privileged containers; CI runs them.
@@ -131,13 +143,13 @@ acknowledgement; other buckets, stream management and other subjects refused).
 ## Verified and assumed
 
 Verified here: everything in the table above and the NATS permissions, in
-containers. Not verified against any real system: every provider behaviour
-(firewall semantics, private load balancer annotation, CSI encryption
-parameters, VPC connector across projects, Kapsule OIDC); Ansible on a real
-host; the compose stack and the k8s manifests running (compose installs a host
-firewall rule, so it was not started on the development machine); a sensor, a
-farm node and the control plane talking to each other as deployed here; a kill
-switch end to end; alert delivery.
+containers, and on one machine the compose stack: capture, a kill switch end to
+end, signed profiles and the farm's egress block. Not verified against any real
+system: every provider behaviour (firewall semantics, private load balancer
+annotation, CSI encryption parameters, VPC connector across projects, Kapsule
+OIDC); Ansible on a real host; the compose stack on a Linux host; the k8s
+manifests running; a sensor talking to a farm and control plane deployed here;
+alert delivery.
 
 ## Assumptions
 

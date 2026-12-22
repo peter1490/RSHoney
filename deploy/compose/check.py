@@ -144,10 +144,10 @@ def ssh_login(user, secret):
     with tempfile.TemporaryDirectory() as tmp:
         askpass = os.path.join(tmp, "askpass.sh")
         with open(askpass, "w", encoding="utf-8") as f:
-            f.write('#!/bin/sh\nprintf "%s\\n" "$CHECK_SSH_PASSWORD"\n')
+            f.write('#!/bin/sh\nprintf "%s\\n" "$CHECK_SSH_GUESS"\n')
         os.chmod(askpass, 0o700)
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": tmp, "DISPLAY": "check:0",
-               "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force", "CHECK_SSH_PASSWORD": secret}
+               "SSH_ASKPASS": askpass, "SSH_ASKPASS_REQUIRE": "force", "CHECK_SSH_GUESS": secret}
         cmd = ["ssh", "-F", "/dev/null", "-p", str(SSH_PORT), "-o", "StrictHostKeyChecking=no",
                "-o", "UserKnownHostsFile=/dev/null", "-o", "GlobalKnownHostsFile=/dev/null",
                "-o", "PreferredAuthentications=password", "-o", "PubkeyAuthentication=no",
