@@ -18,7 +18,7 @@
 //! (a target, a file name, an object name) cuts it the same way: [`find`] the statement's
 //! secrets, report them, then [`Found::cut_value`] each text.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use crate::sqltok::{Dialect, Token, TokenKind, decode_hex, tokenize, unescape_byte};
@@ -31,8 +31,13 @@ const MAX_STEPS: usize = 16;
 const MAX_NAME: usize = 256;
 /// Most reported passwords remembered ([`Reported`]).
 const MAX_REPORTED: usize = 1024;
-/// Most passwords read from one text that no statement introduces (connection strings, URLs).
+/// Most places of one text looked at for a password that no statement introduces (URLs, the
+/// values of each key of a connection string), whether they hold one or not.
 const MAX_IN_ONE_STRING: usize = 64;
+/// Most alternatives (`… OR plugin USING …`) read after one `IDENTIFIED`.
+const MAX_ALTERNATIVES: usize = 16;
+/// Most password columns of one `INSERT`.
+const MAX_PASSWORD_COLUMNS: usize = 16;
 /// What replaces a secret in a text.
 pub const REDACTED: &str = "<redacted>";
 
@@ -44,8 +49,6 @@ pub struct Secret {
     /// Bytes of the text that are the password itself, as written, in order: a password
     /// split over adjacent literals has one range in each.
     pub at: Vec<Range<usize>>,
-    /// The literal as the tokenizer reads it.
-    pub literal: String,
     /// The password or hash; empty for a placeholder.
     pub value: Vec<u8>,
     /// Set when the value is a stored password hash rather than a password.
@@ -132,6 +135,11 @@ impl Found {
         self.secrets.is_empty()
     }
 
+    /// The positions of the bound parameters that stand for a password.
+    pub fn bound_params(&self) -> HashSet<usize> {
+        self.secrets.iter().filter_map(|s| s.param).collect()
+    }
+
     /// The places of `text` (the text the secrets were found in) that hold a password
     /// `reported` has.
     fn places(&self, text: &[u8], reported: &(impl Reports + ?Sized)) -> Vec<Range<usize>> {
@@ -191,8 +199,6 @@ pub fn connection_passwords(text: &[u8]) -> Found {
         .map(|c| Secret {
             span: c.at.clone(),
             value: text.get(c.at.clone()).unwrap_or_default().to_vec(),
-            literal: String::from_utf8_lossy(text.get(c.at.clone()).unwrap_or_default())
-                .into_owned(),
             at: vec![c.at],
             scheme: None,
             account: c.user,
@@ -295,8 +301,10 @@ fn identified(t: &[Token], from: usize, out: &mut Vec<(usize, Option<String>)>) 
     let mut stored: Option<String> = None;
     let name = |k: usize| t.get(k).map(|p| p.value.to_ascii_lowercase());
     let mut steps = 0;
+    let mut alternatives = 0;
     while steps < MAX_STEPS {
         steps += 1;
+        count_step();
         let Some(tok) = t.get(j) else { return };
         if tok.is_word("by") || tok.is_word("using") || tok.is_word("password") || tok.is_punct("(")
         {
@@ -314,7 +322,8 @@ fn identified(t: &[Token], from: usize, out: &mut Vec<(usize, Option<String>)>) 
             while t.get(k).is_some_and(|p| p.is_punct(")")) && k < j + 4 {
                 k += 1;
             }
-            if !t.get(k).is_some_and(|p| p.is_word("or")) {
+            alternatives += 1;
+            if alternatives >= MAX_ALTERNATIVES || !t.get(k).is_some_and(|p| p.is_word("or")) {
                 return;
             }
             j = k;
@@ -644,15 +653,101 @@ struct Connection {
     variable: Option<String>,
 }
 
+/// Ranges of bytes that do not overlap.
+#[derive(Default)]
+struct Taken(BTreeMap<usize, usize>);
+
+impl Taken {
+    fn overlaps(&self, r: &Range<usize>) -> bool {
+        self.0
+            .range(..r.end)
+            .next_back()
+            .is_some_and(|(_, &end)| end > r.start)
+    }
+
+    fn add(&mut self, r: &Range<usize>) {
+        self.0.insert(r.start, r.end);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Bytes and words looked at by the scans that start over from many places.
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a step of a scan (tests only).
+#[inline]
+fn count_step() {
+    #[cfg(test)]
+    STEPS.with(|n| n.set(n.get() + 1));
+}
+
+/// Where the next byte of a kind stands, remembered: asked from places that only move
+/// forward, each byte of the text is looked at once.
+struct NextByte<F> {
+    ends: F,
+    from: usize,
+    found: usize,
+}
+
+impl<F: Fn(u8) -> bool> NextByte<F> {
+    fn new(ends: F) -> Self {
+        Self {
+            ends,
+            from: usize::MAX,
+            found: 0,
+        }
+    }
+
+    /// The first such byte of `s` at or after `from`, or the length of `s`.
+    fn at(&mut self, s: &[u8], from: usize) -> usize {
+        if from < self.from || from > self.found {
+            let ends = &self.ends;
+            self.found = s
+                .get(from..)
+                .and_then(|r| {
+                    r.iter().position(|&b| {
+                        count_step();
+                        ends(b)
+                    })
+                })
+                .map_or(s.len(), |p| from + p);
+            self.from = from;
+        }
+        self.found
+    }
+}
+
+/// What ends the authority of a URL, and what ends the URL.
+fn url_stop(b: u8) -> bool {
+    b.is_ascii_whitespace() || matches!(b, b'?' | b'#' | b'\'' | b'"')
+}
+
+/// The scans [`url_password`] shares between the URLs of one text.
+struct UrlScan {
+    authority_end: NextByte<fn(u8) -> bool>,
+    url_end: NextByte<fn(u8) -> bool>,
+    at_sign: NextByte<fn(u8) -> bool>,
+}
+
+impl UrlScan {
+    fn new() -> Self {
+        Self {
+            authority_end: NextByte::new(|b| b == b'/' || url_stop(b)),
+            url_end: NextByte::new(url_stop),
+            at_sign: NextByte::new(|b| b == b'@'),
+        }
+    }
+}
+
 /// The password of the URL whose authority starts at `from`.
-fn url_password(s: &[u8], from: usize) -> Option<(Range<usize>, Option<String>)> {
-    let rest = s.get(from..)?;
-    let stop = |b: u8| b.is_ascii_whitespace() || matches!(b, b'?' | b'#' | b'\'' | b'"');
-    let end = rest
-        .iter()
-        .position(|&b| b == b'/' || stop(b))
-        .unwrap_or(rest.len());
-    let authority = rest.get(..end)?;
+fn url_password(
+    s: &[u8],
+    from: usize,
+    scan: &mut UrlScan,
+) -> Option<(Range<usize>, Option<String>)> {
+    let authority = s.get(from..scan.authority_end.at(s, from))?;
     let info = match authority.iter().rposition(|&b| b == b'@') {
         Some(at) => authority.get(..at)?,
         None => {
@@ -662,9 +757,11 @@ fn url_password(s: &[u8], from: usize) -> Option<(Range<usize>, Option<String>)>
             if authority.get(colon + 1..)?.iter().all(u8::is_ascii_digit) {
                 return None;
             }
-            let stretch = rest.iter().position(|&b| stop(b)).unwrap_or(rest.len());
-            let stretch = rest.get(..stretch)?;
-            stretch.get(..stretch.iter().position(|&b| b == b'@')?)?
+            let at = scan.at_sign.at(s, from);
+            if at >= scan.url_end.at(s, from) {
+                return None;
+            }
+            s.get(from..at)?
         }
     };
     let colon = info.iter().position(|&b| b == b':')?;
@@ -680,50 +777,51 @@ fn url_password(s: &[u8], from: usize) -> Option<(Range<usize>, Option<String>)>
 /// The values of the `key=value` pairs of `s` for `key`: what ends an unquoted value depends
 /// on the kind of string.
 fn pair_values(s: &[u8], lower: &[u8], key: &[u8], semicolons: bool) -> Vec<Range<usize>> {
+    let mut quote = NextByte::new(|b| b == b'\'');
+    let mut brace = NextByte::new(|b| b == b'}');
+    let mut query = NextByte::new(|b: u8| b.is_ascii_whitespace() || matches!(b, b'&' | b'#'));
+    let mut semicolon = NextByte::new(|b| b == b';');
+    let mut space = NextByte::new(|b: u8| b.is_ascii_whitespace());
     let mut out = Vec::new();
+    let mut looked_at = 0;
     for (i, _) in lower
         .windows(key.len())
         .enumerate()
         .filter(|(_, w)| *w == key)
     {
-        if out.len() >= MAX_IN_ONE_STRING {
+        if looked_at >= MAX_IN_ONE_STRING {
             break;
         }
         let before = i.checked_sub(1).and_then(|k| s.get(k)).copied();
         if before.is_some_and(|c| !c.is_ascii_whitespace() && !matches!(c, b';' | b'&' | b'?')) {
             continue;
         }
-        let space = |mut k: usize| {
+        let skip_spaces = |mut k: usize| {
             while s.get(k).is_some_and(u8::is_ascii_whitespace) {
+                count_step();
                 k += 1;
             }
             k
         };
-        let k = space(i + key.len());
+        let k = skip_spaces(i + key.len());
         if s.get(k) != Some(&b'=') {
             continue;
         }
-        let mut from = space(k + 1);
-        let end_at = |from: usize, ends: &dyn Fn(u8) -> bool| {
-            s.get(from..)
-                .and_then(|r| r.iter().position(|&b| ends(b)))
-                .map_or(s.len(), |p| from + p)
-        };
+        looked_at += 1;
+        let mut from = skip_spaces(k + 1);
         let end = match s.get(from) {
             Some(b'\'') => {
                 from += 1;
-                end_at(from, &|b| b == b'\'')
+                quote.at(s, from)
             }
             Some(b'{') => {
                 from += 1;
-                end_at(from, &|b| b == b'}')
+                brace.at(s, from)
             }
             // A URL query: `;` and spaces belong to the value only when encoded.
-            _ if matches!(before, Some(b'?' | b'&')) => end_at(from, &|b| {
-                b.is_ascii_whitespace() || matches!(b, b'&' | b'#')
-            }),
-            _ if semicolons => end_at(from, &|b| b == b';'),
-            _ => end_at(from, &|b| b.is_ascii_whitespace()),
+            _ if matches!(before, Some(b'?' | b'&')) => query.at(s, from),
+            _ if semicolons => semicolon.at(s, from),
+            _ => space.at(s, from),
         };
         if from < end && s.get(from) != Some(&b'%') {
             out.push(from..end);
@@ -743,13 +841,18 @@ fn placeholder(v: &[u8]) -> bool {
 /// every one of them.
 fn conninfo(s: &[u8]) -> Vec<Connection> {
     let mut out: Vec<Connection> = Vec::new();
+    let mut taken = Taken::default();
+    let mut scan = UrlScan::new();
     for (i, _) in s
         .windows(3)
         .enumerate()
         .filter(|(_, w)| *w == b"://")
         .take(MAX_IN_ONE_STRING)
     {
-        if let Some((at, user)) = url_password(s, i + 3) {
+        if let Some((at, user)) = url_password(s, i + 3, &mut scan)
+            && !taken.overlaps(&at)
+        {
+            taken.add(&at);
             out.push(Connection {
                 at,
                 user,
@@ -767,13 +870,10 @@ fn conninfo(s: &[u8]) -> Vec<Connection> {
     for key in [&b"password"[..], b"pwd"] {
         for at in pair_values(s, &lower, key, semicolons) {
             let v = s.get(at.clone()).unwrap_or_default();
-            if placeholder(v)
-                || out
-                    .iter()
-                    .any(|c| c.at.start < at.end && at.start < c.at.end)
-            {
+            if taken.overlaps(&at) || placeholder(v) {
                 continue;
             }
+            taken.add(&at);
             let variable = matches!(v, [b'@', name @ ..] if !name.is_empty()
                 && name.iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_'))
             .then(|| String::from_utf8_lossy(v).into_owned());
@@ -849,6 +949,7 @@ fn inserted(t: &[Token], base: usize, marked: &mut Marked) {
         .enumerate()
         .filter(|(_, c)| password_column(&name(c)))
         .map(|(k, _)| k)
+        .take(MAX_PASSWORD_COLUMNS)
         .collect();
     let account = columns.iter().position(|c| {
         [
@@ -1062,7 +1163,6 @@ fn find_at(text: &[u8], dialect: &Dialect, max_tokens: usize, depth: u8) -> Foun
             secrets.push(Secret {
                 span: tok.span.clone(),
                 at,
-                literal: tok.value.clone(),
                 scheme: stored
                     .clone()
                     .or_else(|| hash_form(&value).map(str::to_owned)),
@@ -1086,19 +1186,15 @@ fn find_at(text: &[u8], dialect: &Dialect, max_tokens: usize, depth: u8) -> Foun
             }
             let nested = find_at(&inner.bytes, dialect, max_tokens, depth + 1);
             let connections = connection_passwords(&inner.bytes);
-            let mut taken: Vec<Range<usize>> = Vec::new();
+            let mut taken = Taken::default();
             for s in nested.secrets.into_iter().chain(connections.secrets) {
-                let overlaps =
-                    s.at.iter()
-                        .any(|r| taken.iter().any(|x| x.start < r.end && r.start < x.end));
-                if s.param.is_some() || overlaps {
+                if s.param.is_some() || s.at.iter().any(|r| taken.overlaps(r)) {
                     continue;
                 }
-                taken.extend(s.at.iter().cloned());
+                s.at.iter().for_each(|r| taken.add(r));
                 secrets.push(Secret {
                     span: tok.span.clone(),
                     at: s.at.iter().map(|r| inner.source(r)).collect(),
-                    literal: tok.value.clone(),
                     value: s.value,
                     scheme: s.scheme,
                     account: s.account.or_else(|| account_at(&accounts, i)),
@@ -1359,6 +1455,50 @@ mod tests {
             reported.note(&s.value);
         }
         reported
+    }
+
+    /// Steps the scans take on `text`.
+    fn steps(text: &str) -> u64 {
+        STEPS.with(|n| n.set(0));
+        let _ = connection_passwords(text.as_bytes());
+        let _ = find(text.as_bytes(), MY, 1 << 20);
+        STEPS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn scans_that_start_from_many_places_look_at_each_byte_a_few_times() {
+        // Nothing ends the values: each place would be scanned to the end of the text.
+        let libpq = format!("host=h ;{}", "password=%;".repeat(4000));
+        let cases = [
+            libpq.clone(),
+            "?password=%".repeat(4000),
+            "password={%".repeat(4000),
+            format!("password=x;{}", "password=%".repeat(4000)),
+            "://a:x/".repeat(4000),
+            "identified by 'a' or ".repeat(4000),
+        ];
+        for text in cases {
+            let taken = steps(&text);
+            let start: String = text.chars().take(40).collect();
+            assert!(
+                taken <= 10 * text.len() as u64,
+                "{taken} steps for {} bytes of {start}",
+                text.len()
+            );
+        }
+        // The counter counts.
+        assert!(steps(&libpq) >= libpq.len() as u64 / 2);
+    }
+
+    #[test]
+    fn every_place_looked_at_counts_towards_the_limit() {
+        // Values that are never kept use up the places looked at, as kept ones do.
+        let found = |dead: usize| {
+            let text = format!("host=h {}password=Sec-19", "password=% ".repeat(dead));
+            connection_passwords(text.as_bytes()).secrets.len()
+        };
+        assert_eq!(found(MAX_IN_ONE_STRING - 1), 1);
+        assert_eq!(found(MAX_IN_ONE_STRING), 0);
     }
 
     #[test]

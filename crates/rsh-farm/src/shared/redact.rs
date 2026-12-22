@@ -20,7 +20,7 @@
 //! leaving the start of one.
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 
 use base64::Engine as _;
@@ -317,6 +317,10 @@ pub(crate) fn trim_cut_values(v: &mut Value, limits: &[usize]) -> bool {
 pub const SQL_TOKENS: usize = 65_536;
 /// Most passwords kept for one request.
 const MAX_WRITTEN: usize = 256;
+/// Most variables standing for a password that are given their value, per request.
+const MAX_VARIABLES: usize = 64;
+/// Most bytes of values given to such variables, past the first one.
+const MAX_RESOLVED_BYTES: usize = 1 << 20;
 
 /// Transact-SQL, as far as finding passwords needs it.
 pub const TSQL: Dialect = Dialect {
@@ -406,7 +410,6 @@ impl Written {
                 span: 0..0,
                 // A place is found again in each text the password is cut from.
                 at: Vec::new(),
-                literal: value.to_owned(),
                 value: value.as_bytes().to_vec(),
                 scheme: None,
                 account: None,
@@ -442,10 +445,25 @@ impl Written {
     /// `lookup` returns the value of the parameter `name`. A variable without one is left
     /// out, unless its name is what was written.
     pub fn resolve_variables(&mut self, lookup: impl Fn(&str) -> Option<String>) {
+        // A variable is looked up once: a value can be large, and written many times.
+        let mut looked_up = HashSet::new();
+        let mut bytes = 0usize;
         for mut secret in std::mem::take(&mut self.found.secrets) {
+            if self.found.secrets.len() >= MAX_WRITTEN {
+                break;
+            }
             if let Some(name) = &secret.variable {
+                if looked_up.len() >= MAX_VARIABLES
+                    || !looked_up.insert((name.clone(), secret.account.clone()))
+                {
+                    continue;
+                }
                 match lookup(name) {
                     Some(value) => {
+                        if bytes > 0 && bytes.saturating_add(value.len()) > MAX_RESOLVED_BYTES {
+                            continue;
+                        }
+                        bytes = bytes.saturating_add(value.len());
                         secret.value = value.into_bytes();
                         // Its place in the text is that of the name, which is no secret.
                         secret.at = Vec::new();
@@ -518,7 +536,6 @@ fn literal_secret(statement: &[u8], at: &Token, account: Option<String>) -> Secr
     Secret {
         span: at.span.clone(),
         at: vec![content],
-        literal: at.value.clone(),
         value: at.value.clone().into_bytes(),
         scheme: None,
         account,
@@ -541,12 +558,15 @@ pub(crate) fn declared(declaration: &str) -> impl Iterator<Item = &str> {
 fn transact_sql(statement: &[u8], max_tokens: usize, found: &mut Found) {
     let tokens = tokenize(statement, &TSQL, max_tokens).tokens;
     let t = tokens.as_slice();
+    // The strings already read as a password: each is taken once.
+    let mut taken: HashSet<(usize, usize)> = found
+        .secrets
+        .iter()
+        .filter(|s| s.variable.is_none())
+        .map(|s| (s.span.start, s.span.end))
+        .collect();
     let mut add = |secret: Secret| {
-        if !found
-            .secrets
-            .iter()
-            .any(|s| s.span == secret.span && s.variable.is_none())
-        {
+        if taken.insert((secret.span.start, secret.span.end)) {
             found.secrets.push(secret);
         }
     };
@@ -580,8 +600,9 @@ fn transact_sql(statement: &[u8], max_tokens: usize, found: &mut Found) {
         let mut position = 0;
         let mut name = String::new();
         for (k, arg) in t.iter().enumerate().skip(i + 1) {
+            count_step();
             let named = punct(k + 1, "=");
-            if arg.is_punct(";") {
+            if ends_arguments(arg) {
                 break;
             } else if arg.is_punct(",") {
                 position += 1;
@@ -595,17 +616,50 @@ fn transact_sql(statement: &[u8], max_tokens: usize, found: &mut Found) {
             }
         }
     }
-    parameters(statement, t, found);
+    parameters(statement, t, &mut taken, found);
     found.secrets.sort_by_key(|s| s.span.start);
+}
+
+/// Whether the arguments of a procedure call end at `t`: the end of its statement, or the
+/// next call written without one. The arguments of two calls do not overlap, so each token is
+/// read for one call only.
+fn ends_arguments(t: &Token) -> bool {
+    t.is_punct(";")
+        || (t.kind == TokenKind::Word
+            && (matches!(
+                t.value.as_str(),
+                "exec" | "execute" | "sp_executesql" | "sp_prepexec"
+            ) || PROCEDURES.iter().any(|(p, ..)| t.value == *p)))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tokens read as the arguments of procedure calls.
+    static STEPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts a step of a scan (tests only).
+#[inline]
+fn count_step() {
+    #[cfg(test)]
+    STEPS.with(|n| n.set(n.get() + 1));
 }
 
 /// `sp_executesql N'… password=@p', N'@p nvarchar(20)', @p = 'secret'`: the argument that
 /// is given for a variable standing for a password.
-fn parameters(statement: &[u8], t: &[Token], found: &mut Found) {
+fn parameters(
+    statement: &[u8],
+    t: &[Token],
+    taken: &mut HashSet<(usize, usize)>,
+    found: &mut Found,
+) {
+    let mut seen = HashSet::new();
     let variables: Vec<(String, Option<String>)> = found
         .secrets
         .iter()
         .filter_map(|s| Some((s.variable.clone()?, s.account.clone())))
+        .filter(|v| seen.insert(v.clone()))
+        .take(MAX_VARIABLES)
         .collect();
     if variables.is_empty() {
         return;
@@ -621,20 +675,34 @@ fn parameters(statement: &[u8], t: &[Token], found: &mut Found) {
             continue;
         };
         let arguments = arguments(t.get(i.saturating_add(1)..).unwrap_or_default());
-        let declaration = arguments.get(1).and_then(|(_, value)| *value);
+        if arguments.is_empty() {
+            continue;
+        }
+        let mut named = HashMap::new();
+        for (name, value) in &arguments {
+            if let Some(name) = name {
+                named.entry(name.to_ascii_lowercase()).or_insert(*value);
+            }
+        }
+        let mut places = HashMap::new();
+        if let Some(declaration) = arguments.get(1).and_then(|(_, value)| *value) {
+            for (at, name) in declared(&declaration.value).enumerate() {
+                places.entry(name.to_ascii_lowercase()).or_insert(at);
+            }
+        }
         for (variable, account) in &variables {
-            let value = arguments
-                .iter()
-                .find(|(name, _)| name.is_some_and(|n| n.eq_ignore_ascii_case(variable)))
-                .or_else(|| {
-                    let at = declared(&declaration?.value)
-                        .position(|n| n.eq_ignore_ascii_case(variable))?;
-                    arguments
-                        .get(at.saturating_add(first_value))
-                        .filter(|(name, _)| name.is_none())
-                })
-                .and_then(|(_, value)| *value);
-            if let Some(value) = value {
+            let variable = variable.to_ascii_lowercase();
+            let value = match named.get(&variable) {
+                Some(value) => *value,
+                None => places
+                    .get(&variable)
+                    .and_then(|at| arguments.get(at.saturating_add(first_value)))
+                    .filter(|(name, _)| name.is_none())
+                    .and_then(|(_, value)| *value),
+            };
+            if let Some(value) = value
+                && taken.insert((value.span.start, value.span.end))
+            {
                 found
                     .secrets
                     .push(literal_secret(statement, value, account.clone()));
@@ -649,7 +717,13 @@ fn arguments(t: &[Token]) -> Vec<(Option<&str>, Option<&Token>)> {
     let mut out = Vec::new();
     let mut depth = 0u32;
     let mut argument = 0;
-    let end = t.iter().position(|p| p.is_punct(";")).unwrap_or(t.len());
+    let end = t
+        .iter()
+        .position(|p| {
+            count_step();
+            ends_arguments(p)
+        })
+        .unwrap_or(t.len());
     let t = t.get(..end).unwrap_or_default();
     for (k, token) in t.iter().enumerate() {
         if token.is_punct("(") {
@@ -1141,6 +1215,46 @@ mod tests {
             reported.note(&plain(p).secret);
         }
         reported
+    }
+
+    #[test]
+    fn calls_written_without_a_semicolon_are_each_read_once() {
+        let written = |sql: &str| Written::in_transact_sql(sql.as_bytes(), SQL_TOKENS);
+        let values = |sql: &str| -> Vec<String> {
+            written(sql)
+                .secrets()
+                .iter()
+                .map(|s| String::from_utf8_lossy(&s.value).into_owned())
+                .collect()
+        };
+        // The arguments of one call are not read again for the call before it.
+        assert_eq!(
+            values("EXEC sp_password 'Old-19', 'New-19' EXEC sp_addlogin 'bob', 'Pw-19'"),
+            ["Old-19", "New-19", "Pw-19"]
+        );
+        for call in ["sp_password ", "sp_executesql ", "sp_prepexec x "] {
+            let text = format!("x password = @p; {}", call.repeat(4000));
+            STEPS.with(|n| n.set(0));
+            written(&text);
+            let taken = STEPS.with(std::cell::Cell::get);
+            assert!(
+                (3000..=text.len() as u64).contains(&taken),
+                "{taken} steps for {call}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_variable_is_given_its_value_once() {
+        let mut written =
+            Written::in_transact_sql("x password = @p; ".repeat(4000).as_bytes(), SQL_TOKENS);
+        let lookups = std::cell::Cell::new(0);
+        written.resolve_variables(|_| {
+            lookups.set(lookups.get() + 1);
+            Some("Sec-19".into())
+        });
+        assert_eq!(lookups.get(), 1);
+        assert!(written.is_password("Sec-19"));
     }
 
     #[test]

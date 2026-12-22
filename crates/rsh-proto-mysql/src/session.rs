@@ -2668,9 +2668,10 @@ impl Session {
     fn shown(&self, st: &Statement, params: &[BinParam]) -> Shown {
         let found = self.secrets_in(st.raw.as_bytes());
         let mut params = params.to_vec();
+        let passwords = found.bound_params();
         for (i, p) in params.iter_mut().enumerate() {
             let Some(value) = &p.value else { continue };
-            let bound = found.secrets.iter().any(|s| s.param == Some(i));
+            let bound = passwords.contains(&i);
             let shown = if bound && self.passwords.reports(value) {
                 Some(secrets::REDACTED.as_bytes().to_vec())
             } else {

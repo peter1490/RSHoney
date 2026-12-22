@@ -2079,9 +2079,10 @@ impl Session {
 
     /// Cuts the reported passwords out of the values a `Bind` or a miss reports.
     fn hide_params(&self, found: &secrets::Found, params: &mut [ParamValue]) {
+        let passwords = found.bound_params();
         for (i, p) in params.iter_mut().enumerate() {
             let Some(value) = &p.value else { continue };
-            let bound = found.secrets.iter().any(|s| s.param == Some(i));
+            let bound = passwords.contains(&i);
             let shown = if bound && self.passwords.reports(value) {
                 Some(secrets::REDACTED.as_bytes().to_vec())
             } else {
@@ -3651,11 +3652,12 @@ impl Session {
             result_formats: result_formats.clone(),
         });
         let min = self.handler.classifier().min_embedded_binary();
+        let passwords = found.bound_params();
         for (i, v) in params.iter().enumerate() {
             // A password is reported as a credential, not stored as a file.
             if let Some(v) = v
                 && v.len() >= min
-                && !found.secrets.iter().any(|s| s.param == Some(i))
+                && !passwords.contains(&i)
             {
                 let v = v.clone();
                 self.upload_bytes(

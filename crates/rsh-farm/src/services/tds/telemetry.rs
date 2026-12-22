@@ -16,6 +16,7 @@
 //! | `Anomaly`, `Tls` failures | `rshoney.anomaly` |
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -824,20 +825,17 @@ impl Bridge {
         let all = written.secrets();
         // One credential per password and account; a password read both with and without its
         // account is reported once, with it.
+        let with_account: HashSet<&[u8]> = all
+            .iter()
+            .filter(|s| s.is_written() && s.account.is_some())
+            .map(|s| s.value.as_slice())
+            .collect();
+        let mut seen = HashSet::new();
         let secrets = all
             .iter()
-            .enumerate()
-            .filter(|(_, s)| s.is_written() && !s.value.is_empty())
-            .filter(|(i, s)| {
-                !all.iter().enumerate().any(|(k, o)| {
-                    k != *i
-                        && o.value == s.value
-                        && o.is_written()
-                        && ((s.account.is_none() && o.account.is_some())
-                            || (k < *i && o.account == s.account))
-                })
-            })
-            .map(|(_, s)| s)
+            .filter(|s| s.is_written() && !s.value.is_empty())
+            .filter(|s| s.account.is_some() || !with_account.contains(s.value.as_slice()))
+            .filter(|s| seen.insert((s.value.as_slice(), s.account.as_deref())))
             .take(MAX_WRITTEN_CREDENTIALS);
         for s in secrets {
             let mut value = s.value.clone();
