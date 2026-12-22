@@ -5,8 +5,8 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,22 +15,24 @@ use indexmap::IndexMap;
 
 use rsh_base::random_array;
 
+use super::control::{self, Gate, ValuesFault, ValuesFilter};
+use super::order::Estimates;
 use super::persist::{self, PersistMode, Persistent, SyncParams, SyncRequest};
 use super::plan::plan;
 use super::{Conn, Interrupt, PageState, Tpl, class_index, lossy};
-use crate::ber::{self, DecodeCtx, Reader, Tag};
+use crate::ber::{self, DecodeCtx, LengthForm, Reader, Tag};
 use crate::dn;
 use crate::eval::{AttributeOptions, EntryView, Evaluator, Tri};
 use crate::events::{AnomalyKind, EndReason, IdentityClass, LdapEvent, SearchEvent};
-use crate::filter::Filter;
+use crate::filter::{Filter, encode_filter};
 use crate::msg::{Control, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry};
 use crate::octets::Octets;
 use crate::overlay::{OverlayEntry, PrincipalView};
 use crate::persona::{
-    AliasPolicy, AttributeOrder, ControlKind, CookieFormat, DeclaredResponse, NameCase, Outcome,
-    OutsideMode, Situation, TemplateInput,
+    AliasMatched, AliasPolicy, AttributeOrder, ControlKind, ControlOp, CookieFormat,
+    DeclaredResponse, NameCase, Outcome, OutsideMode, SearchField, Situation, TemplateInput,
 };
-use crate::schema::{self, RuleKind, Schema};
+use crate::schema::{self, DescriptionKind, RuleKind, Schema};
 use crate::store::{Attribute, DirectoryStore, Entry, EntryId};
 
 /// A candidate entry: in the store, or added to the principal's overlay.
@@ -43,7 +45,7 @@ pub(crate) enum Cand {
 /// A search gives way to other work after this many entries examined, or this many filter
 /// steps, whichever comes first.
 const YIELD_ENTRIES: u64 = 256;
-const YIELD_STEPS: u64 = 16_384;
+pub(super) const YIELD_STEPS: u64 = 16_384;
 
 /// One requested attribute description.
 #[derive(Clone, Debug)]
@@ -63,6 +65,20 @@ pub(super) struct Selection {
 impl Selection {
     fn find(&self, key: &str) -> Option<&Requested> {
         self.explicit.get(key)
+    }
+
+    /// Whether a requested description names the attribute `key`.
+    fn names(&self, schema: &Schema, key: &str) -> bool {
+        // Only a tagged variant needs a walk of what was asked.
+        self.explicit.contains_key(key)
+            || if key.contains(';') {
+                self.explicit.keys().any(|k| schema.names(k, key))
+            } else {
+                schema
+                    .supertypes(key)
+                    .iter()
+                    .any(|k| self.explicit.contains_key(k))
+            }
     }
 }
 
@@ -254,10 +270,25 @@ fn encode_vlv(target: i64, count: i64, result: i64, context: Option<&[u8]>) -> V
     ber::tlv(Tag::SEQUENCE, &c, m)
 }
 
-/// The filter carried by an assertion control value.
-fn parse_assertion(v: &[u8], ctx: &DecodeCtx) -> Option<Filter> {
+/// Why an assertion control gives no filter.
+pub(super) enum AssertionFault {
+    /// No value, or an empty one.
+    Missing(Situation),
+    Undecodable,
+}
+
+/// The filter carried by an assertion control value. Bytes after it are accepted where
+/// trailing data is tolerated.
+pub(super) fn parse_assertion(
+    value: Option<&[u8]>,
+    ctx: &DecodeCtx,
+) -> Result<Filter, AssertionFault> {
+    let v = value.ok_or(AssertionFault::Missing(Situation::AssertionValueAbsent))?;
+    if v.is_empty() {
+        return Err(AssertionFault::Missing(Situation::AssertionValueEmpty));
+    }
     let mut r = Reader::new(v, ctx);
-    let t = r.read().ok()?;
+    let t = r.read().map_err(|_| AssertionFault::Undecodable)?;
     let f = crate::filter::decode_filter(
         &r,
         &t,
@@ -266,8 +297,11 @@ fn parse_assertion(v: &[u8], ctx: &DecodeCtx) -> Option<Filter> {
             max_depth: ctx.limits.max_filter_depth,
         },
     )
-    .ok()?;
-    r.is_empty().then_some(f)
+    .map_err(|_| AssertionFault::Undecodable)?;
+    if !r.is_empty() && !ctx.tolerance.trailing_data {
+        return Err(AssertionFault::Undecodable);
+    }
+    Ok(f)
 }
 
 /// A BOOLEAN control value.
@@ -291,6 +325,13 @@ fn subentry_skip(rule: Option<&(String, bool)>, e: &Entry) -> bool {
             .any(|v| v.bytes.eq_ignore_ascii_case(oc.as_bytes()))
     });
     is_sub != *visible
+}
+
+/// Why an alias could not be followed.
+struct AliasFault {
+    outcome: Outcome,
+    matched: String,
+    situation: Option<Situation>,
 }
 
 /// Whether `e` is an alias entry.
@@ -324,7 +365,8 @@ fn description_fault(f: &Filter) -> Option<Situation> {
         | Filter::GreaterOrEqual(a)
         | Filter::LessOrEqual(a)
         | Filter::Approx(a) => text(&a.attribute),
-        Filter::Present(a) => text(a),
+        // A presence assertion is computed false for such a description, without a message.
+        Filter::Present(_) => None,
         Filter::Substrings(s) => text(&s.attribute),
         Filter::Extensible(e) => e.attribute.as_deref().and_then(text),
         Filter::Unknown { .. } => None,
@@ -484,21 +526,44 @@ impl Conn {
                     });
                 }
             } else {
-                if self.p.matching.attribute_options == AttributeOptions::Distinct
-                    && schema::has_tagging_option(&text)
-                {
+                if self.selects_nothing(&text, schema) {
                     continue;
                 }
                 let mut parts = text.split(';');
                 let base_raw = parts.next().unwrap_or_default().to_owned();
                 let range = parts.find_map(parse_range);
+                let key = if self.p.matching.attribute_options == AttributeOptions::Distinct {
+                    schema.variant_key(&text)
+                } else {
+                    schema.canonical(&base_raw)
+                };
                 s.explicit
-                    .entry(schema.canonical(&base_raw))
+                    .entry(key)
                     .or_insert(Requested { base_raw, range });
             }
         }
         let _ = only_none;
         s
+    }
+
+    /// Whether a requested description is one the server does not recognise. A range option
+    /// the persona serves does not count.
+    fn selects_nothing(&self, text: &str, schema: &Schema) -> bool {
+        let matching = &self.p.matching;
+        if matching.attribute_options != AttributeOptions::Distinct {
+            return false;
+        }
+        let Some(known) = &matching.known_options else {
+            return false;
+        };
+        let ranged = self.p.search.range.is_some();
+        let kept: Vec<&str> = text
+            .split(';')
+            .enumerate()
+            .filter(|(i, o)| *i == 0 || !(ranged && parse_range(o).is_some()))
+            .map(|(_, o)| o)
+            .collect();
+        schema.description_kind(&kept.join(";"), known) == DescriptionKind::Unrecognised
     }
 
     /// Attributes of an entry (stored, then constructed) with their keys.
@@ -540,6 +605,59 @@ impl Conn {
         out
     }
 
+    /// Whether value `v` of `r` satisfies one of the matched values items. Approximate
+    /// match never does.
+    fn value_matches(
+        &self,
+        store: &dyn DirectoryStore,
+        filter: &ValuesFilter,
+        r: &AttrRef<'_>,
+        v: &[u8],
+        // The search's budget, which this work counts against.
+        budget: Option<&Evaluator<'_>>,
+    ) -> bool {
+        if budget.is_some_and(|b| b.within_budget().is_err()) {
+            return false;
+        }
+        let entry = Entry {
+            dn: "".into(),
+            ndn: "".into(),
+            attributes: vec![Attribute {
+                name: Arc::from(&*r.name),
+                key: Arc::from(r.key.as_str()),
+                values: vec![crate::store::Value::new(v.to_vec())],
+            }],
+            token: None,
+        };
+        let none = |_: &str| false;
+        let evaluator = Evaluator::new(
+            store,
+            &self.p.matching,
+            &none,
+            self.env.now(),
+            self.p.limits.max_filter_steps,
+        );
+        let view = EntryView {
+            entry: &entry,
+            id: None,
+        };
+        let schema = store.schema();
+        let mut looked_at = 0u64;
+        let found = filter.items.iter().any(|f| {
+            looked_at = looked_at.saturating_add(1);
+            match f {
+                // Every entry has an object class: presence names the attribute itself here.
+                Filter::Present(a) => schema.names(&schema.variant_key(&lossy(a)), &r.key),
+                Filter::Approx(_) | Filter::And(_) | Filter::Or(_) | Filter::Not(_) => false,
+                _ => matches!(evaluator.eval(f, view), Ok(Tri::True)),
+            }
+        });
+        if let Some(b) = budget {
+            b.charge(looked_at.saturating_add(evaluator.steps()));
+        }
+        found
+    }
+
     /// Renders an entry with the selection, access rules and range options.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render(
@@ -564,12 +682,7 @@ impl Conn {
             if self.hidden_attr_on(&r.key, ndn) {
                 return false;
             }
-            if sel.find(&r.key).is_some()
-                || schema
-                    .supertypes(&r.key)
-                    .iter()
-                    .any(|k| sel.find(k).is_some())
-            {
+            if sel.names(schema, &r.key) {
                 return true;
             }
             if r.operational {
@@ -580,7 +693,16 @@ impl Conn {
         };
         let mut chosen: Vec<&AttrRef<'_>> = refs.iter().filter(|r| selected(r)).collect();
         if self.p.search.attribute_order == AttributeOrder::Request {
-            let pos = |r: &AttrRef<'_>| sel.explicit.get_index_of(&r.key).unwrap_or(usize::MAX);
+            // A variant takes the place of its type.
+            let pos = |r: &AttrRef<'_>| {
+                sel.explicit
+                    .get_index_of(&r.key)
+                    .or_else(|| {
+                        let (kind, _) = r.key.split_once(';')?;
+                        sel.explicit.get_index_of(kind)
+                    })
+                    .unwrap_or(usize::MAX)
+            };
             chosen.sort_by_key(|r| pos(r));
         }
         let mut attrs = Vec::new();
@@ -606,9 +728,24 @@ impl Conn {
             }
             let req = sel.find(&r.key);
             let base_name = match (self.p.search.attribute_names, req) {
-                (NameCase::AsRequested, Some(q)) => q.base_raw.clone(),
+                (NameCase::AsRequested, Some(q)) if !r.key.contains(';') => q.base_raw.clone(),
                 _ => r.name.to_string(),
             };
+            let mut values = values;
+            if let Some(filter) = self.operation.values_filter.as_ref()
+                && !types_only
+            {
+                values.retain(|(v, _)| self.value_matches(store, filter, r, v, seen));
+                if values.is_empty() {
+                    if filter.computed.contains(&r.key) {
+                        attrs.push(PartialAttribute {
+                            name: Octets::from(base_name),
+                            values: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+            }
             let n = values.len();
             let range_policy = self.p.search.range;
             let (lo, hi, ranged) = match (req.and_then(|q| q.range), range_policy) {
@@ -740,6 +877,72 @@ impl Conn {
         }
     }
 
+    /// The event of a search, before it has found anything.
+    /// The event of a search. A password its filter or a control of it asserts goes into
+    /// a credential event of its own.
+    fn search_event(
+        &mut self,
+        id: i64,
+        req: &SearchRequest,
+        controls: Vec<Control>,
+        filter_raw: Vec<u8>,
+    ) -> SearchEvent {
+        let mut filter = req.filter.clone();
+        let mut filter_raw = filter_raw;
+        if self.take_asserted(id, &req.base, &mut filter) {
+            // The bytes as sent hold the password: those of the filter as recorded do not.
+            filter_raw.clear();
+            encode_filter(&mut filter_raw, &filter, LengthForm::Minimal);
+        }
+        let mut controls = controls;
+        self.take_control_passwords(id, &req.base, &mut controls);
+        SearchEvent {
+            message_id: id,
+            base: req.base.clone(),
+            scope: req.scope,
+            deref: req.deref,
+            size_limit: req.size_limit,
+            time_limit: req.time_limit,
+            types_only: req.types_only,
+            filter: filter.to_string(),
+            filter_raw: Octets(filter_raw),
+            filter_parsed: filter,
+            attributes: req.attributes.clone(),
+            controls,
+            identity: self.identity.class(),
+            principal: self.identity.principal().map(str::to_owned),
+            outcome: Outcome::Success,
+            result_code: 0,
+            root_dse: false,
+            entries: 0,
+            references: 0,
+            object_classes: Default::default(),
+            sensitive_attributes: Default::default(),
+            honeytokens: Default::default(),
+            shapes: self.h.shapes().map(|s| s.classify(req)).unwrap_or_default(),
+            page_size: None,
+            more_pages: false,
+            examined: 0,
+            abandoned: false,
+        }
+    }
+
+    /// Records a search that meets a reaction instead of being served.
+    pub(super) fn record_search(
+        &mut self,
+        id: i64,
+        req: &SearchRequest,
+        controls: Vec<Control>,
+        filter_raw: Vec<u8>,
+        outcome: Outcome,
+    ) {
+        self.summary.searches = self.summary.searches.saturating_add(1);
+        let mut ev = self.search_event(id, req, controls, filter_raw);
+        ev.outcome = outcome;
+        ev.result_code = self.result(outcome, &Tpl::default()).code;
+        self.search_opened(ev);
+    }
+
     /// Records a search that stays open (no SearchResultDone yet).
     fn search_opened(&mut self, ev: SearchEvent) {
         self.summary.shapes.extend(ev.shapes.iter().cloned());
@@ -777,9 +980,13 @@ impl Conn {
         view: Option<&'s PrincipalView>,
         start: (Cow<'s, Entry>, Option<EntryId>),
         ap: &AliasPolicy,
-    ) -> Result<(Cow<'s, Entry>, Option<EntryId>), (Outcome, String)> {
+    ) -> Result<(Cow<'s, Entry>, Option<EntryId>), AliasFault> {
         let schema = store.schema();
         let target_key = schema.canonical(&ap.target_attribute);
+        let problem_matched = |e: &Entry, closest: String| match ap.problem_matched {
+            AliasMatched::Closest => closest,
+            AliasMatched::Alias => e.dn.to_string(),
+        };
         let mut cur = start;
         let mut visited: Vec<String> = Vec::new();
         loop {
@@ -787,85 +994,164 @@ impl Conn {
                 return Ok(cur);
             }
             if visited.len() >= ap.max_hops as usize || visited.iter().any(|v| **v == *cur.0.ndn) {
-                return Err((Outcome::AliasDereferencingProblem, String::new()));
+                return Err(AliasFault {
+                    outcome: Outcome::AliasDereferencingProblem,
+                    matched: problem_matched(&cur.0, String::new()),
+                    situation: Some(Situation::AliasLoop),
+                });
             }
             visited.push(cur.0.ndn.to_string());
+            let dangling = |e: &Entry, closest: String| AliasFault {
+                outcome: Outcome::AliasProblem,
+                matched: problem_matched(e, closest),
+                situation: Some(Situation::AliasDangling),
+            };
             let Some(target) = cur.0.get(&target_key).and_then(|a| a.values.first()) else {
-                return Err((Outcome::AliasProblem, String::new()));
+                return Err(dangling(&cur.0, String::new()));
             };
             let Ok(tndn) = schema.normalize_dn(&target.bytes) else {
-                return Err((Outcome::AliasProblem, String::new()));
+                return Err(dangling(&cur.0, String::new()));
             };
             match Self::lookup_view(store, view, &tndn) {
                 Some((e, eid)) if !self.entry_hidden(&e, eid) => cur = (e, eid),
                 _ => {
-                    return Err((Outcome::AliasProblem, Self::closest(store, view, &tndn)));
+                    return Err(dangling(&cur.0, Self::closest(store, view, &tndn)));
                 }
             }
         }
     }
 
-    /// Replaces alias entries among `cands` by the entries they name (and, for subtree
-    /// scopes, those entries' subtrees), without duplicates.
+    /// For a DN naming nothing, the DN with an alias above it replaced by what it names
+    /// (RFC 4512 §2.6), if that leads to an entry.
+    fn rewrite_aliased(
+        &self,
+        store: &dyn DirectoryStore,
+        view: Option<&PrincipalView>,
+        ndn: &str,
+        ap: &AliasPolicy,
+    ) -> Option<String> {
+        let mut ndn = ndn.to_owned();
+        for _ in 0..ap.max_hops {
+            if Self::lookup_view(store, view, &ndn).is_some() {
+                return Some(ndn);
+            }
+            // The closest existing ancestor, and what of the DN lies below it.
+            let mut cur = ndn.as_str();
+            let (e, eid, below) = loop {
+                let (_, parent) = dn::split_first(cur);
+                if parent.is_empty() {
+                    return None;
+                }
+                if let Some((e, eid)) = Self::lookup_view(store, view, parent) {
+                    let below = ndn.get(..ndn.len().checked_sub(parent.len())?)?;
+                    break (e, eid, below.to_owned());
+                }
+                cur = parent;
+            };
+            if !is_alias(&e, ap) || self.entry_hidden(&e, eid) {
+                return None;
+            }
+            let (target, _) = self.follow_alias(store, view, (e, eid), ap).ok()?;
+            ndn = format!("{below}{}", target.ndn);
+        }
+        None
+    }
+
+    /// Takes the alias entries out of `cands` and adds what they name: the entries outside
+    /// the scope searched, in store order, each with its subtree for a subtree search.
     fn deref_candidates(
         &self,
         store: &dyn DirectoryStore,
         view: Option<&PrincipalView>,
         cands: Vec<Cand>,
-        scope: i64,
+        (base_ndn, scope, estimates, paged, created_order): (&str, i64, &Estimates, bool, bool),
         ap: &AliasPolicy,
     ) -> Result<Vec<Cand>, Outcome> {
         let mut out: Vec<Cand> = Vec::with_capacity(cands.len());
-        let mut seen_ids: HashSet<EntryId> = HashSet::new();
-        let mut seen_added: HashSet<String> = HashSet::new();
-        let mut push = |c: Cand, out: &mut Vec<Cand>| match &c {
-            Cand::Store(i) => {
-                if seen_ids.insert(*i) {
-                    out.push(c);
-                }
+        let mut aliases: Vec<Cand> = Vec::new();
+        for c in cands {
+            match self.resolve(store, view, &c) {
+                Some((e, _)) if is_alias(&e, ap) => aliases.push(c),
+                Some(_) => out.push(c),
+                None => {}
             }
-            Cand::Added(n) => {
-                if seen_added.insert(n.clone()) {
-                    out.push(c);
-                }
-            }
-        };
+        }
+        // Targets still to add, and every target met.
+        let mut queue: BTreeSet<(u64, String)> = BTreeSet::new();
+        let mut met: HashSet<String> = HashSet::new();
         let mut derefs: u32 = 0;
         let limit = self.p.limits.max_examined_entries as usize;
-        for c in cands {
-            let Some((e, eid)) = self.resolve(store, view, &c) else {
-                continue;
-            };
-            if !is_alias(&e, ap) {
-                push(c, &mut out);
-                continue;
-            }
-            derefs = derefs.saturating_add(1);
-            if derefs > ap.max_dereferenced {
-                return Err(Outcome::AliasDereferencingProblem);
-            }
-            let Ok((te, tid)) = self.follow_alias(store, view, (e, eid), ap) else {
+        loop {
+            for c in aliases.drain(..) {
+                derefs = derefs.saturating_add(1);
+                if derefs > ap.max_dereferenced {
+                    return Err(Outcome::AliasDereferencingProblem);
+                }
+                let Some(entry) = self.resolve(store, view, &c) else {
+                    continue;
+                };
                 // Dangling or looping aliases are skipped while searching.
-                continue;
-            };
-            let added = tid.is_none() || view.is_some_and(|v| v.get(&te.ndn).is_some());
-            let target = match tid {
-                Some(t) if !added || store.entry(t).is_some() => Cand::Store(t),
-                _ => Cand::Added(te.ndn.to_string()),
-            };
-            push(target, &mut out);
-            if scope >= 2
-                && let Some(t) = tid
-            {
-                let mut ids = Vec::new();
-                store.subtree(t, &mut ids);
-                for i in ids.into_iter().skip(1) {
-                    push(Cand::Store(i), &mut out);
-                    if out.len() > limit {
-                        return Err(self.p.search.work_exhausted);
-                    }
+                let Ok((te, tid)) = self.follow_alias(store, view, entry, ap) else {
+                    continue;
+                };
+                let ndn = te.ndn.to_string();
+                if !Self::in_scope(&ndn, base_ndn, scope) && met.insert(ndn.clone()) {
+                    queue.insert((tid.map_or(u64::MAX, u64::from), ndn));
                 }
             }
+            let Some((_, target)) = queue.pop_first() else {
+                break;
+            };
+            let target: &str = &target;
+            let id = store.lookup(target);
+            if scope < 2 {
+                out.push(id.map_or_else(|| Cand::Added(target.to_owned()), Cand::Store));
+                continue;
+            }
+            let mut under = Vec::new();
+            if let Some(t) = id {
+                let mut ids = Vec::new();
+                store.subtree(t, &mut ids);
+                under.extend(ids.into_iter().map(Cand::Store));
+            }
+            if let Some(v) = view {
+                under.extend(
+                    v.entries
+                        .iter()
+                        .filter(|(k, e)| {
+                            matches!(e, OverlayEntry::Present(_))
+                                && store.lookup(k).is_none()
+                                && dn::is_under(k, target)
+                        })
+                        .map(|(k, _)| Cand::Added(k.clone())),
+                );
+            }
+            if out.len().saturating_add(under.len()) > limit {
+                return Err(self.p.search.work_exhausted);
+            }
+            let mut kept = Vec::with_capacity(under.len());
+            for c in under {
+                match self.resolve(store, view, &c) {
+                    Some((e, _)) if is_alias(&e, ap) => aliases.push(c),
+                    Some(_) => kept.push(c),
+                    None => {}
+                }
+            }
+            super::order::order(
+                &mut kept,
+                store,
+                view,
+                target,
+                scope,
+                paged,
+                &self.p.search.entry_order,
+                estimates,
+            );
+            out.extend(kept);
+        }
+        if created_order {
+            out.sort_by_cached_key(|c| super::order::position(c, view));
+            out.dedup_by_key(|c| super::order::position(c, view));
         }
         Ok(out)
     }
@@ -883,53 +1169,28 @@ impl Conn {
         let p = Arc::clone(&self.p);
         let store = h.directory();
         let schema = store.schema();
-        let shapes = h.shapes().map(|s| s.classify(&req)).unwrap_or_default();
-        let mut ev = SearchEvent {
-            message_id: id,
-            base: req.base.clone(),
-            scope: req.scope,
-            deref: req.deref,
-            size_limit: req.size_limit,
-            time_limit: req.time_limit,
-            types_only: req.types_only,
-            filter: req.filter.to_string(),
-            filter_raw: Octets(filter_raw.clone()),
-            filter_parsed: req.filter.clone(),
-            attributes: req.attributes.clone(),
-            controls: controls.clone(),
-            identity: self.identity.class(),
-            principal: self.identity.principal().map(str::to_owned),
-            outcome: Outcome::Success,
-            result_code: 0,
-            root_dse: false,
-            entries: 0,
-            references: 0,
-            object_classes: Default::default(),
-            sensitive_attributes: Default::default(),
-            honeytokens: Default::default(),
-            shapes,
-            page_size: None,
-            more_pages: false,
-            examined: 0,
-            abandoned: false,
-        };
+        let mut ev = self.search_event(id, &req, controls.clone(), filter_raw.clone());
         let mut tpl = Tpl {
             dn: lossy(&req.base),
             ..Tpl::default()
         };
         // Request fields.
         let scope_ok = (0..=2).contains(&req.scope) || (req.scope == 3 && p.search.children_scope);
-        let bad = if !scope_ok {
-            Some(p.search.bad_scope)
-        } else if !(0..=3).contains(&req.deref) {
-            Some(self.or_bad_scope(Outcome::SearchBadDeref))
-        } else if req.size_limit < 0 {
-            Some(self.or_bad_scope(Outcome::SearchBadSizeLimit))
-        } else if req.time_limit < 0 {
-            Some(self.or_bad_scope(Outcome::SearchBadTimeLimit))
-        } else {
-            None
-        };
+        let bad = p.search.field_order.iter().find_map(|field| match field {
+            SearchField::Scope => (!scope_ok).then_some(p.search.bad_scope),
+            SearchField::Deref => {
+                (!(0..=3).contains(&req.deref)).then(|| self.or_bad_scope(Outcome::SearchBadDeref))
+            }
+            SearchField::SizeLimit => {
+                (req.size_limit < 0).then(|| self.or_bad_scope(Outcome::SearchBadSizeLimit))
+            }
+            SearchField::TimeLimit => {
+                (req.time_limit < 0).then(|| self.or_bad_scope(Outcome::SearchBadTimeLimit))
+            }
+            SearchField::BaseDn => (!req.base.is_empty()
+                && schema.normalize_dn(&req.base).is_err())
+            .then_some(Outcome::InvalidDnSyntax),
+        });
         if let Some(o) = bad {
             return self.search_done(id, o, &tpl, ev, None, t0, None).await;
         }
@@ -944,30 +1205,20 @@ impl Conn {
         let mut vlv: Option<(VlvRequest, VlvSpec)> = None;
         let mut declared: Vec<Control> = Vec::new();
         let mut subentries: Option<(String, bool)> = None;
-        for c in &controls {
+        for (i, c) in controls.iter().enumerate() {
             let oid = lossy(&c.oid);
-            let kind = p
-                .controls
-                .iter()
-                .find(|s| s.oid == oid)
-                .map(|s| s.kind.clone());
             let value = c.value.as_ref().map(|v| v.0.as_slice());
             let mut fail: Option<Outcome> = None;
-            match kind {
-                None => {
-                    self.anomaly(
-                        AnomalyKind::UnknownControl,
-                        Some(id),
-                        oid.clone(),
-                        Vec::new(),
-                        &[],
-                    );
-                    if c.critical() {
-                        tpl.oid = oid.clone();
-                        fail = Some(Outcome::UnavailableCriticalExtension);
-                    }
+            let earlier = controls.get(..i).unwrap_or_default();
+            let kind = match self.gate(id, c, earlier, ControlOp::Search, &mut tpl) {
+                Gate::Skip => continue,
+                Gate::Fail(o) => {
+                    return self.search_done(id, o, &tpl, ev, None, t0, None).await;
                 }
-                Some(ControlKind::PagedResults) => {
+                Gate::Apply(kind) => kind,
+            };
+            match kind {
+                ControlKind::PagedResults => {
                     if paged.is_some() && self.enforces(Situation::PagedRepeated) {
                         tpl.situation = Some(Situation::PagedRepeated);
                         fail = Some(Outcome::ProtocolError);
@@ -980,6 +1231,9 @@ impl Conn {
                                 tpl.situation = match other {
                                     Some(_) => Some(Situation::PagedSizeInvalid),
                                     None if value.is_none() => Some(Situation::PagedValueAbsent),
+                                    None if value.is_some_and(<[u8]>::is_empty) => {
+                                        Some(Situation::PagedValueEmpty)
+                                    }
                                     None => None,
                                 };
                                 fail = Some(Outcome::PagingBadValue);
@@ -987,7 +1241,7 @@ impl Conn {
                         }
                     }
                 }
-                Some(k @ ControlKind::ServerSort { .. }) => {
+                k @ ControlKind::ServerSort { .. } => {
                     match value.and_then(|v| parse_sort(v, &ctx, schema)) {
                         Some(keys) => sort = Some((keys, k, oid.clone(), c.critical())),
                         None => {
@@ -996,38 +1250,78 @@ impl Conn {
                         }
                     }
                 }
-                Some(ControlKind::ManageDsaIt) => match self.manage_dsa_it_fault(c, manage) {
+                ControlKind::ManageDsaIt => match self.manage_dsa_it_fault(c, manage) {
                     Some(situation) => {
                         tpl.situation = Some(situation);
                         fail = Some(Outcome::ProtocolError);
                     }
                     None => manage = true,
                 },
-                // They belong to writes.
-                Some(ControlKind::PreRead | ControlKind::PostRead) => {
-                    if c.critical() {
-                        tpl.oid = oid.clone();
-                        tpl.situation = Some(Situation::ControlNotApplicable);
-                        fail = Some(Outcome::UnavailableCriticalExtension);
-                    }
-                }
-                Some(ControlKind::Ignore) => {}
-                Some(ControlKind::Subentries { object_class }) => {
+                ControlKind::Subentries { object_class } => {
                     match value.and_then(|v| parse_boolean(v, &ctx)) {
                         Some(b) => subentries = Some((object_class, b)),
                         None => fail = Some(Outcome::ProtocolError),
                     }
                 }
-                Some(ControlKind::Assertion) => {
-                    match value.and_then(|v| parse_assertion(v, &ctx)) {
-                        Some(f) => assertion = Some(f),
-                        None => fail = Some(Outcome::ProtocolError),
+                ControlKind::Assertion => match parse_assertion(value, &ctx) {
+                    Ok(f) => assertion = Some(f),
+                    Err(AssertionFault::Undecodable) => {
+                        if let Some(r) = p.malformed.assertion_value {
+                            return self
+                                .react(r, Some(id), None, &tpl, EndReason::Malformed)
+                                .await;
+                        }
+                        fail = Some(Outcome::ProtocolError);
                     }
+                    Err(AssertionFault::Missing(situation)) => {
+                        tpl.situation = Some(situation);
+                        fail = Some(Outcome::ProtocolError);
+                    }
+                },
+                ControlKind::NoOperation
+                | ControlKind::Ignore
+                // Never search controls: `gate` passes them only where the persona says so.
+                | ControlKind::PreRead
+                | ControlKind::PostRead => {}
+                ControlKind::MatchedValues {
+                    computed,
+                    not_sequence,
+                    notice_and_continue,
+                } => match control::parse_values_filter(value.unwrap_or_default(), &ctx) {
+                    Ok(items) if items.is_empty() => {}
+                    Ok(items) => {
+                        self.operation.values_filter = Some(ValuesFilter {
+                            items,
+                            computed: computed.iter().map(|a| schema.canonical(a)).collect(),
+                        });
+                    }
+                    Err(fault) => {
+                        let text = match fault {
+                            ValuesFault::NotSequence => not_sequence.or(self.undecodable(c)),
+                            ValuesFault::Undecodable => self.undecodable(c),
+                        };
+                        tpl.fault = text.clone().map(Box::new);
+                        if notice_and_continue {
+                            self.send_notice_with(Outcome::ProtocolError, &tpl).await?;
+                            tpl.fault = None;
+                            self.operation.note = text.map(|d| d.message);
+                        } else {
+                            fail = Some(Outcome::ProtocolError);
+                        }
+                    }
+                },
+                k @ (ControlKind::ProxiedAuthorization { .. }
+                | ControlKind::SearchOptions { .. }
+                | ControlKind::SessionTracking { .. }
+                | ControlKind::PermissiveModify
+                | ControlKind::RelaxRules) => {
+                    let undecodable = self.undecodable(c);
+                    fail = self.apply_control(&k, c, undecodable.as_ref(), &mut tpl);
                 }
-                Some(ControlKind::PersistentSearch {
+                ControlKind::PersistentSearch {
                     ecn_oid,
                     max_per_connection,
-                }) => match value.and_then(|v| persist::parse_psearch(v, &ctx)) {
+                } => match value.and_then(|v| persist::parse_psearch(v, &ctx)) {
                     Some((types, changes_only, return_ecs)) => {
                         psearch = Some(PsearchReq {
                             types,
@@ -1039,7 +1333,7 @@ impl Conn {
                     }
                     None => fail = Some(Outcome::ProtocolError),
                 },
-                Some(ControlKind::ContentSync {
+                ControlKind::ContentSync {
                     state_oid,
                     done_oid,
                     info_name,
@@ -1047,7 +1341,7 @@ impl Conn {
                     cookie_template,
                     max_per_connection,
                     refresh_deletes,
-                }) => match value.and_then(|v| persist::parse_sync_request(v, &ctx)) {
+                } => match value.and_then(|v| persist::parse_sync_request(v, &ctx)) {
                     Some(r) => {
                         sync = Some((
                             r,
@@ -1064,13 +1358,13 @@ impl Conn {
                     }
                     None => fail = Some(Outcome::ProtocolError),
                 },
-                Some(ControlKind::Vlv {
+                ControlKind::Vlv {
                     response_oid,
                     max_window,
                     too_large_result,
                     offset_range_result,
                     sort_missing_result,
-                }) => match value.and_then(|v| parse_vlv(v, &ctx)) {
+                } => match value.and_then(|v| parse_vlv(v, &ctx)) {
                     Some(r) => {
                         vlv = Some((
                             r,
@@ -1085,10 +1379,10 @@ impl Conn {
                     }
                     None => fail = Some(Outcome::ProtocolError),
                 },
-                Some(ControlKind::Declared {
+                ControlKind::Declared {
                     privileged_only,
                     response,
-                }) => {
+                } => {
                     if privileged_only && self.identity.class() != IdentityClass::Privileged {
                         if c.critical() {
                             tpl.oid = oid.clone();
@@ -1169,6 +1463,13 @@ impl Conn {
                 .await;
         }
         let view = self.overlay_view();
+        // Aliases in the DN of the base.
+        let base_ndn = match &p.aliases {
+            Some(ap) if matches!(req.deref, 2 | 3) => self
+                .rewrite_aliased(store, view.as_ref(), &base_ndn, ap)
+                .unwrap_or(base_ndn),
+            _ => base_ndn,
+        };
         let base = match Self::lookup_view(store, view.as_ref(), &base_ndn) {
             Some((e, bid)) if !self.entry_hidden(&e, bid) => (e, bid),
             _ => {
@@ -1185,8 +1486,10 @@ impl Conn {
         let base = match (&aliases, deref_base) {
             (Some(ap), true) => match self.follow_alias(store, view.as_ref(), base, ap) {
                 Ok(b) => b,
-                Err((o, matched)) => {
-                    tpl.matched = matched;
+                Err(fault) => {
+                    tpl.matched = fault.matched;
+                    tpl.situation = fault.situation;
+                    let o = fault.outcome;
                     return self.search_done(id, o, &tpl, ev, None, t0, None).await;
                 }
             },
@@ -1480,11 +1783,54 @@ impl Conn {
                 }
             }
         }
+        // Entry order (persona `search.entry_order`).
+        let mut created_order = false;
+        let mut estimates = super::order::Estimates::default();
+        if req.scope != 0 {
+            // Aliases may lead into another naming context than the base's.
+            let contexts: Vec<&str> = store
+                .naming_contexts()
+                .iter()
+                .filter(|nc| deref_searching || crate::dn::is_under(&base_ndn, nc))
+                .map(|nc| &**nc)
+                .collect();
+            let budget = p.limits.max_filter_steps.saturating_sub(evaluator.steps());
+            let mut work = super::order::Work::new(budget);
+            estimates = super::order::estimate(
+                &req.filter,
+                store,
+                view.as_ref(),
+                &contexts,
+                page_size.is_some(),
+                &p.search.entry_order,
+                &mut work,
+            )
+            .await;
+            evaluator.charge(work.spent());
+            created_order = super::order::order(
+                &mut cands,
+                store,
+                view.as_ref(),
+                &base_ndn,
+                req.scope,
+                page_size.is_some(),
+                &p.search.entry_order,
+                &estimates,
+            );
+        }
         if deref_searching
             && req.scope != 0
             && let Some(ap) = &aliases
         {
-            match self.deref_candidates(store, view.as_ref(), cands, req.scope, ap) {
+            let paged = page_size.is_some();
+            let within = (
+                base_ndn.as_str(),
+                req.scope,
+                &estimates,
+                paged,
+                created_order,
+            );
+            match self.deref_candidates(store, view.as_ref(), cands, within, ap) {
                 Ok(c) => cands = c,
                 Err(o) => return self.search_done(id, o, &tpl, ev, None, t0, None).await,
             }
@@ -1798,8 +2144,9 @@ impl Conn {
             let mut idx = start;
             let mut next_yield = YIELD_STEPS;
             while let Some(c) = cands.get(idx) {
-                // Given up by what the client sent after it: nothing is examined.
-                if self.muted {
+                // Given up by what the client sent after it, or nobody left to send to:
+                // nothing more is examined.
+                if self.muted || self.gone() {
                     ev.abandoned = true;
                     stopped = true;
                     break;
@@ -1933,6 +2280,11 @@ impl Conn {
                 drop(e);
                 self.send_msg(id, ProtocolOp::SearchResultEntry(entry_msg), entry_ctls)
                     .await?;
+                if self.gone() {
+                    ev.abandoned = true;
+                    stopped = true;
+                    break;
+                }
                 sent += 1;
                 ev.entries = sent;
                 self.summary.entries_returned = self.summary.entries_returned.saturating_add(1);
@@ -1962,6 +2314,7 @@ impl Conn {
         if let Some(ps) = &psearch
             && outcome == Outcome::Success
             && !self.muted
+            && !self.gone()
         {
             let entry = open_entry(PersistMode::Psearch {
                 change_types: ps.types,
@@ -2240,8 +2593,11 @@ impl Conn {
             }
             self.send_msg(id, ProtocolOp::SearchResultEntry(msg), None)
                 .await?;
-            ev.entries = 1;
-            self.summary.entries_returned = self.summary.entries_returned.saturating_add(1);
+            ev.abandoned = self.gone();
+            if !ev.abandoned {
+                ev.entries = 1;
+                self.summary.entries_returned = self.summary.entries_returned.saturating_add(1);
+            }
         }
         self.search_done(id, Outcome::Success, tpl, ev, None, t0, None)
             .await

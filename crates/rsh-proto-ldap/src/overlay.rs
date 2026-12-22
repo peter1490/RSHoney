@@ -8,6 +8,7 @@
 //! Every accepted write is also recorded in a bounded per-principal change log, which
 //! persistent searches and content synchronisation read; waiters are woken on each change.
 
+use sha2::{Digest, Sha256};
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::SystemTime;
@@ -23,6 +24,26 @@ use crate::store::{ConstructedRule, DirectoryStore, Entry, EntryId, MAX_TRANSITI
 /// Changes kept per principal; older ones are dropped (a content-sync cookie that predates
 /// them asks for a full refresh).
 pub const MAX_CHANGES_PER_PRINCIPAL: usize = 256;
+
+/// Bounds of the written passwords kept for binds.
+const MAX_PASSWORDS: usize = 1024;
+const MAX_PASSWORD_VALUES: usize = 8;
+
+/// What a password is kept as: whatever its length, it takes the same room.
+pub(crate) fn password_digest(password: &[u8]) -> [u8; 32] {
+    Sha256::digest(password).into()
+}
+
+/// The passwords an author wrote to one account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Written {
+    /// Their digests. None, with `only`: the account is gone and nothing signs in as it.
+    pub values: Vec<[u8; 32]>,
+    /// The password was replaced: what the account had before is refused.
+    pub only: bool,
+    /// Who the account signs in as, when its owner wrote it.
+    pub principal: Option<String>,
+}
 
 /// Kind of a recorded change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +112,8 @@ impl OverlayEntry {
 pub struct PrincipalView {
     pub entries: IndexMap<String, OverlayEntry>,
     bytes: usize,
+    /// An entry was deleted and none added since (it changes the order of broad searches).
+    pub(crate) deleted_since_add: bool,
 }
 
 /// A principal's change log, bounded in records and bytes.
@@ -416,13 +439,104 @@ pub enum OverlayError {
 pub struct WriteOverlay {
     inner: Mutex<IndexMap<String, PrincipalView>>,
     logs: Mutex<IndexMap<String, ChangeLog>>,
+    /// Written passwords by (author, normalised DN), oldest first.
+    passwords: Mutex<IndexMap<(String, String), Written>>,
     changed: Notify,
+}
+
+/// Puts `written` under `key`, dropping the oldest record where the store is full.
+fn keep(
+    passwords: &mut IndexMap<(String, String), Written>,
+    key: (String, String),
+    written: Written,
+) {
+    passwords.shift_remove(&key);
+    if passwords.len() >= MAX_PASSWORDS {
+        passwords.shift_remove_index(0);
+    }
+    passwords.insert(key, written);
 }
 
 impl WriteOverlay {
     /// An empty overlay.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Keeps the passwords `author` wrote to the entry `ndn`, so that their next bind is
+    /// judged by them: `replaced` when they take the place of what was there.
+    pub(crate) fn set_password(
+        &self,
+        author: &str,
+        ndn: &str,
+        values: Vec<Vec<u8>>,
+        replaced: bool,
+        principal: Option<String>,
+    ) {
+        let mut passwords = self.passwords.lock();
+        let key = (author.to_owned(), ndn.to_owned());
+        let before = passwords.shift_remove(&key);
+        let mut written = Written {
+            values: Vec::new(),
+            only: replaced,
+            principal,
+        };
+        if !replaced && let Some(before) = before {
+            written.values = before.values;
+            written.only = before.only;
+            written.principal = written.principal.or(before.principal);
+        }
+        written.values.extend(
+            values
+                .iter()
+                .filter(|v| !v.is_empty())
+                .map(|v| password_digest(v)),
+        );
+        let excess = written.values.len().saturating_sub(MAX_PASSWORD_VALUES);
+        written.values.drain(..excess);
+        if written.values.is_empty() {
+            return;
+        }
+        keep(&mut passwords, key, written);
+    }
+
+    /// `author` deleted the entry `ndn`: nothing signs in as it until a password is
+    /// written there again.
+    pub(crate) fn remove_account(&self, author: &str, ndn: &str) {
+        let gone = Written {
+            values: Vec::new(),
+            only: true,
+            principal: None,
+        };
+        keep(
+            &mut self.passwords.lock(),
+            (author.to_owned(), ndn.to_owned()),
+            gone,
+        );
+    }
+
+    /// `author` renamed the entry `from` to `to`: what was written to it goes with it.
+    pub(crate) fn rename_account(&self, author: &str, from: &str, to: &str) {
+        if from == to {
+            return;
+        }
+        let key = (author.to_owned(), from.to_owned());
+        let written = self.passwords.lock().get(&key).cloned();
+        self.remove_account(author, from);
+        let mut passwords = self.passwords.lock();
+        let new_key = (author.to_owned(), to.to_owned());
+        passwords.shift_remove(&new_key);
+        if let Some(written) = written {
+            keep(&mut passwords, new_key, written);
+        }
+    }
+
+    /// The passwords `author` wrote to the entry `ndn`.
+    pub(crate) fn password(&self, author: &str, ndn: &str) -> Option<Written> {
+        self.passwords
+            .lock()
+            .get(&(author.to_owned(), ndn.to_owned()))
+            .cloned()
     }
 
     /// A copy of `principal`'s view (empty if it never wrote). Bounded by the limits.
@@ -492,6 +606,13 @@ impl WriteOverlay {
             || trial.bytes > limits.max_bytes_per_principal
         {
             return Err(OverlayError::Full);
+        }
+        for n in &notes {
+            match n.kind {
+                ChangeKind::Add => trial.deleted_since_add = false,
+                ChangeKind::Delete => trial.deleted_since_add = true,
+                ChangeKind::Modify | ChangeKind::ModifyDn => {}
+            }
         }
         *view = trial;
         if !notes.is_empty() {

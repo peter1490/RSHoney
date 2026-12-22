@@ -38,10 +38,13 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::text::bounded_json;
 
 /// `system` of the database events and service of the credential events (the engine's
 /// [`rsh_proto_postgres::SERVICE`]: persona accounts list it).
 pub const SYSTEM: &str = rsh_proto_postgres::SERVICE;
+/// Longest JSON of a SCRAM channel-binding flag (the binding name is client input).
+const MAX_FLAG_JSON: usize = 256;
 
 /// Stored uploads waiting for the engine event that reports them, by upload index.
 #[derive(Debug, Default)]
@@ -322,8 +325,10 @@ impl Translator {
                 self.sasl
                     .insert("sasl_mechanism".into(), json!(cap(&chosen, 64)));
                 if let Some(c) = cbind {
-                    self.sasl
-                        .insert("channel_binding_flag".into(), json!(json_text(&c)));
+                    self.sasl.insert(
+                        "channel_binding_flag".into(),
+                        bounded_json(&c, MAX_FLAG_JSON),
+                    );
                 }
                 if let Some(b) = binding_data {
                     self.sasl

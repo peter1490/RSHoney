@@ -94,6 +94,9 @@ struct Snapshot {
     /// The actor's server-wide state, when it differs from the persona's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server: Option<ServerState>,
+    /// Changed keys of a type the engine gives no access to (sorted sets, streams).
+    #[serde(skip)]
+    unsaved: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,7 +138,13 @@ fn diff(view: &View<'_>, seed: &View<'_>, databases: u32) -> Snapshot {
     for db in 0..databases {
         let keys = view.keys(db);
         for k in &keys {
-            let Some(e) = view.get(db, k) else { continue };
+            let Some(e) = view.get(db, k) else {
+                // Not one the seed already holds as such a type: that one cannot be compared.
+                if seed.get(db, k).is_some() || seed.keys(db).binary_search(k).is_err() {
+                    snap.unsaved = snap.unsaved.saturating_add(1);
+                }
+                continue;
+            };
             let same = seed.get(db, k).is_some_and(|s| {
                 s.data == e.data && s.expire_at_ms.is_some() == e.expire_at_ms.is_some()
             });
@@ -443,6 +452,10 @@ impl ActorKeyspaces {
             self.set_server(&ticket.scope, ServerState::default());
         }
         match tokio::time::timeout(STORE_TIMEOUT, self.save(&ticket.actor, &snap)).await {
+            Ok(SaveOutcome::Saved { .. }) if snap.unsaved > 0 => SaveOutcome::Problem(format!(
+                "{} sorted sets or streams are not saved",
+                snap.unsaved
+            )),
             Ok(o) => o,
             Err(_) => SaveOutcome::Problem("state store timed out".into()),
         }

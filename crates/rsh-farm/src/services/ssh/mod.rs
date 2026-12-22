@@ -411,8 +411,9 @@ impl SessionBackend for Backend {
                         mut stderr,
                         ..
                     } = io;
+                    let pty = request.pty.is_some();
                     task_rt
-                        .exec(channel, &user, &command, &mut stdout, &mut stderr)
+                        .exec(channel, &user, &command, pty, &mut stdout, &mut stderr)
                         .await
                 })
                 .await;

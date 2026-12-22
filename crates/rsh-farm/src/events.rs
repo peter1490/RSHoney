@@ -5,8 +5,8 @@
 //! is unreachable and replays it in order. Only when both the queue and the spool are full is
 //! an event refused, and that is counted.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, CapturedSecret, ConnInfo, Env};
@@ -23,6 +23,7 @@ use rsh_core::{ExposureClass, Fidelity, ResponseSource, Timestamp};
 use crate::metrics::Metrics;
 use crate::sequence::EventSequencer;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::redact::{Reported, reported_by};
 
 /// Content type of event payloads.
 pub const CONTENT_TYPE: &str = "application/json";
@@ -220,6 +221,8 @@ pub struct Emitter {
     emitted: AtomicU64,
     drops: Mutex<Drops>,
     redactor: Option<Arc<HoneyAuth>>,
+    engine_cuts: OnceLock<Box<[usize]>>,
+    reported: Reported,
 }
 
 /// Events a service dropped through this emitter, and what was reported of them.
@@ -271,6 +274,8 @@ impl Emitter {
             emitted: AtomicU64::new(0),
             drops: Mutex::new(Drops::default()),
             redactor: None,
+            engine_cuts: OnceLock::new(),
+            reported: Reported::default(),
         }
     }
 
@@ -284,6 +289,26 @@ impl Emitter {
     pub fn with_redactor(mut self, auth: Arc<HoneyAuth>) -> Self {
         self.redactor = Some(auth);
         self
+    }
+
+    /// Says at which lengths (in bytes) the session's engine cuts the client text it
+    /// reports: a value cut there loses the start of a persona password it ends with
+    /// ([`crate::shared::redact::trim_cut`]). Said once, by the service.
+    pub fn engine_cuts(&self, limits: &[usize]) {
+        let _ = self.engine_cuts.set(limits.into());
+    }
+
+    /// The passwords the session's credential events report: the only ones a service may cut
+    /// out of its other events ([`crate::shared::redact`]).
+    pub fn reported(&self) -> &Reported {
+        &self.reported
+    }
+
+    /// `event` will not be published: what it alone reports is not reported after all.
+    pub(crate) fn withdraw(&self, event: &Event) {
+        if let Some(secret) = reported_by(event) {
+            self.reported.withdraw(secret);
+        }
     }
 
     /// The redaction policy, when set.
@@ -327,7 +352,12 @@ impl Emitter {
                 return None;
             }
         };
-        if auth.redact_json(&mut value) {
+        let trimmed = self
+            .engine_cuts
+            .get()
+            .is_some_and(|limits| crate::shared::redact::trim_cut_values(&mut value, limits));
+        // `|`, not `||`: whole passwords are replaced whether or not a cut one was.
+        if auth.redact_json(&mut value) | trimmed {
             match serde_json::from_value::<Event>(value) {
                 Ok(e) => {
                     event = Box::new(e);
@@ -481,6 +511,10 @@ impl Emitter {
                 .insert("key".to_owned(), serde_json::Value::String(a.clone()));
             e.rshoney.actor = Some(block);
         }
+        // What this credential event reports may be cut out of the session's other events.
+        if let Some(secret) = reported_by(&e) {
+            self.reported.note(secret);
+        }
         e
     }
 
@@ -528,7 +562,9 @@ impl Emitter {
             }
         }
         self.emitted.fetch_add(1, Ordering::Relaxed);
-        let _ = self.sink.publish(&event).await;
+        if self.sink.publish(&event).await.is_err() {
+            self.withdraw(&event);
+        }
     }
 
     /// The connection-open event.
@@ -546,12 +582,12 @@ impl Emitter {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rsh_core::event::{Endpoint, OutboundAttempt, OutboundDetail, OutboundVerdict};
     use rsh_core::ports::memory::MemoryEventSink;
 
-    fn emitter() -> Emitter {
+    pub(crate) fn emitter() -> Emitter {
         Emitter::new(
             Arc::new(MemoryEventSink::new(16)),
             Arc::new(rsh_base::SystemEnv::new()),
@@ -583,6 +619,30 @@ accounts:
         )
         .unwrap_or_else(|e| panic!("{e}"));
         Arc::new(HoneyAuth::from_persona(&p))
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_event_reports_nothing() {
+        use rsh_base::{CapturedCredential, CapturedSecret};
+        use rsh_core::event::CredentialAttempt;
+        // A sink that takes nothing.
+        let mut em = emitter();
+        em.sink = Arc::new(MemoryEventSink::new(0));
+        let secret = CapturedSecret::Plaintext {
+            password: "Refused-19".to_owned(),
+        };
+        let captured = CapturedCredential {
+            mechanism: "password".into(),
+            username: None,
+            domain: None,
+            workstation: None,
+            secret: secret.clone(),
+        };
+        let attempt = CredentialAttempt::from_captured("redis", &captured, None);
+        let event = em.event(Payload::Credential(attempt));
+        assert!(em.reported().holds(&secret));
+        em.emit(event).await;
+        assert!(!em.reported().holds(&secret));
     }
 
     #[tokio::test]

@@ -115,6 +115,7 @@ under the names its services already used and adds what only that family needs.
 
 | Module | What it holds |
 |---|---|
+| `boxed` | events built on the heap: `boxed(\|\| …)`, `event`, `transaction_event`, `emit` (see below) |
 | `auth` | `HoneyAuth`: decisions, proof verifiers, and redaction of honey passwords as substrings (`redact`, `redacted`, `redact_owned`, `redact_bytes`, `redact_json`, `contains_password`; the marker is `REDACTED`, `[redacted]`) |
 | `credentials` | `credential_event`, `aborted_credential`, `any_account_for`, `ntlm_factory` (with channel bindings), `ntlm_factory_for`, `tls_bindings`, `SecretGuard` (per-service redaction of identity fields, statements and SQL literals before an event is built), `MAX_SECRET_CANDIDATES` |
 | `descriptor` | `load_text`, `load_descriptor`, `parse_yaml`, `parse_yaml_as_json`, `text_and_digest` |
@@ -132,6 +133,13 @@ under the names its services already used and adds what only that family needs.
 | `dbcommon` | Redis and TDS: descriptor loading with facts, anomaly, outbound and file events, 2048-byte text |
 | `mail` | SMTP, IMAP, POP3: descriptor with surface overrides, TLS per surface, line events, message capture and head parsing, `check_hostname` |
 | `windows` | SMB and RDP: descriptor parsing, `Budget`, anomaly events, stored objects, 1024-byte text |
+
+**Events are large** (`Event` is about 14 KiB) **and a worker's stack is 2 MiB.** A debug build
+keeps a stack slot for every temporary of every branch, so a `match` with many arms that each
+build an event by value needs megabytes: the SMB telemetry overflowed this way. Where a
+function has many branches, hold `Box<Event>` and build it with `shared::boxed`, whose
+functions are never inlined. `svc_windows::sessions_fit_in_a_small_part_of_a_worker_stack`
+runs SMB and RDP sessions on 768 KiB stacks.
 
 Helpers that look alike but stay apart, and why:
 

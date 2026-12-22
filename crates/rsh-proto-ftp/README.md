@@ -297,6 +297,12 @@ For the illustrative personas (product behaviour not taken from a reference):
 
 ## Known gaps
 
+- A close after an HTTP verb sends no reset. vsftpd reads its control connection one line at
+  a time, so the blank line that follows `GET` is unread at the close and a reset follows the
+  FIN (`PROVENANCE.md`, T-close). The engine reads in chunks (up to 4096 bytes) and its
+  transport cannot peek, so it has read that line already and only the FIN is sent. Only a
+  client that goes on reading after the end of the stream, or writes again, can tell. The
+  over-long line is not affected: its rest is still unread.
 - Timers use tokio time, because `rsh_base::Env` has no sleep. Wall clock, elapsed time and
   randomness do come from `Env`.
 - Not implemented:

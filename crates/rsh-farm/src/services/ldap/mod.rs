@@ -176,6 +176,11 @@ fn prepare(ctx: &DecoyContext<'_>) -> Result<Built, String> {
         let what = format!("{KIND}/{name} accounts.domains");
         domains.insert(substitute(&what, k, &facts)?, substitute(&what, v, &facts)?);
     }
+    let mut names = BTreeMap::new();
+    for (k, v) in &descriptor.accounts.names {
+        let what = format!("{KIND}/{name} accounts.names");
+        names.insert(substitute(&what, k, &facts)?, substitute(&what, v, &facts)?);
+    }
     if let Some(attr) = &descriptor.accounts.dn_attribute
         && !directory.schema().is_known(attr)
     {
@@ -187,6 +192,7 @@ fn prepare(ctx: &DecoyContext<'_>) -> Result<Built, String> {
         ctx.auth.clone(),
         directory.clone(),
         descriptor.accounts.dn_attribute.clone(),
+        &names,
         &domains,
     ));
     let telemetry = Arc::new(Telemetry {
@@ -354,12 +360,15 @@ struct SessionHandler {
     inst: Arc<LdapInstance>,
     pump: Arc<EventPump>,
     start_tls: Option<StartTls>,
+    /// The actor (or the source address): a password written to the directory is the new one
+    /// for them alone, whichever address they come back from.
+    author: String,
 }
 
 impl LdapHandler for SessionHandler {
     fn event(&self, _conn: &rsh_base::ConnInfo, event: LdapEvent) {
         for e in self.inst.telemetry.events(self.pump.emitter(), &event) {
-            self.pump.push(e);
+            self.pump.push(*e);
         }
     }
 
@@ -381,6 +390,10 @@ impl LdapHandler for SessionHandler {
 
     fn overlay(&self) -> Option<&WriteOverlay> {
         self.inst.overlay.as_deref()
+    }
+
+    fn author(&self, _conn: &rsh_base::ConnInfo) -> String {
+        self.author.clone()
     }
 
     fn shapes(&self) -> Option<&EnumerationShapes> {
@@ -409,6 +422,10 @@ impl LdapInstance {
             inst: self.clone(),
             pump: pump.clone(),
             start_tls,
+            author: ctx
+                .actor
+                .clone()
+                .unwrap_or_else(|| ctx.conn.peer.ip().to_string()),
         });
         let result = tokio::select! {
             r = rsh_proto_ldap::serve_connection(

@@ -237,6 +237,12 @@ impl TdsInstance {
             basis: self.basis,
             stash: stash.clone(),
             miss_error: self.miss_error.clone(),
+            session: Default::default(),
+            cuts: [
+                self.persona.limits.max_event_text,
+                self.rules.max_extract_chars,
+            ],
+            held_misses: Default::default(),
         };
         let tls = self
             .tls
@@ -262,6 +268,8 @@ impl TdsInstance {
             ctx.env.clone(),
         )
         .await;
+        // Misses no request event followed.
+        handler.bridge.release_misses();
         drop(handler);
         pump.finish(task).await;
         match result {

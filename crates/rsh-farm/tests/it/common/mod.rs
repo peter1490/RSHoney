@@ -43,6 +43,21 @@ pub const NODE: &str = "farm-test";
 /// Host header the profile goldens were made with.
 pub const HOST: &str = "gw.example.test";
 
+/// A small part of the 2 MiB a tokio worker has in production.
+pub const SMALL_STACK: usize = 768 * 1024;
+
+/// Runs `sessions` with `stack` bytes of stack for each worker thread. A stack overflow aborts
+/// the node: here it aborts the test binary.
+pub fn on_worker_stacks(stack: usize, sessions: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(stack)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .block_on(sessions);
+}
+
 pub fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }

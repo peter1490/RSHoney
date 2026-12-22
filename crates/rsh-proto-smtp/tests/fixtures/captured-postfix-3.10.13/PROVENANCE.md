@@ -15,13 +15,13 @@ client can reach on this reference are marked as such, with where they come from
 | Image | `rshlab/postfix:3.10.13-0-deb13u1`, local build of `lab/refs/postfix-3.10.13/Dockerfile` |
 | Configuration | Debian postinst `main.cf` ("Internet Site", compatibility level 3.9) plus `myhostname`, `mydestination`, the persona certificate, `inet_protocols = ipv4`; no SASL; aliases postmaster, root, info, sales, abuse |
 | Gateway | socat: the server sees every client as the gateway address |
-| Captured | 2026-12-16 (scenarios ~13:00 local time; `rsh-lab` captures 11:40 UTC), Docker Desktop on macOS (arm64) |
+| Captured | 2026-12-16 (scenarios ~13:00 local time; `rsh-lab` captures 11:40 UTC); the 20 added scenarios and the observations below dated 2026-12-22 on an image built from the same files. Docker Desktop on macOS (arm64) |
 
 ## Files
 
 | File | What | How it was captured |
 |---|---|---|
-| `scenarios.json` | 194 client conversations (188 quick, 6 slow) | Written for this capture (`lab/out/rsh-proto-smtp/scripts/gen_scenarios.py`) |
+| `scenarios.json` | 214 client conversations (208 quick, 6 slow) | 194 written for the first capture (`lab/out/rsh-proto-smtp/scripts/gen_scenarios.py`); 20 added on 2026-12-22 (`bdat-limit-*`, `long-line-straddle`, `addr-*`, `params-*`, `bdat-null*`) |
 | `transcripts.json` | What the client observed in each scenario on the reference, normalised by `tests/parity/scenario.rs` (queue ids → `{queue_id}`, arrival times kept only above 500 ms) | `cargo run --example lab_scenarios -- --target 127.0.0.1:18130 --scenarios scenarios.json --out ref-new.json`, and `--slow` for the six timeout scenarios (`ref-slow.json`), merged in scenario order |
 | `persona.yaml` | The engine persona | Written from the observations below |
 
@@ -38,10 +38,11 @@ Scenario ids are those of `transcripts.json`.
   are accepted (`ehlo-case`).
 - **Early talker** (`early-ehlo`, `early-crlf`, `early-binary`, `early-after-delay`): input
   before the greeting gets `554 5.5.0 … synchronization` and a close, without a banner; a
-  client that waits 200 ms gets the banner. The real check is an instant pending-input test;
-  `early_talker_window_ms: 10` is the engine's approximation (any value below 200 ms fits).
-  `early_talker_pending_check` is not used: looking right after `accept`, before Postfix would,
-  misses bytes still on their way.
+  client that waits 200 ms gets the banner. Measured inside the container on 2026-12-22: input
+  sent with the connection was refused 20 times of 20, input sent 0.5 ms or more later was
+  accepted 20 times of 20. `early_talker_window_ms: 1` is the smallest step of the engine's
+  timer. `early_talker_pending_check` is not used: looking right after `accept`, before
+  Postfix would, misses bytes still on their way.
 - **Command lines** (`simple-commands`, `unknown-commands`, `noop-*`, `rset-*`, `nul-*`, `crcrlf-*`, `long-line-*`,
   `http-*`, `header-line*`, `forbidden-*`):
   unknown verb `500 5.5.2`, empty line `500 5.5.2 Error: bad syntax`, invalid UTF-8
@@ -61,15 +62,27 @@ Scenario ids are those of `transcripts.json`.
 - **RCPT and recipients** (`rcpt-*`): `Syntax: RCPT TO:<address>`, `5.1.3` bad
   address, `NOTIFY=BOGUS` 501, `ORCPT` accepted, need MAIL; the user list is every local name
   the scenarios saw accepted (`rcpt-local`, `rcpt-aliases`); `+` extension, case-insensitive domain and user,
-  quoted local part echoed unquoted, `%`, `!`, an extra `@` and address literals relayed
-  (`454 4.7.1`); 1000 recipients then `452 4.5.3`.
+  quoted local part echoed unquoted, `%`, `!`, an extra `@` and address literals of other hosts
+  relayed (`454 4.7.1`); 1000 recipients then `452 4.5.3`.
+- **Address forms** (`addr-*`): a path is read as RFC 822 tokens. Comments and blanks drop
+  out, quoting is removed, `\x` stands for `x`, `,` and `;` split addresses (one non-empty one
+  allowed), a `<…>` address may follow a phrase, the domain is a host name or an address
+  literal, a route is dropped only when the path starts with `@`, control bytes show as
+  spaces, a leading `-` is refused, a non-ASCII domain needs SMTPUTF8. `VRFY` reads the same
+  way and echoes its argument. `[10.231.8.10]` (the server's address) and `[127.0.0.1]` are
+  local.
+- **Parameters** (`params-*`): words split at blanks outside quotes and brackets; an unknown
+  one is echoed whole. DSN values: `ENVID` is any printable text with valid `+HH` escapes
+  (either case of hex digits) and no repeat; `ORCPT` needs a type and `;`, and well-formed
+  escapes; `NOTIFY` takes empty items; `RET`, `ENVID`, `NOTIFY` and `ORCPT` may not repeat.
 - **DATA** (`data-*`, `smuggle-*`, `bare-*`, `cr-*`, `eightbit-*`, `unterminated-*`): order of checks (DATA after BDAT, need RCPT `503`, no valid recipients
   `554`, then syntax), the 354 text, bare LF and bare CR accepted in content, NUL and 8-bit
   accepted, `552 5.3.4 Error: message file too big` after the whole message, pipelined command
   after the dot answered.
 - **BDAT** (`bdat-*`): chunk and final replies (size counted with normalised line endings),
   `521 … Syntax: BDAT count [LAST]` with close, `552 5.3.4 Chunk exceeds message size limit`
-  with close for `BDAT 99999999999`, the failed-transfer state (`551 5.0.0 Discarded …`, MAIL
+  with close above 15360000 bytes, counted with the message so far, `551 5.7.1 Null BDAT
+  request` for `BDAT 0` without LAST, the failed-transfer state (`551 5.0.0 Discarded …`, MAIL
   and RCPT after BDAT).
 - **VRFY, EXPN, ETRN** (`vrfy-*`, `expn-*`, `other-*`, `etrn-forms`): VRFY replies (known user echoed
   as sent, `{address}` stripped of brackets and route), EXPN not recognised, ETRN replies
@@ -100,6 +113,8 @@ lines were sent by hand with a small client; nothing replays them against a live
   `=`, or nothing after it); `501 5.5.4 Error: attribute value too long` (more than 255 bytes
   as sent); `501 5.5.4 Bad XCLIENT attribute name: bogus` (the name as sent, possibly empty);
   `501 5.5.4 Bad ADDR syntax: …` (the canonical name, the decoded value).
+- A refused value is shown decoded, cut at the first NUL, with control bytes, invalid UTF-8
+  and, for ADDR and DESTADDR (XFORWARD: NAME and ADDR), ` "();<>@\` replaced by `?`.
 - Values refused: NAME and REVERSE_NAME that are not host names (`a..b`, `-x`, `a-.b`, `123`,
   `1.2.3.4`, a trailing dot, a space, a 64-byte label; `a_b` and `a.123` pass); ADDR and
   DESTADDR that are not IPv4 (`IPV6:…` too: `inet_protocols = ipv4`); PORT and DESTPORT that
@@ -118,8 +133,7 @@ lines were sent by hand with a small client; nothing replays them against a live
   XFORWARD stays available, and XFORWARD ADDR changes no decision.
 
 Not observed: whether XCLIENT LOGIN changes what AUTH or EHLO answer (SASL is off).
-One difference is kept: XFORWARD echoes a refused value with a space as `a?b`, the engine as
-`a b`.
+An unknown attribute name keeps its control bytes on the reference; the engine removes them.
 
 ## Unreached or assumed
 
@@ -128,16 +142,15 @@ One difference is kept: XFORWARD echoes a refused value with a space as `a?b`, t
 - `starttls.unavailable`: TLS is always offered; set to the observed unknown-command reply.
 - `timeouts.tls_handshake_secs: 300`: the reference closed a stalled handshake silently within
   the 330 s window of `timeout-starttls`; the exact time was not measured.
-- `data.bdat_chunk_limit: 99999999998`: `BDAT 10240001 LAST` is read before it is refused,
-  `BDAT 99999999999 LAST` is refused at once; the real threshold lies between the two.
 - `bdat_discarded` `{chunk_size}`: every observation had one chunk after the error, so chunk
   size and cumulative size could not be told apart.
 - `data.failed`, `replies.need_helo`, `replies.shutdown`, `mail.auth_required`, `etrn.ok`:
   unreachable on this reference (no queue failure, `require_helo` off, no shutdown during a
   capture, no SASL, no ETRN domain); RFC wording or an observed reply.
-- `queue_id: "{usec_HEX:5}{rand_HEX:5}"`: observed ids are 9 or 10 upper-case hex digits
-  (Postfix short ids: five digits of the microseconds, then the queue file's inode number);
-  the engine writes the current microseconds and five random digits for the inode.
+- `queue_id: "{usec_HEX:5}{rand_HEX_nz:5}"`: observed ids are 9 or 10 upper-case hex digits
+  (Postfix short ids: five digits of the microseconds, then the queue file's inode number,
+  which has no leading zero); the engine writes the current microseconds and five random
+  digits, the first one not zero, for the inode.
 - Recipients: local accounts the scenarios did not probe (other system accounts in the image's
   `/etc/passwd`) are rejected by the engine.
 
@@ -145,4 +158,4 @@ One difference is kept: XFORWARD echoes a refused value with a space as `a?b`, t
 
 `tests/postfix_parity.rs` repeats it: the quick scenarios against the engine, compared with
 `transcripts.json` and, when the lab reference is up, with the reference itself. Run again on
-2026-12-21 on Linux x86_64 with the image built from the same lab files.
+2026-12-22 on macOS arm64 with the image built from the same lab files.

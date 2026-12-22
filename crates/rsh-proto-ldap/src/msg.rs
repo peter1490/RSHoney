@@ -334,6 +334,9 @@ pub enum DecodePart {
     OperationTag,
     /// The message holds a message ID and nothing else.
     MissingOperation,
+    /// A primitive operation (a delete) sent in constructed form that does not decode as
+    /// one (the segmented DN is not tolerated).
+    OperationForm,
 }
 
 /// Decodes one framed LDAPMessage (exactly one element).
@@ -460,20 +463,34 @@ fn decode_inner(
 
 fn octets_of(r: &mut Reader<'_, '_>, what: &str) -> Result<Octets, BerError> {
     let t = r.read()?;
-    if !t.tag.same_slot(&Tag::OCTET_STRING) {
-        return Err(BerError::Malformed {
-            reason: format!("expected OCTET STRING for {what}, found {}", t.tag),
-        });
+    let ctx = r.ctx();
+    let slot = t.tag.same_slot(&Tag::OCTET_STRING);
+    if slot && (!t.tag.constructed || ctx.tolerance.constructed_string) {
+        return r.octets(&t).map(Octets);
     }
-    r.octets(&t).map(Octets)
+    if ctx.tolerance.wrong_tag {
+        // The contents octets as they are, whatever the tag (liblber's `m`).
+        ctx.deviate(Deviation::WrongTag)?;
+        return Ok(Octets(t.value.to_vec()));
+    }
+    if slot {
+        // Reports (and rejects) the segmented string.
+        return r.octets(&t).map(Octets);
+    }
+    Err(BerError::Malformed {
+        reason: format!("expected OCTET STRING for {what}, found {}", t.tag),
+    })
 }
 
 fn int_of(r: &mut Reader<'_, '_>, tag: Tag, what: &str) -> Result<i64, BerError> {
     let t = r.read()?;
     if !t.tag.same_slot(&tag) || t.tag.constructed {
-        return Err(BerError::Malformed {
-            reason: format!("expected {tag} for {what}, found {}", t.tag),
-        });
+        if !r.ctx().tolerance.wrong_tag {
+            return Err(BerError::Malformed {
+                reason: format!("expected {tag} for {what}, found {}", t.tag),
+            });
+        }
+        r.ctx().deviate(Deviation::WrongTag)?;
     }
     r.integer(&t)
 }
@@ -481,9 +498,12 @@ fn int_of(r: &mut Reader<'_, '_>, tag: Tag, what: &str) -> Result<i64, BerError>
 fn bool_of(r: &mut Reader<'_, '_>, what: &str) -> Result<bool, BerError> {
     let t = r.read()?;
     if t.tag != Tag::BOOLEAN {
-        return Err(BerError::Malformed {
-            reason: format!("expected BOOLEAN for {what}, found {}", t.tag),
-        });
+        if !r.ctx().tolerance.wrong_tag {
+            return Err(BerError::Malformed {
+                reason: format!("expected BOOLEAN for {what}, found {}", t.tag),
+            });
+        }
+        r.ctx().deviate(Deviation::WrongTag)?;
     }
     r.boolean(&t)
 }
@@ -585,7 +605,12 @@ fn decode_op(
             return Ok(ProtocolOp::UnbindRequest);
         }
         (10, false) => return Ok(ProtocolOp::DelRequest(Octets(t.value.to_vec()))),
-        (10, true) => return outer.octets(t).map(|v| ProtocolOp::DelRequest(Octets(v))),
+        (10, true) => {
+            *part = Some(DecodePart::OperationForm);
+            let v = outer.octets(t)?;
+            *part = None;
+            return Ok(ProtocolOp::DelRequest(Octets(v)));
+        }
         (16, false) => {
             *part = Some(DecodePart::Abandon);
             let id = ber::integer_value(t.value, ctx)?;
@@ -765,10 +790,14 @@ fn decode_op(
         }
         23 => {
             let n = r.read()?;
-            if !n.tag.same_slot(&Tag::ctx(0, false)) {
+            let name = if n.tag.same_slot(&Tag::ctx(0, false)) {
+                Octets(r.octets(&n)?)
+            } else if ctx.tolerance.wrong_tag {
+                ctx.deviate(Deviation::WrongTag)?;
+                Octets(n.value.to_vec())
+            } else {
                 return Err(BerError::malformed("extended request name"));
-            }
-            let name = Octets(r.octets(&n)?);
+            };
             let mut value = None;
             if let Some(v) = r.read_if(Tag::ctx(1, false))? {
                 value = Some(Octets(r.octets(&v)?));

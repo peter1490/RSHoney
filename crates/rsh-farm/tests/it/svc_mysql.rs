@@ -518,6 +518,76 @@ async fn host_statements_are_captured_stored_and_answered_never_run() {
     farm.stop().await;
 }
 
+/// A password the attacker writes in a statement is in its credential event only: not in the
+/// file event of the captured statement, whose name and targets may be connection strings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attackers_password_is_in_its_credential_event_only() {
+    let mut farm = my_farm(Variant::A).await;
+    let addr = farm.addr(DECOY_IP, MY);
+    let (mut c, l) = MyConn::open(addr, true, APPUSER.0, APPUSER.1, Some("app")).await;
+    assert!(l.ok, "{l:?}");
+    for sql in [
+        "CHANGE MASTER TO MASTER_HOST='203.0.113.5', MASTER_PASSWORD='Attacker-pw-81'",
+        "CHANGE REPLICATION SOURCE TO SOURCE_HOST='203.0.113.5', SOURCE_PASSWORD='Attacker-pw-82'",
+        "CREATE SERVER s FOREIGN DATA WRAPPER mysql OPTIONS (HOST '203.0.113.5', \
+         PASSWORD 'Attacker-pw-83')",
+        "CREATE TABLE t (id int) ENGINE=FEDERATED \
+         CONNECTION='mysql://fed:Attacker-pw-84@203.0.113.5:3306/d/t'",
+    ] {
+        let _ = c.query(sql).await;
+    }
+    c.quit().await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let files = of_dataset(&v, "rshoney.file");
+    assert!(
+        files.iter().any(|f| f.to_string().contains("<redacted>")),
+        "no captured target was cut: {}",
+        dump(&files)
+    );
+    for p in raw_payloads(&farm) {
+        assert!(
+            p.contains("\"rshoney.credential\"") || !p.contains("Attacker-pw-8"),
+            "{p}"
+        );
+    }
+    let credentials = of_dataset(&v, "rshoney.credential");
+    for password in ["81", "82", "83", "84"].map(|n| format!("Attacker-pw-{n}")) {
+        assert!(
+            credentials
+                .iter()
+                .any(|e| e.to_string().contains(&password)),
+            "{password}: {}",
+            dump(&credentials)
+        );
+    }
+    farm.stop().await;
+}
+
+/// A length limit keeps no start of a honey password: neither the engine's (1024 bytes in this
+/// persona) nor the farm's (1024 characters).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_statement_keeps_no_start_of_a_honey_password() {
+    for variant in [Variant::B, Variant::A] {
+        let mut farm = my_farm(variant).await;
+        let addr = farm.addr(DECOY_IP, MY);
+        let (mut c, l) = MyConn::open(addr, false, LEGACY.0, LEGACY.1, None).await;
+        assert!(l.ok, "{l:?}");
+        // Eight bytes of the password are within the limit.
+        let filler = "x".repeat(1024 - "SELECT '".len() - 8);
+        let _ = c.query(&format!("SELECT '{filler}{}'", APPUSER.1)).await;
+        c.quit().await;
+        drop(c);
+        let v = farm.wait_summaries(1).await;
+        assert!(!commands(&v, "SELECT '").is_empty(), "{v:?}");
+        for p in raw_payloads(&farm) {
+            assert!(!p.contains(&APPUSER.1[..6]), "{p}");
+        }
+        farm.stop().await;
+    }
+}
+
 fn infile_statement() -> impl Strategy<Value = String> {
     let path = "[ -~]{0,40}";
     prop_oneof![
@@ -846,12 +916,29 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
                 .await;
             assert!(!l.ok, "{l:?}");
             let v = farm.wait_summaries(4).await;
+            // The password written in ALTER USER is a credential of its own (nothing was
+            // checked, hence refused), once, and the engine cuts the literal out of the
+            // statement itself, with its own marker.
+            let written: Vec<&Value> = of_dataset(&v, "rshoney.credential")
+                .into_iter()
+                .filter(|e| str_at(e, "/rshoney/credential/mechanism") == "mysql_statement")
+                .collect();
+            assert_eq!(written.len(), 1, "{v:?}");
+            assert_eq!(str_at(written[0], "/user/name"), APPUSER.0, "{v:?}");
+            assert_eq!(
+                str_at(written[0], "/rshoney/credential/secret/state"),
+                "redacted"
+            );
+            assert_eq!(
+                str_at(written[0], "/rshoney/credential/password_path"),
+                "statement"
+            );
             assert!(
                 commands(&v, "ALTER USER").first().is_some_and(|e| str_at(
                     e,
                     "/process/command_line"
                 )
-                .contains("[redacted]")),
+                .contains("'<redacted>'")),
                 "{v:?}"
             );
             let p = raw_payloads(&farm);

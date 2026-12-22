@@ -38,8 +38,9 @@ pub struct PgServiceDescriptor {
     /// TLS for `SSLRequest` and direct TLS, when the surface has no `tls` block.
     #[serde(default)]
     pub tls: Option<TlsRef>,
-    /// Answer to a `GSSENCRequest` sent as the first packet.
-    pub gss_encryption: GssEncryption,
+    /// Answer to a `GSSENCRequest`. Absent: the engine persona's `tls.gssenc` applies.
+    #[serde(default)]
+    pub gss_encryption: Option<GssEncryption>,
     /// Statements that would touch the host on a real server.
     pub captured: CapturedSpec,
     /// Per-session limits.
@@ -65,15 +66,22 @@ fn default_cancel_keys() -> usize {
     4096
 }
 
-/// How the first packet's `GSSENCRequest` is answered.
+/// How a `GSSENCRequest` is answered, in place of the engine persona's `tls.gssenc`.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "answer", rename_all = "snake_case", deny_unknown_fields)]
 pub enum GssEncryption {
-    /// The engine's refusal: the single byte `N`, then the startup continues.
+    /// The single byte `N`, then the startup continues (persona `tls.gssenc: refuse`).
     Refuse,
-    /// Close the connection without a word.
+    /// The single byte `G`; the engine takes the client's first token (a credential) and
+    /// closes, as there is no GSSAPI acceptor (persona `tls.gssenc: accept`).
+    Accept {
+        /// Largest token accepted; longer ones close at once.
+        max_token_bytes: u32,
+    },
+    /// Close the connection without a word (first packet only; the engine cannot do it).
     Close,
-    /// Send these exact bytes (hex; for example an old server's `ErrorResponse`), then close.
+    /// Send these exact bytes (hex; for example an old server's `ErrorResponse`), then close
+    /// (first packet only; the engine cannot do it).
     Reply {
         /// The bytes, hex.
         reply_hex: String,
@@ -243,7 +251,7 @@ impl PgServiceDescriptor {
 
     /// Internal consistency.
     pub fn validate(&self) -> Result<(), String> {
-        if let GssEncryption::Reply { reply_hex } = &self.gss_encryption {
+        if let Some(GssEncryption::Reply { reply_hex }) = &self.gss_encryption {
             match hex::decode(reply_hex) {
                 Ok(b) if !b.is_empty() && b.len() <= 4096 => {}
                 _ => return Err("gss_encryption.reply_hex: 1 to 4096 bytes of hex".into()),
@@ -327,7 +335,7 @@ mod tests {
     #[test]
     fn unknown_fields_and_missing_sections_are_refused() {
         assert!(PgServiceDescriptor::from_yaml("persona: p\nbanner: x\n").is_err());
-        // No default for the GSS answer, the captured rules or the limits.
+        // No default for the captured rules or the limits.
         assert!(PgServiceDescriptor::from_yaml("persona: p\ndialect: d\n").is_err());
     }
 
@@ -335,11 +343,11 @@ mod tests {
     fn bad_values_are_refused() {
         let mut d = PgServiceDescriptor::from_yaml(&fixture("illustrative-postgres-service.yaml"))
             .unwrap_or_else(|e| panic!("{e}"));
-        d.gss_encryption = GssEncryption::Reply {
+        d.gss_encryption = Some(GssEncryption::Reply {
             reply_hex: "zz".into(),
-        };
+        });
         assert!(d.validate().is_err());
-        d.gss_encryption = GssEncryption::Refuse;
+        d.gss_encryption = None;
         d.limits.max_statements = 0;
         assert!(d.validate().is_err());
     }

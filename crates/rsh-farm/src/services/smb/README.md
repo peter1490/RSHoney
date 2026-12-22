@@ -13,7 +13,7 @@ pub fn service() -> Arc<dyn Service>;                         // registry entry
 pub struct SmbService;                                        // name "smb"
 pub struct SmbInstance;                                       // one surface of one decoy version
 impl SmbInstance { pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String>; }
-pub mod descriptor { SmbDescriptor, ShareSpec, ErrorMap, FsErrorKind, ServiceLimits,
+pub mod descriptor { SmbDescriptor, ShareSpec, ListingOrder, ErrorMap, FsErrorKind, ServiceLimits,
                      PERSONA_KIND = "smb-persona", MANIFEST_KIND = "vfs-manifest" }
 pub const DESCRIPTOR_KIND: &str = "smb";
 ```
@@ -43,7 +43,15 @@ shares:                                 # one entry per reachable disk share of 
                                         # (limits.max_open_handles bounds open files)
     providers: {}                       # content providers the manifest names (templates)
     alternate_streams: false            # default false: keep the manifest's rules;
-                                        # true: NTFS named streams in this share's world
+                                        # true: clients may create, write, read and list
+                                        # NTFS named streams (`name:stream`)
+    listing: name                       # name (default): sorted, ignoring case; creation:
+                                        # manifest order, then the order entries were created
+homes:                                  # optional, one ShareSpec as above: the home shares of a
+  manifest: illustrative-share-empty    # persona with `homes` (Samba [homes]). Each persona
+  config: { ... }                       # account that accepts smb, and the guest name when
+                                        # anonymous or guest sessions have a home, gets its own
+                                        # world (`fs_id` suffixed with the name)
 errors:                                 # VFS errors with no single SMB meaning -> engine error
   invalid_name: not_found               # one of: not_found, path_not_found, not_a_directory,
   reserved_name: not_found              #   is_a_directory, already_exists, not_empty,
@@ -60,6 +68,8 @@ errors:                                 # VFS errors with no single SMB meaning 
 limits:                                 # bounds around the engine, invisible to clients
   event_queue: 1024                     # engine events queued; past it dropped and counted
   max_events: 2000                      # events per session; past it dropped and counted
+  kept_events: 100                      # optional: of those, kept for each kind of what the
+                                        # client did (default: max_events / 20; at most / 5)
   max_stored_file_bytes: 262144         # bytes of one written file kept in the recording
   max_stored_files: 16                  # written files stored per session
 ```
@@ -67,8 +77,10 @@ limits:                                 # bounds around the engine, invisible to
 Build rules (a failed rule refuses the decoy version with a message naming the document):
 the descriptor, the engine persona, the NTLM persona and every manifest must exist and parse;
 the persona must validate; every share of the descriptor must be a disk share of the persona;
-every disk share some session kind may reach (any non-null `access`) must have a filesystem.
-Warnings (reported by `--check`): no account accepts `smb` while anonymous and guest are off;
+every disk share some session kind may reach (any non-null `access`) must have a filesystem;
+`homes` needs a persona with home shares.
+Warnings (reported by `--check`): a persona with home shares and no `homes` (connecting one
+fails); no account accepts `smb` while anonymous and guest are off;
 the persona's NetBIOS name is not the decoy persona's host name; a writable share on a
 read-only filesystem; an `actor_quota` on a private world.
 
@@ -107,7 +119,7 @@ chunk and path lengths from `config.limits` and the manifest's rules.
 
 Written content is stored in the recording (`BodyRole::Upload`) and never executed or
 interpreted. Attacker paths reach only the virtual filesystem: the engine refuses `.`/`..`,
-leading separators, streams other than `::$DATA`, forbidden characters, long components and
+leading separators, streams other than `::$DATA` (unless the share keeps streams), forbidden characters, long components and
 deep paths; the VFS applies the manifest's reserved names, trailing dot and space stripping,
 length and depth limits. A UNC path naming another server is answered from the local shares.
 The service names no socket, file or process API (tested).
@@ -127,6 +139,14 @@ SESSION_SETUP answer is accepted) and tree-connects `IPC$`. It then disconnects 
 `srvsvc`, so `smbutil view` lists nothing. Its guest login and `-a` anonymous login are refused
 too. Both failures happen inside `rsh-proto-smb`, not in this service, and are not diagnosed.
 
+**The captured Samba 4.22.11 persona** (`tests/it/svc_smb_captured.rs`) is served through the
+farm and compared with the engine alone over the same documents: the 115 corpus probes (frames
+and how the connection ends, random and clock values zeroed) and, logged in as both accounts,
+the tree connect, listing and content of every share. All are equal. This is not a comparison with
+Samba: no answer of the reference was kept, and the persona values are themselves marked
+UNVERIFIED in the engine's `PROVENANCE.md`. The share trees are copied from the reference's
+Dockerfile; allocation sizes and file ids are not compared.
+
 Not verified against a real Windows server: every fixture (`illustrative-*`) is written from
 documentation and memory; the error map choices (which status a reserved name or a quota gives)
 are plausible, not observed. No Windows, Samba or impacket client was run against the service.
@@ -145,13 +165,6 @@ are plausible, not observed. No Windows, Samba or impacket client was run agains
   the engine offers (status answers from the persona).
 * Status names in events are hex codes, not `STATUS_*` names.
 * macOS `smbutil` share listing and anonymous logon fail in the engine (see above).
-* Alternate data streams: `alternate_streams: true` turns on rsh-vfs named streams in the
-  share's world (the manifest's own `rules.alternate_streams` is kept when the field is
-  false), but `rsh-proto-smb` still refuses named streams in `CREATE` names
-  (`STATUS_OBJECT_NAME_NOT_FOUND` from its persona) and answers `FileStreamInformation` from
-  its persona's `default_stream_name`; its `SmbFilesystem` trait has no stream hook, so
-  `Vfs::list_streams` is not reached. Needs an engine hook (open by stream name, stream
-  listing) in `rsh-proto-smb`.
 * Handles are matched to engine opens by share and path (the engine's filesystem trait has
   no open identifier): two opens of one file share the newest handle for reads and writes;
   a rename moves every handle of the renamed path; the handles of a `CREATE` are kept only

@@ -22,6 +22,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod address;
 mod auth;
 mod command;
 mod data;
@@ -30,6 +31,7 @@ mod handler;
 mod persona;
 mod policy;
 mod reply;
+mod secrets;
 mod session;
 mod sink;
 mod stream;
@@ -47,11 +49,11 @@ pub use handler::{EventLog, NullObserver, SmtpHandler, SmtpObserver, SmtpService
 pub use ipnet::IpNet;
 pub use persona::{
     AuthCheck, AuthConfig, BareLfPolicy, BdatCheck, CheckOrder, DataCheck, DataConfig, DateFormat,
-    EhloConfig, EndOfData, ErrorCount, ErrorEnforce, ErrorPolicy, EtrnCheck, EtrnConfig,
-    FinalToken, FlushPolicy, ForbiddenCommands, GreetingConfig, HeloCharset, HeloConfig,
-    HeloValidation, Identity, JunkPolicy, KeywordSets, Limits, LineEnding, LineSplit, MailCheck,
-    MailConfig, MechanismKind, OverLongLine, OversizeAction, PersonaError, PipeliningPolicy,
-    ProxyCheck, ProxyCommandConfig, ProxyForm, ProxyValue, RcptCheck, RcptConfig,
+    DsnSyntax, EhloConfig, EndOfData, EnvelopeSyntax, ErrorCount, ErrorEnforce, ErrorPolicy,
+    EtrnCheck, EtrnConfig, FinalToken, FlushPolicy, ForbiddenCommands, GreetingConfig, HeloCharset,
+    HeloConfig, HeloValidation, Identity, JunkPolicy, KeywordSets, Limits, LineEnding, LineSplit,
+    MailCheck, MailConfig, MechanismKind, OverLongLine, OversizeAction, PersonaError,
+    PipeliningPolicy, ProxyCheck, ProxyCommandConfig, ProxyForm, ProxyValue, RcptCheck, RcptConfig,
     RecipientDirectory, Replies, SizeCount, SmtpPersona, SoftDelayScope, StartTlsCheck,
     StartTlsConfig, StartTlsPipelined, SyntaxRules, Timeouts, VerifyBehaviour, ViolationAction,
     XclientEffects,

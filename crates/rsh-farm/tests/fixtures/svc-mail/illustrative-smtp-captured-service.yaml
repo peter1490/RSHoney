@@ -1,0 +1,12 @@
+# UNVERIFIED — not captured from a reference system
+#
+# SMTP service descriptor for the farm's replay of the Postfix 3.10.13 capture: the captured
+# engine persona of `rsh-proto-smtp` (`captured-postfix-3.10.13`) and the captured Postfix TLS
+# persona of `profiles/tls`, both read in place. No local delivery: the reference's mail went
+# nowhere a client could see. The certificate is the decoy persona's, not the reference's.
+persona: captured-postfix-3.10.13
+tls:
+  tls_persona: captured-postfix-3.10.13
+  certificate: mail
+bridge:
+  event_queue: 8192

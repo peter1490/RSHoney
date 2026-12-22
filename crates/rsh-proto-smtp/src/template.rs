@@ -21,12 +21,13 @@
 //! | `{mechanism}` | SASL mechanism of the current AUTH command |
 //! | `{challenge}` | base64 server challenge or token in a 334 prompt |
 //! | `{param}` | the MAIL/RCPT parameter or XCLIENT/XFORWARD attribute name a reply is about (sanitised) |
-//! | `{value}` | the XCLIENT/XFORWARD value a reply refuses (sanitised) |
+//! | `{value}` | the XCLIENT/XFORWARD value a reply refuses (ASCII controls removed; see `value_mask`) |
 //! | `{address}` | the address looked up by VRFY/EXPN, without brackets (sanitised) |
 //! | `{domain}` | the ETRN domain, without its option character (sanitised) |
 //! | `{ret}`, `{envid}` | DSN `RET` and `ENVID` of the transaction (sanitised) |
 //! | `{notify}`, `{orcpt}` | DSN `NOTIFY` and `ORCPT` of the current RCPT (sanitised) |
 //! | `{rand_hex:N}`, `{rand_HEX:N}` | N random hexadecimal digits, lower or upper case |
+//! | `{rand_HEX_nz:N}` | N random upper-case hexadecimal digits, the first not `0` |
 //! | `{rand_alnum:N}`, `{rand_digits:N}` | N random alphanumeric characters or digits |
 //! | `{usec_HEX:N}` | microseconds of the current second in upper-case hex, at least N digits (the start of a Postfix short queue id) |
 //! | `{uuid}`, `{UUID}` | a random version-4 UUID, lower or upper case |
@@ -88,6 +89,7 @@ enum Var {
     Orcpt,
     RandHex(u8),
     RandHexUpper(u8),
+    RandHexUpperNonZero(u8),
     RandAlnum(u8),
     RandDigits(u8),
     UsecHexUpper(u8),
@@ -233,6 +235,7 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "UUID" => no_arg(Var::UuidUpper),
         "rand_hex" => Ok(Var::RandHex(len(arg)?)),
         "rand_HEX" => Ok(Var::RandHexUpper(len(arg)?)),
+        "rand_HEX_nz" => Ok(Var::RandHexUpperNonZero(len(arg)?)),
         "rand_alnum" => Ok(Var::RandAlnum(len(arg)?)),
         "rand_digits" => Ok(Var::RandDigits(len(arg)?)),
         "usec_HEX" => Ok(Var::UsecHexUpper(len(arg)?)),
@@ -358,7 +361,17 @@ impl<'a> RenderContext<'a> {
             Var::QueueId => out.push_str(self.queue_id.unwrap_or("")),
             Var::Mechanism => push_sanitised(self.mechanism, self.echo_max, out),
             Var::Param => push_sanitised(self.param, self.echo_max, out),
-            Var::Value => push_sanitised(self.value, self.echo_max, out),
+            // ASCII controls only: a refused XCLIENT value keeps other characters as the
+            // reference prints them.
+            Var::Value => {
+                if let Some(v) = self.value {
+                    out.extend(
+                        v.chars()
+                            .filter(|c| !c.is_ascii_control())
+                            .take(self.echo_max),
+                    );
+                }
+            }
             Var::Address => push_sanitised(self.address, self.echo_max, out),
             Var::Domain => push_sanitised(self.domain, self.echo_max, out),
             Var::Ret => push_sanitised(self.ret, self.echo_max, out),
@@ -402,6 +415,10 @@ impl<'a> RenderContext<'a> {
             }
             Var::RandHex(n) => push_random(self.env, n, b"0123456789abcdef", out),
             Var::RandHexUpper(n) => push_random(self.env, n, b"0123456789ABCDEF", out),
+            Var::RandHexUpperNonZero(n) => {
+                push_random(self.env, 1, b"123456789ABCDEF", out);
+                push_random(self.env, n.saturating_sub(1), b"0123456789ABCDEF", out);
+            }
             Var::RandAlnum(n) => push_random(
                 self.env,
                 n,
@@ -491,6 +508,21 @@ mod tests {
         let mut ctx = RenderContext::new(&env, &conn, "h", None);
         ctx.sender = Some("a\r\n250 injected\0@b");
         assert_eq!(t.render_string(&ctx), "<a250 injected@b>");
+    }
+
+    #[test]
+    fn non_zero_hex_never_starts_with_zero() {
+        let env = rsh_base::TestEnv::default();
+        let conn = ConnInfo::for_test();
+        let ctx = RenderContext::new(&env, &conn, "h", None);
+        let t = Template::parse("{rand_HEX_nz:5}").unwrap();
+        for _ in 0..200 {
+            let v = t.render_string(&ctx);
+            assert_eq!(v.len(), 5);
+            assert!(!v.starts_with('0'), "{v}");
+            assert!(v.chars().all(|c| matches!(c, '0'..='9' | 'A'..='F')));
+        }
+        assert!(Template::parse("{rand_HEX_nz:0}").is_err());
     }
 
     #[test]

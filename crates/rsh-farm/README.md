@@ -173,13 +173,26 @@ for a URL, none for a file), dark_after_ms 86400000 (1000..=86400000, in force w
 max_age_ms), max_clock_skew_ms 3600000}; a URL uses `desired_state.ca_file` and `token_file`), `ops` (listen, default 127.0.0.1:9101; non-loopback refused unless
 allow_non_loopback), `http` (default_conn_policy, store_bodies_from, handlers,
 ntlm_verdict_mechanisms (profile extractor mechanisms that take the NTLM exchange's verdict;
-empty: off), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
+empty: off; below), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
 max_value_bytes 4096, session_ttl_secs 86400, actor_ttl_secs 2592000}: WASM handler state
 kept in the state store), `honeytokens` (values, key_file, derived_hex_digits; keyring_file
 and kinds_file (the platform's rsh-honeytoken keyring and kind descriptors, the pipeline's
 files: tokens whose kind maps to a descriptor are minted, not derived), kinds (declared kind
 → descriptor), tokens (`<pack>/<token>` → descriptor), min_tag_bits 20, max_placements
 65536; placements kept in `state_dir/honeytoken-placements.json`).
+
+**NTLM verdicts.** For a profile without `token_exchange` extractors, the farm runs the
+NTLM/Negotiate exchange of `ntlm_by_profile` itself and hands the profile runtime the
+request's verdict (`rsh_profile::RequestExtras`) under each mechanism of
+`http.ntlm_verdict_mechanisms`, for example `[ntlm]` with an extractor
+`{ id: ntlm, mechanism: ntlm, scheme: { external: {} } }`. Routes then match
+`auth: { state: …, extractor: ntlm }`: `accepted` or `rejected` when the exchange completes,
+`challenged` while it goes on (`${auth.challenge}` is the server's token), `failed` for a token
+that does not decode (`malformed`) and for any other `Authorization` header, HTTP/2 or a
+profile without an NTLM persona (`unsupported`). Without an `Authorization` header there is no
+verdict. The honey accounts are never asked for such a mechanism, and only the exchange's own
+credential is reported. An external extractor whose mechanism is not named extracts nothing
+(warned at build).
 
 **Desired state and twins.** `twin_pools` size the twin kinds (`kind_by_pool`, else the pool
 name): at start, from the last good desired state, warm twins `min(min_warm, max_twins)`,
@@ -387,7 +400,8 @@ annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin
 `rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
-Every session ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
+An SMB path anomaly is reported once for a path, not once for each call on it. Every session
+ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
 close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
 (`event.action: datagram-summary`, `rshoney.connection.aggregate` with counts of datagrams,
@@ -396,14 +410,61 @@ anomalies (`rshoney.anomaly`, protocol `farm` or the engine): `budget_refused` (
 per source and window, plus a window summary) and `events_dropped` (a service queue dropped
 events; a few events per session, never one per drop).
 
-**Redaction.** The `Emitter` redacts every event before it is published: any honey password
-of the decoy's persona accounts (enabled or not) is replaced by `[redacted]` wherever it
-occurs as a substring of a string field, whichever service built the event
-(`shared::auth::HoneyAuth::redact_json`). Services also redact at the source (statement
-text, credential identity fields), so the central pass is a second line. Counters:
-`events_redacted`, `events_redaction_failed` (an event that could not be re-read is dropped,
-not published). The persona's fact tree given to documents and placeholders has no
-`accounts[].password` and no `certificates[].reference`.
+**Redaction.** Passwords belong in `rshoney.credential` events, where they are sealed or
+redacted downstream. One rule (`shared::redact`): **only bytes that a credential event of the
+same session reports are cut, and nothing else is.** The emitter notes what each credential
+event reports (`Emitter::reported`), takes it back when that event is dropped, and every
+function that cuts takes that record as its input. A password is cut where it stands: the rest
+of the statement, header or line stays readable. What no event reports (a line cut short, a
+`Basic` value that is not base64, a payload in the place of a password, anything past a limit)
+stays as sent: it is evidence.
+
+Where a reported password is cut, always where it was read:
+
+* **SQL** (PostgreSQL, MySQL, TDS): in the statement that writes it, and in the targets, names
+  and command lines taken from it (one that is the password whole is cut, unless the request
+  also writes that literal as something else). A TDS call: the argument it was read from, not
+  every argument with the same text. A string continued over lines or comments is one
+  password. A part of a concatenation (`'a' || 'b'`, `CONCAT(…)`) is reported by nothing and
+  cut nowhere. `password=@p`, with `@p` a variable of the request, names no password.
+* **HTTP**: the `Authorization` and `Proxy-Authorization` credentials, the password of a
+  `user:password@` URL (reported percent-decoded, as a `url_userinfo` credential), and the
+  header, query parameter or cookie the profile reads a password from. The same text anywhere
+  else stays: it is what the client sent as something else. So does the same base64 in
+  `X-Auth`, in a cookie the profile does not name, or in any other field.
+* The authentication lines of an anomaly excerpt (IMAP, POP3, FTP), held until the command
+  reports; RDP excerpt bytes, as text or UTF-16LE.
+
+The LDAP and SMTP engines hide the passwords of their own events: the farm cuts nothing there.
+
+**Credentials under load.** A password is cut only once its credential event has a place. A
+service event queue keeps 64 slots past `event_queue` for credential events alone, and the
+PostgreSQL, MySQL and Redis engines wait for room, at most `credential_wait_ms` (1000 by
+default, `bridge` or `capture` section of the service descriptor), before they take the next
+command: a flood is slowed instead of losing evidence. A credential event that still finds no
+room, or that the sink refuses, is dropped and counted, reports nothing, and its password is
+cut from no other event. Residual: a sink that refuses an event after the queue took it loses
+a password the engine has already cut from its own record.
+
+Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
+persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a
+substring of a string field (`shared::auth::HoneyAuth::redact_json`), and no length limit
+keeps the start of one. Counters: `events_redacted`, `events_redaction_failed` (an event that
+could not be re-read is dropped, not published). The persona's fact tree given to documents
+and placeholders has no `accounts[].password` and no `certificates[].reference`. Possibly
+holding a password an attacker typed: shell command lines, stored statements, uploaded
+content, session recordings, LDAP search filters and CredSSP token excerpts (NTLM hash
+material). Not covered: in a PostgreSQL query of several statements, the text of those after a
+failing one is in no event (only the passwords they write are reported).
+
+**Event budget (SMB, RDP).** A session publishes at most `limits.max_events` events. Each of
+credentials, commands, files, honeytokens and outbound attempts has `limits.kept_events` of
+them to itself (absent: a twentieth of `max_events`, at least one; never more than a fifth).
+What is left is for any event: anomalies and protocol events live there, and so do those five
+kinds once their own share is used. So each session publishes at least `kept_events` events of
+each of the five kinds, however many of the others it causes. Nothing more is promised: past
+its share and the common part, an event is dropped and counted, and a dropped credential
+event's password is cut from no other event.
 
 **Contract with the pipeline.** Every bus message carries `Content-Type`,
 `Rsh-Schema-Version: 1`, `Rsh-Producer-Id: <producer id>` and `Nats-Msg-Id: <event id>`
@@ -557,13 +618,25 @@ transfer at full speed; an edited stack persona reaches its running address with
 restart, the next replies carry it and an open connection survives), `core_handover` (twin first with both
 sides recorded; refusal to the engine or closed; only lease endpoints; kill switches end
 relays promptly; a twin with egress refused for a `deny_all` decoy). The service suites (`svc_*`) need `--features all-services`.
+A service function that holds events by value can need hundreds of KiB of stack, and an
+overflow aborts the node. Sessions of SMB, RDP and LDAP run on 768 KiB workers, SNMP and IKE
+on 640 KiB, and command lines that recurse as deeply as the shell allows on a production
+worker's 2 MiB. The bounds were measured on debug builds on macOS arm64 only.
 No test talks to a real S3 store: the RustFS image is not present on the build machine
 (only an untagged layer), and the task forbids pulling it.
 
 ## Verified against a real system vs assumed
 
-Nothing in this crate was compared with a real appliance; wire fidelity is the engines' and
-the profiles' business. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
+Wire fidelity is the engines' and the profiles' business. The captured service personas are
+replayed through the farm against what their reference servers answered
+(`tests/it/svc_*_captured.rs`): Redis 8.12.2, MySQL 8.4.13, PostgreSQL 18.7, vsftpd 3.0.5,
+OpenSSH 10.0p1 and Postfix 3.10.13; what a replay leaves out is listed in its test and the
+service's README. OpenLDAP 2.6.10 and Samba 4.22.11 are compared with their engines run in process: how close
+the engines are to those references is the engines' matter (`svc_ldap_captured` names the
+scenarios that differ from OpenLDAP). The captured TLS personas of `profiles/tls` are served
+through the farm for HTTPS (Apache 2.4.72, nginx 1.30.9, WordPress 7.2.0: suite order and
+ALPN are checked, the handshake bytes are rsh-tls's business), FTP, SMTP and LDAP. No
+appliance was compared. Assumed here: delays rounded up to whole milliseconds on HTTP/1;
 HTTP/2 requests of one connection are answered one at a time; an HTTP/2 answer with no
 status code resets the stream; a miss with no degraded answer closes the connection without
 an answer; the twin connection is reused while answers are length-delimited. Tunnel: the
@@ -587,6 +660,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.
+- SFTP `hard_link` lets a user link a file they do not own. Linux with
+  `fs.protected_hardlinks=1` refuses that. Not captured (the capture only links over an
+  existing name): assumed.
 - `AuthPolicy::known_password` (rsh-base) still hands the clear password to engines that
   derive keys from it; removing it needs a proof-verification method in rsh-base and the
   engines moving to it.
@@ -617,12 +693,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   registry (`state_dir/honeytoken-registry.jsonl`) holds the planted values; two tokens whose
   placement numbers collide share one placement (and value); a registry write that fails
   while serving is logged and the value is kept for the life of the process only.
-- NTLM verdicts reach profile extractors only for the mechanisms listed in
-  `http.ntlm_verdict_mechanisms`, and only on the exchange that completed the handshake
-  (the runtime's `RequestExtras` verdict input is not used yet). A profile with
-  `token_exchange` extractors runs NTLM/Negotiate in the runtime; the farm's own stepping is
-  kept for the others. Digest credentials the engine captures have no verifier (the auth
-  policy rejects them). WASM handler state lives in the node's state store (not shared
+- A verdict covers one request: a request after the handshake, on the same connection and
+  without `Authorization`, has none (the profile keeps the login with its own session or flow
+  state). Digest credentials the engine captures have no verifier (the auth policy rejects
+  them). WASM handler state lives in the node's state store (not shared
   between nodes unless `state.kind: bus_kv`); `state.kind: bus_kv` with NATS needs the bus
   reachable at start; `handler_state.session_ttl_secs` and `actor_ttl_secs` are ignored; the
   state changes of a handler that returns no response are dropped.
@@ -648,11 +722,9 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   start, closed at `CLOSE` / transfer end and at every teardown); SMB handles are matched to
   engine opens by path because `rsh-proto-smb` exposes no open identity, and FTP downloads
   stay path-based (see the service READMEs).
-- SMB alternate data streams (`shares.*.alternate_streams`, default false) reach the share's
-  world only: `rsh-proto-smb` refuses named streams and answers stream queries from its
-  persona, with no filesystem hook to ask `Vfs::list_streams`.
-- Shell hard links: the farm forwards `ln` and saves link groups with `Vfs::link`, but
-  rsh-clishell's `MemFs` does not implement links yet, so they stay off until it does.
+- Redis persistence does not keep sorted sets and streams (`rsh-proto-redis` gives no public
+  way to export or restore them): a session that changed some reports `keyspace_not_saved`.
+- SSH `exec` takes no standard input (`rsh-clishell` has no entry point for it).
 - Windows `cmd` (`command_line.engine: cmd`, SSH and Telnet): runs only with a
   `cmd-dialect/<name>` the catalogue maps; no dialect ships with the farm.
 - Recorder: with a durable sink the chain checkpoint is required (`recorder.checkpoint_file`,

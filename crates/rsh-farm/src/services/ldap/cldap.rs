@@ -22,6 +22,7 @@ use crate::events::anomaly_payload;
 use crate::metrics::Metrics;
 use crate::services::ldap::telemetry::Telemetry;
 use crate::services::{DatagramIn, DatagramOut, ServiceInstance, SessionCtx, SessionEnd, TickCtx};
+use crate::shared::boxed;
 use crate::shared::window::{
     AggregationSettings, Aggregator, WindowSummary, reply_bound, summary_event,
 };
@@ -164,7 +165,7 @@ impl ServiceInstance for CldapInstance {
                     if let Payload::Anomaly(a) = &mut p {
                         a.extra.insert("request_bytes".into(), json!(payload.len()));
                     }
-                    publish.push(ctx.emitter.event(p));
+                    publish.push(boxed::event(&ctx.emitter, p));
                 }
                 for e in &events {
                     let (category, dedup) = Telemetry::cldap_kind(e);
@@ -174,7 +175,7 @@ impl ServiceInstance for CldapInstance {
                 }
             }
             for e in publish {
-                ctx.emitter.emit(e).await;
+                boxed::emit(&ctx.emitter, e).await;
             }
             replies
         })

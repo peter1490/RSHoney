@@ -59,6 +59,42 @@ fn raw_payloads(farm: &Farm) -> Vec<String> {
         .collect()
 }
 
+/// A length limit keeps no start of a honey password: the engine cuts arguments at 256 bytes,
+/// and nothing of the password within them may be left, as text or in hexadecimal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cut_argument_keeps_no_start_of_a_honey_password() {
+    let mut farm = redis_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    let r = c.cmd(&["AUTH", HONEY.0, HONEY.1]).await;
+    assert_eq!(text(&r), "OK", "{r:?}");
+    // Six bytes of the password are within the limit.
+    let filler = "x".repeat(256 - 6);
+    let long = format!("{filler}{}", HONEY.1);
+    let _ = c.cmd(&["SET", "k", &long, "NX"]).await;
+    let _ = c.cmd(&["EVAL", &long, "0"]).await;
+    // Not UTF-8: recorded in hexadecimal.
+    let binary = [b"\xff".as_slice(), HONEY.1.as_bytes()].concat();
+    let _ = c.cmd_bytes(&[b"SET", b"b", &binary]).await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    assert_events_valid(&v);
+    let hexed: String = HONEY
+        .1
+        .bytes()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let mut seen = 0;
+    for p in farm.publisher.messages() {
+        let p = String::from_utf8_lossy(&p.payload).into_owned();
+        seen += usize::from(p.contains("xxxxxxxx"));
+        assert!(!p.contains(&HONEY.1[..6]), "{p}");
+        assert!(!p.contains(&hexed), "{p}");
+    }
+    assert!(seen >= 2, "the commands were not reported");
+    farm.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authentication_commands_info_and_events() {
     let mut farm = redis_farm(ALPHA_SERVICE).await;
@@ -340,10 +376,31 @@ async fn classic_attacks_are_captured_and_never_carried_out() {
         str_at(scripts[0], "/rshoney/command/interface"),
         Some("lua")
     );
-    // The MIGRATE password is not in the events.
-    for p in raw_payloads(&farm) {
-        assert!(!p.contains("s3cret"), "{p}");
-    }
+    // The password of the MIGRATE command is the attacker's own, for the attacker's target:
+    // the engine reports it as a credential (nothing was checked, hence refused), once, and it
+    // is in no other event (the command's arguments are redacted).
+    let holding: Vec<String> = raw_payloads(&farm)
+        .into_iter()
+        .filter(|p| p.contains("s3cret"))
+        .collect();
+    assert_eq!(holding.len(), 1, "{holding:?}");
+    let event: serde_json::Value =
+        serde_json::from_str(&holding[0]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        str_at(&event, "/event/dataset"),
+        Some("rshoney.credential"),
+        "{event}"
+    );
+    assert_eq!(
+        str_at(&event, "/rshoney/credential/via"),
+        Some("MIGRATE"),
+        "{event}"
+    );
+    assert_eq!(
+        str_at(&event, "/rshoney/credential/result"),
+        Some("rejected"),
+        "{event}"
+    );
     farm.stop().await;
 }
 

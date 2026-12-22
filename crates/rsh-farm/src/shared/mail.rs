@@ -166,7 +166,10 @@ pub fn credential_event(
 // Events
 // ---------------------------------------------------------------------------------------------
 
-/// The anomaly event of a protocol anomaly. `code` is the engine's anomaly kind.
+/// The anomaly event of a protocol anomaly. `code` is the engine's anomaly kind. Its excerpt
+/// is `raw` as it is. The SMTP engine gives no bytes of a line that can hold a secret; IMAP
+/// holds the event in [`crate::shared::redact::Held`], which cuts the passwords the command
+/// reports out of it.
 pub fn anomaly_event(
     ctx: &SessionCtx,
     protocol: &str,
@@ -457,7 +460,7 @@ pub fn parse_head(head: &[u8]) -> MessageHead {
         fields
             .iter()
             .find(|(n, _)| n.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.chars().take(MAX_HEADER_VALUE).collect::<String>())
+            .map(|(_, v)| crate::shared::text::cap(v, MAX_HEADER_VALUE))
     };
     MessageHead {
         from: get("from").map(|v| addresses(&v)).unwrap_or_default(),
@@ -477,7 +480,7 @@ fn addresses(value: &str) -> Vec<String> {
         let Some(close) = after.find('>') else { break };
         let a = after.get(..close).unwrap_or("").trim();
         if !a.is_empty() && out.len() < 16 {
-            out.push(a.chars().take(320).collect());
+            out.push(crate::shared::text::cap(a, 320));
         }
         rest = after.get(close.saturating_add(1)..).unwrap_or("");
     }
@@ -485,7 +488,7 @@ fn addresses(value: &str) -> Vec<String> {
         for part in value.split(',') {
             let a = part.trim();
             if a.contains('@') && out.len() < 16 {
-                out.push(a.chars().take(320).collect());
+                out.push(crate::shared::text::cap(a, 320));
             }
         }
     }

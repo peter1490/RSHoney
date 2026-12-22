@@ -1,113 +1,77 @@
-//! NTLM/Negotiate verdicts fed back to the profile runtime.
+//! NTLM/Negotiate verdicts handed to the profile runtime.
 //!
-//! The HTTP session steps the NTLM/Negotiate token exchange itself (the profile language has
-//! no NTLM field source), before the runtime answers the request. For the profile's routes to
-//! depend on that exchange (`when: { auth: { state: accepted, extractor: <id> } }`), the
-//! runtime's [`AuthPolicy`] is a [`ProfileAuth`]: a credential the profile extracts with a
-//! mechanism listed in `http.ntlm_verdict_mechanisms` (for example an extractor reading the
-//! `Authorization` header with `mechanism: ntlm`) takes the verdict of the exchange the same
-//! request completed: `accepted` when the exchange accepted its credential, `rejected`
-//! otherwise (a negotiate or challenge leg, a failed or refused exchange, no exchange at all).
-//! Every other credential goes to [`HoneyAuth`] as before.
+//! The HTTP session steps the NTLM/Negotiate token exchange itself, before the runtime answers
+//! the request. For the profile's routes to depend on it (`when: { auth: { state: accepted,
+//! extractor: <id> } }`), the session gives the runtime the request's verdict
+//! ([`RequestExtras`], rsh-profile FORMAT.md §7.5) under each mechanism named in
+//! `http.ntlm_verdict_mechanisms`. An extractor of such a mechanism (best written
+//! `scheme: { external: {} }`) takes the verdict instead of reading fields, and the honey
+//! accounts are not asked:
 //!
-//! The verdict lives only while the runtime answers that request ([`NtlmVerdicts::set`]
-//! before, [`NtlmVerdicts::clear`] after), keyed by session; at most one entry per open
-//! session, bounded by [`MAX_VERDICTS`].
+//! - the exchange completed: `accepted` or `rejected`, with its captured credential;
+//! - it goes on: `challenged`, `${auth.challenge}` being the server's token;
+//! - the token was refused or did not decode: `failed` (`malformed`);
+//! - another `Authorization` header, or a request no exchange is run for (HTTP/2, no NTLM
+//!   persona): `failed` (`unsupported`);
+//! - no `Authorization` header: no verdict.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use rsh_profile::{AuthVerdict, RequestExtras};
 
-use parking_lot::Mutex;
-use rsh_base::{AuthDecision, AuthPolicy, BoxFuture, CapturedCredential, ConnInfo};
+/// The mechanisms whose extractors take the NTLM exchange's verdict.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerdictMechanisms(Vec<String>);
 
-use crate::shared::auth::HoneyAuth;
-
-/// Most verdicts held at once (one per session being answered).
-pub const MAX_VERDICTS: usize = 65_536;
-
-/// The verdicts of the exchanges completed by the requests being answered, by session.
-#[derive(Debug, Default)]
-pub struct NtlmVerdicts {
-    mechanisms: Vec<String>,
-    map: Mutex<HashMap<String, AuthDecision>>,
-}
-
-impl NtlmVerdicts {
-    /// Verdicts for extractors whose mechanism is one of `mechanisms` (case-insensitive).
-    pub fn new(mechanisms: &[String]) -> Self {
-        Self {
-            mechanisms: mechanisms.iter().map(|m| m.to_ascii_lowercase()).collect(),
-            map: Mutex::new(HashMap::new()),
-        }
+impl VerdictMechanisms {
+    /// The given mechanism names.
+    pub fn new(names: &[String]) -> Self {
+        Self(names.to_vec())
     }
 
-    /// Whether a credential of `mechanism` takes the exchange's verdict.
-    pub fn applies(&self, mechanism: &str) -> bool {
-        self.mechanisms
+    /// Whether `mechanism` is one of them (ASCII case ignored).
+    pub fn contains(&self, mechanism: &str) -> bool {
+        self.0.iter().any(|m| m.eq_ignore_ascii_case(mechanism))
+    }
+
+    /// What the runtime is given with a request: `verdict` under every mechanism. The runtime
+    /// keeps at most [`rsh_profile::MAX_EXTERNAL_VERDICTS`] of them.
+    pub fn extras(&self, verdict: Option<AuthVerdict>) -> RequestExtras {
+        let mut extras = RequestExtras::new();
+        if let Some(v) = verdict {
+            for m in &self.0 {
+                extras.push_verdict(m.clone(), v.clone());
+            }
+        }
+        extras
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsh_profile::spec::AuthFailureSpec;
+
+    #[test]
+    fn a_verdict_is_given_under_every_mechanism() {
+        let m = VerdictMechanisms::new(&["ntlm".into(), "negotiate".into()]);
+        assert!(m.contains("NTLM"));
+        assert!(!m.contains("basic"));
+        let v = AuthVerdict::Failed {
+            failure: AuthFailureSpec::Unsupported,
+        };
+        let extras = m.extras(Some(v.clone()));
+        let named: Vec<&str> = extras
+            .verdicts()
             .iter()
-            .any(|m| m.eq_ignore_ascii_case(mechanism))
-    }
-
-    /// Records the verdict of the exchange `session`'s current request completed.
-    pub fn set(&self, session: &str, decision: AuthDecision) {
-        let mut m = self.map.lock();
-        if m.len() < MAX_VERDICTS || m.contains_key(session) {
-            m.insert(session.to_owned(), decision);
-        }
-    }
-
-    /// Forgets `session`'s verdict (its request is answered).
-    pub fn clear(&self, session: &str) {
-        self.map.lock().remove(session);
-    }
-
-    /// The verdict for `session`'s current request: the exchange's, else a rejection.
-    pub fn verdict(&self, session: &str) -> AuthDecision {
-        self.map
-            .lock()
-            .get(session)
-            .cloned()
-            .unwrap_or(AuthDecision::Reject)
-    }
-}
-
-/// The profile runtime's auth policy: NTLM-mechanism credentials take the session's
-/// exchange verdict, everything else is [`HoneyAuth`]'s.
-pub struct ProfileAuth {
-    inner: Arc<HoneyAuth>,
-    verdicts: Arc<NtlmVerdicts>,
-}
-
-impl std::fmt::Debug for ProfileAuth {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProfileAuth")
-            .field("mechanisms", &self.verdicts.mechanisms)
-            .finish_non_exhaustive()
-    }
-}
-
-impl ProfileAuth {
-    /// `inner` with `verdicts` in front of it.
-    pub fn new(inner: Arc<HoneyAuth>, verdicts: Arc<NtlmVerdicts>) -> Self {
-        Self { inner, verdicts }
-    }
-}
-
-impl AuthPolicy for ProfileAuth {
-    fn check<'a>(
-        &'a self,
-        conn: &'a ConnInfo,
-        service: &'a str,
-        credential: &'a CapturedCredential,
-    ) -> BoxFuture<'a, AuthDecision> {
-        if self.verdicts.applies(&credential.mechanism) {
-            let d = self.verdicts.verdict(&conn.session_id);
-            return Box::pin(async move { d });
-        }
-        self.inner.check(conn, service, credential)
-    }
-
-    fn known_password(&self, service: &str, user: &str, domain: Option<&str>) -> Option<String> {
-        self.inner.known_password(service, user, domain)
+            .map(|x| x.mechanism.as_str())
+            .collect();
+        assert_eq!(named, ["ntlm", "negotiate"]);
+        assert!(extras.verdicts().iter().all(|x| x.verdict == v));
+        assert!(m.extras(None).verdicts().is_empty());
+        assert!(
+            VerdictMechanisms::default()
+                .extras(Some(v))
+                .verdicts()
+                .is_empty()
+        );
     }
 }

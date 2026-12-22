@@ -1,0 +1,21 @@
+# UNVERIFIED — not captured from a reference system
+#
+# PostgreSQL service descriptor for the farm's replay of the PostgreSQL 18.7 capture: the
+# captured engine persona and recorded exchanges of `rsh-proto-postgres`
+# (`captured-postgres-18.7`, read in place). No statement is captured and there are no actor
+# tables, so that every answer is the reference's recorded one. No `gss_encryption` and no
+# `tls`: the captured persona's answers apply. The limits and bridge bounds are the farm's, not
+# observed.
+persona: captured-postgres-18.7
+dialect: captured-postgres-18.7
+captured:
+  store: []
+  max_statement_bytes: 65536
+  max_per_session: 32
+  rules: []
+limits:
+  max_statements: 100000
+  statements_exceeded_error: too_many_connections
+bridge:
+  event_queue: 8192
+  cancel_grace_ms: 2000

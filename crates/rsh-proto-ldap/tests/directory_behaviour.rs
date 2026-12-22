@@ -163,10 +163,7 @@ fn typed(extend: impl FnOnce(&mut LdapPersona)) -> Setup {
 
 fn control_spec(p: &mut LdapPersona, oid: &str, kind: ControlKind) {
     p.controls.retain(|c| c.oid != oid);
-    p.controls.push(ControlSpec {
-        oid: oid.into(),
-        kind,
-    });
+    p.controls.push(ControlSpec::new(oid, kind));
 }
 
 fn control(oid: &str, critical: bool, value: Option<Vec<u8>>) -> Control {
@@ -700,9 +697,15 @@ async fn a_tagged_description_is_not_the_same_attribute_twice() {
         assert_eq!(c.bind(BOB, "Bob-Pass-1").await.code, 0);
         let twice =
             |second: &str, third: &str| add(NEW, vec![pa(second, &["a"]), pa(third, &["b"])]);
+        // Where variants are apart, the whole description is named (slapd: opt-add-forms).
+        let named = if distinct {
+            "cn;lang-xx twice"
+        } else {
+            "cn twice"
+        };
         assert_eq!(
             answer(&mut c, twice("cn;lang-xx", "CN;Lang-XX"), None).await,
-            said(20, "cn twice")
+            said(20, named)
         );
         assert_eq!(
             answer(&mut c, twice("cn", "cn;lang-xx"), None).await.0,
@@ -961,4 +964,248 @@ fn the_overlay_mode_names_its_writers() {
     assert!(refused.contains("writes.access"), "{refused}");
     p.writes.mode = WriteMode::Refuse;
     p.validate().expect("nothing to rule on");
+}
+
+/// A tagged variant of a password is the password attribute to the access rules: its
+/// owner writes it, and it is no more readable than the attribute itself.
+#[tokio::test]
+async fn a_tagged_password_keeps_the_rules_of_the_password() {
+    let s = typed(|p| {
+        p.matching.attribute_options = rsh_proto_ldap::eval::AttributeOptions::Distinct;
+        p.writes.access = Some(serde_yaml_ng::from_str::<WriteAccess>(ACCESS).expect("access"));
+        p.access.authenticated.hidden_attributes = vec!["userPassword".into()];
+    });
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(BOB, "Bob-Pass-1").await.code, 0);
+    for attr in ["userPassword;lang-x", "USERPASSWORD;LANG-Y;lang-x"] {
+        assert_eq!(
+            answer(&mut c, modify(BOB, 2, attr, &["Tagged-Pass-1"]), None)
+                .await
+                .0,
+            0,
+            "{attr}"
+        );
+    }
+    let one = |filter: &str, attrs: &[&str]| search(PEOPLE, 1, filter, attrs);
+    for attrs in [&["*"][..], &["userPassword"], &["userPassword;lang-x"], &[]] {
+        let found = c.search(one("(uid=bob)", attrs), None).await;
+        let names = found.attr_names(0);
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.to_ascii_lowercase().starts_with("userpassword")),
+            "{attrs:?}: {names:?}"
+        );
+    }
+    for filter in [
+        "(userPassword;lang-x=*)",
+        "(userPassword;lang-x=Tagged-Pass-1)",
+        "(userPassword=Tagged-Pass-1)",
+        "(userPassword;lang-x=Tagged*)",
+    ] {
+        let found = c.search(one(filter, &["1.1"]), None).await;
+        assert!(found.entries.is_empty(), "{filter}");
+    }
+    assert_ne!(
+        answer(
+            &mut c,
+            compare(BOB, "userPassword;lang-x", "Tagged-Pass-1"),
+            None
+        )
+        .await
+        .0,
+        6
+    );
+}
+
+/// Each value of a matched-values search is compared with each item of the control: the
+/// work counts against the search's budget.
+#[tokio::test]
+async fn matched_values_work_is_charged() {
+    let items: Vec<u8> = (0..500)
+        .flat_map(|i| {
+            let item = [
+                tlv(0x04, b"memberUid"),
+                tlv(0x04, format!("none{i}").as_bytes()),
+            ]
+            .concat();
+            tlv(0xa3, &item)
+        })
+        .collect();
+    let matched = control("1.2.826.0.1.3344810.2.3", true, Some(tlv(0x30, &items)));
+    for (steps, code) in [(1_000_000, 0), (1_000, 11)] {
+        let mut s = Setup::new("alpha");
+        let mut p = LdapPersona::from_yaml(&fixture("captured-openldap-2.6.10/persona.yaml"))
+            .expect("persona");
+        p.limits.max_filter_steps = steps;
+        s.persona = Arc::new(p);
+        s.directory = Arc::new(
+            MemDirectory::from_yaml(&fixture("captured-openldap-2.6.10/directory.yaml"))
+                .expect("directory"),
+        );
+        let (mut c, _t) = s.start();
+        let group = "cn=staff,ou=groups,dc=northwind-trading,dc=example";
+        let op = search(group, 0, "(objectClass=*)", &["memberUid"]);
+        let found = c.search(op, Some(vec![matched.clone()])).await;
+        assert_eq!(found.code(), code, "{steps} steps");
+    }
+}
+
+/// Relax rules let a privileged identity, and nobody else, send what users cannot modify.
+#[tokio::test]
+async fn relax_rules_do_nothing_for_an_ordinary_user() {
+    const RELAX: &str = "1.3.6.1.4.1.4203.666.5.12";
+    let s = typed(|p| {
+        diagnostics(p);
+        control_spec(p, RELAX, ControlKind::RelaxRules);
+        p.writes.access = Some(
+            serde_yaml_ng::from_str::<WriteAccess>(
+                "{ denied: insufficient_access, rules: [ { who: [anyone] } ] }",
+            )
+            .expect("access"),
+        );
+        p.access.privileged_principals = vec!["admin".into()];
+    });
+    let relax = control(RELAX, true, None);
+    let op = || {
+        modify(
+            BOB,
+            2,
+            "entryUUID",
+            &["00000000-0000-0000-0000-000000000001"],
+        )
+    };
+    for (name, password, code) in [(BOB, "Bob-Pass-1", 19), ("admin", "Admin-Pass-1", 0)] {
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind(name, password).await.code, 0, "{name}");
+        assert_eq!(
+            answer(&mut c, op(), Some(vec![relax.clone()])).await.0,
+            code,
+            "{name}"
+        );
+    }
+}
+
+/// What an author wrote to an account's password is what they sign in with afterwards;
+/// everybody else keeps the account as it was.
+#[tokio::test]
+async fn a_written_password_is_the_authors_at_the_next_bind() {
+    const OLD: &str = "Bob-Pass-1";
+    let access = |p: &mut LdapPersona| {
+        p.writes.access = Some(serde_yaml_ng::from_str::<WriteAccess>(ACCESS).expect("access"));
+        p.access.privileged_principals = vec!["admin".into()];
+    };
+    // The ways of changing it, and whether the old password outlives each.
+    let by_extended = || password(None, Some("New-Pass-9"));
+    let by_replace = || modify(BOB, 2, "userPassword", &["New-Pass-9"]);
+    let by_addition = || modify(BOB, 0, "userPassword", &["New-Pass-9"]);
+    let by_reset = || password(Some(BOB), Some("New-Pass-9"));
+    let cases: [(&str, ProtocolOp, (&str, &str), bool); 4] = [
+        ("password modify", by_extended(), (BOB, OLD), false),
+        ("replace", by_replace(), (BOB, OLD), false),
+        ("add a value", by_addition(), (BOB, OLD), true),
+        (
+            "reset by another",
+            by_reset(),
+            ("admin", "Admin-Pass-1"),
+            false,
+        ),
+    ];
+    for (what, change, (writer, writer_password), old_still_works) in cases {
+        let mut s = typed(access);
+        let author = s.conn.peer;
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind(writer, writer_password).await.code, 0, "{what}");
+        assert_eq!(answer(&mut c, change, None).await.0, 0, "{what}");
+
+        // The author, on a later connection from the same address.
+        let code = |ok: bool| if ok { 0 } else { 49 };
+        for (password, ok) in [("New-Pass-9", true), (OLD, old_still_works), ("No", false)] {
+            let (mut c, _t) = s.start();
+            assert_eq!(
+                c.bind(BOB, password).await.code,
+                code(ok),
+                "{what}: {password}"
+            );
+        }
+        let last = s.recorder.binds();
+        let credential = last.iter().rev().nth(2).and_then(|b| b.credential.clone());
+        assert_eq!(
+            credential.map(|c| c.secret),
+            Some(rsh_base::CapturedSecret::Plaintext {
+                password: "New-Pass-9".into()
+            }),
+            "{what}"
+        );
+
+        // Somebody else.
+        s.conn.peer = "192.0.2.77:40000".parse().expect("address");
+        assert_ne!(s.conn.peer.ip(), author.ip());
+        for (password, ok) in [("New-Pass-9", false), (OLD, true)] {
+            let (mut c, _t) = s.start();
+            assert_eq!(
+                c.bind(BOB, password).await.code,
+                code(ok),
+                "{what}: {password}, another author"
+            );
+        }
+    }
+}
+
+/// An account the author added signs in with the password it was given.
+#[tokio::test]
+async fn an_added_account_signs_in_for_its_author() {
+    let s = typed(|p| {
+        p.writes.access = Some(serde_yaml_ng::from_str::<WriteAccess>(ACCESS).expect("access"));
+        p.access.privileged_principals = vec!["admin".into()];
+    });
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind("admin", "Admin-Pass-1").await.code, 0);
+    let account = add(
+        NEW,
+        vec![
+            pa("objectClass", &["person", "account"]),
+            pa("cn", &["New"]),
+            pa("sn", &["New"]),
+            pa("uid", &["new"]),
+            pa("userPassword", &["Added-Pass-3"]),
+        ],
+    );
+    assert_eq!(answer(&mut c, account, None).await.0, 0);
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(NEW, "Added-Pass-3").await.code, 0);
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(NEW, "Added-Pass-4").await.code, 49);
+
+    // Under its new name once renamed, and not at all once deleted.
+    const RENAMED: &str = "uid=other,ou=people,dc=corp,dc=example";
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind("admin", "Admin-Pass-1").await.code, 0);
+    assert_eq!(answer(&mut c, rename(NEW, "uid=other"), None).await.0, 0);
+    for (name, code) in [(RENAMED, 0), (NEW, 49)] {
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind(name, "Added-Pass-3").await.code, code, "{name}");
+    }
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind("admin", "Admin-Pass-1").await.code, 0);
+    assert_eq!(answer(&mut c, delete(RENAMED), None).await.0, 0);
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(RENAMED, "Added-Pass-3").await.code, 49);
+}
+
+/// A long password is written whole: it is the one that signs in, and the old one is not.
+#[tokio::test]
+async fn a_long_written_password_signs_in() {
+    let s = typed(|p| {
+        p.writes.access = Some(serde_yaml_ng::from_str::<WriteAccess>(ACCESS).expect("access"));
+    });
+    let long = "L".repeat(600);
+    let (mut c, _t) = s.start();
+    assert_eq!(c.bind(BOB, "Bob-Pass-1").await.code, 0);
+    let change = modify(BOB, 2, "userPassword", &[&long]);
+    assert_eq!(answer(&mut c, change, None).await.0, 0);
+    for (password, code) in [(long.as_str(), 0), ("Bob-Pass-1", 49), (&long[1..], 49)] {
+        let (mut c, _t) = s.start();
+        assert_eq!(c.bind(BOB, password).await.code, code, "{}", password.len());
+    }
 }

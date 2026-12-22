@@ -34,6 +34,21 @@ pub const PASSWD_OID: &str = "1.3.6.1.4.1.4203.1.11.1";
 pub const BASE: &str = "dc=corp,dc=example";
 pub const ALICE: &str = "uid=alice,ou=people,dc=corp,dc=example";
 
+/// The name a test container uses for this machine. Linux shares the host network. Docker Desktop
+/// on macOS does not, so the container names the host instead.
+pub const DOCKER_HOST: &str = if cfg!(target_os = "macos") {
+    "host.docker.internal"
+} else {
+    "127.0.0.1"
+};
+
+/// The `docker run` arguments that make [`DOCKER_HOST`] reach this machine.
+pub const DOCKER_NET: [&str; 2] = if cfg!(target_os = "macos") {
+    ["--add-host", "host.docker.internal:host-gateway"]
+} else {
+    ["--network", "host"]
+};
+
 pub fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))

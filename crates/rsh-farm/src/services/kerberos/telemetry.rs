@@ -95,7 +95,7 @@ fn verb(kind: RequestKind) -> &'static str {
 }
 
 fn hex_capped(b: &[u8]) -> String {
-    hex::encode(b.get(..b.len().min(MAX_EVENT_TEXT / 2)).unwrap_or_default())
+    crate::shared::redact::cut_hex(b, MAX_EVENT_TEXT / 2)
 }
 
 fn to_value<T: serde::Serialize>(v: &T) -> Value {

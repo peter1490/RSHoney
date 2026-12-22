@@ -1,0 +1,33 @@
+# UNVERIFIED — not captured from a reference system.
+# Illustrative decoy persona for the farm's replay of the Redis 8.12.2 capture. The reference
+# ran without a password (the `default` user has `nopass`), so no account here serves redis;
+# `bob` serves ssh only, so `AUTH bob x` is refused as the reference refused it. Host facts are
+# invented; nothing here was observed.
+persona: cache-01
+host:
+  hostname: cache-01
+  fqdn: cache-01.example.test
+os:
+  family: linux
+  name: Illustrative Cache OS
+  version: "6.1"
+timezone: UTC
+install_date: 2026-10-01T08:00:00Z
+last_boot: 2026-12-01T05:00:00Z
+certificates:
+  - id: db
+    template: illustrative-chain-rsa
+    subject_cn: cache-01.example.test
+    subject_alt_names: [cache-01.example.test]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: bob
+    password: Cache-Honey-2026
+    role: user
+    honey: true
+    services: [ssh]
+facts:
+  host:
+    name: cache-01
+    boot_time: "2026-12-01T05:00:00Z"

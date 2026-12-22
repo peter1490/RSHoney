@@ -42,6 +42,7 @@ tls: { tls_persona: <tls persona>, certificate: <persona certificate id> }  # th
 ntlm_persona: <ntlm persona>        # required when the persona offers SASL or vendor token exchanges
 accounts:
   dn_attribute: uid                 # DN binds: the entry attribute that names the account
+  names: { "cn=admin,dc=corp,dc=example": admin }  # DNs that are no entry (a rootdn) -> account
   domains: { "{{netbios}}": "{{netbios}}", "{{dns_domain}}": "{{netbios}}" }  # as written -> account domain
   tokens: { svc-backup: ht-krb-spn-backup }   # an accepted bind trips that honeytoken
 basis: synthetic                    # rshoney.response.basis
@@ -69,11 +70,19 @@ These produce warnings instead:
 Passwords live only in the decoy persona's account table (`HoneyAuth`). The service itself
 never reads them:
 
-- **Simple binds** go through `HoneyAuth::decide` after name mapping:
-  - a DN resolves through the directory to the `dn_attribute` value;
+- **Simple binds** go through `HoneyAuth::decide` after name mapping (the identity of a DN
+  bind stays the DN, which the persona's `privileged_principals` name):
+  - a DN named by `accounts.names` resolves to that account;
+  - another DN resolves through the directory to the `dn_attribute` value;
   - `DOMAIN\user` and `user@domain` resolve through `accounts.domains`.
 - **NTLM**: the engine's token exchanges call `known_password` through the same mapping.
-- **Compare on a password attribute** is reported as a credential (`ldap-compare`).
+- **A password outside a bind** is a credential of its own, with `*` in its place in the
+  event of the operation: written or set by a password modify (`ldap-password-write`),
+  deleted (`ldap-password-delete`), compared (`ldap-password-compare`), asserted in a filter
+  or a control (`ldap-password-filter`). A password the server generated for a password
+  modify is `new_password` on that operation's credential.
+- **A password written to the directory** is the new one for its author alone: the actor, or
+  the source address when the node names no actor.
 
 ## Events emitted
 
@@ -84,7 +93,7 @@ never reads them:
   - `cldap` (outcome answered, refused or amplification_bounded).
 
   Responses are annotated with `rshoney.response.basis`.
-- `rshoney.credential` for every bind, NTLM exchange and password compare. It carries
+- `rshoney.credential` for every bind, NTLM exchange and password sent outside a bind. It carries
   `honey_account` and the mapped `account`.
 - `rshoney.honeytoken`:
   - `emitted` when a honeytoken value is returned (`planted_in` = `<via>/<dn>/<attr>`);
@@ -115,12 +124,18 @@ never reads them:
 - The protocol client in the tests (`tests/it/svc_directory_support`) and the `rsh-proto-ntlm`
   client. These are our own clients, not reference implementations.
 
-The personas and directory under `tests/fixtures/svc-directory/` are illustrative and were
+The personas and directory under `tests/fixtures/svc-directory/` named `illustrative-*` were
 not captured from a real directory server.
 
-## Gaps
+**OpenLDAP 2.6.10** (`tests/it/svc_ldap_captured.rs`): the farm serves the captured persona
+and directory of `rsh-proto-ldap` with the captured OpenLDAP TLS persona of `profiles/tls`,
+read in place. The 667 scenarios are replayed over TCP (LDAP, StartTLS and LDAPS), and every
+frame equals what the engine gives in process. The farm therefore matches the reference
+wherever the engine does: all of them but `search-then-abandon-pipelined`, where a search
+abandoned in the same packet is answered anyway. Timing and TLS bytes are not compared. The
+persona, certificate and service descriptor around the captured documents are illustrative.
 
-- No captured persona of a real directory server ships yet. The fixtures are illustrative.
+## Gaps
 - `by_port` is parsed and used, but no test exercises a global-catalogue port.
 - Kerberos-backed SASL (GSSAPI) is not wired: the engine offers only what the persona's
   token exchange provides (NTLM).
