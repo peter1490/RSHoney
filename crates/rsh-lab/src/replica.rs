@@ -1,6 +1,7 @@
 //! In-process replica for `build`: the real `rsh-profile` runtime behind the real `rsh-http`
-//! engine, on an ephemeral loopback port. The lab's capture rig then talks to it over TCP
-//! exactly as it talked to the reference.
+//! engine, on an ephemeral loopback port, and, with [`ReplicaTls`], a second port where the
+//! same engine serves over `rsh-tls` with the persona captured for the product. The lab's
+//! capture rig then talks to it exactly as it talked to the reference.
 //!
 //! The adapter adds no byte: a plan's message is written as one raw segment, and its connection
 //! disposition becomes the engine's `After`.
@@ -26,6 +27,7 @@ use rsh_profile::spec::BodyFate;
 use rsh_profile::{
     ConnectionDisposition, HeadCheck, HeadOutcome, InterimResponse, RequestContext, Runtime,
 };
+use rsh_tls::{AcceptOptions, ServerIdentity, SessionCache, TlsPersona, accept_with};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -389,17 +391,33 @@ where
     }
 }
 
+/// TLS for the replica: the persona captured for the product and its own certificate.
+#[derive(Clone, Debug)]
+pub struct ReplicaTls {
+    pub persona: Arc<TlsPersona>,
+    pub identity: Arc<ServerIdentity>,
+}
+
+/// Sessions the TLS listener keeps for resumption.
+const TLS_SESSIONS: usize = 1024;
+
 /// A running replica.
 pub struct Replica {
     addr: SocketAddr,
+    tls_addr: Option<SocketAddr>,
     handler: Arc<ReplicaHandler>,
-    task: JoinHandle<()>,
+    tasks: Vec<JoinHandle<()>>,
 }
 
 impl Replica {
     /// Listening address (127.0.0.1, ephemeral port).
     pub fn addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Listening address of the TLS port, when the replica serves TLS.
+    pub fn tls_addr(&self) -> Option<SocketAddr> {
+        self.tls_addr
     }
 
     /// (answers, misses) so far.
@@ -484,13 +502,15 @@ impl Replica {
 
     /// Stops accepting (open connections end with their tasks).
     pub fn stop(self) {
-        self.task.abort();
+        drop(self);
     }
 }
 
 impl Drop for Replica {
     fn drop(&mut self) {
-        self.task.abort();
+        for t in &self.tasks {
+            t.abort();
+        }
     }
 }
 
@@ -515,12 +535,125 @@ async fn first_byte(addr: SocketAddr) -> std::io::Result<Duration> {
     Ok(d)
 }
 
-/// Starts a replica on 127.0.0.1:0.
+/// What every connection of a replica is served with.
+struct Shared {
+    handler: Arc<ReplicaHandler>,
+    policy: Arc<ConnPolicy>,
+    env: Arc<dyn Env>,
+    decoy: String,
+    connections: AtomicU64,
+}
+
+impl Shared {
+    fn conn(&self, peer: SocketAddr, local: SocketAddr) -> ConnInfo {
+        let n = self
+            .connections
+            .fetch_add(1, Ordering::Relaxed)
+            .wrapping_add(1);
+        ConnInfo {
+            peer,
+            local,
+            transport: Transport::Tcp,
+            decoy_id: self.decoy.clone(),
+            session_id: format!("replica/{n}"),
+            tls: None,
+        }
+    }
+
+    async fn serve_plain(&self, sock: TcpStream, conn: ConnInfo) {
+        let handler = self.handler.clone() as Arc<dyn HttpHandler>;
+        if let Ok(served) = rsh_http::serve_connection_with_abort(
+            sock,
+            conn,
+            self.policy.clone(),
+            handler,
+            self.env.clone(),
+        )
+        .await
+            && let Some(s) = served.reset
+        {
+            let _ = s.set_zero_linger();
+            drop(s);
+        }
+    }
+
+    /// The handshake, then the same engine. A failed handshake is the persona's business
+    /// (`rsh-tls` answers and closes as it was captured to).
+    async fn serve_tls(
+        &self,
+        sock: TcpStream,
+        mut conn: ConnInfo,
+        tls: &ReplicaTls,
+        cache: Arc<SessionCache>,
+    ) {
+        let mut options = AcceptOptions::new().with_session_cache(cache);
+        options.conn = Some(conn.clone());
+        let Ok((stream, _)) = accept_with(
+            sock,
+            &tls.persona,
+            &tls.identity,
+            self.env.as_ref(),
+            &options,
+        )
+        .await
+        else {
+            return;
+        };
+        conn.tls = Some(stream.summary().clone());
+        let handler = self.handler.clone() as Arc<dyn HttpHandler>;
+        if let Ok(served) = rsh_http::serve_connection_with_abort(
+            stream,
+            conn,
+            self.policy.clone(),
+            handler,
+            self.env.clone(),
+        )
+        .await
+            && let Some(s) = served.reset
+        {
+            let _ = s.get_ref().set_zero_linger();
+            drop(s);
+        }
+    }
+}
+
+/// Accepts on `listener` until aborted, serving each connection over TLS when `tls` is given.
+async fn accept_loop(
+    listener: TcpListener,
+    addr: SocketAddr,
+    shared: Arc<Shared>,
+    tls: Option<ReplicaTls>,
+) {
+    let cache = Arc::new(SessionCache::new(TLS_SESSIONS));
+    loop {
+        let (sock, peer) = match listener.accept().await {
+            Ok(x) => x,
+            Err(_) => {
+                // Out of descriptors or similar: back off instead of spinning.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let _ = sock.set_nodelay(true);
+        let local = sock.local_addr().unwrap_or(addr);
+        let conn = shared.conn(peer, local);
+        let (shared, tls, cache) = (shared.clone(), tls.clone(), cache.clone());
+        tokio::spawn(async move {
+            match tls {
+                Some(tls) => shared.serve_tls(sock, conn, &tls, cache).await,
+                None => shared.serve_plain(sock, conn).await,
+            }
+        });
+    }
+}
+
+/// Starts a replica on 127.0.0.1:0, and its TLS port when `tls` is given.
 pub async fn start(
     runtime: Arc<Runtime>,
     policy: ConnPolicy,
     decoy_id: &str,
     env: Arc<dyn Env>,
+    tls: Option<ReplicaTls>,
 ) -> std::io::Result<Replica> {
     policy
         .validate()
@@ -528,51 +661,31 @@ pub async fn start(
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let addr = listener.local_addr()?;
     let handler = Arc::new(ReplicaHandler::new(runtime));
-    let policy = Arc::new(policy);
-    let decoy = decoy_id.to_owned();
-    let h = handler.clone();
-    let task = tokio::spawn(async move {
-        let mut n: u64 = 0;
-        loop {
-            let (sock, peer) = match listener.accept().await {
-                Ok(x) => x,
-                Err(_) => {
-                    // Out of descriptors or similar: back off instead of spinning.
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                    continue;
-                }
-            };
-            n = n.wrapping_add(1);
-            let _ = sock.set_nodelay(true);
-            let local = sock.local_addr().unwrap_or(addr);
-            let conn = ConnInfo {
-                peer,
-                local,
-                transport: Transport::Tcp,
-                decoy_id: decoy.clone(),
-                session_id: format!("replica/{n}"),
-                tls: None,
-            };
-            let (policy, handler, env) = (
-                policy.clone(),
-                h.clone() as Arc<dyn HttpHandler>,
-                env.clone(),
-            );
-            tokio::spawn(async move {
-                if let Ok(served) =
-                    rsh_http::serve_connection_with_abort(sock, conn, policy, handler, env).await
-                    && let Some(s) = served.reset
-                {
-                    let _ = s.set_zero_linger();
-                    drop(s);
-                }
-            });
-        }
+    let shared = Arc::new(Shared {
+        handler: handler.clone(),
+        policy: Arc::new(policy),
+        env,
+        decoy: decoy_id.to_owned(),
+        connections: AtomicU64::new(0),
     });
+    let mut tasks = vec![tokio::spawn(accept_loop(
+        listener,
+        addr,
+        shared.clone(),
+        None,
+    ))];
+    let mut tls_addr = None;
+    if let Some(tls) = tls {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        tls_addr = Some(addr);
+        tasks.push(tokio::spawn(accept_loop(listener, addr, shared, Some(tls))));
+    }
     Ok(Replica {
         addr,
+        tls_addr,
         handler,
-        task,
+        tasks,
     })
 }
 

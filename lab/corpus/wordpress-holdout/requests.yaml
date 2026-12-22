@@ -2,7 +2,7 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set wordpress-holdout, file requests.yaml: Requests no compiled set sends.
 set: wordpress-holdout
-version: 1
+version: 2
 held_out: true
 description: "Requests no compiled set sends"
 defaults: { transport: "tcp", service: "http" }
@@ -67,29 +67,29 @@ probes:
     steps:
       - send: 'POST /vendor/autoload.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 6\r\n\r\ncmd=id'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: login-absent
-    description: "The login page without Connection"
+  - id: login-return
+    description: "The login page with a return address, without Connection"
     tags: [held-out]
     steps:
-      - send: 'GET /wp-login.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAccept-Language: en-GB\r\n\r\n'
+      - send: 'GET /wp-login.php?redirect_to=%2Fwp-admin%2Fprofile.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nAccept-Language: en-GB\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: readme-head
-    description: "HEAD of readme.html"
+  - id: readme-head-10
+    description: "HEAD of readme.html, HTTP/1.0"
     tags: [held-out]
     steps:
-      - send: 'HEAD /readme.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: WPScan v3 (https://wpscan.org)\r\nAccept: */*\r\n\r\n'
+      - send: 'HEAD /readme.html HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: WPScan v3 (https://wpscan.org)\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: license-get
-    description: "license.txt, a core file"
+  - id: logo-get
+    description: "A core image, as a scanner hashes it"
     tags: [held-out]
     steps:
-      - send: 'GET /license.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
+      - send: 'GET /wp-includes/images/w-logo-blue.png HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: content-dir
-    description: "The content directory"
+  - id: mu-plugins-dir
+    description: "A content directory without slash"
     tags: [held-out]
     steps:
-      - send: 'GET /wp-content/ HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /wp-content/mu-plugins HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
   - id: xmlrpc-get
     description: "GET of the XML-RPC endpoint"
@@ -97,11 +97,11 @@ probes:
     steps:
       - send: 'GET /xmlrpc.php HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: author-2
+  - id: author-8
     description: "User enumeration by number"
     tags: [held-out]
     steps:
-      - send: 'GET /?author=2 HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /?author=8 HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
   - id: includes-dir
     description: "The includes directory without slash"

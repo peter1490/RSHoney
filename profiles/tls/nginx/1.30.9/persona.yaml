@@ -1,5 +1,5 @@
 name: nginx-1.30.9
-description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-22T00:40:43Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-22T15:51:28Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -30,6 +30,8 @@ cipher_suites:
 - TLS_ECDHE_RSA_WITH_ARIA_256_GCM_SHA384
 - TLS_ECDHE_RSA_WITH_CAMELLIA_128_CBC_SHA256
 - TLS_ECDHE_RSA_WITH_CAMELLIA_256_CBC_SHA384
+- TLS_RSA_WITH_CAMELLIA_128_CBC_SHA256
+- TLS_RSA_WITH_CAMELLIA_256_CBC_SHA256
 cipher_preference: client
 tls13_without_common_suite: fail
 groups:
@@ -57,6 +59,8 @@ server_hello:
   - type: renegotiation_info
     when: if_offered
   - type: server_name
+    when: if_offered
+  - type: max_fragment_length
     when: if_offered
   - type: ec_point_formats
     when: if_offered
@@ -105,6 +109,7 @@ alpn:
   - h2
   - http/1.1
   - http/1.0
+  - http/0.9
   preference: server
   on_no_overlap:
     action: alert
@@ -159,7 +164,9 @@ post_handshake:
   hello_request: null
 reactions:
   not_tls:
-    action: close
+    action: respond
+    data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e33302e390d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203135370d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302042616420526571756573743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e33302e393c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
+    linger_ms: 0
   sslv2_hello:
     action: alert
     level: 2
@@ -257,6 +264,21 @@ reactions:
     level: 2
     description: handshake_failure
     linger_ms: 0
+  not_tls_prefixed:
+  - prefixes:
+    - 'GET '
+    - 'POST '
+    - OPTIO
+    reaction:
+      action: respond
+      data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e33302e390d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203235350d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302054686520706c61696e20485454502072657175657374207761732073656e7420746f20485454505320706f72743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c63656e7465723e54686520706c61696e20485454502072657175657374207761732073656e7420746f20485454505320706f72743c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e33302e393c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
+      linger_ms: 0
+  - prefixes:
+    - 'HEAD '
+    reaction:
+      action: respond
+      data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e33302e390d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203235350d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a
+      linger_ms: 0
 limits:
   handshake_timeout_ms: 15000
   max_record_len: 18432

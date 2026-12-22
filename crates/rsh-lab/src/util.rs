@@ -162,6 +162,83 @@ impl<'de> Deserialize<'de> for ByteString {
     }
 }
 
+/// Content type of a body whose fields `req.form.<n>` reads.
+pub const FORM_TYPE: &[u8] = b"application/x-www-form-urlencoded";
+
+/// One field of an urlencoded body or query.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FormField {
+    /// Name, decoded.
+    pub name: Vec<u8>,
+    /// Value, decoded as the runtime decodes it (`%XX`, `+`).
+    pub value: Vec<u8>,
+    /// Where the value was written, in the input.
+    pub raw: std::ops::Range<usize>,
+}
+
+/// The fields of urlencoded `input`, in order (at most `MAX_FORM_FIELDS`).
+pub fn form_fields(input: &[u8]) -> Vec<FormField> {
+    let mut at = 0usize;
+    input
+        .split(|&b| b == b'&')
+        .map(|pair| {
+            let start = at;
+            at = at.saturating_add(pair.len()).saturating_add(1);
+            (start, pair)
+        })
+        .filter(|(_, pair)| !pair.is_empty())
+        .take(MAX_FORM_FIELDS)
+        .map(|(start, pair)| {
+            let eq = pair.iter().position(|&b| b == b'=');
+            let (name, value) = match eq {
+                Some(eq) => (
+                    pair.get(..eq).unwrap_or_default(),
+                    pair.get(eq.saturating_add(1)..).unwrap_or_default(),
+                ),
+                None => (pair, &b""[..]),
+            };
+            let end = start.saturating_add(pair.len());
+            FormField {
+                name: form_decode(name),
+                value: form_decode(value),
+                raw: end.saturating_sub(value.len())..end,
+            }
+        })
+        .collect()
+}
+
+/// Most fields read from one body.
+const MAX_FORM_FIELDS: usize = 256;
+
+/// `%XX` and `+` decoded; an incomplete escape stays as written.
+pub fn form_decode(input: &[u8]) -> Vec<u8> {
+    let hex = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut out = Vec::with_capacity(input.len());
+    let mut rest = input;
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        match b {
+            b'+' => out.push(b' '),
+            b'%' => match tail {
+                [h, l, after @ ..] => match (hex(*h), hex(*l)) {
+                    (Some(h), Some(l)) => {
+                        out.push((h << 4) | l);
+                        rest = after;
+                    }
+                    _ => out.push(b),
+                },
+                _ => out.push(b),
+            },
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -197,5 +274,24 @@ mod tests {
         assert_eq!(find(b"abcabc", b"ca"), Some(2));
         assert_eq!(find(b"ab", b"abc"), None);
         assert_eq!(find_all(b"aaa", b"aa"), vec![0, 1]);
+    }
+
+    #[test]
+    fn form_fields_are_read_as_the_runtime_reads_them() {
+        let body = b"log=a%40b+c&pwd=&x&&bad=%zz%4";
+        let fields = form_fields(body);
+        let read: Vec<(&[u8], &[u8], &[u8])> = fields
+            .iter()
+            .map(|f| (&f.name[..], &f.value[..], &body[f.raw.clone()]))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                (&b"log"[..], &b"a@b c"[..], &b"a%40b+c"[..]),
+                (b"pwd", b"", b""),
+                (b"x", b"", b""),
+                (b"bad", b"%zz%4", b"%zz%4"),
+            ]
+        );
     }
 }

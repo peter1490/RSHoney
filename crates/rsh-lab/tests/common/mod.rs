@@ -527,6 +527,60 @@ pub async fn start_early(env: Arc<ShiftEnv>, drain: bool) -> Server {
     Server { addr, task }
 }
 
+/// How long [`start_body_timeout`] waits for a body.
+pub const BODY_TIMEOUT: Duration = Duration::from_millis(1200);
+
+/// A server that answers a complete request with 200 and, when the declared body has not
+/// arrived after [`BODY_TIMEOUT`], with 408. One response per connection, then FIN.
+pub async fn start_body_timeout(env: Arc<ShiftEnv>) -> Server {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let env = env.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let end = loop {
+                    if let Some(e) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break e + 4;
+                    }
+                    match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                    }
+                };
+                let len: usize = String::from_utf8_lossy(&buf[..end])
+                    .lines()
+                    .find_map(|l| l.strip_prefix("Content-Length: "))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                let deadline = tokio::time::Instant::now() + BODY_TIMEOUT;
+                let mut status = "200 OK";
+                while buf.len() - end < len {
+                    match tokio::time::timeout_at(deadline, sock.read(&mut tmp)).await {
+                        Ok(Ok(0) | Err(_)) => return,
+                        Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                        Err(_) => {
+                            status = "408 Request Timeout";
+                            break;
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                let body = format!("<h1>{status}</h1>\n");
+                let resp = response(status, &http_date(env.now()), "", &body, true);
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+    Server { addr, task }
+}
+
 /// A server that gives the same answer to every request, after 30 ms when the request has an
 /// `X-Slow` header and 2 ms otherwise. One response per connection, then FIN.
 pub async fn start_timed(env: Arc<ShiftEnv>) -> Server {

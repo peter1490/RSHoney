@@ -692,6 +692,15 @@ async fn provenance_covers_every_byte_and_explain_is_correct() {
         .filter_map(|(k, v)| k.strip_prefix("blobs/").map(|s| (s.to_owned(), v.to_vec())))
         .collect();
     verify(&c.provenance, &c.routes, &blobs, &rx_of).unwrap();
+    // As written with the bundle and read back: every served byte still leads to its capture.
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let read = rsh_lab::compiler::load_provenance(&out).unwrap();
+    verify(&read, &c.routes, &blobs, &rx_of).unwrap();
+    let bytes = |p: &rsh_lab::compiler::provenance::Provenance| -> usize {
+        p.routes.iter().flat_map(|r| &r.wire).map(|s| s.len).sum()
+    };
+    assert_eq!(bytes(&read), bytes(&c.provenance));
     for rp in &c.provenance.routes {
         let rx = rx_of(&rp.exemplar).unwrap();
         let total: usize = rp.wire.iter().map(|s| s.len).sum();
@@ -1098,6 +1107,84 @@ async fn early_answer_with_drained_body() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn early_answer_with_ignored_body() {
     early_answer_round_trip(false).await;
+}
+
+const STALLED: &str = r#"  - id: get-root
+    tags: ["class:one"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: post-stalled
+    tags: ["class:one"]
+    steps:
+      - send: 'POST / HTTP/1.1\r\nHost: {{target.host}}\r\nContent-Length: 30\r\n\r\na=1'
+      - recv: { until: close, timeout_ms: 8000 }
+"#;
+
+/// An answer that comes only when the reference's own body timer expires is not a response
+/// time and is not an answer on the head: the probe has no runtime form, and its second of
+/// waiting is in no latency class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_on_a_server_timer_is_no_latency_sample() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "stalled", STALLED);
+    let s = common::start_body_timeout(env.clone()).await;
+    let t = common::write_target(root, "stalled", "A", s.addr, "web-s01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            3,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut cfg = config();
+    cfg.partial = true;
+    let c = compile(std::slice::from_ref(&src), &cfg, sys)
+        .await
+        .unwrap();
+    let stalled = c
+        .report
+        .probes
+        .iter()
+        .find(|p| p.probe == "post-stalled")
+        .unwrap();
+    assert_eq!(stalled.tier, "failed", "{stalled:?}");
+    assert!(
+        stalled
+            .errors
+            .iter()
+            .any(|e| e.contains("timer of its own")),
+        "{stalled:?}"
+    );
+    assert!(
+        c.routes.iter().all(|r| r.before_body.is_none()),
+        "no route answers on the head"
+    );
+    let profile: ProfileSpec =
+        rsh_profile::spec::from_yaml("profile.yaml", &c.files["profile.yaml"])
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    let limit = common::BODY_TIMEOUT.as_micros() as u64;
+    for (name, model) in &profile.latency.classes {
+        let slowest = match model {
+            DistributionSpec::QuantilesUs(v) => v.iter().copied().max(),
+            DistributionSpec::FixedUs(v) => Some(*v),
+            _ => None,
+        };
+        assert!(slowest.is_some_and(|v| v < limit), "{name}: {model:?}");
+    }
 }
 
 const TIMED: &str = r#"  - id: plain

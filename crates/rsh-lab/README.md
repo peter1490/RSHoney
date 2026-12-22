@@ -44,12 +44,17 @@ rsh-lab score --diff diff.json --tools tools.json --fingerprints fp.json --consi
 rsh-lab compile --analysis analysis.json --captures lab/captures/apache-a-* lab/captures/apache-b-* \
         --config compiler.yaml --out bundles/apache --report compile.md     # --partial to drop failures
 rsh-lab build --bundle bundles/apache --corpus lab/corpus/http-core --reps 5 --json build.json --report build.md
+        # --tls-persona profiles/tls/<product>/<version>/persona.yaml: serve the TLS surfaces
+        #   (rsh-tls) and compare TLS fingerprints; without it the TLS probes are not replayed.
+        #   It must be the persona the surfaces name; its name and digest go into the record
         # --held-out lab/captures/<held-out captures>: replayed by the gate only (generalisation)
         # --timing: also compare response times (off by default);
         #   --global-floor: one floor for every timing class; --class-floor-min-samples 8
         # --require bytes: exit 0 when these checks passed; --no-record: leave the bundle as it is
 rsh-lab verdict --bundle bundles/apache            # what the recorded measurement amounts to
         # --require bytes,consistency: judge these checks only (default: every check the profile asks for)
+rsh-lab serve --bundle bundles/apache --tls-persona profiles/tls/apache-httpd/2.4.72/persona.yaml
+        # the replica of build, kept up for external tools; prints http=<port> https=<port>
 rsh-lab explain --bundle bundles/apache --route http-core.get-root.0 --offset 0 --offset 120
 rsh-lab coverage --bundle bundles/apache
 rsh-lab learn --bundle bundles/apache --analysis new.json --captures lab/captures/new-* --corpus lab/corpus
@@ -130,8 +135,11 @@ isolation::{Plan::from_lab(..), Route::start(Arc<dyn Docker>, Plan, &dyn Env), R
 compiler::compile(&[Source], &CompilerConfig, Arc<dyn Env>) -> Result<Compiled, CompileError>
 compiler::write_bundle(&Compiled, out) -> Result<(), LabError>
 compiler::build::build(bundle_dir, &[Source], &BuildOptions, Arc<dyn Env>) -> Result<BuildOutcome, CompileError>
-    // BuildOptions { timing: false, record: true, .. }; BuildReport { timing, checks,
+compiler::build::serve(bundle_dir, &[Source], persona, tls_persona, Arc<dyn Env>) -> Result<Replica, CompileError>
+    // BuildOptions { timing: false, record: true, tls_persona: None, .. }; BuildReport { timing, checks,
     //   release_gate, release_reasons, signature_removed, .. }; DiffOptions { timing: true, .. }
+replica::start(runtime, policy, decoy_id, env, Option<ReplicaTls>) -> io::Result<Replica>
+tlsref::certificate::{template_of(chain_der, env), identity_of(chain_der, names, env)}
 compiler::learn::learn(bundle_dir, Vec<Source>, Option<CompilerConfig>, Arc<dyn Env>)
     -> Result<(Compiled, LearnReport), CompileError>
 compiler::drift::drift(&Source, &Captures, &DiffOptions) -> DriftReport
@@ -214,7 +222,9 @@ the compile with the field and the probe named (`--partial` drops such probes an
    lingering close (`linger`); `max_requests` and the edits of the last allowed answer
    (`last_request`); `half_close` and `eof.incomplete_head` from format-2 `shutdown` probes
    (an incomplete head the reference answered after the half close is delegated to its
-   route, one it closed on gets a silent closing route). Runs whose client half-closed or
+   route, one it closed on gets a silent closing route); `non_http.on_signature` when bytes
+   that cannot start a request were read on, with no answer and no close (the engine would
+   otherwise hand them over at once). Runs whose client half-closed or
    closed first never count as a server timeout or linger. A limit with no refusal of its
    own is raised above the requests another limit refused, so that the engine, which checks
    limits as the head streams in, reaches the same one. A header value
@@ -225,24 +235,53 @@ the compile with the field and the probe named (`--partial` drops such probes an
 1. **Routes** are keyed on the raw method and raw target (a non-origin-form target holding
    placeholders: method and a pattern of the whole target). Routes that share a key form a
    decision list: each is guarded by request features that hold in every run of its members
-   and in no run of the routes after it, and the last is the key's default. What features
+   and in no run of the routes after it, and the last is the key's default. Routes told apart
+   by what their requests have come first, then by what they lack, and only then by the number
+   of header lines, so the plain request stays the default. In a form body the features are
+   the fields a server reads: whether one is sent, empty, holds `@`, or is among the values of
+   a persona fact it was captured with (`fact`, so the accounts of the instance, not those of
+   the reference); in an XML-RPC body, the method name. The `Content-Length` of a body sent
+   in full is never a condition. The bytes of a body or of a form value are one only when
+   nothing else separates two captured requests. What features
    cannot separate is told apart by the previous route on the connection (a proven `session`
    flow state); otherwise the members that cannot be told apart are dropped and reported
    with their twin, and the route's other members compile. A route that answers on the head
    (`before_body`) is also guarded against the heads of the other routes' requests, since
    the runtime selects on the head first. Features holding a reference-specific value are
-   never used; a `Host` that is the connection's address is told by its IP-literal form. Raw TCP to a TLS port and probes without a `recv`
-   step are skipped (not measured).
+   never used; a `Host` that is the connection's address is told by its IP-literal form. Probes over TLS compile like plain ones: the bundle gets an
+   `https` surface (`tls: true`, and `tls_persona` from the compiler config), and a condition on
+   TLS can tell the two apart. A route keeps answering on both surfaces unless a captured
+   request told them apart, or its answer names its own scheme or port (a redirect to
+   `http://…` sent in clear), or moves the client to the same resource on the other surface:
+   then it stays on the surface it was captured on. A form asked only in clear
+   is otherwise answered over TLS as it was in clear. Each surface needs its own probes
+   (`lab/corpus/http-forms-tls`, `wordpress-forms-tls`). UDP probes,
+   and plain bytes sent to a TLS port (the TLS engine answers them from its persona), are not
+   compiled; probes without a `recv` step are not measured.
+   A route's latency class holds the reference's first-byte times. An answer whose first byte
+   came a second or more after the client's last one, to a request still unfinished, was sent
+   by a timer of the server: it is no sample, and, unless the engine has that timer (the
+   header timeout), the probe has no runtime form and is not compiled.
 2. **Flows**: a value issued in one response and echoed in a later request or response
    compiles to a flow variable set by the issuing route. Sequences that look stateful but are
    not proven are listed under `unproven`.
+   A value the server answers back is compiled as an echo (`${req.form.<name> | html}` in a
+   page). That needs a probe that draws it: a probe whose answer repeats a form value it
+   writes as it is does not compile, since nothing tells the echo from what the page says.
+   Values that are equal in every reference run (one random id written four times, a MIME
+   boundary) share one variable, and the differ requires them equal in the candidate.
+   A chunked answer keeps the captured chunk sizes, except one chunk that takes what changes
+   in length: the first that holds a value of the request, else the first that holds a
+   generated value, else the last. Chunks after it are counted from the end (`tail`).
 3. **Self-check**: each compiled route is rendered by the real `Runtime` for every member run
    and must pass the differ before the bundle is written. Requests that announce a body are
    offered on their head first (`respond_before_body`), as the engine does.
 4. **Generalisation**: class rules for `class:<x>` families and parametric routes for probes
    that differ in one path segment are trained on part of the family and must predict the
    held-out members through the runtime and the differ, then reproduce every member.
-   Rejected proposals keep exact routes and report a counter-example.
+   Rejected proposals keep exact routes and report a counter-example. A path asked with query
+   strings whose names are drawn anew, in two shapes at least, and always answered as the
+   bare path, takes any query; the queries that were captured still come first.
 5. **Provenance** (`.lab/provenance.json`) maps every byte of every route and blob to a capture,
    a run and a byte range. Compile fails if any byte is uncovered. `explain` prints the origin
    of a byte offset.
@@ -252,7 +291,17 @@ the compile with the field and the probe named (`--partial` drops such probes an
    fact values in six encodings, certificate DER).
 7. **build** loads the bundle with the real loader, serves it with the real `Runtime` behind
    the real rsh-http engine on an ephemeral loopback port, replays the corpus with the capture
-   rig, and runs the existing differ and gate. The per-probe report gives the tier (exact,
+   rig, and runs the existing differ and gate. With `--tls-persona` the TLS services are served
+   on a second port through rsh-tls, with that persona and a certificate built for this run in
+   the shape of the captured one (`tlsref::certificate`: names, key type and size, extensions,
+   validity and serial length; the key is ours). A persona other than the one the surfaces name
+   (`surfaces[].tls_persona`) is refused, as is one of another product or version: two servers
+   can give the same fingerprint score. `fidelity_gate.measured.tls_personas` records the name
+   and the SHA-256 of the persona file, for the host to compare with the one it serves.
+   Application bytes are compared as for plain
+   HTTP. Plain bytes sent to the TLS port are answered by the persona's reactions; their
+   answer is compared by the shape of the TLS records (`DiffOptions::tls_flights`), since
+   randoms, key shares and certificates differ by design. The per-probe report gives the tier (exact,
    parametric, class, failed) and the first differing byte of each failure. Before each
    repetition it measures the replica's floor through the capture rig itself (median of 32
    calibration exchanges, minus their fixed delay) for the report, and subtracts from planned
@@ -270,8 +319,12 @@ After the replay `build` writes `fidelity_gate.measured` into `profile.yaml`
 references (variant, version, image, capture time), the corpus sets, and one record per check.
 `bytes` comes from the replay; `generalisation` from the replay of the held-out captures
 (`--held-out`, `not_measured` without them); `consistency` is compared only when the captures
-hold two or more services; `tools`, `fingerprints` and `detectors` are recorded
-`not_measured` (`build` runs none of them), and so is `timing` without `--timing`. A check
+hold two or more services. `fingerprints` compares, probe by probe, what the reference and the
+replica showed on the replayed TLS probes (JA3S, X.509 shape, TLS session, HTTP header
+order) and the JARM of each TLS service (`capture` scans it and writes `jarm.json`); the detail says how many were
+equal and names the first difference. It is `not_measured` when nothing over TLS was replayed.
+JA4S is not computed and TCP/IP fingerprints are not compared. `tools` and `detectors` are
+recorded `not_measured` (`build` runs neither), and so is `timing` without `--timing`. A check
 over a set is `passed` only when **every** probe of the set was replayed: with fewer it is
 `incomplete`, which is not passed, however good the ones that were replayed. The measurement is
 bound to the SHA-256 of the content; a bundle edited afterwards reads as not measured. The
@@ -305,8 +358,14 @@ in the capture manifest (`running`).
 - Anything about requests the corpus does not contain, beyond what generalisation validated on
   held-out members and what the held-out sets replayed. Class and parametric rules are evidence
   for their family, not a proof.
-- TLS, TCP/TLS/HTTP fingerprints, external tool verdicts, detectors and cross-protocol
-  consistency: reported `not measured` and waived for this gate.
+- External tool verdicts, detectors and cross-protocol consistency: reported `not measured`
+  and waived for this gate. TLS fingerprints are measured only when TLS probes were replayed
+  (`--tls-persona`); a measured difference fails that check. TCP/IP fingerprints are never
+  compared here.
+- The TLS handshake beyond what those fingerprints and JARM's ten hellos show. `rsh-lab tls`
+  compares more (see below); what rsh-tls cannot express is listed in
+  [`profiles/tls`](../../profiles/tls). The certificate is not the reference's: its issuer,
+  names and dates are shaped like it, its key and signature are not.
 - Behaviour with the decoy's real persona: the replay uses the illustrative persona unless
   `--persona` is given.
 - Timing equality. A passing timing family means no difference was detected at the sample
@@ -341,8 +400,11 @@ nobody captured, and the corpus has to ask: `lab/corpus/*-forms`.
 A set with `held_out: true` (lab/corpus/FORMAT.md §2.2) is what nobody compiled: `compile`
 refuses its captures, `build --held-out` replays them, and the result is the separate check
 `generalisation` (`gate.held_out_parity`, default 1.0). A held-out probe that sends what a
-compiled probe sends is an error. Its failures are listed in the report and are not fixed by
-compiling the held-out requests.
+compiled probe sends is an error, and so is a near copy: the same request once the values
+drawn at random, header casing and order that no server reads, and the `Connection` form are
+set aside (`corpus::essence`; `tests/corpus.rs` checks every held-out set of the lab). A
+held-out capture of another product or version than the bundle's is refused. Its failures are
+listed in the report and are not fixed by compiling the held-out requests.
 
 ## TLS behaviour of a server
 
@@ -351,7 +413,9 @@ compiling the held-out requests.
 chooses; finite-field DH parameters; the extensions of the ServerHello, HelloRetryRequest and
 EncryptedExtensions and their order; ALPN; server names; downgrade protection; the answer to
 thirteen kinds of bad input; session tickets, session ids and resumption, also under another
-name; record sizes; the certificate chain. TLS 1.3 handshakes are read by decrypting the
+name; record sizes; the certificate chain; `max_fragment_length` over TLS 1.2; what it answers
+to plain HTTP on the TLS port, by method, and to bytes that are no TLS at all (the answer
+becomes a reaction of the persona, with `{http_date}` for the date). TLS 1.3 handshakes are read by decrypting the
 client's own session (`ring`). Nothing is assumed: what was not probed is listed in `unknown`.
 
 The observation compiles into an `rsh_tls::TlsPersona`, each value with its source in
@@ -359,8 +423,8 @@ The observation compiles into an `rsh_tls::TlsPersona`, each value with its sour
 of the same shape, observes it in the same way and lists every difference in `check.json`
 (exit 3 when anything besides the certificate differs). Run against the lab references nginx
 1.30.9, Apache httpd 2.4.72, WordPress 7.2.0, vsftpd 3.0.5, Postfix 3.10.13 and OpenLDAP
-2.6.10, the results are in [`profiles/tls`](../../profiles/tls): between 6 and 14 fields still
-differ, each something rsh-tls cannot express. A persona also has fields no probe settles; they
+2.6.10, the results are in [`profiles/tls`](../../profiles/tls): between 6 and 11 fields still
+differ besides the certificate, each something rsh-tls cannot express. A persona also has fields no probe settles; they
 hold the engine's default and `unknown` names every one. The PostgreSQL preamble is tested against a
 scripted server only (the lab reference has TLS off).
 
@@ -394,9 +458,11 @@ compose definition, never a stack someone else started. It has no network:
   a way out. There is no DNS and no proxy variable;
 - the bytes go in through `docker exec -i` in the relay, to an address inside the namespace,
   never to a name, and never as an argument;
-- the three containers drop every capability (the holder adds `NET_ADMIN` for its addresses),
-  have `no-new-privileges`, a read-only root, memory and process limits and `core=1:1`, run an
-  image pinned by digest (`--pull never`), and mount only read-only files of the lab and tmpfs.
+- the holder and the relay drop every capability (the holder adds `NET_ADMIN` for its
+  addresses); the reference drops `NET_RAW` and keeps Docker's other defaults, which hold no
+  `NET_ADMIN`. All three have `no-new-privileges`, a read-only root, memory and process limits
+  and `core=1:1`, run an image pinned by digest (`--pull never`), and mount only read-only files
+  of the lab and tmpfs.
   A compose key that was not judged is refused, so the definition cannot ask for more;
 - before every request the three containers are inspected again (same identifier, start time
   and settings). The structure holds without this; it is the second line;
@@ -404,7 +470,10 @@ compose definition, never a stack someone else started. It has no network:
 
 Verified against the `nginx-1.30.9` reference with real Docker (`tests/isolation_docker.rs`):
 requests answered; a victim container received nothing when the reference was stopped, replaced
-or re-attached in the middle of the run; a killed run left nothing behind. The refusals of every
+or re-attached in the middle of the run; a killed run left nothing behind; in the relay and the
+reference nothing but loopback is up, has an address or appears in a route (IPv4 and IPv6) and
+every attempt to change that is refused. A Linux kernel may give each namespace dormant tunnel
+devices (`tunl0`, `sit0`…, Docker Desktop does): they stay down, without address or route. The refusals of every
 forbidden option are tested with the answers Docker would give (`tests/misses.rs`). Docker must
 be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context says).
 
@@ -433,30 +502,21 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
   replayed classes on the right side of the midpoint between a 2 ms and a 30 ms answer
   (`answers_given_at_different_speeds_keep_their_latency`). The timing gate's pass on real
   references is verified through the CLI on a quiet host (below), not in `cargo test`.
-- Lab references, verified through the CLI (10 reference runs per probe, corpus `http-core`
-  v1, variant A; bundles, reports and the commands in `profiles/`): nginx 1.30.9 and nginx
-  1.28.3 each compile **without `--partial`** (176 probes: 157 TCP probes compiled, 154 exact
-  and 3 by the accepted class rule `notfound@GET`; the 19 TLS probes are skipped) and **pass
-  the build gate**: byte parity 157/157, 98 timing classes tested (exact KS, Holm at 5 %), none
-  failed, and the van Elteren omnibus test passes (figures in `profiles/README.md`). 1.28.3
-  was compiled with no code change; its differences from 1.30.9 (Host with userinfo or a bad
-  port, CONNECT, many ranges, `Server`) come from the captures alone.
-- Generalisation, verified on nginx 1.30.9 `http-class` (233 probes, partial compile): five
-  class rules accepted on held-out probes (`notfound@GET` 92 trained / 48 held out,
-  `header@GET` 11 / 6, `autoindex` 4 / 2, `query path /` 6 / 3, `limits path /` 3 / 1): 176
-  probes answered by a class rule, 61 routes instead of 211; `notfound@GET` lists 22
-  exceptions (percent-encoded paths nginx normalises). One probe dropped (`q-16k`: a request
-  line beyond the engine's 16 KiB limit).
-- Timing, measured: the `range` class (14 probes, 140 samples, the gate's most sensitive class
-  test, critical KS distance 0.243) was the replica's closest call. Before the floor was
-  measured on the replica's own answers, its median was 601–636 µs against 629 µs (1.30.9)
-  and 667 µs (1.28.3), with D between 0.14 and 0.24, and it failed once at D = 0.243
-  (adjusted p = 0.049). In the published gates: 648 and 652 µs, D 0.129 and 0.086. The
-  replica answers `host-empty` 1.8–2.5 ms after its target (the runtime's work on an empty
-  `Host` exceeds the sampled latency); its 10-vs-10 class test cannot see this. Two reference sessions of the same nginx 1.30.9 range probes, six
-  hours apart, differ by D = 0.393 (median 628 → 727 µs): the reference varies more between
-  sessions than the replica differs from it, and the gate's 5 % false-alarm rate holds only for
-  a replay in the conditions of the capture.
+- Lab references, verified through the CLI (2026-12-22 and 23; variant A, no `--timing`;
+  bundles, reports and commands in `profiles/`). nginx 1.30.9 and 1.28.3 compile strict from
+  `http-core`, `http-class`, `http-forms`, `http-forms-tls`, `http-state` and `http-malformed`
+  and replay byte-identical (1590/1590, TLS probes included; held out 34/53). Apache httpd
+  2.4.72 compiles from the same sets with `--partial` (6 probes dropped): 1585/1590, held out
+  26/53, 2 replica repetitions (3 elsewhere). The WordPress bundle in `profiles/` predates the
+  last review (775/776, held out 9/18); the rebuild is not published (known gaps). No release
+  gate passes: `tools`, `detectors` and `timing` are not measured, JARM differs, and held-out
+  probes fail.
+- Tool parity through `lab/candidate.sh` and `rsh-lab serve`: see `profiles/README.md`.
+- Timing on lab references: measured on 2026-12-15 to 2026-12-17 only, on bundles since
+  replaced (`http-core`, 10 runs per probe): they passed the timing family. The replica
+  answers `host-empty` 1.8–2.5 ms late, which its own class test cannot see. Two sessions of
+  the same reference six hours apart differed more (D = 0.393) than the replica differed from
+  it: the gate's false-alarm rate holds only for a replay in the conditions of the capture.
 - Not verified: the image tags in `tools/tools.yaml` (chosen offline; pull and pin by digest
   before use); nmap XML parsing is tested on a hand-written report only; KS thresholds and
   the 120 s window for constant dates are engineering choices; the end-to-end test servers
@@ -464,24 +524,44 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
 
 ## Known gaps
 
+- Echoes are looked for in urlencoded form fields only. A literal header or cookie value that
+  an answer repeats is not detected; XML bodies are told apart by their method name alone, so
+  what an XML-RPC answer says about its parameters is that of the captured parameters.
+- A route asked with one `Connection` form is not answered in another: nothing merges the two,
+  because the answers differ in their `Connection` header. A corpus has to ask each resource
+  in the three forms.
+- A class rule has no path condition. A family of answers that depend on the path (directory
+  redirects) can then answer every unknown one: WordPress rebuilt from the new sets redirects
+  any unknown path over plain HTTP to the path plus `/`, in a loop. Held-out probes catch it
+  (4/18); nothing in the compiler refuses such a rule.
+- Chunked answers: only one chunk grows. When a second chunk holds a value whose length
+  changes, it keeps its captured size, so its end falls at another place in the page than the
+  product's would.
+- Two captures of one request can see different ranges of one random number (nine or ten
+  digits in one, tens only in the other). Their rules differ, one of the two probes is dropped
+  and reported, and the gate can fail on it when the replica draws a length it never showed.
 - `import-misses` replays `http` and `https` misses only, one request per connection: a miss that depended on an earlier request on
   the same connection or session is replayed without it. It does not compile anything: the
   captures go to `analyze` and `learn`.
 - The drift report is a file. The platform has no endpoint for it yet; its format
   (`rsh-lab/drift@1`) is the proposal.
 - Fingerprints are compared by `rsh-lab fingerprints` (JA3S over the wire ServerHello, X.509
-  shape per certificate, TLS session, hasshServer, HTTP header order, the HTTP/2 server
+  shape per certificate, TLS session, JARM, hasshServer, HTTP header order, the HTTP/2 server
   fingerprint and the TCP SYN-ACK) and cross-service consistency by the same command
   (`Server` headers, `Location` hosts, certificate names, SSH identification);
-  `score --fingerprints --consistency` turns them into gate components. `build` does not
-  compute them: the replica serves HTTP/1 over TCP only, so there is no TLS or SSH material
-  to compare. The capture rig does not see packets: a SYN-ACK is compared only when a capture
+  `score --fingerprints --consistency` turns them into gate components. `build` computes the
+  TLS part of them for the TLS probes it replays; it has no SSH surface, and `consistency`
+  needs two services in the captures.
+- JA4S is not computed: the licence of the JA4+ code behind `rsh-fingerprint`'s `ja4plus`
+  feature has not been cleared, so it stays off.
+- `jarm.json` holds one scan of each TLS service at the end of a capture. A JARM scan ends at
+  the first timeout, which gives a fingerprint of zeros: compare it only when it is not. The capture rig does not see packets: a SYN-ACK is compared only when a capture
   directory holds `packets.pcap` (a classic pcap, `tcpdump -w`, taken where the server is,
   restricted to the rig's connections: a SYN-ACK echoes what the SYN offered, so compare
   captures made by the same client). A lab reference is a container, so its SYN-ACK is that
   of the Docker host's kernel in the container's namespace, not of the image's distribution.
-  Both new comparisons are tested on hand-written frames and packets only. No JARM, no favicon
-  hash; detectors are not run.
+  The SSH, HTTP/2 and SYN-ACK comparisons are tested on hand-written frames and packets only.
+  No favicon hash; detectors are not run.
 - Protocol segmentation: TLS records (handshake fields: random, session id, certificate,
   key share, signature), SSH (identification line, binary packet fields) and HTTP/2 frames
   are segmented by field in the analysis and the differ. Exercised against a capture for TLS
@@ -508,17 +588,24 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
   timeouts, linger, half close, end of stream inside a head). What the engine cannot express
   stays on exact routes and is reported: nginx's `HTTP/3` answers (read, unlike every other
   2-digit version), a tab between request-line tokens (refused with a closing 400 but told
-  apart only by the separator rule). The two Apache 2.4.72 `http-malformed` behaviours that
-  had no form (2 leading empty lines skipped and 200 refused; 408 after 20 s once the request
-  line is complete, a silent close before) are now derived
-  (`limits.max_leading_empty_lines`, `timeouts.header` with `header_before_request_line`);
-  that is tested against a synthetic server, not yet re-run on Apache captures. Not observable through the socat gateway: how long a
-  product keeps reading after FIN (linger duration beyond the observed close), resets, the
-  line cutoff of oversized lines sent in one write.
+  apart only by the separator rule). On the Apache 2.4.72 captures the leading empty lines
+  derive; the header timeout does not, and `partial-request-line`, `partial-headers` and
+  `slowloris-25s` are dropped: Apache's limit depends on the data rate (a slow request was
+  answered after the 20 s at which an incomplete one was closed), and no capture determines
+  the rule. Not observable through the socat gateway: how long a product keeps reading after
+  FIN (linger duration beyond the observed close), resets, the line cutoff of oversized lines
+  sent in one write.
+- `100 Continue` when the body is already there: Apache does not send it when head and body
+  arrive together. The engine sends it to every request that asks, so the compiler cannot
+  keep both probes and drops `post-expect-100` (needs an `InterimPolicy` option in rsh-http).
+- The TLS persona's handshake timeout is not observed (engine default, 15 s): Apache keeps a
+  silent TLS connection open longer than the probe waits (`tls-idle`).
+- A value echoed from inside a request part (the method name of an XML-RPC call) has no
+  expression: WordPress `xmlrpc-unknown` is dropped.
 - `fresh_server` probes: `capture` runs the target's `product.deployment.restart`; `build`
   gives its replica a fresh runtime instead (sessions, request counts, flows and token
   exchanges are gone) and never runs that command. The compile self-check keeps one runtime
-  for the whole corpus. No published gate includes the format-2 set `http-state` yet.
+  for the whole corpus.
 - Interim responses: only a constant `100 Continue` to `Expect: 100-continue` has a compiled
   form. When every such request got the same one, it is the engine's
   `connection_policy.interim`; when the reference sends it to some requests and not to others
@@ -554,9 +641,6 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
   are never conditions. Exceptions are excluded from an accepted rule by `not path contains`
   / `not path one_of` conditions when the exclusion is verified through the runtime; an unseen
   request shaped like an excluded exception falls through to the next tier.
-- Corpus: `half-close-after-request` has no `recv` step in `http-core` v1 and is skipped; the
-  format-2 set `http-state` captures half closes instead. No probe was added to `http-core`
-  v1: the published profiles are bound to its SHA-256.
 - Persona variants that serve different site content (lab `nginx-1.30.9` B, `httpd-2.4.72` B)
   cannot be analysed together with A: the differing bodies are content, not facts. The A+B
   analysis is used to confirm which bytes are persona bindings (dates, titles, contact facts,

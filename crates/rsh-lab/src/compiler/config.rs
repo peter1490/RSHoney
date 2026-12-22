@@ -111,6 +111,9 @@ impl Default for GateThresholds {
 #[serde(default, deny_unknown_fields)]
 pub struct CompilerConfig {
     pub profile: IdentityConfig,
+    /// Name of the TLS persona captured for the product (`<product>/<version>` under
+    /// `profiles/tls/`), written into the bundle's `https` surface.
+    pub tls_persona: Option<String>,
     /// Strings the leftover-literal check accepts in compiled responses although they equal a
     /// reference-specific value (for example a product name that is also a fact).
     pub allow_literals: Vec<String>,
@@ -133,6 +136,7 @@ impl Default for CompilerConfig {
     fn default() -> Self {
         Self {
             profile: IdentityConfig::default(),
+            tls_persona: None,
             allow_literals: Vec::new(),
             generalise: GeneraliseConfig::default(),
             partial: false,

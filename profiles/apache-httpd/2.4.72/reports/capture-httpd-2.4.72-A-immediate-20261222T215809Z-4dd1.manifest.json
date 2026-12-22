@@ -1,0 +1,797 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "httpd-2.4.72-A-immediate-20261222T215809Z-4dd1",
+  "created_at": "2026-12-22T21:58:09Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "httpd-2.4.72",
+    "variant": "A",
+    "description": "Apache httpd 2.4.72, persona northwind (www.northwind-trading.example)",
+    "product": {
+      "alpn": "none (mod_http2 not loaded)",
+      "config": "lab/refs/httpd-2.4.72/conf/httpd.conf and conf/extra/httpd-ssl.conf (stock + mod_ssl, ServerName/ServerAdmin from env, ServerSignature On)",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/httpd-2.4.72/compose.yaml",
+        "content_dir": "lab/refs/_shared/personas/northwind/site",
+        "internal_http": "web-a:80",
+        "internal_https": "web-a:443",
+        "network": "rshlab-httpd-2-4-72_lab",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-httpd-2-4-72-web-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "web-a"
+      },
+      "image": "httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175",
+      "name": "apache-httpd",
+      "os": "Alpine Linux 3.25.0, container",
+      "server_header": "Apache/2.4.72 (Unix) OpenSSL/3.5.10",
+      "tls_library": "OpenSSL 3.5.10 (libssl3-3.5.10-r0)",
+      "version": "2.4.72",
+      "version_env": "HTTPD_VERSION"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18040
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18041,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.3.2"
+      ],
+      "addresses.server": [
+        "10.231.3.10"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "city": [
+        "London"
+      ],
+      "content_mtime.apache_autoindex": [
+        "2026-03-14 09:26"
+      ],
+      "content_mtime.epoch": [
+        "1773480413"
+      ],
+      "content_mtime.epoch_hex": [
+        "69b529dd"
+      ],
+      "content_mtime.epoch_us_hex": [
+        "64cf896087140"
+      ],
+      "content_mtime.http_date": [
+        "Sat, 14 Mar 2026 09:26:53 GMT"
+      ],
+      "content_mtime.iso": [
+        "2026-03-14T09:26:53Z"
+      ],
+      "content_mtime.nginx_autoindex": [
+        "14-Mar-2026 09:26"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-web02.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-web02"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "phone": [
+        "+44 20 7946 0321"
+      ],
+      "server_names": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ]
+    }
+  },
+  "running": {
+    "name": "httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175",
+    "id": "sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175",
+    "repo_digests": [
+      "httpd@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175"
+    ],
+    "version": "2.4.72"
+  },
+  "corpus": {
+    "set": "http-holdout",
+    "version": 2,
+    "sha256": "bac77cbb7c2c850b7f34b5e303cf2944db82744cefd25a6d6220b2f7929a7b22",
+    "held_out": true
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "missing-get-absent-admin",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-absent-admin",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-close-signin-aspx",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-close-signin-aspx",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-ka-env",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-ka-env",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-head-close-wp-login-php",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-head-close-wp-login-php",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-head-absent-phpmyadmin-index-php",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-head-absent-phpmyadmin-index-php",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-post-close-config-json",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-post-close-config-json",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-10-backup-zip",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-10-backup-zip",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-iphost-api-v1-users",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-iphost-api-v1-users",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-headers-server-status",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-headers-server-status",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-post-absent-cgi-bin-luci",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-post-absent-cgi-bin-luci",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-absent-manager-html",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-absent-manager-html",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-close-svn-wc-db",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-close-svn-wc-db",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-ka-actuator-health",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-ka-actuator-health",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-head-close-index-php",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-head-close-index-php",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-head-absent-boaform-admin-formlogin",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-head-absent-boaform-admin-formlogin",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-post-close-vendor-phpunit-phpunit-src-util-php-eval-stdin-php",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-post-close-vendor-phpunit-phpunit-src-util-php-eval-stdin-php",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-10-owa-auth-logon-aspx",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-10-owa-auth-logon-aspx",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-iphost-console",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-iphost-console",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-get-headers-shell-jsp",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-get-headers-shell-jsp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "missing-post-absent-solr-admin-info-system",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "missing-post-absent-solr-admin-info-system",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "about-10-keep-alive-cased",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "about-10-keep-alive-cased",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "js-10-keep-alive-cased",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "js-10-keep-alive-cased",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "docs-host-dot",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "docs-host-dot",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "index-query-host-upper",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "index-query-host-upper",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "contact-query-cookies",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "contact-query-cookies",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "css-head-10-ka",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "css-head-10-ka",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "sitemap-get-10-close",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "sitemap-get-10-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "about-post",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "about-post",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "root-post-300",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "root-post-300",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "csv-head-iphost",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "csv-head-iphost",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dir-assets",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "dir-assets",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dir-assets-css",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "dir-assets-css",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dir-archive-head",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "dir-archive-head",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "dir-assets-img",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "dir-assets-img",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-about",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "query-about",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-root",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "query-root",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "query-robots",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "query-robots",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "norm-dot",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "norm-dot",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "norm-slashes",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "norm-slashes",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "norm-encoded",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "norm-encoded",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "norm-dotdot",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "norm-dotdot",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "bad-percent-q9",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "bad-percent-q9",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "bad-percent-alone",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "bad-percent-alone",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "bad-percent-miss",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "bad-percent-miss",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-5000",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "post-5000",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-2m-announced",
+      "tags": [
+        "held-out",
+        "body-not-sent"
+      ],
+      "route_class": "post-2m-announced",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "post-100g-announced",
+      "tags": [
+        "held-out",
+        "body-not-sent"
+      ],
+      "route_class": "post-100g-announced",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "expect-cased",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "expect-cased",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "expect-head",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "expect-head",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "expect-other",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "expect-other",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "options-about",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "options-about",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "put-shell",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "put-shell",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "delete-index",
+      "tags": [
+        "held-out"
+      ],
+      "route_class": "delete-index",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 265
+}

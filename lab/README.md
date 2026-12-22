@@ -141,8 +141,10 @@ its probes.
 | `http-class` | 233 | 404/403 classes: paths, 66 extensions, scanner paths, encodings (inside the document root), queries, headers |
 | `http-state` | 22 | **format 2**: conditionals with the ETag/Last-Modified the server returned (`recv.extract`), following its `Location`, client half-close (`shutdown`) after complete, pipelined and partial requests, first requests after a server start (`fresh_server`) |
 | `wordpress` | 242 | discovery, user enumeration, REST, login/auth, XML-RPC, content, plugins/themes, plain HTTP |
-| `http-forms` | 340 | request forms: method, version, Connection, Host, Expect and body framing for an existing resource, missing paths, a directory and a malformed target |
-| `wordpress-forms` | 252 | the same forms on the WordPress site |
+| `http-forms` | 505 | request forms: method, version, Connection, Host, Expect and body framing for an existing resource, missing paths, a directory and a malformed target; further resources in the three `Connection` forms, a query nobody knows, other spellings of a resource |
+| `http-forms-tls` | 505 | the same probes over HTTPS (a redirect names `http://` or `https://`) |
+| `wordpress-forms` | 1459 | the same forms on the WordPress site; every `GET` resource of the `wordpress` set in the three `Connection` forms; discovery paths, a query nobody knows; failed logins with drawn passwords for an unknown name and for accounts of the persona |
+| `wordpress-forms-tls` | 1459 | the same probes over HTTPS (WordPress answers some of them differently there) |
 | `http-holdout` | 53 | **held out** (FORMAT.md §2.2): requests no compiled set sends, replayed by the gate only |
 | `wordpress-holdout` | 18 | **held out**, for WordPress |
 | `smtp` | 90 | greeting, EHLO/HELO, MAIL/RCPT/DATA/BDAT, VRFY/EXPN, AUTH, STARTTLS, errors, nmap |
@@ -152,7 +154,7 @@ its probes.
 | `postgres` | 60 | startup variants and protocol versions, SSL/GSS requests, direct TLS, cancel, SCRAM first message, malformed lengths, nmap |
 | `redis` | 85 | RESP and inline commands, HELLO/AUTH, introspection (INFO, CONFIG, CLIENT, ACL, COMMAND), errors, protocol limits, nmap |
 | `ldap` | 72 | rootDSE and searches, anonymous/simple/SASL binds, extended operations, StartTLS and LDAPS, writes refused, malformed BER, nmap |
-| **total** | **1976** | 1485 HTTP probes |
+| **total** | **5312** | 4821 HTTP probes |
 
 The `nmap.yaml` files are generated from the nmap 7.98 `nmap-service-probes` of the pinned image
 (TCP probes with rarity ≤ 7) and are tagged `tool:nmap`.
@@ -166,12 +168,12 @@ target/agents/rsh-lab/debug/rsh-lab corpus lint lab/corpus   # the loader's own 
 ```
 
 Status (2026-12-22):
-- validator: 0 errors, 2 warnings;
-- `rsh-lab corpus lint`: 0 errors, 2 warnings;
+- validator: 0 errors, 0 warnings;
+- `rsh-lab corpus lint`: 0 errors;
 - validator self-test: 18 passed.
 
-The two warnings are intended. `half-close-after-request` and `half-close-partial` end with a client
-FIN and read nothing on purpose.
+`http-core` and `http-malformed` are version 2 (format 2): their two half-close probes now read the
+answer after the client's FIN. Bundles compiled from version 1 stay bound to version 1.
 
 ### Limitations of format v1 found while writing the corpus
 
@@ -206,7 +208,7 @@ send steps), `fresh_server: true` restarts the reference before each run (target
 The published profiles are bound to the format-1 sets' SHA-256, so format-2 probes go into new
 sets: the first is `http-state` (generator `tools/corpus/sets_state.py`; `gen_lib.py` writes
 `format: 2`, `fresh_server`, `recv.extract` and `shutdown`). Every HTTP target definition
-(`nginx-1.30.9`, `httpd-2.4.72`, `httpd-2.4.65`, `wordpress-7.2.0`, variants A and B) now has
+(`nginx-1.30.9`, `nginx-1.28.3`, `httpd-2.4.72`, `httpd-2.4.65`, `wordpress-7.2.0`, variants A and B) now has
 `product.deployment.restart: [docker, restart, <project>-<service>-1]` with a 3 s settle pause
 (the socat gateway accepts at once, so readiness alone does not show that the server is up);
 `mysql-8.4.13` (10 s settle) and `openssh-10.0p1` (3 s) have one for variant A.
@@ -215,6 +217,23 @@ sets: the first is `http-state` (generator `tools/corpus/sets_state.py`; `gen_li
 
 `tools/README.md` describes the generator, validator, smoke runner and external tool wrappers (pinned
 nmap, WhatWeb, nuclei with a fixed template release, wpscan), and the safety rules they enforce.
+
+A candidate built on this machine is put behind the same kind of gateway with `candidate.sh`, on an
+internal network of its own, so the wrappers run against it as `cand-<name>`:
+
+```sh
+rsh-lab serve --bundle profiles/nginx/1.30.9/bundle \
+        --tls-persona profiles/tls/nginx/1.30.9/persona.yaml     # prints http=<port> https=<port>
+lab/candidate.sh up nginx http=80:<port> https=443:<port> --like nginx-1.30.9
+lab/tools/nmap.sh cand-nginx
+lab/candidate.sh down nginx
+# What the tool concluded, reference against candidate; clocks, addresses and counters left out.
+python3 -I lab/tools/compare.py nmap lab/out/tools/nmap/<ref>-a/<stamp> \
+        lab/out/tools/nmap/cand-nginx-a/<stamp>                  # exit 0 same, 3 different
+```
+
+The replica runs on the host and not in a container, and it sees every client as the host side of
+Docker's networking. Response times through this path are not comparable with a reference's.
 
 ## Disk budget
 
@@ -237,11 +256,11 @@ reference images, and `lab/tools/fetch-tools.sh` pulls wpscan.
 
 ## Known gaps
 
-- Only `http-state` uses format 2. It was captured on nginx 1.30.9 and httpd 2.4.72 (10 runs
-  per probe, `fresh_server` restarts included). `rsh-lab build` restarts its in-process
-  replica before those probes (a fresh runtime, never the reference's restart command);
-  `http-state` is not part of any published gate yet. The v1 sets keep their limits (no
-  repetition construct, no values from earlier responses).
+- `http-state` and `http-malformed` use format 2. `rsh-lab build` restarts its in-process
+  replica before `fresh_server` probes (a fresh runtime, never the reference's restart command).
+  Both sets are in the published gates of the three static web servers, not of WordPress (no
+  such set exists for it). The v1 sets keep their limits (no repetition construct, no values
+  from earlier responses).
 - Restart commands exist for the HTTP references, `mysql-8.4.13` and `openssh-10.0p1` only;
   they are used by `fresh_server` probes alone, so MySQL's host cache and OpenSSH's penalties
   still make v1 captures order-dependent.
@@ -254,8 +273,8 @@ reference images, and `lab/tools/fetch-tools.sh` pulls wpscan.
   unclassified, mostly page content); it confirms the bindings of dates, site title, tagline,
   telephone, organisation, city and part of the admin e-mail, and shows the `server_names`
   values are the client's `Host` reflected. The profile is compiled from A.
-- `wordpress` probes are HTTPS except the 13 of `plain-http.yaml`; the build gate replays
-  HTTP over TCP only, so a WordPress profile is gated on those 13.
+- Most `wordpress` probes are HTTPS: the build gate serves them through `rsh-tls` with the
+  persona of `profiles/tls/`, so it needs `--tls-persona`.
 - Reference timing is measured under the host's load at capture time. The httpd-2.4.65
   captures (two pairs, 15:26/15:45 and 18:00/18:19 on 2026-12-17) have connect medians of
   237–279 µs against 204 µs for httpd-2.4.72 and 159 µs for the replica, and the 2.4.65 gate

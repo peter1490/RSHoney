@@ -9,7 +9,7 @@ use rsh_profile::spec::{
     RandomSpec, TimeFormatSpec, TimeSourceSpec, TimeUnitSpec, UnixTimeSpec, UptimeSpec, ValueScope,
     VariableSpec,
 };
-use rsh_profile::{TemplateSource, escape_template};
+use rsh_profile::{HttpRequestView, TemplateSource, escape_template};
 
 use crate::analysis::classify::sources;
 use crate::analysis::model::{Field, FieldClass, StateSource};
@@ -18,6 +18,7 @@ use crate::compiler::request::ExchangeView;
 use crate::compiler::timefmt;
 use crate::recognise::{Alphabet, Structure, Transform};
 use crate::target::TargetDef;
+use crate::util::{FORM_TYPE, form_fields};
 
 /// A persona fact the compiled bundle reads.
 #[derive(Clone, Debug, PartialEq)]
@@ -324,6 +325,51 @@ fn random_chars(length: usize, alphabet: AlphabetSpec) -> VariableSpec {
     }
 }
 
+/// The fields of a form body as the runtime reads them: the first value of each name an
+/// expression can carry, decoded. Only a body that says it is a form is read.
+pub(crate) fn form_values(v: &HttpRequestView) -> Vec<(Vec<u8>, Vec<u8>)> {
+    if !is_form(v) {
+        return Vec::new();
+    }
+    let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    for field in form_fields(&v.body) {
+        if is_param_name(&field.name) && !out.iter().any(|(n, _)| *n == field.name) {
+            out.push((field.name, field.value));
+        }
+    }
+    out
+}
+
+/// Whether the body says it is an urlencoded form.
+pub(crate) fn is_form(v: &HttpRequestView) -> bool {
+    v.headers.iter().any(|(n, val)| {
+        n.eq_ignore_ascii_case(b"content-type")
+            && val
+                .get(..FORM_TYPE.len())
+                .is_some_and(|t| t.eq_ignore_ascii_case(FORM_TYPE))
+    })
+}
+
+/// The fields of a form body as the runtime gives them to `req.form.<n>`.
+fn form_parts(v: &HttpRequestView) -> Vec<(String, Vec<u8>)> {
+    form_values(v)
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                format!("req.form.{}", String::from_utf8_lossy(&name)),
+                value,
+            )
+        })
+        .collect()
+}
+
+/// A header, query or form name an expression can carry.
+fn is_param_name(n: &[u8]) -> bool {
+    !n.is_empty()
+        && n.iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// Request parts a reflected value may come from, for one run: (expression, value).
 fn request_parts(r: &RunReq<'_>) -> Vec<(String, Vec<u8>)> {
     let v = &r.exchange.view;
@@ -331,11 +377,6 @@ fn request_parts(r: &RunReq<'_>) -> Vec<(String, Vec<u8>)> {
     for (n, val) in r.params {
         out.push((format!("param.{n}"), val.clone()));
     }
-    let ok_name = |n: &[u8]| {
-        !n.is_empty()
-            && n.iter()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    };
     if let Some((_, h)) = v
         .headers
         .iter()
@@ -346,7 +387,7 @@ fn request_parts(r: &RunReq<'_>) -> Vec<(String, Vec<u8>)> {
     let mut seen: Vec<Vec<u8>> = Vec::new();
     for (n, val) in &v.headers {
         let ln = n.to_ascii_lowercase();
-        if seen.contains(&ln) || !ok_name(n) {
+        if seen.contains(&ln) || !is_param_name(n) {
             continue;
         }
         seen.push(ln);
@@ -365,7 +406,7 @@ fn request_parts(r: &RunReq<'_>) -> Vec<(String, Vec<u8>)> {
             let mut it = kv.splitn(2, |&b| b == b'=');
             let k = it.next().unwrap_or(&[]);
             let val = it.next().unwrap_or(&[]);
-            if ok_name(k) && !val.iter().any(|b| matches!(b, b'%' | b'+')) {
+            if is_param_name(k) && !val.iter().any(|b| matches!(b, b'%' | b'+')) {
                 out.push((
                     format!("req.query.{}", String::from_utf8_lossy(k)),
                     val.to_vec(),
@@ -373,6 +414,7 @@ fn request_parts(r: &RunReq<'_>) -> Vec<(String, Vec<u8>)> {
             }
         }
     }
+    out.extend(form_parts(v));
     out.push(("req.method".into(), v.method.to_vec()));
     out.push(("req.version".into(), v.version.to_vec()));
     out.push(("req.body".into(), v.body.to_vec()));
@@ -987,13 +1029,24 @@ pub async fn generate(input: &GenInput<'_>, namer: &mut Namer) -> Result<Generat
                         ));
                     }
                 },
-                _ => locate(source, f.step, input.runs)?,
+                other => match other.strip_prefix("form:") {
+                    Some(name) => format!("req.form.{name}"),
+                    None => locate(source, f.step, input.runs)?,
+                },
+            };
+            // What a client typed into a form comes back with its markup escaped, as any web
+            // application writes it into a page. The captured values hold none, so their
+            // bytes are the same either way.
+            let escaped = if part.starts_with("req.form.") && input.place == Place::Body {
+                " | html"
+            } else {
+                ""
             };
             Ok(Generated::Expr {
-                expr: format!("{part}{flt}"),
+                expr: format!("{part}{flt}{escaped}"),
                 route_vars: Vec::new(),
                 facts: Vec::new(),
-                note: format!("reflects {part}{flt}"),
+                note: format!("reflects {part}{flt}{escaped}"),
             })
         }
         FieldClass::Length { of, base } => match (of.as_str(), base) {

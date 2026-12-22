@@ -1,19 +1,56 @@
 # Build
 
-Bundle `profiles/nginx/1.28.3/bundle` (manifest 4c1b16565eda), replica 127.0.0.1:59664 (floor 128 µs): **Pass**. Runtime answers 3113, misses 0.
+Bundle `profiles/nginx/1.28.3/bundle` (manifest cda9e643331b), replica 127.0.0.1:51668: **Fail**. Runtime answers 5142, misses 0.
 
-Floor measured through the capture rig before each repetition (µs): 96, 125, 121, 126, 109, 133, 128, 149, 142, 128.
+Timing: not measured (response times were not compared; run with `--timing`).
 
-Floor in use minus rig floor (the floor in use is the median floor the replica's own answers showed in the warm-up and earlier repetitions) (µs): 21, -13, -5, -9, 7, -19, -15, -36, -27, -13.
+| check | recorded in the bundle | detail |
+|---|---|---|
+| tools | not measured | build runs no external tool |
+| bytes | passed | 1590/1590 probes byte-identical after normalisation; replica answers 5142, misses 0 |
+| fingerprints | failed | 3144/3146 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https |
+| detectors | not measured | rsh-lab runs no honeypot detector |
+| consistency | passed | 6/6 relations between 2 services kept |
+| timing | not measured | response times were not measured |
+| generalisation | failed | 34/53 held-out probes, which the compiler never saw, byte-identical after normalisation |
 
-Median of first byte measured minus target delay, per repetition (µs): -12, 13, 7, -4, -17, -9, 3, 8, 1, -2.
+Release gate: **failed**.
 
-Timing classes furthest from their targets (answers, median first byte − target, µs): host-empty (10, 1823), host-duplicate (10, 109), put-file (10, 99), h2-prior-knowledge (10, 82), pipeline-two (10, 58), pipeline-three (10, 53), upgrade-tls (10, 53), forwarded-headers (10, 50), host-addr (10, 49), upgrade-h2c (10, 49).
+- http-core: byte parity 176/176, timing not measured, gate Fail (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
+- http-class: byte parity 233/233, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
+- http-forms: byte parity 505/505, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
+- http-forms-tls: byte parity 505/505, timing not measured, gate Fail (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
+- http-state: byte parity 22/22, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
+- http-malformed: byte parity 149/149, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 
-- http-core: byte parity 157/157, timing passed, gate Pass (bytes: passed; tools: not measured (waived); timing: passed; fingerprints: not measured (waived); detectors: not measured (waived); consistency: not measured (waived))
+Probes: class 627, exact 770, parametric 177, policy 11, tls 5.
 
-Probes: class 3, exact 154.
+## Held-out probes
 
-Not replayed (not HTTP over TCP): 19
+Probes the compiler never saw.
 
-Not measured: tools, fingerprints, detectors, consistency, tls.
+- http-holdout: byte parity 34/53
+
+| probe | first difference |
+|---|---|
+| http-holdout/about-10-keep-alive-cased | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/js-10-keep-alive-cased | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/css-head-10-ka | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/sitemap-get-10-close | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/about-post | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/csv-head-iphost | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/dir-assets | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/dir-assets-css | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/dir-archive-head | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/dir-assets-img | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/norm-dot | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/norm-slashes | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/norm-encoded | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/norm-dotdot | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/expect-head | m0/status : bytes differ at byte 0 (expected HTTP/1.1 100 Continue\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/expect-other | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/options-about | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/put-shell | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| http-holdout/delete-index | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
+
+Not measured: tools: build runs no external tool; detectors: rsh-lab runs no honeypot detector; timing: response times were not measured.

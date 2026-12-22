@@ -2,7 +2,7 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-holdout, file requests.yaml: Requests no compiled set sends.
 set: http-holdout
-version: 1
+version: 2
 held_out: true
 description: "Requests no compiled set sends"
 defaults: { transport: "tcp", service: "http" }
@@ -127,35 +127,35 @@ probes:
     steps:
       - send: 'POST /solr/admin/info/system HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 6\r\n\r\ncmd=id'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: about-close-cased
-    description: "A page, Connection: Close as some clients write it"
+  - id: about-10-keep-alive-cased
+    description: "A page, HTTP/1.0 with Connection: Keep-Alive as some clients write it"
     tags: [held-out]
     steps:
-      - send: 'GET /about.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 zgrab/0.x\r\nAccept: */*\r\nConnection: Close\r\n\r\n'
+      - send: 'GET /about.html HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 zgrab/0.x\r\nAccept: */*\r\nConnection: Keep-Alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: robots-ka-cased
-    description: "robots.txt, Connection: Keep-Alive"
+  - id: js-10-keep-alive-cased
+    description: "A script, HTTP/1.0 with Connection: KEEP-ALIVE"
     tags: [held-out]
     steps:
-      - send: 'GET /robots.txt HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: python-requests/2.32.5\r\nAccept: */*\r\nConnection: Keep-Alive\r\n\r\n'
+      - send: 'GET /assets/js/site.js HTTP/1.0\r\nHost: {{target.host}}\r\nUser-Agent: python-requests/2.32.5\r\nAccept: */*\r\nConnection: KEEP-ALIVE\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: docs-host-port
-    description: "A directory index, the Host with its port"
+  - id: docs-host-dot
+    description: "A directory index, the Host with a trailing dot"
     tags: [held-out]
     steps:
-      - send: 'GET /docs/ HTTP/1.1\r\nHost: {{target.host}}:80\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /docs/ HTTP/1.1\r\nHost: www.northwind-trading.example.\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: root-host-upper
+  - id: index-query-host-upper
     description: "The Host in capitals"
     tags: [held-out]
     steps:
-      - send: 'GET / HTTP/1.1\r\nHost: WWW.NORTHWIND-TRADING.EXAMPLE\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
+      - send: 'GET /index.html?lang=en HTTP/1.1\r\nHost: WWW.NORTHWIND-TRADING.EXAMPLE\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
-  - id: contact-cookies
+  - id: contact-query-cookies
     description: "A page with cookies and a forwarded address"
     tags: [held-out]
     steps:
-      - send: 'GET /contact.html HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nCookie: session=0123456789abcdef\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: keep-alive\r\n\r\n'
+      - send: 'GET /contact.html?ref=mail HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nCookie: session=0123456789abcdef\r\nX-Forwarded-For: 203.0.113.9\r\nConnection: keep-alive\r\n\r\n'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
   - id: css-head-10-ka
     description: "HEAD of a stylesheet, HTTP/1.0 keep-alive"
@@ -293,7 +293,7 @@ probes:
     description: "Expect: 100-Continue as some clients write it"
     tags: [held-out]
     steps:
-      - send: 'POST / HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: application/x-www-form-urlencoded\r\nExpect: 100-Continue\r\nContent-Length: 17\r\n\r\nname=test&value=1'
+      - send: 'POST /submit HTTP/1.1\r\nHost: {{target.host}}\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0\r\nAccept: */*\r\nContent-Type: application/x-www-form-urlencoded\r\nExpect: 100-Continue\r\nContent-Length: 17\r\n\r\nname=test&value=1'
       - recv: { until: "idle", idle_ms: 600, timeout_ms: 4000 }
   - id: expect-head
     description: "HEAD with Expect: 100-continue"
