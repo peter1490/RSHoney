@@ -141,7 +141,10 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Telemetry.** Commands go to `rshoney.command`, with the output hash and the stored output body.
   Each file a command creates or changes produces one `rshoney.file` event per path, carrying the
   final content and its stored body. SSH identification, the raw KEXINIT (stored), the negotiated
-  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Telnet
+  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Input
+  that no command reads (`ssh host 'cat > x' < payload`, data for a channel that is not open) is
+  one `rshoney.ssh` event a channel when the connection ends: `refused_bytes`,
+  `refused_messages`, and the first `capture.max_forward_bytes` as the object `refused_data`. Telnet
   login-stage lines and the negotiation fingerprint go to `rshoney.line`. Engine anomalies go to
   `rshoney.anomaly`. A read of a honeytoken path or a served honeytoken goes to `rshoney.honeytoken`.
   Download attempts go to `rshoney.outbound`, as denied or simulated (nothing is fetched). The

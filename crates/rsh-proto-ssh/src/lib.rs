@@ -34,6 +34,7 @@ mod cipher;
 pub mod events;
 pub mod files;
 pub mod forward;
+mod glob;
 pub mod hostkey;
 mod kex;
 mod modp;

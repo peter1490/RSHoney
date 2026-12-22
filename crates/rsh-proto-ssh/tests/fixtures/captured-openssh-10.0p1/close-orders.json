@@ -1,0 +1,69 @@
+{
+ "schema": "rsh-proto-ssh close orders 1",
+ "captured": "2026-12-22",
+ "runs": {
+  "ssh client, exec, stdin /dev/null": {
+   "EOF exit-status CLOSE": 15,
+   "exit-status EOF CLOSE": 8,
+   "exit-status eow EOF CLOSE": 7
+  },
+  "ssh client, pty, stdin /dev/null": {
+   "EOF exit-status CLOSE": 6,
+   "exit-status EOF CLOSE": 13,
+   "exit-status eow EOF CLOSE": 11
+  },
+  "ssh client, exec, stdin closed after 1 s": {
+   "EOF exit-status eow CLOSE": 11,
+   "exit-status eow EOF CLOSE": 19
+  },
+  "ssh client, pty, stdin closed after 1 s": {
+   "EOF exit-status eow CLOSE": 6,
+   "exit-status eow EOF CLOSE": 24
+  },
+  "lab_probe exec (no client EOF)": {
+   "EOF exit-status eow@openssh.com CLOSE": 7,
+   "exit-status eow@openssh.com EOF CLOSE": 8
+  },
+  "lab_probe session-requests (pty)": {
+   "EOF exit-status eow@openssh.com CLOSE": 3,
+   "exit-status eow@openssh.com EOF CLOSE": 12
+  }
+ },
+ "weights": [
+  {
+   "when": {
+    "pty": false,
+    "client_eof_within_ms": 100
+   },
+   "eof_first": 15,
+   "exit_status_first": 15,
+   "runs": [
+    "ssh client, exec, stdin /dev/null"
+   ]
+  },
+  {
+   "when": {
+    "pty": false,
+    "client_eof": false
+   },
+   "eof_first": 18,
+   "exit_status_first": 27,
+   "runs": [
+    "ssh client, exec, stdin closed after 1 s",
+    "lab_probe exec (no client EOF)"
+   ]
+  },
+  {
+   "when": {
+    "pty": true
+   },
+   "eof_first": 15,
+   "exit_status_first": 60,
+   "runs": [
+    "ssh client, pty, stdin /dev/null",
+    "ssh client, pty, stdin closed after 1 s",
+    "lab_probe session-requests (pty)"
+   ]
+  }
+ ]
+}

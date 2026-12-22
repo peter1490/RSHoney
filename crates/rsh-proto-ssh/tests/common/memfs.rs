@@ -86,6 +86,12 @@ pub struct MemFs {
     pub host: Host,
     /// Whether it has no names for user and group ids.
     pub nameless: std::sync::atomic::AtomicBool,
+    /// For each directory listing: the names it returned, and `ticks` at the time.
+    pub listings: Mutex<Vec<(usize, usize)>>,
+    /// A count a test may advance from another task, to see that one got to run.
+    pub ticks: std::sync::atomic::AtomicUsize,
+    /// `ticks` at each `stat`.
+    pub stats: Mutex<Vec<usize>>,
 }
 
 /// Who the tree belongs to and how it behaves.
@@ -101,6 +107,8 @@ pub struct Host {
     /// As a Linux file system does it: a file exists from the moment it is opened, reading
     /// touches the access time, and directories count their sub-directories.
     pub posix: bool,
+    /// The account's umask: what a file or directory made without a mode lacks.
+    pub umask: u32,
 }
 
 fn parent(path: &str) -> String {
@@ -142,6 +150,7 @@ impl MemFs {
                 read_only: vec!["/locked".to_owned()],
                 unreadable: Vec::new(),
                 posix: false,
+                umask: 0o022,
             },
         )
     }
@@ -153,12 +162,20 @@ impl MemFs {
             opens: Mutex::new(BTreeMap::new()),
             host,
             nameless: Default::default(),
+            listings: Mutex::new(Vec::new()),
+            ticks: Default::default(),
+            stats: Default::default(),
         }
     }
 
     /// Puts an entry of root's at `path`.
     pub fn put(&self, path: &str, node: Node) {
         let entry = Entry::new(node, 0o644);
+        self.entries.lock().unwrap().insert(path.to_owned(), entry);
+    }
+
+    /// Puts `entry` as it is at `path`.
+    pub fn insert(&self, path: &str, entry: Entry) {
         self.entries.lock().unwrap().insert(path.to_owned(), entry);
     }
 
@@ -413,7 +430,9 @@ impl SshFileSystem for MemFs {
                 .insert(path.to_owned(), (flags.append, flags.truncate));
             if self.host.posix {
                 let real = self.resolve(path, true)?;
-                let mode = attributes.permissions.map_or(0o644, |m| m & 0o7777);
+                let mode = attributes
+                    .permissions
+                    .map_or(0o666 & !self.host.umask, |m| m & 0o7777);
                 let new = self.made(Node::File(Vec::new()), mode);
                 self.entries.lock().unwrap().entry(real).or_insert(new);
             }
@@ -431,6 +450,8 @@ impl SshFileSystem for MemFs {
         path: &'a str,
         follow: bool,
     ) -> BoxFuture<'a, Result<FileAttributes, FsError>> {
+        let ticks = self.ticks.load(std::sync::atomic::Ordering::Relaxed);
+        self.stats.lock().unwrap().push(ticks);
         ready(self.resolve(path, follow).and_then(|real| {
             let entry = self.get(&real).ok_or(FsError::NotFound)?;
             Ok(self.shown(&real, &entry))
@@ -446,8 +467,10 @@ impl SshFileSystem for MemFs {
             match self.get(&real).ok_or(FsError::NotFound)?.node {
                 Node::Dir => {
                     self.touch(&real);
-                    Ok(self
-                        .children(&real)
+                    let children = self.children(&real);
+                    let ticks = self.ticks.load(std::sync::atomic::Ordering::Relaxed);
+                    self.listings.lock().unwrap().push((children.len(), ticks));
+                    Ok(children
                         .into_iter()
                         .map(|(name, e)| DirEntry {
                             attributes: self.shown(&join(&real, &name), &e),
@@ -524,7 +547,9 @@ impl SshFileSystem for MemFs {
         path: &'a str,
         attributes: &'a FileAttributes,
     ) -> BoxFuture<'a, Result<(), FsError>> {
-        let mode = attributes.permissions.map_or(0o755, |p| p & 0o7777);
+        let mode = attributes
+            .permissions
+            .map_or(0o777 & !self.host.umask, |p| p & 0o7777);
         ready(self.add(path, self.made(Node::Dir, mode)))
     }
 
@@ -653,7 +678,7 @@ impl FileSink for MemFs {
                 kept.mtime = self.host.now;
                 kept
             }
-            _ => self.made(Node::File(data), 0o644),
+            _ => self.made(Node::File(data), 0o666 & !self.host.umask),
         };
         if let Some(m) = file.mode {
             entry.mode = m & 0o7777;

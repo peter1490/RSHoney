@@ -56,6 +56,8 @@ kexinit:
   compression_client_to_server: &comp [none, zlib@openssh.com]
   compression_server_to_client: *comp
 ext_info:
+  client_only_before_service: true
+  client_max_extensions: 1023
   after_first_newkeys:
     - name: server-sig-algs
       value: "ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256"
@@ -115,9 +117,15 @@ auth:
         options_debug: "cert: key options:{options}"
 connection:
   initial_window_size: 0
+  # A forward starts with its window (forward-windows.json); a session gets
+  # `session.window_on_start`.
+  forwarding_window_size: 2097152
   max_packet_size: 32768
   window_adjust_threshold: 98305
   max_channels: 10
+  # The limit is on sessions: a forward is neither counted nor refused for them.
+  max_channels_scope: sessions
+  channel_numbering: lowest_free
   session:
     pty_req: success
     x11_req: failure
@@ -127,29 +135,44 @@ connection:
     close_sequence: [eof, exit_status, eow, close]
     close_sequence_pty: [exit_status, eow, eof, close]
     # The reference races the child's end of output against its exit status (PROVENANCE.md,
-    # "Known reference variability"): weights are the counts observed. A client EOF sent with
-    # the request (stdin /dev/null) races; one sent later (the probes, 12 of 12) does not.
+    # "Known reference variability"). The weights are the counts of close-orders.json: they
+    # move with the reference host's load. A program that ends on the client's own EOF does
+    # not race, and takes `close_sequence` / `close_sequence_pty`.
     close_orders:
       # A subsystem ended by its client's EOF: EOF first, 40 of 40.
       - { pty: false, subsystem: true, sequence: [eof, exit_status, eow, close] }
+      # A client EOF sent with the request (stdin /dev/null).
       - pty: false
         subsystem: false
         client_eof_within_ms: 100
-        weight: 37
+        weight: 15
         sequence: [eof, exit_status, eow, close]
       - pty: false
         subsystem: false
         client_eof_within_ms: 100
-        weight: 10
+        weight: 15
         sequence: [exit_status, eow, eof, close]
-      - { pty: true, weight: 10, sequence: [exit_status, eow, eof, close] }
-      - { pty: true, weight: 77, sequence: [eof, exit_status, eow, close] }
+      # The program ended before any client EOF.
+      - pty: false
+        subsystem: false
+        client_eof: false
+        weight: 18
+        sequence: [eof, exit_status, eow, close]
+      - pty: false
+        subsystem: false
+        client_eof: false
+        weight: 27
+        sequence: [exit_status, eow, eof, close]
+      - { pty: true, weight: 15, sequence: [eof, exit_status, eow, close] }
+      - { pty: true, weight: 60, sequence: [exit_status, eow, eof, close] }
     eow_client_software: ["OpenSSH*"]
     refuse_after_start: [pty-req, env, x11-req, "auth-agent-req@openssh.com"]
     second_pty: { action: disconnect, code: 2, description: "Protocol error: you already have a pty." }
     agent_once: true
     signal_names: [HUP, INT, KILL, QUIT, TERM, USR1, USR2]
     break_needs_pty: true
+    # The agent's listening socket is a channel of the server's.
+    agent_listener_channels: 1
     window_on_start: 2097152
     start_delay: { min_ms: 1, max_ms: 2 }
     backend_delay: { min_ms: 1, max_ms: 2 }
@@ -166,10 +189,24 @@ connection:
     reply: success
     assigned_port_range: [32768, 60999]
     cancel_requires_forward: true
-    refuse_ports_below: 0
+    refuse_port_in_use: true
+    # A host's usual limit: the lab container lifts it (PROVENANCE.md).
+    refuse_ports_below: 1024
+    # One listening channel per socket: `localhost` and the wildcards bind 127.0.0.1 and ::1.
+    listener_channels:
+      default: 2
+      addresses:
+        - { address: "127.0.0.1", channels: 1 }
+        - { address: "::1", channels: 1 }
   unknown_channel_type: { code: 2, description: "open failed" }
   too_many_channels: { code: 2, description: "open failed" }
-  global_requests_success: []
+  # Granted when a reply is wanted; nothing listens behind the socket forward.
+  # One channel number a socket, a path of at most 107 bytes (sun_path), left behind after
+  # its cancel.
+  streamlocal_forward:
+    max_path: 107
+    listener_channels: 1
+  global_requests_success: ["no-more-sessions@openssh.com"]
   session_after_no_more_sessions:
     action: disconnect
     code: 2
@@ -215,6 +252,13 @@ violations:
   bad_padding: { action: close }
   short_padding: { action: disconnect, code: 2, description: "Corrupted padlen {detail} on input." }
   trailing_bytes: { action: close }
+  trailing_bytes_by_message:
+    93: { action: disconnect, code: 2, description: "Invalid window adjust message" }
+    96: { action: disconnect, code: 2, description: "Invalid ieof message" }
+    97: { action: disconnect, code: 2, description: "Invalid oclose message" }
+  trailing_bytes_refused_requests: [signal]
+  window_overflow: { action: close }
+  hostbound_mismatch: { action: close }
   embedded_nul: { action: close }
   refused_messages:
     0: { action: disconnect, code: 2, description: "Invalid ssh2 packet type: {msg_type}" }
@@ -244,6 +288,8 @@ violations:
   window_exceeded: { action: ignore }
   unknown_channel: { action: ignore }
   unknown_channel_by_message:
+    91: { action: disconnect, code: 2, description: "open confirmation packet referred to nonexistent channel {channel_id}" }
+    92: { action: disconnect, code: 2, description: "open failure packet referred to nonexistent channel {channel_id}" }
     94: { action: disconnect, code: 2, description: "data packet referred to nonexistent channel {channel_id}" }
     95: { action: disconnect, code: 2, description: "extended data packet referred to nonexistent channel {channel_id}" }
     96: { action: disconnect, code: 2, description: "ieof packet referred to nonexistent channel {channel_id}" }
@@ -299,6 +345,8 @@ sftp:
   readdir_batch: 100
   readdir_dot_entries: true
   handles: { encoding: u32_be, first: 0, reuse_last_closed: true }
+  # The account's umask is 002 (probe session: a file opened without a mode).
+  created_mode: 0o100664
   longname:
     template: "{perms} {nlink:>4} {owner:<8} {group:<8} {size:>8} {mtime} {name}"
     recent_time: "%b %e %H:%M"
@@ -311,8 +359,7 @@ sftp:
     max_read_length: 261120
     max_write_length: 261120
     max_open_handles: 1019
-  # The engine holds fewer handles than the reference allows.
-  limits: { max_packet: 262144, max_read: 261120 }
+  limits: { max_packet: 262144, max_read: 261120, max_handles: 1019 }
 # Evidence: scp-transcripts.json.
 scp:
   reasons:
@@ -325,6 +372,8 @@ scp:
   posix_paths: true
   shell_expansion: true
   end_without_directory_ends: true
+  # Not captured: the reference has no such limit (PROVENANCE.md).
+  expansion_limit_error: not_found
   four_digit_modes: true
   protocol_errors_are_warnings: true
   protocol_error_lines:

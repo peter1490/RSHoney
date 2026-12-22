@@ -1,5 +1,5 @@
 {
- "captured_at": 1797902127,
+ "captured_at": 1797941711,
  "cases": [
   {
    "label": "source a file",
@@ -35,7 +35,7 @@
      "send": "00"
     },
     {
-     "recv": "54313736373232353630302030203137393739303231323920300a"
+     "recv": "54313736373232353630302030203137393739343137313220300a"
     },
     {
      "send": "00"
@@ -191,6 +191,110 @@
     }
    ],
    "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source a wildcard in a directory",
+   "command": "scp -f cap/d*/a.txt",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203120612e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4100"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "source wildcards in two components",
+   "command": "scp -f c*/d?cs/[a]*",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203120612e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4100"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 0,
+   "stderr": ""
+  },
+  {
+   "label": "source a wildcard directory, name missing",
+   "command": "scp -f cap/d*/none",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "017363703a206361702f642a2f6e6f6e653a204e6f20737563682066696c65206f72206469726563746f72790a"
+    }
+   ],
+   "exit": 1,
+   "stderr": ""
+  },
+  {
+   "label": "source a wildcard ending in a slash",
+   "command": "scp -r -f cap/*/",
+   "steps": [
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4430373535203020646f63730a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4330363434203120612e7478740a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "4100"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": "450a"
+    },
+    {
+     "send": "00"
+    },
+    {
+     "recv": ""
+    }
+   ],
+   "exit": 0,
    "stderr": ""
   },
   {
