@@ -1232,7 +1232,8 @@ async fn input_no_command_read_is_kept_whole() {
 async fn an_upload_whose_client_does_not_wait_is_written_whole() {
     const CLIENTS: usize = 12;
     const SIZE: usize = 100_000;
-    let (mut farm, _dir) = ssh_farm_with("").await;
+    // No time at all after the channel closes: what writes the file must not depend on it.
+    let (mut farm, _dir) = ssh_farm_with("limits:\n  close_grace_ms: 0\n").await;
     for i in 0..CLIENTS {
         let (mut probe, peers) = probed(&farm, 1).await;
         start_exec(&mut probe, peers[0], &format!("cat > /tmp/g{i}")).await;
