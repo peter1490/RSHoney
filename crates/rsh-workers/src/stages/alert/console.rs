@@ -8,6 +8,8 @@ use std::time::Duration;
 use rsh_alert::{AlertAction, Engine, EngineConfig};
 use serde_json::{Value, json};
 
+use tokio::task::JoinHandle;
+
 use crate::console::{ConsoleFeed, Lists, build};
 use crate::stage::StageContext;
 
@@ -78,9 +80,13 @@ pub(super) struct Console {
     seen: u64,
     applied: Option<Applied>,
     refused: Option<String>,
+    /// When a report was last attempted, whatever came of it.
     reported_at_ms: Option<i64>,
-    /// Something changed since the last report.
+    /// Something changed since the last attempt.
     changed: bool,
+    /// The report being written, away from the lane: a store that does not answer holds back
+    /// the reports and nothing else.
+    writing: Option<JoinHandle<Result<(), String>>>,
 }
 
 impl Console {
@@ -92,6 +98,7 @@ impl Console {
             refused: None,
             reported_at_ms: None,
             changed: true,
+            writing: None,
         }
     }
 
@@ -168,7 +175,8 @@ impl Console {
         }
     }
 
-    /// Writes the report when something changed or its interval passed.
+    /// Has the report written when something changed or its interval passed. One is written
+    /// at a time, and the lane does not wait for it.
     pub(super) async fn report(&mut self, lane: usize, cx: &StageContext<'_>) {
         let (snapshot, confirmed) = self.feed.current();
         if let Some(a) = self.applied.as_mut()
@@ -180,6 +188,19 @@ impl Console {
             "console_refused",
             f64::from(u8::from(self.refused.is_some())),
         );
+        if let Some(done) = self.writing.take_if(|w| w.is_finished()) {
+            match done.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    cx.count("console_report_errors", 1);
+                    tracing::warn!(error = %e, "what the engine runs could not be reported");
+                }
+                Err(_) => cx.count("console_report_errors", 1),
+            }
+        }
+        if self.writing.is_some() {
+            return;
+        }
         let now = self.feed.now_ms();
         let every = i64::try_from(self.feed.settings().report_interval_ms).unwrap_or(i64::MAX);
         let due = self.changed
@@ -189,29 +210,27 @@ impl Console {
         if !due {
             return;
         }
-        let empty = BTreeMap::new();
+        self.reported_at_ms = Some(now);
+        self.changed = false;
         let (loaded_at, rules) = self
             .applied
             .as_ref()
-            .map_or((0, &empty), |a| (a.loaded_at_ms, &a.rules));
-        let write = self
-            .feed
-            .report(lane, loaded_at, rules, self.refused.as_deref());
-        match tokio::time::timeout(REPORT_TIMEOUT, write).await {
-            Ok(Ok(())) => {
-                self.reported_at_ms = Some(now);
-                self.changed = false;
-            }
-            Ok(Err(e)) => {
-                cx.count("console_report_errors", 1);
-                tracing::warn!(error = %e, "what the engine runs could not be reported");
-            }
-            Err(_) => cx.count("console_report_errors", 1),
-        }
+            .map_or_else(Default::default, |a| (a.loaded_at_ms, a.rules.clone()));
+        let (feed, refused) = (self.feed.clone(), self.refused.clone());
+        self.writing = Some(tokio::spawn(async move {
+            let write = feed.report(lane, loaded_at, &rules, refused.as_deref());
+            tokio::time::timeout(REPORT_TIMEOUT, write)
+                .await
+                .unwrap_or_else(|_| Err("the store did not answer".to_owned()))
+        }));
     }
 
     /// Withdraws the report of a stopping lane.
-    pub(super) async fn withdraw(&self, lane: usize) {
+    pub(super) async fn withdraw(&mut self, lane: usize) {
+        // The one being written ends first, so that it does not come back afterwards.
+        if let Some(w) = self.writing.take() {
+            let _ = w.await;
+        }
         if tokio::time::timeout(REPORT_TIMEOUT, self.feed.withdraw(lane))
             .await
             .is_err()

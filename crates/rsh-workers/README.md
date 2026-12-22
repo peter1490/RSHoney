@@ -102,7 +102,9 @@ logged. While the store does not answer, the last records stay.
 `alert_config_reports`: the load time, the revision of each console rule, the destinations
 alerts can reach, and why a set was refused. The report expires after `report_ttl_secs`; a
 stopping lane removes it. rsh-api answers `enforced` and accepts routes from the reports of all
-live instances.
+live instances. Reports are written, and the records read, by background tasks: a store that does
+not answer holds back neither events nor alerts (one report write is in flight per lane at most,
+and a failed one is retried an interval later).
 
 **Lists.** A known scanner is labelled by the enrich stage (`rshoney.pipeline.source
 .known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`), so the

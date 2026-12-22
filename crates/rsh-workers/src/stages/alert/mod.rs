@@ -1267,7 +1267,7 @@ impl Stage for AlertStage {
     }
 
     async fn shutdown(&mut self) {
-        if let Some(c) = &self.console {
+        if let Some(c) = &mut self.console {
             c.withdraw(self.lane.lane).await;
         }
     }

@@ -6,19 +6,25 @@
 //! are present.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 use rsh_alert::console::{REPORT_NAMESPACE, RunReport};
-use rsh_base::{Env, TestEnv};
-use rsh_core::ports::ActorStateStore;
+use rsh_base::{BoxFuture, Env, TestEnv};
+use rsh_core::ports::{ActorStateStore, PortError};
 use rsh_core::{Dataset, Event};
-use rsh_store::Secret;
-use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore, PgActorStateStore};
+use rsh_store::actor_state::{
+    ActorStateLimits, CasActorStateStore, CasOutcome, MemoryCasActorStateStore, PgActorStateStore,
+    StateEntry,
+};
 use rsh_store::config::PostgresConfig;
 use rsh_store::state::model::{Setting, kind};
 use rsh_store::state::{
     MemoryStateStore, PgStateStore, StateStore, StateStoreExt, api_collection_range,
 };
+use rsh_store::{Secret, StoreResult};
 use rsh_workers::console::{ConsoleFeed, ConsoleSettings};
 use rsh_workers::harness::Harness;
 use rsh_workers::records::DerivedRecord;
@@ -554,6 +560,119 @@ async fn the_allow_list_suppresses_no_alert() {
         sa::alerts(&records)
     );
     assert_eq!(sa::of_rule(&records, "info.research-scanner").len(), 1);
+    h.finish().await.expect("stopped");
+}
+
+/// The documents of a store that has stopped answering writes of reports.
+struct Stuck {
+    inner: MemoryCasActorStateStore,
+    writes: AtomicUsize,
+}
+
+impl ActorStateStore for Stuck {
+    fn get<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        self.inner.get(ns, key)
+    }
+    fn put<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        if ns == REPORT_NAMESPACE {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            return Box::pin(std::future::pending());
+        }
+        self.inner.put(ns, key, value, ttl)
+    }
+    fn delete<'a>(&'a self, ns: &'a str, key: &'a str) -> BoxFuture<'a, Result<bool, PortError>> {
+        self.inner.delete(ns, key)
+    }
+    fn keys<'a>(
+        &'a self,
+        ns: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<String>, PortError>> {
+        self.inner.keys(ns, limit)
+    }
+}
+
+impl CasActorStateStore for Stuck {
+    fn get_entry<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, StoreResult<Option<StateEntry>>> {
+        self.inner.get_entry(ns, key)
+    }
+    fn compare_and_set<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+        expected: Option<i64>,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, StoreResult<CasOutcome>> {
+        self.inner.compare_and_set(ns, key, expected, value, ttl)
+    }
+    fn compare_and_delete<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+        expected: i64,
+    ) -> BoxFuture<'a, StoreResult<CasOutcome>> {
+        self.inner.compare_and_delete(ns, key, expected)
+    }
+    fn keys_after<'a>(
+        &'a self,
+        ns: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        self.inner.keys_after(ns, after, limit)
+    }
+    fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>> {
+        self.inner.purge_expired(limit)
+    }
+    fn limits(&self) -> ActorStateLimits {
+        self.inner.limits()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_hangs_is_not_waited_for_by_each_item() {
+    let env = support::test_env(530);
+    let clock: Arc<dyn Env> = env.clone();
+    let stuck = Arc::new(Stuck {
+        inner: MemoryCasActorStateStore::new(clock.clone()),
+        writes: AtomicUsize::new(0),
+    });
+    let console = console_on(&env, Arc::new(MemoryStateStore::new(clock)), stuck.clone());
+    console.feed.refresh().await.expect("read");
+    console.feed.start_reporting();
+    let mut h = Harness::builder()
+        .env(env.clone())
+        .registry(sa::registry())
+        .services(console.services())
+        .stage_config("alert", sa::config(json!({})))
+        .start()
+        .await
+        .expect("pipeline");
+    let decoy = support::decoy_id(&env);
+    for n in 1..=4 {
+        let sid = support::session_id(&env);
+        h.send_event(&http(&sid, "192.0.2.10", &decoy, n as i64, n), FARM)
+            .await
+            .expect("sent");
+        h.settle().await.expect("settled");
+    }
+    // One attempt for what changed, not one per item: the next is due an interval later.
+    assert_eq!(stuck.writes.load(Ordering::SeqCst), 1);
     h.finish().await.expect("stopped");
 }
 
