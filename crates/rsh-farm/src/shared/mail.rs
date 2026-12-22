@@ -181,8 +181,12 @@ pub fn anomaly_event(
         ..AnomalyDetail::default()
     };
     if let Some(raw) = raw {
-        a.extra
-            .insert("excerpt".into(), Value::String(lossy_capped(raw)));
+        // The excerpt can be a password line, or hold one.
+        let cut = crate::shared::redact::auth_lines(raw);
+        a.extra.insert(
+            "excerpt".into(),
+            Value::String(lossy_capped(cut.as_deref().unwrap_or(raw))),
+        );
     }
     ctx.emitter.event(Payload::Anomaly(a))
 }

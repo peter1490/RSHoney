@@ -1112,3 +1112,62 @@ fn arbitrary_bytes_on_every_mail_surface_never_panic() {
     let report = rt.block_on(farm.stop());
     assert!(report.drained, "{report:?}");
 }
+
+/// A password line the server finds fault with (here: no CR) is quoted in an anomaly; the
+/// quote shows neither the password nor what encodes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
+    let mut farm = mail_farm().await;
+    let plain = b64(b"\0eve\0Atk-Smtp-1");
+    let step = b64(b"Atk-Smtp-2");
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, SMTP)).await;
+    c.smtp_hello(CLIENT).await;
+    c.smtp_starttls(CLIENT).await;
+    c.send(format!("AUTH PLAIN {plain}\n").as_bytes()).await;
+    let _ = c.smtp_reply().await;
+    let _ = c.smtp("AUTH LOGIN").await;
+    let _ = c.smtp(&b64(b"eve")).await;
+    c.send(format!("{step}\n").as_bytes()).await;
+    let _ = c.smtp_reply().await;
+    let _ = c.smtp("QUIT").await;
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, IMAP)).await;
+    c.imap_greeting().await;
+    c.send(b"a1 LOGIN eve Atk-Imap-3\n").await;
+    let _ = c.imap_until("a1").await;
+    let _ = c.imap("a2", "LOGOUT").await;
+    let mut c = Conn::tcp(farm.addr(DECOY_IP, POP3)).await;
+    c.must_line().await;
+    let _ = c.pop("USER eve").await;
+    c.send(b"PASS Atk-Pop-4\n").await;
+    c.must_line().await;
+    let _ = c.pop("QUIT").await;
+    let _ = farm.wait_summaries(3).await;
+    farm.stop().await;
+
+    let (credentials, outside): (Vec<String>, Vec<String>) = farm
+        .publisher
+        .messages()
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .partition(|p| p.contains("\"rshoney.credential\""));
+    for password in ["Atk-Smtp-1", "Atk-Imap-3", "Atk-Pop-4"] {
+        assert!(
+            credentials.iter().any(|p| p.contains(password)),
+            "no credential for {password}: {credentials:?}"
+        );
+    }
+    let quoted = outside.iter().filter(|p| p.contains("\"excerpt\"")).count();
+    assert!(quoted >= 3, "anomalies with an excerpt: {outside:?}");
+    for secret in [
+        "Atk-Smtp-1",
+        "Atk-Imap-3",
+        "Atk-Pop-4",
+        plain.as_str(),
+        step.as_str(),
+    ] {
+        for p in &outside {
+            assert!(!p.contains(secret), "{secret}: {p}");
+        }
+    }
+}
+

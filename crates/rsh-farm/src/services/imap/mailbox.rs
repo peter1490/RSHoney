@@ -39,6 +39,7 @@ use crate::shared::mail::{
     jsonify, label, line_event, load_descriptor, lossy_capped, ntlm_factory, parse_descriptor,
     resolve_tls, split_command,
 };
+use crate::shared::redact::{Held, is_auth_verb};
 
 /// Descriptor kind of mailbox seeds (`rsh_proto_mailbox::StoreSeed` documents).
 pub const SEED_KIND: &str = "mailbox-seed";
@@ -555,6 +556,8 @@ impl AppendWriter for AppendMessage {
 struct State {
     sequence: u64,
     effects: Vec<Value>,
+    /// Anomalies of the command being read.
+    held: Held,
 }
 
 /// The engine's handler for one session.
@@ -572,8 +575,15 @@ impl MailboxSession {
         self.inst.proto.service()
     }
 
+    /// Publishes the held anomalies; `secret`: their command carried a password.
+    fn release(&self, secret: bool) {
+        let held = self.state.lock().held.release(secret);
+        held.into_iter().for_each(|e| self.pump.push(e));
+    }
+
     /// Effects reported after the last command (the connection ended first).
     fn finish(&self) {
+        self.release(false);
         let effects = std::mem::take(&mut self.state.lock().effects);
         if effects.is_empty() {
             return;
@@ -655,16 +665,19 @@ impl MailboxSession {
                 literals,
                 status,
                 code,
-            } => self.command(
-                tag.as_ref(),
-                verb,
-                raw,
-                *length,
-                *redacted,
-                *literals,
-                status.as_ref(),
-                code.as_ref(),
-            ),
+            } => {
+                self.release(*redacted || is_auth_verb(verb));
+                self.command(
+                    tag.as_ref(),
+                    verb,
+                    raw,
+                    *length,
+                    *redacted,
+                    *literals,
+                    status.as_ref(),
+                    code.as_ref(),
+                );
+            }
             MailboxEventKind::Credential {
                 credential,
                 authzid,
@@ -702,13 +715,13 @@ impl MailboxSession {
                 kind: anomaly,
                 detail,
                 raw,
-            } => self.pump.push(anomaly_event(
-                ctx,
-                service,
-                &label(anomaly),
-                detail,
-                raw.as_deref(),
-            )),
+            } => {
+                let event = anomaly_event(ctx, service, &label(anomaly), detail, raw.as_deref());
+                let now = self.state.lock().held.hold(event);
+                if let Some(e) = now {
+                    self.pump.push(e);
+                }
+            }
             MailboxEventKind::ErrorLimitReached { errors } => self.pump.push(anomaly_event(
                 ctx,
                 service,

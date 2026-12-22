@@ -497,4 +497,3 @@ async fn a_presented_password_is_in_its_credential_event_only() {
             .any(|c| c.to_string().contains("Atk-Form-1"))
     );
 }
-

@@ -53,10 +53,10 @@ use super::HttpInstance;
 use super::plan::{TwinAnswer, head_fields, read_response};
 use super::relay::{self, Attached, History};
 use crate::events::{Basis, annotate_response};
-use crate::shared::redact::Presented;
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::honeytokens::TokenRef;
+use crate::shared::redact::Presented;
 
 /// Largest NTLM/Negotiate token accepted from a header.
 const MAX_AUTH_TOKEN: usize = 64 * 1024;

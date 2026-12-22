@@ -623,7 +623,7 @@ const MAX_HELD: usize = 32;
 
 /// The anomaly events of the command being read, held until the engine reports the command:
 /// only then is it known whether their excerpts are part of an authentication.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct Held(Vec<rsh_core::Event>);
 
 impl Held {

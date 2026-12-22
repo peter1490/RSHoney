@@ -28,6 +28,7 @@ use crate::frontend::data::{DataListenRequest, DataListener, DataListeners};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::redact::{Held, is_auth_verb};
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
 
 /// Engine name in events.
@@ -576,6 +577,8 @@ struct State {
     sequence: u64,
     details: Vec<(String, Value)>,
     details_dropped: u64,
+    /// Anomalies of the command being read.
+    held: Held,
 }
 
 /// The engine's handler for one session.
@@ -657,6 +660,17 @@ impl Bridge {
         }
     }
 
+    /// Publishes the held anomalies; `secret`: their command carried a password.
+    fn release(&self, secret: bool) {
+        let held = self.state.lock().held.release(secret);
+        held.into_iter().for_each(|e| self.pump.push(e));
+    }
+
+    /// Publishes what is still held: the session ended before its command did.
+    pub fn finish(&self) {
+        self.release(false);
+    }
+
     fn detail(&self, key: &str, value: Value) {
         let mut st = self.state.lock();
         if st.details.len() >= self.max_details {
@@ -674,13 +688,21 @@ impl Bridge {
             ..AnomalyDetail::default()
         };
         if let Some(raw) = raw {
-            a.extra
-                .insert("excerpt".into(), Value::String(lossy_capped(raw)));
+            // The excerpt can be a password line, or hold one.
+            let cut = crate::shared::redact::auth_lines(raw);
+            a.extra.insert(
+                "excerpt".into(),
+                Value::String(lossy_capped(cut.as_deref().unwrap_or(raw))),
+            );
         }
         for (k, v) in extra {
             a.extra.insert(k.into(), v);
         }
-        self.pump.push(self.ctx.emitter.event(Payload::Anomaly(a)));
+        let event = self.ctx.emitter.event(Payload::Anomaly(a));
+        let now = self.state.lock().held.hold(event);
+        if let Some(e) = now {
+            self.pump.push(e);
+        }
     }
 
     fn command(&self, verb: &str, raw: &[u8], redacted: bool, ending: Value, replies: &[u16]) {
@@ -802,13 +824,16 @@ impl Bridge {
                 redacted,
                 line_ending,
                 replies,
-            } => self.command(
-                verb,
-                raw,
-                *redacted,
-                Value::String(label(line_ending)),
-                replies,
-            ),
+            } => {
+                self.release(*redacted || is_auth_verb(verb));
+                self.command(
+                    verb,
+                    raw,
+                    *redacted,
+                    Value::String(label(line_ending)),
+                    replies,
+                );
+            }
             FtpEventKind::Credential {
                 credential,
                 username_raw,
