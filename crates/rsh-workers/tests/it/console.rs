@@ -84,6 +84,22 @@ impl Console {
             .expect("written");
     }
 
+    /// Deletes the `n`th record of `collection`.
+    async fn remove(&self, collection: &str, n: u128) {
+        let id = Uuid::from_u128(api_collection_range(collection).0.as_u128() + n);
+        let id = rsh_core::ids::Id::<kind::Setting>::from_uuid(id).expect("uuid v7");
+        let row = self
+            .state
+            .get::<Setting>(id)
+            .await
+            .expect("read")
+            .expect("stored");
+        self.state
+            .delete::<Setting>("system:test", id, row.meta.revision)
+            .await
+            .expect("deleted");
+    }
+
     async fn allow(&self, n: u128, network: &str) {
         self.write(
             "allow_entry",
@@ -683,12 +699,22 @@ async fn routed(
     hook: &sp::Receiver,
     all: &sp::Receiver,
 ) -> Harness {
+    routed_with(env, console, hook, all, json!({})).await
+}
+
+async fn routed_with(
+    env: &Arc<TestEnv>,
+    console: &Console,
+    hook: &sp::Receiver,
+    all: &sp::Receiver,
+    alert: Value,
+) -> Harness {
     console.feed.refresh().await.expect("read");
     Harness::builder()
         .env(env.clone())
         .registry(sa::registry())
         .services(console.services())
-        .stage_config("alert", sa::config(json!({})))
+        .stage_config("alert", sa::config(alert))
         .stage_config(
             "publish",
             sp::config(
@@ -837,6 +863,87 @@ async fn a_route_digest_reaches_its_destination_alone() {
     h.settle().await.expect("settled");
     until(&h, &env, || !hook.ids().is_empty()).await;
     assert!(about(&hook, "Digest for soc-hook") >= 1, "{}", hook.text());
+    assert_eq!(about(&all, "Digest for soc-hook"), 0, "{}", all.text());
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_disabled_route_gets_no_rate_cap_notice() {
+    let env = support::test_env(531);
+    let console = console(&env);
+    console
+        .write(
+            "notification_route",
+            1,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                            "enabled": false}}),
+        )
+        .await;
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let caps = json!({"rate_caps": {"window_secs": 3600, "per_rule": 1}});
+    let mut h = routed_with(&env, &console, &hook, &all, caps).await;
+    let sid = support::session_id(&env);
+    for n in 1..=2 {
+        let decoy = support::decoy_id(&env);
+        let touch = sa::internal(sa::event(
+            Dataset::Http,
+            &sid,
+            "192.0.2.10",
+            &decoy,
+            n as i64,
+            n,
+        ));
+        h.send_event(&touch, FARM).await.expect("sent");
+    }
+    h.settle().await.expect("settled");
+    until(&h, &env, || all.text().contains("rate cap")).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
+    assert!(hook.items().is_empty(), "{}", hook.text());
+    h.finish().await.expect("stopped");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_digest_of_a_deleted_route_goes_to_its_destination_alone() {
+    let env = support::test_env(532);
+    let console = console(&env);
+    console
+        .write(
+            "notification_route",
+            1,
+            json!({"spec": {"name": "soc-hook", "channel": "webhook", "min_severity": "low",
+                            "digest": {"every": "1h"}}}),
+        )
+        .await;
+    let (hook, all) = (sp::Receiver::start().await, sp::Receiver::start().await);
+    let mut h = routed(&env, &console, &hook, &all).await;
+    let (sid, decoy) = (support::session_id(&env), support::decoy_id(&env));
+    let touch = |ip: &str, secs: i64, n: u64| {
+        sa::internal(sa::event(Dataset::Http, &sid, ip, &decoy, secs, n))
+    };
+    h.send_event(&touch("192.0.2.10", 1, 1), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || !all.ids().is_empty()).await;
+    assert!(hook.ids().is_empty(), "held for the digest");
+    console.remove("notification_route", 1).await;
+    console.feed.refresh().await.expect("reload");
+    h.send_event(&touch("192.0.2.12", 2, 2), FARM)
+        .await
+        .expect("sent");
+    h.settle().await.expect("settled");
+    until(&h, &env, || about(&hook, "Digest for soc-hook") > 0).await;
+    let mut rounds = 0;
+    until(&h, &env, || {
+        rounds += 1;
+        rounds > 10
+    })
+    .await;
     assert_eq!(about(&all, "Digest for soc-hook"), 0, "{}", all.text());
     h.finish().await.expect("stopped");
 }

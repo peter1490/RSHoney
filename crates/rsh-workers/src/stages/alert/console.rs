@@ -71,6 +71,9 @@ struct Applied {
     loaded_at_ms: i64,
     rules: BTreeMap<String, u64>,
     routes: BTreeSet<String>,
+    disabled: BTreeSet<String>,
+    /// Every destination the applied configuration has, routed or not.
+    destinations: BTreeSet<String>,
 }
 
 /// One lane's view of the console.
@@ -79,6 +82,8 @@ pub(super) struct Console {
     /// The latest generation looked at.
     seen: u64,
     applied: Option<Applied>,
+    /// Every destination a route was applied for since the start.
+    ever_routed: BTreeSet<String>,
     refused: Option<String>,
     /// When a report was last attempted, whatever came of it.
     reported_at_ms: Option<i64>,
@@ -95,6 +100,7 @@ impl Console {
             feed,
             seen: 0,
             applied: None,
+            ever_routed: BTreeSet::new(),
             refused: None,
             reported_at_ms: None,
             changed: true,
@@ -108,6 +114,23 @@ impl Console {
             .as_ref()
             .map(|a| a.routes.clone())
             .unwrap_or_default()
+    }
+
+    /// The destinations whose route is disabled: nothing is for them.
+    pub(super) fn disabled(&self) -> BTreeSet<String> {
+        self.applied
+            .as_ref()
+            .map(|a| a.disabled.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether what `destination` was held is still its own although it has no route now:
+    /// it had one, or the engine no longer has it at all.
+    pub(super) fn orphaned(&self, destination: &str) -> bool {
+        self.applied.as_ref().is_some_and(|a| {
+            !a.routes.contains(destination)
+                && (self.ever_routed.contains(destination) || !a.destinations.contains(destination))
+        })
     }
 
     pub(super) fn lists(&self) -> std::sync::Arc<Lists> {
@@ -137,11 +160,19 @@ impl Console {
         let outcome = built.and_then(|b| {
             engine
                 .reload(&b.document)
-                .map(|report| (report, b.rules, b.routes))
+                .map(|report| (report, b))
                 .map_err(|e| crate::console::refusal_of(&e))
         });
         match outcome {
-            Ok((report, rules, routes)) => {
+            Ok((report, built)) => {
+                let destinations = built
+                    .document
+                    .destinations
+                    .iter()
+                    .map(|d| d.name.clone())
+                    .collect();
+                let (rules, routes, disabled) = (built.rules, built.routes, built.disabled);
+                self.ever_routed.extend(routes.iter().cloned());
                 for r in &report.rejected {
                     tracing::warn!(
                         location = %r.location,
@@ -159,6 +190,8 @@ impl Console {
                     loaded_at_ms: confirmed,
                     rules,
                     routes,
+                    disabled,
+                    destinations,
                 });
                 self.refused = None;
                 report.actions

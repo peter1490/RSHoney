@@ -25,6 +25,8 @@ pub struct Built {
     pub rules: BTreeMap<String, u64>,
     /// The destinations the console has a route for.
     pub routes: BTreeSet<String>,
+    /// Those of them whose route is disabled.
+    pub disabled: BTreeSet<String>,
 }
 
 /// Longest refusal message, characters.
@@ -153,6 +155,12 @@ pub fn build(
         }
     }
 
+    let routes: BTreeSet<String> = snapshot.routes.iter().map(|r| r.name.clone()).collect();
+    let disabled = destinations
+        .iter()
+        .filter(|d| !d.enabled && routes.contains(&d.name))
+        .map(|d| d.name.clone())
+        .collect();
     Ok(Built {
         document: ConfigDocument {
             version: format!("console-{}", snapshot.generation),
@@ -163,6 +171,7 @@ pub fn build(
             maintenance,
         },
         rules: loaded,
-        routes: snapshot.routes.iter().map(|r| r.name.clone()).collect(),
+        routes,
+        disabled,
     })
 }

@@ -890,21 +890,29 @@ impl AlertStage {
                 digests = digests.saturating_add(1);
                 let dg = &self.cfg().digests;
                 let routed = managed.contains(&digest.destination);
+                // What was held for a route since deleted comes back when it goes.
+                let orphaned = self
+                    .console
+                    .as_ref()
+                    .is_some_and(|c| c.orphaned(&digest.destination));
                 // A console route's digest is how its held notifications reach it.
-                if !dg.emit && !routed {
+                if !dg.emit && !routed && !orphaned {
                     continue;
                 }
                 let mut rec = digest_record(digest, &dg.rule, &text);
                 // The digest is its own destination's and no other's.
-                rec.routing = (!managed.is_empty()).then(|| {
-                    let (to, skip) = managed
+                rec.routing = (!managed.is_empty() || orphaned).then(|| {
+                    let (mut to, skip): (Vec<_>, Vec<_>) = managed
                         .iter()
                         .cloned()
                         .partition(|m| *m == digest.destination);
+                    if orphaned {
+                        to.push(digest.destination.clone());
+                    }
                     AlertRouting {
                         to,
                         skip,
-                        only: routed,
+                        only: routed || orphaned,
                     }
                 });
                 let key = format!(
@@ -1014,6 +1022,11 @@ impl AlertStage {
         cx.gauge("rate_cap_queue", self.caps.queued() as f64);
         let mut out = r.out;
         let window = self.caps.window_start_ms();
+        let disabled = self
+            .console
+            .as_ref()
+            .map(console::Console::disabled)
+            .unwrap_or_default();
         for (rule, severity, why) in r.newly_capped {
             let which = match why {
                 Capped::Rule => "per-rule",
@@ -1049,7 +1062,12 @@ impl AlertStage {
                 sources: Vec::new(),
                 summary: None,
                 muted: false,
-                routing: None,
+                // A disabled route's destination gets nothing, engine notices included.
+                routing: (!disabled.is_empty()).then(|| AlertRouting {
+                    to: Vec::new(),
+                    skip: disabled.iter().cloned().collect(),
+                    only: false,
+                }),
             };
             out.push(Pending {
                 seq: u64::MAX,
