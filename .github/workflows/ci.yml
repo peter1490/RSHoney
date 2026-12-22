@@ -104,7 +104,19 @@ jobs:
       # Docker is available on these runners; tests that need it and cannot
       # find it skip themselves (CLAUDE.md), so a Docker hiccup never hides
       # a unit-test failure.
-      - run: cargo test --workspace --locked --no-fail-fast
+      # Performance and scale tests are left out (.github/ci/performance-tests.txt):
+      # none of them decides a build.
+      - name: cargo test
+        shell: bash
+        run: |
+          skip=()
+          while IFS=$'\t' read -r name _; do
+            case "$name" in ''|'#'*) ;; *) skip+=(--skip "$name") ;; esac
+          done < .github/ci/performance-tests.txt
+          # The PostgreSQL and S3 tests read the same variable: name their steps too.
+          RSH_STORE_STEPS=$(python3 .github/ci/store-steps.py)
+          export RSH_STORE_STEPS
+          cargo test --workspace --locked --no-fail-fast -- "${skip[@]}"
 
   deny:
     name: cargo-deny
