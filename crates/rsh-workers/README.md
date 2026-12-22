@@ -120,16 +120,19 @@ publication: what it might have allowed is held back, and the rest goes on.
 
 | Record | Held back from the feeds |
 |---|---|
-| a known scanner with an unreadable network | every address and network, and URLs on one, until the scanner expires |
+| a known scanner with an unreadable network, or with none (`network` written for `networks`) | every address and network, and URLs on one, until the scanner expires |
 | an unreadable `network` allow entry | every address and network, and URLs on one |
 | a `domain` entry written like a name that is not one (`xn--a.example.com`) | that name, every name under or above it, and URLs on them |
 | any other unreadable `domain` entry | every name, and URLs on a name |
-| a `hash` entry without a known algorithm, a `fingerprint` without a method | every file hash, every client fingerprint |
+| a `domain` entry that holds an address or a network | every address and network too |
+| a `hash` entry without a known algorithm or with a malformed digest, a `fingerprint` without a method | every file hash, every client fingerprint |
 | an entry that does not say its kind, more allow entries than are read | everything |
 | more known scanners than are read | every address and network |
 
 An IPv4-mapped network with a prefix under 96 (`::ffff:192.0.2.0/24`) reads two ways: both are
-listed, and it is reported. The reason for this choice: an entry protects something from being
+listed, and it is reported. A network at `::` with a prefix of 1 to 95 is unreadable: it is what
+such a value was once stored as (`::/24`), so which IPv4 network was meant is not known. Digests
+and hexadecimal fingerprints are compared in lower case. The reason for this choice: an entry protects something from being
 blocked, a publication cannot be taken back, and holding a value back can. Where a record says
 what it is about, the values it cannot concern are still safe to send.
 

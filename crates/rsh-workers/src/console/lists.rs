@@ -7,8 +7,8 @@
 
 use std::net::IpAddr;
 
-use rsh_alert::console::values;
-use rsh_publish::indicator::{IndicatorValue, UrlHost};
+use rsh_alert::console::values::{self, NetworkError};
+use rsh_publish::indicator::{HashAlgorithm, IndicatorValue, UrlHost};
 use rsh_publish::net::Cidr;
 use rsh_publish::{AllowCategory, AllowEntry, AllowMatcher};
 use serde::Deserialize;
@@ -192,6 +192,12 @@ fn category_of(name: &str) -> AllowCategory {
     }
 }
 
+/// Whether `value` names an address or a network, however written.
+fn names_an_address(value: &str) -> bool {
+    !matches!(values::network(value), Err(NetworkError::NotANetwork))
+        || values::labels(value).is_some_and(|l| l.parse::<IpAddr>().is_ok())
+}
+
 /// The networks a stored value covers, pushed to `into`; `Err` says what is wrong with it
 /// (`into` then holds the readings it may have had, or nothing).
 fn networks_of(value: &str, into: &mut Vec<Cidr>) -> Result<(), String> {
@@ -240,6 +246,8 @@ impl Lists {
                 expires_at_ms,
             });
         } else if s.networks.is_empty() {
+            // `network` written for `networks`: what it lists is not known.
+            self.holds.scanner(expires_at_ms);
             wrong.push("no network".to_owned());
         }
         if wrong.is_empty() {
@@ -283,6 +291,8 @@ impl Lists {
             "domain" => match values::name(&s.value) {
                 Some(value) => vec![AllowMatcher::Domain { value }],
                 None => {
+                    // An address in a name's place: it is what the entry's author meant.
+                    self.holds.addresses |= names_an_address(&s.value);
                     match values::labels(&s.value).filter(|l| l.parse::<IpAddr>().is_err()) {
                         Some(written) => self.holds.related_names.push(written),
                         None => self.holds.names = true,
@@ -291,15 +301,18 @@ impl Lists {
                 }
             },
             "hash" => {
-                let Some(algorithm) = s.algorithm.and_then(|a| serde_json::from_value(a).ok())
+                let Some(algorithm) = s
+                    .algorithm
+                    .and_then(|a| serde_json::from_value::<HashAlgorithm>(a).ok())
                 else {
                     self.holds.file_hashes = true;
                     return Err("no digest algorithm".into());
                 };
-                vec![AllowMatcher::Hash {
-                    algorithm,
-                    value: s.value,
-                }]
+                let Some(value) = values::digest(&s.value, algorithm.hex_len()) else {
+                    self.holds.file_hashes = true;
+                    return Err(format!("not a digest: {:.64}", s.value));
+                };
+                vec![AllowMatcher::Hash { algorithm, value }]
             }
             "fingerprint" => {
                 let Some(method) = s.method else {
@@ -308,7 +321,7 @@ impl Lists {
                 };
                 vec![AllowMatcher::Fingerprint {
                     method,
-                    value: s.value,
+                    value: values::fingerprint(&s.value),
                 }]
             }
             other => {
@@ -512,6 +525,94 @@ mod tests {
         assert_eq!(l.allow_of(ip("::1")), Some("partner"));
         // Both readings are listed, so nothing else has to wait.
         assert_eq!(l.holds, Holds::default());
+    }
+
+    #[test]
+    fn a_scanner_without_a_network_holds_addresses() {
+        for spec in [
+            json!({"name": "partner", "network": ["192.0.2.0/24"]}),
+            json!({"name": "partner"}),
+            json!({"name": "partner", "networks": []}),
+        ] {
+            let mut l = Lists::default();
+            l.add_scanner(&spec).expect_err("no network");
+            assert!(l.holds.covers(&address("192.0.2.1"), 0), "{spec}");
+            assert!(!l.holds.covers(&domain("example.com"), 0), "{spec}");
+        }
+    }
+
+    #[test]
+    fn a_name_entry_that_holds_an_address_holds_addresses_too() {
+        for value in [
+            "192.0.2.7",
+            "192.0.2.7.",
+            "192.0.2.0/24",
+            "2001:db8::/32",
+            "::ffff:192.0.2.0/24",
+            "::/24",
+        ] {
+            let mut l = Lists::default();
+            l.add_allow(&json!({"category": "partner", "kind": "domain", "value": value}))
+                .expect_err("not a name");
+            assert!(l.holds.covers(&address("192.0.2.7"), 0), "{value}");
+            assert!(l.holds.covers(&domain("other-site.com"), 0), "{value}");
+        }
+    }
+
+    #[test]
+    fn a_network_at_zero_holds_every_address() {
+        let mut l = Lists::default();
+        let why = l
+            .add_allow(&json!({"category": "partner", "kind": "network", "value": "::/24"}))
+            .expect_err("unknown");
+        assert!(why.contains("may be an IPv4 network"), "{why}");
+        assert!(l.holds.covers(&address("192.0.2.7"), 0));
+        let mut l = Lists::default();
+        l.add_scanner(&json!({"name": "a", "networks": ["::/24"]}))
+            .expect_err("unknown");
+        assert!(l.holds.covers(&address("192.0.2.7"), 0));
+    }
+
+    #[test]
+    fn a_digest_that_is_not_one_is_said_and_holds_the_hashes() {
+        for value in [
+            "a".repeat(63),
+            format!("{}g", "a".repeat(63)),
+            "sha256".into(),
+        ] {
+            let mut l = Lists::default();
+            l.add_allow(
+                &json!({"category": "operator", "kind": "hash", "algorithm": "sha256",
+                                "value": value}),
+            )
+            .expect_err("not a digest");
+            assert!(l.holds.file_hashes, "{value}");
+        }
+        let mut l = Lists::default();
+        l.add_allow(
+            &json!({"category": "operator", "kind": "hash", "algorithm": "sha256",
+                            "value": format!(" {} ", "AB".repeat(32))}),
+        )
+        .expect("read");
+        l.add_allow(
+            &json!({"category": "operator", "kind": "fingerprint", "method": "ja3",
+                            "value": "E7D705A3286E19EA42F587B344EE6865"}),
+        )
+        .expect("read");
+        let values: Vec<&str> = l
+            .allow
+            .iter()
+            .map(|a| match &a.entry.matcher {
+                AllowMatcher::Hash { value, .. } | AllowMatcher::Fingerprint { value, .. } => {
+                    value.as_str()
+                }
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            values,
+            ["ab".repeat(32).as_str(), "e7d705a3286e19ea42f587b344ee6865"]
+        );
     }
 
     #[test]
