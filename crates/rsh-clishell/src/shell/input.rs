@@ -7,6 +7,8 @@
 //! (or a line, as `bash` does: `<name>.script_input: line`). What a reader takes is charged to
 //! the line's and the session's memory budget, so an input without end is not read without end.
 
+use std::collections::VecDeque;
+
 use sha2::{Digest, Sha256};
 
 use crate::engine::{Interaction, Response};
@@ -32,7 +34,7 @@ pub enum StdinKind {
 pub(super) struct Stdin {
     pub(super) kind: StdinKind,
     /// Received and not read yet.
-    buf: Vec<u8>,
+    buf: VecDeque<u8>,
     eof: bool,
 }
 
@@ -112,41 +114,41 @@ impl ShellEngine {
         }
     }
 
-    /// Takes bytes received and not read yet, or the next block to arrive; `None` at the end
-    /// of input and when the budget is spent.
-    async fn next_block(&mut self, io: &mut dyn Interaction) -> Option<Vec<u8>> {
+    /// Waits until there are bytes to read; `false` at the end of input. What arrives is
+    /// charged to the budget once, and past it the input is at its end.
+    async fn fill(&mut self, io: &mut dyn Interaction) -> bool {
         while self.stdin.buf.is_empty() && !self.stdin.eof {
             match io.read_bytes().await {
-                Some(b) => self.stdin.buf = b,
-                None => self.stdin.eof = true,
+                Some(b) if self.ctx.meter.build(b.len()) => self.stdin.buf = b.into(),
+                _ => self.stdin.eof = true,
             }
         }
-        if self.stdin.buf.is_empty() {
-            return None;
-        }
-        let block = std::mem::take(&mut self.stdin.buf);
-        self.ctx.meter.build(block.len()).then_some(block)
+        !self.stdin.buf.is_empty()
+    }
+
+    /// Takes the bytes received and not read yet, or the next block to arrive; `None` at the
+    /// end of input.
+    pub(super) async fn next_block(&mut self, io: &mut dyn Interaction) -> Option<Vec<u8>> {
+        self.fill(io)
+            .await
+            .then(|| std::mem::take(&mut self.stdin.buf).into())
     }
 
     /// The next line without its terminator, and whether it had one.
     pub(super) async fn next_line(&mut self, io: &mut dyn Interaction) -> Option<(Vec<u8>, bool)> {
         let max = self.ctx.limits.max_plain_line_bytes;
         let mut line = Vec::new();
-        loop {
-            let Some(mut block) = self.next_block(io).await else {
-                return (!line.is_empty()).then_some((line, false));
-            };
-            let end = block.iter().position(|b| *b == b'\n');
-            if let Some(end) = end {
-                self.stdin.buf = block.split_off(end + 1);
-                block.pop();
-            }
+        while self.fill(io).await {
+            let end = self.stdin.buf.iter().position(|b| *b == b'\n');
             let room = max.saturating_sub(line.len());
-            line.extend_from_slice(block.get(..block.len().min(room)).unwrap_or_default());
+            let taken = end.unwrap_or(self.stdin.buf.len());
+            line.extend(self.stdin.buf.drain(..taken).take(room));
             if end.is_some() {
+                self.stdin.buf.pop_front();
                 return Some((line, true));
             }
         }
+        (!line.is_empty()).then_some((line, false))
     }
 
     /// Reads from the stream as much as `want` says, keeping no more than one byte over
@@ -176,7 +178,7 @@ impl ShellEngine {
             && data.len() > n
         {
             // The rest of the block stays in the pipe.
-            let mut rest = data.split_off(n);
+            let mut rest = VecDeque::from(data.split_off(n));
             rest.append(&mut self.stdin.buf);
             self.stdin.buf = rest;
         }

@@ -178,6 +178,63 @@ async fn cat_echoes_before_the_input_ends() {
     assert_eq!(task.await.expect("join").exit_status, 0);
 }
 
+/// A client that counts the writes it gets.
+#[derive(Default)]
+struct Counted {
+    data: Vec<u8>,
+    writes: usize,
+}
+
+impl AsyncWrite for Counted {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.data.extend_from_slice(buf);
+        self.writes += 1;
+        Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// What arrives in one piece is written in one piece, not byte by byte.
+#[tokio::test]
+async fn cat_writes_the_blocks_it_reads() {
+    let line: Vec<u8> = b"0123456789abcdef\n".repeat(1000);
+    let mut s = session();
+    let mut input = blocks(&[&line, b"tail\n"]);
+    let (mut out, mut err) = (Counted::default(), Vec::new());
+    let r = s
+        .exec_with_input(b"cat", &mut input, &mut out, &mut err)
+        .await;
+    assert_eq!(r.exit_status, 0);
+    assert_eq!(out.data.len(), line.len() + 5);
+    assert!(out.data.ends_with(b"tail\n"));
+    assert!(out.writes <= 2, "{} writes", out.writes);
+}
+
+/// Many short lines in one block cost what they hold, not the block for each of them.
+#[tokio::test]
+async fn short_lines_in_one_block_are_each_read_once() {
+    let mut script = b"while read x; do n=$((n+1)); done; echo $n\n".to_vec();
+    script.extend_from_slice(&b"a\n".repeat(2000));
+    let mut s = session_with(
+        SessionOptions::default(),
+        Limits {
+            max_session_memory: 1 << 20,
+            ..Limits::default()
+        },
+    );
+    let r = run_in(&mut s, "bash", &[&script]).await;
+    assert_eq!(r.out(), "2000\n", "{}", r.err());
+}
+
 #[tokio::test]
 async fn cat_to_a_file_keeps_the_bytes() {
     let mut s = session();

@@ -733,11 +733,8 @@ impl ShellEngine {
             if !stream {
                 return Ok(Some(self.take_input(want, io).await));
             }
-            loop {
-                let block = self.take_input(Want::Bytes(1), io).await;
-                if block.is_empty() {
-                    break;
-                }
+            // As it arrives, a block at a time.
+            while let Some(block) = self.next_block(io).await {
                 // Past the output budget nothing more is read.
                 let max = self.ctx.limits.max_output_bytes;
                 let room = out.push(Stream::Stdout, &block, 0, max);
