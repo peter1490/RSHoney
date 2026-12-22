@@ -9,8 +9,12 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use http::Method;
 use rsh_api::ids::MissId;
 use rsh_api::modules::profiles::model::Miss;
 use rsh_api::store::Repository;
@@ -21,7 +25,7 @@ use rsh_lab::runner::client::Token;
 use rsh_lab::runner::{Done, Options, Worker};
 use serde_json::{Value, json};
 
-use super::common::{self, Harness};
+use super::common::{self, Harness, Resp};
 
 fn checkout() -> PathBuf {
     std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap()
@@ -58,27 +62,33 @@ async fn setup() -> Fx {
     }
 }
 
+/// Records a miss of `nginx@1.30.9` whose stored request is `request`.
+async fn record_miss(h: &Harness, request: &[u8]) -> String {
+    let sha256 = Sha256Digest::of(request);
+    let objects = h.app.port::<dyn ObjectStore>().unwrap();
+    objects.put(Bytes::copy_from_slice(request)).await.unwrap();
+    let id = MissId::generate(&TestEnv::new(common::START, 4242)).to_string();
+    let miss: Miss = serde_json::from_value(json!({
+        "id": id,
+        "profile": "nginx@1.30.9",
+        "reason": "no_route",
+        "basis": "none",
+        "first_seen": "2025-12-31T23:00:00Z",
+        "last_seen": "2025-12-31T23:30:00Z",
+        "count": 3,
+        "request": {"protocol": "http", "request_sha256": sha256.to_hex()},
+        "status": "open",
+    }))
+    .unwrap();
+    let misses = h.app.port::<dyn Repository<Miss>>().unwrap();
+    misses.insert(&id, miss).await.unwrap();
+    id
+}
+
 impl Fx {
-    /// A miss of `nginx@1.30.9` whose stored request is `request`, with a replay queued.
+    /// A recorded miss with a replay queued.
     async fn queued_miss(&self, request: &[u8]) -> String {
-        let sha256 = Sha256Digest::of(request);
-        let objects = self.h.app.port::<dyn ObjectStore>().unwrap();
-        objects.put(Bytes::copy_from_slice(request)).await.unwrap();
-        let id = MissId::generate(&TestEnv::new(common::START, 4242)).to_string();
-        let miss: Miss = serde_json::from_value(json!({
-            "id": id,
-            "profile": "nginx@1.30.9",
-            "reason": "no_route",
-            "basis": "none",
-            "first_seen": "2025-12-31T23:00:00Z",
-            "last_seen": "2025-12-31T23:30:00Z",
-            "count": 3,
-            "request": {"protocol": "http", "request_sha256": sha256.to_hex()},
-            "status": "open",
-        }))
-        .unwrap();
-        let misses = self.h.app.port::<dyn Repository<Miss>>().unwrap();
-        misses.insert(&id, miss).await.unwrap();
+        let id = record_miss(&self.h, request).await;
         let r = self
             .h
             .post(&format!("/api/v1/misses/{id}/replay"), &self.dee, json!({}))
@@ -101,6 +111,203 @@ impl Fx {
         assert_eq!(r.status, 200, "{}", r.text());
         r.json["items"][0].clone()
     }
+}
+
+impl Fx {
+    /// A call of the worker routes with `key`.
+    async fn worker(&self, key: &str, path: &str, body: Value) -> Resp {
+        self.h
+            .post(&format!("/api/v1/lab/worker/{path}"), key, body)
+            .await
+    }
+
+    async fn new_key(&self, name: &str) -> (String, String) {
+        let adm = self.h.token("adm", &["admin"]);
+        let r = self
+            .h
+            .post("/api/v1/lab/workers", &adm, json!({"name": name}))
+            .await;
+        assert_eq!(r.status, 201, "{}", r.text());
+        (
+            r.json["worker"]["id"].as_str().unwrap().to_owned(),
+            r.json["token"].as_str().unwrap().to_owned(),
+        )
+    }
+}
+
+#[tokio::test]
+async fn without_a_worker_key_nothing_waits_for_a_worker() {
+    let h = Harness::new().await;
+    let dee = h.token("dee", &["deception"]);
+    let id = record_miss(&h, b"GET / HTTP/1.1\r\n\r\n").await;
+    let r = h
+        .post(&format!("/api/v1/misses/{id}/replay"), &dee, json!({}))
+        .await;
+    assert_eq!(r.code(), "not_configured", "{}", r.text());
+    let r = h.get(&format!("/api/v1/misses?q=id:{id}"), &dee).await;
+    assert_eq!(r.json["items"][0]["status"], "open", "{}", r.text());
+    assert_eq!(r.json["items"][0]["replays"], json!([]));
+    let digest = "ab".repeat(32);
+    common::seed_profile_version(&h, &dee, "nginx@1.30.9", &digest, "development").await;
+    let r = h
+        .post(
+            "/api/v1/profiles/nginx/lab-jobs",
+            &dee,
+            json!({"version": "1.30.9", "kind": "score"}),
+        )
+        .await;
+    assert_eq!(r.code(), "not_configured", "{}", r.text());
+    let r = h.get("/api/v1/lab/jobs", &dee).await;
+    assert_eq!(r.json["items"], json!([]), "{}", r.text());
+}
+
+#[tokio::test]
+async fn the_worker_routes_hold_their_leases_and_bounds() {
+    let fx = setup().await;
+    let first = fx.token.clone();
+    let (second_id, second) = fx.new_key("lab-2").await;
+    let request = b"GET / HTTP/1.1\r\n\r\n";
+    let miss = fx.queued_miss(request).await;
+
+    // A person is not a worker, and a worker is nothing else.
+    let r = fx.worker(&fx.dee, "claim", json!({})).await;
+    assert_eq!(r.status, 401, "{}", r.text());
+    for path in ["/api/v1/misses", "/api/v1/lab/jobs", "/api/v1/sessions"] {
+        let r = fx.h.get(path, &first).await;
+        assert!(
+            matches!(r.status.as_u16(), 401 | 403),
+            "{path}: {}",
+            r.text()
+        );
+    }
+
+    // One job, one holder.
+    let r = fx
+        .worker(&first, "claim", json!({"lease_seconds": 60}))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let job = r.json["job"]["id"].as_str().unwrap().to_owned();
+    let lease = r.json["job"]["lease"].as_str().unwrap().to_owned();
+    assert_eq!(r.json["job"]["attempt"], 1);
+    let r = fx.worker(&second, "claim", json!({})).await;
+    assert_eq!(r.json, json!({}), "{}", r.text());
+    let r = fx.worker(&first, "claim", json!({})).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    let beat = format!("jobs/{job}/heartbeat");
+    let r = fx.worker(&first, &beat, json!({"lease": "guess"})).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    let r = fx.worker(&second, &beat, json!({"lease": lease})).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    let r = fx.worker(&first, &beat, json!({"lease": lease})).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    // Only what the job names, and only so much of it.
+    let inputs = format!("jobs/{job}/inputs");
+    let other =
+        fx.h.app
+            .port::<dyn ObjectStore>()
+            .unwrap()
+            .put(Bytes::from_static(b"another object"))
+            .await
+            .unwrap();
+    let r = fx
+        .worker(
+            &first,
+            &inputs,
+            json!({"lease": lease, "sha256": other.sha256.to_hex()}),
+        )
+        .await;
+    assert_eq!(r.status, 404, "{}", r.text());
+    let named = Sha256Digest::of(request).to_hex();
+    let r = fx
+        .worker(&first, &inputs, json!({"lease": lease, "sha256": named}))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(r.json["data_b64"], STANDARD.encode(request));
+    let artifacts = format!("jobs/{job}/artifacts");
+    let too_long = STANDARD.encode(vec![b'x'; 64 * 1024 + 1]);
+    let r = fx
+        .worker(
+            &first,
+            &artifacts,
+            json!({"lease": lease, "data_b64": too_long}),
+        )
+        .await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+
+    // A result is checked against its job.
+    let result = format!("jobs/{job}/result");
+    let provenance = json!({
+        "reference": "nginx-1.30.9", "image": "nginx", "image_digest": "sha256:00",
+        "capture_ids": ["c1"], "corpora": [],
+    });
+    let report = |kind: &str, response: Value| {
+        json!({"lease": lease, "report": {
+            "kind": kind, "provenance": provenance, "responses": [response],
+        }})
+    };
+    let honest = json!({"length": 0});
+    let r = fx
+        .worker(&first, &result, report("session_replay", honest.clone()))
+        .await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+    let never_uploaded = json!({"length": 3, "response_sha256": other.sha256.to_hex()});
+    let r = fx
+        .worker(&first, &result, report("miss_replay", never_uploaded))
+        .await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+    let r = fx
+        .worker(
+            &first,
+            &result,
+            report("miss_replay", json!({"length": 0, "approved": true})),
+        )
+        .await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+
+    // A lease that lapsed is gone: another worker takes the job, the first is refused.
+    fx.h.env.advance(Duration::from_secs(61));
+    let r = fx.worker(&first, &beat, json!({"lease": lease})).await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+    let r = fx.worker(&second, "claim", json!({})).await;
+    assert_eq!(r.json["job"]["attempt"], 2, "{}", r.text());
+    let lease_2 = r.json["job"]["lease"].as_str().unwrap().to_owned();
+    let r = fx
+        .worker(&first, &result, report("miss_replay", honest))
+        .await;
+    assert_eq!(r.code(), "conflict", "{}", r.text());
+
+    // Three tries, then it has failed, and the miss says so.
+    let failed = |lease: &str| {
+        json!({"lease": lease, "report": {
+            "kind": "failed", "reason": "the reference was busy", "retryable": true,
+        }})
+    };
+    let r = fx.worker(&second, &result, failed(&lease_2)).await;
+    assert_eq!(r.json["state"], "queued", "{}", r.text());
+    assert_eq!(fx.miss(&miss).await["replays"][0]["state"], "queued");
+    let r = fx.worker(&second, "claim", json!({})).await;
+    assert_eq!(r.json["job"]["attempt"], 3, "{}", r.text());
+    let lease_3 = r.json["job"]["lease"].as_str().unwrap().to_owned();
+    let r = fx.worker(&second, &result, failed(&lease_3)).await;
+    assert_eq!(r.json["state"], "failed", "{}", r.text());
+    assert_eq!(fx.miss(&miss).await["replays"][0]["state"], "failed");
+    let r = fx.worker(&second, "claim", json!({})).await;
+    assert_eq!(r.json, json!({}), "{}", r.text());
+
+    // A revoked key is nothing.
+    let adm = fx.h.token("adm", &["admin"]);
+    let r =
+        fx.h.call(
+            Method::DELETE,
+            &format!("/api/v1/lab/workers/{second_id}"),
+            Some(&adm),
+            None,
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    let r = fx.worker(&second, "claim", json!({})).await;
+    assert_eq!(r.status, 401, "{}", r.text());
 }
 
 fn job_dir(job: &str) -> PathBuf {
