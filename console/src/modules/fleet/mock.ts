@@ -41,6 +41,7 @@ import {
 import {
   assemble,
   createFleetStore,
+  troubleNodes,
   validateState,
   type FleetStore,
   type Table,
@@ -311,8 +312,37 @@ export function nodeDocuments(store: FleetStore) {
   };
 }
 
+/** The server's sentences for a desired state a node does not take (`desired_state_reason`). */
+const DESIRED_STATE_REASON: Readonly<Record<S.DocumentFailure, string>> = {
+  wrong_node:
+    "refuses the desired state (wrong_node): it names another node. Set node.name in the node's configuration to this node's name and restart it",
+  unnamed:
+    'refuses the desired state (unnamed): it names no node and an earlier one did. Check that desired_state.url is this control plane, at this version or later',
+  bad_signature:
+    "refuses the desired state (bad_signature): no key under desired_state.trusted_keys verifies it. Add the control plane's signing key and restart the node",
+  unreadable:
+    "refuses the desired state (unreadable): it cannot read it. Upgrade the node to the control plane's version",
+  outdated:
+    'refuses the desired state (outdated): it is older than the one it applied. After a restore of the control plane, publish past what the nodes have',
+  too_large: 'refuses the desired state (too_large): raise desired_state.max_document_bytes',
+  not_stored:
+    'could not store the desired state (not_stored): a restart would not know it. Check the disk and the permissions of node.state_dir',
+};
+
+/** `kill_list_reason`: the two words of a node the health report repeats. */
+const KILL_LIST_REASON: Readonly<Record<string, string>> = {
+  refused:
+    "refuses the kill list: check desired_state.trusted_keys, the clocks, and the node's log",
+  unsaved:
+    'could not store its kill list: a restart would not know it. Check the disk and the permissions of node.state_dir',
+};
+
+const UNBUILT_CATALOGUE =
+  "its catalogue could not be built: it keeps the previous one. See the API's log; it is tried again";
+
 export default defineMock((ctx) => {
   const store = createFleetStore(ctx);
+  if (ctx.hasFault('node_trouble')) troubleNodes(store, ctx.now);
   const who = (p: MockPrincipal | null) => p?.id ?? 'unknown';
 
   // --- Desired state -----------------------------------------------------------------------
@@ -610,10 +640,12 @@ export default defineMock((ctx) => {
     if (!content) return row;
     const age = Math.max(0, Math.floor((ctx.now - Date.parse(content.reported_at)) / 1000));
     const report = content.report;
+    const problems = report.problems ?? [];
     const reasons = [
       ...row.reasons,
-      ...(report.desired_state_problems ?? []).map((w) => `refuses the desired state (${w})`),
-      ...(report.problems ?? []).map((p) => `${p.kind} ${p.name}: ${p.code}`),
+      ...(report.desired_state_problems ?? []).map((w) => DESIRED_STATE_REASON[w]),
+      ...problems.slice(0, 5).map((p) => `${p.kind} ${p.name}: ${p.code}`),
+      ...(problems.length > 5 ? [`${problems.length} content problems`] : []),
       ...((report.failed?.length ?? 0) > 0
         ? [`${report.failed?.length ?? 0} decoys not built as published`]
         : []),
@@ -626,6 +658,33 @@ export default defineMock((ctx) => {
         ? 'lagging'
         : row.status;
     return { ...row, status, reasons, content, content_age_seconds: age };
+  };
+
+  /**
+   * What the server adds after the content: the node's word on its kill list while it says
+   * something about now, a catalogue that could not be built, and an operator's choice that lifts
+   * a protection (`health.rs`).
+   */
+  const withStanding = (row: S.NodeHealth, labels: Record<string, string>): S.NodeHealth => {
+    const kill = store.nodeReports.get(`farm_node:${row.id}`);
+    const fresh = kill && ctx.now - kill.reportedAt < CONTENT_STALE_SECONDS * 1000;
+    const added = [
+      ...(fresh && Object.hasOwn(KILL_LIST_REASON, kill.status)
+        ? [KILL_LIST_REASON[kill.status] as string]
+        : []),
+      ...(store.staleCatalogues.includes(row.id) ? [UNBUILT_CATALOGUE] : []),
+    ];
+    const why = labels['rsh.development-releases'];
+    const reasons = [
+      ...row.reasons,
+      ...added,
+      ...(why === undefined ? [] : [`takes development releases: ${why.slice(0, 200)}`]),
+    ];
+    const status =
+      added.length > 0 && (row.status === 'ok' || row.status === 'unknown')
+        ? 'lagging'
+        : row.status;
+    return { ...row, status, reasons };
   };
 
   const leavingRows = (): S.NodeHealth[] =>
@@ -701,7 +760,7 @@ export default defineMock((ctx) => {
         .filter((f) => f.state !== 'retired')
         .map((f): S.NodeHealth => {
           const n = nodeStatus(f.state, f.name);
-          return withContent({
+          const row = withContent({
             id: f.name,
             kind: 'farm_node',
             name: f.name,
@@ -710,6 +769,7 @@ export default defineMock((ctx) => {
             reasons: n.reasons,
             telemetry: n.telemetry,
           });
+          return withStanding(row, f.labels ?? {});
         }),
       ...leavingRows(),
     ].sort((a, b) => NODE_RANK[a.status] - NODE_RANK[b.status] || a.id.localeCompare(b.id));

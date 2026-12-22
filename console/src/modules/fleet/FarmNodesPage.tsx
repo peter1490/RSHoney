@@ -38,7 +38,7 @@ import {
 import { parseLabels } from './DecoyEditDialog';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueFarmNodeCredential } from './NodeCredentials';
-import { LeavingStanding, NodeContentDetail } from './NodeContent';
+import { KillListBanner, LeavingStanding, NodeContentDetail } from './NodeContent';
 import { FleetNav, NodeHealthBadge, NodeStateBadge, styles } from './ui';
 import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
@@ -368,6 +368,7 @@ export function FarmNodePage() {
         }
       />
       <FleetNav />
+      <KillListBanner name={n.name} reasons={h?.reasons ?? []} />
       {going.map((g, i) => (
         <LeavingCards key={i} node={g} />
       ))}

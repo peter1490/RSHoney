@@ -80,8 +80,9 @@ export function ageWords(seconds: number): string {
 }
 
 /**
- * One line for a table cell. It never says a node is fine: a report that names no problem says
- * only that, and how old it is.
+ * One line for a table cell, of the content report only. It never says a node is fine: a report
+ * that names no problem says only that, and how old it is. The kill list is not in the report:
+ * the health reasons beside this line speak of it.
  */
 export function reportSummary(n: NodeHealth): string {
   if (n.kind !== 'farm_node') return '—';
@@ -91,5 +92,5 @@ export function reportSummary(n: NodeHealth): string {
     n.content_age_seconds === null || n.content_age_seconds === undefined
       ? ''
       : ` (${ageWords(n.content_age_seconds)})`;
-  return `${troubles.length > 0 ? troubles.join(', ') : 'No problem reported'}${age}`;
+  return `${troubles.length > 0 ? troubles.join(', ') : 'No content problem reported'}${age}`;
 }

@@ -133,6 +133,8 @@ export interface FleetStore {
   farmContent: Map<string, S.NodeContent>;
   /** Deleted or retired farm nodes whose machine may still run. */
   leaving: LeavingNode[];
+  /** Farm nodes whose catalogue the last publication could not build. */
+  staleCatalogues: string[];
   /** The mock clock: `ctx.now`, then one second later at every write. */
   tick(): number;
   rng: Rng;
@@ -241,6 +243,7 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     nodeTelemetry: new Map(),
     farmContent: new Map(),
     leaving: [],
+    staleCatalogues: [],
     tick,
     rng: root.fork('writes'),
   };
@@ -723,6 +726,29 @@ export function createFleetStore(ctx: MockContext): FleetStore {
     report: { desired_generation: generation, local_content: true, releases: [] },
   });
   return store;
+}
+
+/** Farm nodes in trouble, as their reports and the publication say it (fault `node_trouble`). */
+export function troubleNodes(store: FleetStore, now: number): void {
+  store.nodeReports.set('farm_node:farm-2', {
+    generation: store.killGeneration,
+    status: 'refused',
+    reportedAt: now - MINUTE,
+    stuck: true,
+  });
+  store.staleCatalogues = ['farm-2'];
+  const content = store.farmContent.get('farm-3');
+  if (content)
+    store.farmContent.set('farm-3', {
+      ...content,
+      report: { ...content.report, desired_state_problems: ['bad_signature'] },
+    });
+  const farm = store.farmNodes.get('farm-3');
+  if (farm)
+    farm.spec = {
+      ...farm.spec,
+      labels: { ...farm.spec.labels, 'rsh.development-releases': 'fidelity tests (illustrative)' },
+    };
 }
 
 /** The desired state the stores describe: deployed decoys, live nodes, every pool. */

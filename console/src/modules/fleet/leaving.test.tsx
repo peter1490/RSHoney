@@ -5,14 +5,16 @@
 
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { isApiError } from '@/api';
 import type { MockFault } from '@/api/mock';
-import type { NodeHealth, NodeReport } from '@/api/schemas';
+import type { KillSwitch, NodeHealth, NodeReport } from '@/api/schemas';
 import { paths } from '@/app/paths';
 import { nodeRow, standing } from '@/domain/killStanding';
 import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
 import { documentFailureWords, reportSummary, reportTroubles } from './nodeReport';
+
+type Untyped = (...args: unknown[]) => Promise<{ body: unknown }>;
 
 const deception = (options: { faults?: MockFault[] } = {}) =>
   testRuntime({ roles: ['deception', 'admin'], ...options });
@@ -53,7 +55,7 @@ describe('A node report in plain words', () => {
       content: { node: 'n', reported_at: '2026-12-14T12:00:00Z', report: { releases: [] } },
       content_age_seconds: 3600,
     };
-    expect(reportSummary(row)).toBe('No problem reported (60 min old)');
+    expect(reportSummary(row)).toBe('No content problem reported (60 min old)');
     expect(reportSummary({ ...row, content: null })).toBe('No content report');
   });
 
@@ -89,6 +91,66 @@ describe('Node reports on the fleet pages', () => {
     const card = await screen.findByRole('region', { name: 'What the node says it runs' });
     expect(card).toHaveTextContent('None: it takes no personas or releases from the control plane');
     expect(card).toHaveTextContent('It reports no release in use.');
+  });
+});
+
+describe('A farm node in trouble', () => {
+  const troubled = () => testRuntime({ roles: ['analyst'], faults: ['node_trouble'] });
+
+  it('gets the reasons of the server in its health report', async () => {
+    const nodes = await healthOf(troubled());
+    const reasons = (name: string) => nodes.find((n) => n.id === name)?.reasons.join('\n') ?? '';
+    expect(reasons('farm-2')).toContain('refuses the kill list: check');
+    expect(reasons('farm-2')).toContain('its catalogue could not be built');
+    expect(reasons('farm-3')).toContain('refuses the desired state (bad_signature): no key');
+    expect(reasons('farm-3')).toContain('takes development releases: fidelity tests');
+  });
+
+  it('is not called fine beside a refused kill list: the summary is of content only', async () => {
+    const runtime = troubled();
+    const [farm] = (await healthOf(runtime)).filter((n) => n.id === 'farm-1');
+    if (!farm) throw new Error('no farm-1');
+    expect(reportSummary(farm)).toMatch(/^No content problem reported/);
+  });
+
+  it('says on its page that a switch may not be in force', async () => {
+    renderApp({ path: paths.farmNode('farm-2'), runtime: troubled() });
+    const banner = await screen.findByRole('alert', { name: 'Kill list' });
+    await waitFor(() => expect(banner).toHaveTextContent('It refuses the kill list it is given.'));
+    expect(banner).toHaveTextContent('A kill switch may not be in force on this node.');
+    expect(banner).toHaveTextContent('check desired_state.trusted_keys');
+  });
+
+  it.each([
+    ['missing', 'It holds no kill list'],
+    ['stale', 'Its kill list is older than it allows.'],
+    ['unsaved', 'It could not store its kill list'],
+  ])('says so of a kill list the node calls %s', async (word, words) => {
+    const runtime = deception();
+    const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
+    const altered: Untyped = async (...args) => {
+      const res = await call(...args);
+      if (args[0] !== 'listKillSwitches') return res;
+      const body = res.body as { items: KillSwitch[] };
+      const items = body.items.map((k) => ({
+        ...k,
+        nodes: (k.nodes ?? []).map((n) =>
+          n.node === 'farm_node:farm-1' ? { ...n, list_status: word } : n,
+        ),
+      }));
+      return { ...res, body: { ...body, items } };
+    };
+    vi.spyOn(runtime.transport, 'call').mockImplementation(
+      altered as unknown as typeof runtime.transport.call,
+    );
+    renderApp({ path: paths.farmNode('farm-1'), runtime });
+    expect(await screen.findByRole('alert', { name: 'Kill list' })).toHaveTextContent(words);
+  });
+
+  it('has no such banner while its kill list is applied', async () => {
+    renderApp({ path: paths.farmNode('farm-1'), runtime: deception() });
+    await screen.findByRole('region', { name: 'What the node says it runs' });
+    expect(screen.queryByRole('alert', { name: 'Kill list' })).toBeNull();
   });
 });
 

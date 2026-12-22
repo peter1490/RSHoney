@@ -213,6 +213,24 @@ export function useEngageKillSwitch() {
   return useApiMutation('engageKillSwitch');
 }
 
+/**
+ * What a farm node last said of its kill list, from the newest switch the API lists: every
+ * switch carries each node's latest report. `null`: no switch exists, or it does not list the
+ * node.
+ */
+export function useNodeKillStanding(name: string) {
+  const q = useApiQuery(
+    'listKillSwitches',
+    { query: { sort: '-engaged_at', limit: 1 } },
+    { staleTime: 0, refetchInterval: 30_000 },
+  );
+  const nodes = q.data?.items[0]?.nodes ?? [];
+  return {
+    ...q,
+    standing: nodes.find((n) => n.node === `farm_node:${name}` && !n.leaving) ?? null,
+  };
+}
+
 /** Leaves decoys paused when a switch is released. Only keeps more stopped: one person. */
 export function useKeepPaused() {
   return useApiMutation('keepPausedOnRelease');

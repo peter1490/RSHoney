@@ -9,7 +9,7 @@ import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { Banner, CopyButton, KeyValues } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { useProfileVersionLookup } from './data';
+import { useNodeKillStanding, useProfileVersionLookup } from './data';
 import {
   ageWords,
   contentFailureWords,
@@ -67,6 +67,43 @@ function Troubles({ node }: { node: NodeHealth }) {
         </Banner>
       )}
     </>
+  );
+}
+
+/** A node's words for its kill list under which a switch may not be in force on it. */
+const KILL_LIST_TROUBLE: Readonly<Record<string, string>> = {
+  refused: 'It refuses the kill list it is given.',
+  missing: 'It holds no kill list: none was ever accepted.',
+  stale: 'Its kill list is older than it allows.',
+  unsaved: 'It could not store its kill list: a restart would not know it.',
+};
+
+/**
+ * A kill list that is refused, missing, stale or unsaved, from what the node said of it and
+ * from the health reasons. Silence here is no confirmation: a kill switch page says what each
+ * node applies.
+ */
+export function KillListBanner({ name, reasons }: { name: string; reasons: readonly string[] }) {
+  const { standing } = useNodeKillStanding(name);
+  const word = standing?.list_status ?? '';
+  const said = Object.hasOwn(KILL_LIST_TROUBLE, word) ? KILL_LIST_TROUBLE[word] : null;
+  const why = reasons.filter((r) => r.includes('kill list'));
+  if (!said && why.length === 0) return null;
+  return (
+    <Banner tone="danger" label="Kill list">
+      <span>
+        <strong>A kill switch may not be in force on this node.</strong>
+      </span>
+      {said && (
+        <span>
+          {said}
+          {standing?.reported_at && ` Reported ${formatTimestamp(standing.reported_at)} UTC.`}
+        </span>
+      )}
+      {why.map((r) => (
+        <span key={r}>{r}</span>
+      ))}
+    </Banner>
   );
 }
 
