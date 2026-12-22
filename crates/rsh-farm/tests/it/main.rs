@@ -25,6 +25,7 @@ mod e2e_http;
 mod ends_table;
 mod kill_switches;
 mod proptests;
+mod raw_requests;
 mod reconcile;
 mod safety;
 mod secrets_table;

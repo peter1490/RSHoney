@@ -115,6 +115,7 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 | `limits.max_chunk_line`, `max_trailers` | Chunk-size line; trailer section |
 | `limits.max_anomalies`, `read_chunk` | Anomaly list cap; bytes asked per read |
 | `limits.close_grace_ms`, `close_grace_bytes` | How long, and how much, is still read from a client that can no longer be answered (default 2,000 ms and 256 KiB; 0 reads nothing more) |
+| `limits.stored_request_bytes`, `stored_requests` | For callers that keep each request as an object (the farm): most bytes of one (default 64 KiB, at most 16 MiB; 0 keeps none) and most requests of a connection (default 1,024, at most 65,536). The engine only carries them |
 | `timeouts.initial_idle`, `keepalive_idle`, `header`, `body` | `{ after_ms, on_fire: close \| delegate \| plan{plan} }` |
 | `timeouts.send_ms`, `max_connection_ms` | Per-write bound; hard lifetime cap (take-over included) |
 | `timeouts.header_start` | Header timer starts at `first_byte` \| `accept` (first request) \| `wait_start` (every request) |

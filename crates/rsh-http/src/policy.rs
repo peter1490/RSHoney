@@ -61,6 +61,12 @@ pub struct Limits {
     pub close_grace_ms: u64,
     /// Most bytes read from a client that can no longer be answered.
     pub close_grace_bytes: usize,
+    /// Largest request a caller keeps as one object of its own (head and body as received),
+    /// for a later replay: a longer one is cut there. 0: requests are not kept that way. The
+    /// engine only carries the value.
+    pub stored_request_bytes: usize,
+    /// Most requests of a connection kept that way.
+    pub stored_requests: u32,
     /// Whether `max_request_line` and `max_header_line` count the line terminator (CRLF or
     /// LF). When false they bound the line content only.
     pub count_terminator: bool,
@@ -86,6 +92,8 @@ impl Default for Limits {
             read_chunk: 8 * 1024,
             close_grace_ms: 2_000,
             close_grace_bytes: 256 * 1024,
+            stored_request_bytes: 64 * 1024,
+            stored_requests: 1024,
             count_terminator: true,
             line_cutoff: LineCutoff::Exceeded,
             max_leading_empty_lines: None,
@@ -544,6 +552,10 @@ pub enum PolicyError {
     ZeroLimit(&'static str),
     #[error("limits.read_chunk must be at most 1 MiB")]
     ReadChunkTooLarge,
+    #[error(
+        "limits.stored_request_bytes must be at most 16 MiB and stored_requests at most 65,536"
+    )]
+    StoredRequestsTooLarge,
     #[error("timeouts.{0} must be greater than zero")]
     ZeroTimeout(&'static str),
     #[error("max_requests must be greater than zero")]
@@ -568,6 +580,9 @@ impl ConnPolicy {
             if v == 0 {
                 return Err(PolicyError::ZeroLimit(name));
             }
+        }
+        if l.stored_request_bytes > 16 << 20 || l.stored_requests > 1 << 16 {
+            return Err(PolicyError::StoredRequestsTooLarge);
         }
         if l.read_chunk > 1024 * 1024 {
             return Err(PolicyError::ReadChunkTooLarge);

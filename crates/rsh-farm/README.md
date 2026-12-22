@@ -324,9 +324,39 @@ assigned later by attribution); connection events add `rshoney.connection.farm_n
 (`replica`/`twin`/`synthetic`) with `basis` `exact`/`class`/`degraded`/`twin`/`synthetic`
 and the route. HTTP events add JA4H, the HTTP/2 client fingerprint (Akamai format), profile
 annotations (credentials removed), vuln CVEs and attack stage, miss reason, twin refusal, and
-`rshoney.capture.request_body_sha256`. Credentials go only in `rshoney.credential` events
+`rshoney.capture.request_body_sha256` with the raw request's facts (below). Credentials go only in `rshoney.credential` events
 (`honey_account`, `result`). TLS events carry JA3/JA4 and the stored ClientHello's hash.
 Honeytokens planted by a route produce `rshoney.honeytoken` (`emitted`, keyed value hash).
+**Raw requests.** Each HTTP request is kept as one object of the recording, head and body as
+received (media type `application/http`, label `http-request`), so that it can be replayed.
+The event names it: `rshoney.capture.request_sha256`, `request_bytes` (how long the request
+held was), `request_truncated`, and `request_form`: `wire`, or `rebuilt` for HTTP/2, which
+has no such bytes on the wire (this is its HTTP/1.1 form). It is cut at
+`limits.stored_request_bytes` of the connection policy (64 KiB, what the lab replays at
+most), and `limits.stored_requests` (1,024) bounds how many a connection keeps; past it, or
+when storage fails, the event says `request_not_kept`. `request_truncated` is also true when
+the request was answered on its head, whose body is then only in the recording, and for an
+HTTP/2 body longer than what is held. The body object (`request_body_sha256`) stays as
+before, so those bytes are stored twice, the part of them inside the limit: a replay needs
+one object for a request, and nothing can compose two. Not kept this way: pipelined bytes
+discarded after a closing answer and a body drained after an early answer (both are in the
+recording), and the requests a decoy pushes itself.
+
+**Access mark.** The recorder's manifest has no field that says who may read an artifact, so
+an object that holds, or may hold, a credential has `access=credential` at the end of its
+label, and its event says `rshoney.capture.request_access: credential`. That is a request
+with a reported credential, an `Authorization`, `Proxy-Authorization` or `Cookie` field, a
+login field or URL password of the profile, or a persona password; and every HTTP/2 body
+longer than what is held, which is stored before it can be read. **What the API has to do
+with it:** serve a marked object in clear (the replay view included) only to who may read
+clear passwords (`credentials.cleartext`), and audit it as a reveal; keep it out of
+exports and disclosures otherwise. The mark is a lower bound (a secret nothing recognised is
+not marked), so an unmarked object stays what it is today: attacker bytes, never served raw.
+The session's captures hold every credential too and have no label to mark: a session with a
+credential event needs the same rule. **What the API and the lab have to read:**
+`request_sha256` is the request; `request_body_sha256`, which the API takes for it today, is
+only the body. A truncated request is not to be offered for replay.
+
 **A client that leaves.** A request of an HTTP/1 client that could no longer be answered is
 never shown to the profile or a twin. When the session ends it yields its `rshoney.http`
 event with `answered: false` and the cause, and its credential events without a decision:
@@ -589,6 +619,8 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
   (`rsh_core::fleet::kill`), the HTTPS pull is the desired state's client.
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
+- Raw requests: the manifest has no access field (the mark is in the label), captures are not
+  marked, and the API and `rsh-lab` still take the body's digest for the request's.
 - HTTP/2: requests of a client that leaves are not recorded this way (the HTTP/2 engine is not
   part of this work).
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.

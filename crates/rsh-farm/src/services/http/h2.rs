@@ -184,11 +184,10 @@ impl H2Front {
         let head_raw = view::h2_to_h1_bytes(&head);
         // The writer is dropped unused: an early answer goes through the plan, and the
         // unread body stays with the engine. Interim responses are not sent over HTTP/2.
-        if let HeadReply::Early(p, _fate) = self
-            .session
-            .before_body(ExchangeIn::new(key, &head, head_raw, true))
-            .await
-        {
+        let mut early = ExchangeIn::new(key, &head, head_raw, true);
+        // A request that streams has a body, none of which is held yet.
+        early.cut = true;
+        if let HeadReply::Early(p, _fate) = self.session.before_body(early).await {
             return plan::to_h2(&p, self.max_frame);
         }
         let media_type = request
@@ -202,7 +201,8 @@ impl H2Front {
         let v = view::from_h2(&request, streamed.kept.clone(), streamed.received);
         let raw = view::h2_to_h1_bytes(&v);
         let mut ex = ExchangeIn::new(key, &v, raw, true);
-        ex.streamed_body = Some(streamed.body_ref);
+        ex.cut = v.body_length > u64::try_from(v.body.len()).unwrap_or(u64::MAX);
+        ex.streamed_body = (!streamed.in_kept).then_some(streamed.body_ref);
         let reply = self.session.exchange(ex).await;
         self.plan_of(reply)
     }

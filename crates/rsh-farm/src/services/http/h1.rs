@@ -7,7 +7,7 @@ use bytes::{Bytes, BytesMut};
 use rsh_base::{BoxedIo, ConnInfo};
 use rsh_http::{
     Anomaly, BodyAction, BodyInfo, ConnPolicy, EndReason, Exchange, ExchangeInput, HttpEvent,
-    HttpHandler, Request, RequestHead, ResponsePlan,
+    HttpHandler, Request, RequestHead, ResponsePlan, UnparseableCause,
 };
 use rsh_profile::spec::BodyFate;
 
@@ -69,18 +69,20 @@ impl H1Front {
 #[async_trait::async_trait]
 impl HttpHandler for H1Front {
     async fn respond(&self, _conn: &ConnInfo, input: &ExchangeInput) -> ResponsePlan {
-        let (v, raw, head_raw, head_request) = match &input.exchange {
+        let (v, raw, head_raw, head_request, cut) = match &input.exchange {
             Exchange::Request(r) => (
                 view::from_h1(r),
                 raw_request(r),
                 Some(r.head.raw.bytes().clone()),
                 r.head.method.as_slice().eq_ignore_ascii_case(b"HEAD"),
+                !r.body.complete,
             ),
             Exchange::Unparseable(u) => (
                 view::from_unparseable(u),
                 u.raw.bytes().clone(),
                 None,
                 false,
+                u.cause == UnparseableCause::Limit,
             ),
         };
         let reply = self
@@ -93,6 +95,7 @@ impl HttpHandler for H1Front {
                 h2: false,
                 head_request,
                 streamed_body: None,
+                cut,
             })
             .await;
         match reply {
@@ -124,6 +127,7 @@ impl HttpHandler for H1Front {
                 h2: false,
                 head_request: head.method.as_slice().eq_ignore_ascii_case(b"HEAD"),
                 streamed_body: None,
+                cut: false,
             })
             .await;
         match early {
@@ -157,6 +161,7 @@ impl HttpHandler for H1Front {
                         view: view::from_h1(request),
                         raw: raw_request(request),
                         head_raw: Some(request.head.raw.bytes().clone()),
+                        cut: !request.body.complete,
                         cause,
                         credentials: Vec::new(),
                     });
@@ -169,6 +174,7 @@ impl HttpHandler for H1Front {
                         view: view::from_unparseable(input),
                         raw: input.raw.bytes().clone(),
                         head_raw: None,
+                        cut: input.cause == UnparseableCause::Limit,
                         cause,
                         credentials: Vec::new(),
                     });
