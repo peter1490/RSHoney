@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::grammar::RequestLineRules;
+use crate::grammar::{HeaderLineRules, RequestLineRules};
 use crate::head::HttpVersion;
 use crate::plan::{After, Interim, ResponsePlan};
 use crate::raw::RawBytes;
@@ -60,6 +60,9 @@ pub struct Limits {
     pub count_terminator: bool,
     /// How early a line that is still arriving is cut off by its limit.
     pub line_cutoff: LineCutoff,
+    /// Most empty lines skipped before a request line; one more is a limit violation
+    /// (`on_limit.leading_empty_lines`). `None`: bounded by `max_head` only.
+    pub max_leading_empty_lines: Option<usize>,
 }
 
 impl Default for Limits {
@@ -77,6 +80,7 @@ impl Default for Limits {
             read_chunk: 8 * 1024,
             count_terminator: true,
             line_cutoff: LineCutoff::Exceeded,
+            max_leading_empty_lines: None,
         }
     }
 }
@@ -109,6 +113,8 @@ pub struct LimitResponses {
     pub headers: OnLimit,
     /// `limits.max_head`.
     pub head: OnLimit,
+    /// `limits.max_leading_empty_lines`.
+    pub leading_empty_lines: OnLimit,
 }
 
 /// What the engine does when a timeout fires.
@@ -209,6 +215,9 @@ pub struct Timeouts {
     /// the engine still waits for that byte, it is a header timeout (the idle timeout still
     /// applies when it is shorter).
     pub header_start: HeaderTimerStart,
+    /// What happens when the `header` timeout fires before the request line has ended
+    /// (leading empty lines do not count). `None`: the same as `header.on_fire`.
+    pub header_before_request_line: Option<OnTimeout>,
     /// Extends the header timeout with the bytes of the head received so far.
     pub header_min_rate: Option<MinRate>,
     /// Extends the body timeout with the body bytes received so far.
@@ -225,6 +234,7 @@ impl Default for Timeouts {
             send_ms: 60_000,
             max_connection_ms: 600_000,
             header_start: HeaderTimerStart::FirstByte,
+            header_before_request_line: None,
             header_min_rate: None,
             body_min_rate: None,
         }
@@ -319,6 +329,8 @@ pub struct NonHttpPolicy {
     /// [`crate::Unparseable`] with [`crate::Anomaly::RequestLineRejected`] first. `None`: no
     /// early rejection.
     pub request_line_rules: Option<RequestLineRules>,
+    /// The same for the header lines ([`crate::Anomaly::HeaderLineRejected`] first).
+    pub header_line_rules: Option<HeaderLineRules>,
 }
 
 /// What to do with bytes already received after a request.
@@ -512,6 +524,9 @@ pub struct ConnPolicy {
     pub half_close: HalfClosePolicy,
     /// Lingering-close details.
     pub linger: LingerPolicy,
+    /// Apply `last_request.edits` to the interim (1xx) responses of the last exchange too,
+    /// not only to its final response.
+    pub edit_interim_responses: bool,
 }
 
 /// A policy the engine cannot run.

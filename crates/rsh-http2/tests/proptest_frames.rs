@@ -12,7 +12,10 @@ use proptest::prelude::*;
 use rsh_base::ConnInfo;
 use rsh_http2::frame::{self, FrameHeader, PREFACE};
 use rsh_http2::hpack::{Decoder, huffman};
-use rsh_http2::{H2Persona, H2Summary, serve_connection};
+use rsh_http2::{
+    H2Persona, H2Summary, PriorityMode, PriorityShare, PushPlacement, PushPolicy, PushPromiseSpec,
+    PushRule, serve_connection,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Runs one connection fed with `input`. With `close`, the client half-closes after writing;
@@ -95,8 +98,9 @@ fn raw_frame(kind: u8, flags: u8, sid: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 fn valid_get(sid: u32) -> Vec<u8> {
-    // Static-table-only block: GET http / (no dynamic table state needed).
-    raw_frame(1, 0x5, sid, &[0x82, 0x86, 0x84])
+    // Static table and one literal without indexing: GET http / from authority "a", so a
+    // persona that pushes has what a promise needs.
+    raw_frame(1, 0x5, sid, &[0x82, 0x86, 0x84, 0x01, 0x01, b'a'])
 }
 
 fn frame_strategy() -> impl Strategy<Value = Vec<u8>> {
@@ -118,6 +122,16 @@ fn frame_strategy() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
         4 => arbitrary,
         1 => (0u32..8).prop_map(|n| valid_get(2 * n + 1)),
+        // PRIORITY_UPDATE and PRIORITY between a few streams: the early buffer and the tree.
+        2 => (0u32..12, proptest::collection::vec(any::<u8>(), 0..16)).prop_map(|(id, value)| {
+            let mut p = id.to_be_bytes().to_vec();
+            p.extend(value);
+            raw_frame(0x10, 0, 0, &p)
+        }),
+        2 => (1u32..12, any::<bool>(), 0u32..12, any::<u8>()).prop_map(|(s, exclusive, on, w)| {
+            let id = (on | if exclusive { 0x8000_0000 } else { 0 }).to_be_bytes();
+            raw_frame(2, 0, s, &[id[0], id[1], id[2], id[3], w])
+        }),
         1 => (0u32..8, any::<u32>()).prop_map(|(n, inc)| {
             let mut b = BytesMut::new();
             frame::encode_window_update(&mut b, n, inc);
@@ -126,8 +140,38 @@ fn frame_strategy() -> impl Strategy<Value = Vec<u8>> {
     ]
 }
 
+/// Alpha with proportional sharing and a rule that pushes on every request.
+fn sharing(priority: PriorityMode) -> H2Persona {
+    let mut p = alpha();
+    p.data.priority = priority;
+    p.data.priority_share = PriorityShare::Proportional;
+    p.push = Some(PushPolicy {
+        placement: PushPlacement::AfterHeaders,
+        pseudo_order: [":method", ":scheme", ":authority", ":path"]
+            .map(String::from)
+            .to_vec(),
+        copy_headers: vec![],
+        max_per_response: 2,
+        max_per_connection: 8,
+        urgency: 2,
+        incremental: true,
+        rules: vec![PushRule {
+            path: "/*".into(),
+            method: "GET".into(),
+            statuses: vec![],
+            promises: vec![PushPromiseSpec::get("/a"), PushPromiseSpec::get("/b")],
+        }],
+    });
+    p
+}
+
 fn personas() -> impl Strategy<Value = H2Persona> {
-    prop_oneof![Just(alpha()), Just(beta())]
+    prop_oneof![
+        Just(alpha()),
+        Just(beta()),
+        Just(sharing(PriorityMode::Rfc7540)),
+        Just(sharing(PriorityMode::Rfc9218)),
+    ]
 }
 
 proptest! {

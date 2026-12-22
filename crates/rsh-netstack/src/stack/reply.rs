@@ -112,7 +112,22 @@ impl Output {
     pub(crate) fn packet(&mut self, p: Vec<u8>) {
         if self.transmit.len() < self.max_transmit {
             self.transmit.push(Bytes::from(p));
-        } else if !self.transmit_limited {
+        } else {
+            self.transmit_full();
+        }
+    }
+
+    /// The fragments of one datagram: all of them or none.
+    fn fragments(&mut self, pieces: Vec<Vec<u8>>) {
+        if pieces.len() <= self.max_transmit.saturating_sub(self.transmit.len()) {
+            self.transmit.extend(pieces.into_iter().map(Bytes::from));
+        } else {
+            self.transmit_full();
+        }
+    }
+
+    fn transmit_full(&mut self) {
+        if !self.transmit_limited {
             self.transmit_limited = true;
             self.event(NetEvent::Limit(LimitReached {
                 kind: LimitKind::Transmit,
@@ -158,23 +173,41 @@ pub(crate) fn emit_ip(
                 DfRule::Invert => !req_df.unwrap_or(false),
             };
             let tos = tos_of(cls.tos, req) | tos_or;
-            let id = match host.gens.get_mut(cls.id_gen) {
+            // What the link and the path to this peer take.
+            let learned = host.path_mtus.get(dst4, out.now);
+            let mtu = host.persona.ip.mtu.into_iter();
+            let mtu = mtu.chain(learned.map(|l| l.mtu)).min();
+            let split = mtu.filter(|m| l4.len().saturating_add(20) > usize::from(*m));
+            let df = df
+                && !learned.is_some_and(|l| {
+                    l.below_floor
+                        && host
+                            .persona
+                            .ip
+                            .path_mtu
+                            .is_some_and(|p| p.clear_df_below_min)
+                });
+            let id_gen = split
+                .and(host.persona.ip.fragment_ip_id.as_ref())
+                .and_then(|name| host.gen_index.get(name).copied())
+                .unwrap_or(cls.id_gen);
+            let id = match host.gens.get_mut(id_gen) {
                 Some(g) => g.next(rng, dst, req.and_then(|r| r.id)),
                 None => 0,
             };
-            let pkt = ipv4::build(
-                &ipv4::Ipv4Out {
-                    tos,
-                    id,
-                    df,
-                    ttl: hop_override.unwrap_or(cls.ttl),
-                    protocol,
-                    src,
-                    dst: dst4,
-                },
-                l4,
-            );
-            out.packet(pkt);
+            let header = ipv4::Ipv4Out {
+                tos,
+                id,
+                df,
+                ttl: hop_override.unwrap_or(cls.ttl),
+                protocol,
+                src,
+                dst: dst4,
+            };
+            match split {
+                Some(mtu) => out.fragments(ipv4::fragments(&header, l4, mtu)),
+                None => out.packet(ipv4::build(&header, l4)),
+            }
         }
         (IpAddr::V6(src), IpAddr::V6(dst6)) => {
             let cls = host.class_ip6(class, ov);

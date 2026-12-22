@@ -120,6 +120,13 @@ fn materials(bytes: &[u8]) -> Vec<Material> {
         Material::HttpResponse { bytes: b.clone() },
         Material::Favicon { bytes: b.clone() },
         Material::TcpPacket { bytes: b.clone() },
+        Material::Http2ClientBytes { bytes: b.clone() },
+        Material::Http2ServerBytes { bytes: b.clone() },
+        Material::Dhcp { bytes: b.clone() },
+        Material::Ntp {
+            payload: b.clone(),
+            first_packet_unix_secs: 0,
+        },
         Material::JarmAnswers {
             answers: vec![JarmAnswer::Data { bytes: b }; 10],
         },
@@ -189,6 +196,19 @@ fn seeds() -> &'static Vec<Vec<u8>> {
             b"HTTP/1.1 301 Moved\r\nServer: s\r\n folded\r\nLocation: /\r\n\r\n".to_vec(),
             tcp::build_ipv4_tcp(64, true, 0, tcp::flags::SYN, 1, 0, 64240, &opts, &[]),
             cert,
+            // An HTTP/2 client preface with one request, and a server's answer to it.
+            [
+                &b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"[..],
+                &[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 100],
+                &[0, 0, 3, 1, 5, 0, 0, 0, 1, 0x82, 0x86, 0x84],
+            ]
+            .concat(),
+            [
+                &[0, 0, 0, 4, 0, 0, 0, 0, 0][..],
+                &[0, 0, 0, 4, 1, 0, 0, 0, 0],
+                &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x88],
+            ]
+            .concat(),
         ]
     })
 }

@@ -55,7 +55,9 @@ pub use exchange::{
     Exchange, ExchangeInput, Parsed, Request, RequestTiming, Unparseable, UnparseableCause,
     parse_request,
 };
-pub use grammar::{ByteClass, ByteSet, RequestLinePart, RequestLineRules};
+pub use grammar::{
+    ByteClass, ByteSet, HeaderLinePart, HeaderLineRules, Repeat, RequestLinePart, RequestLineRules,
+};
 pub use handler::{BodyAction, BodyInfo, HttpHandler, TakenStream};
 pub use head::{HeaderField, HttpVersion, RequestHead, TargetForm, VersionToken};
 pub use plan::{

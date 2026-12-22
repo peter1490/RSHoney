@@ -20,9 +20,10 @@ use std::net::Ipv4Addr;
 use serde::{Deserialize, Serialize};
 
 pub use extended::{
-    CookieWhen, FlowLabelRule, FragmentSpec, Icmp6ErrorSpec, Ipv6Behaviour, Ipv6Override,
-    NeighborSpec, OverlapPolicy, OverlapRules, OverlapWinner, SynCookieSpec, SynDataPolicy,
-    UrgentPointer, UrgentSpec,
+    CookieWhen, DataAfterClose, FlowLabelRule, FragmentSpec, HalfOpenSpec, Icmp6ErrorSpec,
+    Ipv6Behaviour, Ipv6OptionSpec, Ipv6Override, NeighborSpec, OldAckLimit, OverlapPolicy,
+    OverlapRules, OverlapWinner, PathMtuSpec, SynCookieSpec, SynDataPolicy, UrgentPointer,
+    UrgentSpec,
 };
 pub use hex::{HexBytes, from_hex, to_hex};
 pub(crate) use layout::render_slots as layout_render_slots;
@@ -153,6 +154,18 @@ pub struct IpBehaviour {
     /// Reassembly of fragmented datagrams. Absent: fragments are dropped (with an anomaly).
     #[serde(default)]
     pub fragments: Option<FragmentSpec>,
+    /// MTU of the link, at least 68: a longer datagram leaves as fragments without the
+    /// don't-fragment bit, and TCP segments are kept within it. Absent: nothing is split for
+    /// the link, whatever its size.
+    #[serde(default)]
+    pub mtu: Option<u16>,
+    /// What an ICMP "fragmentation needed" does. Absent: it is ignored.
+    #[serde(default)]
+    pub path_mtu: Option<PathMtuSpec>,
+    /// IP ID generator of datagrams that leave as fragments, which all carry one value.
+    /// Absent: that of the reply class.
+    #[serde(default)]
+    pub fragment_ip_id: Option<String>,
 }
 
 /// Per-class override of IP-level fields.
@@ -768,6 +781,11 @@ pub struct ConnectionSpec {
     /// retransmitted). Sending SACK blocks is a matter of `segment_options` (`sack_blocks`).
     #[serde(default)]
     pub sack_recovery: bool,
+    /// Where SACK recovery is not used, recover as NewReno does (RFC 6582): further
+    /// duplicates let new data out, and each partial acknowledgment retransmits the next
+    /// segment (default off: the third duplicate retransmits one segment and that is all).
+    #[serde(default)]
+    pub newreno: bool,
     /// Nagle's algorithm: hold a segment shorter than the MSS while data is unacknowledged
     /// (default off: data is sent as soon as windows allow).
     #[serde(default)]
@@ -775,6 +793,32 @@ pub struct ConnectionSpec {
     /// Urgent data.
     #[serde(default)]
     pub urgent: UrgentSpec,
+    /// What new data gets once the application has closed the connection (default: it is
+    /// acknowledged and left unread).
+    #[serde(default)]
+    pub data_after_close: DataAfterClose,
+    /// How old an acknowledgment number may be before its segment is dropped with a challenge
+    /// ACK (default: any age is accepted).
+    #[serde(default)]
+    pub old_ack_limit: OldAckLimit,
+    /// Replies of a half-open connection (SYN-RECEIVED, passive open) to anything but the
+    /// final ACK.
+    #[serde(default)]
+    pub half_open: HalfOpenSpec,
+    /// Data or a FIN beyond the peer's FIN, in CLOSE-WAIT, CLOSING and LAST-ACK, gets no
+    /// reply (default: it is acknowledged).
+    #[serde(default)]
+    pub ignore_data_after_fin: bool,
+    /// In TIME-WAIT an RST inside the window that is not exact is dropped without a challenge
+    /// ACK (default: as in the other synchronised states).
+    #[serde(default)]
+    pub silent_rst_in_time_wait: bool,
+    /// Keep segments within half of the largest window the peer has offered (the sender side
+    /// silly window avoidance of RFC 9293 §3.8.6.2.1); a peer whose largest window is at most
+    /// this many bytes gets segments up to that whole window. Absent (the default), only the
+    /// MSS bounds a segment.
+    #[serde(default)]
+    pub half_window_segments_above: Option<u32>,
 }
 
 /// Retransmission timeout bounds (RFC 6298).
@@ -1051,6 +1095,14 @@ impl NetPersona {
             problem,
         };
         let ip = &self.ip;
+        if ip.mtu.is_some_and(|m| m < 68) || ip.path_mtu.is_some_and(|p| p.min_mtu < 68) {
+            return Err(err("an IPv4 MTU is at least 68".into()));
+        }
+        if let Some(g) = &ip.fragment_ip_id
+            && !ip.ip_id_generators.contains_key(g)
+        {
+            return Err(err(format!("unknown IP ID generator {g:?}")));
+        }
         if !ip.ip_id_generators.contains_key(&ip.ip_id) {
             return Err(err(format!("unknown IP ID generator {:?}", ip.ip_id)));
         }

@@ -36,6 +36,89 @@ fn small_policy() -> ConnPolicy {
     p
 }
 
+/// What a parse says about the head, leaving out how much input there was.
+fn verdict(parsed: &Parsed) -> Option<(Option<UnparseableCause>, Vec<u8>, Option<Anomaly>)> {
+    match parsed {
+        Parsed::Incomplete => None,
+        Parsed::Request { request, .. } => Some((None, request.head.raw.to_vec(), None)),
+        Parsed::Unparseable(u) => Some((Some(u.cause), Vec::new(), u.anomalies.first().cloned())),
+    }
+}
+
+/// Request heads that break limits and grammars often.
+fn headish() -> impl Strategy<Value = Vec<u8>> {
+    let piece = prop_oneof![
+        4 => prop::sample::select(vec![
+            "GET", "get", " ", " ", "/", "a", "bbbbbbbbbbbb", "HTTP/1.1", ":", ":", "\r\n",
+            "\r\n", "\n", "\r", "\t", "X-y", "",
+        ])
+        .prop_map(|s| s.as_bytes().to_vec()),
+        1 => prop::collection::vec(any::<u8>(), 1..3),
+    ];
+    let start = prop::sample::select(vec!["GET / HTTP/1.1\r\n", "GET ", "G", "\r\n", "\n\r\nG"]);
+    (start, prop::collection::vec(piece, 0..60)).prop_map(|(start, pieces)| {
+        let mut v = start.as_bytes().to_vec();
+        v.extend(pieces.into_iter().flatten());
+        v
+    })
+}
+
+fn grammar_policy() -> impl Strategy<Value = ConnPolicy> {
+    let before = (
+        prop::sample::select(vec![65_536usize, 24, 40, 80, 160]),
+        prop::option::of(0usize..4),
+        any::<[bool; 2]>(),
+    );
+    let limits = (
+        8usize..64,
+        4usize..32,
+        1usize..6,
+        any::<bool>(),
+        prop::sample::select(vec![
+            LineCutoff::LineEnd,
+            LineCutoff::Exceeded,
+            LineCutoff::Certain,
+        ]),
+    );
+    let flags = any::<[bool; 7]>();
+    let sets = (any::<bool>(), any::<bool>(), prop::option::of(1usize..8));
+    (before, limits, flags, sets).prop_map(|(before, limits, f, sets)| {
+        let (line, header, headers, term, cutoff) = limits;
+        let mut p = ConnPolicy::default();
+        p.limits.max_head = before.0;
+        p.limits.max_leading_empty_lines = before.1;
+        p.non_http.cutoff_on_invalid_method_byte = before.2[0];
+        p.limits.max_request_line = line;
+        p.limits.max_header_line = header;
+        p.limits.max_headers = headers;
+        p.limits.count_terminator = term;
+        p.limits.line_cutoff = cutoff;
+        let letters = ByteSet::classes(&[ByteClass::Alpha]);
+        p.non_http.request_line_rules = f[0].then(|| RequestLineRules {
+            method: Some(ByteSet::classes(&[ByteClass::Upper])),
+            cr_requires_lf: f[1],
+            bare_lf: f[2],
+            leading_empty_lines: before.2[1],
+            ..RequestLineRules::default()
+        });
+        p.non_http.header_line_rules = Some(HeaderLineRules {
+            name: sets.0.then(|| letters.clone()),
+            value: sets
+                .1
+                .then(|| ByteSet::classes(&[ByteClass::Vchar, ByteClass::Whitespace])),
+            max_name: sets.2,
+            empty_name: f[3],
+            space_before_colon: f[4],
+            missing_colon: f[5],
+            obs_fold: f[6],
+            bare_lf: f[2],
+            cr_requires_lf: f[1],
+            ..HeaderLineRules::default()
+        });
+        p
+    })
+}
+
 fn check_parsed(input: &[u8], policy: &ConnPolicy) {
     match parse_request(input, policy) {
         Parsed::Request { request, consumed } => {
@@ -146,6 +229,51 @@ fn requestish() -> impl Strategy<Value = Vec<u8>> {
         })
 }
 
+/// Cases the property below is unlikely to meet: which rule is broken first must not depend on
+/// how the bytes arrive.
+#[test]
+fn the_first_broken_rule_wins_however_the_bytes_arrive() {
+    let mut p = ConnPolicy::default();
+    p.non_http.cutoff_on_invalid_method_byte = true;
+    p.non_http.request_line_rules = Some(RequestLineRules {
+        cr_requires_lf: true,
+        ..RequestLineRules::default()
+    });
+    p.limits.max_request_line = 10;
+    p.limits.max_header_line = 12;
+    p.limits.max_head = 40;
+    p.limits.count_terminator = false;
+    p.limits.line_cutoff = LineCutoff::Exceeded;
+    for (input, first) in [
+        // A CR where the limit is reached, and what follows it.
+        (&b"GET /aaaaa\rbcd"[..], "request_line_rejected"),
+        (b"GET /aaaaab:cd", "request_line_too_long"),
+        // A bad method byte after the limit, and one after the request line.
+        (b"GETGETGETGET:", "request_line_too_long"),
+        (b"\r\n\r\r\nA:B\r\n\r\n", "request_line_rejected"),
+        // A long line, and too many of them, after the head is too large.
+        (
+            b"GET / X\r\nA: 1\r\nB: 1\r\nC: 1\r\nD: 1\r\nE: 1\r\nLong: 123456789\r\n\r\n",
+            "head_too_large",
+        ),
+    ] {
+        let whole = verdict(&parse_request(input, &p));
+        let slow = (1..=input.len()).find_map(|n| verdict(&parse_request(&input[..n], &p)));
+        assert_eq!(slow, whole);
+        let (_, _, anomaly) = whole.expect("a verdict");
+        let name = serde_json::to_string(&anomaly).expect("JSON");
+        assert!(name.contains(first), "{name}, not {first}");
+    }
+    // Without a grammar, a header line after a request line of one CR is not the method.
+    p.non_http.request_line_rules = None;
+    let input = b"\r\n\r\r\nA:B\r\n\r\n";
+    let whole = verdict(&parse_request(input, &p));
+    let slow = (1..=input.len()).find_map(|n| verdict(&parse_request(&input[..n], &p)));
+    assert_eq!(slow, whole);
+    let (_, _, anomaly) = whole.expect("a verdict");
+    assert!(!matches!(anomaly, Some(Anomaly::InvalidMethodByte { .. })));
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(512))]
 
@@ -153,6 +281,17 @@ proptest! {
     fn parser_never_panics_and_is_lossless(input in prop::collection::vec(any::<u8>(), 0..2048)) {
         check_parsed(&input, &ConnPolicy::default());
         check_parsed(&input, &small_policy());
+    }
+
+    #[test]
+    fn a_head_reads_the_same_however_it_arrives(
+        input in headish(),
+        policy in grammar_policy(),
+    ) {
+        check_parsed(&input, &policy);
+        let slow = (1..=input.len())
+            .find_map(|n| verdict(&parse_request(&input[..n], &policy)));
+        prop_assert_eq!(slow, verdict(&parse_request(&input, &policy)));
     }
 
     #[test]

@@ -292,6 +292,8 @@ struct StreamBuf {
     rx_eof: bool,
     read_waker: Option<Waker>,
     tx: BytesMut,
+    /// Range of `tx` written as urgent data (the urgent pointer marks its last byte).
+    urgent: Option<(usize, usize)>,
     write_waker: Option<Waker>,
     shutdown_requested: bool,
     shutdown_sent: bool,
@@ -388,6 +390,38 @@ impl TcpStream {
     /// (like `recv(MSG_OOB)`).
     pub fn take_urgent(&self) -> Option<u8> {
         self.shared.lock().oob.take()
+    }
+
+    /// Writes `data` as urgent data (like `send(MSG_OOB)`): after everything written before,
+    /// with the urgent pointer at its last byte per the persona's urgent convention. Waits for
+    /// room in the send buffer and returns how much was accepted.
+    pub async fn send_urgent(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let shared = self.shared.clone();
+        poll_fn(move |cx| {
+            let mut b = shared.lock();
+            if let Some(k) = b.error {
+                return Poll::Ready(Err(io::Error::from(k)));
+            }
+            if b.shutdown_requested {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            }
+            let space = shared.tx_cap.saturating_sub(b.tx.len());
+            if space == 0 {
+                b.write_waker = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            let n = space.min(data.len());
+            let start = b.urgent.map_or(b.tx.len(), |u| u.0);
+            b.tx.extend_from_slice(data.get(..n).unwrap_or(&[]));
+            b.urgent = Some((start, b.tx.len()));
+            drop(b);
+            shared.kick();
+            Poll::Ready(Ok(n))
+        })
+        .await
     }
 
     /// A [`ConnInfo`] for protocol engines.
@@ -997,6 +1031,7 @@ impl<D: PacketIo> Driver<D> {
         let mut wake_reader = false;
         if b.abort_requested || (b.dropped && b.reset_on_drop) {
             b.tx.clear();
+            b.urgent = None;
             b.error.get_or_insert(io::ErrorKind::ConnectionReset);
             if let Some(w) = b.read_waker.take() {
                 w.wake();
@@ -1012,21 +1047,31 @@ impl<D: PacketIo> Driver<D> {
         if let Some(on) = b.nodelay.take() {
             let _ = self.stack.set_nodelay(id, on);
         }
-        if b.oob.is_none()
-            && let Ok(Some(byte)) = self.stack.recv_urgent(id)
-        {
+        // A newer urgent byte replaces one not yet taken, as it does in the stack.
+        if let Ok(Some(byte)) = self.stack.recv_urgent(id) {
             b.oob = Some(byte);
         }
         while !b.tx.is_empty() {
-            match self.stack.send(id, &b.tx) {
+            // Ordinary data up to the urgent range goes first, then the urgent range itself.
+            let sent = match b.urgent {
+                Some((0, end)) => self.stack.send_urgent(id, b.tx.get(..end).unwrap_or(&[])),
+                Some((start, _)) => self.stack.send(id, b.tx.get(..start).unwrap_or(&[])),
+                None => self.stack.send(id, &b.tx),
+            };
+            match sent {
                 Ok(n) if n > 0 => {
                     b.tx.advance(n);
+                    b.urgent = b
+                        .urgent
+                        .map(|(s, e)| (s.saturating_sub(n), e.saturating_sub(n)))
+                        .filter(|u| u.1 > 0);
                     wake_writer = true;
                 }
                 Ok(_) | Err(ConnError::WouldBlock) | Err(ConnError::NotConnected) => break,
                 Err(e) => {
                     b.error.get_or_insert(io_kind(e));
                     b.tx.clear();
+                    b.urgent = None;
                     wake_writer = true;
                     wake_reader = true;
                     break;

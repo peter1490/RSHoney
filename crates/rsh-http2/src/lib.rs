@@ -48,7 +48,8 @@ pub use persona::{
     CleartextPolicy, ClientGoawayReaction, ConnectPolicy, DataPolicy, EmptyBodyPolicy,
     EndStreamPlacement, ErrorPolicy, FlowControlPolicy, FlushPolicy, GoawayPolicy, H2Persona,
     H2cUpgradePolicy, Http1Reaction, LastStreamPolicy, Limits, NameCase, PingPolicy, PrefaceFrame,
-    PrefacePolicy, PrefaceTiming, PriorityMode, PseudoPlacement, RateLimit, Reaction,
+    PrefacePolicy, PrefaceTiming, PriorityMode, PriorityShare, PseudoPlacement, PushField,
+    PushPlacement, PushPolicy, PushPromiseSpec, PushRule, RateLimit, Reaction,
     ResponseHeaderPolicy, RfcDefault, Scheduling, SettingsAckPolicy, Timeouts, Violation,
     WindowUpdatePolicy,
 };

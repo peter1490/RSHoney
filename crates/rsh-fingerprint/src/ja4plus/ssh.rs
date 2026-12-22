@@ -128,7 +128,7 @@ impl Ja4Ssh {
             }
             self.pkts = self.pkts.saturating_add(1);
             let n = u64::from(self.config.sample_count.max(1));
-            if self.pkts % n == 0 {
+            if self.pkts.is_multiple_of(n) {
                 emitted = Some(self.current());
                 self.client_pkts = 0;
                 self.server_pkts = 0;

@@ -337,7 +337,10 @@ impl BodyReader {
                         return BodyProgress::NeedMore;
                     }
                     let room = self.limits.max_body.saturating_sub(self.data_len);
-                    let want = remaining.min(rest.len() as u64);
+                    // One byte past the limit breaks it; the rest is not looked at.
+                    let wire = self.limits.max_body_wire.saturating_add(1);
+                    let wire = wire.saturating_sub(self.pos as u64);
+                    let want = remaining.min(rest.len() as u64).min(wire);
                     let take = want.min(room);
                     let take_usize = usize::try_from(take).unwrap_or(usize::MAX).min(rest.len());
                     if matches!(self.state, State::ChunkData { .. }) {
@@ -599,6 +602,36 @@ mod tests {
             &mut s,
         );
         (p, body, s.finish(), used)
+    }
+
+    #[test]
+    fn a_body_over_a_limit_reads_the_same_however_it_arrives() {
+        let length = BodyFraming::ContentLength { len: 30 };
+        let input = b"0123456789abcdefghijklmnopqrstuvwxyz";
+        let chunked = b"4\r\nabcd\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n";
+        for wire in 0..40 {
+            for data in [0, 1, 7, 8, 9, 20, 100] {
+                let limits = Limits {
+                    max_body: data,
+                    max_body_wire: wire,
+                    ..Limits::default()
+                };
+                for (framing, input) in [(length, &input[..]), (BodyFraming::Chunked, &chunked[..])]
+                {
+                    let mut sink = AnomalySink::new(64);
+                    let mut r = BodyReader::new(framing, &limits);
+                    let p = r.advance(input, &mut sink);
+                    let used = r.consumed();
+                    let raw = Bytes::copy_from_slice(&input[..used]);
+                    let body = r.finish(raw, p == BodyProgress::Done, &mut sink);
+                    assert_eq!(
+                        (p, body, sink.finish(), used),
+                        read_all(framing, input, &limits),
+                        "{framing:?}, wire {wire}, data {data}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

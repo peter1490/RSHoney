@@ -3,6 +3,7 @@
 //! Waiting (timeouts, plan delays) uses the tokio clock, so tests can pause and advance it;
 //! timestamps in events come from [`rsh_base::Env::monotonic`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -166,6 +167,29 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> (Option<Instant>, bool) {
     }
 }
 
+fn overdue(until: Option<Instant>) -> bool {
+    until.is_some_and(|u| Instant::now() >= u)
+}
+
+/// The header timeout that applies to a head of which `received` has arrived.
+fn header_timeout<'a>(p: &'a ConnPolicy, received: &[u8]) -> Option<Cow<'a, TimeoutRule>> {
+    let rule = p.timeouts.header.as_ref()?;
+    let empty_lines = received
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
+    let line_done = received
+        .get(empty_lines..)
+        .is_some_and(|rest| rest.contains(&b'\n'));
+    match &p.timeouts.header_before_request_line {
+        Some(on_fire) if !line_done => Some(Cow::Owned(TimeoutRule {
+            after_ms: rule.after_ms,
+            on_fire: on_fire.clone(),
+        })),
+        _ => Some(Cow::Borrowed(rule)),
+    }
+}
+
 /// `ms` from now; `None` when that is beyond what the clock can represent (no deadline).
 fn in_ms(ms: u64) -> Option<Instant> {
     Instant::now().checked_add(Duration::from_millis(ms))
@@ -270,6 +294,8 @@ impl<I: Io> Engine<'_, I> {
     async fn run(mut self, stats: &mut Stats) -> Outcome<I> {
         let mut index = 0u64;
         let flow = loop {
+            // Requests already buffered need no read, so each of them counts towards a yield.
+            tokio::task::coop::consume_budget().await;
             match self.exchange(index, stats).await {
                 Flow::Next => index = index.saturating_add(1),
                 other => break other,
@@ -350,6 +376,9 @@ impl<I: Io> Engine<'_, I> {
             return ReadResult::Eof;
         }
         loop {
+            // A stream that is always ready never yields, and the connection's own timer is
+            // only polled when it does.
+            tokio::task::coop::consume_budget().await;
             let r = match timeout_opt(until, self.io.read(&mut self.tmp)).await {
                 Ok(r) => r,
                 Err(_) => return ReadResult::Timeout,
@@ -422,8 +451,9 @@ impl<I: Io> Engine<'_, I> {
                         p,
                     );
                     let ex = Exchange::Unparseable(Box::new(u));
+                    let rule = header_timeout(p, &[]);
                     return self
-                        .on_timeout(rule, Phase::Head, index, last_allowed, ex, stats)
+                        .on_timeout(rule.as_deref(), Phase::Head, index, last_allowed, ex, stats)
                         .await;
                 }
                 ReadResult::Timeout => {
@@ -452,6 +482,10 @@ impl<I: Io> Engine<'_, I> {
             }
             let received = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
             let until = phase_deadline(head_start, rule, header_rate, received);
+            // Checked between reads too: a read with data ready never reaches the timer.
+            if overdue(until) {
+                break HeadEnd::Timeout;
+            }
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => break HeadEnd::Eof,
@@ -501,6 +535,7 @@ impl<I: Io> Engine<'_, I> {
                     Anomaly::HeaderLineTooLong { .. } => &p.on_limit.header_line,
                     Anomaly::TooManyHeaders { .. } => &p.on_limit.headers,
                     Anomaly::HeadTooLarge { .. } => &p.on_limit.head,
+                    Anomaly::TooManyLeadingEmptyLines { .. } => &p.on_limit.leading_empty_lines,
                     _ => &OnLimit::Delegate,
                 };
                 let how = match on_limit {
@@ -540,9 +575,10 @@ impl<I: Io> Engine<'_, I> {
                 early.push(Anomaly::IncompleteAtTimeout { phase: Phase::Head });
                 let raw = self.buf.split().freeze();
                 let cause = UnparseableCause::Timeout { phase: Phase::Head };
+                let rule = header_timeout(p, &raw);
                 let u = unparseable(raw, cause, early, fb, p);
                 let ex = Exchange::Unparseable(Box::new(u));
-                self.on_timeout(rule, Phase::Head, index, last_allowed, ex, stats)
+                self.on_timeout(rule.as_deref(), Phase::Head, index, last_allowed, ex, stats)
                     .await
             }
         }
@@ -599,11 +635,14 @@ impl<I: Io> Engine<'_, I> {
                         interim
                     };
                     if !interim.is_empty() {
-                        let plan = ResponsePlan {
+                        let mut plan = ResponsePlan {
                             interim,
                             response: Payload::None,
                             ..ResponsePlan::default()
                         };
+                        if last_allowed {
+                            self.edit_interim(&mut plan);
+                        }
                         let w = self.execute(&plan, stats).await;
                         self.emit(HttpEvent::InterimSent {
                             index,
@@ -753,6 +792,9 @@ impl<I: Io> Engine<'_, I> {
             }
             let received = stats.bytes_in.saturating_sub(before);
             let until = phase_deadline(start, rule, rate, received);
+            if received > 0 && overdue(until) {
+                return Ok(BodyEnd::Timeout);
+            }
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => return Ok(BodyEnd::Eof),
@@ -825,6 +867,16 @@ impl<I: Io> Engine<'_, I> {
         }
     }
 
+    /// The header edits of the last exchange on its interim responses, when the policy asks.
+    fn edit_interim(&self, plan: &mut ResponsePlan) {
+        let edits = &self.policy.last_request.edits;
+        if self.policy.edit_interim_responses && !edits.is_empty() {
+            for interim in &mut plan.interim {
+                interim.payload = edit_response_head(&interim.payload, edits);
+            }
+        }
+    }
+
     /// Emits the input event, obtains the plan, writes it and applies its `after`.
     async fn answer(
         &mut self,
@@ -851,6 +903,7 @@ impl<I: Io> Engine<'_, I> {
             How::Given(plan, source) => (*plan, source),
         };
         if last_allowed {
+            self.edit_interim(&mut plan);
             let rule = &self.policy.last_request;
             if !rule.edits.is_empty() {
                 plan.response = edit_response_head(&plan.response, &rule.edits);
@@ -1019,6 +1072,10 @@ impl<I: Io> Engine<'_, I> {
                 Some(i) => earliest(until, Some(i)).0,
                 None => until,
             };
+            if overdue(until) {
+                break;
+            }
+            tokio::task::coop::consume_budget().await;
             match timeout_opt(step, self.io.read(&mut self.tmp)).await {
                 Ok(Ok(0)) => {
                     self.peer_eof = true;
@@ -1053,6 +1110,8 @@ impl<I: Io> Engine<'_, I> {
             let mut rest: &[u8] = &seg.bytes;
             let until = Instant::now().checked_add(send);
             while !rest.is_empty() {
+                // Lets the time limits and other tasks run however small the writes are.
+                tokio::task::coop::consume_budget().await;
                 match timeout_opt(until, self.io.write(rest)).await {
                     Err(_) => out.error = Some(EndReason::SendTimeout),
                     Ok(Err(e)) => out.error = Some(EndReason::WriteError { kind: io_kind(&e) }),

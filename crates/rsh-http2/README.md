@@ -39,7 +39,10 @@ impl ResponseWriter {
     pub async fn data(&self, data: Bytes, end_stream: bool) -> Result<(), WriterClosed>;
     pub fn trailers(&self, fields: Vec<ResponseField>) -> Result<(), WriterClosed>;
     pub fn reset(&self, code: ErrorCode) -> Result<(), WriterClosed>;
+    pub fn promise(&self, promise: PushPromiseSpec) -> Result<(), WriterClosed>;  // server push
 }
+
+// A promise a handler adds: PushPromiseSpec::get(path).header(name, value), method GET|HEAD.
 
 // The HTTP/1-shaped view of a request (method, target, version, ordered headers with the
 // pseudo-headers kept or dropped, `host` from `:authority`, body, violation names).
@@ -62,7 +65,8 @@ beyond that. CONNECT tunnels and RFC 8441 extended CONNECT (`:protocol`) use thi
   `Response`: `status`, ordered `headers`, `body`, `framing` (`PolicyDefault` or explicit
   `Sizes([..])` of DATA payloads), `trailers`, `delay_ms`, `data_delay_ms`,
   `trailers_delay_ms`, `end` (`EndStream` | `Reset{code}` | `Goaway{code,debug}` | `Close` |
-  `KeepOpen`).
+  `KeepOpen`), `promises` (`Response::promise`: requests to push after those of the persona's
+  rules).
 * `H2Event` (serde): `Entry`, `Http1Request` (raw head), `ClientFingerprint`,
   `ClientSettings`, `StreamReset`, `ClientGoaway`, `Anomaly { violation, stream_id, detail,
   reaction }` (at most `limits.max_anomaly_events_per_kind` per violation kind), `UnknownFrame`,
@@ -106,12 +110,26 @@ The caller records the raw stream by wrapping `io`; the engine does not duplicat
 used) serves one frame at a time to the eligible stream with the smallest virtual time, which
 advances by the bytes written divided by the weight. `rfc7540`: a stream is eligible when no
 ancestor with a response under way can progress; weights are the RFC 7540 weights (pushed
-streams depend on their associated stream with weight 16). `rfc9218`: only the lowest
-urgency that can progress is served; within it the incremental streams share equally,
-together with the lowest-numbered non-incremental stream, served alone before the next.
+streams depend on their associated stream with weight 16). The dependency tree follows §5.3:
+the exclusive flag adopts the parent's other children, a stream moved under its own dependant
+first gives it its old parent, and the children of a closed stream move to its parent.
+`rfc9218`: only the lowest urgency that can progress is served; within it the incremental
+streams share equally, together with the lowest-numbered non-incremental stream, served alone
+before the next.
+
+With `priority: rfc9218`, PRIORITY_UPDATE replaces all parameters (an absent one takes its
+default). One for a stream not yet open is kept, the latest per stream, and beats the
+request's `priority` field; open streams and kept ones together stay within the
+`SETTINGS_MAX_CONCURRENT_STREAMS` the persona's preface advertises (RFC 9218 §7.1; without
+one, `limits.max_concurrent_streams`). Parameters on a value (`u=1;x`) are ignored. Past that, for stream 0, for a push stream not yet
+promised, or on a stream other than 0, it is a `PROTOCOL_ERROR` (persona reactions
+`frame_on_idle_stream`, `stream_id_required`, `stream_id_forbidden`).
 
 Push: the first rule matching the request's `:method`, `:path` and the response status gives
-the promises. PUSH_PROMISE frames are written just before (or after) the response HEADERS;
+the promises, followed by the handler's (`Response::promises`, `ResponseWriter::promise`;
+a promise that is not `GET`/`HEAD` of an origin-form path is left out, and without a `push`
+section nothing is pushed). PUSH_PROMISE frames are written just before (or after) the
+response HEADERS (a writer's where it calls `promise`);
 the promised stream id is taken when the frame is written, so ids increase on the wire. A
 promise is not sent while the client's `SETTINGS_ENABLE_PUSH` is 0, after a GOAWAY in either
 direction, when the associated stream is already ended, or when the pushed streams not yet
@@ -134,13 +152,26 @@ Example personas: `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.y
 
 ## Verified against real systems
 
+* RFC 9113 §8.8.1 to §8.8.4 message examples as frame sequences.
 * RFC 7541 Appendix C.1, C.3, C.4, C.5, C.6 vectors (integers, requests and responses, with
   and without Huffman, dynamic-table eviction) pass for decoder and encoder.
 * Huffman table generated from the RFC 7541 Appendix B data and checked to be canonical;
   persona byte-stability vectors cross-checked with an independent Python encoder.
-* Interoperability: `/usr/bin/curl --http2-prior-knowledge` (nghttp2 1.69) and
-  `curl --http2` (h2c upgrade) on ephemeral TCP ports; the `h2` 0.4.21 client (GET, 300 KB
-  response, 200 KB upload, trailers, concurrent streams) with both personas.
+* Interoperability: `/usr/bin/curl --http2-prior-knowledge` and `curl --http2` (h2c
+  upgrade) on ephemeral TCP ports (curl 8.5.0, nghttp2 1.59.0), which also refuses pushes
+  (`SETTINGS_ENABLE_PUSH = 0`) and gets none; the `h2` 0.4.21 client (GET, 300 KB response,
+  200 KB upload, trailers, concurrent streams) with both personas and with proportional
+  sharing in both priority modes, and receiving pushed responses.
+* Push, proportional sharing (weights, exclusive flag, reprioritisation, closed parents,
+  urgency, incremental) and PRIORITY_UPDATE are tested with a frame-level client against
+  RFC 9113 §8.4, RFC 7540 §5.3 and RFC 9218 §4 and §7 (`tests/priority_push.rs`).
+* Limits under abuse: rapid reset, CONTINUATION, SETTINGS, PING, PRIORITY, WINDOW_UPDATE,
+  empty-frame and provoked-reset floods, resets of an already closed stream (rate-limited by
+  `limits.reset_flood`) and repeated GOAWAYs (events capped at
+  `limits.max_telemetry_items`; `H2Summary::client_goaways` counts them all), frames and
+  lingering input that are always ready against
+  `lifetime_ms`, a header block of 16 000 table references, a window
+  that stays closed (`tests/hostile.rs`, `tests/behaviour.rs`, proptest).
 
 ## Not verified (assumptions)
 
@@ -153,16 +184,15 @@ Example personas: `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.y
 
 ## Known gaps
 
-* Push, `priority_share: proportional` and the RFC 9218 incremental flag were written from
-  RFC 9113 §8.4, RFC 7540 §5.3 and RFC 9218 §4 in this round: no tests yet, not checked
-  against a real server's push or scheduling, and no persona captures a product's choices.
-  Push decisions come only from persona rules (no `Link: rel=preload` reading, no handler
-  API to add promises); pushes are not offered for responses a streaming handler started
-  with its writer; promised requests are always `GET`/`HEAD` without a body.
-* `priority_share: order` (the default) still only orders the streams of each turn. Under
-  `proportional`, the RFC 7540 exclusive flag is not applied to the tree, dependency cycles
-  fall back to serving every ready stream, and the cost of a frame is its encoded size.
-* A PRIORITY_UPDATE for a stream not yet open is dropped.
+* Push and scheduling are not checked against a real server, and no persona captures a
+  product's choices. No `Link: rel=preload` reading; a streaming handler that answers with
+  its writer gets no promises from the persona's rules (only those it makes itself);
+  promised requests are always `GET`/`HEAD` without a body.
+* `priority_share: order` (the default) still only orders the streams of each turn and
+  ignores the exclusive flag. Under `proportional`, the tree holds open streams only (a
+  PRIORITY frame for an idle stream, used by some clients to build groups, is not kept),
+  weights are flat among the streams served rather than divided level by level, a closed
+  stream's weight is not redistributed, and the cost of a frame is its encoded size.
 * A streaming handler that writes after ending its stream, or uses the writer and also
   returns `Respond`, produces what it asked for; the engine does not police it.
 * Delays and timeouts use the tokio timer (`rsh_base::Env` has no sleep); clock reads and

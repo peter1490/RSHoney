@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::anomaly::{Anomaly, AnomalySink, NonHttpKind, Phase};
 use crate::body::{BodyFraming, BodyProgress, BodyReader, RequestBody, decide_framing};
-use crate::grammar::{LineCheck, LineChecker};
+use crate::grammar::{HeaderCheck, HeaderChecker, LineCheck, LineChecker};
 use crate::head::{HeadScanner, RequestHead, Scan, parse_head_with};
 use crate::policy::{ConnPolicy, SignatureAction};
 use crate::raw::RawBytes;
@@ -41,10 +41,11 @@ pub struct Request {
 pub enum UnparseableCause {
     /// Another protocol was recognised.
     NonHttp,
-    /// The request line was rejected before it ended: `non_http.cutoff_on_invalid_method_byte`
-    /// fired ([`Anomaly::InvalidMethodByte`] first), or the persona's request-line grammar
-    /// `non_http.request_line_rules` rejected a byte ([`Anomaly::RequestLineRejected`]
-    /// first).
+    /// The head was rejected at a byte before it ended: `non_http.cutoff_on_invalid_method_byte`
+    /// fired ([`Anomaly::InvalidMethodByte`] first), or the persona's grammar rejected a byte
+    /// of the request line (`non_http.request_line_rules`, [`Anomaly::RequestLineRejected`]
+    /// first) or of a header line (`non_http.header_line_rules`,
+    /// [`Anomaly::HeaderLineRejected`] first).
     InvalidMethodByte,
     /// A size limit was broken before the head ended.
     Limit,
@@ -138,8 +139,13 @@ pub(crate) struct HeadState {
     scanner: HeadScanner,
     sniffed: bool,
     tls_need: Option<usize>,
+    method_done: bool,
     line: LineChecker,
     line_done: bool,
+    header: HeaderChecker,
+    /// Where the empty lines counted so far end, and how many there are.
+    leading_end: usize,
+    leading_lines: usize,
     /// Anomalies found before the head was parsed (signature, cutoff byte).
     pub(crate) early: Vec<Anomaly>,
 }
@@ -151,6 +157,23 @@ impl HeadState {
 
     pub(crate) fn step(&mut self, buf: &[u8], policy: &ConnPolicy) -> HeadStep {
         let limits = &policy.limits;
+        let largest = limits.max_head.saturating_add(1);
+        if let Some(limit) = limits.max_leading_empty_lines
+            && self.too_many_leading(buf, limit)
+        {
+            // What the bytes before the end of that line say comes first.
+            let before = self.leading_end.saturating_sub(1).min(largest);
+            if self.rejected(buf.get(..before).unwrap_or(buf), policy) {
+                return HeadStep::Cutoff;
+            }
+            return HeadStep::Limit(if self.leading_end > largest {
+                Anomaly::HeadTooLarge {
+                    limit: limits.max_head,
+                }
+            } else {
+                Anomaly::TooManyLeadingEmptyLines { limit }
+            });
+        }
         if !self.sniffed {
             match sniff(buf) {
                 Sniff::NeedMore => {}
@@ -180,13 +203,51 @@ impl HeadState {
                 HeadStep::NeedMore
             };
         }
-        if policy.non_http.cutoff_on_invalid_method_byte
-            && !self.scanner.request_line_done()
-            && let Some((offset, byte)) = invalid_method_byte(buf)
-        {
-            self.early.push(Anomaly::InvalidMethodByte { offset, byte });
+        let scan = self
+            .scanner
+            .scan(buf, limits, policy.parse.http09_simple_request);
+        // The cutoff and the grammars judge what arrives before a limit is noticed, and
+        // nothing after the head, so that the outcome does not depend on how the bytes were
+        // split.
+        let judged = match &scan {
+            Scan::NeedMore => buf.len(),
+            Scan::Complete { end, .. } => *end,
+            Scan::Limit(_) => self.scanner.limit_at(),
+        };
+        if self.rejected(buf.get(..judged).unwrap_or(buf), policy) {
             return HeadStep::Cutoff;
         }
+        match scan {
+            Scan::NeedMore => HeadStep::NeedMore,
+            Scan::Complete { end, http09 } => HeadStep::Complete { end, http09 },
+            Scan::Limit(a) => HeadStep::Limit(a),
+        }
+    }
+
+    /// Counts the empty lines `buf` starts with; true when there are more than `limit`.
+    fn too_many_leading(&mut self, buf: &[u8], limit: usize) -> bool {
+        while self.leading_lines <= limit {
+            let len = match buf.get(self.leading_end..).unwrap_or_default() {
+                [b'\n', ..] => 1,
+                [b'\r', b'\n', ..] => 2,
+                _ => return false,
+            };
+            self.leading_end = self.leading_end.saturating_add(len);
+            self.leading_lines = self.leading_lines.saturating_add(1);
+        }
+        true
+    }
+
+    /// Whether the cutoff or the persona's grammar refuses a byte of `buf`; if so, says why
+    /// in `early`. The first byte refused by either decides, the cutoff on a tie.
+    fn rejected(&mut self, buf: &[u8], policy: &ConnPolicy) -> bool {
+        let cutoff = if policy.non_http.cutoff_on_invalid_method_byte && !self.method_done {
+            self.method_done = self.scanner.request_line_done();
+            let line = self.scanner.headers_from().unwrap_or(buf.len());
+            invalid_method_byte(buf.get(..line).unwrap_or(buf))
+        } else {
+            None
+        };
         if !self.line_done
             && let Some(rules) = &policy.non_http.request_line_rules
         {
@@ -194,20 +255,36 @@ impl HeadState {
                 LineCheck::NeedMore => {}
                 LineCheck::Done => self.line_done = true,
                 LineCheck::Reject { offset, byte, part } => {
-                    self.early
-                        .push(Anomaly::RequestLineRejected { offset, byte, part });
-                    return HeadStep::Cutoff;
+                    if cutoff.is_none_or(|(at, _)| offset < at) {
+                        self.early
+                            .push(Anomaly::RequestLineRejected { offset, byte, part });
+                        return true;
+                    }
                 }
             }
         }
-        match self
-            .scanner
-            .scan(buf, limits, policy.parse.http09_simple_request)
-        {
-            Scan::NeedMore => HeadStep::NeedMore,
-            Scan::Complete { end, http09 } => HeadStep::Complete { end, http09 },
-            Scan::Limit(a) => HeadStep::Limit(a),
+        if let Some((offset, byte)) = cutoff {
+            self.early.push(Anomaly::InvalidMethodByte { offset, byte });
+            return true;
         }
+        if let Some(rules) = &policy.non_http.header_line_rules
+            && let Some(from) = self.scanner.headers_from()
+            && let HeaderCheck::Reject {
+                line,
+                offset,
+                byte,
+                part,
+            } = self.header.step(buf, from, rules)
+        {
+            self.early.push(Anomaly::HeaderLineRejected {
+                line,
+                offset,
+                byte,
+                part,
+            });
+            return true;
+        }
+        false
     }
 }
 

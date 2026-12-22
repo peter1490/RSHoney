@@ -752,3 +752,82 @@ async fn data_on_closed_and_idle_streams() {
     assert_eq!((last, code), (1, ErrorCode::PROTOCOL_ERROR));
     task.await.expect("join");
 }
+
+/// RFC 9113 §8.8.1 to §8.8.4: the simple request and response, the request split over
+/// HEADERS, CONTINUATION and DATA, and the response with a body.
+#[tokio::test]
+async fn rfc9113_message_examples() {
+    let h = TestHandler::new(|r| {
+        let resp = if r.method().is_some_and(|m| m == "GET") {
+            Response::new(304).header("etag", "\"xyzzy\"")
+        } else {
+            Response::new(200)
+                .header("content-type", "image/jpeg")
+                .header("content-length", "123")
+                .body(vec![7; 123])
+        };
+        ResponsePlan::Respond(resp)
+    });
+    let (mut c, task) = start(alpha(), h.clone());
+    c.handshake().await;
+
+    let get = c.block(&[
+        (":method", "GET"),
+        (":scheme", "https"),
+        (":authority", "example.org"),
+        (":path", "/resource"),
+        ("host", "example.org"),
+        ("accept", "image/jpeg"),
+    ]);
+    let bytes = raw_frame(
+        kind::HEADERS,
+        flags::END_STREAM | flags::END_HEADERS,
+        1,
+        &get,
+    );
+    c.send(&bytes).await;
+    let frames = c.frames_until(is_end_of(1)).await;
+    let head = frames.last().expect("response");
+    assert_eq!(head.header.kind, kind::HEADERS);
+    assert_eq!(head.header.flags, flags::END_STREAM | flags::END_HEADERS);
+    assert_eq!(
+        decode_fields(&mut c.decoder, &head.payload),
+        [
+            (":status".into(), "304".into()),
+            ("etag".into(), "\"xyzzy\"".into())
+        ]
+    );
+
+    let post = c.block(&[
+        (":method", "POST"),
+        (":authority", "example.org"),
+        (":path", "/resource"),
+        (":scheme", "https"),
+        ("content-type", "image/jpeg"),
+        ("host", "example.org"),
+        ("content-length", "123"),
+    ]);
+    let (first, rest) = post.split_at(post.len() / 2);
+    let mut bytes = raw_frame(kind::HEADERS, 0, 3, first);
+    bytes.extend(raw_frame(kind::CONTINUATION, flags::END_HEADERS, 3, rest));
+    bytes.extend(raw_frame(kind::DATA, flags::END_STREAM, 3, &[9; 123]));
+    c.send(&bytes).await;
+    let frames = c.frames_until(is_end_of(3)).await;
+    let head = frames
+        .iter()
+        .find(|f| f.header.kind == kind::HEADERS)
+        .expect("response");
+    assert_eq!(head.header.flags, flags::END_HEADERS);
+    decode_fields(&mut c.decoder, &head.payload);
+    assert_eq!(data_sizes(&frames, 3), [(123, true)]);
+    drop(c);
+    let s = task.await.expect("join");
+    assert!(s.violations.is_empty(), "{:?}", s.violations);
+    let got = h.requests();
+    assert_eq!(got[1].body, vec![9; 123]);
+    assert_eq!(
+        got[1].field("content-type").map(|v| &v[..]),
+        Some(&b"image/jpeg"[..])
+    );
+    assert_eq!(got[1].meta.header_frames, 2);
+}

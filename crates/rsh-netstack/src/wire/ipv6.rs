@@ -134,6 +134,118 @@ pub struct Ipv6Chain<'a> {
     pub next_header_index: usize,
 }
 
+/// What the options of the Hop-by-Hop and Destination Options headers ask of a receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionVerdict {
+    /// Every option is known or may be skipped.
+    Accept,
+    /// Drop the packet silently (also a malformed option list).
+    Discard,
+    /// Drop it and report the option at `pointer` (parameter problem, code 2); `multicast`
+    /// says whether this also applies to a multicast destination.
+    Report {
+        /// Offset of the option type byte from the start of the packet.
+        pointer: u32,
+        /// Also report when the packet was sent to a multicast address.
+        multicast: bool,
+    },
+    /// A Hop-by-Hop header that is not the first one.
+    MisplacedHopByHop {
+        /// Offset of the next-header byte that names it.
+        pointer: u32,
+    },
+}
+
+/// Examines the options of the packet's Hop-by-Hop and Destination Options headers, up to a
+/// fragment header that is not atomic. Pad1 (0) and PadN (1) are always known, the rest only when listed.
+pub fn check_options(p: &Ipv6Packet<'_>, max_headers: usize, recognised: &[u8]) -> OptionVerdict {
+    let buf = p.packet;
+    let mut nh = p.next_header;
+    let mut at = HEADER_LEN;
+    let mut named_at = 6usize;
+    let mut seen = 0usize;
+    while let next::HOP_BY_HOP | next::ROUTING | next::DEST_OPTS | next::AH | next::FRAGMENT = nh {
+        // Past an atomic fragment header the packet goes on.
+        if nh == next::FRAGMENT {
+            let Some(&[following, _, hi, lo]) = buf.get(at..at.saturating_add(4)) else {
+                return OptionVerdict::Discard;
+            };
+            seen += 1;
+            if seen > max_headers {
+                return OptionVerdict::Discard;
+            }
+            // A real fragment: the options behind it are looked at after reassembly.
+            if hi != 0 || lo & 0xf9 != 0 {
+                break;
+            }
+            nh = following;
+            named_at = at;
+            at = at.saturating_add(8);
+            continue;
+        }
+        if nh == next::HOP_BY_HOP && seen > 0 {
+            let pointer = u32::try_from(named_at).unwrap_or(u32::MAX);
+            return OptionVerdict::MisplacedHopByHop { pointer };
+        }
+        let (Some(&following), Some(&units)) = (buf.get(at), buf.get(at.saturating_add(1))) else {
+            return OptionVerdict::Discard;
+        };
+        let len = if nh == next::AH {
+            (usize::from(units) + 2) * 4
+        } else {
+            (usize::from(units) + 1) * 8
+        };
+        let end = at.saturating_add(len);
+        seen += 1;
+        if seen > max_headers || end > buf.len() {
+            return OptionVerdict::Discard;
+        }
+        if nh == next::HOP_BY_HOP || nh == next::DEST_OPTS {
+            let mut o = at.saturating_add(2);
+            while o < end {
+                let Some(&kind) = buf.get(o) else {
+                    return OptionVerdict::Discard;
+                };
+                if kind == 0 {
+                    o += 1;
+                    continue;
+                }
+                let Some(&olen) = buf.get(o.saturating_add(1)).filter(|_| o + 1 < end) else {
+                    return OptionVerdict::Discard;
+                };
+                let after = o.saturating_add(2 + usize::from(olen));
+                if after > end {
+                    return OptionVerdict::Discard;
+                }
+                if kind != 1 && !recognised.contains(&kind) {
+                    let pointer = u32::try_from(o).unwrap_or(u32::MAX);
+                    match kind >> 6 {
+                        1 => return OptionVerdict::Discard,
+                        2 => {
+                            return OptionVerdict::Report {
+                                pointer,
+                                multicast: true,
+                            };
+                        }
+                        3 => {
+                            return OptionVerdict::Report {
+                                pointer,
+                                multicast: false,
+                            };
+                        }
+                        _ => {}
+                    }
+                }
+                o = after;
+            }
+        }
+        nh = following;
+        named_at = at;
+        at = end;
+    }
+    OptionVerdict::Accept
+}
+
 /// Walks the extension headers of `p`, at most `max_headers` of them.
 pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>, WireError> {
     let buf = p.packet;
@@ -168,7 +280,10 @@ pub fn walk<'a>(p: &Ipv6Packet<'a>, max_headers: usize) -> Result<Ipv6Chain<'a>,
             nh_index = at;
             nh = h[0];
             at = at.saturating_add(8);
-            break;
+            if off_flags & 0xfff9 != 0 {
+                break;
+            }
+            continue;
         }
         let len = if nh == next::AH {
             (usize::from(h[1]) + 2) * 4

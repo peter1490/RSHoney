@@ -34,10 +34,10 @@ pub mod frame_type {
     pub const CONTINUATION: u8 = 0x9;
 }
 
-const FLAG_ACK: u8 = 0x1;
-const FLAG_END_HEADERS: u8 = 0x4;
+pub(super) const FLAG_ACK: u8 = 0x1;
+pub(super) const FLAG_END_HEADERS: u8 = 0x4;
 const FLAG_PADDED: u8 = 0x8;
-const FLAG_PRIORITY: u8 = 0x20;
+pub(super) const FLAG_PRIORITY: u8 = 0x20;
 
 /// Bounds for [`parse_client_preface`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,14 +106,14 @@ pub struct ParsedHttp2Client {
     pub anomalies: Vec<String>,
 }
 
-fn u24(b: &[u8]) -> Option<u32> {
+pub(super) fn u24(b: &[u8]) -> Option<u32> {
     match b {
         [a, c, d, ..] => Some(u32::from_be_bytes([0, *a, *c, *d])),
         _ => None,
     }
 }
 
-fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+pub(super) fn u32_at(b: &[u8], at: usize) -> Option<u32> {
     let s = b.get(at..at.checked_add(4)?)?;
     Some(u32::from_be_bytes([
         *s.first()?,
@@ -133,7 +133,7 @@ fn priority_of(stream_id: u32, p: &[u8]) -> Option<Http2Priority> {
     })
 }
 
-fn settings_of(p: &[u8], anomalies: &mut Vec<String>) -> Vec<(u16, u32)> {
+pub(super) fn settings_of(p: &[u8], anomalies: &mut Vec<String>) -> Vec<(u16, u32)> {
     if !p.len().is_multiple_of(6) {
         push(
             anomalies,
@@ -151,14 +151,14 @@ fn settings_of(p: &[u8], anomalies: &mut Vec<String>) -> Vec<(u16, u32)> {
         .collect()
 }
 
-fn push(anomalies: &mut Vec<String>, a: String) {
+pub(super) fn push(anomalies: &mut Vec<String>, a: String) {
     if anomalies.len() < 64 {
         anomalies.push(a);
     }
 }
 
 /// Strips padding (PADDED flag) from a HEADERS payload; returns the rest.
-fn unpad(p: &[u8], flags: u8) -> Result<&[u8], FingerprintError> {
+pub(super) fn unpad(p: &[u8], flags: u8) -> Result<&[u8], FingerprintError> {
     if flags & FLAG_PADDED == 0 {
         return Ok(p);
     }

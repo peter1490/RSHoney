@@ -810,6 +810,36 @@ pub fn signature_with_peer_mss(p: &TcpPacket, peer_syn_mss: Option<u16>) -> TcpS
     }
 }
 
+/// TCP fingerprint of a server's SYN-ACK, for comparing a reference system with a decoy.
+/// `syn` is the SYN it answers, when captured: p0f also writes the window as a multiple of
+/// that SYN's MSS. Compare two hosts with the same probe SYN, since a SYN-ACK echoes the
+/// options offered. Fails if `syn_ack` is not a SYN-ACK or `syn` is not a SYN.
+///
+/// Value and details are those of [`tcp_fingerprint`].
+pub fn syn_ack_fingerprint(
+    syn_ack: &[u8],
+    syn: Option<&[u8]>,
+) -> Result<Fingerprint, FingerprintError> {
+    let p = parse_packet(syn_ack)?;
+    if p.flags & (flags::SYN | flags::ACK) != flags::SYN | flags::ACK {
+        return Err(FingerprintError::NotFound("SYN-ACK"));
+    }
+    let peer_mss = match syn {
+        Some(bytes) => {
+            let syn = parse_packet(bytes)?;
+            if syn.flags & (flags::SYN | flags::ACK) != flags::SYN {
+                return Err(FingerprintError::NotFound("SYN"));
+            }
+            syn.options.iter().find_map(|o| match o {
+                TcpOption::Mss { value } => Some(*value),
+                _ => None,
+            })
+        }
+        None => None,
+    };
+    Ok(fingerprint_of(&p, &signature_with_peer_mss(&p, peer_mss)))
+}
+
 /// TCP SYN or SYN-ACK fingerprint of a raw packet. Fails if the packet is neither.
 /// Kind is [`FingerprintKind::TcpSyn`] or [`FingerprintKind::TcpSynAck`]; value is the
 /// normalised signature, `raw_string` the p0f raw form. Details: `observed_ttl`,
@@ -820,13 +850,16 @@ pub fn tcp_fingerprint(packet: &[u8]) -> Result<Fingerprint, FingerprintError> {
     if p.flags & flags::SYN == 0 {
         return Err(FingerprintError::NotFound("SYN flag"));
     }
-    let s = signature(&p);
+    Ok(fingerprint_of(&p, &signature(&p)))
+}
+
+fn fingerprint_of(p: &TcpPacket, s: &TcpSignature) -> Fingerprint {
     let kind = if s.syn_ack {
         FingerprintKind::TcpSynAck
     } else {
         FingerprintKind::TcpSyn
     };
-    Ok(Fingerprint::new(kind, s.signature(), Some(s.p0f_raw()))
+    Fingerprint::new(kind, s.signature(), Some(s.p0f_raw()))
         .with_detail("observed_ttl", s.ttl)
         .with_detail("window_multiple", s.window_multiple())
         .with_detail("raw_window", s.raw_window_signature())
@@ -834,7 +867,7 @@ pub fn tcp_fingerprint(packet: &[u8]) -> Result<Fingerprint, FingerprintError> {
         .with_detail("ipv6_ext_headers", p.ipv6_ext_headers.clone())
         .with_detail("src", p.src.to_string())
         .with_detail("dst", p.dst.to_string())
-        .with_detail("dst_port", p.dst_port))
+        .with_detail("dst_port", p.dst_port)
 }
 
 /// JA4T / JA4TS — part of JA4+, FoxIO License 1.1, feature `ja4plus`.
@@ -971,5 +1004,35 @@ mod tests {
             "4:64:0:1460:64240,7:mss,sok,ts,nop,ws:df,id+:0"
         );
         assert_eq!(s.window_multiple(), Some("mss*44".to_owned()));
+    }
+
+    #[test]
+    fn a_syn_ack_window_that_is_a_multiple_of_the_clients_mss() {
+        // The window is 20 times the MSS of the SYN (1337) and of nothing else.
+        let window = 20 * 1337;
+        let syn_opts = [2, 4, 0x05, 0x39];
+        let syn = build_ipv4_tcp(64, true, 1, flags::SYN, 1000, 0, 64240, &syn_opts, &[]);
+        let own_mss = [2, 4, 0x05, 0xb4];
+        let syn_ack = build_ipv4_tcp(
+            64,
+            true,
+            0,
+            flags::SYN | flags::ACK,
+            5000,
+            1001,
+            window,
+            &own_mss,
+            &[],
+        );
+        let with = syn_ack_fingerprint(&syn_ack, Some(&syn)).expect("SYN-ACK");
+        assert_eq!(
+            with.raw_string.as_deref(),
+            Some("4:64+0:0:1460:mss*20,0:mss:df:0")
+        );
+        let without = syn_ack_fingerprint(&syn_ack, None).expect("SYN-ACK");
+        assert_eq!(
+            without.raw_string.as_deref(),
+            Some("4:64+0:0:1460:26740,0:mss:df:0")
+        );
     }
 }

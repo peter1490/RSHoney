@@ -13,6 +13,7 @@
 
 pub mod conn;
 mod frag;
+mod pmtu;
 mod reasm;
 mod reply;
 
@@ -141,6 +142,8 @@ pub(crate) struct Host {
     pub cookie_key: (u64, u64),
     /// Key of per-flow IPv6 flow labels.
     pub flow_key: (u64, u64),
+    /// IPv4 path MTUs learned from ICMP.
+    pub path_mtus: pmtu::PathMtus,
 }
 
 fn class_ip_table(p: &NetPersona, gen_index: &HashMap<String, usize>) -> Vec<ClassIp> {
@@ -224,6 +227,7 @@ impl Host {
             err6_rl: limiter(v6.and_then(|v| v.errors.rate_limit), None, limits, rng),
             cookie_key: rng.key(),
             flow_key: rng.key(),
+            path_mtus: pmtu::PathMtus::default(),
         })
     }
 
@@ -307,6 +311,8 @@ pub(crate) struct Output {
     pub transmit_limited: bool,
     pub max_events: usize,
     pub max_transmit: usize,
+    /// The time of the latest call that gave one.
+    pub now: Duration,
 }
 
 #[derive(Default)]
@@ -373,6 +379,10 @@ enum IcmpErr {
     Protocol { pointer: u32 },
     /// Fragment reassembly time exceeded.
     Reassembly,
+    /// IPv6 parameter problem about an unrecognised option.
+    Option { pointer: u32 },
+    /// IPv6 parameter problem about an erroneous header field (code 0).
+    Header { pointer: u32 },
 }
 
 /// ICMPv6 destination-unreachable code for a filter's ICMPv4 code (RFC 4443 §3.1 meanings).
@@ -441,6 +451,7 @@ impl Stack {
             transmit_limited: false,
             max_events: config.limits.max_events_per_call.max(1),
             max_transmit: config.limits.max_transmit_per_call.max(1),
+            now: Duration::ZERO,
         };
         Ok(Stack {
             hosts,
@@ -648,6 +659,7 @@ impl Stack {
     fn advance(&mut self, now: Duration) {
         if now > self.last_now {
             self.last_now = now;
+            self.out.now = now;
         }
     }
 
@@ -869,10 +881,34 @@ impl Stack {
             self.anomaly(Some(src), Some(dst), AnomalyKind::Ipv6Routing);
             return;
         }
+        if !chain.kinds.is_empty() && !self.accept_options(now, &p, &chain, host_addr) {
+            return;
+        }
         if let Some(f) = chain.fragment
             && !f.atomic()
         {
             self.anomaly(Some(src), Some(dst), AnomalyKind::Fragment);
+            if let Some(pointer) = self.unusable_fragment(host_addr, &f, chain.payload.len()) {
+                self.anomaly(Some(src), Some(dst), AnomalyKind::FragmentInvalid);
+                if !p.dst.is_multicast() {
+                    let ipm = IpMeta {
+                        src,
+                        dst: host_addr,
+                        ttl: p.hop_limit,
+                        tos: p.traffic_class,
+                        df: false,
+                        id: 0,
+                        total_length: u16::try_from(p.packet.len()).unwrap_or(u16::MAX),
+                        options: chain.extensions,
+                        raw_header: p.packet.get(..chain.payload_at).unwrap_or(&[]),
+                        packet: p.packet,
+                        version: 6,
+                        flow: p.flow_label,
+                    };
+                    self.icmp_error(now, &ipm, IcmpErr::Header { pointer });
+                }
+                return;
+            }
             let spec = self.hosts.get(&host_addr).and_then(Host::fragments);
             if let Some(spec) = spec
                 && depth == 0
@@ -954,6 +990,133 @@ impl Stack {
         }
     }
 
+    /// For a persona that reports them, the offset of the field that keeps a fragment with
+    /// `len` bytes of data from ever being reassembled (RFC 8200 §4.5).
+    fn unusable_fragment(
+        &self,
+        host_addr: IpAddr,
+        f: &ipv6::FragmentHeader,
+        len: usize,
+    ) -> Option<u32> {
+        let v6 = self.hosts.get(&host_addr)?.persona.ipv6.as_ref()?;
+        if !v6.fragment_errors {
+            return None;
+        }
+        // In this order in Linux 7.2, when both apply.
+        if usize::from(f.offset) * 8 + len > 65_535 {
+            return u32::try_from(f.header_at.saturating_add(2)).ok();
+        }
+        if f.more && !len.is_multiple_of(8) {
+            // The payload length of the fixed header.
+            return Some(4);
+        }
+        None
+    }
+
+    /// Applies the persona's IPv6 option processing; false when the packet must go no further.
+    fn accept_options(
+        &mut self,
+        now: Duration,
+        p: &ipv6::Ipv6Packet<'_>,
+        chain: &ipv6::Ipv6Chain<'_>,
+        host_addr: IpAddr,
+    ) -> bool {
+        let Some(v6) = self
+            .hosts
+            .get(&host_addr)
+            .and_then(|h| h.persona.ipv6.as_ref())
+        else {
+            return true;
+        };
+        let Some(spec) = v6.options.as_ref() else {
+            return true;
+        };
+        let max = self.ext.max_ipv6_extension_headers;
+        let (err, multicast) = match ipv6::check_options(p, max, &spec.recognised) {
+            ipv6::OptionVerdict::Accept => return true,
+            ipv6::OptionVerdict::Discard => (None, false),
+            ipv6::OptionVerdict::Report { pointer, multicast } => {
+                (Some(IcmpErr::Option { pointer }), multicast)
+            }
+            ipv6::OptionVerdict::MisplacedHopByHop { pointer } => {
+                let answer = v6.unknown_next_header;
+                (answer.then_some(IcmpErr::Protocol { pointer }), false)
+            }
+        };
+        let (src, dst) = (IpAddr::V6(p.src), IpAddr::V6(p.dst));
+        self.anomaly(Some(src), Some(dst), AnomalyKind::Ipv6OptionRefused);
+        if let Some(err) = err
+            && (multicast || !p.dst.is_multicast())
+        {
+            let ipm = IpMeta {
+                src,
+                dst: host_addr,
+                ttl: p.hop_limit,
+                tos: p.traffic_class,
+                df: false,
+                id: 0,
+                total_length: u16::try_from(p.packet.len()).unwrap_or(u16::MAX),
+                options: chain.extensions,
+                raw_header: p.packet.get(..chain.payload_at).unwrap_or(&[]),
+                packet: p.packet,
+                version: 6,
+                flow: p.flow_label,
+            };
+            self.icmp_error(now, &ipm, err);
+        }
+        false
+    }
+
+    /// A Packet Too Big: `data` quotes the packet that did not fit.
+    fn packet_too_big(&mut self, now: Duration, local: IpAddr, mtu: u32, data: &[u8]) {
+        // RFC 8201 §4: an MTU below the IPv6 minimum is not acted on.
+        let Some(mtu) = u16::try_from(mtu.min(65_535)).ok().filter(|m| *m >= 1280) else {
+            return;
+        };
+        // The quote may be cut short, so it is read field by field.
+        let (Some(header), Some(quoted)) = (data.get(..ipv6::HEADER_LEN), data.get(40..48)) else {
+            return;
+        };
+        let address = |at: usize| {
+            header
+                .get(at..at + 16)
+                .and_then(|b| <[u8; 16]>::try_from(b).ok())
+                .map(|b| IpAddr::V6(Ipv6Addr::from(b)))
+        };
+        let (Some(src), Some(dst)) = (address(8), address(24)) else {
+            return;
+        };
+        if header.first().map(|b| b >> 4) != Some(6)
+            || header.get(6) != Some(&ipv6::next::TCP)
+            || src != local
+        {
+            return;
+        }
+        let word = |a: usize| {
+            quoted
+                .get(a..a + 2)
+                .and_then(|b| <[u8; 2]>::try_from(b).ok())
+                .map(u16::from_be_bytes)
+        };
+        let (Some(sport), Some(dport), Some(seq)) = (
+            word(0),
+            word(2),
+            quoted
+                .get(4..8)
+                .and_then(|b| <[u8; 4]>::try_from(b).ok())
+                .map(u32::from_be_bytes),
+        ) else {
+            return;
+        };
+        let key = (SocketAddr::new(src, sport), SocketAddr::new(dst, dport));
+        let Some(&id) = self.by_tuple.get(&key) else {
+            return;
+        };
+        // IPv6 and TCP headers without options.
+        let mss = mtu - 60;
+        self.with_conn(id, now, |c, ctx| c.path_mtu(ctx, seq, mss));
+    }
+
     /// Adds a fragment to its datagram; returns the datagram's first fragment and payload once
     /// complete. Reports overlaps, drops and limits.
     fn add_fragment(
@@ -1023,6 +1186,25 @@ impl Stack {
 
     /// Sends an ICMP error about the packet of `ipm` in the destination host's address family.
     fn icmp_error(&mut self, now: Duration, ipm: &IpMeta<'_>, err: IcmpErr) -> bool {
+        // Never about an ICMP error or an ICMPv6 redirect (RFC 1122 §3.2.2, RFC 4443 §2.4(e)).
+        let about_error = if ipm.dst.is_ipv4() {
+            ipv4::parse(ipm.packet).is_ok_and(|p| {
+                p.header.protocol == 1
+                    && p.payload
+                        .first()
+                        .is_some_and(|t| matches!(t, 3 | 4 | 5 | 11 | 12))
+            })
+        } else {
+            ipv6::parse(ipm.packet).is_ok_and(|p| {
+                ipv6::walk(&p, self.ext.max_ipv6_extension_headers).is_ok_and(|c| {
+                    c.protocol == ipv6::next::ICMPV6
+                        && c.payload.first().is_some_and(|t| *t < 128 || *t == 137)
+                })
+            })
+        };
+        if about_error {
+            return false;
+        }
         let Some(h) = self.hosts.get_mut(&ipm.dst) else {
             return false;
         };
@@ -1032,6 +1214,8 @@ impl Stack {
                 IcmpErr::Unreachable(c) => (icmp::kind::DEST_UNREACHABLE, c),
                 IcmpErr::Port => (icmp::kind::DEST_UNREACHABLE, icmp::unreach::PORT),
                 IcmpErr::Protocol { .. } => (icmp::kind::DEST_UNREACHABLE, 2),
+                // IPv6 only.
+                IcmpErr::Option { .. } | IcmpErr::Header { .. } => return false,
                 IcmpErr::Reassembly => (icmp::kind::TIME_EXCEEDED, 1),
             };
             reply::icmp_error(
@@ -1054,6 +1238,16 @@ impl Stack {
                 IcmpErr::Protocol { pointer } => (
                     icmp6::kind::PARAMETER_PROBLEM,
                     1,
+                    Some(pointer.to_be_bytes()),
+                ),
+                IcmpErr::Option { pointer } => (
+                    icmp6::kind::PARAMETER_PROBLEM,
+                    2,
+                    Some(pointer.to_be_bytes()),
+                ),
+                IcmpErr::Header { pointer } => (
+                    icmp6::kind::PARAMETER_PROBLEM,
+                    0,
                     Some(pointer.to_be_bytes()),
                 ),
                 IcmpErr::Reassembly => (icmp6::kind::TIME_EXCEEDED, 1, None),
@@ -1258,10 +1452,12 @@ impl Stack {
         };
         let outcome = self.with_conn(id, now, |c, ctx| c.on_segment(ctx, &segin));
         if let Some(Outcome::StatelessReply(class)) = outcome {
-            let reply = self
-                .hosts
-                .get(&ipm.dst)
-                .and_then(|h| h.persona.tcp.open_port.get(class).cloned());
+            let reply = self.hosts.get(&ipm.dst).and_then(|h| {
+                let tcp = &h.persona.tcp;
+                // A SYN that ends a half-open connection is answered as on a closed port.
+                let rules = tcp.open_port.get(class);
+                rules.or_else(|| tcp.closed_port.get(class)).cloned()
+            });
             if let Some(ProbeReply::Reply(r)) = reply {
                 self.stateless(now, ReplyClass::OpenPortReset, &r, ipm, seg, opts);
             }
@@ -1527,6 +1723,13 @@ impl Stack {
             timestamp: (tsval, tsecr),
             sack_blocks: SackBlocks::default(),
         };
+        let kept = spec.options_in_timestamp && view.timestamp;
+        let view = SynView {
+            window_scale: view.window_scale.filter(|_| kept),
+            sack_permitted: view.sack_permitted && kept,
+            ecn_setup: view.ecn_setup && kept,
+            ..view
+        };
         let rendered = layout.render(&view, &values);
         let mut flags = TcpFlags::SYN | TcpFlags::ACK;
         if view.ecn_setup {
@@ -1742,6 +1945,15 @@ impl Stack {
         let persona = conn.persona.clone();
         let before = conn.buffered();
         let was_half_open = conn.is_half_open();
+        conn.path_mss = match conn.remote.ip() {
+            IpAddr::V4(peer) => {
+                let learned = host.path_mtus.get(peer, now).map(|l| l.mtu);
+                let mtu = persona.ip.mtu.into_iter().chain(learned).min();
+                // IPv4 and TCP headers without options.
+                mtu.map(|m| m.saturating_sub(40))
+            }
+            IpAddr::V6(_) => None,
+        };
         let mut ctx = Ctx {
             now,
             ts_base: conn.ts_clock.value(now, 0),
@@ -1992,6 +2204,12 @@ impl Stack {
         };
         let persona = h.persona.clone();
         let replied = match m.kind {
+            // "Fragmentation needed and DF set" (RFC 1191 §4).
+            icmp::kind::DEST_UNREACHABLE if m.code == 4 && persona.ip.path_mtu.is_some() => {
+                let reported = u16::from_be_bytes([m.rest[2], m.rest[3]]);
+                self.fragmentation_needed(now, ipm.dst, reported, m.data);
+                false
+            }
             icmp::kind::ECHO_REQUEST if h.surface.icmp_echo => {
                 reply::icmp_echo_reply(h, &mut self.rng, &mut self.out, now, ipm.src, &m, ipm.req())
             }
@@ -2042,6 +2260,68 @@ impl Stack {
         }));
     }
 
+    /// An IPv4 router could not forward a packet of `local` that it quotes.
+    fn fragmentation_needed(&mut self, now: Duration, local: IpAddr, reported: u16, quoted: &[u8]) {
+        // The quote need not hold the whole packet: the header and 8 bytes (RFC 792).
+        let Some(&[first, _, _, _, _, _, frag_hi, frag_lo, _, protocol]) = quoted.get(..10) else {
+            return;
+        };
+        let header = usize::from(first & 0x0f) * 4;
+        let address = |at: usize| {
+            let four = quoted.get(at..)?.first_chunk::<4>()?;
+            Some(Ipv4Addr::from(*four))
+        };
+        let (Some(src), Some(dst), Some(l4)) = (address(12), address(16), quoted.get(header..))
+        else {
+            return;
+        };
+        let later_fragment = u16::from_be_bytes([frag_hi, frag_lo]) & 0x1fff != 0;
+        if first >> 4 != 4 || header < 20 || IpAddr::V4(src) != local || later_fragment {
+            return;
+        }
+        let Some(&[b0, b1, b2, b3, b4, b5, b6, b7]) = l4.first_chunk::<8>() else {
+            return;
+        };
+        let Some(h) = self.hosts.get_mut(&local) else {
+            return;
+        };
+        let Some(spec) = h.persona.ip.path_mtu else {
+            return;
+        };
+        let mut resend = None;
+        match protocol {
+            ipv4::proto::ICMP if b0 == icmp::kind::ECHO_REPLY => {}
+            ipv4::proto::UDP => {
+                let port = u16::from_be_bytes([b0, b1]);
+                let open = h.surface.udp.state(port) == PortState::Open;
+                if !spec.udp_any_port && !open {
+                    return;
+                }
+            }
+            ipv4::proto::TCP => {
+                let from = SocketAddr::new(local, u16::from_be_bytes([b0, b1]));
+                let to = SocketAddr::new(IpAddr::V4(dst), u16::from_be_bytes([b2, b3]));
+                let seq = u32::from_be_bytes([b4, b5, b6, b7]);
+                // Only about data that is on its way (RFC 5927 §7.2).
+                let Some(&id) = self.by_tuple.get(&(from, to)) else {
+                    return;
+                };
+                if !self.conns.get(&id).is_some_and(|c| c.in_flight(seq)) {
+                    return;
+                }
+                resend = Some(id);
+            }
+            _ => return,
+        }
+        let link = h.persona.ip.mtu.unwrap_or(u16::MAX);
+        let lowered = h
+            .path_mtus
+            .learn(dst, reported, link, &spec, now, self.ext.max_path_mtus);
+        if let (Some(_), Some(id)) = (lowered, resend) {
+            self.with_conn(id, now, |c, ctx| c.resend_for_path(ctx));
+        }
+    }
+
     /// ICMPv6 addressed to a served host (`dst_raw` is the packet's own destination, which is
     /// the solicited-node group for a multicast neighbour solicitation).
     fn on_icmp6(
@@ -2074,6 +2354,11 @@ impl Stack {
             return;
         };
         let replied = match m.kind {
+            // The code is ignored on receipt (RFC 4443 §3.2).
+            icmp6::kind::PACKET_TOO_BIG if v6.path_mtu_discovery => {
+                self.packet_too_big(now, ipm.dst, u32::from_be_bytes(m.rest), m.data);
+                false
+            }
             icmp6::kind::ECHO_REQUEST if h.surface.icmp_echo && !dst_raw.is_multicast() => {
                 reply::icmp6_echo_reply(
                     h,

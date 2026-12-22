@@ -155,6 +155,33 @@ pub struct Ipv4Out {
 ///
 /// Payloads that would not fit the 16-bit length field are truncated.
 pub fn build(out: &Ipv4Out, payload: &[u8]) -> Vec<u8> {
+    let flags: u16 = if out.df { u16::from(FLAG_DF) << 13 } else { 0 };
+    build_raw(out, flags, payload)
+}
+
+/// The fragments of the datagram [`build`] would make, none longer than `mtu` (at least 28),
+/// in order, cut as RFC 791 §3.2 does: what is left goes out whole once it fits. They carry
+/// the identification of `out` and never its don't-fragment bit.
+pub(crate) fn fragments(out: &Ipv4Out, payload: &[u8], mtu: u16) -> Vec<Vec<u8>> {
+    let max_payload = usize::from(u16::MAX) - MIN_HEADER_LEN;
+    let payload = payload.get(..payload.len().min(max_payload)).unwrap_or(&[]);
+    // Every fragment but the last carries a multiple of 8 bytes.
+    let last = usize::from(mtu).saturating_sub(MIN_HEADER_LEN).max(8);
+    let room = last & !7;
+    let mut pieces = Vec::with_capacity(payload.len() / room + 1);
+    let mut rest = payload;
+    let mut offset = 0u16;
+    while rest.len() > last {
+        let (piece, after) = rest.split_at(room);
+        pieces.push(build_raw(out, u16::from(FLAG_MF) << 13 | offset, piece));
+        offset = offset.saturating_add(u16::try_from(room / 8).unwrap_or(u16::MAX));
+        rest = after;
+    }
+    pieces.push(build_raw(out, offset, rest));
+    pieces
+}
+
+fn build_raw(out: &Ipv4Out, flags_fragment: u16, payload: &[u8]) -> Vec<u8> {
     let max_payload = usize::from(u16::MAX) - MIN_HEADER_LEN;
     let payload = payload.get(..payload.len().min(max_payload)).unwrap_or(&[]);
     let total = MIN_HEADER_LEN + payload.len();
@@ -163,8 +190,7 @@ pub fn build(out: &Ipv4Out, payload: &[u8]) -> Vec<u8> {
     pkt.push(out.tos);
     pkt.extend_from_slice(&u16::try_from(total).unwrap_or(u16::MAX).to_be_bytes());
     pkt.extend_from_slice(&out.id.to_be_bytes());
-    let flags: u16 = if out.df { u16::from(FLAG_DF) << 13 } else { 0 };
-    pkt.extend_from_slice(&flags.to_be_bytes());
+    pkt.extend_from_slice(&flags_fragment.to_be_bytes());
     pkt.push(out.ttl);
     pkt.push(out.protocol);
     pkt.extend_from_slice(&[0, 0]);
@@ -199,6 +225,56 @@ mod tests {
         assert!(!p.header.is_fragment());
         assert_eq!(p.payload, b"hello");
         assert_eq!(p.header.total_length, 25);
+    }
+
+    #[test]
+    fn fragments_cover_the_payload_in_multiples_of_eight() {
+        let out = Ipv4Out {
+            tos: 0,
+            id: 7,
+            df: true,
+            ttl: 64,
+            protocol: proto::UDP,
+            src: Ipv4Addr::new(192, 0, 2, 1),
+            dst: Ipv4Addr::new(198, 51, 100, 2),
+        };
+        let payload: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        for mtu in [28u16, 68, 576, 1000, 1500, 2019, 2020] {
+            let pieces = fragments(&out, &payload, mtu);
+            let mut whole = Vec::new();
+            for (i, piece) in pieces.iter().enumerate() {
+                assert!(piece.len() <= usize::from(mtu.max(28)), "mtu {mtu}");
+                let p = parse(piece).expect("parse");
+                assert!(p.checksum_ok() && !p.header.df() && p.header.id == 7);
+                assert_eq!(usize::from(p.header.frag_offset) * 8, whole.len());
+                assert_eq!(p.header.flags & 1 != 0, i + 1 < pieces.len(), "mtu {mtu}");
+                whole.extend_from_slice(p.payload);
+            }
+            assert_eq!(whole, payload, "mtu {mtu}");
+        }
+        // Linux 7.2 was seen to do the same: the last fragment fills the MTU.
+        for (mtu, len, sizes) in [
+            (552u16, 532usize, &[532usize][..]),
+            (552, 533, &[528, 5]),
+            (552, 1060, &[528, 532]),
+            (552, 1061, &[528, 528, 5]),
+            (1003, 983, &[983]),
+            (1003, 1959, &[976, 983]),
+            (1003, 1960, &[976, 976, 8]),
+            (1500, 1480, &[1480]),
+            (1500, 2960, &[1480, 1480]),
+        ] {
+            let got: Vec<usize> = fragments(&out, &payload.repeat(2)[..len], mtu)
+                .iter()
+                .map(|p| p.len() - 20)
+                .collect();
+            assert_eq!(got, sizes, "mtu {mtu}, {len} bytes");
+        }
+        // The longest datagram there is.
+        let pieces = fragments(&out, &vec![7; 70_000], 68);
+        let last = parse(pieces.last().expect("some")).expect("parse");
+        let end = usize::from(last.header.frag_offset) * 8 + last.payload.len();
+        assert_eq!((end, last.header.flags & 1), (65_515, 0));
     }
 
     #[test]

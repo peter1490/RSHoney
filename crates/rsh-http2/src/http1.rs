@@ -50,7 +50,12 @@ pub fn sniff(buf: &[u8]) -> Sniff {
 
 /// Index just past the end of the head (`\r\n\r\n` or a bare `\n\n`), if present.
 pub fn head_end(buf: &[u8]) -> Option<usize> {
-    let mut i = 0;
+    head_end_from(buf, 0)
+}
+
+/// [`head_end`] when no head is known to end in an empty line that starts before `from`.
+pub(crate) fn head_end_from(buf: &[u8], from: usize) -> Option<usize> {
+    let mut i = from;
     while let Some(&b) = buf.get(i) {
         if b == b'\n' {
             if buf.get(i + 1) == Some(&b'\n') {

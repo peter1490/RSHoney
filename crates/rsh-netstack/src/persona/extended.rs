@@ -13,7 +13,7 @@ use super::{EchoSpec, HexBytes, OptionLayout, RateLimit, ReplyClass, TosRule};
 
 /// Which bytes win where two fragments (IP) or two segments (TCP) cover the same range.
 ///
-/// Written `first`, `last`, `discard` or `{rules: {…}}`.
+/// Written `first`, `last`, `discard`, `discard_partial` or `{rules: {…}}`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OverlapPolicy {
@@ -25,6 +25,11 @@ pub enum OverlapPolicy {
     /// An overlapping arrival is discarded (IP: the whole datagram is dropped; TCP: the new
     /// segment is dropped).
     Discard,
+    /// An arrival lying entirely within one run of bytes held is ignored; any other overlap
+    /// is treated as under [`OverlapPolicy::Discard`]. A run grows only by appending at the
+    /// highest offset held, so pieces that arrived out of order stay separate runs. This is
+    /// the IP reassembly of Linux, verified by the `linux_stack` test.
+    DiscardPartial,
     /// Decided per overlap from where the new piece starts and ends relative to the piece it
     /// overlaps (as that piece originally arrived).
     Rules(OverlapRules),
@@ -56,10 +61,13 @@ pub enum OverlapWinner {
 
 impl OverlapPolicy {
     /// Winner of an overlap between a new piece `[new.0, new.1)` and an old piece that arrived
-    /// as `[old.0, old.1)`. `Discard` reports `Old` (callers handle it before asking).
+    /// as `[old.0, old.1)`. The discarding policies report `Old` (callers handle them before
+    /// asking).
     pub fn winner(&self, new: (u64, u64), old: (u64, u64)) -> OverlapWinner {
         match self {
-            OverlapPolicy::First | OverlapPolicy::Discard => OverlapWinner::Old,
+            OverlapPolicy::First | OverlapPolicy::Discard | OverlapPolicy::DiscardPartial => {
+                OverlapWinner::Old
+            }
             OverlapPolicy::Last => OverlapWinner::New,
             OverlapPolicy::Rules(r) => {
                 if new.0 < old.0 {
@@ -82,6 +90,11 @@ impl OverlapPolicy {
     pub(crate) fn origin_free(&self) -> bool {
         matches!(self, OverlapPolicy::First | OverlapPolicy::Last)
     }
+
+    /// True when some overlapping arrivals are thrown away instead of trimmed.
+    pub(crate) fn discards(&self) -> bool {
+        matches!(self, OverlapPolicy::Discard | OverlapPolicy::DiscardPartial)
+    }
 }
 
 /// Reassembly of fragmented datagrams (IPv4 `ip.fragments`, IPv6 `ipv6.fragments`).
@@ -99,6 +112,23 @@ pub struct FragmentSpec {
     /// (0 accepts any length).
     #[serde(default)]
     pub min_fragment_payload: u16,
+}
+
+/// Learning the path MTU to a peer from ICMP "fragmentation needed" (IPv4, RFC 1191). Later
+/// datagrams to that peer are kept within it: TCP sends smaller segments, the rest leaves as
+/// fragments. A report is believed when the packet it quotes can be one the host sent: an
+/// echo reply, a UDP datagram, or a TCP segment in flight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PathMtuSpec {
+    /// A report below this (at least 68) is taken as this.
+    pub min_mtu: u16,
+    /// How long a report is remembered, in milliseconds.
+    pub lifetime_ms: u32,
+    /// After a report below `min_mtu`, packets to that peer lose the don't-fragment bit.
+    pub clear_df_below_min: bool,
+    /// Believe a quoted UDP datagram whatever its source port; otherwise only an open one.
+    pub udp_any_port: bool,
 }
 
 /// Treatment of data carried by a SYN to an open port.
@@ -124,6 +154,53 @@ pub enum CookieWhen {
     Overflow,
     /// For every SYN to an open port.
     Always,
+}
+
+/// New data on a connection whose application has closed it and whose peer has not sent its
+/// FIN.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DataAfterClose {
+    /// Acknowledged; nothing reads it.
+    #[default]
+    Ack,
+    /// The connection is reset (RFC 1122 §4.2.2.13): the reply is the `open_port.ack` one.
+    Reset,
+}
+
+/// Lowest acknowledgment number a synchronised connection accepts. A segment below it is
+/// dropped and answered with a challenge ACK.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OldAckLimit {
+    /// No limit: an old acknowledgment is ignored and the data of its segment taken.
+    #[default]
+    None,
+    /// The largest window the peer has offered below the oldest unacknowledged byte
+    /// (RFC 5961 §5.2).
+    MaxWindow,
+    /// As `max_window`, the window also no larger than what the peer has acknowledged so far.
+    MaxWindowAcked,
+}
+
+/// Replies of a half-open connection. Everything off is the engine's long-standing behaviour.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HalfOpenSpec {
+    /// A segment with a good acknowledgment number or none that is outside the window (an
+    /// old SYN+ACK, say) or fails PAWS is answered with an ACK (off: a reset when it carries
+    /// an acknowledgment, silence otherwise).
+    #[serde(default)]
+    pub ack_unacceptable: bool,
+    /// A SYN inside the window ends the half-open connection with a reset answering the
+    /// segment (`open_port.ack` when it carries an acknowledgment, else `closed_port.syn`).
+    /// Off: as on a synchronised connection, `challenge_ack` deciding.
+    #[serde(default)]
+    pub reset_on_syn: bool,
+    /// With `challenge_ack`, an RST inside the window that is not exact is answered with a
+    /// challenge ACK (off: silence).
+    #[serde(default)]
+    pub challenge_rst: bool,
 }
 
 /// Stateless SYN-ACKs whose initial sequence number encodes the handshake (SYN cookies).
@@ -276,6 +353,31 @@ pub struct Ipv6Behaviour {
     /// Fragment reassembly; fragments are dropped (with an anomaly) when absent.
     #[serde(default)]
     pub fragments: Option<FragmentSpec>,
+    /// Lower a connection's send MSS on a Packet Too Big quoting data it has in flight, and
+    /// resend (RFC 8201). Ignored when false (the default).
+    #[serde(default)]
+    pub path_mtu_discovery: bool,
+    /// Processing of Hop-by-Hop and Destination Options; their contents are not looked at
+    /// when absent.
+    #[serde(default)]
+    pub options: Option<Ipv6OptionSpec>,
+    /// Answer a fragment that can never be reassembled with a parameter problem, code 0
+    /// (RFC 8200 §4.5): a length that is no multiple of 8 on a fragment with more to follow,
+    /// or data past byte 65,535. Ignored silently when false (the default).
+    #[serde(default)]
+    pub fragment_errors: bool,
+}
+
+/// Which IPv6 options the host knows. Any other one is treated as the two high bits of its
+/// type ask (RFC 8200 §4.2): skipped, discarded silently, or discarded with a parameter
+/// problem. A Hop-by-Hop header that is not first is answered like an unknown next header.
+/// Router advertisements and redirects are never acted on.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ipv6OptionSpec {
+    /// Option types accepted besides Pad1 and PadN.
+    #[serde(default)]
+    pub recognised: Vec<u8>,
 }
 
 pub(crate) fn check_fragments(f: &FragmentSpec) -> Result<(), String> {
