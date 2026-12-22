@@ -495,6 +495,23 @@ pub(crate) async fn clickhouse(
     Some((ch, store))
 }
 
+/// Runs `query` on the server of [`clickhouse`]; its output.
+pub(crate) fn clickhouse_query(ch: &Container, query: &str) -> String {
+    ch.exec(&[
+        "clickhouse-client",
+        "--user",
+        "rsh",
+        "--password",
+        PASSWORD,
+        "--multiquery",
+        "--query",
+        query,
+    ])
+    .unwrap_or_else(|| panic!("{query}: refused"))
+    .trim()
+    .to_owned()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clickhouse_session_search() {
     let _one = stack_lock().lock().await;

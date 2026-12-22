@@ -1474,6 +1474,22 @@
             },
             "type": "array"
           },
+          "sessions_cut": {
+            "description": "Set when `sessions` lists only some of the alert's sessions.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sessions_total": {
+            "description": "How many sessions the alert has, at least, when `sessions` lists only some of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "severity": {
             "$ref": "#/components/schemas/Severity",
             "description": "Severity (docs/05 §6)."
@@ -1807,6 +1823,33 @@
         ],
         "type": "object"
       },
+      "AlertSessionCoverage": {
+        "description": "How much of an alert's sessions a case keeps as evidence, said when the alert lists only\nsome of them.",
+        "properties": {
+          "complete": {
+            "description": "Whether every session of the alert is among them. When not, the alert's grouping does\nnot say which events are its own: attach the missing sessions as items.",
+            "type": "boolean"
+          },
+          "sessions_kept": {
+            "description": "Sessions kept as evidence of the case.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sessions_total": {
+            "description": "Sessions the alert has, at least.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "sessions_total",
+          "sessions_kept",
+          "complete"
+        ],
+        "type": "object"
+      },
       "AlertStatus": {
         "description": "Triage state of an alert.\n\n* `open`: New.\n* `acknowledged`: Someone is on it.\n* `closed`: Done.",
         "enum": [
@@ -1924,6 +1967,17 @@
             "description": "Entity tag.",
             "type": "string"
           },
+          "evidence_sessions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlertSessionCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "In the answer of `linkAlertToCase` for an alert that lists only some of its sessions: what\nthe case keeps of them."
+          },
           "exposure_correlation": {
             "description": "Exposure correlation (W1): the organisation's own assets affected by what the alert is\nabout (products, versions, owners), as the pipeline computed it; open shape, bounded by\nthe writer. Read-only."
           },
@@ -1955,6 +2009,22 @@
               "$ref": "#/components/schemas/SessionId"
             },
             "type": "array"
+          },
+          "sessions_cut": {
+            "description": "Set when `sessions` lists only some of the alert's sessions.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "sessions_total": {
+            "description": "How many sessions the alert has, at least, when `sessions` lists only some of them.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "severity": {
             "$ref": "#/components/schemas/Severity",
@@ -6507,6 +6577,15 @@
               "null"
             ]
           },
+          "sessions_total": {
+            "description": "For an alert that lists only some of its sessions: how many it has, at least.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "text": {
             "description": "Note text, or a comment on the reference.",
             "type": [
@@ -6539,6 +6618,17 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "evidence_sessions": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AlertSessionCoverage"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For an alert that lists only some of its sessions: what the case keeps of them."
           },
           "item": {
             "$ref": "#/components/schemas/CaseItem",
@@ -24330,7 +24420,7 @@
         "description": "One expiry pass.",
         "properties": {
           "counted_only": {
-            "description": "Nothing was deleted: the counts are what would be. The first pass of a deployment only\ncounts, and deletion starts at the next scheduled one.",
+            "description": "Nothing was deleted: the counts are what would be. The first pass of a deployment, and\nthe first one after a period got shorter, only count; deletion starts one interval\nlater.",
             "type": "boolean"
           },
           "counts": {
@@ -24504,7 +24594,7 @@
             "description": "Approval of the last change, when it took two people."
           },
           "enforced": {
-            "description": "Whether this server applies them to the stores. When it does not, the stores keep what\ntheir own configuration says, and changes answer `not_configured`.",
+            "description": "Whether these settings are being carried out: no store has a rule that deletes by\nitself, the rules that move data and clear leftovers read back as these settings, and\nthe last expiry pass deleted under them (it did not only count), recently, with nothing\nleft over and no problem. Also `false` on a server that does not apply retention, where\nchanges answer `not_configured`.",
             "type": "boolean"
           },
           "etag": {

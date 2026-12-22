@@ -1728,6 +1728,12 @@ impl OpenStores {
                 "s3:{kind}: {}",
                 if created { "created" } else { "present" }
             ));
+            // The rule an older version set to expire captures goes: the passes do that.
+            if *kind == ObjectKind::Capture {
+                b.remove_delete_rules(&self.config.retention)
+                    .await
+                    .map_err(store)?;
+            }
         }
         Ok(done)
     }

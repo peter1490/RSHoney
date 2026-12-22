@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rsh_base::{BoxFuture, Env};
 use rsh_core::Timestamp;
 use rsh_core::event::{ColumnType, FlatRow, FlatValue};
@@ -18,6 +18,7 @@ use rsh_core::event::{ColumnType, FlatRow, FlatValue};
 use crate::config::QueryLimits;
 use crate::error::{StoreError, StoreResult};
 use crate::events::columns::{ColumnRef, INSERTED_AT_COLUMN, KEY_COLUMN};
+use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
 use crate::events::query::{
     self, AggregateQuery, AggregateResult, ExportQuery, HistogramBucket, Order, RAggregation,
     RFilter, SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
@@ -28,7 +29,7 @@ use crate::events::rollup::{
     validate_rollup,
 };
 use crate::events::{
-    DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, RetentionDrift,
+    DeleteRequest, EventBatch, EventStore, EventStream, Filter, InsertReport, RetentionDrift,
     require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
@@ -57,14 +58,38 @@ struct Inner {
     rollups: HashMap<Rollup, RollupTable>,
 }
 
+/// The references deletes read.
+#[derive(Default)]
+struct Refs {
+    /// The set of each scope.
+    sets: HashMap<String, References>,
+    /// What was protected, each with its place in the order of protections.
+    protected: Vec<(u64, References)>,
+    /// The last place given.
+    order: u64,
+}
+
+/// Deletes that were sent and have not run.
+#[derive(Default)]
+struct Sent {
+    /// While set, a delete that is sent waits, as one behind a busy merge does.
+    stalled: bool,
+    waiting: Vec<(DeleteRequest, Spare, Timestamp)>,
+}
+
 /// The in-memory events store.
 pub struct MemoryEventStore {
     env: Arc<dyn Env>,
     limits: QueryLimits,
     max_rows: usize,
     inner: RwLock<Inner>,
-    /// The retention rules last applied, and whether they delete event rows.
-    retention: RwLock<Option<(RetentionPolicy, bool)>>,
+    /// The tier moves last applied.
+    moves: RwLock<Option<RetentionPolicy>>,
+    /// Whether the store holds a rule that deletes by itself (set by hand: nothing here
+    /// sets one).
+    delete_rule: RwLock<bool>,
+    references: RwLock<Refs>,
+    sent: Mutex<Sent>,
 }
 
 impl std::fmt::Debug for MemoryEventStore {
@@ -84,8 +109,85 @@ impl MemoryEventStore {
             limits,
             max_rows,
             inner: RwLock::new(Inner::default()),
-            retention: RwLock::new(None),
+            moves: RwLock::new(None),
+            delete_rule: RwLock::new(false),
+            references: RwLock::new(Refs::default()),
+            sent: Mutex::new(Sent::default()),
         }
+    }
+
+    /// Puts or removes a rule that deletes by itself, as somebody setting one by hand would.
+    pub fn set_delete_rule(&self, on: bool) {
+        *self.delete_rule.write() = on;
+    }
+
+    /// While `on`, a delete that is sent stays unfinished; turning it off runs those that
+    /// were not cancelled, with the references of that moment.
+    pub fn stall_deletes(&self, on: bool) {
+        let waiting = {
+            let mut sent = self.sent.lock();
+            sent.stalled = on;
+            if on {
+                Vec::new()
+            } else {
+                std::mem::take(&mut sent.waiting)
+            }
+        };
+        for (req, spare, day) in waiting {
+            // What was accepted when it was sent is accepted now.
+            let _ = self.delete_day(&req, &spare, day);
+        }
+    }
+
+    /// Whether `row` is named by what `spare` reads.
+    fn spared(refs: &Refs, row: &Stored, spare: &Spare) -> bool {
+        let named = |set: &References| {
+            REFERENCE_KINDS.iter().any(|(kind, column)| {
+                let value = if *column == KEY_COLUMN {
+                    Some(row.key.as_str())
+                } else {
+                    match row.row.get(column) {
+                        Some(FlatValue::String(v)) => Some(v.as_str()),
+                        _ => None,
+                    }
+                };
+                value.is_some_and(|v| set.of(kind).is_some_and(|s| s.contains(v)))
+            })
+        };
+        refs.sets.get(&spare.scope.name()).is_some_and(named)
+            || refs
+                .protected
+                .iter()
+                .any(|(order, set)| *order > spare.since.0 && named(set))
+    }
+
+    /// The keys of the rows a delete of `req` sparing `spare` takes.
+    fn due(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<Vec<(Timestamp, String)>> {
+        req.range.validate(u32::MAX / 86_400)?;
+        let filter = query::validate_filter(&req.filter, &self.limits)?;
+        let refs = self.references.read();
+        Ok(self
+            .inner
+            .read()
+            .rows
+            .range(span(&req.range))
+            .filter(|(_, s)| eval(&filter, s) && !Self::spared(&refs, s, spare))
+            .map(|(k, _)| k.clone())
+            .collect())
+    }
+
+    /// Runs the delete of one day.
+    fn delete_day(&self, req: &DeleteRequest, spare: &Spare, day: Timestamp) -> StoreResult<u64> {
+        let doomed: Vec<(Timestamp, String)> = self
+            .due(req, spare)?
+            .into_iter()
+            .filter(|(t, _)| day_of(*t) == day)
+            .collect();
+        let mut inner = self.inner.write();
+        for k in &doomed {
+            inner.rows.remove(k);
+        }
+        Ok(u64::try_from(doomed.len()).unwrap_or(u64::MAX))
     }
 
     /// Number of stored rows.
@@ -275,6 +377,11 @@ fn metric_cmp(a: &MetricValue, b: &MetricValue) -> Ordering {
 /// Keys of rows whose timestamp is in `[from, to)` (keys are never below the empty string).
 fn span(r: &TimeRange) -> std::ops::Range<(Timestamp, String)> {
     (r.from, String::new())..(r.to, String::new())
+}
+
+/// The first instant of the day of `t`.
+fn day_of(t: Timestamp) -> Timestamp {
+    Timestamp::from_unix_seconds(t.unix_seconds().div_euclid(86_400) * 86_400).unwrap_or(t)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -545,43 +652,173 @@ impl EventStore for MemoryEventStore {
     fn apply_retention<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
-        delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
             policy.validate().map_err(StoreError::invalid)?;
-            *self.retention.write() = Some((policy.clone(), delete_events));
+            *self.delete_rule.write() = false;
+            *self.moves.write() = Some(policy.clone());
             Ok(())
         })
-    }
-
-    fn remove_delete_rules<'a>(&'a self, _rollups: bool) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async move {
-            if let Some((_, delete_events)) = self.retention.write().as_mut() {
-                *delete_events = false;
-            }
-            Ok(())
-        })
-    }
-
-    fn resume_expiry<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async { Ok(()) })
     }
 
     fn retention_drift<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
-        delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
         Box::pin(async move {
-            let rules = match &*self.retention.read() {
-                Some((p, d)) if p == policy && *d == delete_events => Vec::new(),
-                Some(_) => vec!["events: the store holds other retention rules".to_owned()],
-                None => vec!["events: no retention rules were applied".to_owned()],
-            };
+            let mut rules = Vec::new();
+            if *self.delete_rule.read() {
+                rules.push("events: the store has a rule that deletes rows by itself".to_owned());
+            }
+            match &*self.moves.read() {
+                Some(p) if p == policy => {}
+                Some(_) => rules.push("events: the store holds other retention rules".to_owned()),
+                None => rules.push("events: no retention rules were applied".to_owned()),
+            }
             Ok(RetentionDrift {
                 rules,
                 pending: Vec::new(),
             })
+        })
+    }
+
+    fn remove_delete_rules<'a>(&'a self, _limit: Duration) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            *self.delete_rule.write() = false;
+            Ok(())
+        })
+    }
+
+    fn reference_mark<'a>(&'a self) -> BoxFuture<'a, StoreResult<RefMark>> {
+        Box::pin(async move { Ok(RefMark(self.references.read().order)) })
+    }
+
+    fn set_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.references
+                .write()
+                .sets
+                .insert(scope.name(), references.clone());
+            Ok(())
+        })
+    }
+
+    fn add_protected<'a>(&'a self, references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            let mut refs = self.references.write();
+            refs.order = refs.order.saturating_add(1);
+            let order = refs.order;
+            refs.protected.push((order, references.clone()));
+            Ok(())
+        })
+    }
+
+    fn drop_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.references.write().sets.remove(&scope.name());
+            Ok(())
+        })
+    }
+
+    fn count_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move { Ok(u64::try_from(self.due(req, spare)?.len()).unwrap_or(u64::MAX)) })
+    }
+
+    fn days_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<Timestamp>>> {
+        Box::pin(async move {
+            let days: BTreeSet<Timestamp> = self
+                .due(req, spare)?
+                .into_iter()
+                .map(|(t, _)| day_of(t))
+                .collect();
+            Ok(days.into_iter().take(max).collect())
+        })
+    }
+
+    fn start_delete<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+        day: Timestamp,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            {
+                let mut sent = self.sent.lock();
+                if sent.stalled {
+                    sent.waiting.push((req.clone(), spare.clone(), day));
+                    return Ok(());
+                }
+            }
+            self.delete_day(req, spare, day).map(drop)
+        })
+    }
+
+    fn delete_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async move {
+            let doomed = self.due(req, spare)?;
+            let mut inner = self.inner.write();
+            for k in &doomed {
+                inner.rows.remove(k);
+            }
+            Ok(u64::try_from(doomed.len()).unwrap_or(u64::MAX))
+        })
+    }
+
+    fn sessions_matching<'a>(
+        &'a self,
+        range: &'a TimeRange,
+        filter: &'a Filter,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<String>, bool)>> {
+        Box::pin(async move {
+            range.validate(u32::MAX / 86_400)?;
+            let filter = query::validate_filter(filter, &self.limits)?;
+            let mut sessions: BTreeSet<String> = self
+                .inner
+                .read()
+                .rows
+                .range(span(range))
+                .filter(|(_, s)| eval(&filter, s))
+                .filter_map(|(_, s)| match s.row.get("rshoney_session_id") {
+                    Some(FlatValue::String(v)) => Some(v.clone()),
+                    _ => None,
+                })
+                .collect();
+            let more = sessions.len() > max;
+            while sessions.len() > max {
+                sessions.pop_last();
+            }
+            Ok((sessions.into_iter().collect(), more))
+        })
+    }
+
+    fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(
+            async move { Ok(u64::try_from(self.sent.lock().waiting.len()).unwrap_or(u64::MAX)) },
+        )
+    }
+
+    fn cancel_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.sent.lock().waiting.clear();
+            Ok(())
         })
     }
 

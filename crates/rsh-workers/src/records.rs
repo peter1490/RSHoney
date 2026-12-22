@@ -568,6 +568,12 @@ pub struct AlertRecord {
     pub actors: Vec<String>,
     /// Reasons, one per line.
     pub reasons: Vec<String>,
+    /// How many sessions the engine knows the alert to have (`sessions` may list fewer).
+    #[serde(default)]
+    pub sessions_total: Option<u64>,
+    /// `sessions` does not hold every session of the alert.
+    #[serde(default)]
+    pub sessions_cut: bool,
     /// Alert identifier (`alr_…`), the same for every record of one alert (opened,
     /// re-notified, updated, closed). `None` for a notice that is not an alert of its own
     /// (rate-cap notice).
@@ -613,6 +619,8 @@ impl AlertRecord {
             sessions: Vec::new(),
             actors: Vec::new(),
             reasons: Vec::new(),
+            sessions_total: None,
+            sessions_cut: false,
             alert_id: None,
             action: AlertAction::default(),
             status: AlertState::default(),

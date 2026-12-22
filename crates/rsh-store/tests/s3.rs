@@ -339,11 +339,7 @@ async fn lifecycle(port: u16) -> R<()> {
         .await
         .map_err(err("read"))?
         .ok_or("no lifecycle configuration")?;
-    for id in [
-        "rsh-abort-multipart",
-        "rsh-staging",
-        "rsh-captures-expirable",
-    ] {
+    for id in ["rsh-abort-multipart", "rsh-staging"] {
         if !xml.contains(id) {
             return Err(format!("rule {id} missing from {xml}"));
         }
@@ -371,7 +367,7 @@ async fn lifecycle(port: u16) -> R<()> {
         .await
         .map_err(err("drift other"))?
         .len()
-        != 4
+        != 3
     {
         return Err("a changed period is not told".into());
     }

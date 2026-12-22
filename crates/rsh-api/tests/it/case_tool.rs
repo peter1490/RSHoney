@@ -17,13 +17,14 @@ use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::connectors::case_tool::CaseTemplate;
 use rsh_api::deploy::DeployConfig;
 use rsh_api::modules::admin::settings::{
-    RetentionCounts, RetentionGuard, RetentionPassView, RetentionSettings, Shield,
+    AlertSessionCoverage, RetentionCounts, RetentionGuard, RetentionPassView, RetentionSettings,
+    Shield,
 };
 use rsh_api::modules::cases::model::{Case, CaseItem, CaseStatus};
 use rsh_api::modules::cases::ports::{CaseToolSync, MemoryCaseTool, RemoteCase};
 use rsh_api::modules::cases::sync::{PollReport, poll, poll_under};
 use rsh_api::store::Repository;
-use rsh_core::{CaseId, Timestamp};
+use rsh_core::{AlertId, CaseId, Timestamp};
 use serde_json::{Value, json};
 
 const TEMPLATE: &str = r#"
@@ -552,6 +553,13 @@ impl RetentionGuard for Guard {
     }
 
     fn last_pass(&self) -> rsh_base::BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn alert_sessions(
+        &self,
+        _: AlertId,
+    ) -> rsh_base::BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>> {
         Box::pin(async { Ok(None) })
     }
 }

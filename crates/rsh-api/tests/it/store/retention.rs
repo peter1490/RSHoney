@@ -5,7 +5,7 @@
 //! tested in `rsh-store`.
 
 use super::common;
-use super::docker::{clickhouse, stack_lock, wait_until};
+use super::docker::{clickhouse, clickhouse_query, stack_lock, wait_until};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,13 +17,13 @@ use rsh_api::ApiConfig;
 use rsh_api::backend::docs::DocRepository;
 use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::backend::objects::Buckets;
-use rsh_api::backend::retention::StoreRetention;
+use rsh_api::backend::retention::{PassRecord, RetentionLimits, StoreRetention};
 use rsh_api::backend::{BackendLimits, StoreBackend};
 use rsh_api::ids::CaseItemId;
 use rsh_api::inventory::StandInPolicy;
 use rsh_api::modules::admin::settings::{
-    CURRENT, RetentionApplier, RetentionCounts, RetentionGuard, RetentionPassView, RetentionRecord,
-    RetentionSettings, Shield,
+    AlertSessionCoverage, CURRENT, RetentionApplier, RetentionCounts, RetentionGuard,
+    RetentionPassView, RetentionRecord, RetentionSettings, Shield,
 };
 use rsh_api::modules::cases::model::{
     Case as ApiCase, CaseItem as ApiItem, CaseItemKind as ApiItemKind,
@@ -31,18 +31,19 @@ use rsh_api::modules::cases::model::{
 use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
 use rsh_base::{Env, SystemEnv, TestEnv};
-use rsh_core::event::{ArtifactDetail, Dataset, Event, File, Hashes, SessionBlock};
+use rsh_core::event::{ArtifactDetail, Dataset, Endpoint, Event, File, Hashes, SessionBlock};
 use rsh_core::ids::{ArtifactId, Id};
 use rsh_core::{AlertId, CaseId, SessionId, Severity, Sha256Digest, Timestamp};
 use rsh_store::RetentionPolicy;
 use rsh_store::config::QueryLimits;
 use rsh_store::events::{DeleteRequest, EventBatch, Filter, MemoryEventStore, TimeRange};
+use rsh_store::jobs::{Buckets as JobBuckets, DayDelete, EventClass, Jobs, alert_key_digest};
 use rsh_store::objects::{MemoryObjects, ObjectKind};
 use rsh_store::state::model::{
     Case, CaseItem, CaseItemKind, CaseStatus, Honeytoken, ObjectRecord, TokenState,
     TokenTrip as TripRow,
 };
-use rsh_store::state::{MemoryStateStore, StateStoreExt};
+use rsh_store::state::{AlertDetails, MemoryStateStore, StateStoreExt};
 use serde_json::{Value, json};
 
 const RET: &str = "/api/v1/admin/retention";
@@ -52,6 +53,36 @@ struct World {
     backend: Arc<StoreBackend>,
     retention: Arc<StoreRetention>,
     h: Harness,
+    /// The doubles behind the backend, where it is made of them.
+    doubles: Option<Doubles>,
+}
+
+#[derive(Clone)]
+struct Doubles {
+    events: Arc<MemoryEventStore>,
+    captures: Arc<MemoryObjects>,
+}
+
+fn doubles(env: &Arc<TestEnv>) -> (Arc<StoreBackend>, Doubles) {
+    let bucket = || Arc::new(MemoryObjects::new(env.clone()));
+    let captures = bucket();
+    let buckets = Buckets {
+        captures: captures.clone(),
+        artifacts: bucket(),
+        samples: bucket(),
+        profiles: bucket(),
+    };
+    let limits = QueryLimits::default();
+    let events = Arc::new(MemoryEventStore::new(env.clone(), limits, 100_000));
+    let backend = Arc::new(StoreBackend::new(
+        Arc::new(MemoryStateStore::new(env.clone())),
+        events.clone(),
+        limits,
+        buckets,
+        env.clone(),
+        BackendLimits::default(),
+    ));
+    (backend, Doubles { events, captures })
 }
 
 async fn world() -> World {
@@ -73,8 +104,10 @@ type Ports = (Option<Arc<dyn RetentionApplier>>, Arc<dyn RetentionGuard>);
 
 async fn world_of(ports: impl FnOnce(Arc<StoreRetention>) -> Ports) -> World {
     let env = Arc::new(TestEnv::new(common::START, 9));
-    let backend = Arc::new(StoreBackend::memory(env.clone()));
-    world_on(env, backend, ports).await
+    let (backend, doubles) = doubles(&env);
+    let mut w = world_on(env, backend, ports).await;
+    w.doubles = Some(doubles);
+    w
 }
 
 async fn world_on(
@@ -98,10 +131,15 @@ async fn world_on(
         backend,
         retention,
         h,
+        doubles: None,
     }
 }
 
 impl World {
+    fn doubles(&self) -> &Doubles {
+        self.doubles.as_ref().expect("a world on the doubles")
+    }
+
     fn ago(&self, days: u64) -> Timestamp {
         Timestamp::now(self.env.as_ref() as &dyn Env)
             .checked_sub(Duration::from_secs(days * 86_400))
@@ -166,10 +204,8 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
 
     w.event(398, "expired").await;
     w.event(10, "kept").await;
-    // A rule that deletes, left by an earlier run.
-    let left = RetentionPolicy::default();
-    let store = w.backend.events();
-    store.apply_retention(&left, true).await.unwrap();
+    // A rule that deletes, left by an earlier run or set by hand.
+    w.doubles().events.set_delete_rule(true);
     let lease = w.lease();
     // The first pass only counts: nothing goes, and no rule that deletes is on the store.
     let record = w.pass(&lease).await.unwrap();
@@ -229,14 +265,14 @@ async fn enforced_only_after_the_stores_hold_the_settings_and_a_pass_ran() {
         events_total_days: 200,
         ..RetentionPolicy::default()
     };
-    w.backend
-        .events()
-        .apply_retention(&other, true)
-        .await
-        .unwrap();
+    w.backend.events().apply_retention(&other).await.unwrap();
+    w.doubles().events.set_delete_rule(true);
     let r = w.h.get(RET, &admin).await;
     assert_eq!(r.json["enforced"], false, "{}", r.text());
+    let why = w.why(&r.json).await;
+    assert!(why.contains("deletes rows by itself"), "{why}");
     w.pass(&lease).await.unwrap();
+    assert!(holds_no_delete_rule(&w).await);
     let r = w.h.get(RET, &admin).await;
     assert_eq!(r.json["enforced"], true, "{}", r.text());
 }
@@ -276,15 +312,8 @@ async fn evidence_of_cases_on_hold_is_not_deleted() {
     let record = w.pass(&lease).await.unwrap();
     assert!(record.held, "{record:?}");
     assert_eq!(record.events_deleted, 1, "{record:?}");
-    // The events store holds no delete rule while the hold lasts.
-    assert!(
-        w.backend
-            .events()
-            .retention_drift(&RetentionPolicy::default(), false)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    // No store deletes by itself.
+    assert!(holds_no_delete_rule(&w).await);
     let r = w.h.get(RET, &admin).await;
     assert_eq!(r.json["enforced"], true, "{}", r.text());
 }
@@ -369,22 +398,25 @@ impl RetentionApplier for Half {
     }
 }
 
-/// Whether the events store keeps the default rules with no rule that deletes events: the
-/// drift of a store that must not delete them is empty.
+/// Whether the events store holds no rule that deletes by itself.
 async fn holds_no_delete_rule(w: &World) -> bool {
-    w.backend
+    let drift = w
+        .backend
         .events()
-        .retention_drift(&RetentionPolicy::default(), false)
+        .retention_drift(&RetentionPolicy::default())
         .await
-        .unwrap()
-        .is_empty()
+        .unwrap();
+    !drift
+        .rules
+        .iter()
+        .any(|d| d.contains("deletes rows by itself"))
 }
 
-/// Whether the events store holds the rules of `policy`.
+/// Whether the events store holds the rules (the tier moves) of `policy`.
 async fn holds_rules(w: &World, policy: &RetentionPolicy) -> bool {
     w.backend
         .events()
-        .retention_drift(policy, true)
+        .retention_drift(policy)
         .await
         .unwrap()
         .is_empty()
@@ -625,6 +657,22 @@ async fn close(w: &World, case: &str) {
 }
 
 /// Requests the release as `ada`, approves it as `bob`; what executing it answered.
+async fn reopen(w: &World, case: &str) {
+    let ana = w.h.token("ana", &["analyst"]);
+    let path = format!("/api/v1/cases/{case}");
+    let etag = w.h.get(&path, &ana).await.etag();
+    let r =
+        w.h.call_with(
+            Method::PATCH,
+            &path,
+            Some(&ana),
+            Some(json!({"status": "investigating"})),
+            &[("if-match", &etag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
 async fn release(w: &World, case: &str) -> common::Resp {
     let ada = w.h.token("ada", &["admin"]);
     let bob = w.h.token("bob", &["admin"]);
@@ -737,6 +785,14 @@ async fn an_alert_of_a_held_case_is_not_moved_to_another_one() {
 
     let r = release(&w, &held).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // Still closed and inside its legal period (by the API's clock, which did not move): one
+    // person cannot take its evidence away either.
+    let r = link(&other).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    assert!(r.text().contains("legal period"), "{}", r.text());
+    w.h.contract().check("linkAlertToCase", &r);
+    // Open and not held: the move is how a wrong link is corrected, and it is audited.
+    reopen(&w, &held).await;
     let r = link(&other).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
@@ -907,6 +963,13 @@ impl RetentionGuard for Stuck {
 
     fn last_pass(&self) -> rsh_base::BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
         self.inner.last_pass()
+    }
+
+    fn alert_sessions(
+        &self,
+        _: AlertId,
+    ) -> rsh_base::BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -1159,15 +1222,10 @@ async fn closing_a_case_dates_its_evidence_and_releases_nothing() {
     assert!(r.json.get("retain_until").is_none(), "{}", r.text());
 }
 
-/// Leaves a delete rule on the events store, as a pass with nothing to keep does.
+/// Sets a delete rule on the events store, as a hand or an older version would.
 async fn arm(w: &World) {
-    let policy = RetentionPolicy::default();
-    w.backend
-        .events()
-        .apply_retention(&policy, true)
-        .await
-        .unwrap();
-    assert!(holds_rules(w, &policy).await);
+    w.doubles().events.set_delete_rule(true);
+    assert!(!holds_no_delete_rule(w).await);
 }
 
 /// What makes data evidence, one call each, as `(name, method, path, body, etag of)`.
@@ -1489,6 +1547,10 @@ async fn clickhouse_takes_no_rule_before_the_answer_and_no_shorter_one_before_th
     let r = shorten("stored").await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(w.events().await, 2);
+    let counted = w.pass(&lease).await.unwrap();
+    assert!(counted.would_delete.is_some(), "{counted:?}");
+    assert_eq!(w.events().await, 2);
+    w.env.advance(EVERY);
     w.pass(&lease).await.unwrap();
     let gone = wait_until(Duration::from_secs(30), || async { w.events().await == 1 }).await;
     assert!(gone, "{} events left", w.events().await);
@@ -1496,12 +1558,100 @@ async fn clickhouse_takes_no_rule_before_the_answer_and_no_shorter_one_before_th
     drop(ch);
 }
 
+/// Findings 1 and 8 on a real ClickHouse: the delete rules of an older version are gone before
+/// anything is counted or deleted, and a delete that is still under way when a hold comes is
+/// stopped before the hold is answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn clickhouse_loses_nothing_held_to_an_old_rule_or_a_delete_under_way() {
+    let _one = stack_lock().lock().await;
+    let now = rsh_base::unix_seconds(&SystemEnv::new());
+    let env = Arc::new(TestEnv::new(now, 34));
+    let Some((ch, store)) = clickhouse(env.clone()).await else {
+        return;
+    };
+    let bucket = || Arc::new(MemoryObjects::new(env.clone()));
+    let buckets = Buckets {
+        captures: bucket(),
+        artifacts: bucket(),
+        samples: bucket(),
+        profiles: bucket(),
+    };
+    let backend = Arc::new(StoreBackend::new(
+        Arc::new(MemoryStateStore::new(env.clone())),
+        store,
+        QueryLimits::default(),
+        buckets,
+        env.clone(),
+        BackendLimits::default(),
+    ));
+    let w = world_on(env, backend, |r| (Some(r.clone()), r)).await;
+    w.retention.set_limits(quick());
+    let sql = |q: &str| clickhouse_query(&ch, q);
+
+    // What an older version left: rules that delete, merges stopped, rows past them.
+    sql("SYSTEM STOP TTL MERGES rsh.events");
+    sql("ALTER TABLE rsh.events MODIFY TTL toDateTime(timestamp) + INTERVAL 30 DAY");
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(400, "evidence", session).await;
+    w.event(400, "expired").await;
+    w.retention.prepare(true).await.unwrap();
+    assert!(holds_no_delete_rule(&w).await);
+    sql("SYSTEM START TTL MERGES rsh.events");
+    sql("OPTIMIZE TABLE rsh.events FINAL");
+    assert_eq!(w.events().await, 2, "a rule acted after start-up");
+    let lease = w.lease();
+    let record = w.pass(&lease).await.unwrap();
+    assert_eq!(record.would_delete.unwrap().events, 2, "{record:?}");
+    w.env.advance(EVERY);
+
+    // The delete of the pass waits in the server while the hold comes.
+    sql("SYSTEM STOP MERGES rsh.events");
+    let pass = w.spawn_pass();
+    w.until_pending().await;
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+    w.hold(&case).await;
+    sql("SYSTEM START MERGES rsh.events");
+    let record = pass.await.unwrap().unwrap();
+    assert!(record.problems.is_empty(), "{record:?}");
+    let gone = wait_until(Duration::from_secs(30), || async { w.events().await == 1 }).await;
+    assert!(gone, "{} events left", w.events().await);
+    assert_eq!(record.events_deleted, 1, "{record:?}");
+
+    // The events store stops answering: a hold is refused and nothing is recorded.
+    w.retention.set_limits(RetentionLimits {
+        protect_within: Duration::from_secs(2),
+        ..quick()
+    });
+    let other = case_with(&w, &[]).await;
+    let docker = |verb: &str| {
+        let done = std::process::Command::new("docker")
+            .args([verb, &ch.name])
+            .status();
+        assert!(done.unwrap().success(), "docker {verb}");
+    };
+    docker("pause");
+    let refused = w.hold_status(&other).await;
+    docker("unpause");
+    assert_eq!(
+        refused.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        refused.text()
+    );
+    let ana = w.h.token("ana", &["analyst"]);
+    let seen = w.h.get(&format!("/api/v1/cases/{other}"), &ana).await;
+    assert!(seen.json.get("legal_hold").is_none(), "{}", seen.text());
+    w.hold(&other).await;
+    drop(w);
+    drop(ch);
+}
+
 impl World {
-    /// The capture of `session`, tagged for expiry, known to the state store.
+    /// The capture of `session`, known to the state store.
     async fn capture(&self, session: SessionId) -> Sha256Digest {
         let captures = self.backend.buckets().captures.clone();
         let stored = captures.put(Bytes::from_static(b"pcap")).await.unwrap();
-        captures.set_expirable(&stored.sha256, true).await.unwrap();
         let record = ObjectRecord {
             id: Id::generate(self.env.as_ref()),
             kind: ObjectKind::Capture,
@@ -1518,13 +1668,10 @@ impl World {
         stored.sha256
     }
 
-    /// Whether the object is tagged for expiry, and whether it is held.
-    async fn marks(&self, sha: &Sha256Digest) -> (bool, bool) {
+    /// Whether the object is held.
+    async fn held(&self, sha: &Sha256Digest) -> bool {
         let captures = self.backend.buckets().captures.clone();
-        (
-            captures.expirable(sha).await.unwrap(),
-            captures.legal_hold(sha).await.unwrap(),
-        )
+        captures.legal_hold(sha).await.unwrap()
     }
 
     /// Holds `case` as `ada`.
@@ -1556,16 +1703,14 @@ async fn the_files_of_an_item_are_protected_before_the_item_is_answered() {
     let sha = w.capture(session).await;
     let case = case_with(&w, &[]).await;
     w.attach(&case, session).await;
-    assert_eq!(w.marks(&sha).await, (false, false));
+    assert!(!w.held(&sha).await);
     // Held: a new item's files are held with it, with no pass in between.
     let other: SessionId = Id::generate(w.env.as_ref());
     w.session_event(0, "more", other).await;
     let held = case_with(&w, &[]).await;
     w.hold(&held).await;
-    let captures = w.backend.buckets().captures.clone();
-    captures.set_expirable(&sha, true).await.unwrap();
     w.attach(&held, session).await;
-    assert_eq!(w.marks(&sha).await, (false, true));
+    assert!(w.held(&sha).await);
 }
 
 /// Releases the stored objects, then edits the case, so that the release cannot be stored.
@@ -1610,6 +1755,13 @@ impl RetentionGuard for Raced {
     fn last_pass(&self) -> rsh_base::BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
         self.inner.last_pass()
     }
+
+    fn alert_sessions(
+        &self,
+        _: AlertId,
+    ) -> rsh_base::BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 #[tokio::test]
@@ -1633,14 +1785,14 @@ async fn a_release_that_is_not_recorded_puts_the_object_holds_back() {
     let case = case_with(&w, &[]).await;
     w.attach(&case, session).await;
     w.hold(&case).await;
-    assert_eq!(w.marks(&sha).await, (false, true));
+    assert!(w.held(&sha).await);
 
     let r = release(&w, &case).await;
     assert!(!r.status.is_success(), "{}", r.text());
     let ana = w.h.token("ana", &["analyst"]);
     let r = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
     assert!(r.json.get("legal_hold").is_some(), "{}", r.text());
-    assert_eq!(w.marks(&sha).await, (false, true));
+    assert!(w.held(&sha).await);
 }
 
 #[tokio::test]
@@ -1740,6 +1892,7 @@ async fn a_trip_attached_before_trips_had_evidence_rows_is_evidence_at_the_next_
         text: None,
         added_by: "user:ana".to_owned(),
         added_at: w.ago(1),
+        sessions_total: None,
     });
     plain.update(&case, found.revision, doc).await.unwrap();
 
@@ -1748,4 +1901,640 @@ async fn a_trip_attached_before_trips_had_evidence_rows_is_evidence_at_the_next_
     let record = w.pass(&lease).await.unwrap();
     assert!(record.held, "{record:?}");
     assert_eq!(w.events().await, 1, "{record:?}");
+}
+
+// Deletes in small steps, protections that wait for the step under way.
+
+const MS: Duration = Duration::from_millis(1);
+
+/// Short times, so that a test need not wait for the real ones.
+fn quick() -> RetentionLimits {
+    RetentionLimits {
+        settle: 20 * MS,
+        yield_after: 100 * MS,
+        ..RetentionLimits::default()
+    }
+}
+
+impl World {
+    /// The jobs a pass uses, to act as a process that stopped part way.
+    fn jobs<'a>(&'a self, policy: &'a RetentionPolicy) -> Jobs<'a> {
+        Jobs {
+            events: self.backend.events().as_ref(),
+            state: self.backend.shared().state().as_ref(),
+            objects: JobBuckets::new(),
+            policy,
+            actor: "test",
+        }
+    }
+
+    /// Another replica over the same stores.
+    async fn replica(&self) -> World {
+        let mut other = world_on(self.env.clone(), self.backend.clone(), |r| {
+            (Some(r.clone()), r)
+        })
+        .await;
+        other.doubles.clone_from(&self.doubles);
+        other
+    }
+
+    /// While `on`, a delete that is sent stays unfinished.
+    fn stall(&self, on: bool) {
+        self.doubles().events.stall_deletes(on);
+    }
+
+    async fn pending(&self) -> u64 {
+        self.backend.events().pending_deletes().await.unwrap()
+    }
+
+    async fn until_pending(&self) {
+        let sent = wait_until(Duration::from_secs(20), || async {
+            self.pending().await > 0
+        })
+        .await;
+        assert!(sent, "no delete was sent");
+    }
+
+    /// The day's delete of the events past every period, read from the cases now and not sent.
+    async fn planned(&self, policy: &RetentionPolicy) -> DayDelete {
+        let jobs = self.jobs(policy);
+        let days = jobs.expired_days(EventClass::Everything).await.unwrap();
+        jobs.plan_expired_day(EventClass::Everything, days[0])
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    /// Runs a pass in a task.
+    fn spawn_pass(&self) -> tokio::task::JoinHandle<Option<PassRecord>> {
+        let lease = self.lease();
+        let settings = self
+            .h
+            .app
+            .port::<dyn Repository<RetentionRecord>>()
+            .unwrap();
+        let retention = self.retention.clone();
+        tokio::spawn(async move { retention.pass(settings.as_ref(), &lease).await.unwrap() })
+    }
+
+    async fn hold_status(&self, case: &str) -> common::Resp {
+        let ada = self.h.token("ada", &["admin"]);
+        let path = format!("/api/v1/cases/{case}/legal-hold");
+        self.h
+            .post(&path, &ada, json!({"reason": "police complaint"}))
+            .await
+    }
+}
+
+/// Finding 1: a delete left under way is stopped before the protection is answered, and one that
+/// arrives afterwards, read from the cases before, spares what was protected.
+#[tokio::test]
+async fn a_delete_left_under_way_or_sent_late_takes_no_held_event() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    w.event(398, "expired").await;
+    let policy = RetentionPolicy::default();
+    let planned = w.planned(&policy).await;
+    assert_eq!(planned.taken, 2);
+    // Sent by a process that then died, or a client that gave up: it waits.
+    w.stall(true);
+    w.jobs(&policy).send_day_delete(&planned).await.unwrap();
+    assert_eq!(w.pending().await, 1);
+
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+    assert_eq!(
+        w.pending().await,
+        0,
+        "the protection left a delete under way"
+    );
+    w.hold(&case).await;
+    w.stall(false);
+    assert_eq!(w.events().await, 2);
+
+    // Sent only now, by a process that was suspended with what it had read before.
+    w.jobs(&policy).send_day_delete(&planned).await.unwrap();
+    assert_eq!(w.events().await, 1, "the evidence went");
+    assert_eq!(w.jobs(&policy).gone_of(&planned).await.unwrap(), 1);
+}
+
+/// Finding 3: the lease of the rules ran out under a step; the other replica protects, stops the
+/// delete that is still under way, and nothing held is lost.
+#[tokio::test]
+async fn a_protection_on_another_replica_after_a_lapsed_lock_keeps_the_evidence() {
+    let a = world().await;
+    a.retention.set_limits(RetentionLimits {
+        yield_after: Duration::from_secs(600),
+        ..RetentionLimits::default()
+    });
+    let session: SessionId = Id::generate(a.env.as_ref());
+    a.session_event(398, "evidence", session).await;
+    a.event(398, "expired").await;
+    let lease = a.lease();
+    a.counted(&lease).await;
+    a.stall(true);
+    let pass = a.spawn_pass();
+    a.until_pending().await;
+    let b = a.replica().await;
+    b.retention.set_limits(quick());
+    a.env
+        .advance(RetentionLimits::default().lease + Duration::from_secs(1));
+
+    let alert = b.alert(session).await;
+    let case = case_with(&b, &[("alert", &alert)]).await;
+    b.hold(&case).await;
+    a.stall(false);
+    let record = pass.await.unwrap().unwrap();
+    assert_eq!(a.events().await, 2, "{record:?}");
+    assert_eq!(record.events_deleted, 0, "{record:?}");
+    // The next pass deletes what is not evidence (once the task's pass lease has run out).
+    a.env.advance(Duration::from_secs(901));
+    a.pass(&lease).await.unwrap();
+    assert_eq!(a.events().await, 1);
+}
+
+#[tokio::test]
+async fn a_protection_stops_the_step_under_way_and_the_pass_finishes_it_after() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    w.event(398, "expired").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.stall(true);
+    let pass = w.spawn_pass();
+    w.until_pending().await;
+
+    // Answered while the pass runs, with no delete left that could take its evidence.
+    let alert = w.alert(session).await;
+    case_with(&w, &[("alert", &alert)]).await;
+    w.stall(false);
+    let record = pass.await.unwrap().unwrap();
+    assert!(record.problems.is_empty(), "{record:?}");
+    assert_eq!(record.events_deleted, 1, "{record:?}");
+    assert_eq!(w.events().await, 1);
+    assert_eq!(w.pending().await, 0);
+}
+
+#[tokio::test]
+async fn a_step_that_does_not_finish_is_stopped_and_confirmed_gone() {
+    let w = world().await;
+    w.retention.set_limits(RetentionLimits {
+        step: 100 * MS,
+        ..quick()
+    });
+    w.event(398, "expired").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.stall(true);
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.more, "{record:?}");
+    assert!(
+        record.problems.iter().any(|p| p.contains("did not finish")),
+        "{record:?}"
+    );
+    assert_eq!((record.events_deleted, w.pending().await), (0, 0));
+    // Stopped for good: nothing runs when the store gets to it.
+    w.stall(false);
+    assert_eq!(w.events().await, 1);
+    let case = case_with(&w, &[]).await;
+    w.hold(&case).await;
+}
+
+/// Finding 10: the lease of a process that died holding the rules blocks for about a minute.
+#[tokio::test]
+async fn a_lock_left_by_a_dead_process_is_not_held_for_ten_minutes() {
+    let w = world().await;
+    w.retention.set_limits(RetentionLimits {
+        protect_within: 200 * MS,
+        ..quick()
+    });
+    let leases = w.h.app.port::<dyn Repository<LeaseRecord>>().unwrap();
+    let dead = Lease::new(leases, "retention_rules", w.env.as_ref());
+    let now = Timestamp::now(w.env.as_ref() as &dyn Env);
+    assert!(
+        dead.hold(now, RetentionLimits::default().lease)
+            .await
+            .unwrap()
+    );
+    let case = case_with(&w, &[]).await;
+    let r = w.hold_status(&case).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    let ana = w.h.token("ana", &["analyst"]);
+    let got = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
+    assert!(got.json.get("legal_hold").is_none(), "{}", got.text());
+
+    w.env.advance(Duration::from_secs(61));
+    let r = w.hold_status(&case).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+/// Finding 4: a longer period never takes anything, a delete under way by the shorter one
+/// included.
+#[tokio::test]
+async fn a_longer_period_stops_what_a_shorter_one_was_deleting() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    let admin = w.h.token("ada", &["admin"]);
+    w.event(398, "old").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    let planned = w.planned(&RetentionPolicy::default()).await;
+    w.stall(true);
+    w.jobs(&RetentionPolicy::default())
+        .send_day_delete(&planned)
+        .await
+        .unwrap();
+
+    let r = put(&w, &admin, |s| s["events_total_days"] = json!(500)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(w.pending().await, 0);
+    w.stall(false);
+    let record = w.pass(&lease).await.unwrap();
+    assert_eq!(record.events_deleted, 0, "{record:?}");
+    assert_eq!(w.events().await, 1);
+}
+
+/// Finding 5: a shorter period is counted and shown before anything goes by it, whether it was
+/// set here or by the configuration.
+#[tokio::test]
+async fn a_shorter_period_is_counted_first_every_time() {
+    let w = world().await;
+    let admin = w.h.token("ada", &["admin"]);
+    let r = put(&w, &admin, |s| s["events_total_days"] = json!(800)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.event(500, "five-hundred").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 1);
+
+    let r = put(&w, &admin, |s| s["events_total_days"] = json!(395)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    for _ in 0..2 {
+        let record = w.pass(&lease).await.unwrap();
+        assert_eq!(record.would_delete.unwrap().events, 1, "{record:?}");
+        assert_eq!((record.events_deleted, w.events().await), (0, 1));
+        let r = w.h.get(RET, &admin).await;
+        assert_eq!(r.json["last_pass"]["counted_only"], true, "{}", r.text());
+        assert_eq!(r.json["last_pass"]["counts"]["events"], 1, "{}", r.text());
+        assert_eq!(r.json["enforced"], false, "{}", r.text());
+        w.env.advance(EVERY / 4);
+    }
+    w.env.advance(EVERY);
+    let record = w.pass(&lease).await.unwrap();
+    assert_eq!(
+        (record.events_deleted, w.events().await),
+        (1, 0),
+        "{record:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_shorter_configuration_is_counted_first_after_a_restart() {
+    let w = world().await;
+    w.event(300, "three-hundred").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 1);
+    let settings = w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap();
+    for shorter in [
+        RetentionPolicy {
+            events_total_days: 200,
+            events_hot_days: 90,
+            ..RetentionPolicy::default()
+        },
+        // A class that appears is a shorter period too.
+        RetentionPolicy {
+            events_total_days: 200,
+            events_hot_days: 90,
+            internal_events_days: Some(100),
+            ..RetentionPolicy::default()
+        },
+    ] {
+        // The server restarts with a shorter configuration.
+        let restarted = w.backend.retention(shorter, EVERY, 0);
+        let record = restarted
+            .pass(settings.as_ref(), &lease)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(record.would_delete.is_some(), "{record:?}");
+        assert_eq!(w.events().await, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_pass_stops_when_the_settings_change_under_it() {
+    let w = world().await;
+    w.event(398, "one").await;
+    w.event(399, "two").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.stall(true);
+    let pass = w.spawn_pass();
+    w.until_pending().await;
+    let repo = w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap();
+    let longer = RetentionPolicy {
+        events_total_days: 500,
+        ..RetentionPolicy::default()
+    };
+    let record = RetentionRecord {
+        settings: rsh_api::backend::retention::settings_of(&longer),
+        updated_at: w.ago(0),
+        updated_by: "bob".to_owned(),
+        approval: None,
+    };
+    repo.insert(CURRENT, record).await.unwrap();
+    w.stall(false);
+    let record = pass.await.unwrap().unwrap();
+    assert!(record.more, "{record:?}");
+    assert_eq!(
+        (record.events_deleted, w.events().await),
+        (1, 1),
+        "{record:?}"
+    );
+}
+
+/// Finding 6: any number of references.
+#[tokio::test]
+async fn thousands_of_referenced_sessions_do_not_stop_the_passes() {
+    let w = world().await;
+    let state = w.backend.shared().state().clone();
+    let case = Case {
+        id: Id::generate(w.env.as_ref()),
+        title: "campaign".into(),
+        status: CaseStatus::Open,
+        severity: Severity::High,
+        summary: None,
+        assignee: None,
+        legal_hold: false,
+        closed_at: None,
+        retain_until: None,
+    };
+    state.create("test", &case).await.unwrap();
+    let sessions: Vec<SessionId> = (0..2000).map(|_| Id::generate(w.env.as_ref())).collect();
+    for session in &sessions {
+        let item = CaseItem {
+            id: Id::generate(w.env.as_ref()),
+            case_id: case.id,
+            item_kind: CaseItemKind::Session,
+            item_ref: session.to_string(),
+            note: None,
+            sha256: None,
+            added_by: None,
+        };
+        state.create("test", &item).await.unwrap();
+    }
+    w.session_event(398, "first", sessions[0]).await;
+    w.session_event(398, "last", sessions[1999]).await;
+    w.event(398, "other").await;
+    let lease = w.lease();
+    let record = w.pass(&lease).await.unwrap();
+    assert_eq!(record.would_delete.unwrap().events, 1, "{record:?}");
+    w.env.advance(EVERY);
+    let record = w.pass(&lease).await.unwrap();
+    assert!(record.problems.is_empty(), "{record:?}");
+    assert_eq!(
+        (record.events_deleted, w.events().await),
+        (1, 2),
+        "{record:?}"
+    );
+}
+
+/// Finding 7: a rule of the bucket that cannot be removed refuses the protection, rather than
+/// answer that the evidence is kept.
+#[tokio::test]
+async fn a_bucket_rule_that_cannot_be_removed_refuses_the_hold() {
+    let w = world().await;
+    let case = case_with(&w, &[]).await;
+    let captures = w.doubles().captures.clone();
+    captures.set_expiry_rule(true);
+    captures.refuse_retention(true);
+    let r = w.hold_status(&case).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert!(r.text().contains("nothing changed"), "{}", r.text());
+    let ana = w.h.token("ana", &["analyst"]);
+    let got = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
+    assert!(got.json.get("legal_hold").is_none(), "{}", got.text());
+
+    captures.refuse_retention(false);
+    w.hold(&case).await;
+    let policy = RetentionPolicy::default();
+    let drift = w.backend.buckets().captures.retention_drift(&policy).await;
+    assert!(
+        !drift
+            .unwrap()
+            .iter()
+            .any(|d| d.contains("expires captures")),
+        "the rule is still there"
+    );
+}
+
+/// Finding 8: no rule of an earlier version acts once the server has started, so what the first
+/// pass counts is still there.
+#[tokio::test]
+async fn delete_rules_are_gone_before_anything_is_counted() {
+    let w = world().await;
+    w.event(398, "old").await;
+    w.doubles().events.set_delete_rule(true);
+    w.doubles().captures.set_expiry_rule(true);
+    w.retention.prepare(true).await.unwrap();
+    assert!(holds_no_delete_rule(&w).await);
+    let record = w.pass(&w.lease()).await.unwrap();
+    assert_eq!(record.would_delete.unwrap().events, 1, "{record:?}");
+    assert_eq!(w.events().await, 1);
+}
+
+#[tokio::test]
+async fn retention_says_why_it_has_not_started() {
+    let w = world().await;
+    w.retention.set_limits(RetentionLimits {
+        prepare: 100 * MS,
+        ..quick()
+    });
+    let captures = w.doubles().captures.clone();
+    captures.set_expiry_rule(true);
+    captures.refuse_retention(true);
+    assert!(w.retention.prepare(true).await.is_err());
+    let r = w.h.get(RET, &w.h.token("ada", &["admin"])).await;
+    let why = w.why(&r.json).await;
+    assert!(why.contains("retention has not started"), "{why}");
+    captures.refuse_retention(false);
+    w.retention.prepare(true).await.unwrap();
+    let why = w.why(&r.json).await;
+    assert!(!why.contains("has not started"), "{why}");
+}
+
+/// Finding 11.
+#[tokio::test]
+async fn an_alert_of_a_closed_case_stays_linked_within_its_legal_period() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(1, "evidence", session).await;
+    let alert = w.alert(session).await;
+    let (case, other) = (case_with(&w, &[]).await, case_with(&w, &[]).await);
+    let ana = w.h.token("ana", &["analyst"]);
+    let link = async |to: &str| {
+        let path = format!("/api/v1/alerts/{alert}");
+        let ana = w.h.token("ana", &["analyst"]);
+        let etag = w.h.get(&path, &ana).await.etag();
+        w.h.call_with(
+            Method::POST,
+            &format!("{path}/case"),
+            Some(&ana),
+            Some(json!({ "case_id": to })),
+            &[("if-match", &etag)],
+        )
+        .await
+    };
+    assert_eq!(link(&case).await.status, StatusCode::OK);
+    close(&w, &case).await;
+    let r = link(&other).await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+    w.h.contract().check("linkAlertToCase", &r);
+    let got = w.h.get(&format!("/api/v1/alerts/{alert}"), &ana).await;
+    assert_eq!(got.json["case_id"], case, "{}", got.text());
+
+    // Past the period, the closed case keeps nothing.
+    w.h.env.advance(Duration::from_secs(396 * 86_400));
+    let r = link(&other).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+impl World {
+    /// An alert whose list was cut: it names two of `sessions`, all from one source, under a
+    /// deduplication key over `grouped_by`.
+    async fn cut_alert(&self, sessions: &[SessionId], grouped_by: &str) -> String {
+        let source: std::net::IpAddr = "203.0.113.9".parse().unwrap();
+        for (i, session) in sessions.iter().enumerate() {
+            let mut e = Event::new(self.ago(398), Dataset::Ssh);
+            e.event.id = Some(format!("cut-{i}"));
+            e.source = Some(Endpoint {
+                ip: Some(source),
+                ..Endpoint::default()
+            });
+            e.rshoney.session = Some(SessionBlock {
+                id: Some(session.to_string()),
+                ..Default::default()
+            });
+            let (batch, rejected) = EventBatch::from_events(&[e], 1 << 20);
+            assert!(rejected.is_empty());
+            self.backend.events().insert(&batch).await.unwrap();
+        }
+        let id = Id::generate(self.env.as_ref());
+        let details = AlertDetails {
+            id,
+            rule: "brute".into(),
+            title: "brute force".into(),
+            severity: Severity::High,
+            status: "open".into(),
+            raised_at: self.ago(399),
+            last_seen: self.ago(397),
+            occurrences: 40,
+            sessions: sessions.iter().take(2).map(ToString::to_string).collect(),
+            decoy_id: None,
+            decoys: Vec::new(),
+            source_ip: Some(source),
+            sources: vec![source.to_string()],
+            actor_id: None,
+            actors: Vec::new(),
+            reasons: Vec::new(),
+            dedup_key: Some(format!("brute/{}", alert_key_digest(&[grouped_by]))),
+            summary: None,
+            decoy_exposure: None,
+            exposure_correlation: None,
+            assignee: None,
+            acknowledged_by: None,
+            acknowledged_at: None,
+            closed_by: None,
+            closed_at: None,
+            close_reason: None,
+            close_comment: None,
+            case_id: None,
+            suppressed_by: None,
+            sessions_total: Some(i64::try_from(sessions.len()).unwrap()),
+            sessions_cut: Some(true),
+        };
+        let state = self.backend.shared().state().clone();
+        state.create("test", &details).await.unwrap();
+        id.to_string()
+    }
+}
+
+/// Finding 9: an alert that lists only some sessions says so, and a case that takes it keeps
+/// them all, or says that it cannot.
+#[tokio::test]
+async fn a_cut_alert_says_so_and_keeps_every_session_its_grouping_names() {
+    let w = world().await;
+    let sessions: Vec<SessionId> = (0..5).map(|_| Id::generate(w.env.as_ref())).collect();
+    let alert = w.cut_alert(&sessions, "203.0.113.9").await;
+    let ana = w.h.token("ana", &["analyst"]);
+    let contract = w.h.contract();
+    let path = format!("/api/v1/alerts/{alert}");
+    let r = w.h.get(&path, &ana).await;
+    contract.check("getAlert", &r);
+    assert_eq!(
+        (&r.json["sessions_total"], &r.json["sessions_cut"]),
+        (&json!(5), &json!(true)),
+        "{}",
+        r.text()
+    );
+    let case = case_with(&w, &[]).await;
+    let linked =
+        w.h.call_with(
+            Method::POST,
+            &format!("{path}/case"),
+            Some(&ana),
+            Some(json!({ "case_id": case })),
+            &[("if-match", &r.etag())],
+        )
+        .await;
+    assert_eq!(linked.status, StatusCode::OK, "{}", linked.text());
+    contract.check("linkAlertToCase", &linked);
+    let whole = json!({"sessions_total": 5, "sessions_kept": 5, "complete": true});
+    assert_eq!(linked.json["evidence_sessions"], whole, "{}", linked.text());
+
+    let other = case_with(&w, &[]).await;
+    let items = format!("/api/v1/cases/{other}/items");
+    let added =
+        w.h.post(&items, &ana, json!({"kind": "alert", "ref_id": alert}))
+            .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text());
+    contract.check("addCaseItem", &added);
+    assert_eq!(added.json["item"]["sessions_total"], 5, "{}", added.text());
+    assert_eq!(added.json["evidence_sessions"], whole, "{}", added.text());
+    let got = w.h.get(&format!("/api/v1/cases/{other}"), &ana).await;
+    contract.check("getCase", &got);
+    assert_eq!(got.json["items"][0]["sessions_total"], 5, "{}", got.text());
+
+    // Every one of the five is evidence, not only the two the alert lists.
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.pass(&lease).await.unwrap();
+    assert_eq!(w.events().await, 5);
+}
+
+#[tokio::test]
+async fn a_cut_alert_grouped_by_something_else_says_what_it_could_not_keep() {
+    let w = world().await;
+    let sessions: Vec<SessionId> = (0..5).map(|_| Id::generate(w.env.as_ref())).collect();
+    let alert = w.cut_alert(&sessions, "act_someone").await;
+    let case = case_with(&w, &[]).await;
+    let ana = w.h.token("ana", &["analyst"]);
+    let items = format!("/api/v1/cases/{case}/items");
+    let added =
+        w.h.post(&items, &ana, json!({"kind": "alert", "ref_id": alert}))
+            .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{}", added.text());
+    assert_eq!(
+        added.json["evidence_sessions"],
+        json!({"sessions_total": 5, "sessions_kept": 2, "complete": false}),
+        "{}",
+        added.text()
+    );
 }

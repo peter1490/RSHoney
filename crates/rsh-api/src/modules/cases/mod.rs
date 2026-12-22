@@ -36,7 +36,9 @@ use crate::etag::{IfMatch, etag};
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId, TokenTripId};
 use crate::list::eval::select;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
-use crate::modules::admin::settings::{RetentionGuard, Shield, settings_in_force};
+use crate::modules::admin::settings::{
+    AlertSessionCoverage, RetentionGuard, Shield, settings_in_force,
+};
 use crate::modules::detection::alerts::Alert;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::repo_source;
@@ -174,6 +176,7 @@ impl CaseDirectory for RepoCaseDirectory {
                     text: None,
                     added_by: case.by.clone(),
                     added_at: case.at,
+                    sessions_total: None,
                 });
                 c.record(
                     case.at,
@@ -592,8 +595,78 @@ async fn create_case(ctx: Ctx, ApiJson(body): ApiJson<NewCase>) -> Result<Respon
 }
 
 async fn get_case(ctx: Ctx, ApiPath(id): ApiPath<CaseId>) -> Result<Response, ApiError> {
-    let v = CaseView::of(load(&ctx, id).await?);
+    let mut v = CaseView::of(load(&ctx, id).await?);
+    // An alert that grew since it was attached may list only some of its sessions now.
+    for item in &mut v.case.items {
+        if item.kind == CaseItemKind::Alert
+            && let Some(r) = item.ref_id.as_deref()
+            && let Some(alert) = alert_of(&ctx, r).await?
+            && alert.sessions_total.is_some()
+        {
+            item.sessions_total = alert.sessions_total;
+        }
+    }
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+/// The alert `id`, where this server keeps alerts.
+async fn alert_of(ctx: &Ctx, id: &str) -> Result<Option<Alert>, ApiError> {
+    let Some(alerts) = ctx.state.port::<dyn Repository<Alert>>() else {
+        return Ok(None);
+    };
+    Ok(alerts.get(id).await?.map(|v| v.value))
+}
+
+/// What a case keeps of the sessions of `alert`, to say when the alert lists only some of them.
+pub(crate) async fn session_coverage(ctx: &Ctx, alert: &Alert) -> Option<AlertSessionCoverage> {
+    if alert.sessions_cut != Some(true) {
+        return None;
+    }
+    let listed = u64::try_from(alert.sessions.len()).unwrap_or(u64::MAX);
+    // What is known without asking: the listed ones are kept, the rest may not be.
+    let listed_only = AlertSessionCoverage {
+        sessions_total: alert.sessions_total.unwrap_or(listed).max(listed),
+        sessions_kept: listed,
+        complete: false,
+    };
+    let Some(guard) = ctx.state.port::<dyn RetentionGuard>() else {
+        return Some(listed_only);
+    };
+    Some(match guard.alert_sessions(alert.id).await {
+        Ok(found) => found.unwrap_or(listed_only),
+        Err(e) => {
+            tracing::warn!(error = %e, "the sessions of an alert cannot be counted");
+            listed_only
+        }
+    })
+}
+
+/// Why the case `id` keeps its evidence whatever one person says: on legal hold, or closed and
+/// inside its legal period.
+pub(crate) async fn kept_evidence(
+    ctx: &Ctx,
+    id: CaseId,
+) -> Result<Option<&'static str>, ApiError> {
+    let Some(case) = repo(ctx)?.get(&id.to_string()).await?.map(|v| v.value) else {
+        return Ok(None);
+    };
+    if case.legal_hold.is_some() {
+        return Ok(Some("on legal hold"));
+    }
+    if case.status != CaseStatus::Closed {
+        return Ok(None);
+    }
+    let until = match (case.retain_until, case.closed_at) {
+        (Some(until), _) => Some(until),
+        // Closed before the date was recorded: the period runs from the closure.
+        (None, Some(closed)) => {
+            kept_until(closed, settings_in_force(ctx).await?.case_legal_days)
+        }
+        (None, None) => None,
+    };
+    Ok(until
+        .is_none_or(|until| until > ctx.now())
+        .then_some("closed and inside its legal period"))
 }
 
 /// Until when the evidence of a case closed at `closed` is kept.
@@ -962,6 +1035,10 @@ async fn add_item(
     }
     let now = ctx.now();
     let by = ctx.principal().id.clone();
+    let alert = match (body.kind, ref_id.as_deref()) {
+        (CaseItemKind::Alert, Some(r)) => alert_of(&ctx, r).await?,
+        _ => None,
+    };
     let item = CaseItem {
         id: CaseItemId::generate(ctx.env()),
         kind: body.kind,
@@ -970,6 +1047,7 @@ async fn add_item(
         text: text.map(|t| t.trim().to_owned()),
         added_by: by.clone(),
         added_at: now,
+        sessions_total: alert.as_ref().and_then(|a| a.sessions_total),
     };
     let mut next = cur.value.clone();
     next.items.push(item.clone());
@@ -994,11 +1072,16 @@ async fn add_item(
         .await
         .map_err(changed)?;
     cover(shielded, id).await?;
+    let evidence_sessions = match &alert {
+        Some(alert) => session_coverage(&ctx, alert).await,
+        None => None,
+    };
     let out = CaseItemAdded {
         case_id: id,
         item,
         case_etag: etag("case", &key, v.revision),
         case_revision: v.revision,
+        evidence_sessions,
     };
     Ok((StatusCode::CREATED, axum::Json(out)).into_response())
 }

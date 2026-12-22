@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
-use crate::modules::cases::{cover, hold_revision, shield};
+use crate::modules::admin::settings::AlertSessionCoverage;
+use crate::modules::cases::{cover, kept_evidence, session_coverage, shield};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::SuppressionId;
@@ -73,6 +74,12 @@ pub struct Alert {
     /// Sessions.
     #[serde(default)]
     pub sessions: Vec<SessionId>,
+    /// How many sessions the alert has, at least, when `sessions` lists only some of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_total: Option<u64>,
+    /// Set when `sessions` lists only some of the alert's sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_cut: Option<bool>,
     /// Decoy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoy_id: Option<String>,
@@ -130,6 +137,10 @@ pub struct AlertView {
     pub revision: u64,
     /// Entity tag.
     pub etag: String,
+    /// In the answer of `linkAlertToCase` for an alert that lists only some of its sessions: what
+    /// the case keeps of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sessions: Option<AlertSessionCoverage>,
 }
 
 impl AlertView {
@@ -137,6 +148,7 @@ impl AlertView {
     pub fn of(v: Versioned<Alert>) -> Self {
         let id = v.value.id.to_string();
         Self {
+            evidence_sessions: None,
             etag: etag("alert", &id, v.revision),
             revision: v.revision,
             alert: v.value,
@@ -216,6 +228,17 @@ async fn change(
     action: &str,
     f: impl FnOnce(&mut Alert) -> Result<(), ApiError>,
 ) -> Result<Response, ApiError> {
+    let v = changed_view(ctx, id, if_match, action, f).await?;
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+async fn changed_view(
+    ctx: &Ctx,
+    id: AlertId,
+    if_match: &IfMatch,
+    action: &str,
+    f: impl FnOnce(&mut Alert) -> Result<(), ApiError>,
+) -> Result<AlertView, ApiError> {
     let cur = load(ctx, id).await?;
     let key = id.to_string();
     if_match.check(&etag("alert", &key, cur.revision))?;
@@ -235,7 +258,7 @@ async fn change(
         &v.alert,
     )
     .await;
-    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+    Ok(v)
 }
 
 pub(super) async fn ack(
@@ -357,23 +380,25 @@ pub(super) async fn link_case(
     // The alert's sessions become the case's evidence: before the link is stored.
     let shielded = shield(&ctx).await?;
     // The link is what a case knows its alert by. One person moving it would take evidence
-    // out of a hold that needs two to lift. Read under the shield, as holds are set.
+    // out of a case that keeps it: a hold needs two to lift, and a legal period nobody ends.
+    // Read under the shield, as holds are set.
     if let Some(from) = load(&ctx, id).await?.value.case_id
         && from != body.case_id
-        && hold_revision(&ctx, from).await?.is_some()
+        && let Some(why) = kept_evidence(&ctx, from).await?
     {
-        return Err(ApiError::new(ErrorCode::Conflict).detail(
-            "the alert is evidence of a case on legal hold and stays linked to it; attach it to \
-             the other case as an item",
-        ));
+        return Err(ApiError::new(ErrorCode::Conflict).detail(format!(
+            "the alert is evidence of a case {why} and stays linked to it; attach it to the \
+             other case as an item"
+        )));
     }
-    let linked = change(&ctx, id, &if_match, "detection.alert.link_case", |a| {
+    let mut v = changed_view(&ctx, id, &if_match, "detection.alert.link_case", |a| {
         a.case_id = Some(body.case_id);
         Ok(())
     })
     .await?;
     cover(shielded, body.case_id).await?;
-    Ok(linked)
+    v.evidence_sessions = session_coverage(&ctx, &v.alert).await;
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 
 api_enum! {

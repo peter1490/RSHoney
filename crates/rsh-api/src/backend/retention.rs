@@ -1,48 +1,65 @@
-//! Retention on the stores (docs/06 §8): the settings of the console become ClickHouse TTL
-//! clauses and S3 lifecycle rules, read back before they are called enforced, and the expiry
-//! jobs of `rsh-store` run here for the rows and objects no rule deletes. The rule all of it
-//! follows is written in `rsh_store::jobs`; this is the caller's part of it.
+//! Retention on the stores (docs/06 §8): no store deletes by itself. The settings of the console
+//! become tier moves and bucket rules for what has no exception, read back before they are
+//! called enforced, and everything a period removes is deleted by one pass, in small steps. The
+//! rule all of it follows is written in `rsh_store::jobs`; this is the caller's part of it.
 //!
-//! * **Passes.** One process at a time (a [`Lease`]), every `interval`: put the rules back if
-//!   the stores drifted, delete expired credential attempts and their rows, expired events and
-//!   roll-ups, and expired captures. Each job writes its own audit record.
-//! * **First pass.** It only counts and records what would be deleted; deletion starts one
-//!   interval later. Until then no rule that deletes is on any store.
-//! * **Case evidence.** While a case that is open, on legal hold or inside its legal period
-//!   names events, the events table gets no delete rule (a TTL cannot spare a row); the jobs
-//!   delete what is not evidence.
-//! * **Protection before the answer.** A call that makes data evidence takes the rules lock,
-//!   removes the delete rules, stores, and only then lets the passes look again
-//!   ([`RetentionGuard::shield`]). The passes hold the same lock around each step that decides
-//!   or deletes, so none works from what was stored before.
+//! * **Passes.** One replica at a time (a [`Lease`]), every `interval` and after a change of the
+//!   settings. Each delete is a step of its own under the rules lock: one class and one day of
+//!   events, a batch of credential rows, a page of captures.
+//! * **A step.** Reads the settings and the cases, sends one delete, waits until the events
+//!   store says it is finished; after [`RetentionLimits::step`], or soon after a protection
+//!   asks, stops it and confirms that it is gone. Only then the lock is given up.
+//! * **Protection** ([`RetentionGuard::shield`]). Takes the rules lock, removes any rule that
+//!   deletes by itself, finishes or stops every delete of events under way, whoever sent it, and
+//!   only then lets the change be stored and covered. All of it within
+//!   [`RetentionLimits::protect_within`], else 503 and nothing is stored.
+//! * **The lock** is a lease of about a minute, renewed while it is held, so that a process that
+//!   dies blocks nobody for long; a delete is sent only after a renewal. What stays: a process
+//!   suspended for longer than the lease between that renewal and its send sends a delete under
+//!   a lock it no longer holds. Its delete of events still spares what was protected since it
+//!   read the cases, unless it runs more than a day later; only one that runs between another
+//!   replica's look for deletes and the moment that replica's protection is recorded takes the
+//!   rows of that change. A capture or a credential row that such a process deletes by its key
+//!   is not covered, and neither is a delete of one that a store applies after its client gave
+//!   up.
+//! * **Counting.** The first pass, and every pass under a period shorter than the last one's,
+//!   only counts and records what it would delete; deletion starts one interval later.
 //! * **Always.** [`RetentionGuard`] works whether or not retention is applied; without
 //!   `[retention] apply`, start-up takes every delete rule off and nothing is deleted.
 //! * **What is not expired.** The session, visit, finding, source-link and alert rows of the
 //!   state store: the policy names no period for them. The audit log is never deleted.
 
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use parking_lot::Mutex as SyncMutex;
 use rsh_base::{BoxFuture, Env};
 use rsh_core::ids::Id;
-use rsh_core::{CaseId, Timestamp};
+use rsh_core::{AlertId, CaseId, Timestamp};
 use rsh_store::events::EventStore;
-use rsh_store::jobs::{Buckets as JobBuckets, ExpiryPreview, Jobs};
+use rsh_store::jobs::{
+    Buckets as JobBuckets, CredentialWalk, DownsampleReport, EventClass, ExpiryPreview, Jobs,
+    StepGate,
+};
 use rsh_store::objects::{ObjectKind, ObjectStoreExt};
 use rsh_store::retention::{RetentionPolicy, Transition};
 use rsh_store::state::model::{Case as CaseRow, CaseItem as ItemRow, TokenTrip as TripRow, kind};
 use rsh_store::state::{StateStore, StateStoreExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::sync::{Mutex, Notify, OwnedMutexGuard};
+use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use super::lease::{Lease, LeaseRecord};
 use super::objects::Buckets;
 use crate::app::AppState;
 use crate::ids::TokenTripId;
 use crate::modules::admin::settings::{
-    CURRENT, ObjectTransition, RetentionApplier, RetentionCounts, RetentionGuard,
-    RetentionPassView, RetentionRecord, RetentionSettings, Shield,
+    AlertSessionCoverage, CURRENT, ObjectTransition, RetentionApplier, RetentionCounts,
+    RetentionGuard, RetentionPassView, RetentionRecord, RetentionSettings, Shield,
 };
 use crate::modules::cases::model::{Case, CaseItemKind};
 use crate::store::{Repository, StoreError};
@@ -58,12 +75,44 @@ const LEASE: &str = "retention";
 const LEASE_TTL: Duration = Duration::from_secs(900);
 /// Most cases read for the evidence rows (the capacity of their repository).
 const MAX_CASES: usize = 100_000;
-/// Name of the lease of the rules lock: who decides what a store may delete, one at a time.
+/// Name of the lease of the rules lock: who may delete or protect, one at a time.
 const RULES_LEASE: &str = "retention_rules";
-/// How long the rules lock outlives a process that died holding it.
-const RULES_TTL: Duration = Duration::from_secs(600);
-/// How long a call or a pass waits for the rules lock.
-const RULES_WAIT: Duration = Duration::from_secs(60);
+/// Name of the lease by which a protection that waits for the rules lock asks the step under
+/// way to give way, whichever replica runs it.
+const WANTED_LEASE: &str = "retention_wanted";
+/// How long such a request stands when nobody takes it back.
+const WANTED_TTL: Duration = Duration::from_secs(30);
+
+/// The times retention works with.
+#[derive(Clone, Copy, Debug)]
+pub struct RetentionLimits {
+    /// How long a protection may take before it answers 503. Below the request limit.
+    pub protect_within: Duration,
+    /// How long a protection waits for the deletes it finds under way before stopping them.
+    pub settle: Duration,
+    /// How long a step waits for its delete before stopping it.
+    pub step: Duration,
+    /// How long a step lets its delete go on once a protection waits.
+    pub yield_after: Duration,
+    /// How long the rules lock outlives a process that died with it.
+    pub lease: Duration,
+    /// How long start-up waits for the merges of removed rules.
+    pub prepare: Duration,
+}
+
+impl Default for RetentionLimits {
+    fn default() -> Self {
+        Self {
+            protect_within: Duration::from_secs(20),
+            settle: Duration::from_secs(3),
+            step: Duration::from_secs(600),
+            yield_after: Duration::from_secs(2),
+            lease: Duration::from_secs(60),
+            prepare: Duration::from_secs(120),
+        }
+    }
+}
+
 /// Most reasons reported, and their longest length.
 const MAX_REASONS: usize = 24;
 const MAX_REASON: usize = 300;
@@ -93,6 +142,58 @@ pub struct PassRecord {
     /// What the pass would have deleted, when it only counted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub would_delete: Option<RetentionCounts>,
+    /// The periods it worked under: a shorter one in a later pass is counted first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub periods: Option<Periods>,
+}
+
+/// The periods by which a pass deletes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Periods {
+    /// Events.
+    pub events_total_days: u32,
+    /// Events of internal decoys (`None`: as every event).
+    pub internal_events_days: Option<u32>,
+    /// Credential attempts.
+    pub credentials_days: u32,
+    /// Aggregates (`None`: kept for good).
+    pub aggregates_days: Option<u32>,
+    /// Source roll-ups.
+    pub source_rollup_days: u32,
+    /// Captures.
+    pub captures_days: u32,
+    /// Closed cases.
+    pub case_legal_days: u32,
+}
+
+impl Periods {
+    /// The periods of `s`.
+    pub fn of(s: &RetentionSettings) -> Self {
+        Self {
+            events_total_days: s.events_total_days,
+            internal_events_days: s.internal_events_days,
+            credentials_days: s.credentials_days,
+            aggregates_days: s.aggregates_days,
+            source_rollup_days: s.source_rollup_days,
+            captures_days: s.captures_days,
+            case_legal_days: s.case_legal_days,
+        }
+    }
+
+    /// Whether any period is shorter than in `last`, a period that appears included.
+    pub fn shorter_than(&self, last: &Self) -> bool {
+        // Absent is the longest.
+        let shorter = |now: Option<u32>, before: Option<u32>| {
+            now.is_some_and(|now| before.is_none_or(|before| now < before))
+        };
+        self.events_total_days < last.events_total_days
+            || shorter(self.internal_events_days, last.internal_events_days)
+            || self.credentials_days < last.credentials_days
+            || shorter(self.aggregates_days, last.aggregates_days)
+            || self.source_rollup_days < last.source_rollup_days
+            || self.captures_days < last.captures_days
+            || self.case_legal_days < last.case_legal_days
+    }
 }
 
 impl PassRecord {
@@ -190,34 +291,133 @@ pub struct StoreRetention {
     baseline: RetentionPolicy,
     passes: Arc<dyn Repository<PassRecord>>,
     cases: Arc<dyn Repository<Case>>,
+    /// The stored settings, once the server runs.
+    settings: OnceLock<Arc<dyn Repository<RetentionRecord>>>,
     /// The rules lock: this process (the mutex) among all of them (the lease).
     one_at_a_time: Arc<Mutex<()>>,
     rules: Arc<Lease>,
+    /// Protections of this process that wait for the lock, and what says so to other replicas.
+    waiting: AtomicUsize,
+    wanted: Arc<Lease>,
+    /// Why retention has not started.
+    blocked: SyncMutex<Option<String>>,
+    limits: SyncMutex<RetentionLimits>,
     env: Arc<dyn Env>,
     every: Duration,
     rebuild_days: u32,
     wake: Notify,
 }
 
-/// The rules lock, held until dropped.
+/// The rules lock, held until dropped and renewed while it is.
 struct RulesLock {
     one: Option<OwnedMutexGuard<()>>,
     lease: Arc<Lease>,
+    env: Arc<dyn Env>,
+    ttl: Duration,
+    stop: Option<oneshot::Sender<()>>,
+    keeper: Option<JoinHandle<()>>,
+}
+
+impl RulesLock {
+    /// Renews the lease, which is what a delete is sent under; an error when another process
+    /// has it now.
+    async fn renew(&self) -> Result<(), String> {
+        let now = Timestamp::now(self.env.as_ref());
+        match self.lease.hold(now, self.ttl).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("the rules lock was lost to another process".to_owned()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 impl Drop for RulesLock {
     fn drop(&mut self) {
         // The next holder of this process waits for the lease to be given up first. Without a
         // runtime the lease runs out by itself.
+        drop(self.stop.take());
         if let Some(one) = self.one.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let lease = self.lease.clone();
+            let keeper = self.keeper.take();
             runtime.spawn(async move {
+                if let Some(keeper) = keeper {
+                    // Ended by the drop of `stop`: it is not renewing when the lease goes.
+                    let _ = keeper.await;
+                }
                 lease.release().await;
                 drop(one);
             });
         }
+    }
+}
+
+/// A protection that waits for the rules lock, as long as this lives.
+struct Waiting<'a>(&'a StoreRetention);
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if self.0.waiting.fetch_sub(1, Ordering::SeqCst) == 1
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let wanted = self.0.wanted.clone();
+            runtime.spawn(async move { wanted.release().await });
+        }
+    }
+}
+
+/// How the deleting part of a pass ended.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PassEnd {
+    Done,
+    /// The settings are not those the pass started with.
+    Changed,
+    /// The pass lease is gone.
+    Lost,
+}
+
+/// How the delete of a step ended.
+enum Waited {
+    Done,
+    /// Stopped at the step's time limit.
+    TooLong,
+    /// Stopped to let a protection through.
+    GaveWay,
+}
+
+/// Asked before each delete of a page of captures.
+struct Gate<'a> {
+    retention: &'a StoreRetention,
+    lock: &'a RulesLock,
+    since: Instant,
+}
+
+impl StepGate for Gate<'_> {
+    fn before_delete(&self, _: Duration) -> BoxFuture<'_, Result<bool, rsh_store::StoreError>> {
+        Box::pin(async move {
+            let limits = self.retention.limits();
+            if self.since.elapsed() >= limits.yield_after && self.retention.is_wanted().await {
+                return Ok(false);
+            }
+            self.lock
+                .renew()
+                .await
+                .map_err(rsh_store::StoreError::Unavailable)?;
+            Ok(true)
+        })
+    }
+}
+
+/// `what` as the store answers it, within `deadline`.
+async fn bounded<T>(
+    deadline: Instant,
+    what: &str,
+    f: impl Future<Output = Result<T, rsh_store::StoreError>>,
+) -> Result<T, String> {
+    match tokio::time::timeout_at(deadline, f).await {
+        Ok(r) => r.map_err(|e| format!("{what}: {e}")),
+        Err(_) => Err(format!("{what}: no answer in time")),
     }
 }
 
@@ -248,13 +448,27 @@ impl StoreRetention {
             baseline,
             passes,
             cases,
+            settings: OnceLock::new(),
             one_at_a_time: Arc::new(Mutex::new(())),
-            rules: Arc::new(Lease::new(leases, RULES_LEASE, env.as_ref())),
+            rules: Arc::new(Lease::new(leases.clone(), RULES_LEASE, env.as_ref())),
+            waiting: AtomicUsize::new(0),
+            wanted: Arc::new(Lease::new(leases, WANTED_LEASE, env.as_ref())),
+            blocked: SyncMutex::new(None),
+            limits: SyncMutex::new(RetentionLimits::default()),
             env,
             every,
             rebuild_days,
             wake: Notify::new(),
         }
+    }
+
+    /// Changes the times retention works with (see [`RetentionLimits`]).
+    pub fn set_limits(&self, limits: RetentionLimits) {
+        *self.limits.lock() = limits;
+    }
+
+    fn limits(&self) -> RetentionLimits {
+        *self.limits.lock()
     }
 
     fn jobs<'a>(&'a self, policy: &'a RetentionPolicy) -> Jobs<'a> {
@@ -268,7 +482,7 @@ impl StoreRetention {
         }
     }
 
-    /// The jobs over every bucket: holds and tags reach samples and artifacts too.
+    /// The jobs over every bucket: holds reach samples and artifacts too.
     fn jobs_for_objects<'a>(&'a self, policy: &'a RetentionPolicy) -> Jobs<'a> {
         let mut jobs = self.jobs(policy);
         jobs.objects = jobs
@@ -292,28 +506,72 @@ impl StoreRetention {
         Timestamp::now(self.env.as_ref())
     }
 
-    /// Takes the rules lock, waiting a bounded time for it.
-    async fn lock(&self) -> Result<RulesLock, String> {
+    /// Says, until the result is dropped, that a protection waits for the rules lock.
+    async fn ask(&self) -> Waiting<'_> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let asked = Waiting(self);
+        if let Err(e) = self.wanted.hold(self.now(), WANTED_TTL).await {
+            tracing::warn!(error = %e, "other replicas cannot be asked to give way");
+        }
+        asked
+    }
+
+    /// Whether a protection waits, here or in another replica.
+    async fn is_wanted(&self) -> bool {
+        self.waiting.load(Ordering::SeqCst) > 0
+            || self.wanted.held_by_other(self.now()).await.unwrap_or(false)
+    }
+
+    /// Takes the rules lock, waiting for it until `deadline`.
+    async fn lock_until(&self, deadline: Instant) -> Result<RulesLock, String> {
         let busy = || "retention is busy deleting; try again".to_owned();
-        let deadline = tokio::time::Instant::now() + RULES_WAIT;
         let one = tokio::time::timeout_at(deadline, self.one_at_a_time.clone().lock_owned())
             .await
             .map_err(|_| busy())?;
+        let ttl = self.limits().lease;
         while !self
             .rules
-            .hold(self.now(), RULES_TTL)
+            .hold(self.now(), ttl)
             .await
             .map_err(|e| e.to_string())?
         {
-            if tokio::time::Instant::now() >= deadline {
+            if Instant::now() >= deadline {
                 return Err(busy());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        let (stop, mut stopped) = oneshot::channel::<()>();
+        let (lease, env) = (self.rules.clone(), self.env.clone());
+        let keeper = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut stopped => break,
+                    () = tokio::time::sleep(ttl / 4) => {}
+                }
+                let held = lease.hold(Timestamp::now(env.as_ref()), ttl).await;
+                if !matches!(held, Ok(true)) {
+                    break;
+                }
+            }
+        });
         Ok(RulesLock {
             one: Some(one),
             lease: self.rules.clone(),
+            env: self.env.clone(),
+            ttl,
+            stop: Some(stop),
+            keeper: Some(keeper),
         })
+    }
+
+    /// The rules lock for a step of a pass, after whoever protects.
+    async fn lock_for_step(&self) -> Result<RulesLock, String> {
+        let patience = Instant::now() + self.limits().protect_within;
+        while self.is_wanted().await && Instant::now() < patience {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        self.lock_until(Instant::now() + self.limits().prepare)
+            .await
     }
 
     /// The last pass.
@@ -324,14 +582,6 @@ impl StoreRetention {
             .await
             .map_err(|e| e.to_string())?
             .map(|v| v.value))
-    }
-
-    /// Whether the first count has been done and deletion has started.
-    async fn counted(&self) -> Result<bool, String> {
-        Ok(self
-            .previous()
-            .await?
-            .is_some_and(|p| p.counted_at.is_none()))
     }
 
     /// Writes the evidence rows of token trips attached before attaching one wrote a row: the
@@ -392,25 +642,97 @@ impl StoreRetention {
         }))
     }
 
-    /// Brings a starting server to the deletion rule: the stores' expiry works again, the
-    /// evidence rows of attached token trips exist and, unless retention is `applied`, no rule
-    /// of any store deletes anything, and the next deletion starts with a count.
+    /// The stored settings as a store policy, else the deployment's.
+    async fn policy_in_force(&self) -> Result<RetentionPolicy, String> {
+        let stored = match self.settings.get() {
+            Some(repo) => repo.get(CURRENT).await.map_err(|e| e.to_string())?,
+            None => None,
+        };
+        Ok(stored.map_or_else(|| self.baseline.clone(), |v| policy_of(&v.value.settings)))
+    }
+
+    /// Removes every rule by which a store deletes by itself, and waits until no merge of the
+    /// events store can still act on one.
+    async fn remove_rules(
+        &self,
+        policy: &RetentionPolicy,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        // The store says its own reason a little before the deadline cuts it off.
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .mul_f32(0.9);
+        bounded(
+            deadline,
+            "events store",
+            self.events.remove_delete_rules(left),
+        )
+        .await?;
+        bounded(
+            deadline,
+            "captures bucket",
+            self.buckets.captures.remove_delete_rules(policy),
+        )
+        .await
+    }
+
+    /// Finishes or stops every delete of events under way, whoever sent it: a client that gave
+    /// up, a process that died, another replica.
+    async fn settle_deletes(&self, deadline: Instant) -> Result<(), String> {
+        const WHAT: &str = "events store";
+        let patience = deadline.min(Instant::now() + self.limits().settle);
+        let mut pause = Duration::from_millis(10);
+        loop {
+            if bounded(deadline, WHAT, self.events.pending_deletes()).await? == 0 {
+                return Ok(());
+            }
+            if Instant::now() >= patience {
+                break;
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(200));
+        }
+        bounded(deadline, WHAT, self.events.cancel_deletes()).await?;
+        match bounded(deadline, WHAT, self.events.pending_deletes()).await? {
+            0 => Ok(()),
+            n => Err(format!("{n} delete(s) of events are still under way")),
+        }
+    }
+
+    /// The rules lock for a change that makes data evidence: once taken, no store deletes by
+    /// itself and no delete of events is under way.
+    async fn protect(&self) -> Result<RulesLock, String> {
+        let deadline = Instant::now() + self.limits().protect_within;
+        let lock = {
+            let _waiting = self.ask().await;
+            self.lock_until(deadline).await?
+        };
+        let policy = self.policy_in_force().await?;
+        self.remove_rules(&policy, deadline).await?;
+        self.settle_deletes(deadline).await?;
+        Ok(lock)
+    }
+
+    /// Brings a starting server to the deletion rule, before a pass or anything else touches
+    /// the merges: no rule of any store deletes, the evidence rows of attached token trips exist
+    /// and, unless retention is `applied`, no delete is under way and the next one starts with a
+    /// count. The reason of a failure is what `getRetention` reports until it succeeds.
     pub async fn prepare(&self, applied: bool) -> Result<(), String> {
-        let text = |e: rsh_store::StoreError| e.to_string();
-        let _lock = self.lock().await?;
-        self.events.resume_expiry().await.map_err(text)?;
+        let done = self.prepare_stores(applied).await;
+        *self.blocked.lock() = done.as_ref().err().cloned();
+        done
+    }
+
+    async fn prepare_stores(&self, applied: bool) -> Result<(), String> {
+        let deadline = Instant::now() + self.limits().prepare;
+        let _lock = self.lock_until(deadline).await?;
+        let policy = self.policy_in_force().await?;
+        self.remove_rules(&policy, deadline).await?;
         self.token_trip_rows(None).await?;
         if applied {
             return Ok(());
         }
-        self.events.remove_delete_rules(true).await.map_err(text)?;
-        let policy = self.policy_in_force(None).await?;
-        for (name, bucket) in self.named_buckets() {
-            bucket
-                .suspend_expiry(&policy)
-                .await
-                .map_err(|e| format!("{name} bucket: {e}"))?;
-        }
+        self.settle_deletes(deadline).await?;
         match self.passes.get(LAST).await.map_err(|e| e.to_string())? {
             Some(v) => self
                 .passes
@@ -433,44 +755,20 @@ impl StoreRetention {
         tracing::info!("no store deletes anything on its own");
     }
 
-    /// The stored settings as a store policy, else the deployment's.
-    async fn policy_in_force(
-        &self,
-        settings: Option<&dyn Repository<RetentionRecord>>,
-    ) -> Result<RetentionPolicy, String> {
-        let stored = match settings {
-            Some(repo) => repo.get(CURRENT).await.map_err(|e| e.to_string())?,
-            None => None,
-        };
-        Ok(stored.map_or_else(|| self.baseline.clone(), |v| policy_of(&v.value.settings)))
-    }
-
-    /// Puts the rules of `policy` where the stores do not hold them; what still differs.
-    async fn reconcile(&self, policy: &RetentionPolicy, held: bool) -> Vec<String> {
+    /// Puts the bucket rules and tier moves of `policy` where they are not; what still differs.
+    async fn reconcile(&self, policy: &RetentionPolicy) -> Vec<String> {
         let mut problems = self.reconcile_buckets(policy).await;
-        problems.extend(self.reconcile_events(policy, held).await);
+        problems.extend(self.reconcile_events(policy).await);
         problems
     }
 
-    /// The events table. Rows still being brought to the rules (`RetentionDrift::pending`) are
-    /// not a failure: `drift` reports them until they carry the periods.
-    async fn reconcile_events(&self, policy: &RetentionPolicy, held: bool) -> Vec<String> {
-        let delete_events = !held;
+    async fn reconcile_events(&self, policy: &RetentionPolicy) -> Vec<String> {
         let done = async {
-            if self
-                .events
-                .retention_drift(policy, delete_events)
-                .await?
-                .is_empty()
-            {
+            if self.events.retention_drift(policy).await?.is_empty() {
                 return Ok(Vec::new());
             }
-            self.events.apply_retention(policy, delete_events).await?;
-            Ok(self
-                .events
-                .retention_drift(policy, delete_events)
-                .await?
-                .rules)
+            self.events.apply_retention(policy).await?;
+            Ok(self.events.retention_drift(policy).await?.into_all())
         };
         match done.await {
             Ok(drift) => drift,
@@ -502,8 +800,7 @@ impl StoreRetention {
         problems
     }
 
-    /// The stored settings, else the deployment's. Read under the rules lock by whatever
-    /// deletes: settings are stored under it too ([`RetentionApplier::apply`]).
+    /// The stored settings, else the deployment's.
     async fn settings_now(
         &self,
         settings: &dyn Repository<RetentionRecord>,
@@ -515,15 +812,27 @@ impl StoreRetention {
             .map_or_else(|| settings_of(&self.baseline), |v| v.value.settings))
     }
 
-    /// The policy in force, under the rules lock: what a step of a pass works with.
+    /// Renews the pass lease; `false` when another process has it.
+    async fn keep(&self, lease: &Lease) -> Result<bool, String> {
+        lease
+            .hold(self.now(), LEASE_TTL)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// The rules lock and the policy of one step; `None` when the settings are no longer those
+    /// the pass started with (the next one counts what they shorten).
     async fn step(
         &self,
         settings: &dyn Repository<RetentionRecord>,
-    ) -> Result<(RulesLock, RetentionPolicy), String> {
-        let lock = self.lock().await?;
-        let policy = policy_of(&self.settings_now(settings).await?);
-        policy.validate()?;
-        Ok((lock, policy))
+        started_with: &str,
+    ) -> Result<Option<(RulesLock, RetentionPolicy)>, String> {
+        let lock = self.lock_for_step().await?;
+        let current = self.settings_now(settings).await?;
+        if digest(&current) != started_with {
+            return Ok(None);
+        }
+        Ok(Some((lock, policy_of(&current))))
     }
 
     /// One pass under the settings stored in `settings`, when `lease` can be held. `None` when
@@ -533,30 +842,12 @@ impl StoreRetention {
         settings: &dyn Repository<RetentionRecord>,
         lease: &Lease,
     ) -> Result<Option<PassRecord>, String> {
-        let hold = || async {
-            lease
-                .hold(self.now(), LEASE_TTL)
-                .await
-                .map_err(|e| e.to_string())
-        };
-        if !hold().await? {
+        if !self.keep(lease).await? {
             return Ok(None);
         }
         // Without the evidence rows nothing may be deleted.
         self.token_trip_rows(None).await?;
         let previous = self.previous().await?;
-        // Set from the first count until deletion starts, one interval later.
-        let counted_at = match &previous {
-            None => Some(self.now()),
-            Some(p) => p.counted_at,
-        };
-        let counting = counted_at.is_some_and(|at| {
-            previous.is_none()
-                || self
-                    .now()
-                    .duration_since(at)
-                    .is_none_or(|age| age < self.every)
-        });
         let mut record = PassRecord {
             settings: String::new(),
             finished_at: self.now(),
@@ -568,86 +859,324 @@ impl StoreRetention {
             more: false,
             counted_at: None,
             would_delete: None,
+            periods: None,
         };
         let mut problems;
+        let policy;
         {
-            let lock = self.lock().await?;
+            let _lock = self.lock_for_step().await?;
             let current = self.settings_now(settings).await?;
             record.settings = digest(&current);
-            let policy = policy_of(&current);
+            record.periods = Some(Periods::of(&current));
+            policy = policy_of(&current);
             policy.validate()?;
-            let jobs = self.jobs(&policy);
-            self.events
-                .resume_expiry()
+            // A rule that deletes, set by hand or left over, goes before anything else.
+            let deadline = Instant::now() + self.limits().prepare;
+            problems = match self.remove_rules(&policy, deadline).await {
+                Ok(()) => Vec::new(),
+                Err(e) => vec![e],
+            };
+            problems.extend(self.reconcile(&policy).await);
+        }
+        let last = previous.as_ref().and_then(|p| p.periods);
+        let shortened = record
+            .periods
+            .zip(last)
+            .is_none_or(|(now, last)| now.shorter_than(&last));
+        let counted_at = if shortened {
+            Some(self.now())
+        } else {
+            previous.as_ref().and_then(|p| p.counted_at)
+        };
+        let counting = shortened
+            || counted_at.is_some_and(|at| {
+                self.now()
+                    .duration_since(at)
+                    .is_none_or(|age| age < self.every)
+            });
+        record.held = !self
+            .jobs(&policy)
+            .case_references()
+            .await
+            .map_err(|e| e.to_string())?
+            .is_empty();
+        if counting {
+            // Deletes nothing, so it holds nobody up.
+            let preview = self
+                .jobs(&policy)
+                .expiry_preview()
                 .await
                 .map_err(|e| e.to_string())?;
-            record.held = jobs.holds_events().await.map_err(|e| e.to_string())?;
-            problems = if counting {
-                // Counting: no store may delete on its own.
-                match self.events.remove_delete_rules(true).await {
-                    Ok(()) => Vec::new(),
-                    Err(e) => vec![format!("events store: {e}")],
+            record.counted_at = counted_at;
+            record.would_delete = Some(counts(preview));
+        } else {
+            match self
+                .delete(settings, lease, &policy, &mut record, &mut problems)
+                .await?
+            {
+                PassEnd::Done => {}
+                PassEnd::Changed => {
+                    record.more = true;
+                    self.wake.notify_one();
                 }
-            } else {
-                self.reconcile(&policy, record.held).await
-            };
-            if let Err(e) = jobs.keep_case_objects(None).await {
-                problems.push(format!("files of cases keep their expiry tag: {e}"));
+                PassEnd::Lost => return Ok(None),
             }
-            if counting {
-                let preview = jobs.expiry_preview().await.map_err(|e| e.to_string())?;
-                record.counted_at = counted_at;
-                record.would_delete = Some(counts(preview));
-            }
-            drop(lock);
-        }
-        if !counting {
-            // Each job in a step of its own: it reads the settings and what the cases refer
-            // to, then deletes, and no change is stored meanwhile.
-            if !hold().await? {
-                return Ok(None);
-            }
-            let (lock, policy) = self.step(settings).await?;
-            match self.jobs(&policy).expire_credentials().await {
-                Ok(r) => {
-                    record.events_deleted = record.events_deleted.saturating_add(r.events_deleted);
-                    record.records_deleted = r.records_deleted;
-                    record.more |= r.more;
-                }
-                Err(e) => problems.push(format!("expired credential attempts not deleted: {e}")),
-            }
-            drop(lock);
-            if !hold().await? {
-                return Ok(None);
-            }
-            let (lock, policy) = self.step(settings).await?;
-            match self.jobs(&policy).downsample(self.rebuild_days).await {
-                Ok(r) => {
-                    record.events_deleted = record
-                        .events_deleted
-                        .saturating_add(r.events_expired)
-                        .saturating_add(r.internal_events_expired);
-                }
-                Err(e) => problems.push(format!("expired events not deleted: {e}")),
-            }
-            drop(lock);
-            if !hold().await? {
-                return Ok(None);
-            }
-            let (lock, policy) = self.step(settings).await?;
-            match self.jobs(&policy).expire_captures().await {
-                Ok(r) => {
-                    record.captures_deleted = r.deleted;
-                    record.more |= r.more;
-                }
-                Err(e) => problems.push(format!("expired captures not deleted: {e}")),
-            }
-            drop(lock);
         }
         record.finished_at = self.now();
         record.problems = problems.into_iter().take(MAX_REASONS).map(reason).collect();
         self.remember(&record).await.map_err(|e| e.to_string())?;
         Ok(Some(record))
+    }
+
+    /// The deleting part of a pass, step by step.
+    async fn delete(
+        &self,
+        settings: &dyn Repository<RetentionRecord>,
+        lease: &Lease,
+        policy: &RetentionPolicy,
+        record: &mut PassRecord,
+        problems: &mut Vec<String>,
+    ) -> Result<PassEnd, String> {
+        let text = |e: rsh_store::StoreError| e.to_string();
+        let jobs = self.jobs(policy);
+        let cutoff = |days: u32| {
+            self.now()
+                .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
+                .unwrap_or(Timestamp::UNIX_EPOCH)
+        };
+        let mut events = DownsampleReport {
+            rebuilt: None,
+            events_expired: 0,
+            internal_events_expired: 0,
+            rollups_pruned: Vec::new(),
+        };
+        // Roll-ups hold aggregates: no case refers to a row of one, so no step is needed.
+        match jobs.rebuild_settled_rollups(self.rebuild_days).await {
+            Ok(range) => events.rebuilt = range,
+            Err(e) => problems.push(format!("roll-ups not rebuilt: {e}")),
+        }
+        let mut credentials = rsh_store::jobs::CredentialExpiryReport {
+            cutoff: cutoff(policy.credentials_days),
+            events_deleted: 0,
+            records_deleted: 0,
+            more: false,
+        };
+        for class in EventClass::ALL {
+            if !self.keep(lease).await? {
+                return Ok(PassEnd::Lost);
+            }
+            let days = {
+                let Some((_lock, policy)) = self.step(settings, &record.settings).await? else {
+                    return Ok(PassEnd::Changed);
+                };
+                match self.jobs(&policy).expired_days(class).await {
+                    Ok(days) => days,
+                    Err(e) => {
+                        problems.push(format!("{} not deleted: {e}", class.name()));
+                        continue;
+                    }
+                }
+            };
+            for day in days {
+                let mut deleted = 0;
+                let end = self
+                    .delete_day(
+                        settings,
+                        lease,
+                        (class, day),
+                        record,
+                        problems,
+                        &mut deleted,
+                    )
+                    .await;
+                let count = match class {
+                    EventClass::Credentials => &mut credentials.events_deleted,
+                    EventClass::Everything => &mut events.events_expired,
+                    EventClass::Internal => &mut events.internal_events_expired,
+                };
+                *count = count.saturating_add(deleted);
+                record.events_deleted = record.events_deleted.saturating_add(deleted);
+                match end {
+                    Ok(PassEnd::Done) => {}
+                    Ok(end) => return Ok(end),
+                    // It would likely fail for the next day too.
+                    Err(e) => {
+                        problems.push(format!("{} not deleted: {e}", class.name()));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Err(e) = jobs.prune_credential_rollup().await {
+            problems.push(format!("credential roll-up not pruned: {e}"));
+        }
+        let mut rows = CredentialWalk::default();
+        while !rows.done() {
+            if !self.keep(lease).await? {
+                return Ok(PassEnd::Lost);
+            }
+            let Some((lock, policy)) = self.step(settings, &record.settings).await? else {
+                return Ok(PassEnd::Changed);
+            };
+            lock.renew().await?;
+            if let Err(e) = self.jobs(&policy).expire_credential_rows(&mut rows).await {
+                problems.push(format!("expired credential rows not deleted: {e}"));
+                break;
+            }
+        }
+        record.records_deleted = rows.deleted;
+        record.more |= rows.more;
+        credentials.records_deleted = rows.deleted;
+        credentials.more = rows.more;
+        let mut captures = jobs.capture_walk();
+        while !captures.done() {
+            if !self.keep(lease).await? {
+                return Ok(PassEnd::Lost);
+            }
+            let Some((lock, policy)) = self.step(settings, &record.settings).await? else {
+                return Ok(PassEnd::Changed);
+            };
+            let gate = Gate {
+                retention: self,
+                lock: &lock,
+                since: Instant::now(),
+            };
+            let done = self
+                .jobs(&policy)
+                .expire_captures_step(&mut captures, false, Some(&gate))
+                .await;
+            if let Err(e) = done {
+                problems.push(format!("expired captures not deleted: {e}"));
+                break;
+            }
+        }
+        record.captures_deleted = captures.report.deleted;
+        record.more |= captures.report.more;
+        match jobs.prune_rollups().await {
+            Ok(pruned) => events.rollups_pruned = pruned,
+            Err(e) => problems.push(format!("roll-ups not pruned: {e}")),
+        }
+        jobs.record_credential_expiry(&credentials)
+            .await
+            .map_err(text)?;
+        jobs.record_downsample(&events).await.map_err(text)?;
+        jobs.record_capture_expiry(&captures.report)
+            .await
+            .map_err(text)?;
+        Ok(PassEnd::Done)
+    }
+
+    /// Deletes one class of events of one day, as many steps as protections make it take;
+    /// `deleted` gets what went.
+    async fn delete_day(
+        &self,
+        settings: &dyn Repository<RetentionRecord>,
+        lease: &Lease,
+        (class, day): (EventClass, Timestamp),
+        record: &mut PassRecord,
+        problems: &mut Vec<String>,
+        deleted: &mut u64,
+    ) -> Result<PassEnd, String> {
+        loop {
+            if !self.keep(lease).await? {
+                return Ok(PassEnd::Lost);
+            }
+            let Some((lock, policy)) = self.step(settings, &record.settings).await? else {
+                return Ok(PassEnd::Changed);
+            };
+            // What an earlier holder of the lock left under way.
+            self.settle_deletes(Instant::now() + self.limits().step)
+                .await?;
+            let jobs = self.jobs(&policy);
+            let planned = jobs
+                .plan_expired_day(class, day)
+                .await
+                .map_err(|e| e.to_string())?;
+            let Some(planned) = planned else {
+                return Ok(PassEnd::Done);
+            };
+            // Sent only with more of the lease left than the client waits for the answer.
+            lock.renew().await?;
+            let sent = jobs.send_day_delete(&planned).await;
+            // Whatever the client was told, the store may be deleting.
+            let waited = self.wait_delete().await;
+            let gone = jobs.gone_of(&planned).await.map_err(|e| e.to_string())?;
+            *deleted = deleted.saturating_add(gone);
+            drop(lock);
+            match waited {
+                Waited::GaveWay => {}
+                Waited::TooLong => {
+                    record.more = true;
+                    problems.push(format!(
+                        "a delete of {} did not finish within {:?} and was stopped",
+                        class.name(),
+                        self.limits().step
+                    ));
+                    return Ok(PassEnd::Done);
+                }
+                Waited::Done => {
+                    return match sent {
+                        // Refused, not merely unanswered: nothing of it ran.
+                        Err(e) if gone == 0 => Err(e.to_string()),
+                        _ => Ok(PassEnd::Done),
+                    };
+                }
+            }
+        }
+    }
+
+    /// Waits for the delete a step sent. At the step's time limit, or soon after a protection
+    /// asks, stops it, and returns once it is confirmed gone.
+    async fn wait_delete(&self) -> Waited {
+        let limits = self.limits();
+        let started = Instant::now();
+        let mut asked: Option<Instant> = None;
+        let mut pause = Duration::from_millis(10);
+        loop {
+            if matches!(self.events.pending_deletes().await, Ok(0)) {
+                return Waited::Done;
+            }
+            if asked.is_none() && self.is_wanted().await {
+                asked = Some(Instant::now());
+            }
+            let why = if asked.is_some_and(|a| a.elapsed() >= limits.yield_after) {
+                Waited::GaveWay
+            } else if started.elapsed() >= limits.step {
+                Waited::TooLong
+            } else {
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(Duration::from_millis(500));
+                continue;
+            };
+            self.stop_deletes().await;
+            return why;
+        }
+    }
+
+    /// Stops every delete of events and confirms that none is left. A store that answers
+    /// nothing for as long as the lease is given up on: whatever protects looks for the delete
+    /// itself.
+    async fn stop_deletes(&self) {
+        let give_up = self.limits().lease;
+        let mut silent_since: Option<Instant> = None;
+        let mut pause = Duration::from_millis(50);
+        loop {
+            if let Err(e) = self.events.cancel_deletes().await {
+                tracing::warn!(error = %e, "a delete of events is not stopped yet");
+            }
+            match self.events.pending_deletes().await {
+                Ok(0) => return,
+                Ok(_) => silent_since = None,
+                Err(e) => {
+                    if silent_since.get_or_insert_with(Instant::now).elapsed() >= give_up {
+                        tracing::error!(error = %e, "a delete could not be confirmed gone");
+                        return;
+                    }
+                }
+            }
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_secs(5));
+        }
     }
 
     async fn remember(&self, record: &PassRecord) -> Result<(), StoreError> {
@@ -669,7 +1198,7 @@ impl StoreRetention {
     }
 
     /// Runs passes every `interval`, and at once after settings are applied, until `stop`
-    /// resolves.
+    /// resolves. No pass runs before the stores hold no rule that deletes.
     pub async fn run(
         self: Arc<Self>,
         state: AppState,
@@ -682,11 +1211,12 @@ impl StoreRetention {
             tracing::error!("retention is not run: the admin module is not registered");
             return;
         };
+        drop(self.settings.set(settings.clone()));
         let lease = Lease::new(leases, LEASE, self.env.as_ref());
         let work = async {
-            if let Err(e) = self.prepare(true).await {
-                // Each pass does it again before it deletes.
-                tracing::warn!(error = %e, "retention could not prepare the stores");
+            while let Err(e) = self.prepare(true).await {
+                tracing::error!(error = %e, "retention does not start");
+                tokio::time::sleep(self.every.min(Duration::from_secs(60))).await;
             }
             loop {
                 match self.pass(settings.as_ref(), &lease).await {
@@ -697,8 +1227,8 @@ impl StoreRetention {
                             rows = n.credential_records,
                             captures = n.captures,
                             problems = ?r.problems,
-                            "retention counted and deleted nothing; deletion starts with the \
-                             next pass"
+                            "retention counted and deleted nothing; deletion starts one \
+                             interval later"
                         );
                     }
                     Ok(Some(r)) if r.problems.is_empty() => tracing::info!(
@@ -734,25 +1264,11 @@ impl RetentionApplier for StoreRetention {
         Box::pin(async move {
             let policy = policy_of(s);
             policy.validate()?;
-            let lock = self.lock().await?;
-            if !self.counted().await? {
-                // Nothing that deletes reaches a store before the first count.
-                self.events
-                    .remove_delete_rules(true)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(Shield::new(lock));
-            }
-            let held = self
-                .jobs(&policy)
-                .holds_events()
-                .await
-                .map_err(|e| e.to_string())?;
-            // The events store deletes by itself once it has a rule: it is touched last, and only
-            // when the buckets took theirs.
+            // A longer period keeps more: no delete under a shorter one stays under way.
+            let lock = self.protect().await?;
             let mut problems = self.reconcile_buckets(&policy).await;
             if problems.is_empty() {
-                problems = self.reconcile_events(&policy, held).await;
+                problems = self.reconcile_events(&policy).await;
             }
             if problems.is_empty() {
                 Ok(Shield::new(lock))
@@ -767,13 +1283,20 @@ impl RetentionApplier for StoreRetention {
             let text = |e: rsh_store::StoreError| e.to_string();
             let policy = policy_of(s);
             policy.validate()?;
-            let held = self.jobs(&policy).holds_events().await.map_err(text)?;
-            let mut out = self
-                .events
-                .retention_drift(&policy, !held)
-                .await
-                .map_err(text)?
-                .into_all();
+            let mut out: Vec<String> = self
+                .blocked
+                .lock()
+                .as_ref()
+                .map(|why| format!("retention has not started: {why}"))
+                .into_iter()
+                .collect();
+            out.extend(
+                self.events
+                    .retention_drift(&policy)
+                    .await
+                    .map_err(text)?
+                    .into_all(),
+            );
             for (_, bucket) in self.named_buckets() {
                 out.extend(bucket.retention_drift(&policy).await.map_err(text)?);
             }
@@ -786,7 +1309,7 @@ impl RetentionApplier for StoreRetention {
             match self.previous().await? {
                 None => out.push("no expiry pass has run yet".to_owned()),
                 Some(p) if p.counted_at.is_some() => out.push(
-                    "the first pass only counted: deletion starts with the next one".to_owned(),
+                    "the last pass only counted: deletion starts one interval later".to_owned(),
                 ),
                 Some(p) if p.settings != digest(s) => {
                     out.push("no expiry pass has run with these settings yet".to_owned());
@@ -825,14 +1348,7 @@ impl RetentionGuard for StoreRetention {
     }
 
     fn shield(&self) -> BoxFuture<'_, Result<Shield, String>> {
-        Box::pin(async move {
-            let lock = self.lock().await?;
-            self.events
-                .remove_delete_rules(false)
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(Shield::new(lock))
-        })
+        Box::pin(async move { Ok(Shield::new(self.protect().await?)) })
     }
 
     fn cover(&self, case: CaseId) -> BoxFuture<'_, Result<(), String>> {
@@ -840,6 +1356,9 @@ impl RetentionGuard for StoreRetention {
             let text = |e: rsh_store::StoreError| e.to_string();
             self.token_trip_rows(Some(case)).await?;
             let jobs = self.jobs_for_objects(&self.baseline);
+            // From here on every delete of events spares what the case refers to, one that was
+            // sent and has not run included.
+            jobs.protect_case(case).await.map_err(text)?;
             let row = self.state.get::<CaseRow>(case).await.map_err(text)?;
             if row.is_some_and(|r| r.record.legal_hold) {
                 let report = jobs.set_case_legal_hold(case, true).await.map_err(text)?;
@@ -853,8 +1372,27 @@ impl RetentionGuard for StoreRetention {
                     );
                 }
             }
-            jobs.keep_case_objects(Some(case)).await.map_err(text)?;
             Ok(())
+        })
+    }
+
+    fn alert_sessions(
+        &self,
+        alert: AlertId,
+    ) -> BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>> {
+        Box::pin(async move {
+            let id = Id::<rsh_core::ids::kind::Alert>::from_uuid(alert.uuid())
+                .map_err(|e| e.to_string())?;
+            let found = self
+                .jobs(&self.baseline)
+                .alert_sessions(id)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(Some(AlertSessionCoverage {
+                sessions_total: found.total,
+                sessions_kept: u64::try_from(found.sessions.len()).unwrap_or(u64::MAX),
+                complete: found.complete,
+            }))
         })
     }
 

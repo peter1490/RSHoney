@@ -9,6 +9,7 @@
 
 pub mod clickhouse;
 pub mod columns;
+pub mod expiry;
 pub mod ingest;
 pub mod memory;
 pub mod query;
@@ -17,6 +18,7 @@ pub mod schema;
 pub mod sql;
 
 use std::pin::Pin;
+use std::time::Duration;
 
 use futures::Stream;
 use rsh_base::BoxFuture;
@@ -30,6 +32,7 @@ use crate::retention::RetentionPolicy;
 
 pub use clickhouse::ClickHouseEventStore;
 pub use columns::{ColumnInfo, ColumnOrigin, ColumnRef};
+pub use expiry::{RefMark, RefScope, References, Spare};
 pub use ingest::{IngestError, IngestFailure, IngestStats, Ingester, Receipt};
 pub use memory::MemoryEventStore;
 pub use query::{
@@ -291,11 +294,7 @@ pub trait EventStore: Send + Sync + 'static {
     /// and unlike the reads, it takes a range of any length. A store with no retention of its
     /// own refuses.
     fn count_matching<'a>(&'a self, _req: &'a DeleteRequest) -> BoxFuture<'a, StoreResult<u64>> {
-        Box::pin(async {
-            Err(StoreError::invalid(
-                "this events store applies no retention",
-            ))
-        })
+        Box::pin(async { no_retention() })
     }
 
     /// Recomputes every roll-up over `range` (whole UTC days) from the stored events.
@@ -342,63 +341,156 @@ pub trait EventStore: Send + Sync + 'static {
         })
     }
 
-    /// Puts the retention periods of `policy` on the store as its own rules (ClickHouse TTL).
-    /// With `delete_events` false the event rows get no delete rule, so that a job which spares
-    /// held evidence is what deletes them (aggregates and the tier move stay). Applying is
-    /// idempotent. A store with no retention of its own refuses.
+    /// Puts the moves between tiers of `policy` on the store (ClickHouse TTL `TO VOLUME`). No
+    /// rule of the store deletes: every delete is one the caller sends. A rule that deletes,
+    /// found on the store, is removed first. A store with no retention of its own refuses.
     fn apply_retention<'a>(
         &'a self,
         _policy: &'a RetentionPolicy,
-        _delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async {
-            Err(StoreError::invalid(
-                "this events store applies no retention",
-            ))
-        })
+        Box::pin(async { no_retention() })
     }
 
     /// Reads the rules back and says how they differ from what
-    /// [`apply_retention`](Self::apply_retention) with the same arguments would set, the rows
-    /// already stored included; empty when the store holds exactly that. A store with no
-    /// retention of its own refuses.
+    /// [`apply_retention`](Self::apply_retention) would set, a rule that deletes included;
+    /// empty when the store holds exactly that. A store with no retention of its own refuses.
     fn retention_drift<'a>(
         &'a self,
         _policy: &'a RetentionPolicy,
-        _delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
-        Box::pin(async {
-            Err(StoreError::invalid(
-                "this events store applies no retention",
-            ))
-        })
+        Box::pin(async { no_retention() })
     }
 
-    /// Removes every rule of the store that deletes event rows by age (with `rollups`, roll-up
-    /// rows too) and keeps the moves between tiers. Once it returns, no rule reaches the rows
-    /// already stored. Nothing to do when there is no such rule. A store with no retention of
-    /// its own refuses.
-    fn remove_delete_rules<'a>(&'a self, _rollups: bool) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async {
-            Err(StoreError::invalid(
-                "this events store applies no retention",
-            ))
-        })
-    }
-
-    /// Lets the store's expiry work again. A rule change stops it while it works, and a
-    /// process that died in between left it stopped. A store with no retention of its own
+    /// Removes every rule of the store that deletes rows by age (an older version set them;
+    /// somebody may set one by hand) and keeps the moves between tiers. Once it returns, no
+    /// rule of the store, and no work a removed rule started, can delete a row: it waits for
+    /// that at most `limit`, then answers an error. A store with no retention of its own
     /// refuses.
-    fn resume_expiry<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async {
-            Err(StoreError::invalid(
-                "this events store applies no retention",
-            ))
+    fn remove_delete_rules<'a>(&'a self, _limit: Duration) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// A mark to take before reading what the cases refer to: what is protected after it is
+    /// spared by every delete that carries it.
+    fn reference_mark<'a>(&'a self) -> BoxFuture<'a, StoreResult<RefMark>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Replaces the set `scope` by `references`.
+    fn set_references<'a>(
+        &'a self,
+        _scope: &'a RefScope,
+        _references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Protects `references`: every delete whose mark is older than this call spares them.
+    fn add_protected<'a>(&'a self, _references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Forgets the set `scope`.
+    fn drop_references<'a>(&'a self, _scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// How many rows of `req` a delete sparing `spare` would take.
+    fn count_sparing<'a>(
+        &'a self,
+        _req: &'a DeleteRequest,
+        _spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// The days (their first instant, oldest first, at most `max`) that hold rows of `req` a
+    /// delete sparing `spare` would take.
+    fn days_sparing<'a>(
+        &'a self,
+        _req: &'a DeleteRequest,
+        _spare: &'a Spare,
+        _max: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<Timestamp>>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Sends the delete of the rows of `req` that lie in the day starting at `day`, sparing
+    /// `spare`, and returns without waiting for it: [`pending_deletes`](Self::pending_deletes)
+    /// says when it is finished.
+    fn start_delete<'a>(
+        &'a self,
+        _req: &'a DeleteRequest,
+        _spare: &'a Spare,
+        _day: Timestamp,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Deletes the rows of `req` but those `spare` names, waiting for it; how many matched.
+    fn delete_sparing<'a>(
+        &'a self,
+        _req: &'a DeleteRequest,
+        _spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// How many deletes of event rows are not finished, whoever sent them.
+    fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// Stops every unfinished delete of event rows, whoever sent it. Rows already removed stay
+    /// removed.
+    fn cancel_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async { no_retention() })
+    }
+
+    /// The distinct sessions of the rows of `range` matching `filter`, at most `max`, and
+    /// whether there are more.
+    fn sessions_matching<'a>(
+        &'a self,
+        range: &'a TimeRange,
+        filter: &'a Filter,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<String>, bool)>> {
+        Box::pin(async move {
+            let limit = u32::try_from(max.saturating_add(2)).unwrap_or(u32::MAX);
+            let found = self
+                .aggregate(&AggregateQuery {
+                    range: *range,
+                    filter: filter.clone(),
+                    aggregation: Aggregation::TopN {
+                        column: "rshoney_session_id".into(),
+                        limit,
+                    },
+                })
+                .await?;
+            let AggregateResult::Terms(terms) = found else {
+                return Err(StoreError::invalid("unexpected aggregation result"));
+            };
+            let mut sessions: Vec<String> = terms
+                .into_iter()
+                .filter_map(|t| match t.key {
+                    FlatValue::String(s) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            let more = sessions.len() > max;
+            sessions.truncate(max);
+            Ok((sessions, more))
         })
     }
 
     /// Reachability and schema version.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
+}
+
+fn no_retention<T>() -> StoreResult<T> {
+    Err(StoreError::invalid(
+        "this events store applies no retention",
+    ))
 }
 
 /// Largest network whose addresses [`EventStore::delete_rollup_network`]'s default body

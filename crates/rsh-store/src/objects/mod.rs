@@ -34,8 +34,8 @@ mod s3;
 
 pub use crate::state::model::ObjectKind;
 pub use lifecycle::{
-    CAPTURES_EXPIRY_RULE, EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, RuleAction, lifecycle_rules,
-    parse_lifecycle_xml, render_lifecycle_xml,
+    CAPTURES_EXPIRY_RULE, LifecycleRule, RuleAction, lifecycle_rules, parse_lifecycle_xml,
+    render_lifecycle_xml,
 };
 pub use memory::MemoryObjects;
 pub use s3::S3ObjectStore;
@@ -98,8 +98,8 @@ pub struct PutOptions {
     /// Digest the caller expects: the write fails with [`StoreError::Integrity`] (and stores
     /// nothing) when the bytes differ.
     pub expected: Option<Sha256Digest>,
-    /// Tag the object `rsh-retention=expire`, so the lifecycle rule of the captures bucket may
-    /// delete it after the capture retention period. Ignored if the object already exists.
+    /// Ignored: no rule of a bucket expires objects any more (the retention pass deletes
+    /// them). Kept until the writers that set it are gone.
     pub expirable: bool,
 }
 
@@ -153,16 +153,6 @@ pub trait ObjectStoreExt: ObjectStore {
     /// Whether a legal hold is set. [`StoreError::NotFound`] when the object is absent.
     fn legal_hold<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>>;
 
-    /// Sets or clears the `rsh-retention=expire` tag. [`StoreError::NotFound`] when absent.
-    fn set_expirable<'a>(
-        &'a self,
-        sha256: &'a Sha256Digest,
-        on: bool,
-    ) -> BoxFuture<'a, StoreResult<()>>;
-
-    /// Whether the object carries the `rsh-retention=expire` tag.
-    fn expirable<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>>;
-
     /// Reachability of the backend and existence of the bucket.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
 
@@ -192,11 +182,11 @@ pub trait ObjectStoreExt: ObjectStore {
         })
     }
 
-    /// Takes the rule that expires tagged objects out of the bucket's lifecycle and leaves the
-    /// others (unfinished uploads, staging, old versions, storage classes) as `policy` sets
-    /// them. Nothing to do when the bucket holds no such rule. A store with no lifecycle of its
-    /// own refuses.
-    fn suspend_expiry<'a>(
+    /// Takes the rule an older version set, which expires tagged captures, out of the bucket's
+    /// lifecycle and leaves the others (unfinished uploads, staging, old versions, storage
+    /// classes) as `policy` sets them. Nothing to do when the bucket holds no such rule. A
+    /// store with no lifecycle of its own refuses.
+    fn remove_delete_rules<'a>(
         &'a self,
         _policy: &'a RetentionPolicy,
     ) -> BoxFuture<'a, StoreResult<()>> {

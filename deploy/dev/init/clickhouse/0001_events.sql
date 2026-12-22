@@ -3,9 +3,9 @@
 --
 -- RSHoney events store: the events table (rsh-core flat projection plus store columns),
 -- roll-up tables and their materialised views. Idempotent: safe to re-apply
--- (`just dev-migrate`). No rule here deletes data: the retention pass of the API sets
--- the delete rules (docs/06 §8), and only when retention is applied.
--- Schema version 1, checksum 2eb57039b27677502ccc350788ba7bd5518708873e870292fa1e01eebeea889c
+-- (`just dev-migrate`). No rule of any table deletes data: the retention pass of the
+-- API sends every delete itself (docs/06 §8), and only when retention is applied.
+-- Schema version 1, checksum 11fc49f561d213d80c9167ddc79cd7a3a6923bb1e6d610503c744136dd269b55
 
 -- schema_version.table
 CREATE TABLE IF NOT EXISTS `rsh_schema_version`
@@ -914,5 +914,16 @@ SETTINGS index_granularity = 8192, non_replicated_deduplication_window = 1000;
 CREATE MATERIALIZED VIEW IF NOT EXISTS `events_session_daily_mv` TO `events_session_daily` AS
 SELECT toDate(`timestamp`) AS `bucket`, ifNull(toString(`rshoney_session_id`), '') AS `rshoney_session_id`, ifNull(toString(`rshoney_decoy_id`), '') AS `rshoney_decoy_id`, ifNull(`source_ip`, toIPv6('::')) AS `source_ip`, count() AS `events`, countIf(`event_dataset` = 'rshoney.credential') AS `credential_attempts`, countIf(`event_dataset` = 'rshoney.command') AS `commands`, countIf(`event_dataset` = 'rshoney.file') AS `files`, countIf(notEmpty(`rshoney_attribution_vuln`)) AS `exploit_events`, max(`rshoney_novelty`) AS `max_novelty`, min(`timestamp`) AS `first_seen`, max(`timestamp`) AS `last_seen` FROM `events` WHERE isNotNull(`rshoney_session_id`) GROUP BY `bucket`, `rshoney_session_id`, `rshoney_decoy_id`, `source_ip`;
 
+-- references.table
+CREATE TABLE IF NOT EXISTS `events_refs`
+(
+    `scope` String,
+    `kind` LowCardinality(String),
+    `value` String,
+    `generation` UInt64 DEFAULT toUnixTimestamp64Micro(now64(6))
+)
+ENGINE = MergeTree
+ORDER BY (`scope`, `kind`, `value`);
+
 -- schema_version.record
-INSERT INTO `rsh_schema_version` (`component`, `version`, `checksum`) VALUES ('events', 1, '2eb57039b27677502ccc350788ba7bd5518708873e870292fa1e01eebeea889c');
+INSERT INTO `rsh_schema_version` (`component`, `version`, `checksum`) VALUES ('events', 1, '11fc49f561d213d80c9167ddc79cd7a3a6923bb1e6d610503c744136dd269b55');

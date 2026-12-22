@@ -532,8 +532,8 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     if cfg.retention.apply {
         tracing::info!(
             every_secs = cfg.retention.interval_secs,
-            "retention is applied: the first pass only counts, later ones delete what is past \
-             its period and no case refers to"
+            "retention is applied: a pass under new or shorter periods only counts, later ones \
+             delete what is past its period and no case refers to"
         );
         builder = builder.with_port::<dyn rsh_api::modules::admin::settings::RetentionApplier>(
             retention.clone(),

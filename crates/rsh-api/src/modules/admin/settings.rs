@@ -302,10 +302,12 @@ pub struct RetentionRecord {
 pub struct RetentionView {
     /// Settings recorded here (the defaults until first changed).
     pub settings: RetentionSettings,
-    /// Whether this server applies them to the stores. When it does not, the stores keep what
-    /// their own configuration says, and changes answer `not_configured`.
-    // `true` only when the rules read back from the stores as these settings and an expiry
-    // pass has run with them; the reasons for `false` are logged.
+    /// Whether these settings are being carried out: no store has a rule that deletes by
+    /// itself, the rules that move data and clear leftovers read back as these settings, and
+    /// the last expiry pass deleted under them (it did not only count), recently, with nothing
+    /// left over and no problem. Also `false` on a server that does not apply retention, where
+    /// changes answer `not_configured`.
+    // The reasons for `false` are logged.
     pub enforced: bool,
     /// Floors below which a change takes two people.
     pub floors: RetentionFloors,
@@ -348,8 +350,9 @@ pub struct RetentionCounts {
 pub struct RetentionPassView {
     /// When it finished.
     pub finished_at: Timestamp,
-    /// Nothing was deleted: the counts are what would be. The first pass of a deployment only
-    /// counts, and deletion starts at the next scheduled one.
+    /// Nothing was deleted: the counts are what would be. The first pass of a deployment, and
+    /// the first one after a period got shorter, only count; deletion starts one interval
+    /// later.
     pub counted_only: bool,
     /// What it deleted, or counted.
     pub counts: RetentionCounts,
@@ -390,6 +393,19 @@ pub struct RetentionPreviewParams {
     pub case_legal_days: Option<u32>,
 }
 
+/// How much of an alert's sessions a case keeps as evidence, said when the alert lists only
+/// some of them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct AlertSessionCoverage {
+    /// Sessions the alert has, at least.
+    pub sessions_total: u64,
+    /// Sessions kept as evidence of the case.
+    pub sessions_kept: u64,
+    /// Whether every session of the alert is among them. When not, the alert's grouping does
+    /// not say which events are its own: attach the missing sessions as items.
+    pub complete: bool,
+}
+
 /// Held while data that a case is to refer to is being recorded ([`RetentionGuard::shield`]).
 /// Dropping it lets the expiry passes look again.
 pub struct Shield(#[allow(dead_code, reason = "held for its drop")] Box<dyn std::any::Any + Send>);
@@ -408,13 +424,12 @@ pub trait RetentionGuard: Send + Sync + 'static {
     fn baseline(&self) -> RetentionSettings;
 
     /// Call before a change that makes data case evidence is stored, and keep the result until
-    /// [`cover`](Self::cover) has run: every rule by which a store deletes on its own is
-    /// removed, and no expiry pass puts one back or deletes meanwhile. On an error, nothing
-    /// must be stored.
+    /// [`cover`](Self::cover) has run: no store deletes by a rule of its own, no delete of
+    /// events is under way and none starts meanwhile. On an error, nothing must be stored.
     fn shield(&self) -> BoxFuture<'_, Result<Shield, String>>;
 
-    /// Call once such a change of `case` is stored: the object holds and expiry tags of the
-    /// stored objects it refers to.
+    /// Call once such a change of `case` is stored: what it refers to is spared by every delete
+    /// from then on, and its stored objects carry the case's hold.
     fn cover(&self, case: rsh_core::CaseId) -> BoxFuture<'_, Result<(), String>>;
 
     /// Call before a lifted hold of `case` is stored: takes off the object holds that this case
@@ -429,6 +444,12 @@ pub trait RetentionGuard: Send + Sync + 'static {
 
     /// The last expiry pass, `None` before the first.
     fn last_pass(&self) -> BoxFuture<'_, Result<Option<RetentionPassView>, String>>;
+
+    /// What a case that refers to `alert` keeps of its sessions (`None`: nothing to say).
+    fn alert_sessions(
+        &self,
+        alert: rsh_core::AlertId,
+    ) -> BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>>;
 }
 
 /// In-memory [`RetentionGuard`]: no store, so nothing to keep, to count or to delete.
@@ -460,6 +481,13 @@ impl RetentionGuard for MemoryRetentionGuard {
     }
 
     fn last_pass(&self) -> BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn alert_sessions(
+        &self,
+        _: rsh_core::AlertId,
+    ) -> BoxFuture<'_, Result<Option<AlertSessionCoverage>, String>> {
         Box::pin(async { Ok(None) })
     }
 }

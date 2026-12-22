@@ -205,38 +205,17 @@ impl std::fmt::Display for TtlRule {
     }
 }
 
-/// The events table's TTL rules of `r`. Without `delete_events`, no rule deletes event rows.
-pub fn events_ttl_rules(r: &RetentionPolicy, delete_events: bool) -> Vec<TtlRule> {
-    let mut rules = Vec::new();
-    if delete_events {
-        rules.push(TtlRule {
-            days: r.credentials_days,
-            action: TtlAction::Delete,
-            only: Some(("event_dataset".into(), "rshoney.credential".into())),
-        });
-        if let Some(d) = r.internal_events_days {
-            rules.push(TtlRule {
-                days: d,
-                action: TtlAction::Delete,
-                only: Some(("rshoney_decoy_exposure".into(), "internal".into())),
-            });
-        }
-    }
-    if let Some(v) = &r.events_cold_volume {
-        rules.push(TtlRule {
+/// The events table's TTL rules of `r`: the move to the cold volume. No rule of any table
+/// deletes: the retention pass sends every delete itself.
+pub fn events_ttl_rules(r: &RetentionPolicy) -> Vec<TtlRule> {
+    r.events_cold_volume
+        .iter()
+        .map(|v| TtlRule {
             days: r.events_hot_days,
             action: TtlAction::Move(v.clone()),
             only: None,
-        });
-    }
-    if delete_events {
-        rules.push(TtlRule {
-            days: r.events_total_days,
-            action: TtlAction::Delete,
-            only: None,
-        });
-    }
-    rules
+        })
+        .collect()
 }
 
 fn rule_sql(age_of: &str, rule: &TtlRule) -> String {
@@ -260,8 +239,7 @@ fn ttl_clause(rules: &[TtlRule]) -> String {
     rendered.join(",\n    ")
 }
 
-/// The `ALTER TABLE` that leaves `table` with exactly `rules` (those of the events table, so
-/// none of them deletes unless the caller means it), or with none.
+/// The `ALTER TABLE` that leaves `table` with exactly `rules`, or with none.
 pub(crate) fn set_ttl_statement(table: &str, rules: &[TtlRule]) -> DdlStatement {
     let sql = if rules.is_empty() {
         format!("ALTER TABLE {} REMOVE TTL", ident(table))
@@ -403,46 +381,6 @@ pub fn parse_table_ttl(create_query: &str) -> Result<Vec<TtlRule>, String> {
         .collect()
 }
 
-/// The condition on `system.parts` under which a part is not dated by `rules`, which is not
-/// empty. A part records the expiry of its newest row under the unconditional delete rule, and
-/// the expressions of the conditional and tier rules it was dated by.
-pub(crate) fn stale_part_condition(rules: &[TtlRule]) -> String {
-    // The newest row: `max_time` for a `DateTime` key, `max_date` for a `Date` one.
-    let newest = "greatest(`max_time`, toDateTime(`max_date`))";
-    let unconditional = rules
-        .iter()
-        .find(|r| r.action == TtlAction::Delete && r.only.is_none());
-    let main = match unconditional {
-        // An hour of daylight saving between the two computations is no difference.
-        Some(rule) => format!(
-            "abs(toInt64(toUnixTimestamp(`delete_ttl_info_max`)) \
-             - toInt64(toUnixTimestamp({newest} + INTERVAL {} DAY))) > 7200",
-            rule.days
-        ),
-        None => "toUnixTimestamp(`delete_ttl_info_max`) != 0".to_owned(),
-    };
-    let expected = |of: fn(&TtlRule) -> bool| {
-        let mut days: Vec<u32> = rules.iter().filter(|r| of(r)).map(|r| r.days).collect();
-        days.sort_unstable();
-        days.dedup();
-        let list: Vec<String> = days.iter().map(u32::to_string).collect();
-        format!("CAST([{}], 'Array(UInt32)')", list.join(", "))
-    };
-    let recorded = |column: &str| {
-        format!(
-            "arraySort(arrayDistinct(arrayMap(e -> toUInt32OrZero(\
-             extract(e, 'toIntervalDay\\\\(([0-9]+)\\\\)')), `{column}`)))"
-        )
-    };
-    format!(
-        "{main} OR {} != {} OR {} != {}",
-        recorded("rows_where_ttl_info.expression"),
-        expected(|r| r.action == TtlAction::Delete && r.only.is_some()),
-        recorded("move_ttl_info.expression"),
-        expected(|r| matches!(r.action, TtlAction::Move(_))),
-    )
-}
-
 /// How `found` differs from `expected`, as sentences about `table`.
 pub(crate) fn ttl_differences(table: &str, expected: &[TtlRule], found: &[TtlRule]) -> Vec<String> {
     let mut out = Vec::new();
@@ -450,9 +388,16 @@ pub(crate) fn ttl_differences(table: &str, expected: &[TtlRule], found: &[TtlRul
         out.push(format!("{table}: the store has no rule to {rule}"));
     }
     for rule in found.iter().filter(|r| !expected.contains(r)) {
-        out.push(format!(
-            "{table}: the store would {rule}, which the settings do not say"
-        ));
+        if rule.action == TtlAction::Delete {
+            out.push(format!(
+                "{table}: the store has a rule that deletes rows by itself ({rule}), which \
+                 spares no case evidence"
+            ));
+        } else {
+            out.push(format!(
+                "{table}: the store would {rule}, which the settings do not say"
+            ));
+        }
     }
     out
 }
@@ -487,9 +432,8 @@ fn events_table(o: &EventsSchemaOptions) -> String {
     s.push_str(")\nENGINE = ReplacingMergeTree\n");
     s.push_str("PARTITION BY toDate(`timestamp`)\n");
     let _ = writeln!(s, "ORDER BY (`timestamp`, {})", ident(KEY_COLUMN));
-    // The moves between tiers only: what deletes rows is set by the retention pass, never by
-    // a migration.
-    let moves = events_ttl_rules(&o.retention, false);
+    // The moves between tiers only: no rule of any table deletes.
+    let moves = events_ttl_rules(&o.retention);
     if !moves.is_empty() {
         let _ = writeln!(s, "TTL {}", ttl_clause(&moves));
     }
@@ -660,13 +604,33 @@ fn rollup_mv(spec: &RollupSpec, events_table: &str) -> String {
     )
 }
 
-fn version_table() -> String {
+pub(crate) fn version_table() -> String {
     format!(
         "CREATE TABLE IF NOT EXISTS {}\n(\n    `component` String,\n    `version` UInt32,\n    \
          `checksum` String,\n    `applied_at` DateTime64(3, 'UTC') DEFAULT now64(3)\n)\n\
          ENGINE = ReplacingMergeTree(`applied_at`)\nORDER BY `component`",
         ident(SCHEMA_VERSION_TABLE)
     )
+}
+
+/// The table of the references the deletes of `events_table` read.
+pub(crate) fn references_table_name(events_table: &str) -> String {
+    format!("{events_table}_refs")
+}
+
+/// The statement that creates it. A reference is a value of one kind in the set of one scope;
+/// `generation` is when it was written, by the server's clock.
+pub(crate) fn references_table(events_table: &str) -> DdlStatement {
+    DdlStatement {
+        label: "references.table".into(),
+        sql: format!(
+            "CREATE TABLE IF NOT EXISTS {}\n(\n    `scope` String,\n    \
+             `kind` LowCardinality(String),\n    `value` String,\n    \
+             `generation` UInt64 DEFAULT toUnixTimestamp64Micro(now64(6))\n)\n\
+             ENGINE = MergeTree\nORDER BY (`scope`, `kind`, `value`)",
+            ident(&references_table_name(events_table))
+        ),
+    }
 }
 
 /// The statements that create the schema, in order. Idempotent: `IF NOT EXISTS` everywhere,
@@ -726,26 +690,7 @@ pub fn events_ddl(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
             sql: rollup_mv(spec, &o.table),
         });
     }
-    out
-}
-
-/// The TTL statements of the roll-up tables under `o`, in the order of [`Rollup::ALL`].
-pub(crate) fn rollup_ttl_statements(o: &EventsSchemaOptions) -> Vec<DdlStatement> {
-    let mut out = Vec::new();
-    for r in Rollup::ALL {
-        let spec = r.spec();
-        let sql = match spec.retention.days(&o.retention) {
-            Some(days) => format!(
-                "ALTER TABLE {} MODIFY TTL `bucket` + INTERVAL {days} DAY DELETE",
-                ident(&spec.table(&o.table))
-            ),
-            None => format!("ALTER TABLE {} REMOVE TTL", ident(&spec.table(&o.table))),
-        };
-        out.push(DdlStatement {
-            label: format!("rollup.{}.ttl", spec.suffix),
-            sql,
-        });
-    }
+    out.push(references_table(&o.table));
     out
 }
 
@@ -781,8 +726,8 @@ pub fn render_init_sql(o: &EventsSchemaOptions) -> String {
          --\n\
          -- RSHoney events store: the events table (rsh-core flat projection plus store columns),\n\
          -- roll-up tables and their materialised views. Idempotent: safe to re-apply\n\
-         -- (`just dev-migrate`). No rule here deletes data: the retention pass of the API sets\n\
-         -- the delete rules (docs/06 §8), and only when retention is applied.\n",
+         -- (`just dev-migrate`). No rule of any table deletes data: the retention pass of the\n\
+         -- API sends every delete itself (docs/06 §8), and only when retention is applied.\n",
     );
     let _ = writeln!(
         s,
@@ -874,13 +819,31 @@ mod tests {
             events_cold_volume: Some("cold".into()),
             ..RetentionPolicy::default()
         };
+        // As a version that let the store delete left it.
+        let older = |only: Option<(&str, &str)>, days, action| TtlRule {
+            days,
+            action,
+            only: only.map(|(c, v)| (c.to_owned(), v.to_owned())),
+        };
+        let written = vec![
+            older(
+                Some(("event_dataset", "rshoney.credential")),
+                60,
+                TtlAction::Delete,
+            ),
+            older(None, 90, TtlAction::Move("cold".into())),
+            older(None, 395, TtlAction::Delete),
+        ];
         let read = parse_table_ttl(create).unwrap();
-        assert_eq!(read, events_ttl_rules(&policy, true));
-        assert!(ttl_differences("e", &events_ttl_rules(&policy, true), &read).is_empty());
-        assert_eq!(
-            ttl_differences("e", &events_ttl_rules(&policy, false), &read).len(),
-            2,
-            "both delete rules are beyond what a hold allows"
+        assert_eq!(read, written);
+        assert_eq!(events_ttl_rules(&policy), written[1..2]);
+        let differences = ttl_differences("e", &events_ttl_rules(&policy), &read);
+        assert_eq!(differences.len(), 2, "both delete rules are found");
+        assert!(
+            differences
+                .iter()
+                .all(|d| d.contains("deletes rows by itself")),
+            "{differences:?}"
         );
         assert!(
             parse_table_ttl("CREATE TABLE t (`a` UInt8 COMMENT ' TTL ') ENGINE = Log")
@@ -889,14 +852,8 @@ mod tests {
         );
         assert!(parse_table_ttl("CREATE TABLE t TTL a + toIntervalMonth(1)").is_err());
         // What this module writes reads back.
-        let rendered = format!(
-            "x TTL {} SETTINGS y = 1",
-            ttl_clause(&events_ttl_rules(&policy, true))
-        );
-        assert_eq!(
-            parse_table_ttl(&rendered).unwrap(),
-            events_ttl_rules(&policy, true)
-        );
+        let rendered = format!("x TTL {} SETTINGS y = 1", ttl_clause(&written));
+        assert_eq!(parse_table_ttl(&rendered).unwrap(), written);
         for hostile in [
             "",
             " TTL ",

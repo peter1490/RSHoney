@@ -372,6 +372,8 @@ impl StoreDerivedSink {
                         last_seen,
                         occurrences: s.occurrences,
                         sessions: s.sessions.clone(),
+                        sessions_total: Some(s.sessions_total),
+                        sessions_cut: Some(s.sessions_cut),
                         decoy_id: decoy_id.clone(),
                         decoys: decoy_id.iter().cloned().collect(),
                         source_ip,
@@ -420,6 +422,18 @@ impl StoreDerivedSink {
                         }
                     }
                     n.sessions = merge_list(&n.sessions, &s.sessions, super::mapping::MAX_LISTED);
+                    // A session the list has no room for, here or before it got here, is
+                    // never dropped without saying so.
+                    let left_out = s.sessions.iter().any(|x| !n.sessions.contains(x));
+                    n.sessions_cut =
+                        Some(n.sessions_cut == Some(true) || s.sessions_cut || left_out);
+                    let listed = i64::try_from(n.sessions.len()).unwrap_or(i64::MAX);
+                    n.sessions_total = Some(
+                        n.sessions_total
+                            .unwrap_or(0)
+                            .max(s.sessions_total)
+                            .max(listed),
+                    );
                     n.sources = merge_list(&n.sources, &s.sources, super::mapping::MAX_LISTED);
                     n.actors = merge_list(&n.actors, &s.actors, super::mapping::MAX_LISTED);
                     n.source_ip = n.source_ip.or(source_ip);

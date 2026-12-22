@@ -1,23 +1,17 @@
 //! S3 lifecycle rules derived from the [`RetentionPolicy`].
 //!
 //! The rules are a backstop for what has no exception: abandoned uploads, staging objects,
-//! old versions of deleted objects, optional storage-class transitions and, in the captures
-//! bucket, captures that a writer or the retention job tagged as expirable
-//! (`rsh-retention=expire`). Captures that may become evidence are never expired by a rule
-//! alone: the retention job ([`crate::jobs`]) decides, because only the state store knows
-//! about flags, cases and legal holds.
+//! old versions of deleted objects and optional storage-class transitions. No rule expires a
+//! stored object: a bucket cannot see cases, flags or legal holds, so the retention job
+//! ([`crate::jobs`]) is what deletes captures.
 
 use serde::Serialize;
 
 use crate::retention::RetentionPolicy;
 use crate::state::model::ObjectKind;
 
-/// Tag key marking an object's retention class.
-pub const RETENTION_TAG: &str = "rsh-retention";
-/// Tag value for objects the lifecycle rule may expire.
-pub const EXPIRE_VALUE: &str = "expire";
-
-/// Identifier of the one rule that expires objects holding data (tagged captures).
+/// Identifier of the rule an older version set, which expired tagged captures: removed where
+/// it is found.
 pub const CAPTURES_EXPIRY_RULE: &str = "rsh-captures-expirable";
 
 /// What a rule does.
@@ -69,10 +63,11 @@ pub struct LifecycleRule {
     pub action: RuleAction,
 }
 
-/// The rules for the bucket of `kind`, with every key under `key_prefix`.
+/// The rules for the bucket of `kind` (every kind has the same), with every key under
+/// `key_prefix`.
 pub fn lifecycle_rules(
     policy: &RetentionPolicy,
-    kind: ObjectKind,
+    _kind: ObjectKind,
     key_prefix: &str,
 ) -> Vec<LifecycleRule> {
     let objects = format!("{key_prefix}{}", super::OBJECTS_DIR);
@@ -102,16 +97,6 @@ pub fn lifecycle_rules(
             },
         },
     ];
-    if kind == ObjectKind::Capture {
-        rules.push(LifecycleRule {
-            id: CAPTURES_EXPIRY_RULE.into(),
-            prefix: objects.clone(),
-            tag: Some((RETENTION_TAG.into(), EXPIRE_VALUE.into())),
-            action: RuleAction::Expire {
-                days: policy.captures_days,
-            },
-        });
-    }
     if let Some(t) = &policy.objects_transition {
         rules.push(LifecycleRule {
             id: "rsh-transition".into(),
@@ -383,22 +368,22 @@ mod tests {
     use crate::retention::Transition;
 
     #[test]
-    fn captures_get_the_tagged_expiry() {
-        let p = RetentionPolicy::default();
-        let rules = lifecycle_rules(&p, ObjectKind::Capture, "rsh/");
-        let exp = rules
-            .iter()
-            .find(|r| r.id == "rsh-captures-expirable")
-            .unwrap();
-        assert_eq!(exp.prefix, "rsh/sha256/");
-        assert_eq!(exp.action, RuleAction::Expire { days: 30 });
-        assert_eq!(
-            exp.tag,
-            Some(("rsh-retention".to_owned(), "expire".to_owned()))
-        );
-        let samples = lifecycle_rules(&p, ObjectKind::Sample, "");
-        assert!(samples.iter().all(|r| r.id != "rsh-captures-expirable"));
-        assert!(samples.iter().any(|r| r.prefix == "staging/"));
+    fn no_rule_expires_a_stored_object() {
+        let p = RetentionPolicy {
+            objects_transition: Some(crate::retention::Transition {
+                days: 60,
+                storage_class: "COLD".into(),
+            }),
+            ..RetentionPolicy::default()
+        };
+        for kind in [ObjectKind::Capture, ObjectKind::Sample] {
+            for r in lifecycle_rules(&p, kind, "rsh/") {
+                if matches!(r.action, RuleAction::Expire { .. }) {
+                    assert_eq!(r.prefix, "rsh/staging/", "{r:?}");
+                }
+                assert_eq!(r.tag, None, "{r:?}");
+            }
+        }
     }
 
     #[test]
@@ -419,7 +404,7 @@ mod tests {
         let rules = lifecycle_rules(&p, ObjectKind::Capture, "");
         // A changed period, a disabled rule and a foreign rule are all differences.
         let xml = render_lifecycle_xml(&rules);
-        let changed = xml.replace("<Days>30</Days>", "<Days>31</Days>");
+        let changed = xml.replace("<Days>60</Days>", "<Days>61</Days>");
         assert_eq!(
             lifecycle_differences("c", &rules, &parse_lifecycle_xml(&changed)).len(),
             1
@@ -475,6 +460,13 @@ mod tests {
             assert_eq!(found.len(), 1, "{action}: {found:?}");
             assert!(found[0].contains("hand-made"), "{found:?}");
         }
+        // The rule an older version set is read by its name, tag and all, so it can be found.
+        let found = added(&format!(
+            "<Rule><ID>{CAPTURES_EXPIRY_RULE}</ID><Filter><And><Prefix>sha256/</Prefix>\
+             <Tag><Key>rsh-retention</Key><Value>expire</Value></Tag></And></Filter>\
+             <Status>Enabled</Status><Expiration><Days>30</Days></Expiration></Rule>"
+        ));
+        assert!(found[0].contains(CAPTURES_EXPIRY_RULE), "{found:?}");
         // The same things added to one of our own rules, which still does what it should.
         let staging = "<Expiration><Days>1</Days></Expiration>";
         for more in [
@@ -526,7 +518,7 @@ mod tests {
         assert!(xml.contains("<Prefix>a&amp;b&lt;</Prefix>"));
         assert!(xml.contains("<Transition><Days>60</Days><StorageClass>STANDARD_IA"));
         assert!(xml.contains("<DaysAfterInitiation>1</DaysAfterInitiation>"));
-        assert!(xml.contains("<Tag><Key>rsh-retention</Key><Value>expire</Value></Tag>"));
+        assert!(!xml.contains("<Tag>"));
         assert!(!xml.contains("a&b"));
     }
 }

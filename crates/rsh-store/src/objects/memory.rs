@@ -30,7 +30,6 @@ struct Entry {
     data: Bytes,
     created: Timestamp,
     legal_hold: bool,
-    expirable: bool,
 }
 
 #[derive(Debug, Default)]
@@ -49,6 +48,9 @@ pub struct MemoryObjects {
     retention: Mutex<Option<RetentionPolicy>>,
     /// Refuses retention rules, to test what happens when a bucket does.
     refusing: AtomicBool,
+    /// A rule that expires captures by itself is on the store (set by hand: nothing here
+    /// sets one).
+    expiry_rule: AtomicBool,
 }
 
 impl std::fmt::Debug for MemoryObjects {
@@ -76,6 +78,7 @@ impl MemoryObjects {
             env,
             retention: Mutex::new(None),
             refusing: AtomicBool::new(false),
+            expiry_rule: AtomicBool::new(false),
         }
     }
 
@@ -83,6 +86,11 @@ impl MemoryObjects {
     /// bucket that stopped answering would.
     pub fn refuse_retention(&self, on: bool) {
         self.refusing.store(on, Ordering::SeqCst);
+    }
+
+    /// Puts or removes a rule that expires captures, as an older version or a hand would.
+    pub fn set_expiry_rule(&self, on: bool) {
+        self.expiry_rule.store(on, Ordering::SeqCst);
     }
 
     /// Total bytes held.
@@ -136,7 +144,6 @@ impl MemoryObjects {
                     data,
                     created: now,
                     legal_hold: false,
-                    expirable: opts.expirable,
                 },
             );
             inner.total = total;
@@ -213,17 +220,23 @@ impl ObjectStoreExt for MemoryObjects {
                 return Err(StoreError::invalid("the bucket refuses these rules"));
             }
             *self.retention.lock() = Some(policy.clone());
+            self.expiry_rule.store(false, Ordering::SeqCst);
             Ok(())
         })
     }
 
-    fn suspend_expiry<'a>(
+    fn remove_delete_rules<'a>(
         &'a self,
         _policy: &'a RetentionPolicy,
     ) -> BoxFuture<'a, StoreResult<()>> {
         Box::pin(async move {
-            // This store keeps one policy, not rules: none is left to expire anything.
-            *self.retention.lock() = None;
+            // Removing a rule is a change of the lifecycle, which may be refused.
+            if self.expiry_rule.load(Ordering::SeqCst) && self.refusing.load(Ordering::SeqCst) {
+                return Err(StoreError::Unavailable(
+                    "the bucket refuses lifecycle changes".into(),
+                ));
+            }
+            self.expiry_rule.store(false, Ordering::SeqCst);
             Ok(())
         })
     }
@@ -233,11 +246,15 @@ impl ObjectStoreExt for MemoryObjects {
         policy: &'a RetentionPolicy,
     ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
         Box::pin(async move {
-            Ok(match &*self.retention.lock() {
+            let mut drift = match &*self.retention.lock() {
                 Some(p) if p == policy => Vec::new(),
                 Some(_) => vec!["the store holds other retention rules".to_owned()],
                 None => vec!["no retention rules were applied".to_owned()],
-            })
+            };
+            if self.expiry_rule.load(Ordering::SeqCst) {
+                drift.push("the store has a rule that expires captures by itself".to_owned());
+            }
+            Ok(drift)
         })
     }
 
@@ -348,18 +365,6 @@ impl ObjectStoreExt for MemoryObjects {
 
     fn legal_hold<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
         Box::pin(async move { self.with_entry(sha256, |e| e.legal_hold) })
-    }
-
-    fn set_expirable<'a>(
-        &'a self,
-        sha256: &'a Sha256Digest,
-        on: bool,
-    ) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async move { self.with_entry(sha256, |e| e.expirable = on) })
-    }
-
-    fn expirable<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
-        Box::pin(async move { self.with_entry(sha256, |e| e.expirable) })
     }
 
     fn health(&self) -> BoxFuture<'_, HealthReport> {

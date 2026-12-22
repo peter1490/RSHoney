@@ -23,8 +23,8 @@ use rsh_store::config::{ClickHouseConfig, QueryLimits};
 use rsh_store::events::schema::{EventsSchemaOptions, events_ddl};
 use rsh_store::events::{
     AggregateQuery, AggregateResult, Aggregation, ClickHouseEventStore, DeleteRequest, DimFilter,
-    EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, Rollup, RollupQuery,
-    SearchQuery, StoredEvent, TailQuery, TimeRange,
+    EventBatch, EventStore, ExportQuery, Filter, MemoryEventStore, Order, RefScope, References,
+    Rollup, RollupQuery, SearchQuery, Spare, StoredEvent, TailQuery, TimeRange,
 };
 use rsh_store::retention::RetentionPolicy;
 use rsh_store::{Secret, StoreError, StoreResult};
@@ -493,11 +493,16 @@ async fn clickhouse_backend() {
     step!("schema_and_health", schema_and_health(port));
     step!("retention_changes", retention_changes(&container));
     step!("retention_read_back", retention_read_back(&container));
-    step!("retention_lengthened", retention_lengthened(&container));
     step!(
         "retention_holds_and_migrations",
         retention_holds_and_migrations(&container)
     );
+    step!(
+        "retention_running_merge",
+        retention_running_merge(&container)
+    );
+    step!("retention_delete_steps", retention_delete_steps(&container));
+    step!("retention_grants", retention_grants(&container));
     step!("client_syn_columns", client_syn_columns(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
@@ -734,18 +739,25 @@ async fn fresh(
     Ok((ch, mem, env))
 }
 
-/// Retention changes on an existing schema: aggregates kept indefinitely (no TTL to remove on
-/// a new table), then bounded, then indefinitely again, each applied twice.
+/// Every table of one events store: the events table and its roll-ups.
+fn all_tables(table: &str) -> Vec<String> {
+    let mut tables = vec![table.to_owned()];
+    tables.extend(Rollup::ALL.map(|r| r.spec().table(table)));
+    tables
+}
+
+/// No period makes a rule that deletes rows: migrations and tier moves leave every table
+/// without one.
 async fn retention_changes(c: &Container) -> R<()> {
     let bounded = RetentionPolicy::default();
     let forever = RetentionPolicy {
         aggregates_days: None,
         ..RetentionPolicy::default()
     };
-    for (what, retention, expires) in [
-        ("new, indefinite", &forever, false),
-        ("bounded", &bounded, true),
-        ("indefinite again", &forever, false),
+    for (what, retention) in [
+        ("new, indefinite", &forever),
+        ("bounded", &bounded),
+        ("indefinite again", &forever),
     ] {
         let ch = ClickHouseEventStore::new(
             config(c.host_port, "events_ret"),
@@ -757,26 +769,22 @@ async fn retention_changes(c: &Container) -> R<()> {
             ch.ensure_schema()
                 .await
                 .map_err(|e| format!("{what}, round {round}: {e}"))?;
-            ch.apply_retention(retention, true)
+            ch.apply_retention(retention)
                 .await
                 .map_err(|e| format!("{what}, apply {round}: {e}"))?;
         }
-        // The hourly overview is a roll-up `aggregates_days` governs.
-        let create = client(
-            c,
-            "SELECT create_table_query FROM system.tables \
-             WHERE database = 'rsh' AND name = 'events_ret_hourly'",
-        )?;
-        if create.is_empty() || create.contains(" TTL ") != expires {
-            return Err(format!("{what}: expected TTL {expires}: {create}"));
+        for table in all_tables("events_ret") {
+            let clause = table_clause(c, &table)?;
+            if !clause.is_empty() {
+                return Err(format!("{what}: {table} has a rule: {clause}"));
+            }
         }
     }
     Ok(())
 }
 
-/// Retention applied to a running store is read back from the server's own table definitions,
-/// with and without the rules that delete event rows (a legal hold), with a tier move and an
-/// internal-decoy period, and drift is told when the server holds something else.
+/// Rules are read back from the server's own table definitions: a tier move that is not in
+/// place and a rule that deletes rows are told, and the latter can be removed.
 async fn retention_read_back(c: &Container) -> R<()> {
     let store = ClickHouseEventStore::new(
         config(c.host_port, "events_apply"),
@@ -785,237 +793,63 @@ async fn retention_read_back(c: &Container) -> R<()> {
     )
     .map_err(err("new"))?;
     store.ensure_schema().await.map_err(err("ensure_schema"))?;
-    let policy = RetentionPolicy {
-        internal_events_days: Some(40),
-        aggregates_days: None,
-        credentials_days: 60,
-        ..RetentionPolicy::default()
+    let policy = RetentionPolicy::default();
+    store.apply_retention(&policy).await.map_err(err("apply"))?;
+    let drift = store.retention_drift(&policy).await.map_err(err("drift"))?;
+    if !drift.is_empty() {
+        return Err(format!("drift after applying: {drift:?}"));
+    }
+
+    // A move to a volume the server does not have is refused, and told.
+    let cold = RetentionPolicy {
+        events_cold_volume: Some("nowhere".into()),
+        ..policy.clone()
     };
+    if store.apply_retention(&cold).await.is_ok() {
+        return Err("a move to a volume that does not exist was taken".into());
+    }
     let drift = store
-        .retention_drift(&policy, true)
+        .retention_drift(&cold)
         .await
-        .map_err(err("drift before"))?;
-    if drift.rules.is_empty() {
-        return Err("the default rules read as the new ones".into());
+        .map_err(err("drift cold"))?;
+    if !drift.rules.iter().any(|d| d.contains("has no rule to")) {
+        return Err(format!("{drift:?}"));
     }
-    for delete_events in [true, false, true] {
-        for round in 0..2 {
-            store
-                .apply_retention(&policy, delete_events)
-                .await
-                .map_err(|e| format!("apply {delete_events}, round {round}: {e}"))?;
-        }
-        settled(&store, &policy, delete_events)
-            .await
-            .map_err(|e| format!("drift after applying {delete_events}: {e}"))?;
-        // The table's own clause (column comments hold the word TTL too, so only what
-        // follows the sorting key is looked at).
-        let clause = client(
-            c,
-            "SELECT substring(create_table_query, position(create_table_query, ' ORDER BY ')) \
-             FROM system.tables WHERE database = 'rsh' AND name = 'events_apply'",
-        )?;
-        let clause = clause
-            .split(" SETTINGS ")
-            .next()
-            .unwrap_or_default()
-            .to_owned();
-        eprintln!("table clause (delete_events={delete_events}): {clause}");
-        if clause.contains(" TTL ") != delete_events {
-            return Err(format!("delete rules {delete_events}: {clause}"));
-        }
-        // The other mode is not what the server holds.
-        if store
-            .retention_drift(&policy, !delete_events)
-            .await
-            .map_err(err("drift other"))?
-            .is_empty()
-        {
-            return Err("the other mode reads as in place".into());
-        }
-    }
-    // A change made behind the store's back is told.
+
+    // Rules set behind the store's back, on the events table and on a roll-up.
     client(
         c,
         "ALTER TABLE rsh.events_apply MODIFY TTL toDateTime(timestamp) + INTERVAL 7 DAY",
     )?;
+    client(
+        c,
+        "ALTER TABLE rsh.events_apply_hourly MODIFY TTL bucket + INTERVAL 7 DAY",
+    )?;
     let drift = store
-        .retention_drift(&policy, true)
+        .retention_drift(&policy)
         .await
         .map_err(err("drift tampered"))?;
-    if !drift.rules.iter().any(|d| d.contains("after 7 days")) {
+    let told: Vec<&String> = drift
+        .rules
+        .iter()
+        .filter(|d| d.contains("deletes rows by itself"))
+        .collect();
+    if told.len() != 2 {
         return Err(format!("{drift:?}"));
     }
-    Ok(())
-}
-
-/// The days the parts of `table` are dated by: recorded expiry of the newest row, less its time.
-fn part_days(c: &Container, table: &str) -> R<BTreeSet<String>> {
-    let out = client(
-        c,
-        &format!(
-            "SELECT DISTINCT toString(round((toUnixTimestamp(delete_ttl_info_max) \
-             - toUnixTimestamp(greatest(max_time, toDateTime(max_date)))) / 86400)) \
-             FROM system.parts WHERE database = 'rsh' AND table = '{table}' AND active \
-             AND rows > 0"
-        ),
-    )?;
-    Ok(out.lines().map(str::to_owned).collect())
-}
-
-/// Waits for the background rewriting of what the parts record.
-async fn settled(
-    store: &ClickHouseEventStore,
-    policy: &RetentionPolicy,
-    delete_events: bool,
-) -> R<()> {
-    let mut last = Vec::new();
-    for _ in 0..150 {
-        let drift = store
-            .retention_drift(policy, delete_events)
-            .await
-            .map_err(err("drift"))?;
-        if drift.is_empty() {
-            return Ok(());
-        }
-        if !drift.rules.is_empty() {
-            return Err(format!("rules drift: {:?}", drift.rules));
-        }
-        last = drift.pending;
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    }
-    Err(format!("still pending: {last:?}"))
-}
-
-/// A longer period reaches the rows already stored. The server deletes by what each part
-/// records, which changing the table's TTL does not rewrite, so drift is read from the parts
-/// as well.
-async fn retention_lengthened(c: &Container) -> R<()> {
-    let short = RetentionPolicy {
-        events_total_days: 30,
-        events_hot_days: 30,
-        credentials_days: 30,
-        aggregates_days: Some(30),
-        source_rollup_days: 30,
-        ..RetentionPolicy::default()
-    };
-    let long = RetentionPolicy {
-        events_total_days: 395,
-        events_hot_days: 90,
-        credentials_days: 90,
-        aggregates_days: Some(1825),
-        source_rollup_days: 395,
-        ..RetentionPolicy::default()
-    };
-    let store = ClickHouseEventStore::new(
-        config(c.host_port, "events_long"),
-        short.clone(),
-        Arc::new(TestEnv::default()),
-    )
-    .map_err(err("new"))?;
-    store.ensure_schema().await.map_err(err("ensure_schema"))?;
     store
-        .apply_retention(&short, true)
+        .remove_delete_rules(Duration::from_secs(60))
         .await
-        .map_err(err("short"))?;
-    settled(&store, &short, true).await?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(err("clock"))?
-        .as_secs();
-    let events: Vec<Event> = (0..20u64)
-        .map(|i| {
-            let at = now.saturating_sub(10 * 86_400 + i);
-            let dataset = if i % 4 == 0 {
-                Dataset::Credential
-            } else {
-                Dataset::Http
-            };
-            let mut e = Event::new(
-                Timestamp::from_unix_seconds(i64::try_from(at).unwrap_or(0))
-                    .unwrap_or(Timestamp::UNIX_EPOCH),
-                dataset,
-            );
-            e.event.id = Some(format!("long-{i}"));
-            e
-        })
-        .collect();
-    insert(&store, &events).await?;
-    let thirty = BTreeSet::from(["30".to_owned()]);
-    let longer = BTreeSet::from(["395".to_owned()]);
-    for table in ["events_long", "events_long_hourly"] {
-        let found = part_days(c, table)?;
-        if found != thirty {
-            return Err(format!("{table} before: {found:?}"));
+        .map_err(err("remove"))?;
+    for table in ["events_apply", "events_apply_hourly"] {
+        let clause = table_clause(c, table)?;
+        if !clause.is_empty() {
+            return Err(format!("{table} keeps its rule: {clause}"));
         }
     }
-
-    store
-        .apply_retention(&long, true)
-        .await
-        .map_err(err("lengthen"))?;
-    settled(&store, &long, true).await?;
-    let found = part_days(c, "events_long")?;
-    if found != longer {
-        return Err(format!("events parts keep {found:?} days"));
-    }
-    let found = part_days(c, "events_long_hourly")?;
-    if found != BTreeSet::from(["1825".to_owned()]) {
-        return Err(format!("roll-up parts keep {found:?} days"));
-    }
-
-    // The table says the long period and the parts the short one: not enforced.
-    let clause = client(
-        c,
-        "SELECT create_table_query FROM system.tables WHERE database = 'rsh' \
-         AND name = 'events_long' FORMAT TSVRaw",
-    )?;
-    let ttl = clause
-        .split_once(" ORDER BY ")
-        .and_then(|(_, rest)| rest.split_once(" TTL "))
-        .and_then(|(_, rest)| rest.split(" SETTINGS ").next())
-        .ok_or_else(|| format!("no TTL in {clause}"))?
-        .to_owned();
-    client(
-        c,
-        "ALTER TABLE rsh.events_long MODIFY TTL toDateTime(timestamp) + INTERVAL 30 DAY \
-         SETTINGS mutations_sync = 1",
-    )?;
-    client(
-        c,
-        &format!(
-            "ALTER TABLE rsh.events_long MODIFY TTL {ttl} \
-             SETTINGS materialize_ttl_after_modify = 0"
-        ),
-    )?;
-    let drift = store
-        .retention_drift(&long, true)
-        .await
-        .map_err(err("drift stale"))?;
-    if !drift.rules.is_empty() || drift.pending.is_empty() {
-        return Err(format!("stale parts not told: {drift:?}"));
-    }
-    store
-        .apply_retention(&long, true)
-        .await
-        .map_err(err("repair"))?;
-    settled(&store, &long, true).await?;
-    let found = part_days(c, "events_long")?;
-    if found != longer {
-        return Err(format!("after repair: {found:?} days"));
-    }
-
-    // Under a hold the delete rules go; lifted, they come back and date the rows again.
-    for delete_events in [false, true] {
-        store
-            .apply_retention(&long, delete_events)
-            .await
-            .map_err(err("hold"))?;
-        settled(&store, &long, delete_events).await?;
-    }
-    let rows = client(c, "SELECT count() FROM rsh.events_long FINAL")?;
-    if rows != "20" {
-        return Err(format!("{rows} rows left of 20"));
+    let drift = store.retention_drift(&policy).await.map_err(err("drift"))?;
+    if !drift.is_empty() {
+        return Err(format!("drift after removing: {drift:?}"));
     }
     Ok(())
 }
@@ -1035,6 +869,23 @@ fn aged(days: u64, n: u64, tag: &str) -> R<Vec<Event>> {
             Ok(e)
         })
         .collect()
+}
+
+/// `n` rows of one day, 400 days ago, around its noon: one partition whatever the hour.
+fn one_day(n: i64, tag: &str) -> R<Vec<Event>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err("clock"))?
+        .as_secs();
+    let noon = i64::try_from((now / 86_400 - 400) * 86_400 + 43_200).map_err(err("noon"))?;
+    Ok((0..n)
+        .map(|i| {
+            let at = Timestamp::from_unix_seconds(noon + i % 3600).unwrap_or(Timestamp::UNIX_EPOCH);
+            let mut e = Event::new(at, Dataset::Http);
+            e.event.id = Some(format!("{tag}-{i}"));
+            e
+        })
+        .collect())
 }
 
 /// The TTL clause of `table` as the server writes it, empty when it has none.
@@ -1059,9 +910,22 @@ fn merged_rows(c: &Container, table: &str) -> R<String> {
     client(c, &format!("SELECT count() FROM rsh.{table} FINAL"))
 }
 
-/// A migration sets no rule that deletes and leaves an existing table's rules alone; delete
-/// rules are removed at once, rows already dated included; and the expiry merges run again
-/// after every change, a failed one and a process that died included.
+/// A table with the rules an older version set, expiry merges stopped, and rows past them.
+fn old_table(c: &Container, table: &str) -> R<()> {
+    client(c, &format!("SYSTEM STOP TTL MERGES rsh.{table}"))?;
+    client(
+        c,
+        &format!(
+            "ALTER TABLE rsh.{table} MODIFY TTL \
+             toDateTime(timestamp) + INTERVAL 30 DAY DELETE, \
+             toDateTime(timestamp) + INTERVAL 7 DAY DELETE WHERE rshoney_decoy_id = 'int'"
+        ),
+    )
+    .map(drop)
+}
+
+/// An older version's delete rules are removed by a migration, rows already dated included,
+/// and nothing deletes by itself afterwards, whatever state the merges were left in.
 async fn retention_holds_and_migrations(c: &Container) -> R<()> {
     let policy = RetentionPolicy::default();
     let store = ClickHouseEventStore::new(
@@ -1071,97 +935,373 @@ async fn retention_holds_and_migrations(c: &Container) -> R<()> {
     )
     .map_err(err("new"))?;
     store.ensure_schema().await.map_err(err("ensure_schema"))?;
-    for table in ["events_hold", "events_hold_hourly"] {
-        let clause = table_clause(c, table)?;
-        if !clause.is_empty() {
-            return Err(format!("a new table got a rule: {table}: {clause}"));
-        }
-    }
-
-    // Under a hold: no delete rule, rows past every period.
-    store
-        .apply_retention(&policy, false)
-        .await
-        .map_err(err("apply held"))?;
-    insert(&store, &aged(400, 10, "held")?).await?;
-    // The migration job runs again (every deployment).
-    store.ensure_schema().await.map_err(err("migrate"))?;
-    let clause = table_clause(c, "events_hold")?;
-    if !clause.is_empty() {
-        return Err(format!("a migration put a rule back: {clause}"));
-    }
+    insert(&store, &aged(400, 10, "old")?).await?;
     let rows = merged_rows(c, "events_hold")?;
     if rows != "10" {
-        return Err(format!("{rows} held rows left of 10"));
+        return Err(format!("{rows} old rows left of 10 without any rule"));
     }
 
-    // Rows dated by a delete rule, not yet merged away: removing the rule protects them.
+    // Rows dated by delete rules, not yet merged away.
     client(c, "TRUNCATE TABLE rsh.events_hold")?;
-    store
-        .apply_retention(&policy, true)
-        .await
-        .map_err(err("apply"))?;
-    client(c, "SYSTEM STOP TTL MERGES rsh.events_hold")?;
+    old_table(c, "events_hold")?;
     insert(&store, &aged(400, 10, "dated")?).await?;
-    store
-        .remove_delete_rules(false)
-        .await
-        .map_err(err("remove"))?;
-    let clause = table_clause(c, "events_hold")?;
-    if clause.contains("DELETE") || clause.contains("toIntervalDay") {
-        return Err(format!("still a rule: {clause}"));
+    // The migration of a new deployment.
+    store.ensure_schema().await.map_err(err("migrate"))?;
+    for table in all_tables("events_hold") {
+        let clause = table_clause(c, &table)?;
+        if !clause.is_empty() {
+            return Err(format!("{table} keeps a rule: {clause}"));
+        }
     }
-    if table_clause(c, "events_hold_hourly")?.is_empty() {
-        return Err("the roll-ups lost their rules too".into());
-    }
+    client(c, "SYSTEM START TTL MERGES rsh.events_hold")?;
     let rows = merged_rows(c, "events_hold")?;
     if rows != "10" {
         return Err(format!("{rows} rows left of 10 after the rules went"));
     }
+    // The same without a migration: the first protection removes them.
+    client(
+        c,
+        "ALTER TABLE rsh.events_hold_hourly MODIFY TTL bucket + INTERVAL 1 DAY",
+    )?;
     store
-        .remove_delete_rules(true)
+        .remove_delete_rules(Duration::from_secs(60))
         .await
-        .map_err(err("remove all"))?;
+        .map_err(err("remove"))?;
     let clause = table_clause(c, "events_hold_hourly")?;
     if !clause.is_empty() {
         return Err(format!("the roll-up keeps its rule: {clause}"));
     }
+    Ok(())
+}
 
-    // Each change stops the expiry merges of the table and starts them again.
-    client(c, "SYSTEM FLUSH LOGS")?;
-    let stops = client(
-        c,
-        "SELECT count() FROM system.query_log WHERE type = 'QueryFinish' \
-         AND query LIKE 'SYSTEM STOP TTL MERGES `events_hold`%'",
-    )?;
-    if stops == "0" {
-        return Err("no change stopped the expiry merges".into());
+/// A merge that started under a delete rule is waited for after the rule is gone: a
+/// protection that follows is not overtaken by it.
+async fn retention_running_merge(c: &Container) -> R<()> {
+    let store = ClickHouseEventStore::new(
+        config(c.host_port, "events_merge"),
+        RetentionPolicy::default(),
+        Arc::new(TestEnv::default()),
+    )
+    .map_err(err("new"))?;
+    store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    client(c, "SYSTEM STOP MERGES rsh.events_merge")?;
+    for n in 0..4 {
+        insert(&store, &one_day(15_000, &format!("m{n}"))?).await?;
     }
-    // A change the server refuses (no such volume) leaves them running.
-    let refused = RetentionPolicy {
-        events_cold_volume: Some("nowhere".into()),
-        ..policy.clone()
-    };
-    if store.apply_retention(&refused, true).await.is_ok() {
-        return Err("a move to a volume that does not exist was taken".into());
+    // A rule that deletes a tenth of the rows and takes seconds to evaluate, a small block at
+    // a time, so that the merge that applies it can be caught running.
+    client(
+        c,
+        "ALTER TABLE rsh.events_merge MODIFY SETTING merge_max_block_size = 64",
+    )?;
+    client(
+        c,
+        "ALTER TABLE rsh.events_merge MODIFY TTL toDateTime(timestamp) + INTERVAL 30 DAY DELETE \
+         WHERE sipHash64(repeat(assumeNotNull(event_id), 20000)) % 10 = 0 \
+         SETTINGS materialize_ttl_after_modify = 0",
+    )?;
+    client(c, "SYSTEM START MERGES rsh.events_merge")?;
+    let name = c.name.clone();
+    let merging = std::thread::spawn(move || {
+        Command::new("docker")
+            .args(["exec", &name, "clickhouse-client", "--user", "rsh"])
+            .args(["--password", PASSWORD, "--query"])
+            .arg("OPTIMIZE TABLE rsh.events_merge FINAL")
+            .output()
+    });
+    let running = "SELECT count() FROM system.merges WHERE database = 'rsh' \
+                   AND table = 'events_merge' AND NOT is_mutation";
+    let mut seen = false;
+    for _ in 0..100 {
+        if client(c, running)? != "0" {
+            seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    if !seen {
+        return Err("no merge ran".into());
+    }
+    let removed = Instant::now();
+    let busy = store.remove_delete_rules(Duration::from_millis(100)).await;
+    let still = client(c, running)?;
+    match busy {
+        Err(StoreError::Unavailable(_)) if still != "0" => {}
+        other => return Err(format!("merge running ({still}), answer {other:?}")),
+    }
+    if !table_clause(c, "events_merge")?.is_empty() {
+        return Err("the rule stays while the merge is waited for".into());
     }
     store
-        .apply_retention(&policy, true)
+        .remove_delete_rules(Duration::from_secs(240))
         .await
-        .map_err(err("after the refusal"))?;
-    client(c, "TRUNCATE TABLE rsh.events_hold")?;
-    insert(&store, &aged(400, 10, "expired")?).await?;
-    let rows = merged_rows(c, "events_hold")?;
-    if rows != "0" {
-        return Err(format!("expiry merges do not run: {rows} rows left"));
+        .map_err(err("waited"))?;
+    // No merge that began before the rule went is left (later ones have no rule).
+    let older = format!(
+        "{running} AND elapsed > {}",
+        removed.elapsed().as_secs_f64()
+    );
+    if client(c, &older)? != "0" {
+        return Err("a merge that began under the rule still runs after the wait".into());
     }
-    // A process that died mid-change left them stopped: start-up and the passes start them.
-    client(c, "SYSTEM STOP TTL MERGES rsh.events_hold")?;
-    store.resume_expiry().await.map_err(err("resume"))?;
-    insert(&store, &aged(400, 10, "again")?).await?;
-    let rows = merged_rows(c, "events_hold")?;
-    if rows != "0" {
-        return Err(format!("expiry merges still stopped: {rows} rows left"));
+    let out = merging
+        .join()
+        .map_err(|_| "merge thread".to_owned())?
+        .map_err(err("optimize"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    // What the merge did under the old rule is done: what is left now stays.
+    let left = client(c, "SELECT count() FROM rsh.events_merge FINAL")?;
+    if left == "60000" {
+        return Err("the merge applied no rule: it proves nothing".into());
+    }
+    let after = merged_rows(c, "events_merge")?;
+    if left != after {
+        return Err(format!("{left} rows after the wait, {after} after merging"));
+    }
+    Ok(())
+}
+
+fn whole_day(events: &[Event]) -> R<(DeleteRequest, Timestamp)> {
+    let first = events.first().ok_or("no events")?.timestamp;
+    let day = first.unix_seconds().div_euclid(86_400) * 86_400;
+    let from = Timestamp::from_unix_seconds(day - 2 * 86_400).ok_or("day")?;
+    let to = Timestamp::from_unix_seconds(day + 2 * 86_400).ok_or("day")?;
+    Ok((
+        DeleteRequest {
+            range: TimeRange { from, to },
+            filter: Filter::All,
+        },
+        Timestamp::from_unix_seconds(day).ok_or("day")?,
+    ))
+}
+
+async fn until_no_delete(store: &ClickHouseEventStore) -> R<()> {
+    for _ in 0..600 {
+        if store.pending_deletes().await.map_err(err("pending"))? == 0 {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    Err("a delete never finished".into())
+}
+
+/// A delete reads what it spares when it runs: what is protected after it was sent survives
+/// it, a delete that waits is seen and can be stopped, and 20 000 references are one request.
+async fn retention_delete_steps(c: &Container) -> R<()> {
+    let store = ClickHouseEventStore::new(
+        config(c.host_port, "events_step"),
+        RetentionPolicy::default(),
+        Arc::new(TestEnv::default()),
+    )
+    .map_err(err("new"))?;
+    store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    let events = one_day(30_000, "step")?;
+    insert(&store, &events).await?;
+    let (request, day) = whole_day(&events)?;
+    let referred = References {
+        event_ids: (0..20_000).map(|i| format!("step-{i}")).collect(),
+        ..References::default()
+    };
+    let mark = store.reference_mark().await.map_err(err("mark"))?;
+    store
+        .set_references(&RefScope::Retention, &referred)
+        .await
+        .map_err(err("references"))?;
+    let spare = Spare {
+        scope: RefScope::Retention,
+        since: mark,
+    };
+    let taken = store
+        .count_sparing(&request, &spare)
+        .await
+        .map_err(err("count"))?;
+    if taken != 10_000 {
+        return Err(format!("{taken} counted of 10000"));
+    }
+    let days = store
+        .days_sparing(&request, &spare, 10)
+        .await
+        .map_err(err("days"))?;
+    if days != vec![day] {
+        return Err(format!("{days:?}, expected {day}"));
+    }
+
+    // The delete is sent and waits: a client would have given up long ago.
+    client(c, "SYSTEM STOP MERGES rsh.events_step")?;
+    store
+        .start_delete(&request, &spare, day)
+        .await
+        .map_err(err("start"))?;
+    if store.pending_deletes().await.map_err(err("pending"))? != 1 {
+        return Err("the waiting delete is not seen".into());
+    }
+    // A case takes 100 of the rows the delete was going to take.
+    let late = References {
+        event_ids: (20_000..20_100).map(|i| format!("step-{i}")).collect(),
+        ..References::default()
+    };
+    store.add_protected(&late).await.map_err(err("protect"))?;
+    client(c, "SYSTEM START MERGES rsh.events_step")?;
+    until_no_delete(&store).await?;
+    let left = client(c, "SELECT count() FROM rsh.events_step FINAL")?;
+    if left != "20100" {
+        return Err(format!("{left} rows left, expected 20100"));
+    }
+
+    // Stopped before it ran, it removes nothing and is gone.
+    client(c, "SYSTEM STOP MERGES rsh.events_step")?;
+    let nothing = References::default();
+    let mark = store.reference_mark().await.map_err(err("mark"))?;
+    store
+        .set_references(&RefScope::Retention, &nothing)
+        .await
+        .map_err(err("references"))?;
+    let spare = Spare {
+        scope: RefScope::Retention,
+        since: mark,
+    };
+    store
+        .start_delete(&request, &spare, day)
+        .await
+        .map_err(err("start"))?;
+    store.cancel_deletes().await.map_err(err("cancel"))?;
+    let pending = store.pending_deletes().await.map_err(err("pending"))?;
+    client(c, "SYSTEM START MERGES rsh.events_step")?;
+    if pending != 0 {
+        return Err(format!("{pending} deletes left after the kill"));
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let left = client(c, "SELECT count() FROM rsh.events_step FINAL")?;
+    if left != "20100" {
+        return Err(format!("{left} rows left after the stopped delete"));
+    }
+
+    // A count writes its own set: what a delete under way reads stays.
+    store
+        .set_references(&RefScope::Retention, &referred)
+        .await
+        .map_err(err("references"))?;
+    store
+        .set_references(&RefScope::Preview, &nothing)
+        .await
+        .map_err(err("preview"))?;
+    let preview = Spare {
+        scope: RefScope::Preview,
+        since: store.reference_mark().await.map_err(err("mark"))?,
+    };
+    let all = store
+        .count_sparing(&request, &preview)
+        .await
+        .map_err(err("count"))?;
+    let kept = client(
+        c,
+        "SELECT count() FROM rsh.events_step_refs WHERE scope = 'retention'",
+    )?;
+    if all != 20_100 || kept != "20000" {
+        return Err(format!("preview {all}, retention references {kept}"));
+    }
+    // An erasure reads its own set and leaves nothing behind.
+    let erasure = RefScope::Erasure("r1".into());
+    store
+        .set_references(&erasure, &late)
+        .await
+        .map_err(err("references"))?;
+    let spare = Spare {
+        scope: erasure.clone(),
+        since: store.reference_mark().await.map_err(err("mark"))?,
+    };
+    let gone = store
+        .delete_sparing(&request, &spare)
+        .await
+        .map_err(err("erase"))?;
+    store.drop_references(&erasure).await.map_err(err("drop"))?;
+    let left = client(c, "SELECT count() FROM rsh.events_step FINAL")?;
+    let scoped = client(
+        c,
+        "SELECT count() FROM rsh.events_step_refs WHERE scope = 'erasure:r1'",
+    )?;
+    if gone != 20_000 || left != "100" || scoped != "0" {
+        return Err(format!(
+            "erased {gone}, {left} left, {scoped} references kept"
+        ));
+    }
+    Ok(())
+}
+
+/// What the store's user needs: the grants the README lists, and no more, carry a migration,
+/// the tier moves and every retention step.
+async fn retention_grants(c: &Container) -> R<()> {
+    client(
+        c,
+        "CREATE DATABASE IF NOT EXISTS limited; DROP USER IF EXISTS limited; \
+         CREATE USER limited IDENTIFIED BY 'limited-test'; \
+         GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON limited.* TO limited; \
+         GRANT SELECT ON system.mutations TO limited; \
+         GRANT SELECT ON system.merges TO limited",
+    )?;
+    let cfg = ClickHouseConfig {
+        database: "limited".into(),
+        user: "limited".into(),
+        password: Secret::new("limited-test"),
+        ..config(c.host_port, "events")
+    };
+    let policy = RetentionPolicy::default();
+    let store = ClickHouseEventStore::new(cfg, policy.clone(), Arc::new(TestEnv::default()))
+        .map_err(err("new"))?;
+    store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    let events = aged(400, 100, "g")?;
+    insert(&store, &events).await?;
+    store.apply_retention(&policy).await.map_err(err("apply"))?;
+    let drift = store.retention_drift(&policy).await.map_err(err("drift"))?;
+    if !drift.is_empty() {
+        return Err(format!("{drift:?}"));
+    }
+    let (request, day) = whole_day(&events)?;
+    let mark = store.reference_mark().await.map_err(err("mark"))?;
+    let kept = References {
+        event_ids: (0..10).map(|i| format!("g-{i}")).collect(),
+        ..References::default()
+    };
+    for set in [&kept, &References::default(), &kept] {
+        store
+            .set_references(&RefScope::Retention, set)
+            .await
+            .map_err(err("references"))?;
+    }
+    store.add_protected(&kept).await.map_err(err("protect"))?;
+    let spare = Spare {
+        scope: RefScope::Retention,
+        since: mark,
+    };
+    client(c, "SYSTEM STOP MERGES limited.events")?;
+    store
+        .start_delete(&request, &spare, day)
+        .await
+        .map_err(err("start"))?;
+    let pending = store.pending_deletes().await.map_err(err("pending"))?;
+    store.cancel_deletes().await.map_err(err("cancel"))?;
+    client(c, "SYSTEM START MERGES limited.events")?;
+    if pending == 0 {
+        return Err("the waiting delete was not seen".into());
+    }
+    store
+        .remove_delete_rules(Duration::from_secs(60))
+        .await
+        .map_err(err("remove"))?;
+    store
+        .start_delete(&request, &spare, day)
+        .await
+        .map_err(err("start again"))?;
+    until_no_delete(&store).await?;
+    let left = store
+        .count_sparing(&request, &spare)
+        .await
+        .map_err(err("count"))?;
+    let rows = client(c, "SELECT count() FROM limited.events FINAL")?;
+    if left != 0 || rows != "10" {
+        return Err(format!("{left} left to delete, {rows} rows"));
     }
     Ok(())
 }

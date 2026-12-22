@@ -9,6 +9,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId};
+use crate::modules::admin::settings::AlertSessionCoverage;
 use crate::list::FieldSet;
 use crate::macros::api_enum;
 
@@ -66,6 +67,9 @@ pub struct CaseItem {
     pub added_by: String,
     /// When.
     pub added_at: Timestamp,
+    /// For an alert that lists only some of its sessions: how many it has, at least.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_total: Option<u64>,
 }
 
 /// One timeline entry.
@@ -272,6 +276,9 @@ pub struct CaseItemAdded {
     pub case_revision: u64,
     /// Entity tag of the case afterwards.
     pub case_etag: String,
+    /// For an alert that lists only some of its sessions: what the case keeps of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sessions: Option<AlertSessionCoverage>,
 }
 
 /// An evidence export request.

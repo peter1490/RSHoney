@@ -5,7 +5,9 @@
 //! `insert_deduplication_token` derived from the batch, so a retried batch is written once
 //! (including into the materialised views).
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -18,9 +20,10 @@ use serde_json::Value as Json;
 use crate::config::{ClickHouseConfig, QueryLimits};
 use crate::error::{StoreError, StoreResult};
 use crate::events::columns::{ColumnRef, canonical_ip, ip_to_v6};
+use crate::events::expiry::{REFERENCE_KINDS, RefMark, RefScope, References, Spare};
 use crate::events::query::{
-    self, AggregateQuery, AggregateResult, ExportQuery, HistogramBucket, RAggregation, SearchPage,
-    SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
+    self, AggregateQuery, AggregateResult, ExportQuery, Filter, HistogramBucket, RAggregation,
+    SearchPage, SearchQuery, StoredEvent, TailPage, TailQuery, TermBucket, TimeRange,
 };
 use crate::events::rollup::{
     DimFilter, DimType, MetricKind, MetricValue, Rollup, RollupQuery, RollupRow, validate_rollup,
@@ -48,8 +51,23 @@ pub struct ClickHouseEventStore {
     retention: RetentionPolicy,
     env: Arc<dyn Env>,
     observer: Arc<dyn StoreObserver>,
-    /// One TTL change at a time: each stops the expiry merges and starts them again.
-    ttl_change: tokio::sync::Mutex<()>,
+    /// One change of the TTL rules at a time.
+    rule_change: tokio::sync::Mutex<()>,
+    /// Since when this process waits for the merges a removed delete rule may still be
+    /// running in.
+    merges_since: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// The sets of references this process wrote last, by scope.
+    written: tokio::sync::Mutex<HashMap<String, Written>>,
+    /// The references table was created (or found) by this process.
+    references_ready: AtomicBool,
+}
+
+/// What a set of references looked like when it was written.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Written {
+    digest: [u8; 32],
+    rows: u64,
+    generation: u64,
 }
 
 impl std::fmt::Debug for ClickHouseEventStore {
@@ -62,9 +80,21 @@ impl std::fmt::Debug for ClickHouseEventStore {
     }
 }
 
-/// How long a rule change waits for the stored rows to be dated by the new rules before the
-/// expiry merges run again.
-const MATERIALIZE_WAIT: Duration = Duration::from_secs(30);
+/// How long a migration waits for the merges a removed delete rule started.
+const MIGRATE_WAIT: Duration = Duration::from_secs(300);
+/// How long applying the tier moves waits for the same.
+const MOVES_WAIT: Duration = Duration::from_secs(30);
+/// Most time one request that only sends a delete may take.
+const SEND_DELETE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long what was protected stays in the references table beside the sets: far longer than
+/// any delete can take to reach the server.
+const PROTECTED_KEPT_MICROS: u64 = 24 * 3_600 * 1_000_000;
+/// Rows per insert into the references table.
+const REFERENCES_PER_INSERT: usize = 20_000;
+/// The scope of what was protected beside the sets.
+const PROTECTED: &str = "protected";
+/// The unfinished mutations that delete rows.
+const DELETING: &str = "(`command` LIKE '%DELETE%' OR `command` LIKE '%_row_exists%')";
 
 /// What [`ClickHouseEventStore::table_ttls`] says of a table that does not exist.
 const NO_TABLE: &str = "the table is missing";
@@ -103,7 +133,10 @@ impl ClickHouseEventStore {
             retention,
             env,
             observer: Arc::new(NoopObserver),
-            ttl_change: tokio::sync::Mutex::new(()),
+            rule_change: tokio::sync::Mutex::new(()),
+            merges_since: tokio::sync::Mutex::new(None),
+            written: tokio::sync::Mutex::new(HashMap::new()),
+            references_ready: AtomicBool::new(false),
         })
     }
 
@@ -217,15 +250,21 @@ impl ClickHouseEventStore {
         extra: Settings,
         op: &'static str,
     ) -> StoreResult<()> {
+        let timeout = Duration::from_millis(self.cfg.request_timeout_ms);
+        self.execute_within(sql, extra, op, timeout).await
+    }
+
+    async fn execute_within(
+        &self,
+        sql: &Sql,
+        extra: Settings,
+        op: &'static str,
+        timeout: Duration,
+    ) -> StoreResult<()> {
         let mut settings: Settings = vec![("wait_end_of_query", "1".into())];
         settings.extend(extra);
         let rb = self
-            .request(
-                None,
-                &sql.params,
-                &settings,
-                Some(Duration::from_millis(self.cfg.request_timeout_ms)),
-            )
+            .request(None, &sql.params, &settings, Some(timeout))
             .body(sql.text.clone());
         let resp = self.send(rb, op).await?;
         let _ = bounded_text(resp, 4096).await;
@@ -267,6 +306,8 @@ impl ClickHouseEventStore {
 
     /// Creates or updates the schema (idempotent) and records its version.
     pub async fn ensure_schema(&self) -> StoreResult<SchemaVersion> {
+        // Before anything else touches the merges: an older version let the store delete.
+        self.settle_rules(MIGRATE_WAIT).await?;
         let o = self.schema_options();
         let stmts = schema::events_ddl(&o);
         let checksum = schema::ddl_checksum(&stmts);
@@ -281,14 +322,6 @@ impl ClickHouseEventStore {
             )
             .await
             .map_err(|e| schema_error(&st.label, e))?;
-        }
-        // The DDL sets no rule that deletes, and an existing table keeps the rules it has: what
-        // may expire depends on the cases, which the retention pass knows.
-        {
-            let _one = self.ttl_change.lock().await;
-            for table in self.tables(&o, true) {
-                self.expiry_merges(&table, "START").await?;
-            }
         }
         self.execute(
             &Sql {
@@ -306,49 +339,134 @@ impl ClickHouseEventStore {
         })
     }
 
-    /// The events table and, with `rollups`, the roll-up tables, under `o`.
-    fn tables(&self, o: &EventsSchemaOptions, rollups: bool) -> Vec<String> {
-        let mut tables = vec![o.table.clone()];
-        if rollups {
-            tables.extend(Rollup::ALL.map(|r| r.spec().table(&o.table)));
-        }
+    /// The events table, then the roll-up tables.
+    fn tables(&self) -> Vec<String> {
+        let mut tables = vec![self.table().to_owned()];
+        tables.extend(Rollup::ALL.map(|r| r.spec().table(self.table())));
         tables
     }
 
-    /// `SYSTEM STOP|START TTL MERGES`: while stopped, no merge of `table` (a running one is
-    /// cancelled) deletes or moves a row by age.
-    async fn expiry_merges(&self, table: &str, verb: &str) -> StoreResult<()> {
-        self.alter_ttl(&schema::DdlStatement {
-            label: format!("{table}.ttl_merges"),
-            sql: format!("SYSTEM {verb} TTL MERGES {}", ident(table)),
-        })
+    async fn alter_rules(&self, st: &schema::DdlStatement, extra: Settings) -> StoreResult<()> {
+        self.execute(
+            &Sql {
+                text: st.sql.clone(),
+                params: Vec::new(),
+            },
+            extra,
+            "ddl",
+        )
+        .await
+        .map_err(|e| schema_error(&st.label, e))
+    }
+
+    /// The rules of each of `tables` as the server gives them back; a table that is missing or
+    /// whose rules cannot be read says why.
+    async fn table_ttls(
+        &self,
+        tables: &[String],
+    ) -> StoreResult<Vec<Result<Vec<schema::TtlRule>, String>>> {
+        let mut b = Builder::new();
+        let names: Vec<String> = tables.iter().map(|t| b.string(t)).collect();
+        let sql = b.finish(format!(
+            "SELECT `name`, `create_table_query` FROM system.tables \
+             WHERE `database` = currentDatabase() AND `name` IN ({})",
+            names.join(", ")
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, tables.len(), "table_ttl")
+            .await?;
+        Ok(tables
+            .iter()
+            .map(|name| {
+                rows.iter()
+                    .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
+                    .and_then(|r| r.get(1))
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| NO_TABLE.to_owned())
+                    .and_then(schema::parse_table_ttl)
+            })
+            .collect())
+    }
+
+    /// The component of the schema table that says whether the merges of the delete rules
+    /// removed last have been waited for.
+    fn rules_marker(&self) -> String {
+        format!("{}.delete_rules", self.table())
+    }
+
+    async fn rules_waited_for(&self) -> StoreResult<bool> {
+        let mut b = Builder::new();
+        let component = b.string(&self.rules_marker());
+        let sql = b.finish(format!(
+            "SELECT `version` FROM {} FINAL WHERE `component` = {component}",
+            ident(SCHEMA_VERSION_TABLE)
+        ));
+        match self.select(&sql, &self.cfg.limits, 1, "rules_marker").await {
+            Ok(rows) => Ok(rows.first().and_then(|r| r.first()).and_then(json_u64) == Some(1)),
+            Err(StoreError::Schema(_)) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn mark_rules_waited_for(&self, done: bool) -> StoreResult<()> {
+        self.execute(
+            &Sql {
+                text: schema::version_table(),
+                params: Vec::new(),
+            },
+            Vec::new(),
+            "ddl",
+        )
+        .await?;
+        let mut b = Builder::new();
+        let component = b.string(&self.rules_marker());
+        let sql = b.finish(format!(
+            "INSERT INTO {} (`component`, `version`, `checksum`) VALUES ({component}, {}, '')",
+            ident(SCHEMA_VERSION_TABLE),
+            u8::from(done)
+        ));
+        self.execute(
+            &sql,
+            vec![("insert_deduplicate", "0".into())],
+            "rules_marker",
+        )
         .await
     }
 
-    /// Runs `work` with the expiry merges of `table` stopped, and starts them again whatever it
-    /// answered.
-    async fn with_expiry_stopped(
-        &self,
-        table: &str,
-        work: impl std::future::Future<Output = StoreResult<()>> + Send,
-    ) -> StoreResult<()> {
-        self.expiry_merges(table, "STOP").await?;
-        let done = work.await;
-        let started = self.expiry_merges(table, "START").await;
-        done?;
-        started
+    /// How many merges of the events table could delete rows under a rule that is gone: those
+    /// started for a TTL, and, with `older_than`, any that already ran that long.
+    async fn deleting_merges(&self, older_than: Option<Duration>) -> StoreResult<u64> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let older = older_than.map_or_else(String::new, |age| {
+            format!(
+                " OR `elapsed` > {}",
+                b.param("Float64", age.as_secs_f64().to_string())
+            )
+        });
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.merges WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND NOT `is_mutation` AND (`merge_type` != 'Regular'{older})"
+        ));
+        Ok(first_count(
+            &self.select(&sql, &self.cfg.limits, 1, "merges").await?,
+        ))
     }
 
-    async fn remove_delete_ttl(&self, rollups: bool) -> StoreResult<()> {
-        let _one = self.ttl_change.lock().await;
-        let o = self.schema_options();
-        let tables: Vec<(String, Vec<schema::TtlRule>)> = self
-            .tables(&o, rollups)
-            .into_iter()
-            .map(|t| (t, Vec::new()))
-            .collect();
+    /// Removes every rule that deletes rows by age from the tables, and waits, at most
+    /// `limit`, until no merge can still delete by one of them.
+    async fn settle_rules(&self, limit: Duration) -> StoreResult<()> {
+        let _one = self.rule_change.lock().await;
+        let tables = self.tables();
         let found = self.table_ttls(&tables).await?;
-        for ((table, _), found) in tables.iter().zip(found) {
+        if found
+            .first()
+            .is_some_and(|f| f.as_ref().is_err_and(|e| e == NO_TABLE))
+        {
+            return Ok(());
+        }
+        let mut removals = Vec::new();
+        for (table, found) in tables.iter().zip(found) {
             let keep = match found {
                 Ok(rules) => {
                     let (delete, keep): (Vec<_>, Vec<_>) = rules
@@ -364,234 +482,451 @@ impl ClickHouseEventStore {
                 // Rules this module does not read (set by hand): none of them stays.
                 Err(_) => Vec::new(),
             };
-            let statement = schema::set_ttl_statement(table, &keep);
-            self.with_expiry_stopped(table, self.alter_ttl(&statement))
+            removals.push(schema::set_ttl_statement(table, &keep));
+        }
+        let mut since = self.merges_since.lock().await;
+        if !removals.is_empty() {
+            // Recorded first: a process that dies in between leaves the next one to wait.
+            self.mark_rules_waited_for(false).await?;
+            for statement in &removals {
+                self.alter_rules(
+                    statement,
+                    vec![("materialize_ttl_after_modify", "0".into())],
+                )
                 .await?;
+            }
+            *since = Some(tokio::time::Instant::now());
         }
-        Ok(())
-    }
-
-    async fn start_expiry(&self) -> StoreResult<()> {
-        let _one = self.ttl_change.lock().await;
-        for table in self.tables(&self.schema_options(), true) {
-            self.expiry_merges(&table, "START").await?;
-        }
-        Ok(())
-    }
-
-    /// Waits, a bounded time, until the stored rows of `table` carry its rules.
-    async fn await_materialized(&self, table: &str) -> StoreResult<()> {
-        let deadline = tokio::time::Instant::now() + MATERIALIZE_WAIT;
+        // A merge that started before a rule went away still has it, whatever it was
+        // started for.
+        let waited = removals.is_empty() && self.rules_waited_for().await?;
+        let since_when = (!waited).then(|| *since.get_or_insert_with(tokio::time::Instant::now));
+        let deadline = tokio::time::Instant::now() + limit;
         loop {
-            let (running, failure) = self.ttl_mutations(table).await?;
-            if running == 0 || failure.is_some() || tokio::time::Instant::now() >= deadline {
-                return Ok(());
+            let running = self
+                .deleting_merges(since_when.map(|s| s.elapsed()))
+                .await?;
+            if running == 0 {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(StoreError::Unavailable(format!(
+                    "{running} merge(s) of {} that may still delete rows by a removed rule are \
+                     running after {limit:?}",
+                    self.table()
+                )));
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-    }
-
-    async fn alter_ttl(&self, st: &schema::DdlStatement) -> StoreResult<()> {
-        self.execute(
-            &Sql {
-                text: st.sql.clone(),
-                params: Vec::new(),
-            },
-            vec![("materialize_ttl_after_modify", "0".into())],
-            "ddl",
-        )
-        .await
-        .map(drop)
-        .map_err(|e| schema_error(&st.label, e))
-    }
-
-    /// The TTL rules each table holds under `o`: the events table, then the roll-ups.
-    fn expected_ttls(
-        &self,
-        o: &EventsSchemaOptions,
-        delete_events: bool,
-    ) -> Vec<(String, Vec<schema::TtlRule>)> {
-        let table = o.table.clone();
-        let mut expected = vec![(
-            table.clone(),
-            schema::events_ttl_rules(&o.retention, delete_events),
-        )];
-        for r in Rollup::ALL {
-            let spec = r.spec();
-            let rules = spec
-                .retention
-                .days(&o.retention)
-                .map(|days| {
-                    vec![schema::TtlRule {
-                        days,
-                        action: schema::TtlAction::Delete,
-                        only: None,
-                    }]
-                })
-                .unwrap_or_default();
-            expected.push((spec.table(&table), rules));
-        }
-        expected
-    }
-
-    /// The rules of each of `tables` as the server gives them back; a table that is missing or
-    /// whose rules cannot be read says why.
-    async fn table_ttls(
-        &self,
-        tables: &[(String, Vec<schema::TtlRule>)],
-    ) -> StoreResult<Vec<Result<Vec<schema::TtlRule>, String>>> {
-        let mut b = Builder::new();
-        let names: Vec<String> = tables.iter().map(|(t, _)| b.string(t)).collect();
-        let sql = b.finish(format!(
-            "SELECT `name`, `create_table_query` FROM system.tables \
-             WHERE `database` = currentDatabase() AND `name` IN ({})",
-            names.join(", ")
-        ));
-        let rows = self
-            .select(&sql, &self.cfg.limits, tables.len(), "table_ttl")
-            .await?;
-        Ok(tables
-            .iter()
-            .map(|(name, _)| {
-                rows.iter()
-                    .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
-                    .and_then(|r| r.get(1))
-                    .and_then(Json::as_str)
-                    .ok_or_else(|| NO_TABLE.to_owned())
-                    .and_then(schema::parse_table_ttl)
-            })
-            .collect())
-    }
-
-    /// Whether rows already stored in `table` are dated by other rules than `rules`: the server
-    /// acts on what each part records, which `MODIFY TTL` alone does not rewrite.
-    async fn parts_are_stale(&self, table: &str, rules: &[schema::TtlRule]) -> StoreResult<bool> {
-        let mut b = Builder::new();
-        let name = b.string(table);
-        let sql = b.finish(format!(
-            "SELECT count() FROM system.parts WHERE `database` = currentDatabase() \
-             AND `table` = {name} AND `active` AND `rows` > 0 AND ({})",
-            schema::stale_part_condition(rules)
-        ));
-        let rows = self.select(&sql, &self.cfg.limits, 1, "part_ttl").await?;
-        Ok(first_count(&rows) > 0)
-    }
-
-    /// The unfinished `MATERIALIZE TTL` mutations of `table`: how many, and why one fails.
-    async fn ttl_mutations(&self, table: &str) -> StoreResult<(u64, Option<String>)> {
-        let mut b = Builder::new();
-        let name = b.string(table);
-        let sql = b.finish(format!(
-            "SELECT count(), anyIf(`latest_fail_reason`, `latest_fail_reason` != '') \
-             FROM system.mutations WHERE `database` = currentDatabase() AND `table` = {name} \
-             AND NOT `is_done` AND `command` LIKE '%MATERIALIZE TTL%'"
-        ));
-        let rows = self
-            .select(&sql, &self.cfg.limits, 1, "ttl_mutations")
-            .await?;
-        let reason = rows
-            .first()
-            .and_then(|r| r.get(1))
-            .and_then(Json::as_str)
-            .filter(|r| !r.is_empty())
-            .map(|r| r.chars().take(200).collect());
-        Ok((first_count(&rows), reason))
-    }
-
-    /// Dates the stored rows of `table` by its present rules, in the background. Only what each
-    /// part records is rewritten; rows then expire in the ordinary merges.
-    async fn materialize_ttl(&self, table: &str) -> StoreResult<()> {
-        for sql in [
-            format!(
-                "ALTER TABLE {} MODIFY SETTING materialize_ttl_recalculate_only = 1",
-                ident(table)
-            ),
-            format!("ALTER TABLE {} MATERIALIZE TTL", ident(table)),
-        ] {
-            self.alter_ttl(&schema::DdlStatement {
-                label: format!("{table}.materialize_ttl"),
-                sql,
-            })
-            .await?;
+        if !waited {
+            self.mark_rules_waited_for(true).await?;
+            *since = None;
         }
         Ok(())
     }
 
-    async fn apply_ttl(&self, policy: &RetentionPolicy, delete_events: bool) -> StoreResult<()> {
+    async fn apply_moves(&self, policy: &RetentionPolicy) -> StoreResult<()> {
         policy.validate().map_err(StoreError::invalid)?;
-        let _one = self.ttl_change.lock().await;
-        let mut o = self.schema_options();
-        o.retention = policy.clone();
-        let expected = self.expected_ttls(&o, delete_events);
-        let found = self.table_ttls(&expected).await?;
-        let rollups = schema::rollup_ttl_statements(&o);
-        for (i, ((table, rules), found)) in expected.iter().zip(found).enumerate() {
-            let held = found.map_err(|e| StoreError::invalid(format!("{table}: {e}")))?;
-            let changed = !schema::ttl_differences(table, rules, &held).is_empty();
-            // Also when nothing changed: an earlier application may have stopped half way.
-            let materialize = !rules.is_empty()
-                && (changed
-                    || (self.ttl_mutations(table).await?.0 == 0
-                        && self.parts_are_stale(table, rules).await?));
-            if !changed && !materialize {
-                continue;
-            }
-            let statement = match (changed, i) {
-                (false, _) => None,
-                (true, 0) => Some(schema::set_ttl_statement(table, rules)),
-                // The roll-up statements follow the events table in the same order.
-                (true, _) => rollups.get(i.saturating_sub(1)).cloned(),
-            };
-            self.with_expiry_stopped(table, async {
-                if let Some(st) = &statement {
-                    self.alter_ttl(st).await?;
-                }
-                if materialize {
-                    self.materialize_ttl(table).await?;
-                    self.await_materialized(table).await?;
-                }
-                Ok(())
-            })
-            .await?;
+        self.settle_rules(MOVES_WAIT).await?;
+        let _one = self.rule_change.lock().await;
+        let expected = schema::events_ttl_rules(policy);
+        let table = self.table().to_owned();
+        let found = self.table_ttls(std::slice::from_ref(&table)).await?;
+        let held = found
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| Err(NO_TABLE.to_owned()))
+            .map_err(|e| StoreError::invalid(format!("{table}: {e}")))?;
+        if schema::ttl_differences(&table, &expected, &held).is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // The stored parts are dated by the new moves without being rewritten.
+        self.alter_rules(
+            &schema::DdlStatement {
+                label: format!("{table}.recalculate"),
+                sql: format!(
+                    "ALTER TABLE {} MODIFY SETTING materialize_ttl_recalculate_only = 1",
+                    ident(&table)
+                ),
+            },
+            Vec::new(),
+        )
+        .await?;
+        self.alter_rules(&schema::set_ttl_statement(&table, &expected), Vec::new())
+            .await
     }
 
-    async fn ttl_drift(
-        &self,
-        policy: &RetentionPolicy,
-        delete_events: bool,
-    ) -> StoreResult<RetentionDrift> {
-        let mut o = self.schema_options();
-        o.retention = policy.clone();
-        let expected = self.expected_ttls(&o, delete_events);
-        let found = self.table_ttls(&expected).await?;
+    async fn ttl_drift(&self, policy: &RetentionPolicy) -> StoreResult<RetentionDrift> {
+        let tables = self.tables();
+        let found = self.table_ttls(&tables).await?;
         let mut out = RetentionDrift::default();
-        for ((name, rules), found) in expected.iter().zip(found) {
-            let differences = match found {
-                Ok(held) => schema::ttl_differences(name, rules, &held),
-                Err(e) => vec![format!("{name}: {e}")],
+        for (i, (table, found)) in tables.iter().zip(found).enumerate() {
+            let expected = if i == 0 {
+                schema::events_ttl_rules(policy)
+            } else {
+                Vec::new()
             };
-            if !differences.is_empty() || rules.is_empty() {
-                out.rules.extend(differences);
-                continue;
-            }
-            let (running, failure) = self.ttl_mutations(name).await?;
-            if let Some(reason) = failure {
-                out.rules.push(format!(
-                    "{name}: applying the periods to the stored rows fails: {reason}"
-                ));
-            } else if running > 0 {
-                out.pending.push(format!(
-                    "{name}: the periods are still being applied to the stored rows"
-                ));
-            } else if self.parts_are_stale(name, rules).await? {
-                out.pending.push(format!(
-                    "{name}: rows already stored do not carry these periods"
-                ));
+            match found {
+                Ok(held) => out
+                    .rules
+                    .extend(schema::ttl_differences(table, &expected, &held)),
+                Err(e) => out.rules.push(format!("{table}: {e}")),
             }
         }
         Ok(out)
+    }
+
+    /// The references table, with its database: a mutation runs without one of its own.
+    fn references(&self) -> String {
+        format!(
+            "{}.{}",
+            ident(&self.cfg.database),
+            ident(&schema::references_table_name(self.table()))
+        )
+    }
+
+    /// Creates the references table if a migration has not.
+    async fn ensure_references(&self) -> StoreResult<()> {
+        if self.references_ready.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let st = schema::references_table(self.table());
+        self.alter_rules(&st, Vec::new()).await?;
+        self.references_ready.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    /// The server's clock, in microseconds: the order of the references.
+    async fn server_order(&self) -> StoreResult<u64> {
+        let sql = Sql {
+            text: "SELECT toUnixTimestamp64Micro(now64(6))".into(),
+            params: Vec::new(),
+        };
+        self.select(&sql, &self.cfg.limits, 1, "server_time")
+            .await?
+            .first()
+            .and_then(|r| r.first())
+            .and_then(json_u64)
+            .ok_or_else(|| StoreError::Rejected("the server gave no time".into()))
+    }
+
+    async fn scope_rows(&self, scope: &str) -> StoreResult<(u64, u64)> {
+        let mut b = Builder::new();
+        let scope = b.string(scope);
+        let sql = b.finish(format!(
+            "SELECT count(), max(`generation`) FROM {} WHERE `scope` = {scope}",
+            self.references()
+        ));
+        let rows = self.select(&sql, &self.cfg.limits, 1, "references").await?;
+        let of = |i: usize| rows.first().and_then(|r| r.get(i)).and_then(json_u64);
+        Ok((of(0).unwrap_or(0), of(1).unwrap_or(0)))
+    }
+
+    /// Writes `references` under `scope`, dated `generation` or, without one, by the server
+    /// as the rows arrive. They go in the request body, however many there are.
+    async fn insert_references(
+        &self,
+        scope: &str,
+        references: &References,
+        generation: Option<u64>,
+    ) -> StoreResult<()> {
+        let columns = if generation.is_some() {
+            "`scope`, `kind`, `value`, `generation`"
+        } else {
+            "`scope`, `kind`, `value`"
+        };
+        let query = format!(
+            "INSERT INTO {} ({columns}) FORMAT JSONCompactEachRow",
+            self.references()
+        );
+        let mut rows: Vec<(&str, &str)> = Vec::with_capacity(references.len());
+        for (kind, _) in REFERENCE_KINDS {
+            let values = references.of(kind).into_iter().flatten();
+            rows.extend(values.map(|v| (kind, v.as_str())));
+        }
+        for batch in rows.chunks(REFERENCES_PER_INSERT) {
+            let mut body = Vec::new();
+            for &(kind, value) in batch {
+                let mut row = vec![Json::from(scope), Json::from(kind), Json::from(value)];
+                row.extend(generation.map(Json::from));
+                serde_json::to_writer(&mut body, &row)
+                    .map_err(|e| StoreError::invalid(format!("encoding a reference: {e}")))?;
+                body.push(b'\n');
+            }
+            let settings: Settings = vec![
+                ("insert_deduplicate", "0".into()),
+                ("async_insert", "0".into()),
+                ("wait_end_of_query", "1".into()),
+            ];
+            let rb = self
+                .request(
+                    Some(&query),
+                    &[],
+                    &settings,
+                    Some(Duration::from_millis(self.cfg.request_timeout_ms)),
+                )
+                .body(body);
+            let resp = self.send(rb, "references").await?;
+            let _ = bounded_text(resp, 4096).await;
+        }
+        Ok(())
+    }
+
+    /// Removes the references of `scope` dated before `before`.
+    async fn delete_references(&self, scope: &str, before: u64) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let scope = b.string(scope);
+        let before = b.param("UInt64", before.to_string());
+        let sql = b.finish(format!(
+            "ALTER TABLE {} DELETE WHERE `scope` = {scope} AND `generation` < {before}",
+            self.references()
+        ));
+        self.execute(
+            &sql,
+            vec![("mutations_sync", "2".into())],
+            "references_delete",
+        )
+        .await
+    }
+
+    async fn replace_references(
+        &self,
+        scope: &RefScope,
+        references: &References,
+    ) -> StoreResult<()> {
+        self.ensure_references().await?;
+        let name = scope.name();
+        let digest = references.digest();
+        let mut written = self.written.lock().await;
+        let (rows, generation) = self.scope_rows(&name).await?;
+        // The set in the table is the one written last and nobody touched it since.
+        let unchanged = written.get(&name).is_some_and(|w| {
+            *w == Written {
+                digest,
+                rows,
+                generation,
+            }
+        });
+        if !unchanged {
+            let now = self.server_order().await?;
+            self.insert_references(&name, references, Some(now)).await?;
+            // The new set is in place before the old one goes: never a moment with neither.
+            if rows > 0 {
+                self.delete_references(&name, now).await?;
+            }
+            let count = u64::try_from(references.len()).unwrap_or(u64::MAX);
+            written.insert(
+                name,
+                Written {
+                    digest,
+                    rows: count,
+                    generation: if count == 0 { 0 } else { now },
+                },
+            );
+        }
+        if *scope == RefScope::Retention {
+            let stale = self
+                .server_order()
+                .await?
+                .saturating_sub(PROTECTED_KEPT_MICROS);
+            let mut b = Builder::new();
+            let protected = b.string(PROTECTED);
+            let stale_param = b.param("UInt64", stale.to_string());
+            let sql = b.finish(format!(
+                "SELECT count() FROM {} WHERE `scope` = {protected} AND `generation` < {stale_param}",
+                self.references()
+            ));
+            if first_count(&self.select(&sql, &self.cfg.limits, 1, "references").await?) > 0 {
+                self.delete_references(PROTECTED, stale).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The condition under which `spare` names a row in none of the four ways.
+    fn sparing(&self, b: &mut Builder, spare: &Spare) -> String {
+        let scope = b.string(&spare.scope.name());
+        let protected = b.string(PROTECTED);
+        let since = b.param("UInt64", spare.since.0.to_string());
+        let conditions: Vec<String> = REFERENCE_KINDS
+            .iter()
+            .map(|(kind, column)| {
+                let kind = b.string(kind);
+                let column = ident(column);
+                format!(
+                    "(isNull({column}) OR {column} NOT IN (SELECT `value` FROM {} WHERE \
+                     `kind` = {kind} AND (`scope` = {scope} OR (`scope` = {protected} AND \
+                     `generation` > {since}))))",
+                    self.references()
+                )
+            })
+            .collect();
+        conditions.join(" AND ")
+    }
+
+    /// `WHERE` of the rows of `req` that `spare` does not name.
+    fn taken(&self, b: &mut Builder, req: &DeleteRequest, spare: &Spare) -> StoreResult<String> {
+        req.range.validate(u32::MAX / 86_400)?;
+        let filter = query::validate_filter(&req.filter, &self.cfg.limits)?;
+        let from = b.ts(req.range.from);
+        let to = b.ts(req.range.to);
+        let matching = sql::filter_expr(b, &filter);
+        let sparing = self.sparing(b, spare);
+        Ok(format!(
+            "`timestamp` >= {from} AND `timestamp` < {to} AND {matching} AND {sparing}"
+        ))
+    }
+
+    async fn count_taken(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<u64> {
+        self.ensure_references().await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare)?;
+        let final_ = if self.final_() { " FINAL" } else { "" };
+        let sql = b.finish(format!(
+            "SELECT count() FROM {}{final_} WHERE {wh}",
+            ident(self.table())
+        ));
+        Ok(first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "delete_count")
+                .await?,
+        ))
+    }
+
+    async fn days_taken(
+        &self,
+        req: &DeleteRequest,
+        spare: &Spare,
+        max: usize,
+    ) -> StoreResult<Vec<Timestamp>> {
+        self.ensure_references().await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare)?;
+        let limit = b.param("UInt64", max.to_string());
+        let sql = b.finish(format!(
+            "SELECT intDiv(toUnixTimestamp(`timestamp`), 86400) * 86400 AS `day` FROM {} \
+             WHERE {wh} GROUP BY `day` ORDER BY `day` LIMIT {limit}",
+            ident(self.table())
+        ));
+        let limits = QueryLimits {
+            max_result_rows: u64::try_from(max).unwrap_or(u64::MAX),
+            ..self.cfg.limits
+        };
+        self.select(&sql, &limits, max, "delete_days")
+            .await?
+            .iter()
+            .map(|r| {
+                r.first()
+                    .and_then(json_i64)
+                    .and_then(Timestamp::from_unix_seconds)
+                    .ok_or_else(|| StoreError::Rejected("unreadable day".into()))
+            })
+            .collect()
+    }
+
+    async fn send_delete(
+        &self,
+        req: &DeleteRequest,
+        spare: &Spare,
+        day: Timestamp,
+    ) -> StoreResult<()> {
+        self.ensure_references().await?;
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare)?;
+        // The events table is partitioned by day.
+        let date = day.as_offset_date_time().date();
+        let partition = format!(
+            "{:04}{:02}{:02}",
+            date.year(),
+            u8::from(date.month()),
+            date.day()
+        );
+        let sql = b.finish(format!(
+            "ALTER TABLE {} DELETE IN PARTITION ID '{partition}' WHERE {wh}",
+            ident(self.table())
+        ));
+        let timeout = SEND_DELETE_TIMEOUT.min(Duration::from_millis(self.cfg.request_timeout_ms));
+        self.execute_within(
+            &sql,
+            vec![("mutations_sync", "0".into())],
+            "delete",
+            timeout,
+        )
+        .await
+    }
+
+    async fn delete_taken(&self, req: &DeleteRequest, spare: &Spare) -> StoreResult<u64> {
+        let n = self.count_taken(req, spare).await?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let mut b = Builder::new();
+        let wh = self.taken(&mut b, req, spare)?;
+        let sql = b.finish(format!(
+            "ALTER TABLE {} DELETE WHERE {wh}",
+            ident(self.table())
+        ));
+        self.execute(&sql, vec![("mutations_sync", "2".into())], "delete")
+            .await?;
+        Ok(n)
+    }
+
+    async fn unfinished_deletes(&self) -> StoreResult<u64> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.mutations WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND NOT `is_done` AND {DELETING}"
+        ));
+        Ok(first_count(
+            &self
+                .select(&sql, &self.cfg.limits, 1, "pending_deletes")
+                .await?,
+        ))
+    }
+
+    async fn kill_deletes(&self) -> StoreResult<()> {
+        let mut b = Builder::new();
+        let name = b.string(self.table());
+        let sql = b.finish(format!(
+            "KILL MUTATION WHERE `database` = currentDatabase() AND `table` = {name} \
+             AND NOT `is_done` AND {DELETING} SYNC"
+        ));
+        self.execute(&sql, Vec::new(), "kill_delete").await
+    }
+
+    async fn distinct_sessions(
+        &self,
+        range: &TimeRange,
+        filter: &Filter,
+        max: usize,
+    ) -> StoreResult<(Vec<String>, bool)> {
+        range.validate(u32::MAX / 86_400)?;
+        let filter = query::validate_filter(filter, &self.cfg.limits)?;
+        let mut b = Builder::new();
+        let from = b.ts(range.from);
+        let to = b.ts(range.to);
+        let matching = sql::filter_expr(&mut b, &filter);
+        let most = max.saturating_add(1);
+        let limit = b.param("UInt64", most.to_string());
+        let sql = b.finish(format!(
+            "SELECT DISTINCT `rshoney_session_id` FROM {} WHERE `timestamp` >= {from} AND \
+             `timestamp` < {to} AND {matching} AND isNotNull(`rshoney_session_id`) LIMIT {limit}",
+            ident(self.table())
+        ));
+        let limits = QueryLimits {
+            max_result_rows: u64::try_from(most).unwrap_or(u64::MAX),
+            ..self.cfg.limits
+        };
+        let mut sessions: Vec<String> = self
+            .select(&sql, &limits, most, "sessions")
+            .await?
+            .iter()
+            .filter_map(|r| r.first().and_then(Json::as_str).map(str::to_owned))
+            .collect();
+        let more = sessions.len() > max;
+        sessions.truncate(max);
+        Ok((sessions, more))
     }
 
     /// The recorded schema version, if any.
@@ -906,28 +1241,101 @@ fn metric_value(kind: MetricKind, v: Option<&Json>) -> StoreResult<MetricValue> 
 }
 
 impl EventStore for ClickHouseEventStore {
-    fn remove_delete_rules<'a>(&'a self, rollups: bool) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(self.remove_delete_ttl(rollups))
-    }
-
-    fn resume_expiry<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(self.start_expiry())
-    }
-
     fn apply_retention<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
-        delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(self.apply_ttl(policy, delete_events))
+        Box::pin(self.apply_moves(policy))
     }
 
     fn retention_drift<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
-        delete_events: bool,
     ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
-        Box::pin(self.ttl_drift(policy, delete_events))
+        Box::pin(self.ttl_drift(policy))
+    }
+
+    fn remove_delete_rules<'a>(&'a self, limit: Duration) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.settle_rules(limit))
+    }
+
+    fn reference_mark<'a>(&'a self) -> BoxFuture<'a, StoreResult<RefMark>> {
+        Box::pin(async move { self.server_order().await.map(RefMark) })
+    }
+
+    fn set_references<'a>(
+        &'a self,
+        scope: &'a RefScope,
+        references: &'a References,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.replace_references(scope, references))
+    }
+
+    fn add_protected<'a>(&'a self, references: &'a References) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.ensure_references().await?;
+            self.insert_references(PROTECTED, references, None).await
+        })
+    }
+
+    fn drop_references<'a>(&'a self, scope: &'a RefScope) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            self.ensure_references().await?;
+            let name = scope.name();
+            self.written.lock().await.remove(&name);
+            self.delete_references(&name, u64::MAX).await
+        })
+    }
+
+    fn count_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(self.count_taken(req, spare))
+    }
+
+    fn days_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<Timestamp>>> {
+        Box::pin(self.days_taken(req, spare, max))
+    }
+
+    fn start_delete<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+        day: Timestamp,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.send_delete(req, spare, day))
+    }
+
+    fn delete_sparing<'a>(
+        &'a self,
+        req: &'a DeleteRequest,
+        spare: &'a Spare,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(self.delete_taken(req, spare))
+    }
+
+    fn pending_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<u64>> {
+        Box::pin(self.unfinished_deletes())
+    }
+
+    fn cancel_deletes<'a>(&'a self) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.kill_deletes())
+    }
+
+    fn sessions_matching<'a>(
+        &'a self,
+        range: &'a TimeRange,
+        filter: &'a Filter,
+        max: usize,
+    ) -> BoxFuture<'a, StoreResult<(Vec<String>, bool)>> {
+        Box::pin(self.distinct_sessions(range, filter, max))
     }
 
     fn insert<'a>(&'a self, batch: &'a EventBatch) -> BoxFuture<'a, StoreResult<InsertReport>> {
