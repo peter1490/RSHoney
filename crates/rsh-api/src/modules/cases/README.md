@@ -54,10 +54,13 @@ filter (`sharing::opsec`); the manifest marks scrubbed files `redacted`.
 - Sync (`sync.rs`): status and assignee are compared with what was last agreed. A field changed
   on one side goes to the other; changed on both (or nothing agreed yet), the later `updated_at`
   wins. A remote close without resolution gets `Closed in <tool>.`. Notes become remote comments,
-  once each. If a comment fails the case is synchronised and the call answers 503.
+  once each. If a comment fails the case is synchronised and the call answers 503. A case edited
+  while the tool is being asked keeps the edit and still takes what the tool brought (the write is
+  retried, at most 5 times); what was agreed is remembered only once the case holds it. One
+  process polls at a time: it renews its 600 s lease before each case and stops if it lost it.
 - A revision conflict on routes without `If-Match` answers 409 `conflict` (no silent retry, so
-  each audit record matches one committed change). The export's timeline entry is
-  informational and retried three times.
+  each audit record matches one committed change), except the sync above. The export's timeline
+  entry is informational and retried three times.
 
 ## Gaps
 

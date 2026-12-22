@@ -12,10 +12,13 @@ use std::time::Duration;
 
 use common::{Harness, relaxed};
 use http::{Method, StatusCode};
+use rsh_api::backend::lease::{Lease, LeaseRecord};
 use rsh_api::connectors::case_tool::CaseTemplate;
 use rsh_api::deploy::DeployConfig;
-use rsh_api::modules::cases::ports::CaseToolSync;
-use rsh_api::modules::cases::sync::{PollReport, poll};
+use rsh_api::modules::cases::model::{Case, CaseItem, CaseStatus};
+use rsh_api::modules::cases::ports::{CaseToolSync, MemoryCaseTool, RemoteCase};
+use rsh_api::modules::cases::sync::{PollReport, poll, poll_under};
+use rsh_api::store::Repository;
 use serde_json::{Value, json};
 
 const TEMPLATE: &str = r#"
@@ -336,4 +339,164 @@ fn a_template_or_configuration_that_cannot_work_is_refused() {
         change(&mut c);
         assert!(c.validate().is_err(), "change {i}");
     }
+}
+
+/// What happens here while the tool is being asked.
+type Meanwhile = Box<dyn FnOnce() -> rsh_base::BoxFuture<'static, ()> + Send>;
+
+/// A case tool during whose next answer something else happens.
+#[derive(Default)]
+struct Slow {
+    inner: MemoryCaseTool,
+    meanwhile: Mutex<Vec<Meanwhile>>,
+}
+
+impl CaseToolSync for Slow {
+    fn system(&self) -> String {
+        self.inner.system()
+    }
+
+    fn push<'a>(
+        &'a self,
+        c: &'a Case,
+        k: Option<&'a str>,
+    ) -> rsh_base::BoxFuture<'a, Result<RemoteCase, String>> {
+        self.inner.push(c, k)
+    }
+
+    fn pull<'a>(
+        &'a self,
+        k: &'a str,
+    ) -> rsh_base::BoxFuture<'a, Result<Option<RemoteCase>, String>> {
+        Box::pin(async move {
+            let out = self.inner.pull(k).await;
+            let next = self.meanwhile.lock().unwrap().pop();
+            if let Some(next) = next {
+                next().await;
+            }
+            out
+        })
+    }
+
+    fn comments(&self) -> bool {
+        true
+    }
+
+    fn comment<'a>(
+        &'a self,
+        k: &'a str,
+        i: &'a CaseItem,
+    ) -> rsh_base::BoxFuture<'a, Result<bool, String>> {
+        self.inner.comment(k, i)
+    }
+}
+
+async fn slow() -> (Arc<Slow>, Harness) {
+    let tool = Arc::new(Slow::default());
+    let port: Arc<dyn CaseToolSync> = tool.clone();
+    let h = Harness::build(relaxed(), move |b| b.with_port::<dyn CaseToolSync>(port)).await;
+    (tool, h)
+}
+
+/// A case linked to the tool: its id and its key there.
+async fn linked(h: &Harness, title: &str) -> (String, String) {
+    let ann = h.token("ann", &["analyst"]);
+    let r = h.post("/api/v1/cases", &ann, json!({"title": title})).await;
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    let sync = format!("/api/v1/cases/{id}/sync");
+    let r = h.call(Method::POST, &sync, Some(&ann), None).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let key = r.json["remote"]["key"].as_str().unwrap().to_owned();
+    (id, key)
+}
+
+#[tokio::test]
+async fn an_edit_during_a_poll_does_not_reopen_the_case_in_the_tool() {
+    let (tool, h) = slow().await;
+    let (id, key) = linked(&h, "x").await;
+    h.env.advance(Duration::from_secs(60));
+    let now = common::env_now(h.env.as_ref());
+    tool.inner
+        .edit_remote(&key, Some(CaseStatus::Closed), None, now);
+
+    let repo = h.app.port::<dyn Repository<Case>>().unwrap();
+    let edited = id.clone();
+    tool.meanwhile.lock().unwrap().push(Box::new(move || {
+        Box::pin(async move {
+            let v = repo.get(&edited).await.unwrap().unwrap();
+            let mut c = v.value;
+            c.tags.insert("triaged".into());
+            repo.update(&edited, v.revision, c).await.unwrap();
+        })
+    }));
+    let ann = h.token("ann", &["analyst"]);
+    for i in 0..3 {
+        h.env.advance(Duration::from_secs(300));
+        let report = poll(h.app.state()).await.unwrap();
+        assert_eq!(report.failed, 0, "poll {i}: {report:?}");
+        let ours = h.get(&format!("/api/v1/cases/{id}"), &ann).await;
+        assert_eq!(ours.json["status"], "closed", "poll {i}: {}", ours.text());
+        assert_eq!(ours.json["tags"], json!(["triaged"]), "poll {i}");
+        let theirs = tool.inner.pull(&key).await.unwrap().unwrap().status;
+        assert_eq!(theirs, Some(CaseStatus::Closed), "poll {i}");
+    }
+}
+
+#[tokio::test]
+async fn a_poll_keeps_its_lease_while_it_works_and_stops_without_it() {
+    let (tool, h) = slow().await;
+    for title in ["a", "b", "c"] {
+        linked(&h, title).await;
+    }
+    let repo = h.app.port::<dyn Repository<LeaseRecord>>().unwrap();
+    let ours = Lease::new(repo.clone(), "case_sync", h.env.as_ref());
+    let other = Arc::new(Lease::new(repo, "case_sync", h.env.as_ref()));
+    let held = Duration::from_secs(600);
+    assert!(
+        ours.hold(common::env_now(h.env.as_ref()), held)
+            .await
+            .unwrap()
+    );
+    let taken = Arc::new(Mutex::new(Vec::new()));
+    // Each case takes six minutes; the other process tries to take over during each.
+    let step = |minutes: u64| -> Meanwhile {
+        let (env, other, taken) = (h.env.clone(), other.clone(), taken.clone());
+        Box::new(move || {
+            Box::pin(async move {
+                env.advance(Duration::from_secs(minutes * 60));
+                let got = other.hold(common::env_now(env.as_ref()), held).await;
+                taken.lock().unwrap().push(got.unwrap());
+            })
+        })
+    };
+    tool.meanwhile
+        .lock()
+        .unwrap()
+        .extend([step(6), step(6), step(6)]);
+    h.env.advance(Duration::from_secs(60));
+    for (_, key) in [
+        ("", "CASE-000001"),
+        ("", "CASE-000002"),
+        ("", "CASE-000003"),
+    ] {
+        let now = common::env_now(h.env.as_ref());
+        tool.inner
+            .edit_remote(key, Some(CaseStatus::Closed), None, now);
+    }
+    let report = poll_under(h.app.state(), &ours).await.unwrap();
+    assert_eq!(report.polled, 3, "{report:?}");
+    assert_eq!(*taken.lock().unwrap(), [false, false, false]);
+
+    // A case that outlasts the lease: the other process takes it, and this pass stops.
+    for key in ["CASE-000001", "CASE-000002", "CASE-000003"] {
+        h.env.advance(Duration::from_secs(60));
+        let now = common::env_now(h.env.as_ref());
+        tool.inner
+            .edit_remote(key, Some(CaseStatus::Open), None, now);
+    }
+    tool.meanwhile.lock().unwrap().push(step(11));
+    taken.lock().unwrap().clear();
+    let report = poll_under(h.app.state(), &ours).await.unwrap();
+    assert_eq!(*taken.lock().unwrap(), [true]);
+    assert_eq!(report.polled, 1, "{report:?}");
 }

@@ -6,7 +6,10 @@
 //! * **Comments** go one way: a note, or a comment on an attached object, is added to the
 //!   remote case once. Comments written in the tool are not read.
 //! * **Title and description** are ours: pushing replaces what was edited in the tool.
-//! * **Polling** only touches a case that was linked by `syncCase` and where one side moved.
+//! * **A case edited meanwhile** keeps the edit: what the tool brought is put on the case as it
+//!   now is, and what was agreed is remembered only once the case holds it.
+//! * **Polling** only touches a case that was linked by `syncCase` and where one side moved. One
+//!   process polls at a time; it renews its lease before each case and stops when it lost it.
 
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -31,7 +34,7 @@ use crate::store::{Repository, StoreError, Versioned};
 /// The collection of what was last agreed with the tool, one document a case.
 pub const SYNC_STATE: &str = "case_sync_state";
 /// Name of the poller's lease.
-const LEASE: &str = "case_sync";
+pub const LEASE: &str = "case_sync";
 /// How long a pass holds it.
 const LEASE_TTL: Duration = Duration::from_secs(600);
 /// Most cases looked at in one pass.
@@ -42,6 +45,8 @@ const CLOSED_FOR: Duration = Duration::from_secs(30 * 86_400);
 const MAX_COMMENTS: usize = 50;
 /// Failures in a row after which a pass stops: the tool is down.
 const GIVE_UP: usize = 5;
+/// Attempts to write a case that is edited while it is synchronised.
+const WRITE_TRIES: usize = 5;
 
 /// What both sides held after the last synchronisation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,6 +90,27 @@ fn take<T: PartialEq>(
         Some((local, remote)) => theirs != remote && (ours == local || theirs_newer),
         None => theirs_newer,
     }
+}
+
+/// `fresh`, edited while the tool was asked, with what was taken from the tool (`taken`, made
+/// from `old`). A field changed here meanwhile stays: the next pass sends it.
+fn merged(old: &Case, taken: &Case, mut fresh: Case, at: Timestamp, tool_actor: &str) -> Case {
+    if taken.status != old.status && fresh.status == old.status {
+        fresh.status = taken.status;
+        fresh.closed_at = taken.closed_at;
+        fresh.resolution = taken.resolution.clone();
+        fresh.record(
+            at,
+            tool_actor,
+            "status",
+            Some(taken.status.as_str().to_owned()),
+        );
+    }
+    if taken.assignee != old.assignee && fresh.assignee == old.assignee {
+        fresh.assignee = taken.assignee.clone();
+        fresh.record(at, tool_actor, "assigned", taken.assignee.clone());
+    }
+    fresh
 }
 
 /// Takes what changed in the tool, pushes what changed here and remembers both. With
@@ -224,33 +250,60 @@ pub(crate) async fn synchronise(
             }
         }
     }
-    // What was agreed is written before the case: losing the case write must not send the
-    // comments again.
-    let state = CaseSyncState {
+    let link = ExternalLink {
         system: system.clone(),
         key: clip(&remote.key, 200),
+        url: remote.url.as_deref().map(|u| clip(u, 2000)),
+        synced_at: now,
+    };
+    let agreed = CaseSyncState {
+        system: system.clone(),
+        key: link.key.clone(),
         local_status: next.status,
         local_assignee: next.assignee.clone(),
         remote_status: remote.status,
         remote_assignee: remote.assignee.clone(),
         comments: sent,
     };
-    match &stored {
-        Some(s) => states.update(&key, s.revision, state).await,
-        None => states.insert(&key, state).await,
-    }
-    .map_err(changed)?;
-    next.external = Some(ExternalLink {
-        system: system.clone(),
-        key: clip(&remote.key, 200),
-        url: remote.url.as_deref().map(|u| clip(u, 2000)),
-        synced_at: now,
-    });
-    next.record(now, &by, "synced", Some(format!("{system} {}", remote.key)));
-    let version = repo(ctx)?
-        .update(&key, cur.revision, next)
-        .await
-        .map_err(changed)?;
+    let done = format!("{system} {}", remote.key);
+    let mut write = next.clone();
+    write.external = Some(link.clone());
+    write.record(now, &by, "synced", Some(done.clone()));
+    let mut revision = cur.revision;
+    let mut tries = 0usize;
+    let written = loop {
+        match repo(ctx)?.update(&key, revision, write).await {
+            Err(StoreError::Conflict { .. }) if tries < WRITE_TRIES => {
+                tries = tries.saturating_add(1);
+                let fresh = load(ctx, id).await?;
+                revision = fresh.revision;
+                write = merged(&cur.value, &next, fresh.value, now, &tool_actor);
+                // What went to the tool is the case as it was: the next pass sends the rest.
+                write.external = Some(ExternalLink {
+                    synced_at: cur.value.updated_at,
+                    ..link.clone()
+                });
+                write.record(now, &by, "synced", Some(done.clone()));
+            }
+            other => break other,
+        }
+    };
+    let version = match written {
+        Ok(v) => v,
+        Err(e) => {
+            // The case does not hold what was agreed: only the comments are remembered, so that
+            // the next pass takes the tool's changes again and does not comment twice.
+            if let Some(b) = base {
+                let kept = CaseSyncState {
+                    comments: agreed.comments,
+                    ..b.clone()
+                };
+                remember(states.as_ref(), &key, stored.as_ref(), kept).await?;
+            }
+            return Err(changed(e));
+        }
+    };
+    remember(states.as_ref(), &key, stored.as_ref(), agreed).await?;
     if let Some(e) = comments_failed {
         tracing::error!(case = %id, error = %e, "comments not added to the case tool");
         return Err(ApiError::unavailable()
@@ -261,6 +314,21 @@ pub(crate) async fn synchronise(
         remote,
         applied,
     }))
+}
+
+/// Writes what both sides agreed on, over what was `stored`.
+async fn remember(
+    states: &dyn Repository<CaseSyncState>,
+    key: &str,
+    stored: Option<&Versioned<CaseSyncState>>,
+    state: CaseSyncState,
+) -> Result<(), ApiError> {
+    match stored {
+        Some(s) => states.update(key, s.revision, state).await,
+        None => states.insert(key, state).await,
+    }
+    .map(drop)
+    .map_err(changed)
 }
 
 /// What one polling pass did.
@@ -284,6 +352,15 @@ fn due(case: &Case, system: &str, now: Timestamp) -> bool {
 
 /// One pass over the linked cases.
 pub async fn poll(state: &AppState) -> Result<PollReport, StoreError> {
+    pass(state, None).await
+}
+
+/// One pass under the lease `owner`, renewed before each case: a process that lost it stops.
+pub async fn poll_under(state: &AppState, owner: &Lease) -> Result<PollReport, StoreError> {
+    pass(state, Some(owner)).await
+}
+
+async fn pass(state: &AppState, owner: Option<&Lease>) -> Result<PollReport, StoreError> {
     let mut report = PollReport::default();
     let (Some(tool), Some(cases)) = (
         state.port::<dyn CaseToolSync>(),
@@ -297,6 +374,11 @@ pub async fn poll(state: &AppState) -> Result<PollReport, StoreError> {
     for (_, v) in cases.scan_readable(MAX_CASES).await? {
         if !due(&v.value, &system, now) {
             continue;
+        }
+        if let Some(owner) = owner
+            && !owner.hold(state.now(), LEASE_TTL).await?
+        {
+            break;
         }
         report.polled = report.polled.saturating_add(1);
         let id = v.value.id;
@@ -343,7 +425,7 @@ pub async fn run(state: AppState, every: Duration, stop: impl Future<Output = ()
             tokio::time::sleep(every).await;
             match owner.hold(state.now(), LEASE_TTL).await {
                 Ok(true) => {
-                    if let Err(e) = poll(&state).await {
+                    if let Err(e) = poll_under(&state, &owner).await {
                         tracing::warn!(error = %e, "cases unavailable to the poller");
                     }
                 }
