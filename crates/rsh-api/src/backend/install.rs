@@ -241,6 +241,31 @@ impl StoreBackend {
         ))
     }
 
+    /// Retention over these stores: the port that applies the console's settings and the
+    /// runner of the expiry jobs (see [`super::retention`]). `baseline` is the store
+    /// configuration's policy, in force until settings are stored.
+    pub fn retention(
+        &self,
+        baseline: rsh_store::RetentionPolicy,
+        every: std::time::Duration,
+        rebuild_days: u32,
+    ) -> Arc<super::retention::StoreRetention> {
+        Arc::new(super::retention::StoreRetention::new(
+            self.events.clone(),
+            self.shared.state.clone(),
+            self.buckets.clone(),
+            baseline,
+            Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                super::retention::PASSES,
+                4,
+            )),
+            self.env.clone(),
+            every,
+            rebuild_days,
+        ))
+    }
+
     /// Health of every store.
     pub async fn health(&self) -> Vec<HealthReport> {
         let mut out = vec![self.shared.state.health().await, self.events.health().await];

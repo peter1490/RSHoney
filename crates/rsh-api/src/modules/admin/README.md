@@ -32,7 +32,7 @@ used to be stubs. Every operation needs `admin.manage`. Status: `complete`.
 | Port | Default | Production |
 |---|---|---|
 | `dyn SecretBox` | `MemorySecretBox` (random key per process) | KMS-backed secret box of the deployment |
-| `dyn RetentionApplier` | `MemoryRetentionApplier` | `rsh-store` (table TTLs, object lifecycle) |
+| `dyn RetentionApplier` | `MemoryRetentionApplier` | `backend::retention::StoreRetention` with `[retention] apply` (table TTLs, object lifecycle, expiry jobs; see the crate README) |
 | `dyn SsoApplier` | `MemorySsoApplier` | the OIDC verifier configuration and the identity broker (Dex) |
 | `dyn BackupRunner` | `MemoryBackupRunner` (succeeds at once) | operations worker (`rsh-workers`) writing to the object store |
 | `Repository<IntegrationRecord | RetentionRecord | SsoRecord | AdminChangeRecord | BackupRecord | Stored<Licence>>` | memory | `rsh-store` |

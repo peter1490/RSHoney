@@ -478,6 +478,32 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::sync::Arc::new(repository),
         );
     }
+    let retention = cfg.retention.apply.then(|| {
+        let baseline = cfg
+            .stores
+            .as_ref()
+            .map(|s| s.retention.clone())
+            .unwrap_or_default();
+        backend.retention(
+            baseline,
+            Duration::from_secs(cfg.retention.interval_secs),
+            cfg.retention.rebuild_days,
+        )
+    });
+    match &retention {
+        Some(r) => {
+            tracing::info!(
+                every_secs = cfg.retention.interval_secs,
+                "retention settings are applied to the stores and expired data is deleted"
+            );
+            builder = builder
+                .with_port::<dyn rsh_api::modules::admin::settings::RetentionApplier>(r.clone());
+        }
+        None => tracing::warn!(
+            "[retention] apply = false: retention settings cannot be changed here, and nothing \
+             deletes expired rows and captures from this process"
+        ),
+    }
     let scheduler = std::sync::Arc::new(rsh_api::modules::reports::schedule::ReportScheduler);
     builder = builder.with_port::<dyn rsh_api::modules::reports::ScheduleRunner>(scheduler.clone());
     let mut builder = builder
@@ -540,6 +566,9 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             std::future::pending(),
         ))
     });
+    // Expiry passes (stopped when the server returns; one process at a time runs them).
+    let retaining =
+        retention.map(|r| tokio::spawn(r.run(app.state().clone(), std::future::pending())));
     // Report schedules; several processes may run them (stopped when the server returns).
     let reporting = tokio::spawn(scheduler.run(
         app.state().clone(),
@@ -570,5 +599,8 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     }
     reporting.abort();
     backtesting.abort();
+    if let Some(t) = retaining {
+        t.abort();
+    }
     served
 }

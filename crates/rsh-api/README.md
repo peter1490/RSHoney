@@ -132,7 +132,7 @@ read from files (`RSH_DATABASE_URL_FILE`, `RSH_CLICKHOUSE_PASSWORD_FILE`,
 `RSH_S3_SECRET_ACCESS_KEY_FILE`, or `[secrets]`); empty files are refused; secrets print as
 `[redacted]` and never appear in `Debug`.
 
-Sections: `[api]`, `[oidc]` (`issuer` https, or http to a loopback host; `audience`,
+Sections: `[retention]` (`apply`, `interval_secs`, `rebuild_days`; above), `[api]`, `[oidc]` (`issuer` https, or http to a loopback host; `audience`,
 `groups_claim`, `role_map`), `[stores]` (`rsh-store`'s `StoreConfig`), `[secrets]`, `[limits]`
 (adapter bounds), `[dev]`, `[[sharing.destinations]]` (established partners: `id`, `name`,
 `kind`, `approved_by`, `approved_at`, `reference`, `allows_samples`, `max_tlp`; none by
@@ -218,6 +218,29 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
   and signing keys).
 
 `getRetention` says `enforced: false` while nothing applies the settings.
+
+**Retention** (`[retention] apply = true`, off by default because it deletes data; run it from one
+deployment only). `backend::retention::StoreRetention` puts the settings of `getRetention` on the
+stores: ClickHouse TTLs (events table and roll-ups), the lifecycle rules of the event, capture and
+rrweb buckets (not of an overlaid single bucket), and the expiry jobs of `rsh-store` (events,
+captures and pcaps, credentials, downsampling after rebuilding the settled roll-ups). A change
+through the console applies the rules at once and wakes the runner; the two-person rule and the
+floors are unchanged. Every `interval_secs` (default 3600, 60 to 86 400) one API process holds a
+lease (`runner_lease` documents) and runs a pass; the outcome is the `retention_pass` document.
+
+- `enforced: true` only when the rules read back from ClickHouse and the buckets as these
+  settings, and the last pass ran with them, found no problem, left nothing over and is not older
+  than two intervals plus an hour. Otherwise the reasons are logged (not in the answer: the
+  contract has no field for them).
+- Settings in force before the first change are those of `[stores.retention]`.
+- While a case is on legal hold the events table gets no delete rule and the jobs delete what
+  no held case refers to; held evidence and the credential rows of held sessions stay.
+  The pass applies this before it deletes, so a new hold takes effect at the next pass, and a
+  hold that is lifted restores the delete rule then.
+- Not expired: sessions, visits, findings, source links and alerts (no period is declared for
+  them), and the audit log (never deleted).
+- `--migrate` puts the configuration's TTLs back; the next pass restores the stored settings.
+
 
 **Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
 alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no
@@ -411,8 +434,12 @@ cluster descriptor (fixtures written from memory) in the proof.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
   exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
-  telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
-  and every capability listed above without a setting.
+  telemetry, delivery of personas to nodes, honeytoken intake from production, and every
+  capability listed above without a setting.
+- Retention: the S3 lifecycle and ClickHouse TTL read-back are tested in `rsh-store` against
+  RustFS 1.0.7 and ClickHouse 26.8; the API's adapter is tested on the in-memory doubles. The
+  answer does not say why it is not enforced (add `not_enforced` to the contract when the
+  console and CLI copies are regenerated).
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver

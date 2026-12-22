@@ -228,6 +228,8 @@ fn integration_routes(r: &mut Registrar) {
 fn settings_routes(r: &mut Registrar) {
     use settings as s;
     r.repository::<s::RetentionRecord>("retention_record", 1);
+    r.repository::<crate::backend::retention::PassRecord>(crate::backend::retention::PASSES, 4);
+    r.repository::<crate::backend::lease::LeaseRecord>(crate::backend::lease::LEASES, 64);
     r.repository::<s::SsoRecord>("sso_record", 1);
     r.port(|| Arc::new(s::MemoryRetentionApplier::default()) as Arc<dyn s::RetentionApplier>);
     r.port(|| Arc::new(s::MemorySsoApplier::default()) as Arc<dyn s::SsoApplier>);

@@ -252,6 +252,8 @@ pub struct RetentionView {
     pub settings: RetentionSettings,
     /// Whether this server applies them to the stores. When it does not, the stores keep what
     /// their own configuration says, and changes answer `not_configured`.
+    // `true` only when the rules read back from the stores as these settings and an expiry
+    // pass has run with them; the reasons for `false` are logged.
     pub enforced: bool,
     /// Floors below which a change takes two people.
     pub floors: RetentionFloors,
@@ -271,10 +273,22 @@ pub struct RetentionView {
 }
 
 /// Applies retention settings (production: `rsh-store`, which turns them into table TTLs and
-/// object lifecycle rules).
+/// object lifecycle rules, and runs the expiry jobs).
 pub trait RetentionApplier: Send + Sync + 'static {
     /// Applies `s`.
     fn apply<'a>(&'a self, s: &'a RetentionSettings) -> BoxFuture<'a, Result<(), String>>;
+
+    /// Reads the stores back: the reasons `s` is not in force, empty when it is.
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<Vec<String>, String>>;
+
+    /// The periods the deployment's configuration gives the stores, in force until one is set
+    /// here (`None`: the documented defaults).
+    fn baseline(&self) -> Option<RetentionSettings> {
+        None
+    }
 }
 
 /// In-memory [`RetentionApplier`]: keeps what it applied.
@@ -295,6 +309,19 @@ impl RetentionApplier for MemoryRetentionApplier {
             Ok(())
         })
     }
+
+    fn drift<'a>(
+        &'a self,
+        s: &'a RetentionSettings,
+    ) -> BoxFuture<'a, Result<Vec<String>, String>> {
+        Box::pin(async move {
+            Ok(if self.applied.lock().last() == Some(s) {
+                Vec::new()
+            } else {
+                vec!["these settings were not applied".to_owned()]
+            })
+        })
+    }
 }
 
 fn retention_repo(ctx: &Ctx) -> Result<Arc<dyn Repository<RetentionRecord>>, ApiError> {
@@ -306,29 +333,50 @@ pub async fn current_retention(ctx: &Ctx) -> Result<Option<Versioned<RetentionRe
     Ok(retention_repo(ctx)?.get(CURRENT).await?)
 }
 
-fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> RetentionView {
-    let enforced = ctx.state.port::<dyn RetentionApplier>().is_some();
-    match v {
-        Some(v) => RetentionView {
-            settings: v.value.settings,
-            enforced,
-            floors: RetentionFloors::default(),
-            updated_at: Some(v.value.updated_at),
-            updated_by: Some(v.value.updated_by),
-            approval: v.value.approval,
-            revision: v.revision,
-            etag: etag(RETENTION_KIND, CURRENT, v.revision),
+/// The settings in force: the stored ones, else those of the deployment's configuration.
+fn in_force(ctx: &Ctx, v: Option<&Versioned<RetentionRecord>>) -> RetentionSettings {
+    v.map(|v| v.value.settings.clone()).unwrap_or_else(|| {
+        ctx.state
+            .port::<dyn RetentionApplier>()
+            .and_then(|a| a.baseline())
+            .unwrap_or_default()
+    })
+}
+
+async fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> RetentionView {
+    let settings = in_force(ctx, v.as_ref());
+    let enforced = match ctx.state.port::<dyn RetentionApplier>() {
+        None => false,
+        Some(applier) => match applier.drift(&settings).await {
+            Ok(drift) if drift.is_empty() => true,
+            Ok(drift) => {
+                tracing::info!(reasons = %drift.join("; "), "retention is not enforced");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "retention cannot be read back from the stores");
+                false
+            }
         },
-        None => RetentionView {
-            settings: RetentionSettings::default(),
-            enforced,
-            floors: RetentionFloors::default(),
-            updated_at: None,
-            updated_by: None,
-            approval: None,
-            revision: 0,
-            etag: etag(RETENTION_KIND, CURRENT, 0),
-        },
+    };
+    let revision = v.as_ref().map_or(0, |v| v.revision);
+    let (updated_at, updated_by, approval) = match v {
+        Some(v) => (
+            Some(v.value.updated_at),
+            Some(v.value.updated_by),
+            v.value.approval,
+        ),
+        None => (None, None, None),
+    };
+    RetentionView {
+        settings,
+        enforced,
+        floors: RetentionFloors::default(),
+        updated_at,
+        updated_by,
+        approval,
+        revision,
+        etag: etag(RETENTION_KIND, CURRENT, revision),
     }
 }
 
@@ -364,7 +412,7 @@ pub async fn write_retention(
 }
 
 pub(super) async fn get_retention(ctx: Ctx) -> Result<Response, ApiError> {
-    let view = retention_view(&ctx, current_retention(&ctx).await?);
+    let view = retention_view(&ctx, current_retention(&ctx).await?).await;
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
@@ -386,16 +434,16 @@ pub(super) async fn replace_retention(
         )));
     }
     ctx.port::<dyn RetentionApplier>()?;
-    let before = retention_view(&ctx, cur.clone());
+    let before = in_force(&ctx, cur.as_ref());
     ctx.audit_write(
         AuditEvent::object(RETENTION_KIND, CURRENT)
-            .before(&before.settings)
+            .before(&before)
             .after(&settings)
             .detail(json!({ "settings": settings })),
     )
     .await?;
     let v = write_retention(&ctx, base, settings, None).await?;
-    let view = retention_view(&ctx, Some(v));
+    let view = retention_view(&ctx, Some(v)).await;
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 

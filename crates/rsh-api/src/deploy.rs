@@ -366,6 +366,45 @@ pub struct DeployConfig {
     pub evidence: EvidenceSection,
     /// The TAXII 2.1 server behind the API's authentication (off without `[taxii.server]`).
     pub taxii: TaxiiSection,
+    /// Whether this server applies the retention settings to the stores.
+    pub retention: RetentionSection,
+}
+
+/// `[retention]`: this server puts the retention settings on the stores (ClickHouse TTL, S3
+/// lifecycle) and runs the expiry jobs. Off by default: it deletes data, so the operator says
+/// so, and only one deployment should run it over the stores. The periods in force until they
+/// are changed in the console are those of `[stores.retention]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionSection {
+    /// Apply and enforce retention.
+    pub apply: bool,
+    /// Time between expiry passes, seconds (60 to 86 400).
+    pub interval_secs: u64,
+    /// Settled days whose roll-ups each pass rebuilds before deleting (0 to 31).
+    pub rebuild_days: u32,
+}
+
+impl Default for RetentionSection {
+    fn default() -> Self {
+        Self {
+            apply: false,
+            interval_secs: 3600,
+            rebuild_days: 1,
+        }
+    }
+}
+
+impl RetentionSection {
+    fn check(&self) -> Result<(), DeployError> {
+        if !(60..=86_400).contains(&self.interval_secs) {
+            return Err(invalid("retention.interval_secs", "between 60 and 86400"));
+        }
+        if self.rebuild_days > 31 {
+            return Err(invalid("retention.rebuild_days", "at most 31"));
+        }
+        Ok(())
+    }
 }
 
 /// `[taxii]`: `[taxii.server]` is `rsh-publish`'s TAXII configuration (`title`, `api_roots`
@@ -1002,6 +1041,7 @@ impl DeployConfig {
         if self.api.max_body_bytes == 0 {
             return Err(invalid("api.max_body_bytes", "must be positive"));
         }
+        self.retention.check()?;
         if let Some(o) = &self.oidc {
             if o.issuer.trim().is_empty() {
                 return Err(invalid("oidc.issuer", "missing"));
@@ -1426,6 +1466,23 @@ mod tests {
         assert!(m.validate().is_err());
         // Nothing asked, nothing minted.
         assert!(DeployConfig::default().dev.dev_key().is_none());
+    }
+
+    #[test]
+    fn retention_is_applied_only_when_asked_and_within_bounds() {
+        assert!(!DeployConfig::default().retention.apply);
+        let c: DeployConfig = toml::from_str("[retention]\napply = true\n").unwrap();
+        assert!(c.retention.apply);
+        assert_eq!(c.retention.interval_secs, 3600);
+        assert!(c.retention.check().is_ok());
+        for bad in [
+            "interval_secs = 59",
+            "interval_secs = 86401",
+            "rebuild_days = 32",
+        ] {
+            let c: DeployConfig = toml::from_str(&format!("[retention]\n{bad}\n")).unwrap();
+            assert!(c.retention.check().is_err(), "{bad}");
+        }
     }
 
     #[test]

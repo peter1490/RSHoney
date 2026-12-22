@@ -32,6 +32,12 @@ rule_export_dir = "${RUN}/api/rules"
 [evidence]
 recorder_keys_file = "${RUN}/api/recorder-keys.yaml"
 
+# apply = true puts the retention settings on ClickHouse (TTL) and the buckets (lifecycle) and
+# deletes expired rows every interval_secs. Off: it deletes data (crates/rsh-api/README.md).
+[retention]
+apply = false
+interval_secs = 3600
+
 [dev]
 development = true
 api_key_file = "${RUN}/api-key"
