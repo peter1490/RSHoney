@@ -187,6 +187,7 @@ export const PROBLEM_STATUS: Record<ErrorCode, number> = {
   internal: 500,
   audit_missing: 500,
   not_implemented: 501,
+  not_configured: 501,
   unavailable: 503,
   audit_unavailable: 503,
   overloaded: 503,

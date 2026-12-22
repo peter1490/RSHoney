@@ -56,6 +56,7 @@ export const WEBHOOK_EVENT_LABEL: Record<S.WebhookEvent, string> = {
   'honeytoken.tripped': 'Honeytoken tripped',
   'artifact.captured': 'Artifact captured',
   'fidelity.event': 'Fidelity event',
+  'report.ready': 'Scheduled report ready',
   ping: 'Ping (tests)',
 };
 export const WEBHOOK_EVENTS = keys(WEBHOOK_EVENT_LABEL);

@@ -870,6 +870,7 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
   };
   const retentionView = (): S.RetentionView => ({
     settings: retention.value.settings,
+    enforced: true,
     floors: RETENTION_FLOORS,
     revision: retention.revision,
     etag: etagFor('retention', retention.revision),

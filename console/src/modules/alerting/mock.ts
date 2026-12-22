@@ -343,6 +343,13 @@ export default defineMock((ctx) => {
     },
   ];
   seedRules.forEach((r, i) => putRule(r, 'user:detection-lead', now - (30 - i) * DAY));
+  // Revisions the mock's alert engine reports running: the seeded ones. A rule written through
+  // the mock is served as not enforced, as long as no engine has reported it.
+  const loadedRevisions = new Map([...rules.values()].map((r) => [r.id, r.meta.revision]));
+  const ruleView = (r: SpecView<S.AlertRule>): S.AlertRuleView => ({
+    ...r,
+    enforced: loadedRevisions.get(r.id) === r.meta.revision,
+  });
 
   const routes = specStore<S.NotificationRoute>(ctx, 'rte');
   routes.put(
@@ -989,17 +996,17 @@ export default defineMock((ctx) => {
       },
 
       // Rules
-      listAlertRules: (req) => listPage(req, [...rules.values()], ruleSpec),
+      listAlertRules: (req) => listPage(req, [...rules.values()].map(ruleView), ruleSpec),
       getAlertRule: (req) => {
         const r = rules.get(req.path.id);
         if (!r) problem('not_found', 'no such rule');
-        return { status: 200, body: r, etag: r.meta.etag };
+        return { status: 200, body: ruleView(r), etag: r.meta.etag };
       },
       createAlertRule: (req) => {
         validateRule(req.body);
         if (rules.has(req.body.id)) problem('already_exists', 'a rule with this id exists');
         const v = putRule(req.body, who(req.principal), now);
-        return { status: 201, body: v, etag: v.meta.etag };
+        return { status: 201, body: ruleView(v), etag: v.meta.etag };
       },
       replaceAlertRule: (req) => {
         const current = rules.get(req.path.id);
@@ -1011,7 +1018,7 @@ export default defineMock((ctx) => {
         if (logicOf(next) !== logicOf(current.spec) && next.version === current.spec.version)
           invalid('version', 'a logic change (`when`, kind, `dedup`) needs a version bump');
         const v = putRule(next, who(req.principal), now, current);
-        return { status: 200, body: v, etag: v.meta.etag };
+        return { status: 200, body: ruleView(v), etag: v.meta.etag };
       },
       deleteAlertRule: (req) => {
         const current = rules.get(req.path.id);
