@@ -121,6 +121,10 @@ impl Reported {
 
     /// An engine queued a credential that reports `secret`. Its event, when it is built, is
     /// noted by [`Reported::note`]: the two count once.
+    #[cfg_attr(
+        not(any(feature = "svc-postgres", feature = "svc-mysql")),
+        allow(dead_code)
+    )]
     pub(crate) fn note_queued(&self, secret: &CapturedSecret) {
         self.count(secret, |e| e.queued = e.queued.saturating_add(1));
     }
