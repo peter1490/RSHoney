@@ -229,6 +229,8 @@ impl Resource for FarmNode {
             leaving::open(ctx, key).await
         })
     }
+    // Its records count only once the deletion is marked ([`leaving`]).
+    const DELETE_OUTLIVES_REQUEST: bool = true;
     fn after_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(leaving::deleted(ctx, key))
     }

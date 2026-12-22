@@ -2566,6 +2566,8 @@ struct Rig {
     held: AtomicBool,
     /// Updates are stored and never answered while set.
     silent: AtomicBool,
+    /// Deletions are stored and answered only once this is cleared.
+    slow: AtomicBool,
 }
 
 struct Rigged<V> {
@@ -2640,7 +2642,11 @@ where
             while self.rig.held.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            self.inner.delete(id, expected).await
+            let stored = self.inner.delete(id, expected).await;
+            while self.rig.slow.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stored
         })
     }
 
@@ -3247,4 +3253,38 @@ async fn publications_waiting_for_a_signer_are_bounded() {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(desired_generation(&fx).await >= before + 16);
+}
+
+/// The request is cut off while the store still answers the deletion it committed: the
+/// deletion is recorded all the same, and the node is told to stop.
+#[tokio::test]
+async fn a_deletion_cut_off_while_it_is_stored_is_still_recorded() {
+    let rig = Arc::new(Rig::default());
+    let farm = rigged::<Stored<FarmNode>>(&rig);
+    let (fx, _) = running(move |b| b.with_port::<dyn Repository<Stored<FarmNode>>>(farm)).await;
+    let path = "/api/v1/farm-nodes/farm-1";
+    let tag = fx.h.get(path, &fx.dee).await.etag();
+    rig.slow.store(true, Ordering::SeqCst);
+    let precondition = [("if-match", tag.as_str())];
+    let delete =
+        fx.h.call_with(Method::DELETE, path, Some(&fx.dee), None, &precondition);
+    let cut = tokio::time::timeout(Duration::from_millis(300), delete).await;
+    assert!(cut.is_err(), "the request was not cut off");
+    rig.slow.store(false, Ordering::SeqCst);
+
+    let mut told = false;
+    for _ in 0..400 {
+        let r = fx.h.get("/api/v1/nodes/desired-state", &fx.node).await;
+        told = r.status == StatusCode::OK && told_to_stop(&state_of(&fx, &fx.node).await);
+        if told {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(told, "never told to stop");
+    assert_eq!(
+        audit_details(&fx, "deleteFarmNode").len(),
+        1,
+        "the deletion is audited"
+    );
 }

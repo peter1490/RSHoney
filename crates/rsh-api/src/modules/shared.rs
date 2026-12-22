@@ -18,6 +18,7 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, RecordMeta, ViewMeta, etag};
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::fleet::state as fleet_state;
 use crate::store::{MemoryRepository, Repository, Versioned};
 
 /// A stored resource: its specification and who created and changed it.
@@ -153,6 +154,9 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
     }
+    /// Whether a deletion that passed its checks is finished when its request is cut off:
+    /// the store may commit a write nobody waits for, and what follows it would be lost.
+    const DELETE_OUTLIVES_REQUEST: bool = false;
     /// What follows a stored deletion; it cannot undo it.
     fn after_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, ()> {
         Box::pin(async {})
@@ -412,11 +416,28 @@ pub async fn delete_resource<R: Resource>(
     let current = load_for_write::<R>(&ctx, &key).await?;
     if_match.check(&etag(R::KIND, &key, current.revision))?;
     R::before_delete(&ctx, &key).await?;
+    let delete = delete_stored::<R>(ctx, key, current);
+    if R::DELETE_OUTLIVES_REQUEST {
+        fleet_state::outlive(delete).await??;
+    } else {
+        delete.await?;
+    }
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// The write of a `DELETE` and what follows it.
+async fn delete_stored<R: Resource>(
+    ctx: Ctx,
+    key: String,
+    current: Versioned<Stored<R>>,
+) -> Result<(), ApiError> {
     ctx.audit_write(AuditEvent::object(R::KIND, &key).before(&current.value))
         .await?;
     repo_of::<R>(&ctx)?.delete(&key, current.revision).await?;
+    // What the write did not take with it: in a task of its own, nothing else would.
+    ctx.flush_audit().await?;
     R::after_delete(&ctx, &key).await;
-    Ok(StatusCode::NO_CONTENT.into_response())
+    Ok(())
 }
 
 /// Registers list, get, create, replace and delete for `R` under `base` and `item`.

@@ -689,7 +689,7 @@ pub async fn announce(ctx: &Ctx, reason: &str) {
 /// Runs `work` in a task of its own, so that a request that is cut off (a timeout, a client
 /// that went away) does not stop a publication half way. Its audit records are staged and
 /// committed as a request's are.
-pub(super) async fn outlive<T: Send + 'static>(
+pub(crate) async fn outlive<T: Send + 'static>(
     work: impl Future<Output = T> + Send + 'static,
 ) -> Result<T, ApiError> {
     tokio::spawn(AuditUnit::scope(Arc::new(AuditUnit::default()), work))
