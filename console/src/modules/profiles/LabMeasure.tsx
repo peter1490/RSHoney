@@ -9,7 +9,7 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import type * as S from '@/api/schemas';
 import { paths } from '@/app/paths';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Button, ChangeError, Field, TextInput } from '@/components';
 import { labPresenceText } from '@/domain/lab';
@@ -60,7 +60,7 @@ export function DriftCheck({ drift }: { drift: S.DriftSummary | null | undefined
 export function MeasureRequest({ name, version }: { name: string; version: string }) {
   const access = useOperationAccess('createProfileLabJob');
   const measure = useCreateMeasurement();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const [reference, setReference] = useState('');
   const [queued, setQueued] = useState<S.LabJobView | null>(null);
   const referenceOk = REFERENCE.test(reference);

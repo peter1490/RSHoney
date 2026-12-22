@@ -19,7 +19,7 @@ import {
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { ChannelBadge, GateBadge, SignatureBadge } from './badges';
 import { usePromote, useProfileVersion } from './data';
 import styles from './profiles.module.css';
@@ -146,7 +146,7 @@ function overrideLink(name: string, o: S.GateOverride): string {
  * bypassed. A request past its expiry is no longer waiting for anyone.
  */
 function LatestOverride({ name, override }: { name: string; override: S.GateOverride }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const expired = override.status === 'pending' && Date.parse(override.expires_at) <= now;
   const bypassed = override.blockers.join('; ');
   return (
@@ -389,7 +389,7 @@ function PromoteDialog({
 
 /** What the second person is asked to approve: who asked, why, what it bypasses, until when. */
 function AskedOverride({ override }: { override: S.GateOverride | null }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   if (!override)
     return (
       <p className={styles.warning}>

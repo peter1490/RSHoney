@@ -5,7 +5,7 @@
  * errors, table, "load more") and the status of a detection job.
  */
 
-import { useEffect, useEffectEvent, useState } from 'react';
+import { useEffect, useEffectEvent } from 'react';
 import { NavLink, useLocation } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
@@ -259,12 +259,6 @@ export function JobStatus({
       <JobOutcome job={view} />
     </section>
   );
-}
-
-/** Today in milliseconds, frozen for the life of a dialog (for default dates). */
-export function useFrozenNow(now: number): number {
-  const [at] = useState(now);
-  return at;
 }
 
 /** Closes a dialog when the object it edits disappears (404 after a delete elsewhere). */

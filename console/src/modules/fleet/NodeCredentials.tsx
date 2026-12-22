@@ -1,7 +1,7 @@
-import { useContext, useState } from 'react';
+import { useState } from 'react';
 import { useInvalidateModules } from '@/api';
 import type { IssuedNodeCredential, NodeCredentialView } from '@/api/schemas';
-import { ClockContext } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -195,8 +195,7 @@ function RotateDialog({
   credential: NodeCredentialView;
   onClose: () => void;
 }) {
-  const now = useContext(ClockContext);
-  const [openedAt] = useState(now);
+  const now = useNowTicking();
   const rotate = useRotateNodeCredential();
   // The list refetches (it holds no token) to show `replaced_by`; the token stays here.
   const invalidate = useInvalidateModules();
@@ -208,7 +207,7 @@ function RotateDialog({
   const lifetimeValid = Number.isInteger(lifetime) && lifetime >= 1 && lifetime <= MAX_DAYS;
   const ready = overlapValid && lifetimeValid;
   const expires = Date.parse(credential.expires_at);
-  const until = Math.min(expires, openedAt + overlap * 60_000);
+  const until = Math.min(expires, now + overlap * 60_000);
   const submit = () => {
     if (!ready || rotate.isPending) return;
     void rotate
@@ -298,7 +297,7 @@ function RotateDialog({
  * (If-Match from the row). `q` narrows to one node.
  */
 export function CredentialList({ q, showNode }: { q: string; showNode?: boolean }) {
-  const now = useContext(ClockContext);
+  const now = useNowTicking();
   const read = useOperationAccess('listNodeCredentials');
   const revokeAccess = useOperationAccess('revokeNodeCredential');
   const rotateAccess = useOperationAccess('rotateNodeCredential');
@@ -311,7 +310,6 @@ export function CredentialList({ q, showNode }: { q: string; showNode?: boolean 
     return <EmptyState title="Credentials are not shown to your roles" description={read.reason} />;
   if (list.isError && list.rows.length === 0)
     return <ErrorState error={list.error} onRetry={() => void list.refetch()} compact />;
-  const at = now();
   const replaces = new Map(
     list.rows.flatMap((c) => (c.replaced_by ? [[c.replaced_by, c.id] as const] : [])),
   );
@@ -340,7 +338,7 @@ export function CredentialList({ q, showNode }: { q: string; showNode?: boolean 
             </tr>
           )}
           {list.rows.map((c) => {
-            const refusal = rotateAccess.allowed ? rotationRefusal(c, at) : rotateAccess.reason;
+            const refusal = rotateAccess.allowed ? rotationRefusal(c, now) : rotateAccess.reason;
             const replaced = replaces.get(c.id);
             return (
               <tr key={c.id}>
@@ -364,7 +362,7 @@ export function CredentialList({ q, showNode }: { q: string; showNode?: boolean 
                 <td>{c.last_used_at ? formatTimestamp(c.last_used_at) : 'Never'}</td>
                 <td>{formatTimestamp(c.expires_at)}</td>
                 <td>
-                  <CredentialState c={c} now={at} />
+                  <CredentialState c={c} now={now} />
                 </td>
                 <td>
                   <div className={styles.inline}>

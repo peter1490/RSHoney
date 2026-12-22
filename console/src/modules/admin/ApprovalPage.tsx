@@ -4,7 +4,7 @@ import type { ApprovalView } from '@/api/schemas';
 import { useAuth, usePermission } from '@/auth';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { FidelityGate, JsonTree } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApproval, useApprovalDecisions } from './data';
 import { ReleaseOutcome } from './ReleaseOutcome';
@@ -79,7 +79,7 @@ export function ApprovalPage() {
 
 function ApprovalBody({ id }: { id: string }) {
   const { identity } = useAuth();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useApproval(id);
   const actions = useApprovalDecisions(id);
   const unavailable = useNotConfigured('executeApproval', id);

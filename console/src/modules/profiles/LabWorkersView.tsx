@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { usePermission } from '@/auth';
 import {
   Badge,
@@ -68,7 +68,7 @@ function NewToken({ created, onDone }: { created: S.CreatedLabWorker; onDone: ()
 function CreateWorker() {
   const access = usePermission('admin.manage');
   const create = useCreateLabWorker();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const [name, setName] = useState('');
   const [days, setDays] = useState('');
   const n = Number(days);
@@ -130,7 +130,7 @@ function CreateWorker() {
  */
 export function LabWorkersView() {
   const access = usePermission('admin.manage');
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const list = useLabWorkers(access.allowed);
   const revoke = useRevokeLabWorker();
   const toast = useToast();

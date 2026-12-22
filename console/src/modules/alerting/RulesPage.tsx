@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { isApiError } from '@/api';
 import type { AlertRule, JobView, Severity, AlertRuleView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock } from '@/app/time';
 import {
   Badge,
   Banner,
@@ -457,10 +457,10 @@ export function RulesPage() {
 
 /** Back-test over a window of at most 31 days; the job is followed until it ends. */
 function BacktestCard({ rule }: { rule: AlertRuleView }) {
-  const { now } = useTimeRange();
+  const clock = useClock();
   const m = useRuleMutations();
-  const [from, setFrom] = useState(() => toLocalInput(new Date(now - 7 * DAY).toISOString()));
-  const [to, setTo] = useState(() => toLocalInput(new Date(now).toISOString()));
+  const [from, setFrom] = useState(() => toLocalInput(new Date(clock() - 7 * DAY).toISOString()));
+  const [to, setTo] = useState(() => toLocalInput(new Date(clock()).toISOString()));
   const [job, setJob] = useState<JobView | null>(null);
   const run = async () => {
     try {

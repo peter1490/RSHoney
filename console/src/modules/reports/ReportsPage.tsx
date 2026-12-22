@@ -3,7 +3,6 @@ import { useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { ReportKind, ReportView, ScheduleView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Button, ButtonGroup, Page, PageHeader, TabPanel, Tabs, type TabItem } from '@/components';
 import { ListView, type SortState, useTableUrlState } from '@/investigation';
@@ -59,7 +58,6 @@ export function ReportsPage() {
 function ReportsList() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { now } = useTimeRange();
   const [params, setSearch] = useSearchParams();
   const [query, setQuery] = useSearchParamState('reports.q', '', { replace: false });
   const [kindParam, setKind] = useSearchParamState('kind', 'all');
@@ -137,7 +135,6 @@ function ReportsList() {
       {open && (
         <NewReportDialog
           prefill={prefill}
-          now={now}
           onClose={close}
           onCreated={(id) => {
             setCreating(false);

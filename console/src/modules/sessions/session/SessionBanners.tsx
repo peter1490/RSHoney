@@ -4,7 +4,7 @@ import type { ApiStreamState } from '@/api';
 import type { LiveEvent, SessionActionResult } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { Button, IconButton, describeError } from '@/components';
 import { labPresenceText } from '@/domain/lab';
 import { formatTimestamp } from '@/lib/format';
@@ -24,7 +24,7 @@ export function ActionResultBanner({
   onClose: () => void;
 }) {
   const location = useLocation();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const link = (to: string) => withGlobalParams(to, location.search);
   const queued = result.status !== 'done';
   return (

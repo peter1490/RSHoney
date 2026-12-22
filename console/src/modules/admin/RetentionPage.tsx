@@ -22,7 +22,7 @@ import {
   When,
   failureTitle,
 } from '@/components';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { RequestChangeDialog } from './changes';
 import { useReplaceRetention, useRetention } from './data';
 import { AdminNav, styles } from './ui';
@@ -112,7 +112,7 @@ function RetentionBody() {
 }
 
 function RetentionForm({ view, refetch }: { view: RetentionView; refetch: () => void }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const navigate = useNavigate();
   const toast = useToast();
   const replace = useReplaceRetention();

@@ -23,7 +23,7 @@ import type {
   WebhookWithSecret,
 } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -1074,7 +1074,7 @@ function SuppressionDialog({
   onClose: () => void;
   reload: (() => unknown) | null;
 }) {
-  const { now } = useTimeRange();
+  const clock = useClock();
   const m = useSuppressionMutations();
   const toast = useToast();
   const spec = current?.view.spec;
@@ -1083,7 +1083,7 @@ function SuppressionDialog({
   const [kind, setKind] = useState<SuppressionKind>(spec?.kind ?? 'suppress');
   const [filter, setFilter] = useState(spec?.filter ?? '');
   const [reason, setReason] = useState(spec?.reason ?? '');
-  const [days, setDays] = useState(daysUntil(spec?.expires_at, now));
+  const [days, setDays] = useState(() => daysUntil(spec?.expires_at, clock()));
   const [enabled, setEnabled] = useState(spec?.enabled !== false);
   const n = Number.parseInt(days, 10);
   const daysOk = Number.isInteger(n) && n >= 1 && n <= 90;
@@ -1094,7 +1094,7 @@ function SuppressionDialog({
       kind,
       filter,
       reason,
-      expires_at: new Date(now + n * DAY).toISOString(),
+      expires_at: new Date(clock() + n * DAY).toISOString(),
       enabled,
     };
     void attempt(
@@ -1174,7 +1174,7 @@ function SuppressionDialog({
 }
 
 function SuppressionsTab() {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const columns = useMemo<ColumnDef<SuppressionView>[]>(
     () => [
       { id: 'name', header: 'Name', value: (s) => s.spec.name, width: 220, required: true },
@@ -1446,15 +1446,15 @@ function WindowDialog({
   onClose: () => void;
   reload: (() => unknown) | null;
 }) {
-  const { now } = useTimeRange();
+  const clock = useClock();
   const m = useWindowMutations();
   const toast = useToast();
   const spec = current?.view.spec;
-  const [start, setStart] = useState(
-    toLocalInput(spec?.start ?? new Date(now + DAY).toISOString()),
+  const [start, setStart] = useState(() =>
+    toLocalInput(spec?.start ?? new Date(clock() + DAY).toISOString()),
   );
-  const [end, setEnd] = useState(
-    toLocalInput(spec?.end ?? new Date(now + DAY + 2 * 3_600_000).toISOString()),
+  const [end, setEnd] = useState(() =>
+    toLocalInput(spec?.end ?? new Date(clock() + DAY + 2 * 3_600_000).toISOString()),
   );
   const [decoys, setDecoys] = useState((spec?.decoys ?? []).join(', '));
   const [sensors, setSensors] = useState((spec?.sensors ?? []).join(', '));

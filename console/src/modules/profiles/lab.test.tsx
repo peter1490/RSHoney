@@ -1,9 +1,10 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter } from 'react-router';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type * as S from '@/api/schemas';
-import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
+import { NOW_TICK_MS } from '@/app/time';
+import { renderApp, TEST_NOW, testRuntime, type TestRuntime } from '@/test/utils';
 import { DriftCheck } from './LabMeasure';
 import { profilesTestModules } from './testing';
 
@@ -277,5 +278,46 @@ describe('Probe sets', () => {
     expect(
       await screen.findByRole('button', { name: 'Delete probe set http-baseline@7' }),
     ).toBeDisabled();
+  });
+});
+
+describe('A lab page left open', () => {
+  afterEach(() => vi.useRealTimers());
+
+  /** A clock the test moves, and the wait for the console to look at it again. */
+  function movingClock() {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let now = TEST_NOW;
+    return {
+      clock: () => now,
+      later: async (ms: number) => {
+        now += ms;
+        await act(() => vi.advanceTimersByTimeAsync(NOW_TICK_MS));
+      },
+    };
+  }
+
+  it('stops saying a worker holds a job once the lease lapsed, and ages the last call', async () => {
+    const { clock, later } = movingClock();
+    renderApp({ path: '/profiles?view=jobs', runtime: runtimeFor(), clock });
+    const grid = await screen.findByRole('grid', { name: 'Lab jobs' });
+    expect(await within(grid).findByText('Held by a worker')).toBeInTheDocument();
+    expect(screen.getByText(/A lab worker last called/)).toHaveTextContent('2 min ago');
+    await later(3_600_000);
+    expect(within(grid).queryByText('Held by a worker')).toBeNull();
+    expect(within(grid).getByText('Lease lapsed, waiting')).toBeInTheDocument();
+    expect(screen.getByText(/A lab worker last called/)).toHaveTextContent('1 h ago');
+  });
+
+  it('calls a worker key expired once its date passes', async () => {
+    const { clock, later } = movingClock();
+    renderApp({ path: '/profiles?view=workers', runtime: runtimeFor(['admin']), clock });
+    const table = await screen.findByRole('table', { name: 'Lab worker keys' });
+    const row = (await within(table).findByText('lab-bench-1.example')).closest('tr');
+    expect(row).toHaveTextContent('Valid');
+    await later(51 * 24 * 3_600_000);
+    expect(row).toHaveTextContent('Expired');
+    expect(row).not.toHaveTextContent('Valid');
+    expect(screen.getByRole('alert', { name: 'No valid key' })).toBeInTheDocument();
   });
 });

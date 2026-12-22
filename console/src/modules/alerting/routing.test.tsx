@@ -3,7 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
-import { renderApp, testRuntime } from '@/test/utils';
+import { NOW_TICK_MS } from '@/app/time';
+import { renderApp, TEST_NOW, testRuntime } from '@/test/utils';
 import { paths } from '@/app/paths';
 
 /** Nothing attacker-controlled became markup, a script or a link target. */
@@ -272,5 +273,31 @@ describe('routing: suppressions, scanners, windows', () => {
           )) as typeof runtime.transport.call);
     renderApp({ path: paths.alertRouting('suppressions'), runtime });
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+});
+
+describe('A suppression list left open', () => {
+  it('calls a suppression expired once its time passes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let now = TEST_NOW;
+      renderApp({
+        path: paths.alertRouting('suppressions'),
+        roles: ['detection'],
+        clock: () => now,
+      });
+      const grid = await screen.findByRole('grid', { name: 'Suppressions' });
+      await within(grid).findByText('Red-team exercise (illustrative)');
+      const row = within(grid)
+        .getAllByRole('row')
+        .find((r) => r.textContent?.includes('Red-team exercise (illustrative)'));
+      expect(row).toHaveTextContent('Enabled');
+      expect(row).not.toHaveTextContent('Expired');
+      now += 6 * 24 * 3_600_000;
+      await act(() => vi.advanceTimersByTimeAsync(NOW_TICK_MS));
+      expect(row).toHaveTextContent('Enabled, expired');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

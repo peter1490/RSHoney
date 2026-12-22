@@ -4,7 +4,7 @@ import { Link } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
 import { paths } from '@/app/paths';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { usePermission } from '@/auth';
 import {
   Badge,
@@ -196,7 +196,7 @@ function CancelJob({ job, onStale }: { job: S.LabJobView; onStale: () => void })
 /** One job: who holds it, why it waits or failed, what it was measured against. */
 function LabJobDetail({ id, onClose }: { id: string; onClose: () => void }) {
   const q = useLabJob(id);
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const job = q.job;
   const title = `Lab job ${id}`;
   const close = (
@@ -319,7 +319,7 @@ function LabJobDetail({ id, onClose }: { id: string; onClose: () => void }) {
 export function LabJobsView() {
   const [q, setQ] = useSearchParamState('jq', '', { replace: false });
   const [selected, setSelected] = useSearchParamState('job', '', { replace: false });
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const columns = jobColumns(now);
   const { sort } = useTableUrlState('j', columns, JOB_SORT);
   const fields = useStudioFields('listLabJobs');

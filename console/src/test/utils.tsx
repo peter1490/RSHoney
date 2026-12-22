@@ -140,6 +140,8 @@ export interface RenderOptions extends RuntimeOptions {
   runtime?: TestRuntime;
   routes?: RouteObject[];
   queryClient?: QueryClient;
+  /** The console's clock (default: fixed at `TEST_NOW`), for tests where time passes. */
+  clock?: () => number;
 }
 
 export type AppRender = RenderResult & {
@@ -154,12 +156,13 @@ export function renderApp({
   runtime,
   routes,
   queryClient = testQueryClient(),
+  clock = () => TEST_NOW,
   ...runtimeOptions
 }: RenderOptions = {}): AppRender {
   const rt = runtime ?? testRuntime(runtimeOptions);
   const router = createMemoryRouter(routes ?? buildRoutes(), { initialEntries: [path] });
   const result = render(
-    <AppProviders runtime={rt} queryClient={queryClient} clock={() => TEST_NOW}>
+    <AppProviders runtime={rt} queryClient={queryClient} clock={clock}>
       <RouterProvider router={router} />
     </AppProviders>,
   );

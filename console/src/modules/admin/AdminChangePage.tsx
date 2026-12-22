@@ -2,7 +2,7 @@ import { Link, useParams } from 'react-router';
 import type { AdminChange } from '@/api/schemas';
 import { useAuth, useOperationAccess } from '@/auth';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { FORWARDING_LABEL, changeTitle } from './changes';
 import {
   useAdminChange,
@@ -59,7 +59,7 @@ export function AdminChangePage() {
 
 function ChangeBody({ id }: { id: string }) {
   const { identity } = useAuth();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useAdminChange(id);
   const actions = useAdminChangeDecisions(id);
   const unavailable = useNotConfigured('executeAdminChange', id);

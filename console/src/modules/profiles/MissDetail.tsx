@@ -3,7 +3,7 @@ import { useState } from 'react';
 import { Link } from 'react-router';
 import { isApiError } from '@/api';
 import type * as S from '@/api/schemas';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
@@ -42,7 +42,7 @@ function fieldError(err: unknown, field: string): string | undefined {
 
 /** The 202 record of a replay, as the API returned it. */
 function ReplayRecord({ result }: { result: S.ReplayAccepted }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   return (
     <p className={styles.notice} role="status" aria-label="Queued replay">
       Replay queued: <Link to={paths.labJobs(result.job.id)}>job {result.job.id}</Link> (

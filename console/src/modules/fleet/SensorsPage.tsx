@@ -1,9 +1,9 @@
-import { useContext, useState } from 'react';
+import { useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { isApiError, type ApiError } from '@/api';
 import type { NodeState, Sensor, SensorView, SensorWritten } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { ClockContext } from '@/app/time';
+import { useClock } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
@@ -175,7 +175,7 @@ export function SensorDialog({
   onClose: () => void;
   onSaved?: (s: SensorView) => void;
 }) {
-  const now = useContext(ClockContext);
+  const clock = useClock();
   const create = useCreateSensor();
   const replace = useReplaceSensor();
   const toast = useToast();
@@ -194,7 +194,7 @@ export function SensorDialog({
   const submit = async () => {
     if (!ready) return;
     const body: Sensor = {
-      id: spec?.id ?? newTypedId('sns', now()),
+      id: spec?.id ?? newTypedId('sns', clock()),
       name: name.trim(),
       group: group.trim(),
       region: region.trim() || null,
