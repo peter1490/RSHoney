@@ -14,6 +14,12 @@
 //!    with their identifiers and counters); the last session of the actor also empties the
 //!    principal's overlay in memory (the state store is the source of truth).
 //!
+//! The saves of an actor run one at a time on a node, each of what the view holds by then,
+//! and the record is written by compare-and-set. When it changed under these sessions
+//! (another node), what was saved there is read and only the keys these sessions changed
+//! are applied over it: per key, the last save wins. What does not fit
+//! `keyspace.max_saved_bytes` is left out, plain values going in first, and named.
+//!
 //! The actor's server-wide state (`CONFIG SET`, `REPLICAOF`, ACL users and log, persistence
 //! counters) lives in the engine store's shared state under a scope of its own,
 //! `actor:<actor key>`, without the generation number: it is loaded with the overlay by the
@@ -21,10 +27,10 @@
 //! actor's last session, so it survives reconnections and is never seen by another actor.
 //!
 //! A saved overlay is JSON cut into base64 chunks of [`CHUNK`] bytes under a small record
-//! naming its SHA-256; one that fails its digest, does not parse or exceeds
+//! naming its SHA-256 and the write that made them; one that fails its digest, does not parse or exceeds
 //! `keyspace.max_saved_bytes` is ignored (the actor starts from the seed) and reported.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -32,7 +38,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::Bytes;
 use parking_lot::Mutex;
-use rsh_profile::{ScopeKey, StateKey, StateStore};
+use rsh_profile::{ScopeKey, StateError, StateKey, StateStore};
 use rsh_proto_redis::keyspace::{
     Collection, CollectionEntry, Data, Entry, Store, StreamData, StreamId, View, unix_ms,
 };
@@ -40,7 +46,7 @@ use rsh_proto_redis::state::{ServerState, SharedState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 
 use super::descriptor::KeyspaceSpec;
 
@@ -52,6 +58,11 @@ pub const STATE_PROFILE: &str = "rsh-farm/redis";
 /// Longest wait for the state store when loading or saving an overlay. The client is
 /// already gone when a save runs, so this is not visible to it.
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Times a save is tried again because another writer got in first.
+const SAVE_ATTEMPTS: usize = 4;
+/// Keys a report of what was not saved names, and the characters it shows of each.
+const NAMED_KEYS: usize = 8;
+const NAME_CHARS: usize = 64;
 
 fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
@@ -117,16 +128,183 @@ struct Snapshot {
     /// The actor's server-wide state, when it differs from the persona's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     server: Option<ServerState>,
-    /// Keys left out: each alone holds more than a whole saved keyspace may.
+    /// Sorted sets and streams that each alone hold more than a whole saved keyspace may.
     #[serde(skip)]
-    unsaved: usize,
+    unsaved: Vec<SavedKey>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     sha256: String,
     len: u64,
     chunks: u64,
+    /// Which write of the actor's made the chunks: no two writes share them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    write: Option<i64>,
+}
+
+/// What a node's open sessions of an actor share about the saved keyspace.
+#[derive(Debug, Default)]
+struct Base {
+    /// The view as the store last had it from these sessions: what differs from it now,
+    /// they changed since.
+    view: Snapshot,
+    /// The digest of the saved keyspace, while it holds exactly `view`.
+    stored: Option<String>,
+}
+
+/// Why a saved keyspace was not read.
+enum ReadError {
+    /// The state store failed: what is saved may be fine.
+    Store(String),
+    /// What is saved cannot be used.
+    Unusable(&'static str),
+}
+
+/// What a snapshot could not take along.
+#[derive(Default)]
+struct LeftOut {
+    keys: Vec<SavedKey>,
+    server: bool,
+}
+
+impl LeftOut {
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && !self.server
+    }
+
+    /// Takes what was left out from `view`, so that it counts as not saved yet.
+    fn remove_from(&self, view: &mut Snapshot) {
+        let gone: std::collections::HashSet<(u32, &str)> =
+            self.keys.iter().map(|k| (k.db, k.key.as_str())).collect();
+        view.entries
+            .retain(|e| !gone.contains(&(e.db, e.key.as_str())));
+        view.deleted
+            .retain(|k| !gone.contains(&(k.db, k.key.as_str())));
+        if self.server {
+            view.server = None;
+        }
+    }
+
+    /// The report of what was not saved, the first keys by name.
+    fn describe(&self) -> String {
+        let names: Vec<String> = self
+            .keys
+            .iter()
+            .take(NAMED_KEYS)
+            .map(|k| {
+                let raw = unb64(&k.key).unwrap_or_default();
+                let name: String = String::from_utf8_lossy(&raw)
+                    .chars()
+                    .take(NAME_CHARS)
+                    .collect();
+                format!("db{} {name:?}", k.db)
+            })
+            .collect();
+        let more = self.keys.len().saturating_sub(names.len());
+        let mut left = Vec::new();
+        if !names.is_empty() {
+            let mut keys = format!("{} keys ({})", self.keys.len(), names.join(", "));
+            if more > 0 {
+                keys = format!("{keys} and {more} more not named");
+            }
+            left.push(keys);
+        }
+        if self.server {
+            left.push("the server state".to_owned());
+        }
+        format!("over max_saved_bytes, not saved: {}", left.join("; "))
+    }
+}
+
+/// What the store should hold: `theirs`, with what changed from `base` to `ours` applied to
+/// it, key by key.
+fn merge(theirs: &Snapshot, base: &Snapshot, ours: &Snapshot) -> Snapshot {
+    // No value: deleted. No key: as in the seed.
+    fn by_key(s: &Snapshot) -> BTreeMap<(u32, &str), Option<&SavedEntry>> {
+        let deleted = s.deleted.iter().map(|k| ((k.db, k.key.as_str()), None));
+        let written = s.entries.iter().map(|e| ((e.db, e.key.as_str()), Some(e)));
+        deleted.chain(written).collect()
+    }
+    let (was, now, mut out) = (by_key(base), by_key(ours), by_key(theirs));
+    for key in was.keys().chain(now.keys()) {
+        if was.get(key) != now.get(key) {
+            match now.get(key) {
+                Some(v) => out.insert(*key, *v),
+                None => out.remove(key),
+            };
+        }
+    }
+    Snapshot {
+        entries: out.values().flatten().map(|e| (*e).clone()).collect(),
+        deleted: out
+            .iter()
+            .filter(|(_, v)| v.is_none())
+            .map(|((db, key), _)| SavedKey {
+                db: *db,
+                key: (*key).to_owned(),
+            })
+            .collect(),
+        server: if base.server == ours.server {
+            theirs.server.clone()
+        } else {
+            ours.server.clone()
+        },
+        unsaved: Vec::new(),
+    }
+}
+
+fn json_len<T: Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |v| v.len())
+}
+
+/// Cuts `snap` to what `max` bytes of JSON hold: the server state and the deletions go in
+/// first, then plain values, then sorted sets and streams.
+fn fit(mut snap: Snapshot, max: usize) -> (Snapshot, LeftOut) {
+    let mut left = LeftOut::default();
+    if json_len(&snap) <= max {
+        return (snap, left);
+    }
+    let mut kept = Snapshot::default();
+    let mut used = json_len(&kept);
+    // Whether `n` more bytes and their separator fit, counting them if so.
+    let mut take = |n: usize| {
+        let after = used.saturating_add(n).saturating_add(1);
+        let fits = after <= max;
+        if fits {
+            used = after;
+        }
+        fits
+    };
+    if let Some(server) = snap.server.take() {
+        if take(json_len(&server).saturating_add(r#""server":"#.len())) {
+            kept.server = Some(server);
+        } else {
+            left.server = true;
+        }
+    }
+    for k in snap.deleted {
+        if take(json_len(&k)) {
+            kept.deleted.push(k);
+        } else {
+            left.keys.push(k);
+        }
+    }
+    let (collections, plain): (Vec<_>, Vec<_>) = snap
+        .entries
+        .into_iter()
+        .partition(|e| matches!(e.value, Saved::SortedSet(_) | Saved::Stream(_)));
+    for e in plain.into_iter().chain(collections) {
+        if take(json_len(&e)) {
+            kept.entries.push(e);
+        } else {
+            left.keys.push(SavedKey {
+                db: e.db,
+                key: e.key,
+            });
+        }
+    }
+    (kept, left)
 }
 
 fn fields_to_saved(fields: &[(Bytes, Bytes)]) -> Fields {
@@ -244,7 +422,7 @@ fn diff(view: &View<'_>, seed: &View<'_>, databases: u32, max_value: usize) -> S
                     Ok(Some(e)) => (collection_to_saved(&e.value), e.expire_at_ms),
                     Ok(None) => continue,
                     Err(_) => {
-                        snap.unsaved = snap.unsaved.saturating_add(1);
+                        snap.unsaved.push(SavedKey { db, key: b64(k) });
                         continue;
                     }
                 },
@@ -265,19 +443,25 @@ fn diff(view: &View<'_>, seed: &View<'_>, databases: u32, max_value: usize) -> S
     snap
 }
 
-/// Applies a snapshot to an empty principal view. Returns false when the overlay bounds cut
-/// it short.
-fn apply(view: &mut View<'_>, snap: &Snapshot, databases: u32) -> bool {
+/// How many saved keys a view did not take.
+#[derive(Default)]
+struct Missed {
+    bounds: usize,
+    unreadable: usize,
+}
+
+/// Applies a snapshot to an empty principal view.
+fn apply(view: &mut View<'_>, snap: &Snapshot, databases: u32) -> Missed {
     let now = view.now_ms();
-    let mut complete = true;
+    let mut missed = Missed::default();
     for d in &snap.deleted {
         if d.db >= databases {
             continue;
         }
-        if let Some(k) = unb64(&d.key)
-            && view.del(d.db, &k).is_err()
-        {
-            complete = false;
+        match unb64(&d.key) {
+            Some(k) if view.del(d.db, &k).is_err() => missed.bounds += 1,
+            Some(_) => {}
+            None => missed.unreadable += 1,
         }
     }
     for e in &snap.entries {
@@ -285,7 +469,7 @@ fn apply(view: &mut View<'_>, snap: &Snapshot, databases: u32) -> bool {
             continue;
         }
         let (Some(k), Some(value)) = (unb64(&e.key), from_saved(&e.value)) else {
-            complete = false;
+            missed.unreadable += 1;
             continue;
         };
         let expire_at_ms = e.expire_at_ms;
@@ -302,15 +486,19 @@ fn apply(view: &mut View<'_>, snap: &Snapshot, databases: u32) -> bool {
                 )
                 .is_ok(),
         };
-        complete &= written;
+        if !written {
+            missed.bounds += 1;
+        }
     }
-    complete
+    missed
 }
 
 struct Active {
     key: String,
     sessions: u32,
     loaded: Arc<OnceCell<LoadOutcome>>,
+    /// Also the order the actor's saves run in.
+    base: Arc<AsyncMutex<Base>>,
 }
 
 /// How loading an actor's overlay went.
@@ -414,9 +602,13 @@ impl ActorKeyspaces {
         self.key(actor, "keyspace/meta".to_owned())
     }
 
-    fn chunk_key(&self, actor: &str, digest: &str, i: u64) -> StateKey {
-        let short = digest.get(..16).unwrap_or(digest);
-        self.key(actor, format!("keyspace/{short}/{i}"))
+    fn chunk_key(&self, actor: &str, record: &Record, i: u64) -> StateKey {
+        let short = record.sha256.get(..16).unwrap_or(&record.sha256);
+        let name = match record.write {
+            Some(write) => format!("keyspace/{short}.{write}/{i}"),
+            None => format!("keyspace/{short}/{i}"),
+        };
+        self.key(actor, name)
     }
 
     fn ttl(&self) -> Option<Duration> {
@@ -426,7 +618,7 @@ impl ActorKeyspaces {
     /// Enters a session of `actor` at `now_ms`; the first session of an actor loads its
     /// saved overlay.
     pub async fn enter(&self, actor: &str, now_ms: u64) -> Ticket {
-        let (key, cell) = {
+        let (key, cell, base) = {
             let mut g = self.active.lock();
             let a = g.entry(actor.to_owned()).or_insert_with(|| {
                 let n = self.generation.fetch_add(1, Ordering::Relaxed);
@@ -434,14 +626,17 @@ impl ActorKeyspaces {
                     key: format!("actor:{actor}#{n}"),
                     sessions: 0,
                     loaded: Arc::new(OnceCell::new()),
+                    base: Arc::default(),
                 }
             });
             a.sessions = a.sessions.saturating_add(1);
-            (a.key.clone(), a.loaded.clone())
+            (a.key.clone(), a.loaded.clone(), a.base.clone())
         };
         let load = cell
             .get_or_init(|| async {
-                match tokio::time::timeout(STORE_TIMEOUT, self.load(actor, &key, now_ms)).await {
+                let mut base = base.lock().await;
+                let load = self.load(actor, &key, &mut base, now_ms);
+                match tokio::time::timeout(STORE_TIMEOUT, load).await {
                     Ok(o) => o,
                     Err(_) => LoadOutcome::Problem("state store timed out".into()),
                 }
@@ -468,7 +663,56 @@ impl ActorKeyspaces {
             .update(scope, &mut |s| *s = state.take().unwrap_or_default());
     }
 
-    async fn load(&self, actor: &str, key: &str, now_ms: u64) -> LoadOutcome {
+    /// The saved keyspace `record` names.
+    async fn read(&self, actor: &str, record: &Record) -> Result<Snapshot, ReadError> {
+        let max = u64::try_from(self.spec.max_saved_bytes).unwrap_or(u64::MAX);
+        if record.len > max {
+            return Err(ReadError::Unusable(
+                "saved keyspace is over max_saved_bytes",
+            ));
+        }
+        let mut raw: Vec<u8> = Vec::new();
+        for i in 0..record.chunks {
+            let chunk = self
+                .state
+                .get(&self.chunk_key(actor, record, i))
+                .await
+                .map_err(|e| ReadError::Store(e.to_string()))?;
+            let Some(Value::String(s)) = chunk else {
+                return Err(ReadError::Unusable("a saved keyspace chunk is missing"));
+            };
+            let Some(part) = unb64(&s) else {
+                return Err(ReadError::Unusable("a saved keyspace chunk is corrupt"));
+            };
+            if u64::try_from(raw.len().saturating_add(part.len())).unwrap_or(u64::MAX) > max {
+                return Err(ReadError::Unusable(
+                    "saved keyspace is over max_saved_bytes",
+                ));
+            }
+            raw.extend_from_slice(&part);
+        }
+        if hex::encode(Sha256::digest(&raw)) != record.sha256 {
+            return Err(ReadError::Unusable("saved keyspace fails its digest"));
+        }
+        serde_json::from_slice(&raw)
+            .map_err(|_| ReadError::Unusable("saved keyspace does not parse"))
+    }
+
+    /// What the actor's view holds beyond the seed, with its server-wide state.
+    fn view_of(&self, key: &str, scope: &str, now_ms: u64) -> Snapshot {
+        let max = self.spec.max_saved_bytes;
+        let mut snap = self.store.with_view(key, now_ms, |v| {
+            self.seed
+                .with_view("seed", now_ms, |s| diff(v, s, self.databases, max))
+        });
+        let server = self.store.shared_state().snapshot(scope);
+        if server != ServerState::default() {
+            snap.server = Some(server);
+        }
+        snap
+    }
+
+    async fn load(&self, actor: &str, key: &str, base: &mut Base, now_ms: u64) -> LoadOutcome {
         // Whatever the store holds, the saved state is the truth: start from the persona's.
         let scope = Self::scope(actor);
         self.set_server(&scope, ServerState::default());
@@ -480,150 +724,203 @@ impl ActorKeyspaces {
             Ok(None) => return LoadOutcome::Empty,
             Err(e) => return LoadOutcome::Problem(format!("state store: {e}")),
         };
-        let max = u64::try_from(self.spec.max_saved_bytes).unwrap_or(u64::MAX);
-        if record.len > max {
-            return LoadOutcome::Problem(format!(
-                "saved keyspace of {} bytes is over max_saved_bytes",
-                record.len
-            ));
-        }
-        let mut raw: Vec<u8> = Vec::new();
-        for i in 0..record.chunks {
-            let Ok(Some(Value::String(s))) = self
-                .state
-                .get(&self.chunk_key(actor, &record.sha256, i))
-                .await
-            else {
-                return LoadOutcome::Problem("a saved keyspace chunk is missing".into());
-            };
-            let Some(part) = unb64(&s) else {
-                return LoadOutcome::Problem("a saved keyspace chunk is corrupt".into());
-            };
-            if u64::try_from(raw.len().saturating_add(part.len())).unwrap_or(u64::MAX) > max {
-                return LoadOutcome::Problem("saved keyspace over max_saved_bytes".into());
-            }
-            raw.extend_from_slice(&part);
-        }
-        if hex::encode(Sha256::digest(&raw)) != record.sha256 {
-            return LoadOutcome::Problem("saved keyspace fails its digest".into());
-        }
-        let Ok(snap) = serde_json::from_slice::<Snapshot>(&raw) else {
-            return LoadOutcome::Problem("saved keyspace does not parse".into());
+        let snap = match self.read(actor, &record).await {
+            Ok(snap) => snap,
+            Err(ReadError::Store(e)) => return LoadOutcome::Problem(format!("state store: {e}")),
+            Err(ReadError::Unusable(why)) => return LoadOutcome::Problem(why.into()),
         };
         let entries = snap.entries.len().saturating_add(snap.deleted.len());
         if let Some(server) = snap.server.clone() {
             self.set_server(&scope, server);
         }
-        let complete = self
+        let missed = self
             .store
             .with_view(key, now_ms, |v| apply(v, &snap, self.databases));
-        if complete {
+        // What did not load is not among these sessions' changes: a save keeps it.
+        base.view = self.view_of(key, &scope, now_ms);
+        base.view.unsaved.clear();
+        if missed.bounds == 0 && missed.unreadable == 0 {
+            base.stored = Some(record.sha256);
             LoadOutcome::Loaded { entries }
         } else {
-            LoadOutcome::Problem("saved keyspace loaded in part (overlay bounds)".into())
+            LoadOutcome::Problem(format!(
+                "saved keyspace loaded in part: {} keys over the overlay bounds, {} not readable",
+                missed.bounds, missed.unreadable
+            ))
         }
     }
 
     /// Leaves a session: saves the actor's changes and, after the actor's last session,
     /// empties its overlay in memory.
     pub async fn leave(&self, ticket: &Ticket, now_ms: u64) -> SaveOutcome {
-        let max = self.spec.max_saved_bytes;
-        let mut snap = self.store.with_view(&ticket.key, now_ms, |v| {
-            self.seed
-                .with_view("seed", now_ms, |s| diff(v, s, self.databases, max))
-        });
-        let server = self.store.shared_state().snapshot(&ticket.scope);
-        if server != ServerState::default() {
-            snap.server = Some(server);
-        }
-        let last = {
-            let mut g = self.active.lock();
-            match g.get_mut(&ticket.actor) {
-                Some(a) if a.key == ticket.key => {
-                    a.sessions = a.sessions.saturating_sub(1);
-                    if a.sessions == 0 {
-                        g.remove(&ticket.actor);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                _ => false,
-            }
+        // Counted out when this returns, or is dropped.
+        let _counted = Counted {
+            spaces: self,
+            ticket,
+            now_ms,
         };
-        if last {
-            self.store.with_view(&ticket.key, now_ms, |v| {
-                for db in 0..self.databases {
-                    v.flush(db);
-                }
-            });
-            self.set_server(&ticket.scope, ServerState::default());
-        }
-        match tokio::time::timeout(STORE_TIMEOUT, self.save(&ticket.actor, &snap)).await {
-            Ok(SaveOutcome::Saved { .. }) if snap.unsaved > 0 => SaveOutcome::Problem(format!(
-                "{} values over max_saved_bytes are not saved",
-                snap.unsaved
-            )),
+        let base = self
+            .active
+            .lock()
+            .get(&ticket.actor)
+            .filter(|a| a.key == ticket.key)
+            .map(|a| a.base.clone())
+            .unwrap_or_default();
+        // One save of an actor at a time, each of what the view holds by then.
+        let mut base = base.lock().await;
+        let ours = self.view_of(&ticket.key, &ticket.scope, now_ms);
+        let save = self.save(&ticket.actor, &mut base, ours);
+        match tokio::time::timeout(STORE_TIMEOUT, save).await {
             Ok(o) => o,
             Err(_) => SaveOutcome::Problem("state store timed out".into()),
         }
     }
 
-    async fn save(&self, actor: &str, snap: &Snapshot) -> SaveOutcome {
-        let raw = match serde_json::to_vec(snap) {
-            Ok(r) => r,
-            Err(e) => return SaveOutcome::Problem(e.to_string()),
+    /// Counts a session out; the actor's last one empties what it had in memory.
+    fn depart(&self, ticket: &Ticket, now_ms: u64) {
+        let mut g = self.active.lock();
+        let Some(a) = g.get_mut(&ticket.actor).filter(|a| a.key == ticket.key) else {
+            return;
         };
-        if raw.len() > self.spec.max_saved_bytes {
-            return SaveOutcome::Problem(format!(
-                "keyspace of {} bytes is over max_saved_bytes",
-                raw.len()
-            ));
+        a.sessions = a.sessions.saturating_sub(1);
+        if a.sessions > 0 {
+            return;
         }
-        let previous = match self.state.get(&self.meta_key(actor)).await {
-            Ok(v) => v.and_then(|v| serde_json::from_value::<Record>(v).ok()),
-            Err(e) => return SaveOutcome::Problem(format!("state store: {e}")),
-        };
-        let sha256 = hex::encode(Sha256::digest(&raw));
+        g.remove(&ticket.actor);
+        // Under the lock: a session of the actor entering now loads after this.
+        self.store.with_view(&ticket.key, now_ms, |v| {
+            for db in 0..self.databases {
+                v.flush(db);
+            }
+        });
+        self.set_server(&ticket.scope, ServerState::default());
+    }
+
+    /// Writes the chunks of `raw` and returns the record that names them.
+    async fn write(&self, actor: &str, raw: &[u8]) -> Result<Record, StateError> {
+        let counter = self.key(actor, "keyspace/writes".to_owned());
+        let write = self.state.increment(&counter, 1, self.ttl()).await?;
         let chunks = raw.chunks(CHUNK);
-        let count = u64::try_from(chunks.len()).unwrap_or(u64::MAX);
+        let record = Record {
+            sha256: hex::encode(Sha256::digest(raw)),
+            len: u64::try_from(raw.len()).unwrap_or(u64::MAX),
+            chunks: u64::try_from(chunks.len()).unwrap_or(u64::MAX),
+            write: Some(write),
+        };
         for (i, part) in (0u64..).zip(chunks) {
-            let k = self.chunk_key(actor, &sha256, i);
-            if let Err(e) = self
-                .state
+            let k = self.chunk_key(actor, &record, i);
+            self.state
                 .put(&k, Value::String(b64(part)), self.ttl())
+                .await?;
+        }
+        Ok(record)
+    }
+
+    /// Lets the chunks of a record nothing names expire (the state store cannot delete).
+    async fn discard(&self, actor: &str, record: &Record) {
+        for i in 0..record.chunks.min(1 << 16) {
+            let k = self.chunk_key(actor, record, i);
+            let _ = self
+                .state
+                .put(&k, Value::Null, Some(Duration::from_secs(1)))
+                .await;
+        }
+    }
+
+    async fn save(&self, actor: &str, base: &mut Base, mut ours: Snapshot) -> SaveOutcome {
+        let mut lost = LeftOut {
+            keys: std::mem::take(&mut ours.unsaved),
+            server: false,
+        };
+        let meta = self.meta_key(actor);
+        let failed = |e: StateError| SaveOutcome::Problem(format!("state store: {e}"));
+        for _ in 0..SAVE_ATTEMPTS {
+            let current = match self.state.get(&meta).await {
+                Ok(v) => v,
+                Err(e) => return failed(e),
+            };
+            let record = current
+                .clone()
+                .and_then(|v| serde_json::from_value::<Record>(v).ok());
+            // Saved since these sessions last saw the store: what is there is kept, and
+            // their changes are added to it.
+            let theirs = match &record {
+                Some(r) if base.stored.as_ref() != Some(&r.sha256) => {
+                    match self.read(actor, r).await {
+                        Ok(s) => Some(s),
+                        Err(ReadError::Store(e)) => {
+                            return SaveOutcome::Problem(format!("state store: {e}"));
+                        }
+                        Err(ReadError::Unusable(_)) => None,
+                    }
+                }
+                _ => None,
+            };
+            let wanted = match theirs {
+                Some(theirs) => merge(&theirs, &base.view, &ours),
+                None => ours.clone(),
+            };
+            let (fitted, left) = fit(wanted, self.spec.max_saved_bytes);
+            let raw = match serde_json::to_vec(&fitted) {
+                Ok(r) => r,
+                Err(e) => return SaveOutcome::Problem(e.to_string()),
+            };
+            if raw.len() > self.spec.max_saved_bytes {
+                return SaveOutcome::Problem(format!(
+                    "keyspace of {} bytes is over max_saved_bytes",
+                    raw.len()
+                ));
+            }
+            let new = match self.write(actor, &raw).await {
+                Ok(r) => r,
+                Err(e) => return failed(e),
+            };
+            let value = serde_json::to_value(&new).unwrap_or(Value::Null);
+            match self
+                .state
+                .compare_and_swap(&meta, current.as_ref(), value, self.ttl())
                 .await
             {
-                return SaveOutcome::Problem(format!("state store: {e}"));
+                Ok(true) => {}
+                Ok(false) => {
+                    self.discard(actor, &new).await;
+                    continue;
+                }
+                Err(e) => return failed(e),
             }
-        }
-        let record = Record {
-            sha256: sha256.clone(),
-            len: u64::try_from(raw.len()).unwrap_or(u64::MAX),
-            chunks: count,
-        };
-        let v = serde_json::to_value(&record).unwrap_or(Value::Null);
-        if let Err(e) = self.state.put(&self.meta_key(actor), v, self.ttl()).await {
-            return SaveOutcome::Problem(format!("state store: {e}"));
-        }
-        // Superseded chunks expire quickly (the state store cannot delete).
-        if let Some(old) = previous
-            && old.sha256.get(..16) != sha256.get(..16)
-        {
-            for i in 0..old.chunks.min(1 << 16) {
-                let k = self.chunk_key(actor, &old.sha256, i);
-                let _ = self
-                    .state
-                    .put(&k, Value::Null, Some(Duration::from_secs(1)))
-                    .await;
+            if let Some(old) = &record {
+                self.discard(actor, old).await;
             }
+            base.view = ours;
+            left.remove_from(&mut base.view);
+            base.stored = (fitted == base.view).then_some(new.sha256);
+            lost.keys.extend(left.keys);
+            lost.server = left.server;
+            return if lost.is_empty() {
+                SaveOutcome::Saved { bytes: raw.len() }
+            } else {
+                SaveOutcome::Problem(lost.describe())
+            };
         }
-        SaveOutcome::Saved { bytes: raw.len() }
+        SaveOutcome::Problem("another writer kept saving first: not saved".into())
     }
 
     /// Sessions open now, by actor (for tests).
     pub fn open_actors(&self) -> usize {
         self.active.lock().len()
+    }
+}
+
+/// A session being counted out of its actor's keyspace.
+struct Counted<'a> {
+    spaces: &'a ActorKeyspaces,
+    ticket: &'a Ticket,
+    now_ms: u64,
+}
+
+impl Drop for Counted<'_> {
+    fn drop(&mut self) {
+        self.spaces.depart(self.ticket, self.now_ms);
     }
 }
 
@@ -642,9 +939,14 @@ mod tests {
     const SEED: &str = "note: test\ndatabases:\n  - db: 0\n    keys:\n      - { key: a, string: one }\n      - { key: h, hash: [[f, v]] }\n";
 
     fn spaces(state: Arc<dyn StateStore>) -> ActorKeyspaces {
+        spaces_holding(state, 16)
+    }
+
+    /// Keyspaces whose overlays hold `max_keys` keys.
+    fn spaces_holding(state: Arc<dyn StateStore>, max_keys: usize) -> ActorKeyspaces {
         let limits = StoreLimits {
             max_principals: 8,
-            max_keys: 16,
+            max_keys,
             max_bytes: 4096,
         };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
@@ -834,7 +1136,7 @@ mod tests {
         });
         assert_eq!(
             ks.leave(&t, T).await,
-            SaveOutcome::Problem("1 values over max_saved_bytes are not saved".into())
+            SaveOutcome::Problem("over max_saved_bytes, not saved: 1 keys (db0 \"big\")".into())
         );
         let t = ks.enter("x", T).await;
         assert_eq!(t.load, LoadOutcome::Loaded { entries: 1 });
@@ -842,5 +1144,232 @@ mod tests {
             assert!(v.export(0, b"small", 200).is_ok_and(|c| c.is_some()));
             assert!(v.export(0, b"big", usize::MAX).is_ok_and(|c| c.is_none()));
         });
+    }
+
+    fn memory() -> MemoryStateStore {
+        MemoryStateStore::new(Arc::new(rsh_base::SystemEnv::new()), 1024)
+    }
+
+    /// A state store whose next write waits, once armed, and whose compare-and-set refuses
+    /// as often as told.
+    struct Difficult {
+        inner: MemoryStateStore,
+        slow_once: std::sync::atomic::AtomicBool,
+        refusals: std::sync::atomic::AtomicU32,
+    }
+
+    impl Difficult {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: memory(),
+                slow_once: false.into(),
+                refusals: 0.into(),
+            })
+        }
+    }
+
+    type Answer<'a, T> = rsh_base::BoxFuture<'a, Result<T, StateError>>;
+
+    impl StateStore for Difficult {
+        fn get<'a>(&'a self, k: &'a StateKey) -> Answer<'a, Option<Value>> {
+            self.inner.get(k)
+        }
+        fn put<'a>(&'a self, k: &'a StateKey, v: Value, ttl: Option<Duration>) -> Answer<'a, ()> {
+            Box::pin(async move {
+                if self.slow_once.swap(false, Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                self.inner.put(k, v, ttl).await
+            })
+        }
+        fn put_if_absent<'a>(
+            &'a self,
+            k: &'a StateKey,
+            v: Value,
+            ttl: Option<Duration>,
+        ) -> Answer<'a, Value> {
+            self.inner.put_if_absent(k, v, ttl)
+        }
+        fn increment<'a>(
+            &'a self,
+            k: &'a StateKey,
+            by: i64,
+            ttl: Option<Duration>,
+        ) -> Answer<'a, i64> {
+            self.inner.increment(k, by, ttl)
+        }
+        fn compare_and_swap<'a>(
+            &'a self,
+            k: &'a StateKey,
+            expected: Option<&'a Value>,
+            v: Value,
+            ttl: Option<Duration>,
+        ) -> Answer<'a, bool> {
+            let left = self
+                .refusals
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+            if left.is_ok() {
+                return Box::pin(async { Ok(false) });
+            }
+            self.inner.compare_and_swap(k, expected, v, ttl)
+        }
+    }
+
+    fn put_string(ks: &ActorKeyspaces, t: &Ticket, key: &str, value: String) {
+        ks.store().with_view(&t.key, T, |v| {
+            let entry = Entry {
+                data: Data::Str(Bytes::from(value)),
+                expire_at_ms: None,
+            };
+            v.set(0, key.as_bytes(), entry)
+                .unwrap_or_else(|_| panic!("full"));
+        });
+    }
+
+    fn sorted_set(member: String) -> CollectionEntry {
+        CollectionEntry {
+            value: Collection::SortedSet(vec![(Bytes::from(member), 1.0)]),
+            expire_at_ms: None,
+        }
+    }
+
+    /// Which of `keys` a new session of actor `x` finds.
+    async fn found(ks: &ActorKeyspaces, keys: &[&str]) -> Vec<bool> {
+        let t = ks.enter("x", T).await;
+        let out = ks.store().with_view(&t.key, T, |v| {
+            keys.iter()
+                .map(|k| {
+                    v.get(0, k.as_bytes()).is_some()
+                        || v.export(0, k.as_bytes(), usize::MAX)
+                            .is_ok_and(|e| e.is_some())
+                })
+                .collect()
+        });
+        let _ = ks.leave(&t, T).await;
+        out
+    }
+
+    #[tokio::test]
+    async fn sessions_that_leave_together_save_in_one_order() {
+        let state = Difficult::new();
+        let ks = Arc::new(spaces(state.clone()));
+        let a = ks.enter("x", T).await;
+        let b = ks.enter("x", T).await;
+        put_string(&ks, &a, "first", "1".into());
+        state.slow_once.store(true, Ordering::SeqCst);
+        let other = ks.clone();
+        let first = tokio::spawn(async move { other.leave(&a, T).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        put_string(&ks, &b, "second", "2".into());
+        let second = ks.leave(&b, T).await;
+        let first = first.await.unwrap_or_else(|e| panic!("{e}"));
+        assert!(matches!(first, SaveOutcome::Saved { .. }), "{first:?}");
+        assert!(matches!(second, SaveOutcome::Saved { .. }), "{second:?}");
+        assert_eq!(ks.open_actors(), 0);
+        assert_eq!(found(&ks, &["first", "second"]).await, [true, true]);
+    }
+
+    #[tokio::test]
+    async fn what_another_node_saved_meanwhile_is_kept() {
+        let state: Arc<dyn StateStore> = Arc::new(memory());
+        let (one, two) = (spaces(state.clone()), spaces(state.clone()));
+        let first = one.enter("x", T).await;
+        let kept_open = one.enter("x", T).await;
+        let second = two.enter("x", T).await;
+        put_string(&one, &first, "one", "1".into());
+        one.store().with_view(&first.key, T, |v| {
+            v.del(0, b"a").unwrap_or_else(|_| panic!("full"));
+        });
+        put_string(&two, &second, "two", "2".into());
+        put_string(&two, &second, "both", "two".into());
+        assert!(matches!(
+            one.leave(&first, T).await,
+            SaveOutcome::Saved { .. }
+        ));
+        assert!(matches!(
+            two.leave(&second, T).await,
+            SaveOutcome::Saved { .. }
+        ));
+        // The first node's sessions have not seen the second's keys, and do not drop them.
+        put_string(&one, &kept_open, "later", "3".into());
+        put_string(&one, &kept_open, "both", "one".into());
+        assert!(matches!(
+            one.leave(&kept_open, T).await,
+            SaveOutcome::Saved { .. }
+        ));
+        let ks = spaces(state);
+        assert_eq!(
+            found(&ks, &["one", "two", "later", "a", "h"]).await,
+            [true, true, true, false, true]
+        );
+        let t = ks.enter("x", T).await;
+        ks.store().with_view(&t.key, T, |v| {
+            assert_eq!(
+                v.get(0, b"both").map(|e| e.data),
+                Some(Data::Str(Bytes::from_static(b"one"))),
+                "per key, the last save wins"
+            );
+        });
+    }
+
+    #[tokio::test]
+    async fn a_save_that_keeps_losing_the_race_is_not_reported_saved() {
+        let state = Difficult::new();
+        let ks = spaces(state.clone());
+        let t = ks.enter("x", T).await;
+        put_string(&ks, &t, "k", "v".into());
+        state.refusals.store(1, Ordering::SeqCst);
+        assert!(matches!(ks.leave(&t, T).await, SaveOutcome::Saved { .. }));
+        let t = ks.enter("x", T).await;
+        put_string(&ks, &t, "late", "v".into());
+        state.refusals.store(u32::MAX, Ordering::SeqCst);
+        assert!(matches!(ks.leave(&t, T).await, SaveOutcome::Problem(_)));
+        state.refusals.store(0, Ordering::SeqCst);
+        assert_eq!(found(&ks, &["k", "late"]).await, [true, false]);
+    }
+
+    #[tokio::test]
+    async fn over_the_saved_bound_what_fits_is_saved_plain_values_first() {
+        let mut ks = spaces(Arc::new(memory()));
+        ks.spec.max_saved_bytes = 600;
+        let t = ks.enter("x", T).await;
+        ks.store().with_view(&t.key, T, |v| {
+            v.import(0, b"za", sorted_set("a".repeat(300)))
+                .unwrap_or_else(|e| panic!("{e}"));
+        });
+        put_string(&ks, &t, "cron", "* * * * * id".repeat(10));
+        put_string(&ks, &t, "wide", "w".repeat(1000));
+        put_string(&ks, &t, "ssh", "ssh-rsa AAAA".into());
+        assert_eq!(
+            ks.leave(&t, T).await,
+            SaveOutcome::Problem(
+                "over max_saved_bytes, not saved: 2 keys (db0 \"wide\", db0 \"za\")".into()
+            )
+        );
+        assert_eq!(
+            found(&ks, &["cron", "ssh", "za", "wide"]).await,
+            [true, true, false, false]
+        );
+    }
+
+    #[tokio::test]
+    async fn what_did_not_load_is_still_saved() {
+        let state: Arc<dyn StateStore> = Arc::new(memory());
+        let keys = ["k1", "k2", "k3", "k4", "k5", "k6"];
+        let ks = spaces(state.clone());
+        let t = ks.enter("x", T).await;
+        for k in keys {
+            put_string(&ks, &t, k, "v".into());
+        }
+        assert!(matches!(ks.leave(&t, T).await, SaveOutcome::Saved { .. }));
+        // A node whose overlays hold less.
+        let small = spaces_holding(state.clone(), 2);
+        let t = small.enter("x", T).await;
+        assert!(matches!(&t.load, LoadOutcome::Problem(p) if p.contains("4 keys over")));
+        assert!(matches!(
+            small.leave(&t, T).await,
+            SaveOutcome::Saved { .. }
+        ));
+        assert_eq!(found(&spaces(state), &keys).await, [true; 6]);
     }
 }
