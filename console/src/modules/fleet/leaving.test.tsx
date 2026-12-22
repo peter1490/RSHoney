@@ -3,7 +3,7 @@
  * says when a change is stored and not published.
  */
 
-import { screen, waitFor, within } from '@testing-library/react';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { isApiError } from '@/api';
@@ -11,8 +11,9 @@ import { ApiError } from '@/api/errors';
 import type { MockFault } from '@/api/mock';
 import type { KillSwitch, NodeHealth, NodeReport } from '@/api/schemas';
 import { paths } from '@/app/paths';
+import { NOW_TICK_MS } from '@/app/time';
 import { nodeRow, standing } from '@/domain/killStanding';
-import { renderApp, testRuntime, type TestRuntime } from '@/test/utils';
+import { renderApp, testRuntime, TEST_NOW, type TestRuntime } from '@/test/utils';
 import { documentFailureWords, reportSummary, reportTroubles } from './nodeReport';
 
 type Untyped = (...args: unknown[]) => Promise<{ body: unknown }>;
@@ -56,8 +57,11 @@ describe('A node report in plain words', () => {
       content: { node: 'n', reported_at: '2026-12-14T12:00:00Z', report: { releases: [] } },
       content_age_seconds: 3600,
     };
-    expect(reportSummary(row)).toBe('No content problem reported (60 min old)');
-    expect(reportSummary({ ...row, content: null })).toBe('No content report');
+    const at = Date.parse('2026-12-14T13:00:00Z');
+    expect(reportSummary(row, at)).toBe('No content problem reported (60 min old)');
+    // An hour later with the same health read, the report is an hour older.
+    expect(reportSummary(row, at + 3_600_000)).toBe('No content problem reported (2 h old)');
+    expect(reportSummary({ ...row, content: null }, at)).toBe('No content report');
   });
 
   it('shows a code it does not know as it is', () => {
@@ -87,6 +91,24 @@ describe('Node reports on the fleet pages', () => {
     expect(within(card).getByRole('columnheader', { name: 'Channel now' })).toBeInTheDocument();
   });
 
+  it('goes on counting the age of a report while the page stays open', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const runtime = testRuntime({ roles: ['analyst'] });
+      // The health report is read once: nothing asks for it again here.
+      let now = TEST_NOW;
+      renderApp({ path: paths.farmNode('farm-3'), runtime, clock: () => now });
+      const card = await screen.findByRole('region', { name: 'What the node says it runs' });
+      const before = /(\d+ (s|min|h|d) old)/.exec(card.textContent ?? '')?.[1];
+      expect(before).toBeDefined();
+      now += 5 * 3_600_000;
+      await act(() => vi.advanceTimersByTimeAsync(NOW_TICK_MS));
+      expect(card).toHaveTextContent('5 h old');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('says a node with its own files takes no content from the control plane', async () => {
     renderApp({ path: paths.farmNode('farm-3'), roles: ['analyst'] });
     const card = await screen.findByRole('region', { name: 'What the node says it runs' });
@@ -111,7 +133,7 @@ describe('A farm node in trouble', () => {
     const runtime = troubled();
     const [farm] = (await healthOf(runtime)).filter((n) => n.id === 'farm-1');
     if (!farm) throw new Error('no farm-1');
-    expect(reportSummary(farm)).toMatch(/^No content problem reported/);
+    expect(reportSummary(farm, TEST_NOW)).toMatch(/^No content problem reported/);
   });
 
   it('says on its page that a switch may not be in force', async () => {

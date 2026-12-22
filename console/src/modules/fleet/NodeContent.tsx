@@ -7,11 +7,12 @@ import { Link, useLocation } from 'react-router';
 import type { NodeHealth } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 import { Banner, CopyButton, KeyValues } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useNodeKillStanding, useProfileVersionLookup } from './data';
 import {
-  ageWords,
+  reportAge,
   contentFailureWords,
   decoyFailureWords,
   documentFailureWords,
@@ -111,6 +112,7 @@ export function KillListBanner({ name, reasons }: { name: string; reasons: reado
 export function NodeContentDetail({ node }: { node: NodeHealth }) {
   const location = useLocation();
   const versions = useProfileVersionLookup();
+  const now = useNowTicking();
   const content = node.content;
   if (!content) return <p className={styles.muted}>No content report from this node.</p>;
   const channelOf = (profile: string) => {
@@ -121,7 +123,7 @@ export function NodeContentDetail({ node }: { node: NodeHealth }) {
   };
   const report = content.report;
   const releases = report.releases ?? [];
-  const age = node.content_age_seconds;
+  const age = reportAge(node, now);
   const unrecorded = content.unrecorded ?? 0;
   return (
     <div className={styles.stack}>
@@ -129,12 +131,7 @@ export function NodeContentDetail({ node }: { node: NodeHealth }) {
       <KeyValues
         label="Content report"
         items={[
-          [
-            'Reported',
-            `${formatTimestamp(content.reported_at)}${
-              age === null || age === undefined ? '' : `, ${ageWords(age)}`
-            }`,
-          ],
+          ['Reported', `${formatTimestamp(content.reported_at)}${age ? `, ${age}` : ''}`],
           [
             'Desired state applied and kept',
             report.desired_generation == null

@@ -15,6 +15,7 @@ import type {
 } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import { Banner, Button, Card, ChangeError, ErrorState, Field, KeyValues } from '@/components';
 import { formatBytes } from '@/lib/bytes';
@@ -22,7 +23,7 @@ import { formatInt } from '@/lib/format';
 import { bundleBody, bundleFiles, overLimit, sha256Hex, totalSize } from './bundleFiles';
 import type { BundleFile } from './bundleFiles';
 import { useFleetHealth, useUploadProfileBundle } from './data';
-import { ageWords, sourceWords } from './nodeReport';
+import { reportAge, sourceWords } from './nodeReport';
 import { PublicationResult } from './PublicationResult';
 import { styles } from './ui';
 
@@ -217,6 +218,7 @@ interface Running {
 export function RunningNodesCard({ version }: { version: ProfileVersion }) {
   const location = useLocation();
   const health = useFleetHealth();
+  const now = useNowTicking();
   const running: Running[] = (health.data?.nodes ?? []).flatMap((node) =>
     (node.content?.report.releases ?? [])
       .filter((r) => r.profile === version.profile)
@@ -261,9 +263,7 @@ export function RunningNodesCard({ version }: { version: ProfileVersion }) {
                 </td>
                 <td>{sourceWords(release.source)}</td>
                 <td className="num">{formatInt(release.decoys.length)}</td>
-                <td>
-                  {node.content_age_seconds == null ? '—' : ageWords(node.content_age_seconds)}
-                </td>
+                <td>{reportAge(node, now) || '—'}</td>
               </tr>
             ))}
           </tbody>

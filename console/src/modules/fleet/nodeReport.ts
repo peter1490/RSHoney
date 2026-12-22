@@ -80,17 +80,24 @@ export function ageWords(seconds: number): string {
 }
 
 /**
+ * How old a node's content report is at `now`, `''` without one. Counted from when it was made,
+ * so a page left open with one health read goes on counting (`content_age_seconds` would not).
+ */
+export function reportAge(n: NodeHealth, now: number): string {
+  const at = Date.parse(n.content?.reported_at ?? '');
+  return Number.isNaN(at) ? '' : ageWords((now - at) / 1000);
+}
+
+/**
  * One line for a table cell, of the content report only. It never says a node is fine: a report
  * that names no problem says only that, and how old it is. The kill list is not in the report:
  * the health reasons beside this line speak of it.
  */
-export function reportSummary(n: NodeHealth): string {
+export function reportSummary(n: NodeHealth, now: number): string {
   if (n.kind !== 'farm_node') return '—';
   if (!n.content) return 'No content report';
   const troubles = reportTroubles(n.content.report);
-  const age =
-    n.content_age_seconds === null || n.content_age_seconds === undefined
-      ? ''
-      : ` (${ageWords(n.content_age_seconds)})`;
+  const old = reportAge(n, now);
+  const age = old ? ` (${old})` : '';
   return `${troubles.length > 0 ? troubles.join(', ') : 'No content problem reported'}${age}`;
 }

@@ -2,6 +2,7 @@ import { useMemo } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
 import type { DecoyBurnHealth, NodeHealth } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
+import { useNowTicking } from '@/app/time';
 import {
   Badge,
   Card,
@@ -142,7 +143,7 @@ function decoyColumns(link: (to: string) => string): ColumnDef<DecoyBurnHealth>[
   ];
 }
 
-function nodeColumns(): ColumnDef<NodeHealth>[] {
+function nodeColumns(now: number): ColumnDef<NodeHealth>[] {
   return [
     {
       id: 'name',
@@ -208,7 +209,7 @@ function nodeColumns(): ColumnDef<NodeHealth>[] {
     {
       id: 'content',
       header: 'Node report',
-      value: (n) => reportSummary(n),
+      value: (n) => reportSummary(n, now),
       width: 260,
     },
     {
@@ -250,6 +251,7 @@ export function HealthPage() {
   const location = useLocation();
   const navigate = useNavigate();
   const health = useFleetHealth();
+  const now = useNowTicking();
   const link = (to: string) => withGlobalParams(to, location.search);
   const h = health.data;
   const zones = useMemo(() => (h ? zonesOf(h.decoys, h.nodes) : []), [h]);
@@ -257,7 +259,7 @@ export function HealthPage() {
     () => decoyColumns((to) => withGlobalParams(to, location.search)),
     [location.search],
   );
-  const nodeCols = useMemo(() => nodeColumns(), []);
+  const nodeCols = useMemo(() => nodeColumns(now), [now]);
   const keys = useMemo(() => nodeKeys(h?.nodes ?? []), [h]);
   const leaving = useMemo(() => (h?.nodes ?? []).filter((n) => n.leaving), [h]);
   const burnLink = (b: string) => link(`${paths.fleet}?burn=${encodeURIComponent(b)}`);
