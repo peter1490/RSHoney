@@ -1,6 +1,6 @@
 import { useContext, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
-import type { NodeState, Sensor, SensorView } from '@/api/schemas';
+import type { NodeState, Sensor, SensorView, SensorWritten } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { ClockContext } from '@/app/time';
 import { useOperationAccess } from '@/auth';
@@ -36,6 +36,7 @@ import {
   useSensors,
   useEngagedKillSwitches,
 } from './data';
+import { needsAttention, PublicationResult } from './PublicationResult';
 import { covers } from './killStanding';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueSensorCredential } from './NodeCredentials';
@@ -186,6 +187,7 @@ export function SensorDialog({
   const [state, setState] = useState<NodeState>(spec?.state ?? 'provisioning');
   const [key, setKey] = useState(spec?.tunnel_public_key ?? '');
   const [addresses, setAddresses] = useState((spec?.addresses ?? []).join('\n'));
+  const [written, setWritten] = useState<SensorWritten | null>(null);
   const m = current ? replace : create;
   const ready = name.trim() && group.trim() && key.trim();
 
@@ -202,17 +204,46 @@ export function SensorDialog({
       addresses: parseList(addresses),
     };
     try {
-      const res =
-        current && etag
-          ? await replace.mutateAsync({ path: { id: current.id }, body, ifMatch: etag })
-          : await create.mutateAsync({ body });
-      toast.show({ title: `${body.name} saved`, tone: 'success' });
-      onClose();
-      onSaved?.(res.body);
+      if (current && etag) {
+        const res = await replace.mutateAsync({ path: { id: current.id }, body, ifMatch: etag });
+        // Kept on screen when the nodes do not have (all of) the change.
+        if (needsAttention(res.body)) return setWritten(res.body);
+        toast.show({
+          title: `${body.name} saved`,
+          ...(res.body.publication
+            ? { description: `Published as generation ${res.body.publication.generation}.` }
+            : {}),
+          tone: 'success',
+        });
+        onClose();
+        onSaved?.(res.body);
+      } else {
+        const res = await create.mutateAsync({ body });
+        toast.show({ title: `${body.name} saved`, tone: 'success' });
+        onClose();
+        onSaved?.(res.body);
+      }
     } catch {
       // Shown from the mutation's error.
     }
   };
+
+  if (written)
+    return (
+      <Dialog
+        key="written"
+        open
+        onClose={onClose}
+        title={`${name.trim()} saved`}
+        footer={
+          <Button variant="primary" onClick={onClose}>
+            Close
+          </Button>
+        }
+      >
+        <PublicationResult result={written} recorded="Sensor saved" />
+      </Dialog>
+    );
 
   return (
     <Dialog
@@ -374,6 +405,15 @@ export function SensorPage() {
         }
       />
       <FleetNav />
+      {s.state === 'retired' && (
+        <div role="status" aria-label="Retired sensor" className={styles.notice}>
+          <p style={{ margin: 0 }}>
+            <strong>Retired.</strong> The kill list names it and it is served a state with no decoy.
+            Its credential is revoked once it has fetched that state and reports having applied it:
+            until then it can still be running.
+          </p>
+        </div>
+      )}
       {(covering.length > 0 || s.killed) && (
         <div role="status" aria-label="Kill switches in force" className={styles.danger}>
           <p style={{ margin: 0 }}>
@@ -484,7 +524,7 @@ export function SensorPage() {
       {open === 'delete' && (
         <ConfirmDialog
           title={`Delete ${s.name}`}
-          description="Decoys on its addresses lose their sensor: the desired state no longer validates (address_not_owned) until they move."
+          description="Decoys on its addresses lose their sensor: a publication leaves them out (address_not_owned) until they move. A sensor that still holds a credential is told to stop before the credential is revoked."
           confirmLabel="Delete"
           onConfirm={async () => {
             await remove.mutateAsync({ path: { id: sensor.id }, ifMatch: etag });

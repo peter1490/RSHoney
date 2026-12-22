@@ -197,6 +197,13 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
       };
     }
     const c = change ?? {};
+    // The organisation's internal ranges are changed by the same kind of request.
+    if (kind === 'decoy.exposure' && objectId === 'internal_ranges') {
+      const ranges = c['ranges'];
+      if (!Array.isArray(ranges) || !ranges.every((r) => typeof r === 'string'))
+        invalidField('change.ranges', 'expected {"ranges": ["address/prefix", …]}');
+      return { change: { ranges }, summary: `set the internal ranges (${ranges.length})` };
+    }
     if (!String(kind).startsWith('decoy.')) {
       // Kinds whose object lives in another module's mock: only its presence is checked here.
       if (objectId.trim() === '') problem('not_found', 'no such object');
@@ -209,6 +216,10 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
     switch (kind) {
       case 'decoy.exposure': {
         const exposure = c['exposure'];
+        // An Internet-facing decoy is widened by its addresses, profiles or group.
+        const widened = ['addresses', 'profiles', 'sensor_group'].filter((k) => k in c);
+        if (exposure === undefined && widened.length > 0)
+          return { change: c, summary: `widen decoy ${objectId}: ${widened.join(', ')}` };
         if (typeof exposure !== 'string')
           invalidField('change', 'expected {"exposure": <exposure class>}');
         if (exposure !== 'external_unattributed' && exposure !== 'external_branded')
@@ -218,7 +229,7 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
           );
         if (decoy && decoy.exposure === exposure)
           problem('policy_violation', 'the decoy already has this exposure');
-        return { change: { exposure }, summary: `expose decoy ${objectId} as ${exposure}` };
+        return { change: c, summary: `expose decoy ${objectId} as ${exposure}` };
       }
       case 'decoy.egress_policy': {
         const egress = c['egress'];

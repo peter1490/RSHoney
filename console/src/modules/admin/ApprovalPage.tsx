@@ -25,6 +25,7 @@ function overriddenProfile(a: ApprovalView): string {
  * W4): for an exposure, the gate of every profile the decoy serves (read with `getDecoy`).
  */
 function GateCard({ a }: { a: ApprovalView }) {
+  // The internal ranges are changed by the same kind of request: there is no decoy to show.
   const exposure = a.kind === 'decoy.exposure';
   const decoy = useApiQuery('getDecoy', exposure ? { path: { id: a.object_id } } : null);
   const profiles = exposure
@@ -106,7 +107,8 @@ function ApprovalBody({ id }: { id: string }) {
         ]}
       />
       <AdminNav />
-      {(a.kind === 'decoy.exposure' || a.kind === 'profile.gate_override') && <GateCard a={a} />}
+      {((a.kind === 'decoy.exposure' && a.object_id !== 'internal_ranges') ||
+        a.kind === 'profile.gate_override') && <GateCard a={a} />}
       <Card title="Decision">
         <TwoPersonPanel
           request={{

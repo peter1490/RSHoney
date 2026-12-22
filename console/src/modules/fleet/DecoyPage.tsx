@@ -1,6 +1,6 @@
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { useMemo, useState } from 'react';
-import type { ExposureClass, KillSwitch, DecoyView, Sensor } from '@/api/schemas';
+import type { ExposureClass, KillSwitch, DecoyView, Sensor, Decoy } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useTimeRange } from '@/app/time';
@@ -26,8 +26,10 @@ import {
   useLastDegradedSession,
   useProfileVersion,
   useSensorLookup,
+  useInternalRanges,
 } from './data';
 import { covers } from './killStanding';
+import { publicAddress } from './addresses';
 import { DecoyActions } from './DecoyActions';
 import { BurnBadge, ChannelBadge, ExposureBadge, FleetNav, LifecycleBadge, styles } from './ui';
 import { EXPOSURE_CLASS_LABEL, SCOPE_LABEL, isInternetFacing } from './vocab';
@@ -66,6 +68,7 @@ export function DecoyPage() {
   const health = useFleetHealth();
   const switches = useEngagedKillSwitches();
   const sensors = useSensorLookup();
+  const ranges = useInternalRanges();
   const approvals = useApprovalsFor(id, !!resource.data);
   const { now } = useTimeRange();
   const lastDegraded = useLastDegradedSession(id, now, !!resource.data);
@@ -174,6 +177,10 @@ export function DecoyPage() {
                 ),
               ],
               ['Exposure', <ExposureBadge key="e" exposure={spec.exposure} />],
+              [
+                'Reachable from the Internet',
+                <Reachability key="r" decoy={spec} internal={ranges.data?.ranges ?? null} />,
+              ],
               ['Egress', spec.egress ? spec.egress.mode.replace(/_/g, ' ') : 'Default (deny all)'],
               [
                 'Twin promotion',
@@ -325,6 +332,24 @@ export function DecoyPage() {
         <ExposureRequest decoyId={decoy.id} current={spec.exposure} />
       )}
     </Page>
+  );
+}
+
+/**
+ * Exposure follows the address: a decoy on an address that is not internal is Internet-facing
+ * whatever its class says.
+ */
+function Reachability({ decoy, internal }: { decoy: Decoy; internal: readonly string[] | null }) {
+  const location = useLocation();
+  if (isInternetFacing(decoy.exposure)) return <>Yes: its exposure class says so.</>;
+  if (internal === null) return <>Not known: the internal ranges were not read.</>;
+  const address = publicAddress(decoy.addresses, internal);
+  if (address === null) return <>No: every address is internal.</>;
+  return (
+    <strong className={styles.errors}>
+      Yes: <span className="mono">{address}</span> is not an internal address (see{' '}
+      <Link to={withGlobalParams(paths.internalRanges, location.search)}>internal ranges</Link>).
+    </strong>
   );
 }
 

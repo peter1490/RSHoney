@@ -55,6 +55,7 @@ import {
   ROTATION_OVERLAP_SECONDS,
 } from './vocab';
 import { coversDecoy, nothingCovered, poll, served } from './killSwitchMock';
+import { needsExposureApproval } from './addresses';
 
 const DAY = 86_400_000;
 /** Longest node credential lifetime (the API's default configuration is not published). */
@@ -420,6 +421,10 @@ export default defineMock((ctx) => {
     return created(table.put(key, spec, by, store.tick()));
   };
 
+  /** A written record, with the publication that carries it (`DecoyWritten`, `SensorWritten`). */
+  const carried = <R extends { body: object }>(res: R, published: boolean, by: string): R =>
+    published ? { ...res, body: { ...res.body, publication: publish(by) } } : res;
+
   // --- Health ------------------------------------------------------------------------------
 
   const HEALTH_POLICY: S.HealthPolicy = {
@@ -784,6 +789,23 @@ export default defineMock((ctx) => {
 
   // --- Templates ---------------------------------------------------------------------------
 
+  const templateRevisions = new Map<string, number>();
+  const templateTag = (name: string) => `"tpl-${name}-${templateRevisions.get(name) ?? 1}"`;
+  const template = (name: string): S.CampaignTemplate => {
+    const t = store.templates.get(name);
+    if (!t) problem('not_found', 'no such campaign template');
+    return t;
+  };
+  const checkTemplate = (t: S.CampaignTemplate) => {
+    nameOk(t.name);
+    if (!store.versions.get(t.profile)) invalid('profile', 'no such profile version');
+    if (t.surfaces.length === 0) invalid('surfaces', 'at least one surface');
+    if (t.placements.length === 0 || t.placements.some((p) => p.count < 1))
+      invalid('placements', 'at least one placement of one decoy or more');
+    const per = t.addresses_per_decoy ?? 1;
+    if (per < 1 || per > 16) invalid('addresses_per_decoy', '1 to 16');
+  };
+
   const applyTemplate = (name: string, body: S.ApplyTemplate, by: string): S.AppliedCampaign => {
     const tpl = store.templates.get(name);
     if (!tpl) problem('not_found', 'no such campaign template');
@@ -946,10 +968,10 @@ export default defineMock((ctx) => {
       },
       replaceDecoy: (req) => {
         const d = req.body;
-        return replaceIn(store.decoys, req, d, d.id, 'decoy', (next, old) => {
+        const res = replaceIn(store.decoys, req, d, d.id, 'decoy', (next, old) => {
           validateDecoy(next);
-          if (next.exposure !== old.exposure && isInternetFacing(next.exposure))
-            approvalRequired('decoy.exposure', 'internet exposure');
+          if (needsExposureApproval(old, next, []))
+            approvalRequired('decoy.exposure', 'widening what faces the Internet');
           if (egressOf(next) !== egressOf(old))
             approvalRequired('decoy.egress_policy', 'an egress policy change');
           if (twinOf(next) !== twinOf(old))
@@ -960,6 +982,7 @@ export default defineMock((ctx) => {
             invalid('lifecycle', 'use POST /api/v1/decoys/{id}/lifecycle');
           checkReferences(next);
         });
+        return carried(res, isDeployedState(res.body.spec.lifecycle), who(req.principal));
       },
       setDecoyLifecycle: (req) => {
         const cur = found(store.decoys, req.path.id, 'decoy');
@@ -972,7 +995,7 @@ export default defineMock((ctx) => {
           const k = switchCovering(cur.spec);
           if (k) problem('conflict', `kill switch ${k.id} covers this decoy`);
         }
-        return ok(
+        const res = ok(
           store.decoys.put(
             cur.id,
             { ...cur.spec, lifecycle: to },
@@ -980,6 +1003,7 @@ export default defineMock((ctx) => {
             store.tick(),
           ),
         );
+        return carried(res, isDeployedState(from) || isDeployedState(to), who(req.principal));
       },
       rotateDecoy: (req) => {
         const cur = found(store.decoys, req.path.id, 'decoy');
@@ -1098,7 +1122,12 @@ export default defineMock((ctx) => {
       listSensors: (req) => listPage(req, store.sensors.values(), SENSOR_SPEC),
       getSensor: (req) => ok(found(store.sensors, req.path.id, 'sensor')),
       createSensor: (req) => createIn(store.sensors, req.body.id, req.body, who(req.principal)),
-      replaceSensor: (req) => replaceIn(store.sensors, req, req.body, req.body.id, 'sensor'),
+      replaceSensor: (req) =>
+        carried(
+          replaceIn(store.sensors, req, req.body, req.body.id, 'sensor'),
+          true,
+          who(req.principal),
+        ),
       deleteSensor: (req) => deleteIn(store.sensors, req, 'sensor'),
       issueSensorCredential: (req) => {
         const s = found(store.sensors, req.path.id, 'sensor');
@@ -1276,6 +1305,34 @@ export default defineMock((ctx) => {
       // Health and templates
       getFleetHealth: () => ({ status: 200, body: health() }),
       listCampaignTemplates: (req) => listPage(req, [...store.templates.values()], TEMPLATE_SPEC),
+      getCampaignTemplate: (req) => {
+        const t = template(req.path.id);
+        return { status: 200, body: t, etag: templateTag(t.name) };
+      },
+      createCampaignTemplate: (req) => {
+        checkTemplate(req.body);
+        if (store.templates.has(req.body.name))
+          problem('already_exists', 'a campaign template with this name already exists');
+        store.templates.set(req.body.name, req.body);
+        return { status: 201, body: req.body, etag: templateTag(req.body.name) };
+      },
+      replaceCampaignTemplate: (req) => {
+        const old = template(req.path.id);
+        checkIfMatch(req, templateTag(old.name));
+        if (req.body.name !== old.name) invalid('name', 'the name stays');
+        checkTemplate(req.body);
+        store.templates.set(old.name, req.body);
+        templateRevisions.set(old.name, (templateRevisions.get(old.name) ?? 1) + 1);
+        return { status: 200, body: req.body, etag: templateTag(old.name) };
+      },
+      deleteCampaignTemplate: (req) => {
+        const old = template(req.path.id);
+        checkIfMatch(req, templateTag(old.name));
+        store.templates.delete(old.name);
+        return noContent;
+      },
+
+      getInternalRanges: () => ({ status: 200, body: { ranges: [] } }),
       applyCampaignTemplate: (req) => ({
         status: 201,
         body: applyTemplate(req.path.id, req.body, who(req.principal)),

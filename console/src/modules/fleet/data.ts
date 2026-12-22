@@ -111,6 +111,11 @@ export function useDeleteDecoy() {
   return useApiMutation('deleteDecoy');
 }
 
+/** The organisation's own ranges that count as internal (`getInternalRanges`). */
+export function useInternalRanges() {
+  return useApiQuery('getInternalRanges', undefined);
+}
+
 // --- Health and desired state --------------------------------------------------------------
 
 export function useFleetHealth() {
@@ -312,12 +317,18 @@ export function useCampaignTemplates(search: ListSearch) {
     limit: FLEET_PAGE_SIZE,
   });
 }
+/** One template with the entity tag a change of it sends back. */
 export function useCampaignTemplate(name: string) {
-  const q = useApiQuery(
-    'listCampaignTemplates',
-    name ? { query: { q: `name:${quoteValue(name)}`, limit: 1 } } : null,
-  );
-  return { ...q, data: q.data?.items[0] ?? null };
+  return useApiResource('getCampaignTemplate', name ? { path: { id: name } } : null);
+}
+export function useCreateCampaignTemplate() {
+  return useApiMutation('createCampaignTemplate');
+}
+export function useReplaceCampaignTemplate() {
+  return useApiMutation('replaceCampaignTemplate');
+}
+export function useDeleteCampaignTemplate() {
+  return useApiMutation('deleteCampaignTemplate');
 }
 export function useApplyCampaignTemplate() {
   return useApiMutation('applyCampaignTemplate');

@@ -292,6 +292,7 @@ export const paths = {
   profileVersions: '/fleet/profile-versions',
   profileVersion: (ref: string) => `/fleet/profile-versions/${enc(ref)}`,
   campaignTemplates: '/fleet/templates',
+  internalRanges: '/fleet/internal-ranges',
   campaignTemplate: (name: string) => `/fleet/templates/${enc(name)}`,
 
   // World builder (world identifiers are `wrl_…`, so `personas` never collides)

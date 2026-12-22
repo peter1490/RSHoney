@@ -8,6 +8,7 @@ import {
   Card,
   ChangeError,
   Checkbox,
+  ConfirmDialog,
   ErrorState,
   Field,
   KeyValues,
@@ -17,6 +18,7 @@ import {
   Skeleton,
   Textarea,
   TextInput,
+  useToast,
 } from '@/components';
 import type { ColumnDef, SortState } from '@/investigation';
 import { formatInt } from '@/lib/format';
@@ -25,13 +27,16 @@ import {
   useCampaignTemplate,
   useCampaignTemplates,
   useDecoyLookup,
+  useDeleteCampaignTemplate,
   usePersonaLookup,
   useProfileVersion,
 } from './data';
 import { surfaceLines } from './DecoyCreatePage';
 import { FidelityGate } from './FidelityGate';
 import { FleetListView, useFleetListState } from './FleetList';
+import { PublicationResult } from './PublicationResult';
 import { personaLabel, unusedPersonas } from './placement';
+import { TemplateDialog } from './TemplateDialog';
 import {
   ChannelBadge,
   ExposureBadge,
@@ -101,11 +106,23 @@ export function TemplatesPage() {
   const location = useLocation();
   const list = useFleetListState('listCampaignTemplates', COLUMNS, DEFAULT_SORT);
   const result = useCampaignTemplates(list.search);
+  const create = useOperationAccess('createCampaignTemplate');
+  const [creating, setCreating] = useState(false);
   return (
     <Page>
       <PageHeader
         title="Campaign templates"
         description="A profile version, its surfaces and a placement per sensor group: applying one creates the decoys at once."
+        actions={
+          <Button
+            variant="primary"
+            disabled={!create.allowed}
+            title={create.allowed ? undefined : create.reason}
+            onClick={() => setCreating(true)}
+          >
+            New template
+          </Button>
+        }
       />
       <FleetNav />
       <FleetListView
@@ -123,6 +140,14 @@ export function TemplatesPage() {
         exportName="campaign-templates"
         noun="templates"
       />
+      {creating && (
+        <TemplateDialog
+          onClose={() => setCreating(false)}
+          onSaved={(t) =>
+            navigate(withGlobalParams(paths.campaignTemplate(t.name), location.search))
+          }
+        />
+      )}
     </Page>
   );
 }
@@ -152,24 +177,35 @@ export function TemplatePage() {
     return (
       <Page>
         <PageHeader title="Campaign template" breadcrumbs={[...crumbs, { label: id }]} />
-        {tpl.isError ? (
-          <ErrorState error={tpl.error} onRetry={() => void tpl.refetch()} />
-        ) : (
-          <ErrorState error={new Error(`No campaign template named ${id}.`)} />
-        )}
+        <ErrorState error={tpl.error} onRetry={() => void tpl.refetch()} />
       </Page>
     );
-  return <TemplateView template={tpl.data} crumbs={crumbs} />;
+  return (
+    <TemplateView
+      key={tpl.data.etag}
+      template={tpl.data.body}
+      etag={tpl.data.etag ?? ''}
+      crumbs={crumbs}
+    />
+  );
 }
 
 function TemplateView({
   template: t,
+  etag,
   crumbs,
 }: {
   template: CampaignTemplate;
+  etag: string;
   crumbs: { label: string; to?: string }[];
 }) {
   const location = useLocation();
+  const navigate = useNavigate();
+  const toast = useToast();
+  const replaceAccess = useOperationAccess('replaceCampaignTemplate');
+  const deleteAccess = useOperationAccess('deleteCampaignTemplate');
+  const remove = useDeleteCampaignTemplate();
+  const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const link = (to: string) => withGlobalParams(to, location.search);
   const access = useOperationAccess('applyCampaignTemplate');
   const apply = useApplyCampaignTemplate();
@@ -225,6 +261,28 @@ function TemplateView({
         breadcrumbs={[...crumbs, { label: t.name }]}
         meta={<ExposureBadge exposure={t.exposure} />}
         description={t.description || undefined}
+        actions={
+          <div className={styles.row}>
+            <Button
+              disabled={!replaceAccess.allowed}
+              title={replaceAccess.allowed ? undefined : replaceAccess.reason}
+              onClick={() => setOpen('edit')}
+            >
+              Edit
+            </Button>
+            <Button
+              variant="danger"
+              disabled={!deleteAccess.allowed}
+              title={deleteAccess.allowed ? undefined : deleteAccess.reason}
+              onClick={() => {
+                remove.reset();
+                setOpen('delete');
+              }}
+            >
+              Delete
+            </Button>
+          </div>
+        }
       />
       <FleetNav />
       <div className={styles.grid2}>
@@ -357,6 +415,28 @@ function TemplateView({
           </form>
         </Card>
       )}
+      {open === 'edit' && (
+        <TemplateDialog
+          current={t}
+          etag={etag}
+          onClose={() => setOpen(null)}
+          onSaved={() => setOpen(null)}
+        />
+      )}
+      {open === 'delete' && (
+        <ConfirmDialog
+          title={`Delete ${t.name}`}
+          description="The template is deleted. Decoys already created from it do not change."
+          confirmLabel="Delete"
+          onClose={() => setOpen(null)}
+          error={remove.error}
+          onConfirm={async () => {
+            await remove.mutateAsync({ path: { id: t.name }, ifMatch: etag });
+            toast.show({ title: `${t.name} deleted`, tone: 'success' });
+            navigate(link(paths.campaignTemplates));
+          }}
+        />
+      )}
     </Page>
   );
 }
@@ -388,14 +468,13 @@ function CampaignResult({ result, reason }: { result: AppliedCampaign; reason: s
         <p style={{ margin: 0 }}>
           Campaign <span className="mono">{result.campaign}</span>:{' '}
           {formatInt(result.decoys.length)} decoys ({result.profile_channel} version).
-          {result.publication
-            ? ` Published as generation ${formatInt(result.publication.generation)}.`
-            : ''}
         </p>
-        {result.publication_error && (
-          <p className={styles.errors} role="alert">
-            Decoys recorded, but publishing failed: <span>{result.publication_error}</span>.
-          </p>
+        {(result.publication || result.publication_error) && (
+          <PublicationResult
+            result={result}
+            recorded="Decoys recorded"
+            retry="Publish the desired state again from the Desired state page."
+          />
         )}
         <ul className={styles.list} aria-label="Decoys created">
           {result.decoys.map((d) => (
