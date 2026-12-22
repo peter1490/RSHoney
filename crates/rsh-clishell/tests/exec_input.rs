@@ -477,3 +477,46 @@ async fn a_shell_reached_by_another_name_reads_its_script_too() {
         assert!(r.left.is_empty(), "{command}");
     }
 }
+
+/// What a client started goes on after it leaves (without a terminal the reference finishes
+/// the command): from then nothing is slept and nothing is written.
+#[tokio::test(start_paused = true)]
+async fn work_goes_on_without_delays_once_the_client_has_left() {
+    let options = || SessionOptions {
+        pty: None,
+        skip_delays: false,
+        window: None,
+    };
+    let mut s = session_with(options(), Limits::default());
+    let (gone, left) = tokio::sync::watch::channel(false);
+    s.outlive(left);
+    let start = tokio::time::Instant::now();
+    let mut input = blocks(&[]);
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let command = b"echo started; sleep 20; echo after; sleep 20; echo x > /tmp/late";
+    let run = s.exec_with_input(command, &mut input, &mut out, &mut err);
+    let leave = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        gone.send_replace(true);
+    };
+    let (r, ()) = tokio::join!(run, leave);
+    assert_eq!(start.elapsed(), std::time::Duration::from_secs(1));
+    assert_eq!(out, b"started\n", "nobody is there for the rest");
+    assert_eq!(r.stdout, b"started\nafter\n", "which is still on record");
+    assert_eq!(file(s, "/tmp/late").as_deref(), Some(&b"x\n"[..]));
+
+    // A shell that reads its commands from the client, without a terminal, does the same
+    // with what it had received.
+    let mut s = session_with(options(), Limits::default());
+    let (gone, left) = tokio::sync::watch::channel(false);
+    s.outlive(left);
+    gone.send_replace(true);
+    drop(gone);
+    let start = tokio::time::Instant::now();
+    let mut out = Vec::new();
+    s.run(blocks(&[b"sleep 20\necho x > /tmp/late\n"]), &mut out)
+        .await;
+    assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(file(s, "/tmp/late").as_deref(), Some(&b"x\n"[..]));
+}

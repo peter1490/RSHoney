@@ -314,7 +314,7 @@ At the end of input, and at `^D` typed at a continuation prompt, the command is 
 - What a command takes is charged to the line's and the session's memory budget, a command keeps at most `max_file_bytes` (one byte more, so that writing a file from a longer input fails), and `cat` stops reading once `max_output_bytes` is spent. An input without end ends the command.
 - With a pseudo-terminal, lines go through the line discipline (echo, `^C`, `^D`). The end of the client's bytes is a hang-up: the command reading keeps what it got and nothing after it runs.
 
-A write that fails ends no work. To keep a command's effects when the client leaves, end its input and wait for it instead of dropping the future.
+A write that fails ends no work. To keep a command's effects when the client leaves, end its input, call `outlive` with a signal and give it, and wait for the command instead of dropping its future: from then nothing is slept or written, and the work goes on under the same budgets. The caller bounds the time. The reference does this without a terminal, with one difference: there a builtin that writes after the client left kills the shell (`SIGPIPE`; an external command only dies itself), where here the rest of the script runs, because what the client started is what a decoy wants to see.
 
 ## Limits and hostile input
 

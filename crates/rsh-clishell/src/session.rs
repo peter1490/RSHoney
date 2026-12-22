@@ -242,6 +242,7 @@ pub struct ShellSession {
     pty: Option<TermSize>,
     skip_delays: bool,
     window: Option<watch::Receiver<TermSize>>,
+    departed: Option<watch::Receiver<bool>>,
     size: TermSize,
     commands: u64,
     end: Option<EndReason>,
@@ -361,11 +362,20 @@ impl ShellSession {
             pty: options.pty,
             skip_delays: options.skip_delays,
             window: options.window,
+            departed: None,
             size,
             commands: 0,
             end: None,
             started: false,
         }
+    }
+
+    /// Tells the session how it learns that its client has left, when its work is to go on
+    /// all the same: from the moment `departed` reads true, nothing is slept and nothing is
+    /// written any more. The work goes on until the input already received is used up and
+    /// its budgets allow; bounding the time is the caller's.
+    pub fn outlive(&mut self, departed: watch::Receiver<bool>) {
+        self.departed = Some(departed);
     }
 
     /// The engine (for inspection after the session).
@@ -490,7 +500,8 @@ impl ShellSession {
     ///
     /// A write that fails ends no work: the command runs to its end and the returned result
     /// holds its whole output. Dropping the future does end it; a caller that wants the
-    /// command's effects when the client leaves ends `input` and waits.
+    /// command's effects when the client leaves ends `input`, signals
+    /// [`ShellSession::outlive`] and waits.
     pub async fn exec_with_input<R, W, E>(
         &mut self,
         command: &[u8],
@@ -528,6 +539,7 @@ impl ShellSession {
                 output_failed: false,
                 skip_delays: self.skip_delays,
                 max_delay_ms: self.ctx.limits.max_delay_ms,
+                departed: self.departed.clone(),
             };
             let resp = self.engine.execute(command, &mut io).await;
             self.report_output(&resp);
@@ -581,6 +593,7 @@ impl ShellSession {
             ended: false,
             window: self.window.take(),
             resized: None,
+            departed: self.departed.clone(),
         }
     }
 
@@ -756,6 +769,31 @@ impl ShellSession {
     }
 }
 
+/// Whether the client of a session that goes on without it has left.
+fn has_left(departed: &Option<watch::Receiver<bool>>) -> bool {
+    departed.as_ref().is_some_and(|d| *d.borrow())
+}
+
+/// Resolves when the client leaves; never for a session that does not outlive its client.
+async fn departure(departed: &mut Option<watch::Receiver<bool>>) {
+    let left = match departed {
+        Some(d) => d.wait_for(|gone| *gone).await.is_ok(),
+        None => false,
+    };
+    // A signal dropped without having been given says nothing.
+    if !left {
+        std::future::pending::<()>().await;
+    }
+}
+
+/// Sleeps `ms`, or until the client leaves.
+async fn pause(departed: &mut Option<watch::Receiver<bool>>, ms: u64) {
+    tokio::select! {
+        () = tokio::time::sleep(Duration::from_millis(ms)) => {}
+        () = departure(departed) => {}
+    }
+}
+
 /// Terminal I/O state of a running session.
 struct TermIo<R, W> {
     input: R,
@@ -782,6 +820,7 @@ struct TermIo<R, W> {
     ended: bool,
     window: Option<watch::Receiver<TermSize>>,
     resized: Option<TermSize>,
+    departed: Option<watch::Receiver<bool>>,
 }
 
 impl<R, W> TermIo<R, W>
@@ -851,7 +890,7 @@ where
     }
 
     async fn write_raw(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() || self.failed {
+        if bytes.is_empty() || self.failed || has_left(&self.departed) {
             return;
         }
         if self.output.write_all(bytes).await.is_err() || self.output.flush().await.is_err() {
@@ -868,7 +907,7 @@ where
     async fn delay(&mut self, ms: u64) {
         let ms = ms.min(self.max_delay_ms);
         if ms > 0 && !self.skip_delays {
-            tokio::time::sleep(Duration::from_millis(ms)).await;
+            pause(&mut self.departed, ms).await;
         }
     }
 
@@ -901,18 +940,25 @@ where
             return true;
         }
         let ms = ms.min(self.max_delay_ms);
-        if ms == 0 || self.skip_delays || self.failed {
+        if ms == 0 || self.skip_delays || self.failed || has_left(&self.departed) {
             return false;
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
         let mut eof = false;
         loop {
             if eof {
-                tokio::time::sleep_until(deadline).await;
+                tokio::select! {
+                    () = tokio::time::sleep_until(deadline) => {}
+                    () = departure(&mut self.departed) => {}
+                }
                 return false;
             }
             let mut buf = [0u8; 256];
-            match tokio::time::timeout_at(deadline, self.input.read(&mut buf)).await {
+            let read = tokio::select! {
+                r = tokio::time::timeout_at(deadline, self.input.read(&mut buf)) => r,
+                () = departure(&mut self.departed) => return false,
+            };
+            match read {
                 Err(_) => return false,
                 Ok(Ok(0)) => {
                     eof = true;
@@ -1017,6 +1063,7 @@ struct StreamIo<R, W, E> {
     ended: bool,
     output_failed: bool,
     skip_delays: bool,
+    departed: Option<watch::Receiver<bool>>,
     max_delay_ms: u64,
 }
 
@@ -1033,9 +1080,9 @@ where
         for c in chunks {
             let ms = c.delay_ms.min(self.max_delay_ms);
             if ms > 0 && !self.skip_delays {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
+                pause(&mut self.departed, ms).await;
             }
-            if c.bytes.is_empty() || self.output_failed {
+            if c.bytes.is_empty() || self.output_failed || has_left(&self.departed) {
                 continue;
             }
             let wrote = match c.stream {

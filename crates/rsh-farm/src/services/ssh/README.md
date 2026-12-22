@@ -16,6 +16,7 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `hostkeys.rs` | SSH host keys: supplied keys (OpenSSH format) or keys generated once per decoy and kept with `catalog.persistent` |
 | `shell.rs` | `CommandLine` (dialect, facts, world, honeytoken hook, capture observer), `ConnRuntime` (interactive and exec runs, cancellation, save at the end) |
 | `input.rs`, `refused.rs` | What the client sent to `exec` commands: what they read, and what nobody read |
+| `departed.rs` | The command lines that go on after their client left |
 | `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
 | `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
 
@@ -135,6 +136,13 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
   the terminal with the dialect's line endings. Exit codes are clamped to 0..=255. A command line that fails
   internally gives exit status 1 and a `command_line_unavailable` anomaly. A cancelled run gives no
   exit status.
+- **A client that leaves.** Without a terminal (`exec`, or a shell reading commands from the
+  client), what was started is finished, as on the reference: the command line goes on, sleeps
+  nothing and writes nothing, works on the input already received, and the connection waits for
+  it before it saves the world. `client_gone_ms` (30 s) bounds that time; one cut there gives a
+  `command_outlived_its_client` anomaly. With a terminal it is stopped (`SIGHUP`). One
+  difference: on the reference a builtin that writes after the client left kills the shell
+  (`SIGPIPE`); here the rest runs. Telnet always has a terminal.
 - **Standard input of `exec`.** The command reads it as it arrives (`cat > x`, `sh < script`,
   see `rsh-clishell`), with a terminal's line discipline when the client asked for one. What
   the command read is one `rshoney.ssh` event a channel when the connection ends:

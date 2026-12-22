@@ -568,6 +568,62 @@ async fn openssh_input_cut_short_is_still_a_file_and_a_record() {
     farm.stop().await;
 }
 
+/// Starts `command` over OpenSSH and kills the client once it has said `started`.
+async fn leave_after_start(ssh: &OpenSsh, port: u16, extra: &[&str], command: &str) {
+    let mut c = ssh.command(port, USER, PASSWORD, false, extra);
+    c.arg(command);
+    let mut child = c.spawn().unwrap_or_else(|e| panic!("{e}"));
+    let mut stdout = child.stdout.take().unwrap_or_else(|| panic!("no stdout"));
+    let mut started = [0u8; 7];
+    tokio::time::timeout(Duration::from_secs(30), stdout.read_exact(&mut started))
+        .await
+        .unwrap_or_else(|_| panic!("no answer"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(&started, b"started");
+    child.kill().await.unwrap_or_else(|e| panic!("{e}"));
+}
+
+/// A client that leaves does not cancel what it started: without a terminal the reference
+/// finishes the command, with one it is hung up (both observed on OpenSSH 10.0p1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn openssh_a_client_that_leaves_does_not_cancel_the_command() {
+    let Some(ssh) = OpenSsh::find() else {
+        eprintln!("skipped: no OpenSSH client on PATH");
+        return;
+    };
+    let mut farm = Farm::start(FarmOpts {
+        configure: Some(Box::new(|c: &mut NodeConfig, _| shell_catalog(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| vec![shell_decoy(f)])),
+        ..FarmOpts::default()
+    })
+    .await;
+    let port = farm.addr(DECOY_IP, SSH_PORT).port();
+    for (extra, file) in [(&[][..], "/tmp/late"), (&["-tt"][..], "/tmp/hung-up")] {
+        let command =
+            format!("echo started; sleep 2; echo left > {file}; wget http://203.0.113.9{file}");
+        leave_after_start(&ssh, port, extra, &command).await;
+    }
+    let events = farm.wait_summaries(2).await;
+    assert_events_valid(&events);
+    farm.stop().await;
+    let files = of_dataset(&events, "rshoney.file");
+    let written = |path: &str| files.iter().any(|f| str_at(f, "/file/path") == Some(path));
+    assert!(written("/tmp/late"), "{}", dump(&files));
+    assert!(!written("/tmp/hung-up"), "{}", dump(&files));
+    // The command itself is on record for both; what it tried to fetch after, for one.
+    let outbound = of_dataset(&events, "rshoney.outbound");
+    let fetched: Vec<_> = outbound
+        .iter()
+        .filter_map(|e| str_at(e, "/url/original"))
+        .collect();
+    assert_eq!(
+        fetched,
+        ["http://203.0.113.9/tmp/late"],
+        "{}",
+        dump(&outbound)
+    );
+}
+
 /// What a command does not read is kept as an object, in one event.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn openssh_input_that_no_command_reads_is_kept() {

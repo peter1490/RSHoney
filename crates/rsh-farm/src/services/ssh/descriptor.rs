@@ -34,6 +34,7 @@
 //!   load: { max_nodes: 4096, max_bytes: 16777216 }
 //! capture: { max_file_bytes: 16777216, max_session_bytes: 67108864 }
 //! cancel_grace_ms: 2000
+//! client_gone_ms: 30000
 //! ```
 //!
 //! The `cmd` engine (Windows `cmd.exe`) has no dialect of its own: the descriptor names one
@@ -87,6 +88,10 @@ pub struct ServiceDescriptor {
     /// connection is dropped.
     #[serde(default = "default_grace")]
     pub cancel_grace_ms: u64,
+    /// SSH: how long a command line without a terminal may go on once its client has left
+    /// (the reference finishes it). Delays are not slept in that time.
+    #[serde(default = "default_client_gone")]
+    pub client_gone_ms: u64,
     /// SSH: how `direct-tcpip` channels and `tcpip-forward` requests are decided. Absent:
     /// the persona decides everything (no policy is handed to the engine).
     #[serde(default)]
@@ -216,6 +221,10 @@ pub enum RemoteForwardAction {
 
 fn default_grace() -> u64 {
     2_000
+}
+
+fn default_client_gone() -> u64 {
+    30_000
 }
 
 impl ServiceDescriptor {

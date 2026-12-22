@@ -29,6 +29,7 @@ use tokio::sync::{Notify, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::actorfs::{SharedFs, Workspace, World};
+use super::departed::Gone;
 use super::descriptor::{
     CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
     KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
@@ -779,6 +780,19 @@ impl ConnRuntime {
         }
     }
 
+    /// A command line cut because it went on too long after its client had left.
+    fn overstayed(&self, channel: u32) -> RunEnd {
+        self.telemetry.send(Note::Anomaly {
+            protocol: "service",
+            code: "command_outlived_its_client".into(),
+            detail: format!(
+                "channel {channel}: still running when the time it has without its client \
+                 was up"
+            ),
+        });
+        RunEnd::Cancelled
+    }
+
     /// Runs an interactive session over `input` and `output` until it ends or the
     /// connection is cancelled.
     pub async fn interactive<R, W>(
@@ -794,15 +808,40 @@ impl ConnRuntime {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
+        self.interactive_outliving(channel, username, pty, window, None, input, output)
+            .await
+    }
+
+    /// [`ConnRuntime::interactive`] for a session that, with `gone`, outlives its client: it
+    /// is told when that has left and ends once it has read what the client sent.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn interactive_outliving<R, W>(
+        &self,
+        channel: u32,
+        username: &str,
+        pty: Option<TermSize>,
+        window: Option<watch::Receiver<TermSize>>,
+        gone: Option<Gone>,
+        input: R,
+        output: W,
+    ) -> Result<RunEnd, String>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
         if self.cancel.is_cancelled() {
             return Ok(RunEnd::Cancelled);
         }
         let _guard = self.active.enter();
         // The command line's futures are large: keep them on the heap.
         let mut session = Box::pin(self.open(channel, username, pty, window)).await?;
+        if let Some(gone) = &gone {
+            session.outlive(gone.left.clone());
+        }
         let end = tokio::select! {
             _ = Box::pin(session.run(input, output)) => RunEnd::Done(None),
             () = self.cancel.cancelled() => RunEnd::Cancelled,
+            () = Gone::overstayed(gone) => self.overstayed(channel),
         };
         self.keep_config(&session);
         self.telemetry.send(Note::Flush {
@@ -815,7 +854,8 @@ impl ConnRuntime {
     /// Runs one command with `input` as its standard input, writing its output (with the
     /// dialect's delays) to `stdout` and `stderr`. With `pty` (`ssh -t host command`) the
     /// input goes through the terminal and both streams go to `stdout`, the terminal, with
-    /// the dialect's line endings.
+    /// the dialect's line endings. With `gone` (no terminal) the command outlives its
+    /// client.
     #[allow(clippy::too_many_arguments)]
     pub async fn exec<R, W1, W2>(
         &self,
@@ -823,6 +863,7 @@ impl ConnRuntime {
         username: &str,
         command: &[u8],
         pty: Option<TermSize>,
+        gone: Option<Gone>,
         input: R,
         stdout: &mut W1,
         stderr: &mut W2,
@@ -837,11 +878,15 @@ impl ConnRuntime {
         }
         let _guard = self.active.enter();
         let mut session = Box::pin(self.open(channel, username, pty, None)).await?;
+        if let Some(gone) = &gone {
+            session.outlive(gone.left.clone());
+        }
         let end = tokio::select! {
             r = Box::pin(session.exec_with_input(command, input, stdout, stderr)) => {
                 RunEnd::Done(Some(r.exit_status))
             }
             () = self.cancel.cancelled() => RunEnd::Cancelled,
+            () = Gone::overstayed(gone) => self.overstayed(channel),
         };
         self.keep_config(&session);
         self.telemetry.send(Note::Flush {
