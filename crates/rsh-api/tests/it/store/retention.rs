@@ -27,8 +27,8 @@ use rsh_api::modules::cases::model::Case as ApiCase;
 use rsh_api::modules::detection::alerts::Alert;
 use rsh_api::store::Repository;
 use rsh_base::{Env, SystemEnv, TestEnv};
-use rsh_core::event::{Dataset, Event, SessionBlock};
-use rsh_core::ids::Id;
+use rsh_core::event::{ArtifactDetail, Dataset, Event, File, Hashes, SessionBlock};
+use rsh_core::ids::{ArtifactId, Id};
 use rsh_core::{AlertId, CaseId, SessionId, Severity, Sha256Digest, Timestamp};
 use rsh_store::RetentionPolicy;
 use rsh_store::config::QueryLimits;
@@ -1625,4 +1625,44 @@ async fn a_bucket_that_refuses_the_rules_leaves_the_events_table_alone() {
     captures.refuse_retention(false);
     let r = put(&w, &ada, |s| s["events_total_days"] = json!(500)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_file_named_by_an_event_is_attached_as_its_digest() {
+    let w = world().await;
+    let id = ArtifactId::generate(w.env.as_ref());
+    let sha = "ab".repeat(32);
+    let mut e = Event::new(w.ago(0), Dataset::File);
+    e.event.id = Some("upload".to_owned());
+    e.file = Some(File {
+        hash: Some(Hashes {
+            sha256: Some(sha.clone()),
+            ..Hashes::default()
+        }),
+        ..File::default()
+    });
+    e.rshoney.artifact = Some(ArtifactDetail {
+        id: Some(id.to_string()),
+        ..ArtifactDetail::default()
+    });
+    let (batch, rejected) = EventBatch::from_events(&[e], 1 << 20);
+    assert!(rejected.is_empty());
+    w.backend.events().insert(&batch).await.unwrap();
+
+    let case = case_with(&w, &[]).await;
+    let ana = w.h.token("ana", &["analyst"]);
+    let path = format!("/api/v1/cases/{case}/items");
+    let item = |r: String| json!({"kind": "artifact", "ref_id": r});
+    let r = w.h.post(&path, &ana, item(id.to_string())).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let got = w.h.get(&format!("/api/v1/cases/{case}"), &ana).await;
+    assert_eq!(got.json["items"][0]["ref_id"], sha, "{}", got.text());
+
+    // One no event names, and something that is no name at all: told what to paste.
+    let other = ArtifactId::generate(w.env.as_ref()).to_string();
+    for bad in [other, "loader.bin".to_owned()] {
+        let r = w.h.post(&path, &ana, item(bad)).await;
+        assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY, "{}", r.text());
+        assert!(r.text().contains("SHA-256"), "{}", r.text());
+    }
 }

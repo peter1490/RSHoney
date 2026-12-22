@@ -45,7 +45,8 @@ use crate::modules::sharing::opsec::OpsecInventory;
 use crate::store::{Repository, StoreError, Versioned};
 use model::*;
 use ports::{
-    CaseToolSync, EvidenceItem, EvidenceJob, EvidencePackager, EvidenceRequest, MemoryCaseTool,
+    ArtifactNames, CaseToolSync, EvidenceItem, EvidenceJob, EvidencePackager, EvidenceRequest,
+    MemoryCaseTool,
     MemoryEvidencePackager, RemoteCase,
 };
 
@@ -364,7 +365,8 @@ pub fn register(r: &mut Registrar) {
         Op::post("/api/v1/cases/{id}/items", "addCaseItem", WRITE)
             .summary("Attach an alert, session, artifact or note")
             .describe(
-                "Alerts and sessions must exist; artifacts are named by their SHA-256, token \
+                "Alerts and sessions must exist; artifacts are named by their SHA-256 (or the \
+                 `art_` id of a stored file event, kept as its SHA-256), token \
                  trips by `trp_…`. The same object is attached once. A closed case takes no item.",
             )
             .path_param::<CaseId>("id", id)
@@ -885,11 +887,28 @@ async fn check_ref(ctx: &Ctx, kind: CaseItemKind, r: Option<&str>) -> Result<Str
             Ok(id.to_string())
         }
         CaseItemKind::Artifact => {
-            // By digest only: nothing else names a stored file, and retention has to find it.
+            // Kept by digest: retention has to find the stored file.
             if r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Ok(r.to_ascii_lowercase());
             }
-            Err(bad("an artifact is named by its SHA-256"))
+            let Ok(id) = r.parse::<rsh_core::ids::ArtifactId>() else {
+                return Err(bad(
+                    "an artifact is named by its SHA-256 (64 hexadecimal characters)",
+                ));
+            };
+            let found = match ctx.state.port::<dyn ArtifactNames>() {
+                Some(names) => names.digest_of(id).await.map_err(|e| {
+                    tracing::warn!(error = %e, "the file of an artifact cannot be looked up");
+                    ApiError::unavailable().detail("the events store cannot be read")
+                })?,
+                None => None,
+            };
+            found.map(|sha| sha.to_hex()).ok_or_else(|| {
+                bad(
+                    "no stored event names a file by this identifier: paste the file's SHA-256 \
+                     (64 hexadecimal characters) instead",
+                )
+            })
         }
         CaseItemKind::TokenTrip => {
             let id: TokenTripId = r.parse().map_err(|_| bad("not a token trip identifier"))?;

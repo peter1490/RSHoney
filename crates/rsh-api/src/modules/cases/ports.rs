@@ -5,6 +5,7 @@
 //! | [`CaseDirectory`](super::CaseDirectory) | [`RepoCaseDirectory`](super::RepoCaseDirectory) (over the case repository) | same, or the case-tool adapter |
 //! | [`CaseToolSync`] | [`MemoryCaseTool`] | an adapter of the organisation's case tool (integration crate) |
 //! | [`EvidencePackager`] | [`MemoryEvidencePackager`] (JSON documents, SHA-256 manifest, custody) | [`super::archive::StoreEvidencePackager`] (`rsh-publish`'s tar archive in the object store), injected by the binary |
+//! | [`ArtifactNames`] | none: artifacts are named by their SHA-256 only | [`crate::backend::artifact_names::EventArtifactNames`] (the events store) |
 
 use std::collections::BTreeMap;
 
@@ -21,6 +22,15 @@ use crate::macros::api_enum;
 use crate::modules::sharing::model::PackageManifest;
 use crate::modules::sharing::opsec::{OpsecFilter, OpsecSnapshot};
 use crate::modules::sharing::ports::manifest_of;
+
+/// What a farm event means by an `art_` identifier.
+pub trait ArtifactNames: Send + Sync + 'static {
+    /// The digest of the file a stored event names `id`, `None` when none does.
+    fn digest_of(
+        &self,
+        id: rsh_core::ids::ArtifactId,
+    ) -> BoxFuture<'_, Result<Option<Sha256Digest>, String>>;
+}
 
 /// The state of a case in the external case tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

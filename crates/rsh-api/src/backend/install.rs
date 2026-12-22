@@ -14,6 +14,7 @@ use rsh_store::state::memory::MemoryStateStore;
 
 use super::actors::StoreClusterPort;
 use super::alerts::AlertRepository;
+use super::artifact_names::EventArtifactNames;
 use super::artifacts::StoreArtifactCatalog;
 use super::audit::StateAuditLog;
 use super::credentials::EventCredentialStore;
@@ -33,6 +34,7 @@ use crate::audit::AuditLog;
 use crate::modules::actors::store::ClusterPort;
 use crate::modules::admin::pipeline::PipelineMaintenance;
 use crate::modules::artifacts::model::ArtifactCatalog;
+use crate::modules::cases::ports::ArtifactNames;
 use crate::modules::credentials::CredentialStore;
 use crate::modules::credentials::directory::DirectoryIndex;
 use crate::modules::credentials::honey::HoneyCredentialStore;
@@ -340,6 +342,7 @@ impl StoreBackend {
             .with_port::<dyn ClusterPort>(actors)
             .with_port::<dyn CredentialStore>(credentials)
             .with_port::<dyn ArtifactCatalog>(artifacts)
+            .with_port::<dyn ArtifactNames>(Arc::new(EventArtifactNames::new(self.events.clone())))
             .with_port::<dyn TripStore>(trips)
             .with_port::<dyn PatternStore>(patterns)
             .with_port::<dyn DirectoryIndex>(directory)

@@ -15,6 +15,7 @@
 
 pub mod actors;
 pub mod alerts;
+pub mod artifact_names;
 pub mod artifacts;
 pub mod audit;
 pub mod audit_forward;
