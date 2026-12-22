@@ -9,7 +9,10 @@
 //!   most [`model::MAX_ATTEMPTS`] times.
 //! - A worker reads only the objects its job names, writes only under a job it holds, and a
 //!   result names only the answers that job uploaded.
-//! - A result is written before its job ends: a report cut short is taken again.
+//! - A result is written before its job ends: a report cut short is taken again. Once a report
+//!   is taken, the job cannot be cancelled.
+//! - A request cut between two of its writes leaves nothing stuck: the sweep finishes it (see
+//!   [`queue`], "the queue is the journal").
 //! - The verdict of a score is computed here; the worker cannot raise it.
 //! - A route the lab proposes is never approved here.
 
