@@ -149,7 +149,8 @@ pub fn memory_repo<R: Resource>(capacity: usize) -> Arc<dyn Repository<Stored<R>
     Arc::new(MemoryRepository::<Stored<R>>::new(capacity))
 }
 
-fn view<R: Resource>(ctx: &Ctx, id: &str, v: &Versioned<Stored<R>>) -> View<R> {
+/// The served form of a stored record: without what the caller may not see.
+pub fn view<R: Resource>(ctx: &Ctx, id: &str, v: &Versioned<Stored<R>>) -> View<R> {
     let mut out = View::of(R::KIND, id, v);
     out.spec = out.spec.redact(ctx);
     out
@@ -287,33 +288,43 @@ pub async fn replace_resource<R: Resource>(
     ApiPath(key): ApiPath<String>,
     ApiJson(spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
-    R::check_applicable(&ctx)?;
-    let current = load_for_write::<R>(&ctx, &key).await?;
-    if_match.check(&etag(R::KIND, &key, current.revision))?;
+    let v = replace_stored::<R>(&ctx, if_match, &key, spec).await?;
+    one(&ctx, StatusCode::OK, key, v).await
+}
+
+/// The write of a `PUT`: checks, audit and compare-and-swap; returns the stored record.
+pub async fn replace_stored<R: Resource>(
+    ctx: &Ctx,
+    if_match: IfMatch,
+    key: &str,
+    spec: R,
+) -> Result<Versioned<Stored<R>>, ApiError> {
+    R::check_applicable(ctx)?;
+    let current = load_for_write::<R>(ctx, key).await?;
+    if_match.check(&etag(R::KIND, key, current.revision))?;
     if spec.key() != key {
         return Err(ApiError::invalid_field(
             "id",
             "the identifier cannot change",
         ));
     }
-    spec.check_change(&current.value.spec, &ctx)?;
-    spec.validate(&ctx)?;
-    R::before_replace(&ctx, &spec).await?;
+    spec.check_change(&current.value.spec, ctx)?;
+    spec.validate(ctx)?;
+    R::before_replace(ctx, &spec).await?;
     let mut next = Stored {
         spec,
         meta: current.value.meta.clone(),
     };
     next.meta.touch(ctx.now(), &ctx.principal().id);
     ctx.audit_write(
-        AuditEvent::object(R::KIND, &key)
+        AuditEvent::object(R::KIND, key)
             .before(&current.value)
             .after(&next),
     )
     .await?;
-    let v = repo_of::<R>(&ctx)?
-        .update(&key, current.revision, next)
-        .await?;
-    one(&ctx, StatusCode::OK, key, v).await
+    Ok(repo_of::<R>(ctx)?
+        .update(key, current.revision, next)
+        .await?)
 }
 
 /// `DELETE` one (with `If-Match`).

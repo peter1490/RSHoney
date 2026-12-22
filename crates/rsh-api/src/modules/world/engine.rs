@@ -30,6 +30,8 @@ use super::model::{
 };
 use super::ports::{ContentQueue, DenyLists, WorldChecker};
 use crate::error::ApiError;
+use crate::modules::fleet::model::PendingPublication;
+use crate::modules::fleet::state;
 use crate::modules::shared::Stored;
 use crate::store::{Repository, StoreError};
 
@@ -53,6 +55,8 @@ pub struct WorldStores {
     /// Holds the frozen worlds by content hash (the profiles bucket), where the node
     /// catalogue reads them.
     pub content: Arc<dyn ObjectStore>,
+    /// Flagged when a world was generated, so that the nodes get it with the next publication.
+    pub pending: Arc<dyn Repository<PendingPublication>>,
 }
 
 struct Inner {
@@ -267,6 +271,16 @@ impl Inner {
                 };
                 match stored {
                     Ok(()) => {
+                        // Before the job says it succeeded: whoever waits for it may count on
+                        // the flag.
+                        state::flag_pending(
+                            &*self.stores.pending,
+                            &job.queued_by,
+                            "a world was generated",
+                            now,
+                            None,
+                        )
+                        .await;
                         job.frozen_sha256 = Some(frozen_sha256);
                         self.finish(&key, |j| {
                             j.state = ContentJobState::Succeeded;

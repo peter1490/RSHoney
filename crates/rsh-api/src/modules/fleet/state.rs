@@ -16,7 +16,7 @@ use rsh_core::fleet::{
 };
 use rsh_core::persona::Persona;
 use rsh_core::vocab::ExposureClass;
-use rsh_core::{SessionId, Timestamp};
+use rsh_core::{SessionId, Sha256Digest, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -24,7 +24,8 @@ use super::exposure;
 use super::holds::Holds;
 use super::model::{
     KeepPaused, KillSwitch, KillSwitchNotifier, KillSwitchScope, KillSwitchState, LeftOut,
-    NodeApplication, NodeApplicationStatus, NodeKillReport, PriorState, Published, Signer,
+    NodeApplication, NodeApplicationStatus, NodeKillReport, PendingPublication, PriorState,
+    Published, Signer,
 };
 use super::{delivery, ranges, retire};
 use crate::app::Ctx;
@@ -36,6 +37,8 @@ use crate::modules::shared::{Resource, Stored, load, repo_of};
 use crate::store::{Repository, StoreError, Versioned};
 
 pub use rsh_core::fleet::kill::KILL_SWITCH_KIND;
+/// Collection of the pending publication (the world builder writes it too).
+pub const PENDING_COLLECTION: &str = "pending_publication";
 /// Key of the published desired state.
 pub const DESIRED_KEY: &str = "desired_state";
 /// Key of the published kill-switch list.
@@ -61,6 +64,8 @@ const SESSION_KILL_TTL: Duration = Duration::from_secs(86_400);
 const SILENT_AFTER: Duration = Duration::from_secs(90);
 /// An unchanged node report is written again after this long.
 const REPORT_REFRESH: Duration = Duration::from_secs(15);
+/// What could not be published is tried again, on a node's pull, at most this often.
+const RETRY_AFTER: Duration = Duration::from_secs(30);
 /// A node-reported generation further than this above the clock is not believed.
 const GENERATION_SLACK: u64 = 1_000_000;
 
@@ -361,7 +366,14 @@ struct FarmDocuments {
     desired: SignedDocument,
     /// `Err` when the catalogue could not be built: it never keeps the desired state back,
     /// which is what pauses and withdraws.
-    catalogue: Result<SignedDocument, ApiError>,
+    content: Result<FarmContent, ApiError>,
+}
+
+/// The node catalogue and what it names.
+struct FarmContent {
+    catalogue: SignedDocument,
+    personas: BTreeMap<String, String>,
+    release_files: BTreeMap<String, Vec<Sha256Digest>>,
 }
 
 async fn sign_for_farm_node(
@@ -371,11 +383,16 @@ async fn sign_for_farm_node(
 ) -> Result<FarmDocuments, ApiError> {
     let view = for_farm_node(state, node);
     let desired = sign(ctx, DESIRED_STATE_KIND, &view).await?;
-    let catalogue = match delivery::catalogue(ctx, &view).await {
-        Ok(catalogue) => sign(ctx, CATALOGUE_KIND, &catalogue).await,
-        Err(e) => Err(e),
-    };
-    Ok(FarmDocuments { desired, catalogue })
+    let content = async {
+        let built = delivery::catalogue(ctx, &view).await?;
+        Ok(FarmContent {
+            catalogue: sign(ctx, CATALOGUE_KIND, &built.catalogue).await?,
+            personas: built.personas,
+            release_files: built.release_files,
+        })
+    }
+    .await;
+    Ok(FarmDocuments { desired, content })
 }
 
 /// The audience of farm node `node`'s desired state.
@@ -405,8 +422,11 @@ pub async fn documents_for_new_node(ctx: &Ctx, node: &str) -> Result<(), ApiErro
         .and_then(|d| serde_json::from_str(&d.payload).ok())
         .ok_or_else(ApiError::internal)?;
     let made = sign_for_farm_node(ctx, &state, node).await?;
+    let content = made.content?;
     next.documents.insert(farm_audience(node), made.desired);
-    next.catalogues.insert(node.to_owned(), made.catalogue?);
+    next.catalogues.insert(node.to_owned(), content.catalogue);
+    next.personas.extend(content.personas);
+    next.release_files.extend(content.release_files);
     match repo.update(DESIRED_KEY, current.revision, next).await {
         // Published meanwhile: that publication has the node.
         Ok(_) | Err(StoreError::Conflict { .. }) => Ok(()),
@@ -491,6 +511,10 @@ pub struct PublicationSummary {
     /// What was left out because it does not validate, and why. The nodes do not have it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<LeftOut>,
+    /// Farm nodes whose catalogue could not be built: they have the desired state and keep the
+    /// content they had. It is tried again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_catalogues: Vec<String>,
 }
 
 impl PublicationSummary {
@@ -503,6 +527,7 @@ impl PublicationSummary {
             key_id: p.key_id.clone(),
             audiences: p.documents.keys().cloned().collect(),
             left_out: p.left_out.clone(),
+            stale_catalogues: p.stale_catalogues.clone(),
         }
     }
 
@@ -523,9 +548,91 @@ impl PublicationSummary {
 }
 
 /// Versions, signs and publishes the desired state. What does not validate is left out and
-/// listed in the publication ([`leave_out_invalid`]).
+/// listed in the publication ([`leave_out_invalid`]). What could not be published, the desired
+/// state or a node's catalogue, is flagged and tried again ([`retry_pending`]).
 pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
-    publish_past(ctx, 0).await
+    publish_past(ctx, 0, None).await
+}
+
+/// Records that the nodes do not have a change `by` made. `tried_at` is when publishing it just
+/// failed, or none if nothing was tried: it is then due at once. Never fails the caller: the
+/// change is recorded, and any later publication carries it.
+pub async fn flag_pending(
+    repo: &dyn Repository<PendingPublication>,
+    by: &str,
+    reason: &str,
+    now: Timestamp,
+    tried_at: Option<Timestamp>,
+) {
+    let reason = crate::error::clip(reason, 1000);
+    for _ in 0..3 {
+        let written = match repo.get(DESIRED_KEY).await {
+            Ok(Some(current)) => {
+                let next = PendingPublication {
+                    since: current.value.since,
+                    by: by.to_owned(),
+                    tried_at,
+                    reason: reason.clone(),
+                };
+                repo.update(DESIRED_KEY, current.revision, next).await
+            }
+            Ok(None) => {
+                let next = PendingPublication {
+                    since: now,
+                    by: by.to_owned(),
+                    tried_at,
+                    reason: reason.clone(),
+                };
+                repo.insert(DESIRED_KEY, next).await
+            }
+            Err(e) => Err(e),
+        };
+        match written {
+            Ok(_) => return,
+            Err(StoreError::Conflict { .. } | StoreError::AlreadyExists) => continue,
+            Err(e) => {
+                tracing::error!(error = %e, "pending publication not recorded");
+                return;
+            }
+        }
+    }
+    tracing::error!("pending publication not recorded: the record kept changing");
+}
+
+/// Publishes what an earlier publication could not, when a node asks for its documents.
+pub async fn retry_pending(ctx: &Ctx) {
+    let Ok(repo) = ctx.port::<dyn Repository<PendingPublication>>() else {
+        return;
+    };
+    let current = match repo.get(DESIRED_KEY).await {
+        Ok(Some(current)) => current,
+        Ok(None) => return,
+        Err(e) => {
+            tracing::warn!(error = %e, "pending publication not read");
+            return;
+        }
+    };
+    let now = ctx.now();
+    if current
+        .value
+        .tried_at
+        .is_some_and(|t| apart(now, t) < RETRY_AFTER)
+    {
+        return;
+    }
+    // Claimed before the attempt: of the nodes pulling now, one tries.
+    let mut claimed = current.value;
+    claimed.tried_at = Some(now);
+    if repo
+        .update(DESIRED_KEY, current.revision, claimed.clone())
+        .await
+        .is_err()
+    {
+        return;
+    }
+    if let Err(e) = publish_past(ctx, 0, Some(&claimed.by)).await {
+        tracing::warn!(error = %e, since = %claimed.since, "pending publication failed again");
+    }
 }
 
 /// Puts what the nodes already have ahead of what is new: of two that cannot both be served
@@ -544,8 +651,37 @@ fn serving_first(state: &mut DesiredState, published: &Published) {
     state.sensors.sort_by_key(|s| !sensors.contains(&s.id));
 }
 
-/// [`publish`], with a generation of at least `floor`.
-async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
+/// [`publish`], with a generation of at least `floor`, for a change `by` made (by default the
+/// caller).
+async fn publish_past(ctx: &Ctx, floor: u64, by: Option<&str>) -> Result<Published, ApiError> {
+    let pending = ctx.port::<dyn Repository<PendingPublication>>()?;
+    // Read first: what is flagged while this publication is made stays flagged.
+    let seen = pending.get(DESIRED_KEY).await.ok().flatten();
+    let by = by.map_or_else(|| ctx.principal().id.clone(), str::to_owned);
+    let made = publish_now(ctx, floor, &by).await;
+    let now = ctx.now();
+    match &made {
+        Ok(p) if p.stale_catalogues.is_empty() => {
+            // A conflict means something was flagged since: it stays.
+            if let Some(seen) = seen
+                && let Err(e) = pending.delete(DESIRED_KEY, seen.revision).await
+            {
+                tracing::debug!(error = %e, "pending publication not cleared");
+            }
+        }
+        Ok(p) => {
+            let reason = format!(
+                "the node catalogue of {} could not be built",
+                p.stale_catalogues.join(", ")
+            );
+            flag_pending(&*pending, &by, &reason, now, Some(now)).await;
+        }
+        Err(e) => flag_pending(&*pending, &by, &e.to_string(), now, Some(now)).await,
+    }
+    made
+}
+
+async fn publish_now(ctx: &Ctx, floor: u64, by: &str) -> Result<Published, ApiError> {
     let locks = ctx.port::<FleetLocks>()?;
     let _one = locks.desired_state.lock().await;
     // Read before assembling: a publication made meanwhile (by another process) makes the
@@ -599,28 +735,50 @@ async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
         documents.insert(format!("sensor:{id}"), doc);
     }
     let mut catalogues = BTreeMap::new();
+    let mut personas = BTreeMap::new();
+    let mut release_files = BTreeMap::new();
+    let mut stale_catalogues = Vec::new();
     for node in &state.farm_nodes {
         let made = sign_for_farm_node(ctx, &state, &node.name).await?;
         documents.insert(farm_audience(&node.name), made.desired);
-        let catalogue = match made.catalogue {
-            Ok(catalogue) => Some(catalogue),
+        match made.content {
+            Ok(content) => {
+                catalogues.insert(node.name.clone(), content.catalogue);
+                personas.extend(content.personas);
+                release_files.extend(content.release_files);
+            }
             // The node keeps the catalogue it holds: the previous one, or none served.
             Err(e) => {
                 tracing::error!(node = %node.name, error = %e, "node catalogue not published");
-                current
+                stale_catalogues.push(node.name.clone());
+                let had = current
                     .as_ref()
-                    .and_then(|c| c.value.catalogues.get(&node.name).cloned())
+                    .and_then(|c| c.value.catalogues.get(&node.name).cloned());
+                catalogues.extend(had.map(|c| (node.name.clone(), c)));
             }
-        };
-        catalogues.extend(catalogue.map(|c| (node.name.clone(), c)));
+        }
+    }
+    // What a carried-over catalogue names stays available with it.
+    if !stale_catalogues.is_empty()
+        && let Some(c) = &current
+    {
+        for (sha, persona) in &c.value.personas {
+            personas.entry(sha.clone()).or_insert_with(|| persona.clone());
+        }
+        for (sha, files) in &c.value.release_files {
+            release_files.entry(sha.clone()).or_insert_with(|| files.clone());
+        }
     }
     let published = Published {
         generation: state.generation,
         issued_at: dated,
-        issued_by: ctx.principal().id.clone(),
+        issued_by: by.to_owned(),
         key_id: ctx.port::<dyn Signer>()?.key_id(),
         documents,
         catalogues,
+        personas,
+        release_files,
+        stale_catalogues,
         signed_at: Some(now),
         dated_at: None,
         left_out,
@@ -634,6 +792,7 @@ async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
                 "generation": state.generation,
                 "decoys": state.decoys.len(),
                 "left_out": published.left_out.len(),
+                "for": by,
             })),
     )
     .await?;
@@ -700,20 +859,20 @@ async fn redated(
     sign(ctx, kind, &payload).await
 }
 
-/// The published catalogue of farm node `node`, as this server signed it.
+/// The published catalogue of farm node `node`, as this server signed it, with the
+/// publication that carries what it names.
 pub async fn published_catalogue(
     ctx: &Ctx,
     node: &str,
-) -> Result<Option<NodeCatalogue>, ApiError> {
-    let Some(mut current) = published_repo(ctx)?.get(DESIRED_KEY).await? else {
+) -> Result<Option<(NodeCatalogue, Published)>, ApiError> {
+    let Some(current) = published_repo(ctx)?.get(DESIRED_KEY).await? else {
         return Ok(None);
     };
-    current
-        .value
-        .catalogues
-        .remove(node)
-        .map(|d| serde_json::from_str(&d.payload).map_err(|_| ApiError::internal()))
-        .transpose()
+    let Some(doc) = current.value.catalogues.get(node) else {
+        return Ok(None);
+    };
+    let catalogue = serde_json::from_str(&doc.payload).map_err(|_| ApiError::internal())?;
+    Ok(Some((catalogue, current.value)))
 }
 
 /// The catalogue farm node `node` pulls, signed again when it is old, as the desired state is.
@@ -865,6 +1024,9 @@ async fn publish_kill_list(
             key_id: doc.key_id.clone(),
             documents: [("all".to_owned(), doc)].into_iter().collect(),
             catalogues: BTreeMap::new(),
+            personas: BTreeMap::new(),
+            release_files: BTreeMap::new(),
+            stale_catalogues: Vec::new(),
             signed_at: Some(now),
             dated_at: None,
             left_out: Vec::new(),
@@ -1734,7 +1896,7 @@ async fn execute_generation(ctx: &Ctx, req: &ApprovalRequest) -> Result<Value, A
     )
     .await?;
     let list = publish_kill_list(ctx, None, floor).await?;
-    let desired = publish_past(ctx, floor).await;
+    let desired = publish_past(ctx, floor, None).await;
     Ok(json!({
         "generation": list.generation,
         "desired_state_generation": desired.as_ref().ok().map(|p| p.generation),

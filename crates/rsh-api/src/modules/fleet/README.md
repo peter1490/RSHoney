@@ -30,7 +30,7 @@ publishes too.
 | Operation | Route | Who | Notes |
 |---|---|---|---|
 | `pullNodeCatalogue` | `GET /api/v1/nodes/catalogue` | farm node token | The node's signed catalogue of the last publication (`rshoney.node-catalogue.v1`); `404` when none. |
-| `pullNodeObject` | `GET /api/v1/nodes/objects/{sha256}` | farm node token | One object the node's published catalogue names, or a file of one of its releases. A persona is served only if the record still hashes to it. `no-store`. |
+| `pullNodeObject` | `GET /api/v1/nodes/objects/{sha256}` | farm node token | One object the node's published catalogue names, or a file of one of its releases, as published: a persona replaced since is served as it was, until another publication. `no-store`. |
 | `reportNodeContent` | `POST /api/v1/nodes/report` | farm node token | Which release each decoy runs, what could not be taken, which decoys are not built. `204`. Audited `nodes.content.report`. Shown as `content` in `getFleetHealth`; problems make the node `lagging`. |
 | `uploadProfileBundle` | `PUT /api/v1/profile-versions/{id}/bundle` | `deception.manage` | Body `{files: {path: base64}}`. The manifest must be the registered `bundle_sha256`; the bundle is loaded as a node loads it, and must be the version it is uploaded to. Limits: 32 MiB body, 24 MiB of files, 16 MiB a file, 2000 files. Files go to the profiles bucket. |
 
@@ -40,9 +40,13 @@ publishes too.
   not uploaded is not in it: nodes read their own files for it. A node registered after a
   publication gets its documents, derived from it, at its first pull. The complete `farm`
   document is no longer served to nodes.
-- Replacing a persona that a deployed decoy uses publishes. A publication failure after the
-  write is logged only; the next publication carries the change. Until then a node that does
-  not hold the old version cannot get it (the record no longer hashes to what is named).
+- Replacing a persona that a deployed decoy uses publishes; use is checked again after the
+  write. `replacePersona` answers `publication`, and `publication_error` when the nodes do not
+  have the change. The publication record keeps the persona documents and release file lists
+  its catalogues name (honey passwords included), so what a node was told of stays fetchable.
+- A publication that fails, or cannot build a node's catalogue (`stale_catalogues`), is
+  flagged (`pending_publication`). A node's next desired-state pull publishes it, at most once
+  in 30 s, for whoever made the change. A world generated again is flagged too.
 - A persona holds honey passwords. They leave the control plane to farm nodes only, in this
   object, and no answer without `deception.manage`, event or log line carries them.
 - A farm node's credentials are revoked when it is deleted or retired (audited
@@ -56,9 +60,8 @@ publishes too.
   withdrawal does not wait on content.
 - `worlds` lists the generated world of every `world:<id>/…` content root of a delivered
   persona: the frozen bytes the world engine kept, at most 64 MiB, whose size the world engine
-  records. A world generated again
-  after a publication goes out with the next one. A deployment without the world engine
-  lists none.
+  records. A world whose generated content has an error-level finding is not listed. A
+  deployment without the world engine lists none.
 
 ## Kill switches (FR-51, FR-53; node side in `rsh-farm`)
 

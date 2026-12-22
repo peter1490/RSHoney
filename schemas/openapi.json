@@ -14797,6 +14797,15 @@
             },
             "type": "array"
           },
+          "frozen_bytes": {
+            "description": "Size of the frozen world as kept for farm nodes; absent when it was not kept, being\nover their limit.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "frozen_sha256": {
             "$ref": "#/components/schemas/Sha256Digest",
             "description": "SHA-256 of the frozen world (`FrozenWorld`)."
@@ -21807,6 +21816,47 @@
         ],
         "type": "object"
       },
+      "PersonaWritten": {
+        "description": "A persona after a replacement, and the publication that carries it to the nodes.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "publication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The publication carrying the change (absent when no deployed decoy uses the persona)."
+          },
+          "publication_error": {
+            "description": "Why the nodes do not have the change. A publication that failed is tried again.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Persona",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
       "Pin": {
         "additionalProperties": false,
         "description": "A pin.",
@@ -22778,6 +22828,13 @@
             "description": "What was left out because it does not validate, and why. The nodes do not have it.",
             "items": {
               "$ref": "#/components/schemas/LeftOut"
+            },
+            "type": "array"
+          },
+          "stale_catalogues": {
+            "description": "Farm nodes whose catalogue could not be built: they have the desired state and keep the\ncontent they had. It is tried again.",
+            "items": {
+              "type": "string"
             },
             "type": "array"
           }
@@ -78763,7 +78820,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "A persona that a deployed decoy uses goes to the farm nodes through the signed node catalogue, and they rebuild the decoys that use it. A node with a file-based desired state reads its own files.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A persona that a deployed decoy uses goes to the farm nodes through the signed node catalogue, and they rebuild the decoys that use it. A node with a file-based desired state reads its own files. A replacement says in `publication_error` that the nodes do not have it yet; it is then tried again.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "createPersona",
         "requestBody": {
           "content": {
@@ -79349,7 +79406,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "A persona that a deployed decoy uses goes to the farm nodes through the signed node catalogue, and they rebuild the decoys that use it. A node with a file-based desired state reads its own files.\n\nRequires `deception.manage` (deception, admin).",
+        "description": "A persona that a deployed decoy uses goes to the farm nodes through the signed node catalogue, and they rebuild the decoys that use it. A node with a file-based desired state reads its own files. A replacement says in `publication_error` that the nodes do not have it yet; it is then tried again.\n\nRequires `deception.manage` (deception, admin).",
         "operationId": "replacePersona",
         "parameters": [
           {
@@ -79386,7 +79443,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/PersonaView"
+                  "$ref": "#/components/schemas/PersonaWritten"
                 }
               }
             },

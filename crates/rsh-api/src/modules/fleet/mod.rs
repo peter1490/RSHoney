@@ -42,16 +42,16 @@ use crate::list::{FieldSet, ListSpec, NoParams};
 use crate::modules::world;
 use crate::modules::shared::{
     Resource, Stored, View, create_resource, crud, delete_resource, get_resource, list_resources,
-    load, replace_resource, repo_of, repo_source,
+    load, replace_resource, replace_stored, repo_of, repo_source, view,
 };
 use crate::store::{Repository, StoreError, Versioned};
 use model::{
     InternalRanges, KeepPaused, KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier,
-    NodeKillReport, ProfileVersion, Published, Signer, kill_switch_fields,
+    NodeKillReport, PendingPublication, ProfileVersion, Published, Signer, kill_switch_fields,
 };
 use exposure::DecoyWritten;
 use holds::Holds;
-use state::{EngageKillSwitch, FleetFinding, PublicationSummary};
+use state::{EngageKillSwitch, FleetFinding, PENDING_COLLECTION, PublicationSummary};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -75,6 +75,7 @@ pub fn register(r: &mut Registrar) {
     r.resource_repository::<Persona>(100_000);
     r.resource_repository::<ProfileVersion>(100_000);
     r.repository::<Published>("published", 16);
+    r.repository::<PendingPublication>(PENDING_COLLECTION, 4);
     r.repository::<KillSwitch>("kill_switch", 100_000);
     r.repository::<NodeKillReport>("kill_node_report", 10_000);
     r.repository::<delivery::BundleRelease>("bundle_release", 100_000);
@@ -1338,7 +1339,7 @@ fn persona_routes(r: &mut Registrar) {
             .path_param::<String>("id", "Identifier.")
             .if_match()
             .body::<Persona>()
-            .ok::<View<Persona>>(200, "Replaced.")
+            .ok::<PersonaWritten>(200, "Replaced.")
             .etag()
             .errors(&[ErrorCode::PolicyViolation, ErrorCode::ApprovalRequired]),
         replace_persona,
@@ -1354,6 +1355,33 @@ fn persona_routes(r: &mut Registrar) {
     );
 }
 
+/// A persona after a replacement, and the publication that carries it to the nodes.
+#[derive(Debug, Serialize, JsonSchema)]
+struct PersonaWritten {
+    /// The persona.
+    #[serde(flatten)]
+    persona: View<Persona>,
+    /// The publication carrying the change (absent when no deployed decoy uses the persona).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication: Option<PublicationSummary>,
+    /// Why the nodes do not have the change. A publication that failed is tried again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    publication_error: Option<String>,
+}
+
+/// The deployed decoys that use persona `key`.
+async fn decoys_using(ctx: &Ctx, key: &str) -> Result<Vec<String>, ApiError> {
+    Ok(repo_of::<Decoy>(ctx)?
+        .scan(100_000)
+        .await?
+        .into_iter()
+        .filter(|(_, d)| {
+            exposure::deployed(d.value.spec.lifecycle) && d.value.spec.persona.to_string() == key
+        })
+        .map(|(id, _)| id)
+        .collect())
+}
+
 /// A persona that deployed decoys use reaches the nodes with the next publication, so the
 /// world rules of a publication are checked before the write, and the publication follows it.
 async fn replace_persona(
@@ -1362,19 +1390,46 @@ async fn replace_persona(
     ApiPath(key): ApiPath<String>,
     ApiJson(spec): ApiJson<Persona>,
 ) -> Result<Response, ApiError> {
-    let used = repo_of::<Decoy>(&ctx)?.scan(100_000).await?.iter().any(|(_, d)| {
-        exposure::deployed(d.value.spec.lifecycle) && d.value.spec.persona.to_string() == key
-    });
-    if used {
+    let checked = !decoys_using(&ctx, &key).await?.is_empty();
+    if checked {
         world::ensure_deployable(&ctx, &[&spec]).await?;
     }
-    let response =
-        replace_resource::<Persona>(ctx.clone(), if_match, ApiPath(key), ApiJson(spec)).await?;
-    // A failure is logged by `publish`; the next publication carries the change.
-    if used {
-        exposure::publish(&ctx).await;
+    let stored = replace_stored::<Persona>(&ctx, if_match, &key, spec).await?;
+    // Asked again after the write: a decoy put in service meanwhile gets this persona too.
+    let used = decoys_using(&ctx, &key).await?;
+    let (mut publication, mut publication_error) = (None, None);
+    if !used.is_empty() {
+        let allowed = if checked {
+            Ok(())
+        } else {
+            world::ensure_deployable(&ctx, &[&stored.value.spec]).await
+        };
+        match allowed {
+            Ok(()) => (publication, publication_error) = exposure::publish(&ctx).await,
+            Err(e) => publication_error = Some(e.to_string()),
+        }
     }
-    Ok(response)
+    if let Some(p) = &publication {
+        publication_error = if p.stale_catalogues.is_empty() {
+            used.iter().find_map(|id| p.why_left_out(id))
+        } else {
+            Some(format!(
+                "the node catalogue of {} could not be built; it is tried again",
+                p.stale_catalogues.join(", ")
+            ))
+        };
+    }
+    let persona = view::<Persona>(&ctx, &key, &stored);
+    let tag = persona.meta.etag.clone();
+    Ok(tagged(
+        StatusCode::OK,
+        &tag,
+        &PersonaWritten {
+            persona,
+            publication,
+            publication_error,
+        },
+    ))
 }
 
 fn delivery_routes(r: &mut Registrar) {
@@ -1588,6 +1643,13 @@ async fn sensor_document(
 }
 
 async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
+    // What could not be published goes out before a node is answered.
+    if ctx.principal().node.is_some() {
+        if let Some(NodeRef::FarmNode { .. }) = &ctx.principal().node {
+            delivery::farm_node(&ctx).await?;
+        }
+        state::retry_pending(&ctx).await;
+    }
     let doc = match &ctx.principal().node {
         Some(NodeRef::Sensor { sensor_id }) => sensor_document(&ctx, *sensor_id).await?,
         Some(NodeRef::FarmNode { .. }) => {

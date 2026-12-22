@@ -446,6 +446,11 @@ impl StoreBackend {
                 cap,
             )),
             content: self.buckets.profiles.clone(),
+            pending: Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                crate::modules::fleet::state::PENDING_COLLECTION,
+                4,
+            )),
         };
         let engine = WorldEngine::new(catalog, &policy.deny, stores, self.env.clone())?;
         Ok(builder

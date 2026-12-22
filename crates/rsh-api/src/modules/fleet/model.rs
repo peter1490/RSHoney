@@ -253,7 +253,8 @@ pub fn name_ok(name: &str) -> Result<(), ApiError> {
 impl Resource for Persona {
     const WRITE_NOTE: &'static str = "A persona that a deployed decoy uses goes to the farm \
         nodes through the signed node catalogue, and they rebuild the decoys that use it. A node \
-        with a file-based desired state reads its own files.";
+        with a file-based desired state reads its own files. A replacement says in \
+        `publication_error` that the nodes do not have it yet; it is then tried again.";
     const KIND: &'static str = "persona";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
@@ -700,6 +701,17 @@ pub struct Published {
     /// document refer to (`rshoney.node-catalogue.v1`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub catalogues: BTreeMap<String, SignedDocument>,
+    /// The persona documents those catalogues name, by the hex SHA-256 of their bytes. A node
+    /// gets what its catalogue names until another publication replaces it, whatever happened
+    /// to the persona record since.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub personas: BTreeMap<String, String>,
+    /// The files of each release the catalogues name, by the hex SHA-256 of its manifest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release_files: BTreeMap<String, Vec<Sha256Digest>>,
+    /// Farm nodes whose catalogue could not be built, and keep their previous one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_catalogues: Vec<String>,
     /// When the documents were signed last, by the clock of the instance that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_at: Option<Timestamp>,
@@ -713,6 +725,20 @@ pub struct Published {
     /// sensor, by sensor id.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub retired: BTreeMap<String, u64>,
+}
+
+/// A publication the nodes do not have, tried again when one of them pulls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingPublication {
+    /// Since when something waits.
+    pub since: Timestamp,
+    /// Who made the change that waits.
+    pub by: String,
+    /// The last attempt that failed; none when nothing was tried yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried_at: Option<Timestamp>,
+    /// Why it is not published.
+    pub reason: String,
 }
 
 /// Why signing failed.

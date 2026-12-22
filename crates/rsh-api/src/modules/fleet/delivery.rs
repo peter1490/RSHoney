@@ -37,7 +37,7 @@ use crate::audit::AuditEvent;
 use crate::auth::node::NodeRef;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::modules::shared::{load, repo_of};
-use crate::modules::world::model::{GeneratedWorld, WorldDefinition};
+use crate::modules::world::model::{GeneratedWorld, WorldDefinition, WorldSeverity};
 use crate::store::Repository;
 
 /// An unchanged node report is written again after this long.
@@ -133,6 +133,16 @@ async fn worlds(ctx: &Ctx, slugs: &BTreeSet<String>) -> Result<Vec<WorldEntry>, 
         let Some(output) = generated.get(&key).await? else {
             continue;
         };
+        // A world with a real person or domain in it never goes out, however it got published.
+        let blocked = output
+            .value
+            .findings
+            .iter()
+            .any(|f| f.severity == WorldSeverity::Error);
+        if blocked {
+            tracing::warn!(world = %slug, "frozen world has error findings; not delivered");
+            continue;
+        }
         // The size is the record's: a publication never reads the object store.
         match output.value.frozen_bytes {
             Some(size) if size <= MAX_WORLD_BYTES => out.push(WorldEntry {
@@ -148,11 +158,25 @@ async fn worlds(ctx: &Ctx, slugs: &BTreeSet<String>) -> Result<Vec<WorldEntry>, 
     Ok(out)
 }
 
+/// A node catalogue and what the publication keeps so that what it names can be fetched
+/// for as long as it stands.
+#[derive(Debug)]
+pub struct BuiltCatalogue {
+    /// The catalogue.
+    pub catalogue: NodeCatalogue,
+    /// Persona documents by the hex SHA-256 of their bytes.
+    pub personas: BTreeMap<String, String>,
+    /// Files of each release by the hex SHA-256 of its manifest.
+    pub release_files: BTreeMap<String, Vec<Sha256Digest>>,
+}
+
 /// What the decoys of `state` refer to and this server can give: personas by the hash of their
 /// JSON, releases whose bundle was uploaded and still matches the registered version, and the
 /// generated worlds those personas take content from. What is not named is left to the node's
 /// own files.
-pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue, ApiError> {
+pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<BuiltCatalogue, ApiError> {
+    let mut documents = BTreeMap::new();
+    let mut release_files = BTreeMap::new();
     let mut out = NodeCatalogue::empty(state.generation, state.issued_at);
     let personas: BTreeSet<PersonaId> = state.decoys.iter().map(|d| d.persona).collect();
     let records = repo_of::<Persona>(ctx)?;
@@ -169,6 +193,10 @@ pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue,
             tracing::warn!(persona = %id, "persona too large to deliver; nodes use their files");
             continue;
         }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        documents.insert(object.sha256.to_hex(), text);
         out.personas.push(PersonaEntry {
             id,
             sha256: object.sha256,
@@ -196,48 +224,47 @@ pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue,
             tracing::warn!(%profile, "uploaded bundle is not the registered one; not delivered");
             continue;
         }
+        release_files.insert(
+            release.value.manifest.sha256.to_hex(),
+            release.value.files.iter().map(|f| f.sha256).collect(),
+        );
         out.releases.push(ReleaseEntry {
             profile: profile.clone(),
             manifest: release.value.manifest,
             signature: release.value.signature,
         });
     }
-    Ok(out)
+    Ok(BuiltCatalogue {
+        catalogue: out,
+        personas: documents,
+        release_files,
+    })
 }
 
 /// The object `sha` if the published catalogue of farm node `node` names it, directly or as a
-/// file of one of its releases.
+/// file of one of its releases: the bytes it named when it was published.
 async fn object_of_catalogue(
     ctx: &Ctx,
     node: &str,
     sha: Sha256Digest,
 ) -> Result<Option<Bytes>, ApiError> {
-    let Some(catalogue) = state::published_catalogue(ctx, node).await? else {
+    let Some((catalogue, published)) = state::published_catalogue(ctx, node).await? else {
         return Ok(None);
     };
-    if let Some(p) = catalogue.personas.iter().find(|p| p.sha256 == sha) {
-        let found = repo_of::<Persona>(ctx)?.get(&p.id.to_string()).await?;
-        return Ok(found
-            .and_then(|f| persona_bytes(&f.value.spec))
-            .filter(|b| Sha256Digest::of(b) == sha)
-            .map(Bytes::from));
+    if catalogue.personas.iter().any(|p| p.sha256 == sha) {
+        return Ok(published
+            .personas
+            .get(&sha.to_hex())
+            .map(|p| Bytes::from(p.clone().into_bytes())));
     }
-    let mut named = catalogue
-        .releases
-        .iter()
-        .any(|r| r.manifest.sha256 == sha || r.signature.is_some_and(|s| s.sha256 == sha))
-        || catalogue.worlds.iter().any(|w| w.sha256 == sha);
-    if !named {
-        let releases = ctx.port::<dyn Repository<BundleRelease>>()?;
-        for entry in &catalogue.releases {
-            if let Some(r) = releases.get(&entry.profile.to_string()).await?
-                && r.value.files.iter().any(|f| f.sha256 == sha)
-            {
-                named = true;
-                break;
-            }
-        }
-    }
+    let named = catalogue.releases.iter().any(|r| {
+        r.manifest.sha256 == sha
+            || r.signature.is_some_and(|s| s.sha256 == sha)
+            || published
+                .release_files
+                .get(&r.manifest.sha256.to_hex())
+                .is_some_and(|files| files.contains(&sha))
+    }) || catalogue.worlds.iter().any(|w| w.sha256 == sha);
     if !named {
         return Ok(None);
     }

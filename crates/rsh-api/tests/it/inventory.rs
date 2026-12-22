@@ -615,6 +615,7 @@ const OWN: &[&str] = &[
     "node_release_report",
     "novelty_triage",
     "outbox",
+    "pending_publication",
     "pin",
     "report",
     "report_job",
