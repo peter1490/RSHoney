@@ -343,6 +343,72 @@ describe('Ending a session', () => {
     expect(notifications).toHaveTextContent('already being ended (kill switch ksw_');
   });
 
+  /** Runs every session action through `act`; other calls go to the mock. */
+  function onAction(runtime: ReturnType<typeof testRuntime>, act: () => Promise<never>) {
+    type Untyped = (...args: unknown[]) => Promise<unknown>;
+    const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
+    const spied: Untyped = async (...args) =>
+      args[0] === 'runSessionAction' ? act() : call(...args);
+    return vi
+      .spyOn(runtime.transport, 'call')
+      .mockImplementation(spied as unknown as typeof runtime.transport.call);
+  }
+
+  it.each([
+    ['Open case', null, 'Look at the cases before trying again: a second try opens a second case.'],
+    ['Block source', 'Publish block', 'The address may already be in the feeds'],
+    ['Hand over to twin', 'Hand over', 'The session may already be with a twin'],
+  ] as const)('does not call "%s" failed when its answer is lost', async (name, go, advice) => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['admin'] });
+    onAction(runtime, () =>
+      Promise.reject(
+        new ApiError({
+          status: 0,
+          code: 'network',
+          title: 'The API could not be reached',
+          detail: 'Check the connection.',
+          operationId: 'runSessionAction',
+        }),
+      ),
+    );
+    renderApp({ path: `/sessions/${session()}`, runtime });
+    await user.click(await screen.findByRole('button', { name }));
+    if (go) {
+      const dialog = screen.getByRole('dialog');
+      await user.type(within(dialog).getByRole('textbox', { name: /Reason/ }), 'Stop it');
+      await user.click(within(dialog).getByRole('button', { name: go }));
+    }
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notifications).findByText(`${name}: outcome unknown`)).toBeInTheDocument();
+    expect(notifications).toHaveTextContent(`Check the connection. ${advice}`);
+    expect(notifications).not.toHaveTextContent(`${name} failed`);
+    expect(notifications).not.toHaveTextContent('retry');
+  });
+
+  it('holds back only the action that has no answer, and never "End session"', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['admin'] });
+    const call = onAction(runtime, () => new Promise<never>(() => undefined));
+    const sent = () => call.mock.calls.filter(([op]) => op === 'runSessionAction').length;
+    renderApp({ path: `/sessions/${session()}`, runtime });
+    const openCase = await screen.findByRole('button', { name: 'Open case' });
+    await user.click(openCase);
+    expect(openCase).toHaveAttribute('aria-disabled', 'true');
+    expect(openCase).toHaveAttribute('title', 'Sent: no answer yet');
+    await user.click(openCase);
+    expect(sent()).toBe(1);
+    for (const name of ['Watch', 'Draft detection rule', 'Replay in lab', 'End session']) {
+      const other = screen.getByRole('button', { name });
+      expect(other).toBeEnabled();
+      expect(other).not.toHaveAttribute('aria-disabled');
+    }
+    // Ending stays possible even while ending has no answer.
+    await endSession(user);
+    await endSession(user);
+    expect(sent()).toBe(3);
+  });
+
   it('calls a refusal a failure', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime();

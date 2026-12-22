@@ -8,7 +8,13 @@ import {
   Siren,
 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
-import { isApiError, mayHaveBeenDone, useInvalidateModules, useNotConfigured } from '@/api';
+import {
+  errorSentence,
+  isApiError,
+  mayHaveBeenDone,
+  useInvalidateModules,
+  useNotConfigured,
+} from '@/api';
 import type {
   Permission,
   SessionAction,
@@ -94,6 +100,17 @@ const CONFIRM_TEXT: Record<ConfirmedAction, { title: string; description: string
 
 const DAY_S = 86_400;
 
+/** What to look at before asking again for something that may have been done. */
+const CHECK_FIRST: Record<SessionAction, string> = {
+  replay_in_lab: 'Look for its findings before replaying it again.',
+  draft_rule: 'Look at the rule drafts before trying again.',
+  open_case: 'Look at the cases before trying again: a second try opens a second case.',
+  block_source: 'The address may already be in the feeds: look at them before trying again.',
+  watch: 'Look at your pins before trying again.',
+  end_session: 'Look at the kill switches before trying again.',
+  hand_over_to_twin: 'The session may already be with a twin: look before trying again.',
+};
+
 /** Decision for an action: allowed when any of its permissions is. */
 export function decideAction(decide: (p: Permission) => Decision, action: SessionAction): Decision {
   const decisions = ACTION_PERMISSIONS[action].map(decide);
@@ -111,17 +128,19 @@ export function decideAction(decide: (p: Permission) => Decision, action: Sessio
 
 /**
  * One action's button: disabled when the caller's permissions refuse it, or once the server
- * said it has nothing configured to do it (then with the server's words).
+ * said it has nothing configured to do it (then with the server's words). While it waits for its
+ * own answer it does nothing and says so; "End session" is never held back.
  */
 function ActionButton({
   action,
   decision,
-  busy,
+  waiting,
   onClick,
 }: {
   action: SessionAction;
   decision: Decision;
-  busy: boolean;
+  /** It was sent and has no answer yet. */
+  waiting: boolean;
   onClick: () => void;
 }) {
   const missing = useNotConfigured('runSessionAction', action);
@@ -130,8 +149,10 @@ function ActionButton({
       size="sm"
       variant={isConfirmed(action) ? 'danger' : 'secondary'}
       icon={ACTION_ICON[action]}
-      disabled={!decision.allowed || !!missing || busy}
-      title={decision.reason || missing?.detail || undefined}
+      disabled={!decision.allowed || !!missing}
+      loading={waiting && action !== 'end_session'}
+      keepFocus
+      title={decision.reason || missing?.detail || (waiting ? 'Sent: no answer yet' : undefined)}
       onClick={onClick}
     >
       {ACTION_LABEL[action]}
@@ -172,10 +193,12 @@ export function SessionActions({
   const invalidate = useInvalidateModules();
   const toast = useToast();
   const [confirm, setConfirm] = useState<ConfirmedAction | null>(null);
+  const [sent, setSent] = useState<readonly SessionAction[]>([]);
   const [reason, setReason] = useState('');
   const [ttlDays, setTtlDays] = useState('7');
 
   const run = async (a: SessionAction, body: SessionActionBody) => {
+    setSent((s) => [...s, a]);
     try {
       const { body: res } = await action.run(a, body);
       if (a === 'end_session') void invalidate(['fleet']);
@@ -186,16 +209,19 @@ export function SessionActions({
         tone: res.status === 'done' ? 'success' : 'info',
       });
     } catch (err) {
-      // Ending a session engages a kill switch, and the server can answer with an error after it
-      // recorded one (a kill list it could not publish, a conflict): that is not a failure.
+      // A lost or unreadable answer, or a failure after the server took the request, is not a
+      // failure of the action. Ending a session engages a kill switch, and the server can also
+      // answer 409 once one is recorded.
       const unsure =
-        a === 'end_session' && (mayHaveBeenDone(err) || (isApiError(err) && err.status === 409));
-      if (unsure) void invalidate(['fleet']);
+        mayHaveBeenDone(err) || (a === 'end_session' && isApiError(err) && err.status === 409);
+      if (unsure && a === 'end_session') void invalidate(['fleet']);
       toast.show({
         title: unsure ? `${ACTION_LABEL[a]}: outcome unknown` : `${ACTION_LABEL[a]} failed`,
-        description: describeError(err),
+        description: unsure ? `${errorSentence(err)} ${CHECK_FIRST[a]}` : describeError(err),
         tone: 'danger',
       });
+    } finally {
+      setSent((s) => s.filter((x) => x !== a));
     }
   };
 
@@ -226,7 +252,7 @@ export function SessionActions({
           key={a}
           action={a}
           decision={decideAction(decide, a)}
-          busy={action.isPending}
+          waiting={sent.includes(a)}
           onClick={() => open(a)}
         />
       ))}
