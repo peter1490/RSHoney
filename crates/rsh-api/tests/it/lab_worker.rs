@@ -137,6 +137,88 @@ fn has_image(image: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+/// Scores a published bundle and checks it for drift, each against a reference stack the
+/// worker starts with `lab/up.sh` and removes. It takes minutes and needs the reference's
+/// published ports, so it runs when asked for: `RSH_LAB_E2E_MEASURE=1`.
+#[tokio::test]
+async fn a_published_profile_is_scored_and_checked_for_drift() {
+    const HTTPD: &str = "httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175";
+    if std::env::var_os("RSH_LAB_E2E_MEASURE").is_none() {
+        eprintln!("skipped: set RSH_LAB_E2E_MEASURE=1 to run it");
+        return;
+    }
+    if !has_image(HTTPD) || !has_image(rsh_lab::isolation::RELAY_IMAGE) {
+        eprintln!("skipped: needs Docker with the httpd 2.4.72 and gateway images");
+        return;
+    }
+    // A stack someone else started is left alone.
+    if !containers_of("label=com.docker.compose.project=rshlab-httpd-2-4-72").is_empty() {
+        eprintln!("skipped: the httpd 2.4.72 reference is already in use");
+        return;
+    }
+    let fx = setup().await;
+    let manifest = checkout().join("profiles/apache-httpd/2.4.72/bundle/manifest.yaml");
+    let digest = Sha256Digest::of(&std::fs::read(manifest).unwrap()).to_hex();
+    let profile = "apache-httpd@2.4.72";
+    common::seed_profile_version(&fx.h, &fx.dee, profile, &digest, "development").await;
+    for kind in ["score", "drift"] {
+        let r =
+            fx.h.post(
+                "/api/v1/profiles/apache-httpd/lab-jobs",
+                &fx.dee,
+                json!({"version": "2.4.72", "kind": kind}),
+            )
+            .await;
+        assert_eq!(r.status, 202, "{}", r.text());
+    }
+    let mut options = Options::new(&fx.server, Token::new(&fx.token).unwrap(), checkout());
+    options.measure_reps = Some(2);
+    let worker = Worker::new(options, Arc::new(SystemEnv::new())).unwrap();
+    for _ in 0..2 {
+        let done = worker.run_once().await.unwrap().expect("a job");
+        eprintln!("{done:?}");
+        assert_eq!(done.state, "done", "{done:?}");
+    }
+    let r =
+        fx.h.get(
+            "/api/v1/profiles/apache-httpd/scorecard?version=2.4.72",
+            &fx.dee,
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let version = &r.json["versions"][0];
+    let scorecard = &version["scorecard"];
+    eprintln!("scorecard: {scorecard}\ndrift: {}", version["drift"]);
+    let layer = |name: &str| {
+        scorecard["layers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|l| l["name"] == name)
+            .unwrap_or_else(|| panic!("no {name} layer: {scorecard}"))
+    };
+    assert_eq!(layer("timing")["state"], "not-measured");
+    assert_eq!(layer("fingerprints")["state"], "not-measured");
+    assert_ne!(scorecard["verdict"], "pass", "timing was not measured");
+    assert_eq!(scorecard["provenance"]["reference"], "httpd-2.4.72");
+    assert!(version["drift"]["compared"].as_u64().unwrap() > 100);
+    assert!(
+        containers_of("label=com.docker.compose.project=rshlab-httpd-2-4-72").is_empty(),
+        "the reference was left running"
+    );
+}
+
+fn containers_of(filter: &str) -> Vec<String> {
+    let out = Command::new("docker")
+        .args(["ps", "-aq", "--filter", filter])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// The containers of replays left running.
 fn replay_containers() -> BTreeSet<String> {
     let out = Command::new("docker")

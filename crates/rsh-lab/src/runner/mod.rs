@@ -15,6 +15,7 @@ pub mod replay;
 pub mod wire;
 
 mod candidate;
+mod measure;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,8 +31,8 @@ use compare::{compare, status_code};
 use refs::{Lab, Published, Reference};
 use replay::{Answer, Replayed, Request, is_request};
 use wire::{
-    ClaimedJob, Comparison, CorpusPublication, JobKind, JobSpec, PublishedCorpus, ReplayReport,
-    Report, Response, SessionRequest, SkippedRequest,
+    ClaimedJob, Comparison, Corpus, CorpusPublication, JobKind, JobSpec, MeasureReport,
+    PublishedCorpus, ReplayReport, Report, Response, SessionRequest, SkippedRequest,
 };
 
 use crate::capture::model::OutcomeKind;
@@ -108,6 +109,9 @@ pub struct Options {
     pub job_timeout: Duration,
     /// Repetitions of each replayed request.
     pub reps: u32,
+    /// Repetitions of each probe of a score or drift check, instead of those the bundle's
+    /// captures used.
+    pub measure_reps: Option<u32>,
     /// Job directories kept under `lab/out/runner/jobs`.
     pub keep_jobs: usize,
     /// Docker (`None`: the `docker` command of this machine).
@@ -127,6 +131,7 @@ impl Options {
             poll: Duration::from_secs(10),
             job_timeout: Duration::from_secs(3600),
             reps: 3,
+            measure_reps: None,
             keep_jobs: 200,
             docker: None,
         }
@@ -157,6 +162,7 @@ pub struct Worker {
     poll: Duration,
     job_timeout: Duration,
     reps: u32,
+    measure_reps: Option<u32>,
     keep_jobs: usize,
     docker: Option<Arc<dyn Docker>>,
 }
@@ -199,6 +205,7 @@ impl Worker {
             poll: options.poll.max(Duration::from_secs(1)),
             job_timeout: options.job_timeout,
             reps: options.reps,
+            measure_reps: options.measure_reps,
             keep_jobs: options.keep_jobs.max(1),
             docker: options.docker,
         })
@@ -394,10 +401,62 @@ impl Worker {
                 self.session(job, profile.as_deref(), reference.as_deref(), requests, dir)
                     .await
             }
-            JobSpec::Score { .. } | JobSpec::Drift { .. } => Err(JobError::refused(
-                "this lab worker does not measure profiles",
-            )),
+            JobSpec::Score {
+                profile,
+                bundle_sha256,
+                corpora,
+            } => self
+                .measure(profile, bundle_sha256, None, corpora, false, dir)
+                .await
+                .map(Report::Score),
+            JobSpec::Drift {
+                profile,
+                bundle_sha256,
+                reference,
+                corpora,
+            } => self
+                .measure(
+                    profile,
+                    bundle_sha256,
+                    reference.as_deref(),
+                    corpora,
+                    true,
+                    dir,
+                )
+                .await
+                .map(Report::Drift),
         }
+    }
+
+    /// Measures this checkout's bundle of `profile`, if it is the registered one.
+    async fn measure(
+        &self,
+        profile: &str,
+        bundle_sha256: &str,
+        reference: Option<&str>,
+        corpora: &[Corpus],
+        fresh: bool,
+        dir: &Path,
+    ) -> Result<MeasureReport, JobError> {
+        let published = self.lab.published(profile)?;
+        if published.manifest_sha256 != bundle_sha256 {
+            return Err(JobError::refused(format!(
+                "this lab's bundle of {} is not the registered one: its manifest differs",
+                published.profile
+            )));
+        }
+        let reference = self.reference(Some(&published), reference).await?;
+        measure::measure(measure::Measure {
+            lab: &self.lab,
+            published: &published,
+            reference: &reference,
+            fresh,
+            corpora,
+            reps: self.measure_reps,
+            dir,
+            env: self.env.clone(),
+        })
+        .await
     }
 
     /// The request stored under `sha256`, if it is one that can be replayed.

@@ -487,6 +487,10 @@ struct ServeArgs {
     /// Repetitions of each replayed request.
     #[arg(long, default_value_t = 3)]
     reps: u32,
+    /// Repetitions of each probe of a score or drift check (default: as the bundle's captures
+    /// were taken; 2 at least).
+    #[arg(long)]
+    measure_reps: Option<u32>,
     /// Do at most one job and exit (3 if it failed).
     #[arg(long)]
     once: bool,
@@ -972,6 +976,7 @@ async fn serve(a: ServeArgs) -> Result<u8> {
     options.poll = std::time::Duration::from_secs(a.poll_seconds);
     options.job_timeout = std::time::Duration::from_secs(a.job_timeout_seconds);
     options.reps = a.reps;
+    options.measure_reps = a.measure_reps;
     let worker = Worker::new(options, Arc::new(SystemEnv::new()))?;
     if a.once {
         return Ok(match worker.run_once().await? {
