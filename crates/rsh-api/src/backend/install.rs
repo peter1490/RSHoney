@@ -46,6 +46,7 @@ use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::sharing::ports::PipelineFeeds;
 use crate::modules::system::{Check, ReadinessProbe};
+use crate::modules::world::model::GeneratedWorld;
 use crate::outbound::feed::ChangeFeed;
 use crate::store::Repository;
 
@@ -326,6 +327,11 @@ impl StoreBackend {
             ))
             .with_port::<dyn ObjectStore>(objects)
             .with_port::<BundleObjects>(Arc::new(BundleObjects(self.buckets.profiles.clone())))
+            .with_port::<dyn Repository<GeneratedWorld>>(Arc::new(super::docs::DocRepository::new(
+                self.shared.clone(),
+                "generated_world",
+                scan,
+            )))
             .with_port::<ObjectIndex>(index)
             .with_port::<dyn ReadinessProbe>(Arc::new(Probe(self.clone())))
     }
@@ -439,6 +445,7 @@ impl StoreBackend {
                 "generated_world",
                 cap,
             )),
+            content: self.buckets.profiles.clone(),
         };
         let engine = WorldEngine::new(catalog, &policy.deny, stores, self.env.clone())?;
         Ok(builder

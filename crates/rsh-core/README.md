@@ -382,8 +382,10 @@ keys as the desired state (`fleet::catalogue`):
 - `releases[].manifest` is the bundle's `manifest.yaml`. Its SHA-256 is the bundle's
   identity (`ProfileVersion.bundle_sha256`). `signature` is `signature.yaml`, absent for an
   unsigned bundle. The other files are the ones the manifest lists, fetched by their hash.
-- `worlds[]` name one frozen world file (`rsh_world::FrozenWorld`) per world id that a
-  persona's `world:<id>/…` content roots use. Left out when empty.
+- `worlds[]` name one frozen world per world id that a persona's `world:<id>/…` content roots
+  use. The object is the world's canonical JSON, so its SHA-256 is the `frozen_sha256` of the
+  generation that made it. A node also checks that the world inside has that id. Left out
+  when empty.
 
 Node endpoints, beside the desired-state URL, with the farm node's token:
 

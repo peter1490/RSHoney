@@ -43,7 +43,10 @@ publishes too.
 - A persona holds honey passwords. They leave the control plane to farm nodes only, in this
   object, and no answer without `deception.manage`, event or log line carries them.
 - A retired farm node gets `403`.
-- Worlds are not delivered yet (`worlds` is empty).
+- `worlds` lists the generated world of every `world:<id>/…` content root of a delivered
+  persona: the frozen bytes the world engine kept, at most 64 MiB. A world generated again
+  after a publication goes out with the next one. A deployment without the world engine
+  lists none.
 
 ## Kill switches (FR-51, FR-53; node side in `rsh-farm`)
 

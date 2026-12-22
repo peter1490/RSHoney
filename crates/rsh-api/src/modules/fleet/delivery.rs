@@ -15,8 +15,8 @@ use bytes::Bytes;
 use http::{HeaderMap, StatusCode, header};
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use rsh_core::fleet::catalogue::{
-    MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_PERSONA_BYTES, MAX_SIGNATURE_BYTES, NodeCatalogue,
-    NodeReport, ObjectRef, PersonaEntry, ReleaseEntry,
+    MAX_ENTRIES, MAX_MANIFEST_BYTES, MAX_PERSONA_BYTES, MAX_SIGNATURE_BYTES, MAX_WORLD_BYTES,
+    NodeCatalogue, NodeReport, ObjectRef, PersonaEntry, ReleaseEntry, WorldEntry, world_of,
 };
 use rsh_core::fleet::signing::SignedDocument;
 use rsh_core::fleet::{DesiredState, FarmNode, NodeState};
@@ -37,6 +37,7 @@ use crate::audit::AuditEvent;
 use crate::auth::node::NodeRef;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::modules::shared::{load, repo_of};
+use crate::modules::world::model::{GeneratedWorld, WorldDefinition};
 use crate::store::Repository;
 
 /// An unchanged node report is written again after this long.
@@ -114,13 +115,55 @@ pub fn persona_bytes(p: &Persona) -> Option<Vec<u8>> {
     serde_json::to_vec(p).ok()
 }
 
+/// The frozen worlds the content roots in `slugs` name, when generated and kept.
+async fn worlds(ctx: &Ctx, slugs: &BTreeSet<String>) -> Result<Vec<WorldEntry>, ApiError> {
+    let mut out = Vec::new();
+    // Only a deployment that runs the world builder has generated worlds.
+    let Ok(generated) = ctx.port::<dyn Repository<GeneratedWorld>>() else {
+        return Ok(out);
+    };
+    if slugs.is_empty() {
+        return Ok(out);
+    }
+    let objects = ctx.port::<BundleObjects>()?;
+    for (key, definition) in repo_of::<WorldDefinition>(ctx)?.scan(SCAN).await? {
+        let slug = &definition.value.spec.slug;
+        if !slugs.contains(slug) || out.len() >= MAX_ENTRIES {
+            continue;
+        }
+        let Some(output) = generated.get(&key).await? else {
+            continue;
+        };
+        let sha256 = output.value.frozen_sha256;
+        let bytes = objects
+            .0
+            .get(&sha256)
+            .await
+            .map_err(|e| ApiError::unavailable().detail(e.to_string()))?;
+        let size = bytes.and_then(|b| u64::try_from(b.len()).ok());
+        match size {
+            Some(size) if size <= MAX_WORLD_BYTES => out.push(WorldEntry {
+                id: slug.clone(),
+                sha256,
+                size,
+            }),
+            _ => tracing::warn!(world = %slug, "frozen world not kept; not delivered"),
+        }
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out.dedup_by(|a, b| a.id == b.id);
+    Ok(out)
+}
+
 /// What the decoys of `state` refer to and this server can give: personas by the hash of their
-/// JSON, releases whose bundle was uploaded and still matches the registered version. What is
-/// not named is left to the node's own files.
+/// JSON, releases whose bundle was uploaded and still matches the registered version, and the
+/// generated worlds those personas take content from. What is not named is left to the node's
+/// own files.
 pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue, ApiError> {
     let mut out = NodeCatalogue::empty(state.generation, state.issued_at);
     let personas: BTreeSet<PersonaId> = state.decoys.iter().map(|d| d.persona).collect();
     let records = repo_of::<Persona>(ctx)?;
+    let mut roots = BTreeSet::new();
     for id in personas.into_iter().take(MAX_ENTRIES) {
         let Some(found) = records.get(&id.to_string()).await? else {
             continue;
@@ -138,7 +181,10 @@ pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue,
             sha256: object.sha256,
             size: object.size,
         });
+        let sources = found.value.spec.content_roots.iter().map(|r| &r.source);
+        roots.extend(sources.filter_map(|s| world_of(s)).map(str::to_owned));
     }
+    out.worlds = worlds(ctx, &roots).await?;
     let refs: BTreeSet<&ProfileRef> = state
         .decoys
         .iter()

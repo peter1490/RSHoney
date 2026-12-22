@@ -33,13 +33,14 @@ use rsh_core::fleet::Decoy;
 use rsh_core::fleet::catalogue::{
     CatalogueError, CatalogueItemKind, ContentFailure, ContentProblem,
     DEFAULT_MAX_CATALOGUE_PAYLOAD, MAX_REPORT_ENTRIES, NodeCatalogue, NodeReport, ObjectRef,
-    PersonaEntry, ReleaseEntry,
+    PersonaEntry, ReleaseEntry, WorldEntry, world_of,
 };
 use rsh_core::fleet::signing::{SignedDocument, TrustedKeys};
 use rsh_core::ids::PersonaId;
 use rsh_core::persona::Persona;
 use rsh_profile::Bundle;
 use rsh_profile::spec::ManifestSpec;
+use rsh_world::{FrozenWorld, World};
 
 use super::{Catalog, LoadedPersona};
 use crate::config::{DeliveryConfig, DesiredStateConfig};
@@ -254,9 +255,22 @@ impl Wanted {
 pub struct Delivered {
     personas: BTreeMap<PersonaId, Result<LoadedPersona, ContentFailure>>,
     releases: BTreeMap<ProfileRef, Result<Arc<Bundle>, ContentFailure>>,
+    worlds: BTreeMap<String, LoadedWorld>,
+}
+
+/// A delivered world, checked against the hash the catalogue names.
+#[derive(Clone, Debug)]
+struct LoadedWorld {
+    world: Arc<World>,
+    sha256: Sha256Digest,
 }
 
 impl Delivered {
+    /// The generated world `id`, when delivered and held.
+    pub fn world(&self, id: &str) -> Option<Arc<World>> {
+        self.worlds.get(id).map(|w| w.world.clone())
+    }
+
     /// The persona `id`, when the control plane delivers it.
     pub fn persona(&self, id: PersonaId) -> Option<&Result<LoadedPersona, ContentFailure>> {
         self.personas.get(&id)
@@ -277,6 +291,11 @@ impl Delivered {
         }
         self.personas.len() == other.personas.len()
             && self.releases.len() == other.releases.len()
+            && self
+                .worlds
+                .iter()
+                .map(|(k, w)| (k, w.sha256))
+                .eq(other.worlds.iter().map(|(k, w)| (k, w.sha256)))
             && self
                 .personas
                 .iter()
@@ -307,8 +326,10 @@ struct Held {
     accepted: Option<NodeCatalogue>,
     personas: BTreeMap<PersonaId, Kept<PersonaEntry, LoadedPersona>>,
     releases: BTreeMap<ProfileRef, Kept<ReleaseEntry, Release>>,
+    worlds: BTreeMap<String, Kept<WorldEntry, Arc<World>>>,
     persona_failures: BTreeMap<PersonaId, ContentFailure>,
     release_failures: BTreeMap<ProfileRef, ContentFailure>,
+    world_failures: BTreeMap<String, ContentFailure>,
     catalogue_failure: Option<ContentFailure>,
 }
 
@@ -505,7 +526,17 @@ impl Delivery {
 
     /// The object `r`: the stored one, else fetched and checked.
     async fn object(&self, session: &mut Session, r: ObjectRef) -> Result<Vec<u8>, ContentFailure> {
-        if r.size > self.limits.max_file_bytes {
+        self.object_within(session, r, self.limits.max_file_bytes)
+            .await
+    }
+
+    async fn object_within(
+        &self,
+        session: &mut Session,
+        r: ObjectRef,
+        limit: u64,
+    ) -> Result<Vec<u8>, ContentFailure> {
+        if r.size > limit {
             return Err(ContentFailure::TooLarge);
         }
         if let Some(bytes) = self.stored(r) {
@@ -543,6 +574,79 @@ impl Delivery {
         let persona = parse_persona(entry.id, &bytes)?;
         self.keep(&[(r, &bytes)])?;
         Ok(persona)
+    }
+
+    /// A delivered world: the canonical bytes of the frozen world the entry's hash names.
+    async fn world(
+        &self,
+        session: &mut Session,
+        entry: &WorldEntry,
+    ) -> Result<Arc<World>, ContentFailure> {
+        let r = entry.object();
+        let bytes = self
+            .object_within(session, r, self.limits.max_world_bytes)
+            .await?;
+        let frozen = FrozenWorld {
+            hash: entry.sha256.to_hex(),
+            canonical: bytes,
+        };
+        let id = entry.id.clone();
+        let (frozen, world) = tokio::task::spawn_blocking(move || {
+            let world = frozen.thaw().ok().filter(|w| w.meta.id == id);
+            (frozen, world)
+        })
+        .await
+        .map_err(|_| ContentFailure::Invalid)?;
+        let world = world.ok_or(ContentFailure::Invalid)?;
+        self.keep(&[(r, &frozen.canonical)])?;
+        Ok(Arc::new(world))
+    }
+
+    /// Takes the worlds that the held personas in `personas` take content from.
+    async fn worlds(
+        &self,
+        held: &mut Held,
+        session: &mut Session,
+        catalogue: &NodeCatalogue,
+        personas: &BTreeSet<PersonaId>,
+    ) {
+        let named: BTreeSet<String> = personas
+            .iter()
+            .filter_map(|id| held.personas.get(id))
+            .flat_map(|kept| &kept.value.persona.content_roots)
+            .filter_map(|root| world_of(&root.source))
+            .map(str::to_owned)
+            .collect();
+        held.world_failures.retain(|id, _| named.contains(id));
+        for entry in &catalogue.worlds {
+            if !named.contains(&entry.id) {
+                continue;
+            }
+            if let Some(kept) = held.worlds.get_mut(&entry.id)
+                && kept.entry == *entry
+            {
+                kept.from = catalogue.generation;
+                held.world_failures.remove(&entry.id);
+                continue;
+            }
+            match self.world(session, entry).await {
+                Ok(value) => {
+                    held.world_failures.remove(&entry.id);
+                    let kept = Kept {
+                        entry: entry.clone(),
+                        value,
+                        from: catalogue.generation,
+                    };
+                    held.worlds.insert(entry.id.clone(), kept);
+                }
+                Err(code) => {
+                    tracing::warn!(world = %entry.id, code = %code, "delivered world not taken");
+                    held.world_failures.insert(entry.id.clone(), code);
+                }
+            }
+        }
+        held.worlds
+            .retain(|id, _| named.contains(id) && catalogue.worlds.iter().any(|w| &w.id == id));
     }
 
     /// The files a manifest lists, within the limits. Their paths are only names inside the
@@ -732,6 +836,15 @@ impl Delivery {
                 }
             }
         }
+        let personas: BTreeSet<PersonaId> = held.personas.keys().copied().collect();
+        for catalogue in &catalogues {
+            self.worlds(&mut held, &mut session, catalogue, &personas)
+                .await;
+            // An older catalogue only fills what the newer ones could not give.
+            if held.world_failures.is_empty() {
+                break;
+            }
+        }
         held.accepted = Some(newest);
         self.install(&held);
     }
@@ -812,6 +925,8 @@ impl Delivery {
                     }
                 }
             }
+            self.worlds(&mut held, &mut session, &catalogue, &wanted.personas)
+                .await;
             // What the catalogue no longer names is the node's own files' business again.
             held.personas
                 .retain(|id, _| catalogue.persona(*id).is_some());
@@ -841,6 +956,10 @@ impl Delivery {
         for kept in held.releases.values() {
             catalogues.insert(kept.from);
             objects.extend(kept.value.objects.iter().map(Sha256Digest::to_hex));
+        }
+        for kept in held.worlds.values() {
+            catalogues.insert(kept.from);
+            objects.insert(kept.entry.sha256.to_hex());
         }
         remove_others(&self.dir.join("catalogues"), |name| {
             name.strip_suffix(".json")
@@ -876,6 +995,13 @@ impl Delivery {
                 };
                 view.releases.insert(entry.profile.clone(), found);
             }
+            for (id, kept) in &held.worlds {
+                let loaded = LoadedWorld {
+                    world: kept.value.clone(),
+                    sha256: kept.entry.sha256,
+                };
+                view.worlds.insert(id.clone(), loaded);
+            }
         }
         self.catalog.install(Arc::new(view))
     }
@@ -904,12 +1030,18 @@ impl Delivery {
                 name: profile.to_string(),
                 code: *code,
             });
+        let worlds = held.world_failures.iter().map(|(id, code)| ContentProblem {
+            kind: CatalogueItemKind::World,
+            name: id.clone(),
+            code: *code,
+        });
         DeliveryStatus {
             generation: held.accepted.as_ref().map(|c| c.generation),
             problems: catalogue
                 .into_iter()
                 .chain(personas)
                 .chain(releases)
+                .chain(worlds)
                 .take(MAX_REPORT_ENTRIES)
                 .collect(),
         }

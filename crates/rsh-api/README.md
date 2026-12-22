@@ -414,8 +414,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   telemetry, honeytoken intake from production, retention jobs,
   and every capability listed above without a setting.
 - Farm nodes get personas and uploaded profile releases through the signed node catalogue
-  (`fleet` module); generated worlds are not delivered yet, and TLS personas, certificates and
-  service descriptors stay the nodes' own files. A release must be signed by a key the node
+  (`fleet` module), with the generated worlds those personas take content from, which no farm
+  service reads yet. TLS personas, certificates and service descriptors stay the nodes' own
+  files. A release must be signed by a key the node
   pins unless the node is configured not to require it.
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").

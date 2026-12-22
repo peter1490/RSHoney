@@ -265,6 +265,8 @@ pub struct DeliveryConfig {
     pub max_release_bytes: u64,
     /// Most files in a release.
     pub max_files: usize,
+    /// Largest generated world.
+    pub max_world_bytes: u64,
     /// Most bytes of delivered content kept under `node.state_dir`.
     pub max_store_bytes: u64,
 }
@@ -276,6 +278,7 @@ impl Default for DeliveryConfig {
             max_file_bytes: 16 * 1024 * 1024,
             max_release_bytes: 64 * 1024 * 1024,
             max_files: 2000,
+            max_world_bytes: 64 * 1024 * 1024,
             max_store_bytes: 512 * 1024 * 1024,
         }
     }

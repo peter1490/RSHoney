@@ -16,7 +16,7 @@ use rsh_core::digest::Sha256Digest;
 use rsh_core::fleet::Decoy;
 use rsh_core::fleet::catalogue::{
     CatalogueItemKind, ContentFailure, ContentSource, DecoyFailureCode, NodeCatalogue, NodeReport,
-    ObjectRef, PersonaEntry, ReleaseEntry,
+    ObjectRef, PersonaEntry, ReleaseEntry, WorldEntry,
 };
 use rsh_core::fleet::signing::{SigningKey, TrustedKeys, generate_signing_key};
 use rsh_core::ids::PersonaId;
@@ -48,6 +48,8 @@ struct ControlPlane {
     down: bool,
     /// Object requests still to be answered "too many requests".
     busy: u32,
+    /// Worlds of the next catalogue: id and the bytes the object store answers for it.
+    worlds: Vec<(String, WorldEntry, Vec<u8>)>,
     reports: Vec<NodeReport>,
 }
 
@@ -243,6 +245,11 @@ impl Test {
             for bytes in release.files.values() {
                 cp.objects.insert(Sha256Digest::of(bytes), bytes.to_vec());
             }
+        }
+        let worlds = cp.worlds.clone();
+        for (_, entry, bytes) in worlds {
+            cp.objects.insert(entry.sha256, bytes);
+            catalogue.worlds.push(entry);
         }
         let document = catalogue
             .sign(catalogue_key, &self.fleet.key_id)
@@ -787,4 +794,127 @@ async fn a_full_disk_keeps_the_version_held() {
     assert!(delivery.sync(&wanted).await);
     assert_eq!(held(), v2.digest().to_hex());
     assert_eq!(delivery.status().await.problems, vec![]);
+}
+
+/// A small generated world with the slug `id`, frozen: its canonical bytes.
+fn frozen_world(id: &str) -> Vec<u8> {
+    let spec = rsh_world::WorldSpec::new(
+        id,
+        "retail",
+        "gb",
+        20,
+        Timestamp::from_unix_seconds(1_795_253_400).expect("time"),
+    );
+    let packs = rsh_world::Packs::builtin().expect("packs");
+    let world =
+        rsh_world::generate(7, &spec, &packs, &rsh_world::Catalog::default()).expect("a world");
+    rsh_world::freeze(&world).expect("frozen").canonical
+}
+
+fn world_entry(id: &str, bytes: &[u8]) -> WorldEntry {
+    let object = ObjectRef::of(bytes);
+    WorldEntry {
+        id: id.into(),
+        sha256: object.sha256,
+        size: object.size,
+    }
+}
+
+/// The persona of [`persona`], taking content from the world `world`.
+fn persona_of_world(id: PersonaId, world: &str) -> Vec<u8> {
+    let mut p: Persona = serde_json::from_slice(&persona(id, "a")).expect("persona");
+    p.content_roots = vec![rsh_core::persona::ContentRoot {
+        name: "share".into(),
+        source: format!("world:{world}/file_trees/all"),
+        mount: None,
+    }];
+    serde_json::to_vec(&p).expect("json")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_world_a_persona_takes_content_from_is_delivered_and_checked() {
+    let test = Test::new();
+    let v1 = release("1", &test.signer);
+    let personas = [(
+        test.fleet.persona,
+        persona_of_world(test.fleet.persona, "acme"),
+    )];
+    let config = test.config();
+    let state = config.node.state_dir.clone().expect("state dir");
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let catalog = Arc::new(
+        Catalog::new(config.catalog.clone(), Some(state.clone()), env.clone()).expect("catalog"),
+    );
+    let mut keys = TrustedKeys::new();
+    keys.insert_hex(test.fleet.key_id.clone(), &test.fleet.public_hex())
+        .expect("key");
+    let delivery = Delivery::new(
+        Arc::new(test.cp.clone()),
+        catalog.clone(),
+        keys.clone(),
+        &state,
+        env.clone(),
+    );
+    let wanted = Wanted::of(&[test.decoy()]);
+
+    let acme = frozen_world("acme");
+    let other = frozen_world("other");
+    // A world no wanted persona names is listed too, and left alone.
+    test.cp.0.lock().worlds = vec![
+        ("acme".into(), world_entry("acme", &acme), acme.clone()),
+        ("other".into(), world_entry("other", &other), other.clone()),
+    ];
+    test.publish(1, vec![test.decoy()], &personas, std::slice::from_ref(&v1));
+    assert!(delivery.sync(&wanted).await);
+    assert_eq!(delivery.status().await.problems, vec![]);
+    let held = catalog.world("acme").expect("the world");
+    assert_eq!(held.meta.id, "acme");
+    assert!(catalog.world("other").is_none());
+
+    // A restart without the control plane reads the stored copy.
+    test.down(true);
+    let again = Arc::new(
+        Catalog::new(config.catalog.clone(), Some(state.clone()), env.clone()).expect("catalog"),
+    );
+    Delivery::new(Arc::new(test.cp.clone()), again.clone(), keys, &state, env)
+        .load_stored()
+        .await;
+    assert_eq!(again.world("acme").expect("stored").meta.id, "acme");
+    test.down(false);
+
+    // Bytes that are not what the hash names, and a world under another id, are refused:
+    // the version held stays.
+    let newer = frozen_world("acme-2");
+    let mut tampered = newer.clone();
+    tampered[0] ^= 1;
+    for (generation, entry, bytes, expected) in [
+        (
+            2,
+            world_entry("acme", &newer),
+            tampered,
+            ContentFailure::Mismatch,
+        ),
+        (
+            3,
+            world_entry("acme", &newer),
+            newer.clone(),
+            ContentFailure::Invalid,
+        ),
+    ] {
+        test.cp.0.lock().worlds = vec![("acme".into(), entry, bytes)];
+        test.publish(
+            generation,
+            vec![test.decoy()],
+            &personas,
+            std::slice::from_ref(&v1),
+        );
+        delivery.sync(&wanted).await;
+        let status = delivery.status().await;
+        assert_eq!(
+            status.problems.first().map(|p| (p.kind, p.code)),
+            Some((CatalogueItemKind::World, expected)),
+            "{status:?}"
+        );
+        assert_eq!(catalog.world("acme").expect("kept").meta.id, "acme");
+    }
 }

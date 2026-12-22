@@ -110,6 +110,16 @@ pub struct ReleaseEntry {
     pub signature: Option<ObjectRef>,
 }
 
+/// The world id of a `world:<id>/…` persona content root.
+#[must_use]
+pub fn world_of(source: &str) -> Option<&str> {
+    source
+        .strip_prefix("world:")?
+        .split_once('/')
+        .map(|(id, _)| id)
+        .filter(|id| !id.is_empty())
+}
+
 /// A frozen world file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -409,6 +419,14 @@ mod tests {
                 signature: None,
             }],
             ..NodeCatalogue::empty(3, Timestamp::now(env))
+        }
+    }
+
+    #[test]
+    fn a_content_root_names_its_world() {
+        assert_eq!(world_of("world:acme/file_trees/all"), Some("acme"));
+        for other in ["world:acme", "world:/x", "file:acme/x", ""] {
+            assert_eq!(world_of(other), None, "{other}");
         }
     }
 

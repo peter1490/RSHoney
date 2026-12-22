@@ -24,7 +24,9 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
+use rsh_api::backend::StoreBackend;
 use rsh_api::modules::fleet::model::{LocalSigner, Signer};
+use rsh_api::modules::world::ports::WorldPolicy;
 
 use super::common::{self, Harness, Resp, relaxed};
 
@@ -97,6 +99,11 @@ async fn created(h: &Harness, path: &str, token: &str, body: Value) -> Resp {
 
 /// Persona, registered version, sensor, farm node and their tokens; no bundle, no decoy.
 async fn setup() -> Fx {
+    setup_with(false).await
+}
+
+/// [`setup`]; with `worlds`, on the state store with the world builder.
+async fn setup_with(worlds: bool) -> Fx {
     let signer = Arc::new(LocalSigner::generate(&TestEnv::new(common::START, 99)));
     let mut trusted = TrustedKeys::new();
     trusted.insert(signer.key_id(), signer.verifying_key());
@@ -104,7 +111,22 @@ async fn setup() -> Fx {
         signer.key_id(),
         hex::encode(signer.verifying_key().to_bytes()),
     );
-    let h = Harness::build(relaxed(), move |b| b.with_port::<dyn Signer>(signer)).await;
+    let h = if worlds {
+        let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 5));
+        let backend = Arc::new(StoreBackend::memory(env));
+        Harness::build_on(backend.clone(), relaxed(), move |b| {
+            backend
+                .install_world_engine(
+                    b.with_port::<dyn Signer>(signer),
+                    rsh_world::Catalog::default(),
+                    WorldPolicy::default(),
+                )
+                .expect("world engine")
+        })
+        .await
+    } else {
+        Harness::build(relaxed(), move |b| b.with_port::<dyn Signer>(signer)).await
+    };
     let dee = h.token("dee", &["deception"]);
     let files = nginx_files();
     let r = created(&h, "/api/v1/personas", &dee, persona_body(PASSWORD)).await;
@@ -740,4 +762,62 @@ async fn a_farm_node_pulls_and_serves_what_the_console_wrote() {
     let addr = node.bound(&endpoint).expect("served");
     assert!(ask(addr).await.starts_with("HTTP/1.1 200 OK\r\n"));
     node.shutdown().await;
+}
+
+/// A world written and generated through the API, used by a persona through a content root,
+/// is in the node catalogue, and its bytes are the ones the digest names.
+#[tokio::test]
+async fn a_generated_world_a_persona_uses_reaches_the_nodes() {
+    let fx = setup_with(true).await;
+    let definition = json!({
+        "slug": "northwind", "organisation_name": "Northwind Trading Ltd", "sector": "retail",
+        "country": "gb", "seed": 42, "people": 30, "sites": 1,
+        "reference_time": "2025-12-01T09:00:00Z"
+    });
+    let r = created(&fx.h, "/api/v1/worlds", &fx.dee, definition).await;
+    let world = format!("/api/v1/worlds/{}", r.json["id"].as_str().expect("id"));
+    let r =
+        fx.h.post(&format!("{world}/content"), &fx.dee, json!({}))
+            .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let mut generated = None;
+    for _ in 0..600 {
+        let r = fx.h.get(&world, &fx.dee).await;
+        generated = r.json["status"]["generated"]["frozen_sha256"]
+            .as_str()
+            .map(str::to_owned);
+        if generated.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let generated = generated.expect("generated content");
+
+    let path = format!("/api/v1/personas/{}", fx.persona);
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let mut next = persona_body(PASSWORD);
+    next["id"] = json!(fx.persona);
+    next["content_roots"] = json!([{"name": "share", "source": "world:northwind/file_trees/all"}]);
+    let r =
+        fx.h.call_with(
+            Method::PUT,
+            &path,
+            Some(&fx.dee),
+            Some(next),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    deploy(&fx).await;
+
+    let published = catalogue(&fx).await;
+    let [entry] = published.worlds.as_slice() else {
+        panic!("{published:?}");
+    };
+    assert_eq!(entry.id, "northwind");
+    assert_eq!(entry.sha256.to_hex(), generated);
+    let r = object(&fx, &fx.node, &entry.sha256).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(Sha256Digest::of(&r.bytes), entry.sha256);
+    assert_eq!(r.bytes.len() as u64, entry.size);
 }

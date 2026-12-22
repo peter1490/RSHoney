@@ -528,6 +528,12 @@ impl Catalog {
         Ok(bundle)
     }
 
+    /// The generated world `id` as the control plane delivers it (a `world:<id>/…` content
+    /// root of a delivered persona), for the service engines to take content from.
+    pub fn world(&self, id: &str) -> Option<Arc<rsh_world::World>> {
+        self.delivered.read().world(id)
+    }
+
     fn load_options(&self) -> LoadOptions {
         LoadOptions {
             require_manifest: true,

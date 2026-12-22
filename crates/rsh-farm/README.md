@@ -142,7 +142,8 @@ token_file, poll_interval_ms, timeout_ms, max_document_bytes, trusted_keys `key_
 (personas, bundles `name@version → path | {path, sha256}`, bundle_keys,
 require_bundle_signature, tls_personas, certificates, h2_personas, h2_by_profile,
 ntlm_personas, ntlm_by_profile, descriptors, plus `*_dir` variants, `delivery` {enabled true,
-max_file_bytes 16 MiB, max_release_bytes 64 MiB, max_files 2000, max_store_bytes 512 MiB}),
+max_file_bytes 16 MiB, max_release_bytes 64 MiB, max_files 2000, max_world_bytes 64 MiB,
+max_store_bytes 512 MiB}),
 `frontend` (kind
 `socket`/`tunnel`, bind_map, ephemeral_ports, accept_queue, datagram_queue 1024,
 max_datagram_bytes, `data_listeners` (see `SERVICES.md`), `tunnel` (below)),
@@ -305,7 +306,8 @@ With `desired_state.url`, `node.state_dir` and `catalog.delivery.enabled` (the d
 node also pulls the signed node catalogue from the routes beside the desired state
 (`…/catalogue`, `…/objects/{sha256}`, `…/report`), at each poll. The wire format and the
 refusal rules are in `rsh-core`'s README ("Node catalogue"). The node takes only what the
-decoys it serves refer to: their personas and profile releases.
+decoys it serves refer to: their personas, profile releases and the generated worlds those
+personas take content from (`Catalog::world`).
 
 Which wins:
 
@@ -538,7 +540,8 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
-- Delivery: generated worlds are not delivered yet. A node without `node.state_dir` neither
+- Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
+  content from it yet. A world generated again reaches the nodes with the next publication. A node without `node.state_dir` neither
   pulls the node catalogue nor reports. The HTTPS routes are exercised end to end by
   `rsh-api`'s tests, not against a deployed control plane.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with

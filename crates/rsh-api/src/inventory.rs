@@ -155,6 +155,12 @@ pub const HANDOFFS: &[Handoff] = &[
         "rsh-workers/src/sinks/store/derived.rs",
         "PLACEMENT_INDEX",
     ),
+    read(
+        "generated_world",
+        "generated worlds for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "Repository<GeneratedWorld>",
+    ),
     // Not taken up yet.
     unread("alert_rule", "rules for the alert engine"),
     unread("suppression", "suppressions for the alert engine"),
@@ -182,7 +188,6 @@ pub const HANDOFFS: &[Handoff] = &[
         "gate_override",
         "fidelity gate overrides for the release pipeline",
     ),
-    unread("generated_world", "world content for the nodes"),
     unread("table:ApiKey", "API keys, typed"),
     unread("table:Approval", "approvals, typed"),
     unread("table:NamedGrant", "grants, typed"),
