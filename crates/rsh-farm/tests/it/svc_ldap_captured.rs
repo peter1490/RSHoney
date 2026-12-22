@@ -8,7 +8,7 @@
 //! one at a time. Frames, partial bytes and how each read ends must equal what the engine gives
 //! in process with the same documents, scenario by scenario, so that the farm adds nothing and
 //! loses nothing; timings are not compared. Where the engine matches the reference, the farm
-//! therefore does too. The engine's own differences from the reference are its own matter.
+//! therefore does too. The scenarios it does not are named in [`UNLIKE_OPENLDAP`].
 #![cfg(feature = "svc-directory")]
 
 #[path = "../../../rsh-proto-ldap/tests/parity/engine.rs"]
@@ -34,6 +34,42 @@ const LDAP: u16 = 389;
 const LDAPS: u16 = 636;
 /// The server name the reference's clients used.
 const SNI: &str = "ldap.northwind-trading.example";
+
+/// The scenarios the engine, and so the farm, does not answer as OpenLDAP 2.6.10 did. A
+/// scenario that differs without being here fails the test, and so does one listed here that
+/// no longer differs.
+const UNLIKE_OPENLDAP: &[&str] = &[
+    // Entries come in another order.
+    "attrs-userpassword-other-user",
+    "deref-always",
+    "manage-dsa-it",
+    "order-children-people",
+    "order-one-root-filter-ou",
+    "order-sizelimit-one-root",
+    "order-sizelimit-sub-people",
+    "order-sub-people-not",
+    "order-sub-people-uid-present",
+    "search-base-spaces",
+    "search-one-level-base",
+    "search-one-level-people",
+    "search-sub-people",
+    "sort-noncritical",
+    // A DN naming an unknown attribute type is taken as a name, not refused (34).
+    "bind-unknown-attribute-type",
+    "search-unknown-attr-type-dn",
+    // The identity of the bind is kept across a later StartTLS.
+    "starttls-after-bind",
+    // Attributes asked for with an option are returned without it.
+    "attrs-with-option",
+    // A search abandoned in the same packet is answered anyway.
+    "search-then-abandon-pipelined",
+    // Malformed requests are taken differently: closed, kept open or worded otherwise.
+    "mal-constructed-string",
+    "mal-delete-constructed",
+    "mal-extended-name-wrong-tag",
+    "mal-length-octets-5",
+    "mal-search-scope-string",
+];
 
 fn captured(name: &str) -> PathBuf {
     crate_dir()
@@ -131,7 +167,7 @@ async fn the_farm_answers_the_openldap_reference_scenarios() {
     let handler = engine::handler(&fixture, tls.clone());
     let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::SystemEnv::new());
     let mut compared = 0;
-    let mut like_reference = 0;
+    let mut unlike = Vec::new();
     let mut different = Vec::new();
     for sc in scenarios.iter().filter(|s| !s.slow) {
         let want = expected
@@ -144,7 +180,9 @@ async fn the_farm_answers_the_openldap_reference_scenarios() {
         for d in scenario::compare(&sc.id, &direct, &got) {
             different.push(format!("{}: {}", d.scenario, d.detail));
         }
-        like_reference += usize::from(scenario::compare(&sc.id, want, &got).is_empty());
+        if !scenario::compare(&sc.id, want, &got).is_empty() {
+            unlike.push(sc.id.as_str());
+        }
     }
     assert!(compared >= 250, "only {compared} scenarios compared");
     assert!(
@@ -153,10 +191,18 @@ async fn the_farm_answers_the_openldap_reference_scenarios() {
         different.len(),
         different.join("\n")
     );
-    // The floor is the engine's own parity today; it only rises.
+    let new: Vec<&&str> = unlike
+        .iter()
+        .filter(|id| !UNLIKE_OPENLDAP.contains(id))
+        .collect();
+    assert!(new.is_empty(), "now unlike OpenLDAP 2.6.10: {new:?}");
+    let stale: Vec<&&str> = UNLIKE_OPENLDAP
+        .iter()
+        .filter(|id| !unlike.contains(id))
+        .collect();
     assert!(
-        like_reference >= 232,
-        "{like_reference} of {compared} scenarios match OpenLDAP 2.6.10"
+        stale.is_empty(),
+        "like OpenLDAP again, remove from UNLIKE_OPENLDAP: {stale:?}"
     );
     assert_events_valid(&farm.event_values());
     farm.stop().await;
