@@ -340,10 +340,31 @@ async fn classic_attacks_are_captured_and_never_carried_out() {
         str_at(scripts[0], "/rshoney/command/interface"),
         Some("lua")
     );
-    // The MIGRATE password is not in the events.
-    for p in raw_payloads(&farm) {
-        assert!(!p.contains("s3cret"), "{p}");
-    }
+    // The password of the MIGRATE command is the attacker's own, for the attacker's target:
+    // the engine reports it as a credential (nothing was checked, hence refused), once, and it
+    // is in no other event (the command's arguments are redacted).
+    let holding: Vec<String> = raw_payloads(&farm)
+        .into_iter()
+        .filter(|p| p.contains("s3cret"))
+        .collect();
+    assert_eq!(holding.len(), 1, "{holding:?}");
+    let event: serde_json::Value =
+        serde_json::from_str(&holding[0]).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        str_at(&event, "/event/dataset"),
+        Some("rshoney.credential"),
+        "{event}"
+    );
+    assert_eq!(
+        str_at(&event, "/rshoney/credential/via"),
+        Some("MIGRATE"),
+        "{event}"
+    );
+    assert_eq!(
+        str_at(&event, "/rshoney/credential/result"),
+        Some("rejected"),
+        "{event}"
+    );
     farm.stop().await;
 }
 

@@ -1120,6 +1120,56 @@ async fn rdp_nla_attempts_are_judged_by_the_honey_accounts() {
     farm.stop().await;
 }
 
+/// A production node runs on tokio's default 2 MiB worker stacks, and a stack overflow
+/// aborts it. Events are large, so one service function that holds them by value can need
+/// megabytes (the SMB telemetry once did): sessions here must fit in a small part of a stack.
+#[test]
+fn sessions_fit_in_a_small_part_of_a_worker_stack() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(768 * 1024)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    runtime.block_on(async {
+        let (user, domain, pass) = SVC_BACKUP;
+        let mut farm = smb_farm().await;
+        let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+        c.negotiate_21().await;
+        assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        let r = c
+            .create(
+                "Scans\\note.txt",
+                RW_ACCESS,
+                FILE_CREATE,
+                NON_DIRECTORY_FILE,
+            )
+            .await;
+        assert_eq!(r.status(), status::SUCCESS);
+        let fid = r.file_id();
+        assert_eq!(c.write(fid, 0, b"text").await.status(), status::SUCCESS);
+        c.close(fid).await;
+        drop(c);
+        let v = farm.wait_summaries(1).await;
+        assert_eq!(of_dataset(&v, "rshoney.file").len(), 1, "{v:?}");
+        farm.stop().await;
+
+        let mut farm = rdp_farm("illustrative-rdp-service-refuse.yaml").await;
+        let mut c = RdpClient::tcp(farm.addr(DECOY_IP, RDP)).await;
+        assert_eq!(
+            c.connect(None, proto::HYBRID).await,
+            Negotiated::Selected(proto::HYBRID)
+        );
+        let mut c = c.starttls().await;
+        c.nla(user, domain, pass).await;
+        assert!(c.closed_within(Duration::from_secs(20)).await);
+        let v = farm.wait_summaries(1).await;
+        assert!(!of_dataset(&v, "rshoney.credential").is_empty(), "{v:?}");
+        farm.stop().await;
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // RDP hand-over to a twin
 // ---------------------------------------------------------------------------------------------

@@ -846,12 +846,29 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
                 .await;
             assert!(!l.ok, "{l:?}");
             let v = farm.wait_summaries(4).await;
+            // The password written in ALTER USER is a credential of its own (nothing was
+            // checked, hence refused), once, and the engine cuts the literal out of the
+            // statement itself, with its own marker.
+            let written: Vec<&Value> = of_dataset(&v, "rshoney.credential")
+                .into_iter()
+                .filter(|e| str_at(e, "/rshoney/credential/mechanism") == "mysql_statement")
+                .collect();
+            assert_eq!(written.len(), 1, "{v:?}");
+            assert_eq!(str_at(written[0], "/user/name"), APPUSER.0, "{v:?}");
+            assert_eq!(
+                str_at(written[0], "/rshoney/credential/secret/state"),
+                "redacted"
+            );
+            assert_eq!(
+                str_at(written[0], "/rshoney/credential/password_path"),
+                "statement"
+            );
             assert!(
                 commands(&v, "ALTER USER").first().is_some_and(|e| str_at(
                     e,
                     "/process/command_line"
                 )
-                .contains("[redacted]")),
+                .contains("'<redacted>'")),
                 "{v:?}"
             );
             let p = raw_payloads(&farm);

@@ -44,13 +44,13 @@ impl Budget {
     }
 
     /// Publishes `event` while the budget lasts.
-    pub async fn emit(&mut self, ctx: &SessionCtx, event: Event) {
+    pub async fn emit(&mut self, ctx: &SessionCtx, event: Box<Event>) {
         if self.left == 0 {
             ctx.emitter.event_dropped(self.queue);
             return;
         }
         self.left = self.left.saturating_sub(1);
-        ctx.emitter.emit(event).await;
+        crate::shared::boxed::emit(&ctx.emitter, event).await;
     }
 }
 

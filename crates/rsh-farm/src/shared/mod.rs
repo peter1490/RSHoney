@@ -3,6 +3,7 @@
 //! handshake capture ([`tls`]).
 
 pub mod auth;
+pub mod boxed;
 pub mod credentials;
 pub mod datagram;
 pub mod dbcommon;

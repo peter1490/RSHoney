@@ -65,6 +65,9 @@ time come from the persona's `limits` and `timeouts`; keys and bytes per actor f
   attempt. Each attempt is a `rshoney.credential` event; a secret that proves any persona
   account's password is replaced by `redacted` (`secret_redacted: account_password`), the
   check going through `HoneyAuth::decide` (the service never reads a password).
+  Any other password on a command line (`MIGRATE … AUTH`, `CONFIG SET requirepass`,
+  `ACL SETUSER`, an `AUTH` that was not carried out) is reported by the engine as a credential
+  too: refused (nothing was checked), `via` naming where it was. It is in that event only.
 * **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments
   with secrets redacted (AUTH, HELLO AUTH, MIGRATE AUTH/AUTH2, CONFIG SET requirepass /
   masterauth, ACL `>password`, and any argument equal to an account password), outcome and

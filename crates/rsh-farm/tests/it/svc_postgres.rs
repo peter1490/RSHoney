@@ -799,13 +799,26 @@ fn account_passwords_never_reach_an_event_or_a_log_line() {
             assert!(!l.ok);
             let v = farm.wait_summaries(6).await;
             assert_eq!(pg_credentials(&v, "accepted").len(), 3, "{v:?}");
-            assert_eq!(pg_credentials(&v, "rejected").len(), 3, "{v:?}");
+            // Three refused logins, and the password written in ALTER ROLE: the engine reports
+            // it as a credential of its own (nothing was checked, hence refused), once.
+            assert_eq!(pg_credentials(&v, "rejected").len(), 4, "{v:?}");
+            let written: Vec<&Value> = of_dataset(&v, "rshoney.credential")
+                .into_iter()
+                .filter(|e| str_at(e, "/rshoney/credential/mechanism") == "postgres_statement")
+                .collect();
+            assert_eq!(written.len(), 1, "{v:?}");
+            assert_eq!(str_at(written[0], "/user/name"), DBADMIN.0, "{v:?}");
+            assert_eq!(
+                str_at(written[0], "/rshoney/credential/secret/state"),
+                "redacted"
+            );
+            // The engine cuts the literal out of the statement itself, with its own marker.
             assert!(
                 commands(&v, "ALTER ROLE").first().is_some_and(|e| str_at(
                     e,
                     "/process/command_line"
                 )
-                .contains("[redacted]")),
+                .contains("'<redacted>'")),
                 "{v:?}"
             );
             let p = raw_payloads(&farm);

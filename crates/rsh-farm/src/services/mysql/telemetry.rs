@@ -40,10 +40,13 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::text::bounded_json;
 
 /// `system` of the database events and service of the credential events (the engine's
 /// [`rsh_proto_mysql::SERVICE`]: persona accounts list it).
 pub const SYSTEM: &str = rsh_proto_mysql::SERVICE;
+/// Longest JSON of how a password arrived, in an event.
+const MAX_PATH_JSON: usize = 256;
 
 /// Stored uploads waiting for the engine event that reports them, by upload index.
 #[derive(Debug, Default)]
@@ -346,7 +349,7 @@ impl Translator {
                     extra.insert("verified".into(), json!(v));
                 }
                 if let Some(p) = path {
-                    extra.insert("password_path".into(), json!(json_text(&p)));
+                    extra.insert("password_path".into(), bounded_json(&p, MAX_PATH_JSON));
                 }
                 let ev = self
                     .guard

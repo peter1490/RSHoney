@@ -137,6 +137,12 @@ Build-time warnings:
 | upload, captured statement | `rshoney.file` (via `postgresql`, object stored) |
 | anomaly, timeout, event dropped | `rshoney.anomaly` |
 
+**Passwords written in statements** (`… PASSWORD '…'`, connection strings, bound parameters)
+are found by the engine, whoever's they are. It cuts them out of the statement
+(`'<redacted>'`) and reports each as a credential of its own: mechanism
+`postgres_statement`, refused (nothing was checked). An account's password is redacted in that
+event too.
+
 **Account passwords.** `SecretGuard` replaces any account's password with `[redacted]`
 wherever it would be published. That covers a clear-text credential secret, a role, database
 or application name, string literals in statements and in upload statements, and bound or

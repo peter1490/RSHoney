@@ -158,6 +158,11 @@ wherever it would be published:
 The check asks `HoneyAuth::decide` for each account; the service never reads a password. With
 the scramble plugins the password never reaches the service at all.
 
+**Passwords written in statements** (`IDENTIFIED BY`, `SET PASSWORD`, `…_PASSWORD=`) are found
+by the engine, whoever's they are. It cuts them out of the statement (`'<redacted>'`) and
+reports each as a credential of its own: mechanism `mysql_statement`, refused (nothing was
+checked), `password_path: statement`. An account's password is redacted in that event too.
+
 ## Verified and assumed
 
 - **Verified against the test client** (`tests/it/svc_mysql_support`), which builds the wire
