@@ -178,7 +178,7 @@ captured from a reference system`). Documentation address ranges only, `.example
 - SIEM hunt queries (KQL, Lucene) assume ECS field names in the organisation's SIEM (the API's
   text for one session, artifact or directory match is shown as it comes).
 - Written without tests (code-only change, 2026-12-17): the session custody card and Lab replay
-  tab, the API hunt dialogs, the share-partner list, queued clustering requests on the actor
+  tab, the API hunt dialogs, queued clustering requests on the actor
   page, route rate limits and digests, window calendars and severity caps, structured revealed
   secrets, candidate `session_ids`. Their mock handlers (sessions: custody, lab evidence, hunt)
   are illustrative.
