@@ -31,7 +31,7 @@ use crate::events::schema::{
 use crate::events::sql::{self, Builder, Sql, ident};
 use crate::events::{
     DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, PreparedEvent,
-    require_whole_days,
+    RetentionDrift, require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::http::{bounded_text, transport_error};
@@ -321,41 +321,22 @@ impl ClickHouseEventStore {
         .map_err(|e| schema_error(&st.label, e))
     }
 
-    async fn apply_ttl(&self, policy: &RetentionPolicy, delete_events: bool) -> StoreResult<()> {
-        policy.validate().map_err(StoreError::invalid)?;
-        let mut o = self.schema_options();
-        o.retention = policy.clone();
-        match schema::events_ttl_statement(&o, delete_events) {
-            Some(st) => self.alter_ttl(&st).await?,
-            None => {
-                if self.has_table_ttl(&o.table).await? {
-                    self.alter_ttl(&schema::DdlStatement {
-                        label: "events.ttl".into(),
-                        sql: format!("ALTER TABLE {} REMOVE TTL", ident(&o.table)),
-                    })
-                    .await?;
-                }
-            }
-        }
-        let rollups = schema::rollup_ttl_statements(&o);
-        self.run_ttl(&o, rollups).await
-    }
-
-    async fn ttl_drift(
+    /// The TTL rules each table holds under `o`: the events table, then the roll-ups.
+    fn expected_ttls(
         &self,
-        policy: &RetentionPolicy,
+        o: &EventsSchemaOptions,
         delete_events: bool,
-    ) -> StoreResult<Vec<String>> {
-        let table = self.table().to_owned();
+    ) -> Vec<(String, Vec<schema::TtlRule>)> {
+        let table = o.table.clone();
         let mut expected = vec![(
             table.clone(),
-            schema::events_ttl_rules(policy, delete_events),
+            schema::events_ttl_rules(&o.retention, delete_events),
         )];
         for r in Rollup::ALL {
             let spec = r.spec();
             let rules = spec
                 .retention
-                .days(policy)
+                .days(&o.retention)
                 .map(|days| {
                     vec![schema::TtlRule {
                         days,
@@ -366,27 +347,164 @@ impl ClickHouseEventStore {
                 .unwrap_or_default();
             expected.push((spec.table(&table), rules));
         }
+        expected
+    }
+
+    /// The rules of each of `tables` as the server gives them back; a table that is missing or
+    /// whose rules cannot be read says why.
+    async fn table_ttls(
+        &self,
+        tables: &[(String, Vec<schema::TtlRule>)],
+    ) -> StoreResult<Vec<Result<Vec<schema::TtlRule>, String>>> {
         let mut b = Builder::new();
-        let names: Vec<String> = expected.iter().map(|(t, _)| b.string(t)).collect();
+        let names: Vec<String> = tables.iter().map(|(t, _)| b.string(t)).collect();
         let sql = b.finish(format!(
             "SELECT `name`, `create_table_query` FROM system.tables \
              WHERE `database` = currentDatabase() AND `name` IN ({})",
             names.join(", ")
         ));
         let rows = self
-            .select(&sql, &self.cfg.limits, expected.len(), "table_ttl")
+            .select(&sql, &self.cfg.limits, tables.len(), "table_ttl")
             .await?;
-        let mut out = Vec::new();
-        for (name, rules) in expected {
-            let found = rows
-                .iter()
-                .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
-                .and_then(|r| r.get(1))
-                .and_then(Json::as_str);
-            match found.map(schema::parse_table_ttl) {
-                None => out.push(format!("{name}: the table is missing")),
-                Some(Err(e)) => out.push(format!("{name}: {e}")),
-                Some(Ok(found)) => out.extend(schema::ttl_differences(&name, &rules, &found)),
+        Ok(tables
+            .iter()
+            .map(|(name, _)| {
+                rows.iter()
+                    .find(|r| r.first().and_then(Json::as_str) == Some(name.as_str()))
+                    .and_then(|r| r.get(1))
+                    .and_then(Json::as_str)
+                    .ok_or_else(|| "the table is missing".to_owned())
+                    .and_then(schema::parse_table_ttl)
+            })
+            .collect())
+    }
+
+    /// Whether rows already stored in `table` are dated by other rules than `rules`: the server
+    /// acts on what each part records, which `MODIFY TTL` alone does not rewrite.
+    async fn parts_are_stale(&self, table: &str, rules: &[schema::TtlRule]) -> StoreResult<bool> {
+        let mut b = Builder::new();
+        let name = b.string(table);
+        let sql = b.finish(format!(
+            "SELECT count() FROM system.parts WHERE `database` = currentDatabase() \
+             AND `table` = {name} AND `active` AND `rows` > 0 AND ({})",
+            schema::stale_part_condition(rules)
+        ));
+        let rows = self.select(&sql, &self.cfg.limits, 1, "part_ttl").await?;
+        Ok(first_count(&rows) > 0)
+    }
+
+    /// The unfinished `MATERIALIZE TTL` mutations of `table`: how many, and why one fails.
+    async fn ttl_mutations(&self, table: &str) -> StoreResult<(u64, Option<String>)> {
+        let mut b = Builder::new();
+        let name = b.string(table);
+        let sql = b.finish(format!(
+            "SELECT count(), anyIf(`latest_fail_reason`, `latest_fail_reason` != '') \
+             FROM system.mutations WHERE `database` = currentDatabase() AND `table` = {name} \
+             AND NOT `is_done` AND `command` LIKE '%MATERIALIZE TTL%'"
+        ));
+        let rows = self
+            .select(&sql, &self.cfg.limits, 1, "ttl_mutations")
+            .await?;
+        let reason = rows
+            .first()
+            .and_then(|r| r.get(1))
+            .and_then(Json::as_str)
+            .filter(|r| !r.is_empty())
+            .map(|r| r.chars().take(200).collect());
+        Ok((first_count(&rows), reason))
+    }
+
+    /// Dates the stored rows of `table` by its present rules, in the background. Only what each
+    /// part records is rewritten; rows then expire in the ordinary merges.
+    async fn materialize_ttl(&self, table: &str) -> StoreResult<()> {
+        for sql in [
+            format!(
+                "ALTER TABLE {} MODIFY SETTING materialize_ttl_recalculate_only = 1",
+                ident(table)
+            ),
+            format!("ALTER TABLE {} MATERIALIZE TTL", ident(table)),
+        ] {
+            self.alter_ttl(&schema::DdlStatement {
+                label: format!("{table}.materialize_ttl"),
+                sql,
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn apply_ttl(&self, policy: &RetentionPolicy, delete_events: bool) -> StoreResult<()> {
+        policy.validate().map_err(StoreError::invalid)?;
+        let mut o = self.schema_options();
+        o.retention = policy.clone();
+        let expected = self.expected_ttls(&o, delete_events);
+        let found = self.table_ttls(&expected).await?;
+        let rollups = schema::rollup_ttl_statements(&o);
+        for (i, ((table, rules), found)) in expected.iter().zip(found).enumerate() {
+            let held = found.map_err(|e| StoreError::invalid(format!("{table}: {e}")))?;
+            let changed = !schema::ttl_differences(table, rules, &held).is_empty();
+            if changed {
+                let statement = if rules.is_empty() {
+                    Some(schema::DdlStatement {
+                        label: format!("{table}.ttl"),
+                        sql: format!("ALTER TABLE {} REMOVE TTL", ident(table)),
+                    })
+                } else if i == 0 {
+                    schema::events_ttl_statement(&o, delete_events)
+                } else {
+                    // The roll-up statements follow the events table in the same order.
+                    rollups.get(i.saturating_sub(1)).cloned()
+                };
+                if let Some(st) = statement {
+                    self.alter_ttl(&st).await?;
+                }
+            }
+            if rules.is_empty() {
+                continue;
+            }
+            // Also when nothing changed: an earlier application may have stopped half way.
+            if changed
+                || (self.ttl_mutations(table).await?.0 == 0
+                    && self.parts_are_stale(table, rules).await?)
+            {
+                self.materialize_ttl(table).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn ttl_drift(
+        &self,
+        policy: &RetentionPolicy,
+        delete_events: bool,
+    ) -> StoreResult<RetentionDrift> {
+        let mut o = self.schema_options();
+        o.retention = policy.clone();
+        let expected = self.expected_ttls(&o, delete_events);
+        let found = self.table_ttls(&expected).await?;
+        let mut out = RetentionDrift::default();
+        for ((name, rules), found) in expected.iter().zip(found) {
+            let differences = match found {
+                Ok(held) => schema::ttl_differences(name, rules, &held),
+                Err(e) => vec![format!("{name}: {e}")],
+            };
+            if !differences.is_empty() || rules.is_empty() {
+                out.rules.extend(differences);
+                continue;
+            }
+            let (running, failure) = self.ttl_mutations(name).await?;
+            if let Some(reason) = failure {
+                out.rules.push(format!(
+                    "{name}: applying the periods to the stored rows fails: {reason}"
+                ));
+            } else if running > 0 {
+                out.pending.push(format!(
+                    "{name}: the periods are still being applied to the stored rows"
+                ));
+            } else if self.parts_are_stale(name, rules).await? {
+                out.pending.push(format!(
+                    "{name}: rows already stored do not carry these periods"
+                ));
             }
         }
         Ok(out)
@@ -484,6 +602,14 @@ impl ClickHouseEventStore {
     fn final_(&self) -> bool {
         self.cfg.dedup_on_read
     }
+}
+
+/// The number a one-row count query answers.
+fn first_count(rows: &[Vec<Json>]) -> u64 {
+    rows.first()
+        .and_then(|r| r.first())
+        .and_then(json_u64)
+        .unwrap_or(0)
 }
 
 /// Maps a ClickHouse exception code to an error class.
@@ -727,7 +853,7 @@ impl EventStore for ClickHouseEventStore {
         &'a self,
         policy: &'a RetentionPolicy,
         delete_events: bool,
-    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+    ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
         Box::pin(self.ttl_drift(policy, delete_events))
     }
 

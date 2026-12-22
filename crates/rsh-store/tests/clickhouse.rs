@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use rsh_base::{Env, TestEnv};
 use rsh_core::Timestamp;
-use rsh_core::event::{Event, FlatValue};
+use rsh_core::event::{Dataset, Event, FlatValue};
 use rsh_store::config::{ClickHouseConfig, QueryLimits};
 use rsh_store::events::schema::{EventsSchemaOptions, events_ddl};
 use rsh_store::events::{
@@ -493,6 +493,7 @@ async fn clickhouse_backend() {
     step!("schema_and_health", schema_and_health(port));
     step!("retention_changes", retention_changes(&container));
     step!("retention_read_back", retention_read_back(&container));
+    step!("retention_lengthened", retention_lengthened(&container));
     step!("client_syn_columns", client_syn_columns(&container));
     step!("round_trip_every_dataset", round_trip(port));
     step!("idempotent_reinsert_and_rollups", idempotent(port));
@@ -787,7 +788,7 @@ async fn retention_read_back(c: &Container) -> R<()> {
         .retention_drift(&policy, true)
         .await
         .map_err(err("drift before"))?;
-    if drift.is_empty() {
+    if drift.rules.is_empty() {
         return Err("the default rules read as the new ones".into());
     }
     for delete_events in [true, false, true] {
@@ -797,13 +798,9 @@ async fn retention_read_back(c: &Container) -> R<()> {
                 .await
                 .map_err(|e| format!("apply {delete_events}, round {round}: {e}"))?;
         }
-        let drift = store
-            .retention_drift(&policy, delete_events)
+        settled(&store, &policy, delete_events)
             .await
-            .map_err(err("drift"))?;
-        if !drift.is_empty() {
-            return Err(format!("drift after applying {delete_events}: {drift:?}"));
-        }
+            .map_err(|e| format!("drift after applying {delete_events}: {e}"))?;
         // The table's own clause (column comments hold the word TTL too, so only what
         // follows the sorting key is looked at).
         let clause = client(
@@ -839,8 +836,174 @@ async fn retention_read_back(c: &Container) -> R<()> {
         .retention_drift(&policy, true)
         .await
         .map_err(err("drift tampered"))?;
-    if !drift.iter().any(|d| d.contains("after 7 days")) {
+    if !drift.rules.iter().any(|d| d.contains("after 7 days")) {
         return Err(format!("{drift:?}"));
+    }
+    Ok(())
+}
+
+/// The days the parts of `table` are dated by: recorded expiry of the newest row, less its time.
+fn part_days(c: &Container, table: &str) -> R<BTreeSet<String>> {
+    let out = client(
+        c,
+        &format!(
+            "SELECT DISTINCT toString(round((toUnixTimestamp(delete_ttl_info_max) \
+             - toUnixTimestamp(greatest(max_time, toDateTime(max_date)))) / 86400)) \
+             FROM system.parts WHERE database = 'rsh' AND table = '{table}' AND active \
+             AND rows > 0"
+        ),
+    )?;
+    Ok(out.lines().map(str::to_owned).collect())
+}
+
+/// Waits for the background rewriting of what the parts record.
+async fn settled(
+    store: &ClickHouseEventStore,
+    policy: &RetentionPolicy,
+    delete_events: bool,
+) -> R<()> {
+    let mut last = Vec::new();
+    for _ in 0..150 {
+        let drift = store
+            .retention_drift(policy, delete_events)
+            .await
+            .map_err(err("drift"))?;
+        if drift.is_empty() {
+            return Ok(());
+        }
+        if !drift.rules.is_empty() {
+            return Err(format!("rules drift: {:?}", drift.rules));
+        }
+        last = drift.pending;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    Err(format!("still pending: {last:?}"))
+}
+
+/// A longer period reaches the rows already stored. The server deletes by what each part
+/// records, which changing the table's TTL does not rewrite, so drift is read from the parts
+/// as well.
+async fn retention_lengthened(c: &Container) -> R<()> {
+    let short = RetentionPolicy {
+        events_total_days: 30,
+        events_hot_days: 30,
+        credentials_days: 30,
+        aggregates_days: Some(30),
+        source_rollup_days: 30,
+        ..RetentionPolicy::default()
+    };
+    let long = RetentionPolicy {
+        events_total_days: 395,
+        events_hot_days: 90,
+        credentials_days: 90,
+        aggregates_days: Some(1825),
+        source_rollup_days: 395,
+        ..RetentionPolicy::default()
+    };
+    let store = ClickHouseEventStore::new(
+        config(c.host_port, "events_long"),
+        short.clone(),
+        Arc::new(TestEnv::default()),
+    )
+    .map_err(err("new"))?;
+    store.ensure_schema().await.map_err(err("ensure_schema"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(err("clock"))?
+        .as_secs();
+    let events: Vec<Event> = (0..20u64)
+        .map(|i| {
+            let at = now.saturating_sub(10 * 86_400 + i);
+            let dataset = if i % 4 == 0 {
+                Dataset::Credential
+            } else {
+                Dataset::Http
+            };
+            let mut e = Event::new(
+                Timestamp::from_unix_seconds(i64::try_from(at).unwrap_or(0))
+                    .unwrap_or(Timestamp::UNIX_EPOCH),
+                dataset,
+            );
+            e.event.id = Some(format!("long-{i}"));
+            e
+        })
+        .collect();
+    insert(&store, &events).await?;
+    let thirty = BTreeSet::from(["30".to_owned()]);
+    let longer = BTreeSet::from(["395".to_owned()]);
+    for table in ["events_long", "events_long_hourly"] {
+        let found = part_days(c, table)?;
+        if found != thirty {
+            return Err(format!("{table} before: {found:?}"));
+        }
+    }
+
+    store
+        .apply_retention(&long, true)
+        .await
+        .map_err(err("lengthen"))?;
+    settled(&store, &long, true).await?;
+    let found = part_days(c, "events_long")?;
+    if found != longer {
+        return Err(format!("events parts keep {found:?} days"));
+    }
+    let found = part_days(c, "events_long_hourly")?;
+    if found != BTreeSet::from(["1825".to_owned()]) {
+        return Err(format!("roll-up parts keep {found:?} days"));
+    }
+
+    // The table says the long period and the parts the short one: not enforced.
+    let clause = client(
+        c,
+        "SELECT create_table_query FROM system.tables WHERE database = 'rsh' \
+         AND name = 'events_long' FORMAT TSVRaw",
+    )?;
+    let ttl = clause
+        .split_once(" ORDER BY ")
+        .and_then(|(_, rest)| rest.split_once(" TTL "))
+        .and_then(|(_, rest)| rest.split(" SETTINGS ").next())
+        .ok_or_else(|| format!("no TTL in {clause}"))?
+        .to_owned();
+    client(
+        c,
+        "ALTER TABLE rsh.events_long MODIFY TTL toDateTime(timestamp) + INTERVAL 30 DAY \
+         SETTINGS mutations_sync = 1",
+    )?;
+    client(
+        c,
+        &format!(
+            "ALTER TABLE rsh.events_long MODIFY TTL {ttl} \
+             SETTINGS materialize_ttl_after_modify = 0"
+        ),
+    )?;
+    let drift = store
+        .retention_drift(&long, true)
+        .await
+        .map_err(err("drift stale"))?;
+    if !drift.rules.is_empty() || drift.pending.is_empty() {
+        return Err(format!("stale parts not told: {drift:?}"));
+    }
+    store
+        .apply_retention(&long, true)
+        .await
+        .map_err(err("repair"))?;
+    settled(&store, &long, true).await?;
+    let found = part_days(c, "events_long")?;
+    if found != longer {
+        return Err(format!("after repair: {found:?} days"));
+    }
+
+    // Under a hold the delete rules go; lifted, they come back and date the rows again.
+    for delete_events in [false, true] {
+        store
+            .apply_retention(&long, delete_events)
+            .await
+            .map_err(err("hold"))?;
+        settled(&store, &long, delete_events).await?;
+    }
+    let rows = client(c, "SELECT count() FROM rsh.events_long FINAL")?;
+    if rows != "20" {
+        return Err(format!("{rows} rows left of 20"));
     }
     Ok(())
 }

@@ -28,7 +28,8 @@ use crate::events::rollup::{
     validate_rollup,
 };
 use crate::events::{
-    DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, require_whole_days,
+    DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, RetentionDrift,
+    require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::observer::Backend;
@@ -557,12 +558,16 @@ impl EventStore for MemoryEventStore {
         &'a self,
         policy: &'a RetentionPolicy,
         delete_events: bool,
-    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+    ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
         Box::pin(async move {
-            Ok(match &*self.retention.read() {
+            let rules = match &*self.retention.read() {
                 Some((p, d)) if p == policy && *d == delete_events => Vec::new(),
                 Some(_) => vec!["events: the store holds other retention rules".to_owned()],
                 None => vec!["events: no retention rules were applied".to_owned()],
+            };
+            Ok(RetentionDrift {
+                rules,
+                pending: Vec::new(),
             })
         })
     }

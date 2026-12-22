@@ -406,6 +406,46 @@ pub fn parse_table_ttl(create_query: &str) -> Result<Vec<TtlRule>, String> {
         .collect()
 }
 
+/// The condition on `system.parts` under which a part is not dated by `rules`, which is not
+/// empty. A part records the expiry of its newest row under the unconditional delete rule, and
+/// the expressions of the conditional and tier rules it was dated by.
+pub(crate) fn stale_part_condition(rules: &[TtlRule]) -> String {
+    // The newest row: `max_time` for a `DateTime` key, `max_date` for a `Date` one.
+    let newest = "greatest(`max_time`, toDateTime(`max_date`))";
+    let unconditional = rules
+        .iter()
+        .find(|r| r.action == TtlAction::Delete && r.only.is_none());
+    let main = match unconditional {
+        // An hour of daylight saving between the two computations is no difference.
+        Some(rule) => format!(
+            "abs(toInt64(toUnixTimestamp(`delete_ttl_info_max`)) \
+             - toInt64(toUnixTimestamp({newest} + INTERVAL {} DAY))) > 7200",
+            rule.days
+        ),
+        None => "toUnixTimestamp(`delete_ttl_info_max`) != 0".to_owned(),
+    };
+    let expected = |of: fn(&TtlRule) -> bool| {
+        let mut days: Vec<u32> = rules.iter().filter(|r| of(r)).map(|r| r.days).collect();
+        days.sort_unstable();
+        days.dedup();
+        let list: Vec<String> = days.iter().map(u32::to_string).collect();
+        format!("CAST([{}], 'Array(UInt32)')", list.join(", "))
+    };
+    let recorded = |column: &str| {
+        format!(
+            "arraySort(arrayDistinct(arrayMap(e -> toUInt32OrZero(\
+             extract(e, 'toIntervalDay\\\\(([0-9]+)\\\\)')), `{column}`)))"
+        )
+    };
+    format!(
+        "{main} OR {} != {} OR {} != {}",
+        recorded("rows_where_ttl_info.expression"),
+        expected(|r| r.action == TtlAction::Delete && r.only.is_some()),
+        recorded("move_ttl_info.expression"),
+        expected(|r| matches!(r.action, TtlAction::Move(_))),
+    )
+}
+
 /// How `found` differs from `expected`, as sentences about `table`.
 pub(crate) fn ttl_differences(table: &str, expected: &[TtlRule], found: &[TtlRule]) -> Vec<String> {
     let mut out = Vec::new();

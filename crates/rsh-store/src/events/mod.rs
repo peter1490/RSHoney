@@ -223,6 +223,29 @@ impl EventBatch {
     }
 }
 
+/// How a store differs from a retention policy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RetentionDrift {
+    /// Rules the store does not hold, holds and should not, or fails to apply.
+    pub rules: Vec<String>,
+    /// The rules are in place, but rows already stored do not carry them: until they do, the
+    /// store can act on them at the old date.
+    pub pending: Vec<String>,
+}
+
+impl RetentionDrift {
+    /// Whether the store does exactly what the policy says.
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.pending.is_empty()
+    }
+
+    /// Both lists, the rules first.
+    pub fn into_all(mut self) -> Vec<String> {
+        self.rules.append(&mut self.pending);
+        self.rules
+    }
+}
+
 /// What an insert did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InsertReport {
@@ -325,13 +348,14 @@ pub trait EventStore: Send + Sync + 'static {
     }
 
     /// Reads the rules back and says how they differ from what
-    /// [`apply_retention`](Self::apply_retention) with the same arguments would set; empty
-    /// when the store holds exactly that. A store with no retention of its own refuses.
+    /// [`apply_retention`](Self::apply_retention) with the same arguments would set, the rows
+    /// already stored included; empty when the store holds exactly that. A store with no
+    /// retention of its own refuses.
     fn retention_drift<'a>(
         &'a self,
         _policy: &'a RetentionPolicy,
         _delete_events: bool,
-    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+    ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
         Box::pin(async {
             Err(StoreError::invalid(
                 "this events store applies no retention",

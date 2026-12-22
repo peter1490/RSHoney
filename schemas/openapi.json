@@ -24031,8 +24031,14 @@
       },
       "RetentionFloors": {
         "additionalProperties": false,
-        "description": "Floors below which a retention change takes two people (docs/06 §8).",
+        "description": "Floors below which a retention change takes two people.\n\nFrom docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys \"as\nevents\" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives\nno period for the per-source roll-ups, the aggregates and the staging objects: their floor is\nthe default in force when nothing is set.",
         "properties": {
+          "aggregates_days": {
+            "description": "Aggregates, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "captures_days": {
             "description": "Packet captures, days.",
             "format": "uint32",
@@ -24056,13 +24062,35 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "internal_events_days": {
+            "description": "Events of internal decoys, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_rollup_days": {
+            "description": "Per-source roll-ups, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "staging_days": {
+            "description": "Staging objects, days.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "events_hot_days",
           "events_total_days",
           "credentials_days",
-          "captures_days"
+          "captures_days",
+          "internal_events_days",
+          "source_rollup_days",
+          "aggregates_days",
+          "staging_days"
         ],
         "type": "object"
       },

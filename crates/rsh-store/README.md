@@ -147,6 +147,14 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   `retention_drift` reads them back (`system.tables`, the TTL clause parsed, since column
   comments may hold the word). `delete_events = false` keeps the events table without a delete
   rule (a legal hold); `ensure_schema` puts the configuration's periods back.
+- **Parts keep their own expiry.** A stored part records when it expires, so a new TTL does not
+  protect rows already written until `ALTER TABLE .. MATERIALIZE TTL` has recalculated them
+  (`materialize_ttl_recalculate_only = 1`). `apply_retention` runs it when a rule changed or parts
+  are stale. `retention_drift` answers a `RetentionDrift`: `rules` (the definition differs, or a
+  TTL mutation fails) and `pending` (a mutation runs, or parts in `system.parts` still carry old
+  periods). Only an empty `pending` means the rows themselves are protected. Between the
+  `MODIFY TTL` and the end of the mutation, a background TTL merge could still drop rows under the
+  old period.
 - **Ingest.** A bounded queue (back-pressure: `submit` waits, `try_submit` fails). Batches are
   cut by rows, bytes or linger time. Inserts are idempotent: each batch carries a token
   (`insert_deduplication_token`) and the key collapses duplicates. Transient errors retry with
@@ -276,7 +284,8 @@ These are the interpretations, and they are assumptions:
 - **ClickHouse 26.8.**
   - The init SQL applies twice.
   - Schema, health, and wrong credentials → `Forbidden`.
-  - Retention changed on an existing schema, both ways.
+  - Retention changed on an existing schema, both ways, and lengthened on rows already stored
+    (`retention_lengthened`: without the recalculation the parts keep the old date).
   - `apply_retention` with and without the delete rule, `retention_drift` reading it back as
     the server writes it (`toDateTime(timestamp) + toIntervalDay(N) [WHERE ...]`), and a
     hand-made change to a TTL reported as drift.

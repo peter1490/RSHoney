@@ -106,7 +106,12 @@ impl Default for RetentionSettings {
     }
 }
 
-/// Floors below which a retention change takes two people (docs/06 §8).
+/// Floors below which a retention change takes two people.
+///
+/// From docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys "as
+/// events" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives
+/// no period for the per-source roll-ups, the aggregates and the staging objects: their floor is
+/// the default in force when nothing is set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RetentionFloors {
@@ -118,6 +123,14 @@ pub struct RetentionFloors {
     pub credentials_days: u32,
     /// Packet captures, days.
     pub captures_days: u32,
+    /// Events of internal decoys, days.
+    pub internal_events_days: u32,
+    /// Per-source roll-ups, days.
+    pub source_rollup_days: u32,
+    /// Aggregates, days.
+    pub aggregates_days: u32,
+    /// Staging objects, days.
+    pub staging_days: u32,
 }
 
 impl Default for RetentionFloors {
@@ -127,6 +140,10 @@ impl Default for RetentionFloors {
             events_total_days: 395,
             credentials_days: 90,
             captures_days: 30,
+            internal_events_days: 395,
+            source_rollup_days: 395,
+            aggregates_days: 1825,
+            staging_days: 1,
         }
     }
 }
@@ -218,6 +235,22 @@ pub fn below_floor(s: &RetentionSettings, f: &RetentionFloors) -> Vec<&'static s
     if s.captures_days < f.captures_days {
         out.push("captures_days");
     }
+    // Absent: as events, which have their own floor.
+    if s.internal_events_days
+        .is_some_and(|d| d < f.internal_events_days)
+    {
+        out.push("internal_events_days");
+    }
+    if s.source_rollup_days < f.source_rollup_days {
+        out.push("source_rollup_days");
+    }
+    // Absent: kept for good.
+    if s.aggregates_days.is_some_and(|d| d < f.aggregates_days) {
+        out.push("aggregates_days");
+    }
+    if s.staging_days < f.staging_days {
+        out.push("staging_days");
+    }
     out
 }
 
@@ -289,6 +322,9 @@ pub trait RetentionApplier: Send + Sync + 'static {
     fn baseline(&self) -> Option<RetentionSettings> {
         None
     }
+
+    /// The settings last applied are now the stored ones: work that reads the store can start.
+    fn stored(&self) {}
 }
 
 /// In-memory [`RetentionApplier`]: keeps what it applied.
@@ -380,35 +416,68 @@ async fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> Ret
     }
 }
 
-/// Writes retention settings at `base` revision (0: none yet) and applies them; the caller has
-/// validated and audited. `approval_stale` when the revision moved.
+/// Applies retention settings and then stores them at `base` revision (0: none yet); the caller
+/// has validated and audited. The settings are stored only once the stores hold them, so a change
+/// that answers an error leaves both the record and, as far as the stores answer, the data rules
+/// as they were. `approval_stale` when the revision moved.
 pub async fn write_retention(
     ctx: &Ctx,
     base: u64,
     settings: RetentionSettings,
     approval: Option<ApprovalId>,
 ) -> Result<Versioned<RetentionRecord>, ApiError> {
+    let repo = retention_repo(ctx)?;
+    let applier = ctx.port::<dyn RetentionApplier>()?;
+    let current = repo.get(CURRENT).await?;
+    if current.as_ref().map_or(0, |v| v.revision) != base {
+        return Err(ApiError::new(ErrorCode::PreconditionFailed)
+            .detail("the object changed; read it again and retry with the new ETag"));
+    }
+    if let Err(e) = applier.apply(&settings).await {
+        tracing::error!(error = %e, "retention settings not applied: nothing is stored");
+        put_back(ctx, repo.as_ref(), applier.as_ref()).await;
+        return Err(ApiError::unavailable()
+            .detail("the stores did not take these settings: nothing was changed"));
+    }
     let rec = RetentionRecord {
         settings,
         updated_at: ctx.now(),
         updated_by: ctx.principal().id.clone(),
         approval,
     };
-    let repo = retention_repo(ctx)?;
-    let applier = ctx.port::<dyn RetentionApplier>()?;
-    let v = if base == 0 {
-        repo.insert(CURRENT, rec).await?
+    let stored = if base == 0 {
+        repo.insert(CURRENT, rec).await
     } else {
-        repo.update(CURRENT, base, rec).await?
+        repo.update(CURRENT, base, rec).await
     };
-    applier
-        .apply(&v.value.settings)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, "retention settings stored but not applied");
-            ApiError::unavailable()
-        })?;
-    Ok(v)
+    match stored {
+        Ok(v) => {
+            applier.stored();
+            Ok(v)
+        }
+        Err(e) => {
+            put_back(ctx, repo.as_ref(), applier.as_ref()).await;
+            Err(e.into())
+        }
+    }
+}
+
+/// Applies what is stored again, after a change that was not. Read again, not remembered:
+/// another change may have been stored meanwhile. Best effort: the next retention pass applies
+/// the stored settings too.
+async fn put_back(
+    ctx: &Ctx,
+    repo: &dyn Repository<RetentionRecord>,
+    applier: &dyn RetentionApplier,
+) {
+    match repo.get(CURRENT).await {
+        Ok(current) => {
+            if let Err(e) = applier.apply(&in_force(ctx, current.as_ref())).await {
+                tracing::error!(error = %e, "the retention settings in force could not be put back");
+            }
+        }
+        Err(e) => tracing::error!(error = %e, "retention settings cannot be read back"),
+    }
 }
 
 pub(super) async fn get_retention(ctx: Ctx) -> Result<Response, ApiError> {

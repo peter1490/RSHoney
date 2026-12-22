@@ -191,9 +191,16 @@ impl StoreRetention {
 
     /// Puts the rules of `policy` where the stores do not hold them; what still differs.
     async fn reconcile(&self, policy: &RetentionPolicy, held: bool) -> Vec<String> {
-        let mut problems = Vec::new();
+        let mut problems = self.reconcile_buckets(policy).await;
+        problems.extend(self.reconcile_events(policy, held).await);
+        problems
+    }
+
+    /// The events table. Rows still being brought to the rules (`RetentionDrift::pending`) are
+    /// not a failure: `drift` reports them until they carry the periods.
+    async fn reconcile_events(&self, policy: &RetentionPolicy, held: bool) -> Vec<String> {
         let delete_events = !held;
-        let events = async {
+        let done = async {
             if self
                 .events
                 .retention_drift(policy, delete_events)
@@ -203,15 +210,23 @@ impl StoreRetention {
                 return Ok(Vec::new());
             }
             self.events.apply_retention(policy, delete_events).await?;
-            self.events.retention_drift(policy, delete_events).await
+            Ok(self
+                .events
+                .retention_drift(policy, delete_events)
+                .await?
+                .rules)
         };
-        match events.await {
-            Ok(drift) => problems.extend(drift),
+        match done.await {
+            Ok(drift) => drift,
             Err(e) => {
                 let e: rsh_store::StoreError = e;
-                problems.push(format!("events store: {e}"));
+                vec![format!("events store: {e}")]
             }
         }
+    }
+
+    async fn reconcile_buckets(&self, policy: &RetentionPolicy) -> Vec<String> {
+        let mut problems = Vec::new();
         for (name, bucket) in self.named_buckets() {
             let done = async {
                 if bucket.retention_drift(policy).await?.is_empty() {
@@ -384,9 +399,12 @@ impl RetentionApplier for StoreRetention {
                 .holds_events()
                 .await
                 .map_err(|e| e.to_string())?;
-            let problems = self.reconcile(&policy, held).await;
-            // The rows and objects no rule deletes go with the next pass, asked for now.
-            self.wake.notify_one();
+            // The events store deletes by itself once it has a rule: it is touched last, and only
+            // when the buckets took theirs.
+            let mut problems = self.reconcile_buckets(&policy).await;
+            if problems.is_empty() {
+                problems = self.reconcile_events(&policy, held).await;
+            }
             if problems.is_empty() {
                 Ok(())
             } else {
@@ -405,7 +423,8 @@ impl RetentionApplier for StoreRetention {
                 .events
                 .retention_drift(&policy, !held)
                 .await
-                .map_err(text)?;
+                .map_err(text)?
+                .into_all();
             for (_, bucket) in self.named_buckets() {
                 out.extend(bucket.retention_drift(&policy).await.map_err(text)?);
             }
@@ -441,5 +460,10 @@ impl RetentionApplier for StoreRetention {
 
     fn baseline(&self) -> Option<RetentionSettings> {
         Some(settings_of(&self.baseline))
+    }
+
+    fn stored(&self) {
+        // The rows and objects no rule deletes go with the next pass, asked for now.
+        self.wake.notify_one();
     }
 }

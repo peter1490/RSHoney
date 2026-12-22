@@ -248,13 +248,22 @@ deployment only). `backend::retention::StoreRetention` puts the settings of `get
 stores: ClickHouse TTLs (events table and roll-ups), the lifecycle rules of the event, capture and
 rrweb buckets (not of an overlaid single bucket), and the expiry jobs of `rsh-store` (events,
 captures and pcaps, credentials, downsampling after rebuilding the settled roll-ups). A change
-through the console applies the rules at once and wakes the runner; the two-person rule and the
-floors are unchanged. Every `interval_secs` (default 3600, 60 to 86 400) one API process holds a
-lease (`runner_lease` documents) and runs a pass; the outcome is the `retention_pass` document.
+through the console applies the rules and then stores the settings, and wakes the runner once
+they are stored. The buckets take their rules first and the events table last. When a store
+refuses, the answer is 503, nothing is stored and the settings in force are applied again (a
+TTL merge in between could already have dropped rows). Every `interval_secs` (default 3600, 60
+to 86 400) one API process holds a lease (`runner_lease` documents) and runs a pass; the outcome
+is the `retention_pass` document.
+
+A period below its floor takes two people. Floors, days: events 90 hot and 395 in all, events of
+internal decoys 395 ("as events"), attempted credentials 90, captures 30 (docs/06 §8). The plan
+gives no period for the per-source roll-ups (395), the aggregates (1825) and the staging objects
+(1): their floor is the default in force when nothing is set.
 
 - `enforced: true` only when the rules read back from ClickHouse and the buckets as these
-  settings, and the last pass ran with them, found no problem, left nothing over and is not older
-  than two intervals plus an hour. Otherwise the reasons are logged (not in the answer: the
+  settings, stored ClickHouse parts carry them too (a longer period is not protecting old rows
+  before that), and the last pass ran with them, found no problem, left nothing over and is not
+  older than two intervals plus an hour. Otherwise the reasons are logged (not in the answer: the
   contract has no field for them).
 - Settings in force before the first change are those of `[stores.retention]`.
 - While a case is on legal hold the events table gets no delete rule and the jobs delete what
