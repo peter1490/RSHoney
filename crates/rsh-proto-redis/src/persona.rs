@@ -350,6 +350,9 @@ pub struct Errors {
     /// `REPLICAOF host port` with a port that is not an integer. Optional: `not_integer`.
     #[serde(default)]
     pub invalid_master_port: Option<ReplySpec>,
+    /// `CONFIG SET` naming a parameter twice (`{param}`). Optional: allowed.
+    #[serde(default)]
+    pub config_duplicate: Option<ReplySpec>,
 }
 
 /// Replies to malformed input; the connection is closed after them.
@@ -468,8 +471,21 @@ pub enum ConfigKind {
         /// Unit suffixes. Optional, default none (digits only).
         #[serde(default)]
         units: Vec<(String, u64)>,
+        /// `CONFIG SET` keeps the byte count, not the text sent. Optional, default false.
+        #[serde(default)]
+        normalize: bool,
+        /// A count too large for 64 bits is kept as the largest. Optional, default false
+        /// (refused).
+        #[serde(default)]
+        saturate: bool,
+        /// Smaller values are raised to this one. Optional.
+        #[serde(default)]
+        floor: Option<u64>,
         /// Reply to another value.
         error: ReplySpec,
+        /// Values below or above are refused with this reply. Optional.
+        #[serde(default)]
+        range: Option<MemoryRange>,
     },
     /// A decimal integer within `min..=max`.
     Integer {
@@ -477,6 +493,21 @@ pub enum ConfigKind {
         min: i64,
         /// Largest value.
         max: i64,
+        /// Reply to another value.
+        error: ReplySpec,
+        /// Reply to an integer outside the bounds. Optional: `error`.
+        #[serde(default)]
+        out_of_range: Option<ReplySpec>,
+    },
+    /// Only the characters of `allowed`.
+    Chars {
+        /// Accepted characters.
+        allowed: String,
+        /// Reply to another value.
+        error: ReplySpec,
+    },
+    /// Pairs of integers, as `save` takes them: seconds (at least 1) and changes.
+    IntegerPairs {
         /// Reply to another value.
         error: ReplySpec,
     },
@@ -489,40 +520,140 @@ pub enum ConfigKind {
     },
 }
 
+/// Bounds of a byte count.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MemoryRange {
+    /// Smallest value.
+    pub min: u64,
+    /// Largest value.
+    pub max: u64,
+    /// Reply to a value outside (`{param}`, `{arg}`).
+    pub error: ReplySpec,
+}
+
 impl ConfigKind {
+    /// A memory value as a byte count: digits and one of the units. `None`: not one (or,
+    /// without `saturate`, too large).
+    pub fn bytes(&self, value: &[u8]) -> Option<u64> {
+        let ConfigKind::Memory {
+            units, saturate, ..
+        } = self
+        else {
+            return None;
+        };
+        let text = std::str::from_utf8(value).ok()?;
+        let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+        let (num, unit) = text.split_at(digits);
+        if num.is_empty() || (!saturate && num.len() > 19) {
+            return None;
+        }
+        let n: u64 = match num.parse() {
+            Ok(n) => n,
+            Err(_) if *saturate => u64::MAX,
+            Err(_) => return None,
+        };
+        let mult = if unit.is_empty() {
+            1
+        } else {
+            units
+                .iter()
+                .find(|(u, _)| u.eq_ignore_ascii_case(unit))
+                .map(|(_, m)| *m)?
+        };
+        match n.checked_mul(mult) {
+            Some(v) => Some(v),
+            None if *saturate => Some(u64::MAX),
+            None => None,
+        }
+    }
+
+    /// The reply to a value outside `range`.
+    pub(crate) fn range_error(&self, value: &[u8]) -> Option<&ReplySpec> {
+        let ConfigKind::Memory {
+            range: Some(range), ..
+        } = self
+        else {
+            return None;
+        };
+        let n = self.bytes(value)?;
+        (n < range.min || n > range.max).then_some(&range.error)
+    }
+
+    /// What `CONFIG SET` keeps for an accepted value, when not the text sent.
+    pub(crate) fn kept(&self, value: &[u8]) -> Option<String> {
+        let ConfigKind::Memory {
+            normalize: true,
+            floor,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let n = self.bytes(value)?;
+        Some(floor.map_or(n, |f| n.max(f)).to_string())
+    }
+
     /// The reply to a refused value.
     pub fn error(&self) -> &ReplySpec {
         match self {
             ConfigKind::Memory { error, .. }
             | ConfigKind::Integer { error, .. }
+            | ConfigKind::Chars { error, .. }
+            | ConfigKind::IntegerPairs { error }
             | ConfigKind::Choice { error, .. } => error,
         }
     }
 
-    /// `value` read as this kind: `Some(n)` for a number (bytes for memory), `Some(0)` for an
-    /// accepted choice, `None` when the value is refused.
+    /// The reply refusing `value`, when it is refused.
+    pub(crate) fn refusal(&self, value: &[u8]) -> Option<&ReplySpec> {
+        if let Some(e) = self.range_error(value) {
+            return Some(e);
+        }
+        if self.parse(value).is_some() {
+            return None;
+        }
+        match self {
+            ConfigKind::Integer {
+                out_of_range: Some(e),
+                ..
+            } if std::str::from_utf8(value)
+                .ok()
+                .and_then(|t| t.parse::<i64>().ok().map(|n| n.to_string() == t))
+                == Some(true) =>
+            {
+                Some(e)
+            }
+            _ => Some(self.error()),
+        }
+    }
+
+    /// `value` read as this kind: `Some(n)` for a number (bytes for memory, at most
+    /// `i64::MAX`), `Some(0)` for an accepted choice, `None` when the value is refused.
     pub fn parse(&self, value: &[u8]) -> Option<i64> {
         let text = std::str::from_utf8(value).ok()?;
         match self {
-            ConfigKind::Memory { units, .. } => {
-                let digits = text.bytes().take_while(u8::is_ascii_digit).count();
-                let (num, unit) = text.split_at(digits);
-                if num.is_empty() || num.len() > 19 {
-                    return None;
-                }
-                let n: i64 = num.parse().ok()?;
-                if unit.is_empty() {
-                    return Some(n);
-                }
-                let mult = units
-                    .iter()
-                    .find(|(u, _)| u.eq_ignore_ascii_case(unit))
-                    .map(|(_, m)| *m)?;
-                n.checked_mul(i64::try_from(mult).ok()?)
-            }
+            ConfigKind::Memory { .. } => self
+                .bytes(value)
+                .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
             ConfigKind::Integer { min, max, .. } => {
                 let n: i64 = text.parse().ok()?;
                 (n.to_string() == text && (*min..=*max).contains(&n)).then_some(n)
+            }
+            ConfigKind::Chars { allowed, .. } => {
+                text.chars().all(|c| allowed.contains(c)).then_some(0)
+            }
+            ConfigKind::IntegerPairs { .. } => {
+                let mut words = text.split_ascii_whitespace();
+                while let Some(seconds) = words.next() {
+                    let changes = words.next()?;
+                    let ok = seconds.parse::<u64>().is_ok_and(|n| n > 0)
+                        && changes.parse::<u64>().is_ok();
+                    if !ok {
+                        return None;
+                    }
+                }
+                Some(0)
             }
             ConfigKind::Choice { values, .. } => values
                 .iter()
@@ -774,7 +905,9 @@ pub struct Replies {
 pub struct Recorded {
     /// Command (case-insensitive).
     pub command: String,
-    /// Exact arguments after the command (case-insensitive); absent: any.
+    /// Exact arguments after the command (case-insensitive); absent: any. Three placeholders
+    /// stand for one argument each: `{any}`, `{key}` (names a key of the current database)
+    /// and `{nokey}` (names none). A last `{rest}` stands for any number of further ones.
     #[serde(default)]
     pub args: Option<Vec<String>>,
     /// For `EVAL`/`EVALSHA`/`FCALL`: the script SHA-1 (hex) it answers.
@@ -829,6 +962,13 @@ pub struct CompactSpec {
     pub set_max_listpack_value: String,
     /// List node size: entries if positive, a size class if negative (-1: 4 KiB … -5: 64 KiB).
     pub list_max_listpack_size: String,
+    /// Most members of a listpack sorted set. Optional; with `zset_max_value`, absent: sorted
+    /// sets are written with the generic type.
+    #[serde(default)]
+    pub zset_max_entries: Option<String>,
+    /// Longest member of a listpack sorted set. Optional.
+    #[serde(default)]
+    pub zset_max_value: Option<String>,
 }
 
 /// Bounds.
@@ -865,10 +1005,26 @@ pub struct Limits {
     /// (pipeline depth). Optional, default 1024.
     #[serde(default = "default_max_pipeline")]
     pub max_pipeline: usize,
+    /// Bytes of values one connection's pipeline may copy or scan before other connections
+    /// run. A protection of the host, not something a client can tell apart.
+    #[serde(default = "default_max_turn_bytes")]
+    pub max_turn_bytes: usize,
     /// Bytes of one value kept in server-wide state (a `CONFIG SET` value, a `REPLICAOF`
     /// host, an ACL rule); longer ones are cut. Optional, default 4096.
     #[serde(default = "default_max_state_value")]
     pub max_state_value: usize,
+    /// Commands blocked on one key (`BLPOP`…). Those past it wait until their timeout without
+    /// being served. Optional, default 1024.
+    #[serde(default = "default_max_blocked_per_key")]
+    pub max_blocked_per_key: usize,
+    /// Longest `WAIT`, `WAITAOF` or `MIGRATE` is made to block, milliseconds (also for "no
+    /// timeout"). Optional, default 60000.
+    #[serde(default = "default_max_wait_ms")]
+    pub max_wait_ms: u64,
+}
+
+fn default_max_turn_bytes() -> usize {
+    16 << 20
 }
 
 fn default_max_pipeline() -> usize {
@@ -877,6 +1033,14 @@ fn default_max_pipeline() -> usize {
 
 fn default_max_state_value() -> usize {
     4096
+}
+
+fn default_max_blocked_per_key() -> usize {
+    1024
+}
+
+fn default_max_wait_ms() -> u64 {
+    60_000
 }
 
 /// Timeouts in seconds.
@@ -947,6 +1111,19 @@ pub struct ReplicationSpec {
     /// Reply to `SYNC` / `PSYNC` from a connection already attached. Optional: none.
     #[serde(default)]
     pub resync: Option<ReplySpec>,
+    /// What an attached replica may send: each entry is a command name, optionally with its
+    /// first argument (`replconf ack`). Those get no reply; anything else closes the
+    /// connection. Optional; absent: the replica's commands are answered like any other's.
+    #[serde(default)]
+    pub link_commands: Option<Vec<String>>,
+    /// The `INFO` line of one attached replica (`{index}`, `{ip}`, `{port}`, `{offset}`,
+    /// `{lag}`), expanded where a section line is `{replica_lines}`. Optional.
+    #[serde(default)]
+    pub replica_line: Option<Template>,
+    /// `ROLE`'s entry of one attached replica (`{ip}`, `{port}`, `{offset}`); the entries
+    /// replace the last element of `replies.role`. Optional.
+    #[serde(default)]
+    pub replica_role: Option<ReplySpec>,
     /// Largest RDB sent; a larger view ends the connection with an anomaly. Optional,
     /// default 64 MiB.
     #[serde(default = "default_max_payload")]
@@ -964,6 +1141,11 @@ pub struct PropagateSpec {
     /// Command sent before a write of another database than the previous one (`{db}`), e.g.
     /// `["SELECT", "{db}"]`.
     pub select: Vec<Template>,
+    /// Stream what a command changed, as the server does (an expiry as `PXAT`, a pop as
+    /// `LPOP`, nothing for a write that wrote nothing, a transaction of several writes inside
+    /// `MULTI`/`EXEC`), instead of each write command as sent. Optional.
+    #[serde(default)]
+    pub rewrite: bool,
 }
 
 /// Diskless transfer.
@@ -975,6 +1157,12 @@ pub struct DisklessSpec {
     pub delay: DelaySpec,
     /// End-of-payload mark, e.g. `{rand_hex:40}`.
     pub mark: Template,
+    /// The `PSYNC` reply follows the delay instead of preceding it. Optional.
+    #[serde(default)]
+    pub reply_after_delay: bool,
+    /// The stream waits for the replica's first `REPLCONF ACK`. Optional.
+    #[serde(default)]
+    pub stream_after_ack: bool,
 }
 
 /// Bytes written periodically while a payload is prepared.
@@ -985,6 +1173,9 @@ pub struct KeepaliveSpec {
     pub hex: String,
     /// Period, milliseconds (at least 1).
     pub period_ms: u64,
+    /// Also written when the wait begins and when it ends, if there is a wait. Optional.
+    #[serde(default)]
+    pub immediately: bool,
 }
 
 /// Periodic command of the replication stream.
@@ -1011,6 +1202,26 @@ pub struct ReplconfOption {
     pub reply: Option<ReplySpec>,
 }
 
+/// The errors of `ACL SETUSER` rules (`{arg}`: the rule).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AclRuleErrors {
+    /// A command or category the server does not have.
+    pub unknown_command: ReplySpec,
+    /// A rule of no known form.
+    pub syntax: ReplySpec,
+    /// Removal of a password the user does not have.
+    pub no_password: ReplySpec,
+    /// A password hash that is not 64 lower-case hexadecimal characters.
+    pub bad_hash: ReplySpec,
+    /// A channel pattern after all channels.
+    pub pattern_after_all: ReplySpec,
+    /// A key pattern after all keys.
+    pub key_after_all: ReplySpec,
+    /// A selector without its closing parenthesis.
+    pub unmatched_selector: ReplySpec,
+}
+
 /// ACL users the engine keeps: `ACL SETUSER`, `DELUSER`, `USERS`, `LIST`, `GETUSER`,
 /// `WHOAMI` and `LOG` are answered from the scope's state, and users created there log in.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1032,6 +1243,21 @@ pub struct AclSpec {
     /// Reply to a rule the engine does not understand (`{arg}`: the rule). Optional: the miss.
     #[serde(default)]
     pub bad_rule: Option<ReplySpec>,
+    /// The errors of `ACL SETUSER` rules by kind; with them, command and category names are
+    /// checked against `commands` and `categories`, and `%R~` patterns are parsed. Optional;
+    /// absent: a rule is only checked for its form and refused with `bad_rule`.
+    #[serde(default)]
+    pub rule_errors: Option<AclRuleErrors>,
+    /// The categories `+@name` may name, besides `all`. Only read with `rule_errors`.
+    #[serde(default)]
+    pub categories: Vec<String>,
+    /// Reply to `ACL SETUSER` of a name with a space or a null byte. Optional: accepted.
+    #[serde(default)]
+    pub bad_username: Option<ReplySpec>,
+    /// Written before the channel patterns of an `ACL LIST` line unless the user has all
+    /// channels (`resetchannels`). Optional.
+    #[serde(default)]
+    pub list_reset_channels: Option<String>,
     /// Reply to `ACL DELUSER` of the default user. Optional: the miss.
     #[serde(default)]
     pub delete_default: Option<ReplySpec>,
@@ -1139,7 +1365,8 @@ pub enum AclField {
     Keys,
     /// `channels`: channel patterns, space-separated.
     Channels,
-    /// `selectors`: empty array.
+    /// `selectors`: an array of the user's selectors, each a map of its `commands`, `keys`
+    /// and `channels`.
     Selectors,
 }
 
@@ -1206,6 +1433,11 @@ pub struct RedisPersona {
     pub recorded: Vec<Recorded>,
     /// Reply to a known command the engine neither implements nor has recorded.
     pub miss: ReplySpec,
+    /// The same for a command the table marks `denyoom`: a reply the real server can give to
+    /// any such write, so that it does not call a valid command malformed. Optional, default
+    /// `miss`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub miss_denyoom: Option<ReplySpec>,
     /// Would-be persistence content.
     pub persistence: PersistenceSpec,
     /// Bounds.
@@ -1253,6 +1485,10 @@ pub struct RedisPersona {
     /// `maxmemory` enforcement. Optional; absent: never enforced.
     #[serde(default)]
     pub maxmemory: Option<MaxmemorySpec>,
+    /// Sorted sets, streams, bitmaps, HyperLogLog, the longer list commands, blocking,
+    /// `OBJECT`/`MEMORY`, `WATCH` and read-only replica. Optional, default none.
+    #[serde(default)]
+    pub data_types: crate::data_types::DataTypes,
     /// Decoded `command_table` (not serialised).
     #[serde(skip)]
     pub(crate) table_cache: TableCache,
@@ -1465,6 +1701,68 @@ impl RedisPersona {
         r.as_ref().map(AsRef::as_ref)
     }
 
+    /// Whether `MODULE LIST`, `HELLO` or `INFO` show a loaded module.
+    fn advertises_modules(&self) -> bool {
+        let listed = |spec: &ReplySpec| match spec.build(&|_, _| None) {
+            Ok(Value::Array(v) | Value::Set(v)) => !v.is_empty(),
+            Ok(_) => false,
+            Err(raw) => raw != b"*0\r\n",
+        };
+        listed(&self.replies.module_list)
+            || self
+                .protocol
+                .hello
+                .iter()
+                .any(|(name, spec)| name == "modules" && listed(spec))
+            || self.info.sections.iter().any(|sec| {
+                sec.lines.iter().any(|l| {
+                    l.names().next().is_none() && l.render(&|_, _| None).starts_with("module:name=")
+                })
+            })
+    }
+
+    /// A client that reads of a module asks for its commands: a persona that advertises one
+    /// has a recorded answer for every command the table flags as a module's.
+    fn validate_modules(&self) -> Result<(), PersonaError> {
+        if !self.advertises_modules() {
+            return Ok(());
+        }
+        let of_modules: Vec<&str> = self
+            .table()
+            .into_iter()
+            .flat_map(|t| &t.specs)
+            .filter(|c| c.flags.iter().any(|f| f == "module"))
+            .map(|c| c.name.as_str())
+            .collect();
+        if of_modules.is_empty() {
+            return Err(perr(
+                "replies.module_list",
+                "modules are advertised but no command table lists their commands",
+            ));
+        }
+        let unanswered: Vec<&str> = of_modules
+            .into_iter()
+            .filter(|name| {
+                !self
+                    .recorded
+                    .iter()
+                    .any(|r| r.command.eq_ignore_ascii_case(name))
+            })
+            .take(8)
+            .collect();
+        if unanswered.is_empty() {
+            Ok(())
+        } else {
+            Err(perr(
+                "recorded",
+                format!(
+                    "modules are advertised but their commands have no answer: {}",
+                    unanswered.join(", ")
+                ),
+            ))
+        }
+    }
+
     /// Checks internal consistency.
     pub fn validate(&self) -> Result<(), PersonaError> {
         if self.server.databases == 0 || self.server.databases > 1024 {
@@ -1476,6 +1774,16 @@ impl RedisPersona {
         if self.command_table.is_some() {
             self.decoded_table().map_err(Clone::clone)?;
         }
+        for (i, r) in self.recorded.iter().enumerate() {
+            let before_last = r.args.iter().flat_map(|a| a.iter().rev().skip(1));
+            if before_last.into_iter().any(|a| a == "{rest}") {
+                return Err(perr(
+                    format!("recorded[{i}].args"),
+                    "{rest} stands only at the end",
+                ));
+            }
+        }
+        self.validate_modules()?;
         if let Some(l) = &self.keyspace_layout {
             if !l.table_size.is_power_of_two() || l.table_size > 1 << 32 || l.max_load == 0 {
                 return Err(perr(
@@ -1574,6 +1882,13 @@ impl RedisPersona {
         }
         for c in &self.config {
             if let Some(k) = &c.kind {
+                if let ConfigKind::Integer {
+                    out_of_range: Some(e),
+                    ..
+                } = k
+                {
+                    replies.push(("config.kind.out_of_range", e));
+                }
                 replies.push(("config.kind", k.error()));
             }
             if let Some(e) = &c.set_error {

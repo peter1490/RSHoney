@@ -10,7 +10,7 @@ use crate::manifest::{
     ContentSpec, Defaults, EntrySpec, EntryType, HoneytokenSpec, Manifest, ManifestError,
     StreamSpec,
 };
-use crate::meta::{FileType, Metadata};
+use crate::meta::{FileType, Metadata, SecurityDescriptor};
 use crate::path::{Anchor, Comp, PathRules};
 use crate::store::{BlobStore, Sha256};
 
@@ -42,6 +42,10 @@ pub(crate) enum BaseKind {
     },
     Symlink(String),
 }
+
+/// Largest access-control data a manifest entry may carry (the size of the largest Windows
+/// security descriptor).
+const MAX_MANIFEST_SECURITY_LEN: usize = 64 * 1024;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BaseNode {
@@ -130,6 +134,7 @@ impl BaseTree {
             inode: defaults.first_inode,
             short_name: None,
             security: None,
+            security_by: None,
         };
         let mut b = Builder {
             next_inode: defaults.first_inode.saturating_add(1),
@@ -395,6 +400,7 @@ impl Builder {
             inode: 0,
             short_name: None,
             security: None,
+            security_by: None,
         };
         m.inode = self.take_inode();
         m
@@ -435,9 +441,11 @@ impl Builder {
         if e.streams.is_empty() {
             return Ok(out);
         }
-        if !self.rules.alternate_streams || e.entry_type != EntryType::File {
+        if !self.rules.alternate_streams
+            || !matches!(e.entry_type, EntryType::File | EntryType::Dir)
+        {
             return Err(entry_err(
-                "streams need a file and rules with alternate_streams".into(),
+                "streams need a file or directory and rules with alternate_streams".into(),
             ));
         }
         for StreamSpec { name, content } in &e.streams {
@@ -468,6 +476,28 @@ impl Builder {
         Ok(out)
     }
 
+    /// The access-control data of a manifest entry.
+    fn security_of(e: &EntrySpec) -> Result<Option<SecurityDescriptor>, ManifestError> {
+        let entry_err = |reason: &str| ManifestError::Entry {
+            path: e.path.clone(),
+            reason: reason.to_owned(),
+        };
+        let Some(spec) = &e.security else {
+            return Ok(None);
+        };
+        let data = base64::engine::general_purpose::STANDARD
+            .decode(&spec.data_base64)
+            .map_err(|_| entry_err("invalid base64 security data"))?;
+        let sd = SecurityDescriptor {
+            format: spec.format,
+            data,
+        };
+        if sd.data.len() > MAX_MANIFEST_SECURITY_LEN || !sd.well_formed() {
+            return Err(entry_err("malformed or oversized security data"));
+        }
+        Ok(Some(sd))
+    }
+
     /// A hard link to an earlier file entry: same content, metadata, streams and honeytoken.
     fn add_hardlink(
         &mut self,
@@ -494,6 +524,7 @@ impl Builder {
             || e.size.is_some()
             || e.honeytoken.is_some()
             || !e.streams.is_empty()
+            || e.security.is_some()
         {
             return Err(entry_err(
                 "a hard link takes its content and metadata from its target",
@@ -719,7 +750,8 @@ impl Builder {
             btime: e.btime.unwrap_or(mtime),
             inode,
             short_name: e.short_name.clone(),
-            security: None,
+            security: Self::security_of(e)?,
+            security_by: None,
         };
         self.push(
             cur,
@@ -739,16 +771,20 @@ impl Builder {
     }
 
     fn apply_dir_overrides(&mut self, id: NodeId, e: &EntrySpec) -> Result<(), ManifestError> {
-        if e.content.is_some()
-            || e.target.is_some()
-            || e.honeytoken.is_some()
-            || !e.streams.is_empty()
-        {
+        if e.content.is_some() || e.target.is_some() || e.honeytoken.is_some() {
             return Err(ManifestError::Entry {
                 path: e.path.clone(),
                 reason: "a directory has no content, target or honeytoken".into(),
             });
         }
+        let streams = self.streams_of(e)?;
+        if id == ROOT && !streams.is_empty() {
+            return Err(ManifestError::Entry {
+                path: e.path.clone(),
+                reason: "the root above all paths has no streams".into(),
+            });
+        }
+        let security = Self::security_of(e)?;
         let node = self
             .nodes
             .get_mut(id.0 as usize)
@@ -756,7 +792,9 @@ impl Builder {
                 path: e.path.clone(),
                 reason: "internal: missing node".into(),
             })?;
+        node.streams = streams;
         let m = &mut node.meta;
+        m.security = security;
         if let Some(v) = e.mode {
             m.mode = v;
         }

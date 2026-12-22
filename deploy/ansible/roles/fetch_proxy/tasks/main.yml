@@ -15,6 +15,25 @@
     state: present
     install_recommends: false
 
+- name: Refuse reserved, private and own addresses for the proxy's account
+  ansible.builtin.template:
+    src: rsh-fetch-proxy.nft.j2
+    dest: /etc/nftables.d/60-rsh-fetch-proxy.nft
+    owner: root
+    group: root
+    mode: "0640"
+    validate: /usr/sbin/nft -c -f %s
+  notify: Reload nftables
+
+- name: Allow CONNECT to 80 and 443 only
+  ansible.builtin.copy:
+    src: filter
+    dest: /etc/tinyproxy/filter
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart tinyproxy
+
 - name: Configure tinyproxy
   ansible.builtin.template:
     src: tinyproxy.conf.j2
@@ -37,6 +56,12 @@
     dest: /etc/systemd/system/tinyproxy.service.d/50-rsh-sandbox.conf
     content: |
       # Managed by Ansible (role fetch_proxy).
+      [Unit]
+      # Without its firewall table the proxy reaches this host's own services:
+      # when the rules do not load at boot, it does not start.
+      Requires=nftables.service
+      After=nftables.service
+
       [Service]
       NoNewPrivileges=yes
       ProtectSystem=strict
@@ -53,6 +78,7 @@
       MemoryDenyWriteExecute=yes
       SystemCallArchitectures=native
       MemoryMax=512M
+      LimitCORE=1
     owner: root
     group: root
     mode: "0644"

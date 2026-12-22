@@ -47,38 +47,57 @@ pub fn text_fields(ev: &Event) -> Vec<(&'static str, &str)> {
             v.push((name, s));
         }
     }
-    push(&mut v, "url.original", ev.url.as_ref().and_then(|u| u.original.as_deref()));
-    push(&mut v, "url.query", ev.url.as_ref().and_then(|u| u.query.as_deref()));
-    push(&mut v, 
+    push(
+        &mut v,
+        "url.original",
+        ev.url.as_ref().and_then(|u| u.original.as_deref()),
+    );
+    push(
+        &mut v,
+        "url.query",
+        ev.url.as_ref().and_then(|u| u.query.as_deref()),
+    );
+    push(
+        &mut v,
         "user_agent.original",
         ev.user_agent.as_ref().and_then(|u| u.original.as_deref()),
     );
-    push(&mut v, "user.name", ev.user.as_ref().and_then(|u| u.name.as_deref()));
-    push(&mut v, 
+    push(
+        &mut v,
+        "user.name",
+        ev.user.as_ref().and_then(|u| u.name.as_deref()),
+    );
+    push(
+        &mut v,
         "process.command_line",
         ev.process.as_ref().and_then(|p| p.command_line.as_deref()),
     );
     let r = &ev.rshoney;
-    push(&mut v, 
+    push(
+        &mut v,
         "rshoney.http.raw_target",
         r.http.as_ref().and_then(|h| h.raw_target.as_deref()),
     );
-    push(&mut v, 
+    push(
+        &mut v,
         "rshoney.line.argument",
         r.line.as_ref().and_then(|l| l.argument.as_deref()),
     );
-    push(&mut v, 
+    push(
+        &mut v,
         "rshoney.ssh.exec.command",
         r.ssh
             .as_ref()
             .and_then(|s| s.exec.as_ref())
             .and_then(|e| e.command.as_deref()),
     );
-    push(&mut v, 
+    push(
+        &mut v,
         "rshoney.ldap.filter",
         r.ldap.as_ref().and_then(|l| l.filter.as_deref()),
     );
-    push(&mut v, 
+    push(
+        &mut v,
         "rshoney.db.statement",
         r.db.as_ref().and_then(|d| d.statement.as_deref()),
     );
@@ -138,7 +157,9 @@ pub fn scan(
     }
     for (field, text) in text_fields(ev) {
         let bytes = text.as_bytes();
-        let bytes = bytes.get(..bytes.len().min(max_field_bytes)).unwrap_or(bytes);
+        let bytes = bytes
+            .get(..bytes.len().min(max_field_bytes))
+            .unwrap_or(bytes);
         push(field, scanner.scan(bytes).trips, &mut out);
     }
     if let Some(name) = ev
@@ -147,7 +168,11 @@ pub fn scan(
         .and_then(|d| d.question.as_ref())
         .and_then(|q| q.name.as_deref())
     {
-        push("dns.question.name", scanner.decode_canary_hit(name), &mut out);
+        push(
+            "dns.question.name",
+            scanner.decode_canary_hit(name),
+            &mut out,
+        );
     }
     if let Some(b) = body {
         push("request_body", scanner.scan(b).trips, &mut out);

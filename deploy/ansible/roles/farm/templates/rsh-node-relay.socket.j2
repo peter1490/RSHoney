@@ -1,0 +1,13 @@
+# {{ ansible_managed }} (role farm)
+# Flow sensor-config-pull: external sensors reach the control plane's node
+# routes through this node. Only the sensors' addresses may connect (zone
+# rules of z1_farm).
+[Unit]
+Description=RSHoney node-route relay for sensors
+
+[Socket]
+ListenStream={{ farm_sensor_relay_port }}
+NoDelay=yes
+
+[Install]
+WantedBy=sockets.target

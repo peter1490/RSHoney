@@ -12,7 +12,8 @@ use rsh_world::freeze::{
 };
 use rsh_world::imported::{ImportTarget, apply, attach, pending, review};
 use rsh_world::model::{
-    ContentOrigin, HostRole, ImportedKind, Review, ReviewState, TextOrigin, TokenKind, World,
+    ContentOrigin, HostRole, ImportedKind, Review, ReviewState, TextOrigin, TokenKind, TreeKind,
+    World,
 };
 use rsh_world::{
     DeterministicMinter, derive_persona, fill_tokens, refresh, token_marker, trace_token,
@@ -414,4 +415,182 @@ fn frozen_file_is_stable_text() {
         .to_file_bytes();
     assert_eq!(a, b);
     assert!(a.starts_with(b"{\"rsh_world\":1,\"sha256\":\""));
+}
+
+#[test]
+fn new_hires_get_a_mailbox_and_a_home_directory() {
+    let (packs, catalog) = (common::packs(), common::catalog());
+    // A world where everybody has both: then every hire gets both.
+    let mut everyone = common::spec("lifecycle", "logistics", "gb", 160);
+    everyone.content.mailboxes = 160;
+    everyone.content.home_directories = 160;
+    let mut w0 =
+        rsh_world::generate(77, &everyone, &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    fill_tokens(&mut w0, &mut DeterministicMinter::new(b"lifecycle"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (w1, report) =
+        refresh(&w0, days_later(&w0, 180), &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    let before: std::collections::BTreeSet<_> = w0.people.iter().map(|p| p.id.clone()).collect();
+    let hires: Vec<_> = w1
+        .people
+        .iter()
+        .filter(|p| !before.contains(&p.id))
+        .collect();
+    assert!(report.hired > 0, "no hire over 180 days");
+    assert_eq!(hires.len(), report.hired as usize);
+    let mail_server = w0.content.mailboxes.first().map(|m| m.host.clone());
+    let home_server = w0
+        .content
+        .file_trees
+        .iter()
+        .find(|t| t.kind == TreeKind::Home)
+        .map(|t| t.host.clone());
+    let mut delivered = 0usize;
+    for p in &hires {
+        let boxes: Vec<_> = w1
+            .content
+            .mailboxes
+            .iter()
+            .filter(|m| m.owner == p.id)
+            .collect();
+        assert_eq!(boxes.len(), 1, "{}", p.account);
+        assert_eq!(boxes[0].address, p.email);
+        assert_eq!(Some(&boxes[0].host), mail_server.as_ref());
+        assert!(boxes[0].created >= p.account_created);
+        assert!(boxes[0].created > w0.meta.reference_time);
+        let homes: Vec<_> = w1
+            .content
+            .file_trees
+            .iter()
+            .filter(|t| t.kind == TreeKind::Home && t.owner.as_ref() == Some(&p.id))
+            .collect();
+        assert_eq!(homes.len(), 1, "{}", p.account);
+        assert_eq!(homes[0].name, p.account);
+        assert_eq!(Some(&homes[0].host), home_server.as_ref());
+        assert!(!homes[0].entries.is_empty());
+        for e in &homes[0].entries {
+            assert!(e.created >= p.account_created && e.modified <= w1.meta.reference_time);
+        }
+        delivered += w1
+            .content
+            .messages
+            .iter()
+            .flat_map(|m| &m.deliveries)
+            .filter(|d| d.mailbox == boxes[0].id)
+            .count();
+    }
+    assert!(delivered > 0, "no hire received or sent mail");
+    let mut w1f = w1.clone();
+    fill_tokens(&mut w1f, &mut DeterministicMinter::new(b"lifecycle"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let findings = check(&w1f, &CheckOptions::from_packs(&packs));
+    assert!(!has_errors(&findings), "{findings:#?}");
+
+    // Without mailboxes or home directories in the specification, none appear.
+    let mut spec = common::spec("lifecycle", "logistics", "gb", 160);
+    spec.content.mailboxes = 0;
+    spec.content.home_directories = 0;
+    let bare = rsh_world::generate(77, &spec, &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    let (bare1, r) =
+        refresh(&bare, days_later(&bare, 180), &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    assert!(r.hired > 0);
+    assert!(bare1.content.mailboxes.is_empty());
+    assert!(
+        bare1
+            .content
+            .file_trees
+            .iter()
+            .all(|t| t.kind != TreeKind::Home)
+    );
+}
+
+#[test]
+fn hires_get_mailboxes_and_homes_in_the_share_the_others_have() {
+    let (packs, catalog) = (common::packs(), common::catalog());
+    let w0 = filled();
+    let (w1, report) =
+        refresh(&w0, days_later(&w0, 365), &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    let before: std::collections::BTreeSet<_> = w0.people.iter().map(|p| p.id.clone()).collect();
+    let new_boxes = w1
+        .content
+        .mailboxes
+        .iter()
+        .filter(|m| !before.contains(&m.owner))
+        .count();
+    let new_homes = w1
+        .content
+        .file_trees
+        .iter()
+        .filter(|t| t.kind == TreeKind::Home)
+        .filter(|t| t.owner.as_ref().is_some_and(|o| !before.contains(o)))
+        .count();
+    // 24 mailboxes and 12 home directories for 160 people: few hires get one.
+    let hired = report.hired as usize;
+    assert!(hired >= 8, "{hired} hires");
+    assert!(new_boxes * 2 < hired, "{new_boxes} of {hired}");
+    assert!(new_homes * 2 < hired, "{new_homes} of {hired}");
+}
+
+fn log_entries(w: &World) -> usize {
+    w.content.log_segments.iter().map(|s| s.entries.len()).sum()
+}
+
+#[test]
+fn refresh_rotates_old_logs_instead_of_stopping() {
+    let (packs, catalog) = (common::packs(), common::catalog());
+    let mut spec = common::spec("rotation", "logistics", "gb", 60);
+    let unbounded =
+        rsh_world::generate(9, &spec, &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    let max = log_entries(&unbounded) * 2;
+    spec.limits.max_log_entries = u32::try_from(max).unwrap_or(u32::MAX);
+    let mut w = rsh_world::generate(9, &spec, &packs, &catalog).unwrap_or_else(|e| panic!("{e}"));
+    let mut rotated = 0usize;
+    for _ in 0..8 {
+        let (next, _) = refresh(&w, days_later(&w, 7), &packs, &catalog)
+            .unwrap_or_else(|e| panic!("refresh: {e}"));
+        assert!(log_entries(&next) <= max);
+        rsh_world::verify_refresh(&w, &next).unwrap_or_else(|e| panic!("{e}"));
+        let ids: std::collections::BTreeSet<_> = next
+            .content
+            .log_segments
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(ids.len(), next.content.log_segments.len(), "ids are unique");
+        for old in &w.content.log_segments {
+            if !ids.contains(&old.id) {
+                rotated += 1;
+                // Only the old end of a stream goes, and the stream stays.
+                let left = next
+                    .content
+                    .log_segments
+                    .iter()
+                    .filter(|s| s.stream == old.stream);
+                assert!(left.clone().next().is_some());
+                assert!(left.clone().all(|s| s.start >= old.end), "{}", old.id);
+            }
+        }
+        // The logs still reach the present.
+        let newest = next.content.log_segments.iter().map(|s| s.end).max();
+        assert!(newest.is_some_and(|e| e > w.meta.reference_time));
+        w = next;
+    }
+    assert!(rotated > 0, "the limit was never reached");
+    fill_tokens(&mut w, &mut DeterministicMinter::new(b"rotation"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let findings = check(&w, &CheckOptions::from_packs(&packs));
+    assert!(!has_errors(&findings), "{findings:#?}");
+    // Taking a segment out of the middle of a stream is not rotation.
+    let stream = w.content.log_segments[0].stream.clone();
+    let of_stream: Vec<_> = w
+        .content
+        .log_segments
+        .iter()
+        .filter(|s| s.stream == stream)
+        .map(|s| s.id.clone())
+        .collect();
+    assert!(of_stream.len() > 2);
+    let mut cut = w.clone();
+    cut.content.log_segments.retain(|s| s.id != of_stream[1]);
+    assert!(rsh_world::verify_refresh(&w, &cut).is_err());
 }

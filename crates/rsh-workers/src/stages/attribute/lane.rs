@@ -24,8 +24,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rsh_attrib::{
-    Attributor, FeatureTracker, FeatureTrackers, SessionSnapshot, SessionState, SourceClass,
-    Stage,
+    Attributor, FeatureTracker, FeatureTrackers, SessionSnapshot, SessionState, SourceClass, Stage,
 };
 use serde::{Deserialize, Serialize};
 
@@ -140,6 +139,17 @@ fn source_tracker_key(ip: &str) -> String {
     format!("source:{ip}")
 }
 
+/// The restored trackers under the configured cap: a snapshot carries the cap it was taken
+/// with. Trackers over a smaller one go, least recently updated first, when the next new one
+/// is made.
+fn recapped(trackers: FeatureTrackers, cap: usize) -> Result<FeatureTrackers, String> {
+    let mut v = serde_json::to_value(&trackers).map_err(|e| e.to_string())?;
+    if let Some(m) = v.as_object_mut() {
+        m.insert("cap".to_owned(), cap.max(1).into());
+    }
+    serde_json::from_value(v).map_err(|e| e.to_string())
+}
+
 /// The state of one lane.
 pub struct LaneState {
     cfg: StateConfig,
@@ -184,7 +194,10 @@ impl LaneState {
 
     /// Trackers evicted (least recently updated, lane full) since the last call.
     pub fn take_tracker_evictions(&mut self) -> u64 {
-        let n = self.trackers.evicted.saturating_sub(self.trackers_evicted_seen);
+        let n = self
+            .trackers
+            .evicted
+            .saturating_sub(self.trackers_evicted_seen);
         self.trackers_evicted_seen = self.trackers.evicted;
         n
     }
@@ -361,9 +374,10 @@ impl LaneState {
         self.session_lru.clear();
         self.sources.clear();
         self.source_lru.clear();
-        self.trackers = snap
-            .trackers
-            .unwrap_or_else(|| FeatureTrackers::new(self.cfg.max_feature_trackers));
+        self.trackers = match snap.trackers {
+            Some(t) => recapped(t, self.cfg.max_feature_trackers)?,
+            None => FeatureTrackers::new(self.cfg.max_feature_trackers),
+        };
         self.trackers_evicted_seen = self.trackers.evicted;
         self.clock_ms = snap.clock_ms;
         let mut dropped = 0u64;
@@ -371,15 +385,12 @@ impl LaneState {
         let mut sessions = snap.sessions;
         sessions.sort_by(|a, b| b.1.last_ms.cmp(&a.1.last_ms).then_with(|| a.0.cmp(&b.0)));
         for (sid, s) in sessions {
-            let Some(a) = attributor else {
-                dropped = dropped.saturating_add(1);
-                continue;
-            };
-            if self.sessions.len() >= self.cfg.max_sessions.max(1) {
-                dropped = dropped.saturating_add(1);
-                continue;
-            }
-            let Ok(state) = a.restore_session(&s.state) else {
+            let state = attributor
+                .filter(|_| self.sessions.len() < self.cfg.max_sessions.max(1))
+                .and_then(|a| a.restore_session(&s.state).ok());
+            let Some(state) = state else {
+                // A tracker goes with its session.
+                self.trackers.remove(&sid);
                 dropped = dropped.saturating_add(1);
                 continue;
             };
@@ -404,6 +415,7 @@ impl LaneState {
         sources.sort_by(|a, b| b.1.last_ms.cmp(&a.1.last_ms).then_with(|| a.0.cmp(&b.0)));
         for (src, mut t) in sources {
             if self.sources.len() >= self.cfg.max_sources.max(1) {
+                self.trackers.remove(&source_tracker_key(&src));
                 dropped = dropped.saturating_add(1);
                 continue;
             }
@@ -414,3 +426,6 @@ impl LaneState {
         Ok(dropped)
     }
 }
+
+#[cfg(test)]
+mod tests;

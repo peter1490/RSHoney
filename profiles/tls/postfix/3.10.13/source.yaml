@@ -1,0 +1,8 @@
+# Where the observation in this directory was taken.
+reference: lab/refs/postfix-3.10.13
+variant: a
+image: "rshlab/postfix:3.10.13-0-deb13u1 (lab/refs/postfix-3.10.13/Dockerfile: postfix=3.10.13-0+deb13u1 on debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0)"
+address: "127.0.0.1:18130"   # the lab gateway, byte for byte
+starttls: smtp
+observed_at: "2026-12-22T01:37:05Z"
+tool: "rsh-lab 0.1.0"

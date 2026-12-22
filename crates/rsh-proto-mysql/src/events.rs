@@ -76,6 +76,14 @@ pub enum AnomalyKind {
         /// Declared length so far.
         length: u64,
     },
+    /// A connection that had not logged in declared more than the shared budget for such
+    /// connections had room for; it was refused like an oversized packet.
+    PreAuthBudget {
+        /// Declared length so far.
+        length: u64,
+        /// The budget's limit in bytes.
+        limit: u64,
+    },
     /// A packet sequence number other than the expected one.
     SequenceMismatch {
         /// Expected.
@@ -235,6 +243,9 @@ pub enum PasswordPath {
         /// Padding that decrypted it.
         padding: RsaPadding,
     },
+    /// Written in a statement (`IDENTIFIED BY`, `SET PASSWORD`, `…_PASSWORD=`): no login was
+    /// attempted with it.
+    Statement,
 }
 
 /// What happened.

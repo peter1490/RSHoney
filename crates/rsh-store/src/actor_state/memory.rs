@@ -1,6 +1,7 @@
 //! In-memory double of [`CasActorStateStore`].
 
 use std::collections::BTreeMap;
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -140,6 +141,26 @@ impl MemoryCasActorStateStore {
         }
     }
 
+    /// Live keys after `after`, in order.
+    fn page(&self, namespace: &str, after: Option<&str>, limit: usize) -> StoreResult<Vec<String>> {
+        validate(&self.limits, namespace, after.unwrap_or(""), None)?;
+        let now = self.now();
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        Ok(self
+            .inner
+            .lock()
+            .namespaces
+            .get(namespace)
+            .map(|m| {
+                m.range::<str, _>((from, Bound::Unbounded))
+                    .filter(|(_, e)| live(e, now))
+                    .take(limit.min(self.limits.max_entries))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     fn entry(&self, namespace: &str, key: &str) -> StoreResult<Option<StateEntry>> {
         validate(&self.limits, namespace, key, None)?;
         let now = self.now();
@@ -194,23 +215,7 @@ impl ActorStateStore for MemoryCasActorStateStore {
         namespace: &'a str,
         limit: usize,
     ) -> BoxFuture<'a, Result<Vec<String>, PortError>> {
-        Box::pin(async move {
-            validate(&self.limits, namespace, "", None)?;
-            let now = self.now();
-            Ok(self
-                .inner
-                .lock()
-                .namespaces
-                .get(namespace)
-                .map(|m| {
-                    m.iter()
-                        .filter(|(_, e)| live(e, now))
-                        .take(limit)
-                        .map(|(k, _)| k.clone())
-                        .collect()
-                })
-                .unwrap_or_default())
-        })
+        Box::pin(async move { Ok(self.page(namespace, None, limit)?) })
     }
 
     fn supports_revisions(&self) -> bool {
@@ -312,6 +317,15 @@ impl CasActorStateStore for MemoryCasActorStateStore {
                 .write(namespace, key, Some(Some(expected)), Write::Delete)?
                 .0)
         })
+    }
+
+    fn keys_after<'a>(
+        &'a self,
+        namespace: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move { self.page(namespace, after, limit) })
     }
 
     fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>> {

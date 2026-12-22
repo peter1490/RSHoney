@@ -13,8 +13,8 @@ use rsh_base::{Env, SystemEnv, Transport};
 use rsh_fakenet::fetch::ForbiddenRange;
 use rsh_fakenet::{
     Answer, EventContext, FakeNetEvent, FetchCacheConfig, FetchOutcome, FetchPolicy, FetchProxy,
-    FetchRefusal, FetchRequest, MemoryArtifacts, MemoryObserver, NamePattern, Selector,
-    StaticResolver,
+    FetchRefusal, FetchRequest, FetchUpstream, MemoryArtifacts, MemoryObserver, NamePattern,
+    Selector, StaticResolver,
 };
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
@@ -91,6 +91,9 @@ async fn rig(policy: FetchPolicy) -> Rig {
         observer.clone(),
         env,
     )
+    .unwrap()
+    // The origin stands in for the internet; `MapDialer` is the only way to it.
+    .with_upstream(&FetchUpstream::Direct)
     .unwrap();
     Rig {
         proxy,
@@ -517,7 +520,9 @@ async fn session_selectors_quota_and_rate() {
 async fn twin_download_end_to_end_through_the_http_sink() {
     let o = routes_origin().await;
     let dialer = MapDialer::to(o.addr);
-    let h = start(base_config(), resolver(), dialer.clone()).await;
+    let mut cfg = base_config();
+    cfg.fetch_upstream = FetchUpstream::Direct;
+    let h = start(cfg, resolver(), dialer.clone()).await;
     let twin: IpAddr = LOCALHOST;
     let get = |path: &'static str| {
         let addr = h.handle.bound().tcp[0];
@@ -636,6 +641,8 @@ async fn https_fetch_verifies_the_origin_certificate_by_default() {
             observer.clone(),
             Arc::new(SystemEnv::new()),
         )
+        .unwrap()
+        .with_upstream(&FetchUpstream::Direct)
         .unwrap()
     };
 

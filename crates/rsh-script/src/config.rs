@@ -45,8 +45,9 @@ pub struct HostConfig {
     /// above. A module's entry also bounds its description at load.
     pub handler_limits: BTreeMap<String, CallLimits>,
     /// Directory of an on-disk cache of compiled modules (wasmtime's cache), so a restart
-    /// does not compile again. Operator configuration: the directory must be writable only by
-    /// the host's account, since what it holds is executed as native code. `None`: compiled
+    /// does not compile again. Operator configuration. What it holds is executed as native
+    /// code, so on Unix the host refuses a directory that its group or others may write, or
+    /// that another account owns; it creates a missing one with mode 0700. `None`: compiled
     /// modules are kept in memory only.
     pub cache_dir: Option<PathBuf>,
     /// Soft limit of the on-disk cache, bytes (older entries are evicted past it).
@@ -85,10 +86,14 @@ pub struct ModuleLimits {
 #[serde(default, deny_unknown_fields)]
 pub struct PoolingConfig {
     /// Instances (one per call in flight, and one per module being described) the pool
-    /// holds. A call beyond it fails with `ScriptError::Instantiation`.
+    /// holds. A call beyond it waits `max_wait_ms` for one, then fails with
+    /// `ScriptError::Instantiation`.
     pub max_instances: u32,
     /// Instance slots kept warm (memory left mapped) after use.
     pub max_unused_warm_slots: u32,
+    /// How long a call may wait for a free instance. `0` (the default): it fails at once.
+    /// A waiting call blocks its thread.
+    pub max_wait_ms: u32,
 }
 
 impl Default for PoolingConfig {
@@ -96,6 +101,7 @@ impl Default for PoolingConfig {
         Self {
             max_instances: 64,
             max_unused_warm_slots: 16,
+            max_wait_ms: 0,
         }
     }
 }

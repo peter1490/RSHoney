@@ -142,6 +142,10 @@ pub struct Identification {
     /// Entries may use `*` and `?` wildcards (`2.*`).
     #[serde(default = "default_accepted_versions")]
     pub accepted_client_versions: Vec<String>,
+    /// Client software versions (what follows `SSH-2.0-`, comments included) that are
+    /// disconnected without a word, such as known scanners. Entries may use `*` and `?`.
+    #[serde(default)]
+    pub refused_client_software: Vec<String>,
     /// Delay before the identification line is sent (a forking server's start-up time).
     #[serde(default)]
     pub delay: DelayRange,
@@ -554,9 +558,40 @@ pub struct CertificatePolicy {
     pub check_validity: bool,
     /// A critical option other than `force-command`, `source-address` and `verify-required`
     /// refuses the certificate. `source-address` is checked against the peer address,
-    /// `verify-required` against the security-key flags; `force-command` is captured only.
+    /// `verify-required` against the security-key flags.
     #[serde(default = "yes")]
     pub refuse_unknown_critical_options: bool,
+    /// A certificate's `force-command` replaces what the client asks to run (else it is only
+    /// captured): `exec`, `shell` and `sftp` subsystem requests reach the backend as `exec`
+    /// of the forced command, with the client's command in `SSH_ORIGINAL_COMMAND`. A forced
+    /// `internal-sftp` leaves the `sftp` subsystem with the engine.
+    #[serde(default)]
+    pub apply_force_command: bool,
+    /// Signature algorithms a CA may use (sshd's `CASignatureAlgorithms`). Empty: any the
+    /// engine verifies.
+    #[serde(default)]
+    pub ca_signature_algorithms: Vec<String>,
+    /// How a session opened with a certificate is held to its `permit-*` extensions. `None`:
+    /// they are only captured.
+    #[serde(default)]
+    pub permissions: Option<CertificatePermissions>,
+}
+
+/// What a certificate without a `permit-*` extension is refused, and how.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CertificatePermissions {
+    /// Answer to `direct-tcpip` without `permit-port-forwarding` (`tcpip-forward` and its
+    /// cancel get REQUEST_FAILURE).
+    pub forwarding_refusal: Refusal,
+    /// DEBUG sent with the refusal of `x11-req` without `permit-X11-forwarding`.
+    #[serde(default)]
+    pub x11_refusal_debug: Option<String>,
+    /// DEBUG sent after a certificate has logged in; `{options}` is each granted one with a
+    /// space before it (`agent-forwarding`, `command`, `no-touch-required`,
+    /// `port-forwarding`, `pty`, `user-rc`, `x11-forwarding`).
+    #[serde(default)]
+    pub options_debug: Option<String>,
 }
 
 impl Default for CertificatePolicy {
@@ -567,6 +602,9 @@ impl Default for CertificatePolicy {
             empty_principals_match_any: false,
             check_validity: true,
             refuse_unknown_critical_options: true,
+            apply_force_command: false,
+            ca_signature_algorithms: Vec::new(),
+            permissions: None,
         }
     }
 }
@@ -634,6 +672,11 @@ pub struct AuthBehaviour {
     /// Keyboard-interactive prompts.
     #[serde(default)]
     pub keyboard_interactive: KeyboardInteractive,
+    /// GSSAPI mechanisms the server takes up, as hexadecimal DER object identifiers. With
+    /// `gssapi-with-mic` among `methods` and one of these offered, the client's token is
+    /// asked for, captured and refused. Empty: the method is refused at once.
+    #[serde(default)]
+    pub gssapi_mechanisms: Vec<String>,
     /// Public-key behaviour.
     #[serde(default)]
     pub publickey: PublicKeyPolicy,
@@ -746,6 +789,10 @@ pub struct CloseOrder {
     /// Only for sessions with (`true`) or without (`false`) a pty; absent: both.
     #[serde(default)]
     pub pty: Option<bool>,
+    /// Only for sessions started with (`true`) or without (`false`) `subsystem`; absent:
+    /// both.
+    #[serde(default)]
+    pub subsystem: Option<bool>,
     /// Only when the client had (`true`) or had not (`false`) sent CHANNEL_EOF when the
     /// session ended; absent: both.
     #[serde(default)]
@@ -812,6 +859,24 @@ pub struct SessionPolicy {
     /// a short command ends.
     #[serde(default)]
     pub backend_delay: DelayRange,
+    /// Request types refused once the channel runs its program (a server that hands them to
+    /// no one by then). They are reported all the same.
+    #[serde(default)]
+    pub refuse_after_start: Vec<String>,
+    /// Reaction to a second `pty-req` on one channel. `None`: it is answered like the first.
+    #[serde(default)]
+    pub second_pty: Option<Reaction>,
+    /// `auth-agent-req@openssh.com` succeeds once per connection; asked again, on any
+    /// channel, it fails.
+    #[serde(default)]
+    pub agent_once: bool,
+    /// The names `signal` takes; it then succeeds only for one of them, on a channel that
+    /// runs its program. Empty: every `signal` succeeds and is handed to the backend.
+    #[serde(default)]
+    pub signal_names: Vec<String>,
+    /// `break` succeeds only on a running program with a terminal.
+    #[serde(default)]
+    pub break_needs_pty: bool,
 }
 
 fn reply_success() -> RequestReply {
@@ -837,6 +902,11 @@ impl Default for SessionPolicy {
             x11_refusal_debug: None,
             start_delay: DelayRange::default(),
             backend_delay: DelayRange::default(),
+            refuse_after_start: Vec::new(),
+            second_pty: None,
+            agent_once: false,
+            signal_names: Vec::new(),
+            break_needs_pty: false,
         }
     }
 }
@@ -852,12 +922,74 @@ pub struct RemoteForwardPolicy {
     #[serde(default)]
     pub assigned_port_range: Option<(u16, u16)>,
     /// `cancel-tcpip-forward` succeeds only for an address and port granted earlier on the
-    /// connection (else it follows `reply`).
+    /// connection (else it follows `reply`). A granted forward, whoever granted it, is always
+    /// cancelled.
     #[serde(default)]
     pub cancel_requires_forward: bool,
     /// Ports below this are refused (non-root users cannot bind them); 0: none.
     #[serde(default)]
     pub refuse_ports_below: u16,
+}
+
+/// What the server's resolver makes of the host of a `direct-tcpip` request. Nothing is
+/// looked up: addresses written as numbers and the names listed here resolve, and get the
+/// persona's `direct_tcpip` reaction; anything else is refused as the reference refuses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectTcpipNames {
+    /// Names that resolve (compared without case): `localhost` and the decoy's own.
+    #[serde(default)]
+    pub resolvable: Vec<String>,
+    /// A name that does not resolve.
+    pub unknown_name: Refusal,
+    /// An empty host.
+    pub empty_name: Refusal,
+    /// A port above 65535 (refused before anything else is looked at).
+    pub bad_port: Refusal,
+}
+
+impl DirectTcpipNames {
+    /// The refusal for `host`; `None` when it resolves.
+    pub(crate) fn refusal(&self, host: &str) -> Option<&Refusal> {
+        if host.is_empty() {
+            return Some(&self.empty_name);
+        }
+        let resolves = inet_aton(host)
+            || host.parse::<std::net::Ipv6Addr>().is_ok()
+            || self.resolvable.iter().any(|n| n.eq_ignore_ascii_case(host));
+        (!resolves).then_some(&self.unknown_name)
+    }
+}
+
+/// Whether `host` is an IPv4 address as `inet_aton` reads one: one to four numbers, decimal,
+/// octal or hexadecimal, the last filling the bytes that are left.
+fn inet_aton(host: &str) -> bool {
+    let number = |part: &str| -> Option<u32> {
+        let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
+        let (digits, radix) = match hex {
+            Some(d) => (d, 16),
+            None if part.len() > 1 && part.starts_with('0') => (&part[1..], 8),
+            None => (part, 10),
+        };
+        // `from_str_radix` would take a sign.
+        if !digits.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        u32::from_str_radix(digits, radix).ok()
+    };
+    let parts: Vec<&str> = host.split('.').take(5).collect();
+    let Some((last, first)) = parts.split_last() else {
+        return false;
+    };
+    let room = match first.len() {
+        0 => u32::MAX,
+        1 => 0x00ff_ffff,
+        2 => 0xffff,
+        3 => 0xff,
+        _ => return false,
+    };
+    first.iter().all(|p| number(p).is_some_and(|n| n <= 0xff))
+        && number(last).is_some_and(|n| n <= room)
 }
 
 /// Connection-protocol behaviour.
@@ -882,6 +1014,9 @@ pub struct ConnectionBehaviour {
     /// `direct-tcpip` (local forwarding) behaviour.
     #[serde(default)]
     pub direct_tcpip: ForwardReaction,
+    /// Which hosts of a `direct-tcpip` request resolve. `None`: the host is not looked at.
+    #[serde(default)]
+    pub direct_tcpip_names: Option<DirectTcpipNames>,
     /// `tcpip-forward` (remote forwarding) behaviour.
     #[serde(default)]
     pub tcpip_forward: RemoteForwardPolicy,
@@ -959,8 +1094,9 @@ pub struct TransportBehaviour {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientGuess {
-    /// RFC 4253 §7: a wrong guess (first key-exchange or host-key choice differs from the
-    /// negotiated one) is ignored, whatever its message number; a right guess is used.
+    /// RFC 4253 §7: a guess is right when the two sides' first key-exchange methods are the
+    /// same and so are their first host-key algorithms; a wrong one is ignored, whatever its
+    /// message number.
     #[default]
     Rfc,
     /// The packet after a flagged KEXINIT is always ignored, right guess or not.
@@ -1051,6 +1187,7 @@ impl Default for ConnectionBehaviour {
             max_channels: default_max_channels(),
             session: SessionPolicy::default(),
             direct_tcpip: ForwardReaction::default(),
+            direct_tcpip_names: None,
             tcpip_forward: RemoteForwardPolicy::default(),
             unknown_channel_type: unknown_channel_refusal(),
             too_many_channels: resource_refusal(),
@@ -1139,6 +1276,11 @@ pub struct RekeyPolicy {
     /// Proposal for re-keys, if different from the initial one.
     #[serde(default)]
     pub rekey_kexinit: Option<KexInitProposal>,
+    /// Reaction to a client's KEXINIT after the first key exchange but before it has
+    /// authenticated; the connection then carries on with the keys it has. `None`: as after
+    /// authentication.
+    #[serde(default)]
+    pub before_auth: Option<Reaction>,
 }
 
 impl Default for RekeyPolicy {
@@ -1149,6 +1291,7 @@ impl Default for RekeyPolicy {
             after_ms: None,
             accept_client_rekey: true,
             rekey_kexinit: None,
+            before_auth: None,
         }
     }
 }
@@ -1238,6 +1381,28 @@ pub struct ViolationPolicy {
     /// The same after a bad packet length (`bad_packet_length`).
     #[serde(default)]
     pub read_on_bad_length: Option<ReadOn>,
+    /// Per message number, the reaction that replaces every other treatment of it (numbers the
+    /// server refuses before looking at them).
+    #[serde(default)]
+    pub refused_messages: std::collections::BTreeMap<u8, Reaction>,
+    /// A `padding_length` below the minimum of 4 (placeholder `{detail}`: the value).
+    /// `None`: `bad_padding`.
+    #[serde(default)]
+    pub short_padding: Option<Reaction>,
+    /// Bytes left after the last field of KEXINIT, of the client's key-exchange value, of
+    /// SERVICE_REQUEST, of a `none`, `password`, `keyboard-interactive` or `publickey`
+    /// request (the last only once the algorithm is known and the key readable) and of
+    /// INFO_RESPONSE. `None`: they are overlooked (those of KEXINIT are reported in its
+    /// event).
+    #[serde(default)]
+    pub trailing_bytes: Option<Reaction>,
+    /// Strings the reference reads as C strings (service, user and method names, passwords,
+    /// keyboard-interactive responses, algorithm names, terminal, command, subsystem,
+    /// environment and signal names, forwarding addresses): with a reaction here, one NUL at
+    /// the end is not part of the string and a NUL anywhere else gets the reaction. `None`:
+    /// the bytes are taken as they are.
+    #[serde(default)]
+    pub embedded_nul: Option<Reaction>,
 }
 
 /// Reading on after a framing error, before the reaction.
@@ -1287,6 +1452,10 @@ impl Default for ViolationPolicy {
             strict_kex_covers_sequence: false,
             read_on_mac_error: None,
             read_on_bad_length: None,
+            refused_messages: std::collections::BTreeMap::new(),
+            short_padding: None,
+            trailing_bytes: None,
+            embedded_nul: None,
         }
     }
 }
@@ -1305,6 +1474,7 @@ pub const SFTP_EXTENSIONS_IMPLEMENTED: &[&str] = &[
     "expand-path@openssh.com",
     "home-directory",
     "copy-data",
+    "users-groups-by-id@openssh.com",
 ];
 
 /// SFTP (protocol version 3 wire format) served by the engine.
@@ -1374,12 +1544,81 @@ pub struct SftpPersona {
     /// `exit-status` when the client ends the subsystem (`None`: no exit status).
     #[serde(default)]
     pub exit_status: Option<u32>,
+    /// `exit-status` when a request that cannot be served ends it (`None`: `exit_status`).
+    #[serde(default)]
+    pub malformed_exit_status: Option<u32>,
+    /// A message of a type the engine does not serve gets no reply (else it is answered as
+    /// unsupported).
+    #[serde(default)]
+    pub ignore_unknown_requests: bool,
+    /// Status for what an operating system reports as a bad descriptor: reading a handle
+    /// opened for writing or the reverse, CLOSE or fsync of a handle that is not open
+    /// (`None`: the `bad_handle` status, which every other use of such a handle gets).
+    #[serde(default)]
+    pub bad_descriptor_status: Option<u32>,
+    /// FSTAT and FSETSTAT of a directory handle fail as an unknown handle does.
+    #[serde(default)]
+    pub fstat_needs_file_handle: bool,
+    /// A READ of zero bytes is answered with empty data (else end of file).
+    #[serde(default)]
+    pub empty_read_is_data: bool,
+    /// Paths reach the operating system as C strings: one with a NUL byte cannot be parsed, an
+    /// empty one names nothing (except to REALPATH), and one that ends in `/` names a
+    /// directory only. Else NUL is a character, and an empty path is the home directory.
+    #[serde(default)]
+    pub posix_paths: bool,
+    /// Status of a READ, a WRITE or a size that reaches beyond offset 2^63 - 1, where a
+    /// signed offset ends (`None`: they are served as any other).
+    #[serde(default)]
+    pub offset_overflow_status: Option<u32>,
     /// Values of the `limits@openssh.com` reply (`None`: from `limits`).
     #[serde(default)]
     pub limits_reply: Option<SftpLimitsReply>,
+    /// Open handles behave as Unix file descriptors: they follow a rename and go on reading a
+    /// removed file, and what is being uploaded shows in `stat` and reads of its path. Else
+    /// each request is served from the file system alone.
+    #[serde(default)]
+    pub posix_files: bool,
+    /// A second SSH_FXP_INIT is answered with SSH_FXP_VERSION again (else it gets nothing).
+    #[serde(default)]
+    pub answer_second_init: bool,
+    /// `exit-status` when a packet longer than `limits.max_packet` ends the subsystem
+    /// (`None`: `malformed_exit_status`).
+    #[serde(default)]
+    pub oversized_exit_status: Option<u32>,
+    /// `copy-data` moves this many bytes at a time and counts each piece off the stated
+    /// length, however much of it there was; what goes wrong with the last piece is not
+    /// reported (`None`: every failure is).
+    #[serde(default)]
+    pub copy_data_piece: Option<u32>,
+    /// `expand-path` and `home-directory` look other users up in the decoy's `/etc/passwd`
+    /// (`None`: they know only the session's user).
+    #[serde(default)]
+    pub user_homes: Option<UserHomes>,
     /// Bounds.
     #[serde(default)]
     pub limits: SftpLimits,
+}
+
+/// What a server that looks users up says of one it does not find.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserHomes {
+    /// `expand-path` of `~name`.
+    pub expand_unknown: SftpStatusReply,
+    /// `home-directory`.
+    pub directory_unknown: SftpStatusReply,
+}
+
+/// An SSH_FXP_STATUS with a text of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SftpStatusReply {
+    /// Status code.
+    pub code: u32,
+    /// Message text (absent: that of `status_messages` for the code).
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 fn default_sftp_subsystems() -> Vec<String> {
@@ -1428,6 +1667,10 @@ pub struct SftpLimits {
     /// Bytes of one upload captured.
     #[serde(default = "default_upload_capture")]
     pub max_upload_capture: usize,
+    /// Bytes held for all uploads open at once; a write that would go past it is accepted
+    /// and left out of the capture, as past `max_upload_capture`.
+    #[serde(default = "default_buffered_capture")]
+    pub max_buffered_capture: usize,
     /// Longest path.
     #[serde(default = "default_max_path")]
     pub max_path: usize,
@@ -1451,6 +1694,9 @@ fn default_sftp_handles() -> u32 {
 fn default_upload_capture() -> usize {
     16 * 1024 * 1024
 }
+fn default_buffered_capture() -> usize {
+    64 * 1024 * 1024
+}
 fn default_max_path() -> usize {
     4096
 }
@@ -1468,6 +1714,7 @@ impl Default for SftpLimits {
             max_read: default_sftp_read(),
             max_handles: default_sftp_handles(),
             max_upload_capture: default_upload_capture(),
+            max_buffered_capture: default_buffered_capture(),
             max_path: default_max_path(),
             max_dir_entries: default_dir_entries(),
             fs_timeout_ms: default_fs_timeout(),
@@ -1485,6 +1732,10 @@ pub struct HandleFormat {
     /// Number of the first handle.
     #[serde(default)]
     pub first: u32,
+    /// The number of the handle closed last is given out again first (else numbers only
+    /// count up).
+    #[serde(default)]
+    pub reuse_last_closed: bool,
 }
 
 /// Encoding of a handle number.
@@ -1562,6 +1813,33 @@ pub struct ScpPersona {
     /// Text of a fatal protocol error (`\x02`); placeholders `{program} {detail}`.
     #[serde(default = "default_scp_protocol_error")]
     pub protocol_error: String,
+    /// The whole line for one kind of protocol error, in place of `protocol_error` with the
+    /// engine's wording; placeholders `{program} {detail} {line}` (`line`: the record, or
+    /// the refused file name).
+    #[serde(default)]
+    pub protocol_error_lines: BTreeMap<ScpProtocolError, String>,
+    /// Protocol errors are sent as warnings (`\x01`); they end the transfer all the same.
+    #[serde(default)]
+    pub protocol_errors_are_warnings: bool,
+    /// A file record's mode must be exactly four octal digits (else up to six are taken).
+    #[serde(default)]
+    pub four_digit_modes: bool,
+    /// An `E` record outside any directory is acknowledged and ends the transfer (else it is
+    /// a protocol error).
+    #[serde(default)]
+    pub end_without_directory_ends: bool,
+    /// Error messages name paths as the command did (else the absolute paths they stand
+    /// for).
+    #[serde(default)]
+    pub report_paths_as_given: bool,
+    /// An upload to a path that ends in `/` and is not a directory fails (`is_a_directory`),
+    /// as opening it would. Else the `/` is overlooked.
+    #[serde(default)]
+    pub posix_paths: bool,
+    /// The remote shell expands `~` and `{a,b}` in the command's paths, and `[…]` among its
+    /// wildcards, as `bash` does. Else only `*` and `?` are expanded.
+    #[serde(default)]
+    pub shell_expansion: bool,
     /// Source mode, a directory named without `-r`: `{reason}` (absent: `is_a_directory`).
     #[serde(default)]
     pub not_regular_file: Option<String>,
@@ -1582,6 +1860,57 @@ pub struct ScpPersona {
     /// Bounds.
     #[serde(default)]
     pub limits: ScpLimits,
+}
+
+impl ScpPersona {
+    /// The byte that starts a protocol-error line.
+    pub(crate) fn error_code(&self) -> u8 {
+        if self.protocol_errors_are_warnings {
+            1
+        } else {
+            2
+        }
+    }
+}
+
+/// The protocol errors `protocol_error_lines` can word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScpProtocolError {
+    /// The first message of an upload is no record.
+    UnrecognisedFirstRecord,
+    /// A later message is no record.
+    ExpectedControlRecord,
+    /// An empty line where a record belongs.
+    EmptyLine,
+    /// A file or directory record: the mode is not octal.
+    BadMode,
+    /// No space after the mode.
+    ModeNotDelimited,
+    /// No digit where the size belongs.
+    SizeNotPresent,
+    /// No space after the size.
+    SizeNotDelimited,
+    /// The size does not fit.
+    SizeOutOfRange,
+    /// The name is empty, `.`, `..` or has a `/`.
+    UnexpectedFilename,
+    /// A time record: no modification time.
+    MtimeNotPresent,
+    /// No space after the modification time.
+    MtimeNotDelimited,
+    /// The modification time's microseconds are wrong.
+    MtimeMicrosecondsNotDelimited,
+    /// No access time.
+    AtimeNotPresent,
+    /// No space after the access time.
+    AtimeNotDelimited,
+    /// The access time's microseconds are wrong.
+    AtimeMicrosecondsNotDelimited,
+    /// A directory record in a transfer without `-r`.
+    DirectoryWithoutRecursive,
+    /// An upload command naming more than one target.
+    AmbiguousTarget,
 }
 
 fn default_scp_programs() -> Vec<String> {
@@ -1680,6 +2009,10 @@ pub struct Limits {
     /// `env` requests kept per channel.
     #[serde(default = "default_env")]
     pub max_env_per_channel: usize,
+    /// Bytes of accepted environment names and values kept per channel; a variable that
+    /// would pass it is refused.
+    #[serde(default = "default_env_bytes")]
+    pub max_env_bytes_per_channel: usize,
     /// Channels opened over the whole connection.
     #[serde(default = "default_total_channels")]
     pub max_channels_total: u32,
@@ -1695,6 +2028,11 @@ pub struct Limits {
     /// Time the handler's forwarding policy may take to decide (then the persona decides).
     #[serde(default = "default_forward_decision")]
     pub forward_decision_ms: u64,
+    /// Bytes of upload content the connection holds in memory at once, over every SFTP
+    /// session, SCP transfer and shell session (`sftp.limits.max_buffered_capture` bounds
+    /// one SFTP session); what would pass it is accepted and left out of the capture.
+    #[serde(default = "default_buffered_uploads")]
+    pub max_buffered_uploads: usize,
 }
 
 fn default_forward_decision() -> u64 {
@@ -1722,6 +2060,12 @@ fn default_total_channels() -> u32 {
 fn default_capture() -> usize {
     65_536
 }
+fn default_buffered_uploads() -> usize {
+    64 * 1024 * 1024
+}
+fn default_env_bytes() -> usize {
+    262_144
+}
 fn default_pending() -> usize {
     1_048_576
 }
@@ -1738,11 +2082,13 @@ impl Default for Limits {
             max_auth_requests: default_auth_requests(),
             max_key_exchanges: default_kex_count(),
             max_env_per_channel: default_env(),
+            max_env_bytes_per_channel: default_env_bytes(),
             max_channels_total: default_total_channels(),
             max_forward_capture: default_capture(),
             max_pending_output: default_pending(),
             write_stall_ms: default_write_stall(),
             forward_decision_ms: default_forward_decision(),
+            max_buffered_uploads: default_buffered_uploads(),
         }
     }
 }
@@ -1814,6 +2160,14 @@ impl SshPersona {
         for m in &self.auth.methods {
             if !algorithms::is_valid_name(m) {
                 issue("auth.methods", format!("invalid method name {m:?}"));
+            }
+        }
+        for (i, oid) in self.auth.gssapi_mechanisms.iter().enumerate() {
+            if oid.is_empty() || oid.len() % 2 != 0 || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+                issue(
+                    &format!("auth.gssapi_mechanisms[{i}]"),
+                    "must be a DER object identifier in hexadecimal".to_owned(),
+                );
             }
         }
         let kbd = &self.auth.keyboard_interactive;
@@ -2099,5 +2453,50 @@ mod tests {
         assert!(wildcard_match("L?NG*", "LANGUAGE"));
         assert!(wildcard_match("*", ""));
         assert!(!wildcard_match("a*b", "acd"));
+    }
+}
+
+#[cfg(test)]
+mod direct_tcpip_names {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn names() -> DirectTcpipNames {
+        let refusal = |description: &str| Refusal {
+            code: 2,
+            description: description.to_owned(),
+            language: String::new(),
+        };
+        DirectTcpipNames {
+            resolvable: vec!["localhost".to_owned(), "nwt-bastion01".to_owned()],
+            unknown_name: refusal("unknown"),
+            empty_name: refusal("empty"),
+            bad_port: refusal("port"),
+        }
+    }
+
+    #[test]
+    fn what_the_reference_resolved_and_what_it_did_not() {
+        let names = names();
+        for host in [
+            "127.0.0.1", "127.1", "2130706433", "0x7f.0.0.1", "010.0.0.1", "::1", "localhost",
+            "LocalHost", "nwt-bastion01", "0",
+        ] {
+            assert_eq!(names.refusal(host), None, "{host}");
+        }
+        for host in [
+            "[::1]", "::1%lo", "nosuchhost.invalid", "a b", "1.2.3.4.5", "256.0.0.1", "+1",
+            "1.+2", "08", "0x", "1..2", "127.0.0.1.",
+        ] {
+            assert_eq!(names.refusal(host), Some(&names.unknown_name), "{host}");
+        }
+        assert_eq!(names.refusal(""), Some(&names.empty_name));
+    }
+
+    proptest! {
+        #[test]
+        fn any_host_is_classified(host in ".{0,64}") {
+            let _ = names().refusal(&host);
+        }
     }
 }

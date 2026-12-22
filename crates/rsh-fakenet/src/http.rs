@@ -8,6 +8,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use rsh_base::BoxedIo;
 use serde::{Deserialize, Serialize};
+use tokio::io::AsyncReadExt as _;
 
 use crate::config::{ConfigError, HeaderSpec, NamePattern, Payload};
 use crate::events::{Answer, FakeNetEvent, HttpRequestRecord, PayloadSummary, Protocol};
@@ -151,6 +152,12 @@ pub struct H2Settings {
     pub max_frame_size: u32,
     /// Bound on the decoded header list of one request.
     pub max_header_list_size: u32,
+    /// Raw bytes of the `101` response that accepts an `Upgrade: h2c` request on a cleartext
+    /// connection; the connection then speaks HTTP/2 and the upgrading request is answered
+    /// as its stream 1. `None` (the default) answers such a request as HTTP/1.1. Upgrading
+    /// needs `enabled`, an HTTP/1.1 request without a body, `Connection` naming `Upgrade`
+    /// and `HTTP2-Settings`, and one well-formed `HTTP2-Settings` header.
+    pub upgrade_response: Option<String>,
     /// Pseudo-header order and other client details are not exposed by the decoder; the
     /// raw stream recorded by the caller keeps them.
     pub handshake_timeout_ms: u64,
@@ -164,6 +171,7 @@ impl Default for H2Settings {
             initial_window_size: 65_535,
             max_frame_size: 16_384,
             max_header_list_size: 16 * 1024,
+            upgrade_response: None,
             handshake_timeout_ms: 10_000,
         }
     }
@@ -259,6 +267,13 @@ impl HttpPersona {
             return Err(ConfigError::new(
                 "http.h2: max_concurrent_streams 1..=1000, max_frame_size 16384..=16777215, \
                  initial_window_size 1..=2^31-1, max_header_list_size >= 256, handshake_timeout_ms > 0",
+            ));
+        }
+        if let Some(r) = &h.upgrade_response
+            && (!r.starts_with("HTTP/1.1 101") || !r.ends_with("\r\n\r\n") || r.len() > 4096)
+        {
+            return Err(ConfigError::new(
+                "http.h2.upgrade_response: a complete HTTP/1.1 101 response head",
             ));
         }
         for p in &self.doh.paths {
@@ -449,6 +464,55 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     }
 }
 
+/// Whether `host` can be written into a URL without changing what the URL names (no user
+/// information, path, query or fragment delimiters).
+fn plausible_host(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 253
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+}
+
+/// Whether the target of a request is in absolute form.
+fn is_absolute(target: &str) -> bool {
+    target.starts_with("http://") || target.starts_with("https://")
+}
+
+/// The URL the fetch proxy may be asked for on behalf of a request, or `None` when the host
+/// or target cannot be put into one faithfully (then nothing is fetched).
+fn url_to_fetch(tls: bool, host: &str, port: u16, target: &str) -> Option<String> {
+    if is_absolute(target) {
+        return Some(target.to_owned());
+    }
+    if !target.starts_with('/') || !plausible_host(host) {
+        return None;
+    }
+    let (scheme, default) = if tls { ("https", 443) } else { ("http", 80) };
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Some(if port == default {
+        format!("{scheme}://{host}{target}")
+    } else {
+        format!("{scheme}://{host}:{port}{target}")
+    })
+}
+
+/// The path rules are matched against: that of the URL for an absolute-form target.
+fn rule_path(target: &str) -> &str {
+    let path = match target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("https://"))
+    {
+        Some(rest) => rest.find('/').and_then(|i| rest.get(i..)).unwrap_or("/"),
+        None => target,
+    };
+    path.split(['?', '#']).next().unwrap_or("")
+}
+
 /// The first "head" of the HTTP/2 connection preface (RFC 9113 §3.4).
 const H2_PREFACE_HEAD: &[u8] = b"PRI * HTTP/2.0\r\n\r\n";
 
@@ -467,7 +531,12 @@ fn is_connection_specific(name: &str) -> bool {
 
 /// Serves HTTP/2 on `io` (the preface not yet consumed) until the client closes, a limit is
 /// reached, or the connection idles. Streams are answered one at a time, in arrival order.
-async fn serve_h2(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> HttpExit {
+async fn serve_h2(
+    shared: &Shared,
+    st: &mut ConnState,
+    io: BoxedIo,
+    mut upgraded: bool,
+) -> HttpExit {
     let persona = &shared.cfg.http;
     let h = &persona.h2;
     let idle = Duration::from_millis(shared.cfg.limits.idle_timeout_ms);
@@ -520,15 +589,23 @@ async fn serve_h2(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> HttpExit 
         };
         served = served.saturating_add(1);
         let handled = {
-            let stream = h2_stream(shared, st, req, respond);
+            let deadline = st.deadline;
+            let stream = h2_stream(shared, st, req, respond, std::mem::take(&mut upgraded));
             tokio::pin!(stream);
-            let deadline = st.deadline.min(tokio::time::Instant::now() + idle);
-            tokio::select! {
-                () = &mut stream => true,
-                // Keep the connection moving (body frames, window updates) meanwhile.
-                _ = std::future::poll_fn(|cx| conn.poll_closed(cx)) => false,
-                () = tokio::time::sleep_until(deadline) => false,
-            }
+            let mut open = true;
+            let finished = tokio::time::timeout_at(deadline, async {
+                tokio::select! {
+                    () = &mut stream => return,
+                    // Keep the connection moving (body frames, window updates) meanwhile.
+                    _ = std::future::poll_fn(|cx| conn.poll_closed(cx)) => {}
+                }
+                // The client is gone; what it asked is still recorded.
+                open = false;
+                (&mut stream).await;
+            })
+            .await
+            .is_ok();
+            finished && open
         };
         if !handled {
             return HttpExit::Done;
@@ -572,6 +649,7 @@ async fn h2_stream(
     st: &ConnState,
     req: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
+    upgraded: bool,
 ) {
     let persona = &shared.cfg.http;
     let idle = Duration::from_millis(shared.cfg.limits.idle_timeout_ms);
@@ -596,13 +674,17 @@ async fn h2_stream(
         .map(|a| a.as_str().to_owned())
         .or_else(|| header(&headers, "host").map(str::to_owned));
     let default_port = if st.ctx.tls { 443 } else { 80 };
-    let host = authority
+    let named = authority
         .as_deref()
-        .map(|a| split_host_port(a, default_port).0)
-        .filter(|h| !h.is_empty())
+        .map(|a| split_host_port(a, default_port))
+        .filter(|(h, _)| !h.is_empty());
+    let port = named.as_ref().map_or(default_port, |(_, p)| *p);
+    let host = named
+        .map(|(h, _)| h)
         .or_else(|| st.ctx.destination_name.clone())
         .unwrap_or_else(|| st.ctx.destination.ip().to_string());
     let host = truncate_str(&host, 255);
+    let fetch_url = url_to_fetch(st.ctx.tls, &host, port, &target);
     let scheme = parts
         .uri
         .scheme_str()
@@ -620,7 +702,12 @@ async fn h2_stream(
         head_raw.extend_from_slice(format!("{n}: {v}\r\n").as_bytes());
     }
     head_raw.extend_from_slice(b"\r\n");
-    let mut notes = vec!["http/2 (head reconstructed from decoded headers)".to_owned()];
+    // The upgrading request was recorded as it arrived, in HTTP/1.1.
+    let mut notes = vec![if upgraded {
+        "http/2 stream 1 of an h2c upgrade".to_owned()
+    } else {
+        "http/2 (head reconstructed from decoded headers)".to_owned()
+    }];
     let mut body_summary = None;
     match &body {
         Body::Data(data, total) => {
@@ -642,24 +729,34 @@ async fn h2_stream(
     }
     let mut ctx = st.ctx_now(shared);
     ctx.destination_name = Some(host.clone());
-    shared.emit(FakeNetEvent::HttpRequest {
-        ctx,
-        request: HttpRequestRecord {
-            method: method.clone(),
-            target: target.clone(),
-            version: None,
-            host: Some(host.clone()),
-            headers: headers.clone(),
-            head_raw,
-            body: body_summary.clone(),
-            malformed: match &body {
-                Body::Malformed(why) => Some(why.clone()),
-                _ => None,
+    if !upgraded {
+        shared.emit(FakeNetEvent::HttpRequest {
+            ctx,
+            request: HttpRequestRecord {
+                method: method.clone(),
+                target: target.clone(),
+                version: None,
+                host: Some(host.clone()),
+                headers: headers.clone(),
+                head_raw,
+                body: body_summary.clone(),
+                malformed: match &body {
+                    Body::Malformed(why) => Some(why.clone()),
+                    _ => None,
+                },
             },
-        },
-    });
+        });
+    }
     let (out, answer) = decide(
-        shared, st, &method, &host, &target, &url, &headers, &body, &mut notes,
+        shared,
+        st,
+        &method,
+        &host,
+        &target,
+        fetch_url.as_deref(),
+        &headers,
+        &body,
+        &mut notes,
     )
     .await;
     let status = http::StatusCode::from_u16(out.status)
@@ -723,6 +820,159 @@ async fn h2_stream(
     shared.emit(FakeNetEvent::Verdict(v));
 }
 
+/// The client connection preface (RFC 9113 §3.4).
+const H2_PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+const H2_FRAME_HEAD: usize = 9;
+/// Largest frame a peer may send before knowing our settings, and so the largest we build.
+const H2_DEFAULT_FRAME: usize = 16_384;
+
+/// An HPACK integer with a 7-bit prefix (RFC 7541 §5.1), without Huffman coding.
+fn hpack_string(out: &mut Vec<u8>, text: &[u8]) {
+    let mut n = text.len();
+    if n < 127 {
+        out.push(u8::try_from(n).unwrap_or(0));
+    } else {
+        out.push(127);
+        n -= 127;
+        while n >= 128 {
+            out.push(u8::try_from(n % 128).unwrap_or(0) | 0x80);
+            n /= 128;
+        }
+        out.push(u8::try_from(n).unwrap_or(0));
+    }
+    out.extend_from_slice(text);
+}
+
+/// Whether `value`, a comma-separated list, names `token`.
+fn has_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|t| t.trim().eq_ignore_ascii_case(token))
+}
+
+/// The `HEADERS` frame of stream 1 for a request that asks to upgrade to h2c; `None` when it
+/// does not ask properly (RFC 7540 §3.2) or would not fit one frame.
+fn upgrade_stream(method: &str, target: &str, headers: &[(String, String)]) -> Option<Vec<u8>> {
+    let all = |name: &'static str| {
+        headers
+            .iter()
+            .filter(move |(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let asks = |name: &'static str, token: &str| all(name).any(|v| has_token(v, token));
+    if !asks("upgrade", "h2c")
+        || !asks("connection", "upgrade")
+        || !asks("connection", "http2-settings")
+    {
+        return None;
+    }
+    let mut settings = all("http2-settings");
+    let (Some(value), None) = (settings.next(), settings.next()) else {
+        return None;
+    };
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(value.trim().trim_end_matches('='))
+        .ok()?;
+    if !decoded.len().is_multiple_of(6) {
+        return None;
+    }
+    // Literal fields without indexing (RFC 7541 §6.2.2), which leave the dynamic table alone.
+    let mut block = Vec::new();
+    let mut field = |name: &str, value: &str| {
+        block.push(0);
+        hpack_string(&mut block, name.as_bytes());
+        hpack_string(&mut block, value.as_bytes());
+    };
+    let path = match target.split_once("://") {
+        Some((_, rest)) => rest.find('/').and_then(|i| rest.get(i..)).unwrap_or("/"),
+        None => target,
+    };
+    field(":method", method);
+    field(":scheme", "http");
+    field(":path", path);
+    if let Some(host) = all("host").next() {
+        field(":authority", host);
+    }
+    for (name, value) in headers {
+        let name = name.to_ascii_lowercase();
+        if is_connection_specific(&name)
+            || name == "host"
+            || name == "http2-settings"
+            || name == "te"
+        {
+            continue;
+        }
+        field(&name, value);
+    }
+    if block.len() > H2_DEFAULT_FRAME {
+        return None;
+    }
+    let length = u32::try_from(block.len()).ok()?.to_be_bytes();
+    let mut frame = Vec::with_capacity(H2_FRAME_HEAD.saturating_add(block.len()));
+    frame.extend_from_slice(length.get(1..)?);
+    // HEADERS, END_STREAM | END_HEADERS, stream 1.
+    frame.extend_from_slice(&[1, 0x05, 0, 0, 0, 1]);
+    frame.extend_from_slice(&block);
+    Some(frame)
+}
+
+/// Reads the client's preface and first `SETTINGS` frame after the `101`, then serves HTTP/2
+/// with `stream_1` placed after them, as though the client had sent it.
+async fn upgrade_to_h2(
+    shared: &Shared,
+    st: &mut ConnState,
+    mut io: BoxedIo,
+    mut seen: Vec<u8>,
+    stream_1: Vec<u8>,
+) -> HttpExit {
+    let persona = &shared.cfg.http;
+    let until = st
+        .deadline
+        .min(tokio::time::Instant::now() + Duration::from_millis(persona.h2.handshake_timeout_ms));
+    let settings_head = H2_PREFACE.len() + H2_FRAME_HEAD;
+    let mut chunk = [0u8; 1024];
+    let end = loop {
+        let preface = seen.len().min(H2_PREFACE.len());
+        if seen.get(..preface) != H2_PREFACE.get(..preface) {
+            break None;
+        }
+        if let Some(&[l0, l1, l2, kind, flags, s0, s1, s2, s3]) =
+            seen.get(H2_PREFACE.len()..settings_head)
+        {
+            let length = usize::from(l0) << 16 | usize::from(l1) << 8 | usize::from(l2);
+            // SETTINGS, not an acknowledgement, on stream 0.
+            if kind != 4
+                || flags & 1 != 0
+                || u32::from_be_bytes([s0, s1, s2, s3]) != 0
+                || length > H2_DEFAULT_FRAME
+            {
+                break None;
+            }
+            if seen.len() >= settings_head.saturating_add(length) {
+                break Some(settings_head.saturating_add(length));
+            }
+        }
+        match tokio::time::timeout_at(until, io.read(&mut chunk)).await {
+            Ok(Ok(n)) if n > 0 => seen.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+            _ => break None,
+        }
+    };
+    let Some(end) = end else {
+        shared.anomaly(
+            st,
+            Protocol::Http,
+            crate::events::AnomalyKind::Malformed,
+            "h2c upgrade without an HTTP/2 preface",
+        );
+        return HttpExit::Done;
+    };
+    let rest = seen.split_off(end.min(seen.len()));
+    seen.extend_from_slice(&stream_1);
+    seen.extend_from_slice(&rest);
+    serve_h2(shared, st, Box::new(Prefixed::new(seen, io)), true).await
+}
+
 /// Serves HTTP on `io` until the client closes, a limit is reached, or a tunnel starts.
 pub(crate) async fn serve(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> HttpExit {
     let persona = &shared.cfg.http;
@@ -740,7 +990,7 @@ pub(crate) async fn serve(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> H
                 let (io, rest) = r.into_parts();
                 let mut replay = h;
                 replay.extend_from_slice(&rest);
-                return serve_h2(shared, st, Box::new(Prefixed::new(replay, io))).await;
+                return serve_h2(shared, st, Box::new(Prefixed::new(replay, io)), false).await;
             }
             Ok(Head::Complete(h)) => h,
             Ok(Head::Eof(rest)) if rest.is_empty() => return HttpExit::Done,
@@ -796,15 +1046,18 @@ pub(crate) async fn serve(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> H
 
         let host_header = header(&headers, "host").map(str::to_owned);
         let default_port = if st.ctx.tls { 443 } else { 80 };
-        let absolute = target.starts_with("http://") || target.starts_with("https://");
+        let absolute = is_absolute(&target);
+        let named = host_header
+            .as_deref()
+            .map(|h| split_host_port(h, default_port))
+            .filter(|(h, _)| !h.is_empty());
+        let port = named.as_ref().map_or(default_port, |(_, p)| *p);
         let host = if absolute {
             url::Url::parse(&target)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_owned))
         } else {
-            host_header
-                .as_deref()
-                .map(|h| split_host_port(h, default_port).0)
+            named.map(|(h, _)| h)
         }
         .filter(|h| !h.is_empty())
         .or_else(|| st.ctx.destination_name.clone())
@@ -953,6 +1206,34 @@ pub(crate) async fn serve(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> H
             request: record,
         });
 
+        if let Some(accept) = &persona.h2.upgrade_response
+            && persona.h2.enabled
+            && !st.ctx.tls
+            && version == Some(1)
+            && matches!(body, Body::None)
+            && !te_chunked
+            && let Some(stream_1) = upgrade_stream(&method, &target, &headers)
+        {
+            if r.write_all(accept.as_bytes()).await.is_err() {
+                return HttpExit::Done;
+            }
+            let mut v = shared.verdict(
+                st,
+                Protocol::Http,
+                format!(
+                    "h2c upgrade {}",
+                    truncate_str(&format!("{host}{target}"), 512)
+                ),
+                Answer::Sinkholed,
+            );
+            v.bytes_in = st.counters.inbound().saturating_sub(in_before);
+            v.bytes_out = st.counters.outbound().saturating_sub(out_before);
+            v.notes.push("upgrade accepted".into());
+            shared.emit(FakeNetEvent::Verdict(v));
+            let (io, rest) = r.into_parts();
+            return upgrade_to_h2(shared, st, io, rest.to_vec(), stream_1).await;
+        }
+
         let conn_hdr = header(&headers, "connection").map(str::to_ascii_lowercase);
         let keep_alive_10 = version == Some(0)
             && conn_hdr
@@ -965,13 +1246,14 @@ pub(crate) async fn serve(shared: &Shared, st: &mut ConnState, io: BoxedIo) -> H
             close = true;
         }
 
+        let fetch_url = url_to_fetch(st.ctx.tls, &host, port, &target);
         let (outgoing, answer) = decide(
             shared,
             st,
             &method,
             &host,
             &target,
-            &url_for_record,
+            fetch_url.as_deref(),
             &headers,
             &body,
             &mut notes,
@@ -1049,7 +1331,7 @@ async fn decide(
     method: &str,
     host: &str,
     target: &str,
-    url: &str,
+    fetch_url: Option<&str>,
     headers: &[(String, String)],
     body: &Body,
     notes: &mut Vec<String>,
@@ -1092,14 +1374,17 @@ async fn decide(
             return (from_spec(&persona.bad_request), Answer::Sinkholed);
         }
     }
-    let path = target.split('?').next().unwrap_or("");
-    let (spec, may_fetch) = persona.select(method, host, path);
+    let (spec, may_fetch) = persona.select(method, host, rule_path(target));
     let mut out = from_spec(spec);
     let mut answer = Answer::Sinkholed;
     if may_fetch
         && method.eq_ignore_ascii_case("GET")
         && shared.fetch.is_enabled_for(st.ctx.session.as_ref())
     {
+        let Some(url) = fetch_url else {
+            notes.push("fetch refused: request does not name a URL".into());
+            return (out, answer);
+        };
         let req = FetchRequest {
             url: url.to_owned(),
             session: st.ctx.session.clone(),
@@ -1191,6 +1476,78 @@ mod tests {
             split_host_port("2001:db8::1", 443),
             ("2001:db8::1".into(), 443)
         );
+    }
+
+    fn asking(extra: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut h = vec![
+            ("Host", "a.example"),
+            ("Connection", "Upgrade, HTTP2-Settings"),
+            ("Upgrade", "h2c"),
+            ("HTTP2-Settings", "AAMAAABkAAQAoAAAAAIAAAAA"),
+        ];
+        h.extend_from_slice(extra);
+        h.iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn only_a_proper_h2c_request_is_upgraded() {
+        let frame = upgrade_stream("GET", "http://a.example/x?q=1", &asking(&[("X-A", "b")]))
+            .expect("upgrade");
+        assert_eq!(&frame[3..9], &[1, 5, 0, 0, 0, 1]);
+        assert_eq!(
+            usize::from(frame[2]) + (usize::from(frame[1]) << 8),
+            frame.len() - 9
+        );
+        let block = String::from_utf8_lossy(&frame[9..]);
+        for part in [":method", "GET", "/x?q=1", ":authority", "a.example", "x-a"] {
+            assert!(block.contains(part), "{part} in {block:?}");
+        }
+        for absent in ["connection", "upgrade", "http2-settings", "\u{4}host"] {
+            assert!(!block.contains(absent), "{absent} in {block:?}");
+        }
+
+        let without = |name: &str| -> Vec<(String, String)> {
+            asking(&[]).into_iter().filter(|(n, _)| n != name).collect()
+        };
+        for name in ["Connection", "Upgrade", "HTTP2-Settings"] {
+            assert_eq!(upgrade_stream("GET", "/", &without(name)), None, "{name}");
+        }
+        for (name, value) in [
+            ("HTTP2-Settings", "!!"),
+            ("HTTP2-Settings", "AAMA"),
+            ("Upgrade", "websocket"),
+            ("Connection", "upgrade"),
+        ] {
+            let mut h = without(name);
+            h.push((name.to_string(), value.to_string()));
+            assert_eq!(upgrade_stream("GET", "/", &h), None, "{name}: {value}");
+        }
+        // Two settings headers, or a head too large for one frame.
+        let twice = asking(&[("HTTP2-Settings", "")]);
+        assert_eq!(upgrade_stream("GET", "/", &twice), None);
+        let huge = "a".repeat(20_000);
+        assert_eq!(upgrade_stream("GET", "/", &asking(&[("X-A", &huge)])), None);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn upgrade_frames_are_well_formed(
+            method in "\\PC{0,20}",
+            target in "\\PC{0,200}",
+            name in "[a-zA-Z0-9-]{1,40}",
+            value in "\\PC{0,300}",
+        ) {
+            let headers = asking(&[(&name, &value)]);
+            if let Some(frame) = upgrade_stream(&method, &target, &headers) {
+                let length = usize::from(frame[0]) << 16
+                    | usize::from(frame[1]) << 8
+                    | usize::from(frame[2]);
+                proptest::prop_assert_eq!(length, frame.len() - 9);
+                proptest::prop_assert!(length <= H2_DEFAULT_FRAME);
+            }
+        }
     }
 
     #[test]

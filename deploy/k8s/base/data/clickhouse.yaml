@@ -74,6 +74,7 @@ spec:
             - name: tls
               secret:
                 secretName: rsh-events-tls
+                defaultMode: 0440
             - name: tmp
               emptyDir:
                 sizeLimit: 1Gi

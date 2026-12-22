@@ -18,7 +18,8 @@ use serde_json::Value;
 
 use super::docs::{DocKind, DocMode};
 use crate::records::{
-    AlertAction, AlertState, Derived, DerivedRecord, FindingRecord, PublicationDecision,
+    AlertAction, AlertState, CloseReason, Derived, DerivedRecord, FindingRecord,
+    PublicationDecision,
 };
 
 /// Longest text column written from a record, bytes.
@@ -59,7 +60,11 @@ pub fn doc_of(d: &Derived) -> Option<DocPut> {
         DerivedRecord::Visit(v) => (
             DocKind::Visit,
             format!("visit:{}", v.visit_id),
-            DocMode::Versioned(v.version),
+            if v.close_reason == Some(CloseReason::Superseded) {
+                DocMode::Replace(v.version)
+            } else {
+                DocMode::Versioned(v.version)
+            },
         ),
         DerivedRecord::Finding(_) => (DocKind::Finding, d.key.clone(), DocMode::Once),
         DerivedRecord::TokenTrip(_) => (DocKind::TokenTrip, d.key.clone(), DocMode::Once),

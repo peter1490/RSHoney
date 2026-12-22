@@ -6,7 +6,9 @@ use std::io::{Read, Write};
 use std::time::Duration;
 
 use common::*;
-use rsh_proto_mysql::{AnomalyKind, EndReason, MyEventKind, MyPersona};
+use rsh_proto_mysql::{
+    AnomalyKind, EndReason, MyEventKind, MyPersona, PRE_AUTH_ALLOWANCE, PreAuthBudget,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 const CAPS: u32 = cap::BASE | cap::DEPRECATE_EOF | cap::MULTI_STATEMENTS;
@@ -179,6 +181,68 @@ async fn payload_split_across_maximum_size_packets() {
     );
     let (s, _) = finish_parts(raw.s, task, log).await;
     assert!(s.bytes_in > 0xff_ffff);
+}
+
+/// A header that declares `len` bytes as the first packet after the greeting.
+async fn declare(h: &mut Harness, len: u32) {
+    let mut raw = Raw::new(&mut h.client);
+    raw.read().await.expect("greeting");
+    let mut hdr = len.to_le_bytes()[..3].to_vec();
+    hdr.push(1);
+    h.client.write_all(&hdr).await.unwrap();
+}
+
+/// Lets the engines run until `done`.
+async fn until(done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("condition not reached");
+}
+
+#[tokio::test]
+async fn connections_not_logged_in_share_a_memory_budget() {
+    let budget = PreAuthBudget::new(4 << 20);
+    let listener = |budget: &std::sync::Arc<PreAuthBudget>| {
+        let mut p = alpha();
+        p.limits.max_payload = 8 << 20;
+        let mut o = Opts::new(p);
+        o.services = Some(services(None).with_pre_auth_budget(budget.clone()));
+        start(o)
+    };
+    // One large declaration fits, and its bytes are counted before they arrive.
+    let mut a = listener(&budget);
+    declare(&mut a, 3 << 20).await;
+    until(|| budget.used() == (3 << 20) - PRE_AUTH_ALLOWANCE).await;
+    // A second one does not: refused as an oversized packet is, and recorded.
+    let mut b = listener(&budget);
+    declare(&mut b, 3 << 20).await;
+    let (_, e) = Raw::new(&mut b.client).read().await.expect("refusal");
+    assert!(parse_err(&e).err_message().contains("packet above"));
+    let (summary, events) = finish(b).await;
+    assert_eq!(summary.end_reason, EndReason::Oversized);
+    assert!(events.iter().any(|e| matches!(
+        e.kind,
+        MyEventKind::Anomaly {
+            kind: AnomalyKind::PreAuthBudget {
+                length: 3_145_728,
+                limit: 4_194_304
+            }
+        }
+    )));
+    // An ordinary login needs nothing from the budget.
+    let c = listener(&budget);
+    let mut raw = Raw::new(c.client);
+    let (_, last) = login(&mut raw, CAPS, "admin", "s3cret", None).await;
+    assert_eq!(last[0], 0, "{:?}", parse_err(&last));
+    assert_eq!(budget.used(), (3 << 20) - PRE_AUTH_ALLOWANCE);
+    // The share comes back when the connection ends.
+    drop(a.client);
+    a.task.await.unwrap().unwrap();
+    assert_eq!(budget.used(), 0);
 }
 
 #[tokio::test]

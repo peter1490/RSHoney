@@ -8,10 +8,11 @@ use std::time::Duration;
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use rsh_proto_ike::codec::{self, CodecLimits};
-use rsh_proto_ike::crypto::{EncrAlg, HashAlg};
+use rsh_proto_ike::codec::{self, Body, CodecLimits, FragmentV1, Payload, pt};
+use rsh_proto_ike::crypto::{EncrAlg, HashAlg, cipher, ikev1};
+use rsh_proto_ike::persona::{V1Fragmentation, V1Payload};
 use rsh_proto_ike::responder::Rate;
-use rsh_proto_ike::{Limits, ResponderConfig};
+use rsh_proto_ike::{IkePersona, Limits, ResponderConfig};
 use support::*;
 
 fn limits() -> Limits {
@@ -216,4 +217,225 @@ proptest! {
         }
         check_bounds(&h)?;
     }
+}
+
+/// Persona A with everything that is off by default switched on: IKEv1 fragmentation (from
+/// any initiator) and XAUTH with mode-config.
+fn everything_on() -> IkePersona {
+    let mut p = xauth_persona("illustrative-a-main-key");
+    let v1 = p.ikev1.as_mut().unwrap();
+    v1.fragmentation = Some(V1Fragmentation {
+        client_vendor_ids: vec![],
+        max_fragments: 6,
+        fragment_responses_over: None,
+        payload_header_byte: 0,
+        first_fragment_id: None,
+    });
+    for t in &mut v1.main_sa_response.payloads {
+        assert!(!matches!(t.payload, V1Payload::CertRequest { .. }));
+    }
+    p.validate().unwrap();
+    p
+}
+
+fn full_harness(seed: u64) -> Harness {
+    let cfg = ResponderConfig {
+        limits: limits(),
+        ..config()
+    };
+    Harness::with(
+        everything_on(),
+        cfg,
+        seed,
+        Arc::new(TestAuth {
+            accept: true,
+            ..TestAuth::default()
+        }),
+    )
+}
+
+/// The initiator's side of an XAUTH exchange up to the responder's request: the harness, the
+/// client, its keys and the last ciphertext block of phase 1.
+struct Phase1Done {
+    h: Harness,
+    client: V1Client,
+    keys: ikev1::V1Keys,
+    last_block: Vec<u8>,
+    request_id: u32,
+    /// The reply to the request chains on its last ciphertext block.
+    request_last_block: Vec<u8>,
+}
+
+fn xauth_started(seed: u64) -> Phase1Done {
+    let mut h = full_harness(seed);
+    let mut client = V1Client::new(
+        seed,
+        &[V1Offer {
+            auth: 65001,
+            ..V1_AES128_SHA1_PSK_G2
+        }],
+    );
+    let mm2 = one_send(&h.send(PEER, LOCAL, &client.mm1()));
+    let mm3 = client.mm3(&mm2, None);
+    let mm4 = one_send(&h.send(PEER, LOCAL, &mm3));
+    client.read_mm4(&mm4);
+    let (_, keys) = client.keys(
+        HashAlg::Sha1,
+        EncrAlg::AesCbc { key_bits: 128 },
+        b"illustrative-a-main-key",
+    );
+    let mm5 = client.mm5(
+        HashAlg::Sha1,
+        EncrAlg::AesCbc { key_bits: 128 },
+        b"illustrative-a-main-key",
+    );
+    let actions = h.send(PEER, LOCAL, &mm5);
+    let request = authorizations(&actions).pop().expect("policy asked");
+    let actions = h.decide(&request, true);
+    let sent = sends(&actions);
+    let last_block = sent[0].bytes[sent[0].bytes.len() - 16..].to_vec();
+    let request_id = parse(&sent[1].bytes).header.message_id;
+    let request_last_block = sent[1].bytes[sent[1].bytes.len() - 16..].to_vec();
+    Phase1Done {
+        h,
+        client,
+        keys,
+        last_block,
+        request_id,
+        request_last_block,
+    }
+}
+
+impl Phase1Done {
+    /// An encrypted transaction message whose plaintext is `chain` (first payload type
+    /// `first`), IV and padding made as the protocol says.
+    fn transaction(&self, msg_id: u32, first: u8, chain: &[u8]) -> Vec<u8> {
+        let iv = if msg_id == self.request_id {
+            self.request_last_block.clone()
+        } else {
+            HashAlg::Sha1.digest(&[&self.last_block, &msg_id.to_be_bytes()])[..16].to_vec()
+        };
+        let mut plain = chain.to_vec();
+        plain.resize(plain.len().div_ceil(16).max(1) * 16, 0);
+        cipher::cbc_encrypt(
+            EncrAlg::AesCbc { key_bits: 128 },
+            &self.keys.enc_key,
+            &iv,
+            &mut plain,
+        )
+        .unwrap();
+        let mut header = v1_header(self.client.i_spi, self.client.r_spi, 6, 1, msg_id);
+        header.next_payload = first;
+        header.length = u32::try_from(28 + plain.len()).unwrap();
+        let mut out = header_bytes(&header);
+        out.extend_from_slice(&plain);
+        out
+    }
+
+    /// `HASH(1), ATTR` with a correct hash over `attr_payload`.
+    fn hashed(&self, msg_id: u32, attr_body: &[u8]) -> Vec<u8> {
+        let mut attr = vec![0, 0];
+        attr.extend_from_slice(&u16::try_from(attr_body.len() + 4).unwrap().to_be_bytes());
+        attr.extend_from_slice(attr_body);
+        let hash = ikev1::informational_hash(HashAlg::Sha1, &self.keys.skeyid_a, msg_id, &attr);
+        let mut chain = vec![pt::V1_ATTR, 0];
+        chain.extend_from_slice(&u16::try_from(hash.len() + 4).unwrap().to_be_bytes());
+        chain.extend_from_slice(&hash);
+        chain.extend_from_slice(&attr);
+        chain
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 128, ..ProptestConfig::default() })]
+
+    /// Fragment payloads of any content, numbering and order: no panic, bounded state.
+    #[test]
+    fn arbitrary_fragments_are_bounded(
+        frags in vec(
+            (any::<u16>(), 0u8..12, any::<bool>(), vec(any::<u8>(), 0..300), any::<bool>()),
+            1..24,
+        ),
+        seed in 0u64..4,
+    ) {
+        let mut h = full_harness(seed);
+        let mut client = V1Client::new(seed, &[V1_AES128_SHA1_PSK_G2]);
+        let mm2 = one_send(&h.send(PEER, LOCAL, &client.mm1()));
+        let _ = client.mm3(&mm2, None);
+        for (id, number, last, data, encrypted) in frags {
+            let frag = Payload::new(
+                pt::V1_FRAG,
+                0,
+                Body::FragV1(FragmentV1 {
+                    id: id % 3,
+                    number,
+                    flags: u8::from(last),
+                    data,
+                }),
+            );
+            let bytes = message(
+                v1_header(client.i_spi, client.r_spi, 2, u8::from(encrypted), 0),
+                vec![frag],
+            );
+            let actions = h.send(PEER, LOCAL, &bytes);
+            prop_assert!(actions.len() <= 3, "{actions:?}");
+            check_bounds(&h)?;
+        }
+        h.advance(Duration::from_secs(120));
+        prop_assert_eq!(h.r.state_sizes().half_open, 0);
+    }
+
+    /// Transaction messages that decrypt to anything, hashed correctly or not.
+    #[test]
+    fn arbitrary_transaction_messages_after_phase_1(
+        messages in vec(
+            (any::<bool>(), 1u32..5, any::<u8>(), vec(any::<u8>(), 0..200), mutations()),
+            1..8,
+        ),
+        seed in 0u64..3,
+    ) {
+        let mut done = xauth_started(seed);
+        for (hashed, id, first, body, ms) in messages {
+            let msg_id = if id == 1 { done.request_id } else { id };
+            let bytes = if hashed {
+                // A correct HASH(1) over an arbitrary attribute payload.
+                let chain = done.hashed(msg_id, &body);
+                done.transaction(msg_id, pt::V1_HASH, &mutate(chain, &ms[..1]))
+            } else {
+                done.transaction(msg_id, first, &body)
+            };
+            let actions = done.h.send(PEER, LOCAL, &bytes);
+            prop_assert!(actions.len() <= 4, "{actions:?}");
+            if let Some(request) = authorizations(&actions).pop() {
+                let _ = done.h.decide(&request, seed % 2 == 0);
+            }
+            check_bounds(&done.h)?;
+        }
+        done.h.advance(Duration::from_secs(120));
+        prop_assert_eq!(done.h.r.state_sizes().half_open, 0);
+    }
+}
+
+/// The helpers above really drive XAUTH: a correct reply is captured.
+#[test]
+fn the_transaction_helpers_produce_a_reply_the_responder_accepts() {
+    let mut done = xauth_started(1);
+    // CFG_REPLY with a user name and a password.
+    let mut attr = vec![2, 0, 0, 1];
+    for (t, v) in [(16521u16, b"bob".as_slice()), (16522, b"pw")] {
+        attr.extend_from_slice(&t.to_be_bytes());
+        attr.extend_from_slice(&u16::try_from(v.len()).unwrap().to_be_bytes());
+        attr.extend_from_slice(v);
+    }
+    let msg_id = done.request_id;
+    let chain = done.hashed(msg_id, &attr);
+    let bytes = done.transaction(msg_id, pt::V1_HASH, &chain);
+    let actions = done.h.send(PEER, LOCAL, &bytes);
+    assert_eq!(authorizations(&actions).len(), 1, "{:?}", done.h.events());
+    let users: Vec<_> = credentials(&done.h.events())
+        .into_iter()
+        .filter(|c| c.credential.mechanism == "ike-xauth")
+        .map(|c| c.credential.username)
+        .collect();
+    assert_eq!(users, [Some("bob".to_owned())]);
 }

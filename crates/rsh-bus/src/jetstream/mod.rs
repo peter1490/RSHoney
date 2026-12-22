@@ -597,8 +597,24 @@ pub struct JetStreamConsumer {
     consumer: PullConsumer,
 }
 
+/// How much longer than asked a pull may take. A server that restarted has forgotten the
+/// request and never answers it.
+const PULL_GRACE: Duration = Duration::from_secs(30);
+
 impl JetStreamConsumer {
     async fn pull(
+        &self,
+        max: usize,
+        wait: Option<Duration>,
+    ) -> Result<Vec<jetstream::Message>, BusError> {
+        let limit = wait.unwrap_or_default().saturating_add(PULL_GRACE);
+        // What a dropped pull had already received is delivered again after its ack wait.
+        tokio::time::timeout(limit, self.pull_unbounded(max, wait))
+            .await
+            .map_err(|_| BusError::Backend("pull: no answer from the server".into()))?
+    }
+
+    async fn pull_unbounded(
         &self,
         max: usize,
         wait: Option<Duration>,

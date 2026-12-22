@@ -177,6 +177,19 @@ impl Session {
                 .await;
         }
         let rekey = self.first_kex_done;
+        if rekey
+            && matches!(self.kex, KexState::Idle)
+            && self.auth.authenticated.is_none()
+            && let Some(reaction) = self.persona.rekey.before_auth.clone()
+        {
+            return self
+                .react(
+                    AnomalyKind::UnexpectedMessage,
+                    reaction,
+                    "KEXINIT before authentication".into(),
+                )
+                .await;
+        }
         if rekey && matches!(self.kex, KexState::Idle) && !self.persona.rekey.accept_client_rekey {
             return self
                 .violation(
@@ -225,6 +238,8 @@ impl Session {
             rekey,
             trailing_bytes: trailing,
         });
+        self.no_trailing_bytes("KEXINIT", usize::from(trailing))
+            .await?;
         if matches!(self.kex, KexState::Idle) {
             self.send_kexinit()?;
         }
@@ -306,10 +321,12 @@ impl Session {
                 .and(Err(closed("unimplemented algorithm")));
         };
         let guessed_wrong = match self.persona.transport.client_guess {
+            // Right only when both sides prefer the same method and host key (RFC 4253 §7).
             crate::persona::ClientGuess::Rfc => {
                 client.first_kex_packet_follows
-                    && (client.kex_algorithms.first() != Some(&negotiated.kex)
-                        || client.server_host_key_algorithms.first() != Some(&negotiated.host_key))
+                    && (client.kex_algorithms.first() != server.kex_algorithms.first()
+                        || client.server_host_key_algorithms.first()
+                            != server.server_host_key_algorithms.first())
             }
             crate::persona::ClientGuess::AlwaysIgnore => client.first_kex_packet_follows,
             crate::persona::ClientGuess::NeverIgnore => false,
@@ -381,6 +398,8 @@ impl Session {
             return self.malformed_kex().await;
         };
         let value = value.to_vec();
+        self.no_trailing_bytes("key-exchange value", r.remaining())
+            .await?;
         let Some(host_key) = self
             .handler
             .host_keys()
@@ -496,6 +515,8 @@ impl Session {
             return self.bad_kex_value("negative e".into()).await;
         };
         let e = e.to_vec();
+        self.no_trailing_bytes("key-exchange value", r.remaining())
+            .await?;
         let Some(host_key) = self
             .handler
             .host_keys()

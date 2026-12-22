@@ -94,9 +94,9 @@ fn lossless_decode(text: &str) -> Vec<u8> {
 }
 
 /// A writer that refuses to grow past a bound.
-struct Bounded {
-    buf: Vec<u8>,
-    max: usize,
+pub(crate) struct Bounded {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) max: usize,
 }
 
 impl Write for Bounded {
@@ -112,7 +112,7 @@ impl Write for Bounded {
     }
 }
 
-fn publish_time(t: Timestamp) -> rsh_publish::timestamp::Timestamp {
+pub(crate) fn publish_time(t: Timestamp) -> rsh_publish::timestamp::Timestamp {
     rsh_publish::timestamp::Timestamp::from_unix_millis(t.unix_millis())
 }
 

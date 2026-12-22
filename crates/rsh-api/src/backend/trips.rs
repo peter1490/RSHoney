@@ -115,7 +115,7 @@ pub(crate) fn trip_of(r: &TripRow) -> Option<TokenTrip> {
     })
 }
 
-fn decode(row: &StoredRow) -> Result<TripRow, StoreError> {
+pub(crate) fn decode(row: &StoredRow) -> Result<TripRow, StoreError> {
     let id = rsh_core::ids::Id::from_uuid(row.id)
         .map_err(|e| StoreError::Unavailable(format!("trip id: {e}")))?;
     TripRow::from_row(id, row.values.clone())

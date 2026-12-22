@@ -174,6 +174,7 @@ pub struct StageContext<'a> {
     pub(crate) metrics: &'a Metrics,
     pub(crate) seq: u64,
     pub(crate) emitted: Vec<WorkItem>,
+    pub(crate) tick_floor_ms: i64,
 }
 
 impl<'a> StageContext<'a> {
@@ -191,7 +192,16 @@ impl<'a> StageContext<'a> {
             metrics,
             seq,
             emitted: Vec::new(),
+            tick_floor_ms: i64::MIN,
         }
+    }
+
+    /// On a tick: the bus time (Unix milliseconds) that everything still to come has
+    /// reached. It is the present when the source had nothing left to deliver, and else the
+    /// latest bus stamp dispatched, so that a lane that is behind closes nothing by the wall
+    /// clock. `i64::MIN` when unknown (and outside ticks).
+    pub fn tick_floor_ms(&self) -> i64 {
+        self.tick_floor_ms
     }
 
     /// This stage's name.

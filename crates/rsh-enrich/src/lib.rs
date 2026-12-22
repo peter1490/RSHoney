@@ -61,4 +61,6 @@ pub use refresh::{
     FetchError, FetchRequest, FetchResponse, ListFetcher, ListRefresher, RefreshOutcome,
     RefreshReport, RefreshSpec, RefreshState,
 };
-pub use retry::{RetryConfig, RetryStats};
+pub use retry::{
+    PendingRetry, RETRY_SNAPSHOT_VERSION, RetryConfig, RetryRestore, RetrySnapshot, RetryStats,
+};

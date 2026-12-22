@@ -68,12 +68,12 @@ fn units(s: &str) -> Vec<u16> {
 }
 
 impl NdrIn<'_> {
-    fn u16(&mut self) -> Option<u16> {
+    pub(super) fn u16(&mut self) -> Option<u16> {
         self.r.align(2)?;
         self.r.u16()
     }
 
-    fn handle(&mut self) -> Option<[u8; HANDLE_LEN]> {
+    pub(super) fn handle(&mut self) -> Option<[u8; HANDLE_LEN]> {
         self.r.align(4)?;
         self.r.array::<HANDLE_LEN>()
     }
@@ -130,7 +130,7 @@ impl NdrIn<'_> {
 }
 
 impl NdrOut {
-    fn u16(&mut self, v: u16) {
+    pub(super) fn u16(&mut self, v: u16) {
         self.b.pad_to(2);
         self.b.put_u16(v);
     }
@@ -147,7 +147,7 @@ impl NdrOut {
         self.b.put_u64(v);
     }
 
-    fn handle(&mut self, h: &[u8; HANDLE_LEN]) {
+    pub(super) fn handle(&mut self, h: &[u8; HANDLE_LEN]) {
         self.b.pad_to(4);
         self.b.put_slice(h);
     }
@@ -2001,6 +2001,7 @@ mod tests {
             share_uses: Vec::new(),
             kind,
             user: Some("HONEY".into()),
+            host: None,
         };
         let mut pipe = RpcPipe::new(0);
         let handles: Vec<[u8; HANDLE_LEN]> = [
@@ -2034,7 +2035,7 @@ mod tests {
     fn fault_of(o: &Outcome) -> Option<u32> {
         match o {
             Outcome::Fault { status, .. } => Some(*status),
-            Outcome::Reply { .. } => None,
+            Outcome::Reply { .. } | Outcome::Start(_) => None,
         }
     }
 

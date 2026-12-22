@@ -1,0 +1,82 @@
+[
+  {
+    "field": "groups.values",
+    "reference": [
+      "X25519MLKEM768",
+      "x25519",
+      "secp256r1",
+      "x448",
+      "secp384r1",
+      "secp521r1",
+      "ffdhe2048",
+      "ffdhe3072"
+    ],
+    "candidate": [
+      "X25519MLKEM768",
+      "x25519",
+      "secp256r1",
+      "secp384r1",
+      "ffdhe2048",
+      "ffdhe3072"
+    ]
+  },
+  {
+    "field": "legacy_hello.bare_hello.description",
+    "reference": 40,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.bare_hello.kind",
+    "reference": "alert",
+    "candidate": "hello"
+  },
+  {
+    "field": "legacy_hello.bare_hello.level",
+    "reference": 2,
+    "candidate": null
+  },
+  {
+    "field": "legacy_hello.bare_hello.version",
+    "reference": null,
+    "candidate": "tls1.2"
+  },
+  {
+    "field": "legacy_hello.empty_extensions_block",
+    "reference": null,
+    "candidate": false
+  },
+  {
+    "field": "legacy_hello.unoffered_extensions",
+    "reference": null,
+    "candidate": []
+  },
+  {
+    "field": "reactions.bad_record.description",
+    "reference": 10,
+    "candidate": null
+  },
+  {
+    "field": "reactions.bad_record.kind",
+    "reference": "alert",
+    "candidate": "closed"
+  },
+  {
+    "field": "reactions.bad_record.level",
+    "reference": 2,
+    "candidate": null
+  },
+  {
+    "field": "sessions.tls12_ticket_len",
+    "reference": 176,
+    "candidate": 208
+  },
+  {
+    "field": "certificates",
+    "reference": [
+      "2f882ae3c6a26d9842a25a638dabaa237e6474ae5d8128e21cea06a5e37546fa"
+    ],
+    "candidate": [
+      "fb4beefd4c429dc09627723d79c03e08a1f5ec707cdfaeb7b586f53d6fd3b9bf"
+    ]
+  }
+]

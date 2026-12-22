@@ -244,7 +244,7 @@ pub fn registration() -> StageRegistration {
                     let r = rsh_enrich::rdns_system::SystemResolver::from_system_conf(
                         Duration::from_millis(cfg.full.deadline_ms),
                     )
-                        .map_err(|e| WorkerError::setup(NAME, format!("resolver: {e}")))?;
+                    .map_err(|e| WorkerError::setup(NAME, format!("resolver: {e}")))?;
                     b = b.resolver(Arc::new(r));
                 }
                 b.build()
@@ -280,9 +280,8 @@ pub fn registration() -> StageRegistration {
                 ) as Arc<dyn ListFetcher>),
             }
         };
-        let provider_retry = cfg.list_fetch.provider_retry
-            && cfg.enricher.provider_retry.enabled
-            && providers;
+        let provider_retry =
+            cfg.list_fetch.provider_retry && cfg.enricher.provider_retry.enabled && providers;
         let shared = Arc::new(Shared {
             enricher,
             full_active,
@@ -295,9 +294,11 @@ pub fn registration() -> StageRegistration {
             provider_retry: provider_retry && !setup.check_only,
             background: Background::default(),
         });
-        Ok(Arc::new(move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
-            Ok(Box::new(Enrich::new(shared.clone(), lane)))
-        }) as Arc<dyn crate::stage::LaneFactory>)
+        Ok(Arc::new(
+            move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+                Ok(Box::new(Enrich::new(shared.clone(), lane)))
+            },
+        ) as Arc<dyn crate::stage::LaneFactory>)
     })
 }
 
@@ -356,7 +357,10 @@ fn known_scanner(ctx: &SourceContext) -> Option<String> {
 }
 
 fn fill_endpoint(src: &mut Endpoint, ctx: &SourceContext) {
-    if let Some(n) = &ctx.network && src.autonomous_system.is_none() && (n.asn.is_some() || n.organisation.is_some()) {
+    if let Some(n) = &ctx.network
+        && src.autonomous_system.is_none()
+        && (n.asn.is_some() || n.organisation.is_some())
+    {
         src.autonomous_system = Some(AutonomousSystem {
             number: n.asn,
             organization: n.organisation.as_ref().map(|o| Organization {
@@ -366,7 +370,10 @@ fn fill_endpoint(src: &mut Endpoint, ctx: &SourceContext) {
             ..Default::default()
         });
     }
-    if let Some(g) = &ctx.geo && src.geo.is_none() && !g.is_empty() {
+    if let Some(g) = &ctx.geo
+        && src.geo.is_none()
+        && !g.is_empty()
+    {
         let location = match (g.latitude, g.longitude) {
             (Some(lat), Some(lon)) => Some(GeoPoint {
                 lat: Some(lat),
@@ -384,7 +391,9 @@ fn fill_endpoint(src: &mut Endpoint, ctx: &SourceContext) {
             ..Default::default()
         });
     }
-    if src.domain.is_none() && let Some(r) = ctx.reverse_dns.as_ref().filter(|r| r.forward_confirmed) {
+    if src.domain.is_none()
+        && let Some(r) = ctx.reverse_dns.as_ref().filter(|r| r.forward_confirmed)
+    {
         src.domain = r.name.clone();
     }
 }
@@ -443,7 +452,13 @@ impl Enrich {
         }
     }
 
-    fn start_full(&mut self, ip: IpAddr, fast: SourceContext, key: String, session: Option<String>) {
+    fn start_full(
+        &mut self,
+        ip: IpAddr,
+        fast: SourceContext,
+        key: String,
+        session: Option<String>,
+    ) {
         let enricher = self.shared.enricher.clone();
         let deadline = Duration::from_millis(self.shared.cfg.full.deadline_ms);
         let handle =
@@ -557,13 +572,17 @@ impl Stage for Enrich {
             let ctx = shared.enricher.enrich_fast(ip, None);
             let class = class_of(&ctx);
             let mut scanner_name = known_scanner(&ctx);
-            if scanner_name.is_none() && let Some(ua) = ev.user_agent.as_ref().and_then(|u| u.original.as_deref()) {
+            if scanner_name.is_none()
+                && let Some(ua) = ev.user_agent.as_ref().and_then(|u| u.original.as_deref())
+            {
                 let lower = ua.to_ascii_lowercase();
                 scanner_name = shared
                     .cfg
                     .scanner_user_agents
                     .iter()
-                    .find(|r| !r.contains.is_empty() && lower.contains(&r.contains.to_ascii_lowercase()))
+                    .find(|r| {
+                        !r.contains.is_empty() && lower.contains(&r.contains.to_ascii_lowercase())
+                    })
                     .map(|r| format!("ua:{}", r.name));
             }
             if let Some(src) = ev.source.as_mut() {
@@ -585,7 +604,10 @@ impl Stage for Enrich {
                 Some(SourceClass::ResearchScanner | SourceClass::OwnTooling)
             );
             let mut full_requested = false;
-            if shared.full_active && !self.recent_set.contains(&ip) && !self.pending.contains_key(&ip) {
+            if shared.full_active
+                && !self.recent_set.contains(&ip)
+                && !self.pending.contains_key(&ip)
+            {
                 if self.pending.len() < shared.cfg.full.max_pending {
                     let session = ev.rshoney.session.as_ref().and_then(|s| s.id.clone());
                     self.start_full(ip, ctx.clone(), item.key.clone(), session);
@@ -621,7 +643,9 @@ impl Stage for Enrich {
             if let Some(m) = fingerprints::http_material(ev, max) {
                 materials.push(m);
             }
-            if hello_sha.is_some() && let Some(bytes) = self.fetch_object(hello_sha.as_deref(), max).await {
+            if hello_sha.is_some()
+                && let Some(bytes) = self.fetch_object(hello_sha.as_deref(), max).await
+            {
                 materials.push(Material::TlsClientHello {
                     bytes,
                     flavor: Default::default(),
@@ -665,13 +689,8 @@ impl Stage for Enrich {
             for (n, f) in found.iter().enumerate() {
                 let planted = shared.placements.lookup(f.trip.placement.0);
                 let rec = honeytokens::record(f, planted, ev, &item.key);
-                let trip_ev = honeytokens::trip_event(
-                    f,
-                    &rec,
-                    ev,
-                    &ienv,
-                    format!("{}/trip/{n}", item.key),
-                );
+                let trip_ev =
+                    honeytokens::trip_event(f, &rec, ev, &ienv, format!("{}/trip/{n}", item.key));
                 records.push((rec, trip_ev));
             }
             for (rec, trip_ev) in records {

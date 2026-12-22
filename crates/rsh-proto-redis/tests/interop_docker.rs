@@ -57,17 +57,14 @@ fn name(tag: &str) -> Container {
 /// Runs a throwaway container with `stdin`, returns (success, stdout + stderr).
 async fn run(c: &Container, args: &[&str], stdin: &[u8]) -> (bool, String) {
     let mut cmd = Command::new("docker");
-    cmd.args([
-        "run",
-        "-i",
-        "--rm",
-        "--name",
-        &c.0,
-        "--memory",
-        "256m",
-        "--add-host",
-        "host.docker.internal:host-gateway",
-    ]);
+    cmd.args(["run", "-i", "--rm", "--name", &c.0, "--memory", "256m"]);
+    // The server listens on loopback. Docker Desktop forwards host.docker.internal there; on
+    // Linux that name is the bridge address, so the client container shares the host network.
+    if cfg!(target_os = "linux") {
+        cmd.args(["--network", "host"]);
+    } else {
+        cmd.args(["--add-host", "host.docker.internal:host-gateway"]);
+    }
     cmd.arg(image());
     cmd.args(args);
     cmd.stdin(Stdio::piped())
@@ -89,6 +86,13 @@ async fn run(c: &Container, args: &[&str], stdin: &[u8]) -> (bool, String) {
     );
     (out.status.success(), text)
 }
+
+/// The server's address as the client container reaches it (see `run`).
+const SERVER_HOST: &str = if cfg!(target_os = "linux") {
+    "127.0.0.1"
+} else {
+    "host.docker.internal"
+};
 
 async fn serve(h: &Harness, persona: Arc<RedisPersona>) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -126,7 +130,7 @@ async fn redis_cli_talks_to_the_engine() {
         &[
             "redis-cli",
             "-h",
-            "host.docker.internal",
+            SERVER_HOST,
             "-p",
             &port_s,
             "--user",
@@ -164,7 +168,7 @@ async fn redis_cli_talks_to_the_engine() {
             "redis-cli",
             "-3",
             "-h",
-            "host.docker.internal",
+            SERVER_HOST,
             "-p",
             &port_s,
             "--user",

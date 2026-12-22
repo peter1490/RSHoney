@@ -8,6 +8,7 @@
 //! * Long work (packaging evidence) runs through the [`ports::EvidencePackager`] port and
 //!   answers with a job reference.
 
+pub mod archive;
 pub mod model;
 pub mod ports;
 
@@ -373,7 +374,9 @@ pub fn register(r: &mut Registrar) {
             "Packages the case and the objects it references (session summaries with their \
              capture digests, alerts) with a SHA-256 manifest and a custody record, through the \
              evidence packager. An audited sensitive read. `redact_internals` scrubs decoy \
-             addresses, sensor identities and internal host names from the documents.",
+             addresses, sensor identities and internal host names from the documents. When the \
+             package is stored, `status.archive_sha256` names the archive (the documents, \
+             `custody.json` and `manifest.json`), served by `downloadObject`.",
         )
         .path_param::<CaseId>("id", id)
         .body::<NewEvidenceExport>()
@@ -423,7 +426,8 @@ pub fn register(r: &mut Registrar) {
             .path_param::<CaseId>("id", id)
             .ok::<SyncResult>(202, "The case and its state in the case tool.")
             .etag()
-            .error(ErrorCode::Conflict),
+            .error(ErrorCode::Conflict)
+        .error(crate::error::ErrorCode::NotConfigured),
         sync_case,
     );
 }
@@ -854,6 +858,7 @@ async fn export_evidence(
     let export_id = EvidenceExportId::generate(ctx.env());
     let reason = body.reason.trim().to_owned();
     let key = id.to_string();
+    let packager = ctx.port::<dyn EvidencePackager>()?;
     ctx.audit(
         AuditEvent::object("case", &key)
             .action("cases.evidence.export")
@@ -866,8 +871,7 @@ async fn export_evidence(
             })),
     )
     .await?;
-    let job = ctx
-        .port::<dyn EvidencePackager>()?
+    let job = packager
         .enqueue(EvidenceRequest {
             export_id,
             case: cur.value.clone(),
@@ -908,8 +912,7 @@ async fn export_evidence(
             }
         }
     }
-    let status = ctx
-        .port::<dyn EvidencePackager>()?
+    let status = packager
         .status(&export.job)
         .await
         .map_err(port_down)?;

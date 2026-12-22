@@ -61,3 +61,31 @@ and says nothing about how the reference replies.
 Build the reference (`lab/up.sh samba-4.22.11`), run `examples/lab_candidate.rs` next to it, send
 both the probes of `corpus/smb/` and the sessions of `smbclient`, `rpcclient` and Impacket through
 a recording relay, compare the answers, and keep the logs beside this file.
+
+## The `svcctl` and `winreg` sections (captured 2026-12-22)
+
+Unlike the rest, these values have their record beside this file, in `admin/`. They were captured
+from the `smbd` of the same Debian package (`samba=2:4.22.11+dfsg-0+deb13u1`, same base image and
+snapshot), in the image `tests/docker/admin/Dockerfile` run with `--network none`, configured by
+`admin/smbd.sh` (two accounts: `root`, the only administrator, and `honey`).
+
+| file | what it holds |
+|---|---|
+| `walk.py`, `walk.out` | every registry key and value of `HKLM`, `HKU`, `HKCR`, `HKCU`, `HKPD`, `HKPT`, and each service's status and description |
+| `cap.py`, `capr.py`, `cape.py`, `full.py`, `svcctl.txt`, `winreg.txt`, `full.txt` | the answer to each call, raw, per account |
+| `anon.py`, `anon2.py`, `rights.txt` | what anonymous and ordinary sessions are granted |
+| `net_rpc.txt` | what `net rpc` printed (`tests/docker/admin/net_rpc.sh`) |
+
+From them: `rpc.services` and `rpc.registry` in `persona.yaml`. Not from them, and UNVERIFIED:
+
+* `services.max_opnum`, `max_handles`, `handler_wait_ms`, `running_controls`, `default_account`;
+  `start_status` of `NETLOGON`, `RemoteRegistry` and `WINS` (only the start of `Spooler` was
+  tried); the codes no call of the capture produced (`invalid_name`, `service_exists`,
+  `duplicate_name`, `marked_for_delete`, `already_running`, `disabled`, `no_such_database`,
+  `request_timeout`, `no_room`), which are the values of MS-ERREF;
+* `registry.max_handles` and `codes.no_room`;
+* `HKLM\SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Hostname`: the capture holds the
+  container's name; the persona has `nwt-fs01`.
+
+The pipes `svcctl` and `winreg` themselves are declared with the interfaces of MS-SCMR and
+MS-RRP, which the captures bound.

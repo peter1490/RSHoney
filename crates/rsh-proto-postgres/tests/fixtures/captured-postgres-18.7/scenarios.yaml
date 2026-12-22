@@ -1647,3 +1647,808 @@ scenarios:
       - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
       - send_hex: "5800002711"
       - recv: { until: close, idle_ms: 300, timeout_ms: 1500, raw: true }
+  - id: cursor-motion
+    description: "SQL cursor motions, tags and the missing-cursor error"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c1 CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH NEXT FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FORWARD 1 IN c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ALL FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE -1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 0 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 2 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 0 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FORWARD 0 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 0 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FIRST FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH LAST FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH -1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH -2 c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 2 IN c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE BACKWARD ALL IN c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE ALL IN c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD ALL c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FORWARD -1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD -2 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 99 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE -99 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FROM c1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cursor-errors
+    description: "cursor errors: outside a block, duplicates, NO SCROLL backward, missing, non-query, folding"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "DECLARE c CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE c CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM c"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 3 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH LAST FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE -1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 1 IN nosuch"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE i CURSOR FOR INSERT INTO shipments(reference) VALUES ('x')"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE \"Mixed\" CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM mixed"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE Upper CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM UPPER"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM \"upper\""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE upper"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cursor-hold
+    description: "WITH HOLD cursors across COMMIT and ROLLBACK"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "DECLARE h CURSOR WITH HOLD FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM h"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE w CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM w"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM h"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM w"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE h2 CURSOR WITH HOLD FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM h2"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM h"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM h"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE o CURSOR WITH HOLD FOR SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE o CURSOR WITH HOLD FOR SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE o"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE o"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cursor-binary
+    description: "BINARY cursors answer FETCH in binary format"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE b BINARY CURSOR FOR SELECT 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "CLOSE b"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE bd BINARY SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM bd"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM bd"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cursor-extended
+    description: "a SQL cursor used as a portal, and FETCH through the extended protocol"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE x SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - describe: { kind: "P", name: "x" }
+      - execute: { portal: "x", max_rows: 1 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - execute: { portal: "x", max_rows: 2 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - execute: { portal: "x" }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - execute: { portal: "x", max_rows: 1 }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE BACKWARD ALL IN x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { name: "", query: "FETCH 2 FROM x" }
+      - bind: { portal: "", statement: "" }
+      - describe: { kind: "P" }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - parse: { name: "", query: "FETCH 2 FROM x" }
+      - bind: { portal: "", statement: "", result_formats: [1] }
+      - execute: {}
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - close: { kind: "P", name: "x" }
+      - sync
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM x"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: roles-superuser
+    description: "role switches by the superuser and what they report"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW is_superuser"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW session_authorization"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW is_superuser"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW session_authorization"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT user, session_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW data_directory"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE NONE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW session_authorization"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW is_superuser"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT user, session_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET SESSION AUTHORIZATION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT user, session_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION DEFAULT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE nosuchrole"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION nosuchrole"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE \"reporting\""
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE 'postgres'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE = reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET role TO 'postgres'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET session_authorization = 'reporting'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET session_authorization TO DEFAULT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: roles-ordinary
+    description: "role switches by an ordinary role"
+    steps:
+      - login: { user: "reporting", database: "northwind", password: "reporting-2026" }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE NONE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT user, session_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET SESSION AUTHORIZATION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE nosuchrole"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION nosuchrole"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cursor-no-scroll
+    description: "which moves of a NO SCROLL cursor fail, and with which error"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ALL FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 0 IN n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 0 IN n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FIRST FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FIRST FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 3 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FIRST FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 3 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 4 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 3 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH FORWARD -1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH BACKWARD -1 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 9 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ALL FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 9 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 2 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 0 FROM n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE n NO SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE ALL IN n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE ABSOLUTE 0 IN n"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: cursor-zero
+    description: "zero-count moves of a SCROLL cursor on and off a row"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "DECLARE s SCROLL CURSOR FOR SELECT datname FROM pg_database"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 0 IN s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 2 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 0 IN s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 0 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE ALL IN s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH 0 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "MOVE 0 IN s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH RELATIVE 0 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH ABSOLUTE 9 FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "FETCH PRIOR FROM s"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: settings-transaction
+    description: "SET, SET LOCAL and role changes against COMMIT and ROLLBACK"
+    steps:
+      - login: { user: "postgres", database: "northwind", password: "LabPg-2026" }
+      - query: "SET DateStyle = 'German'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = 'ISO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = 'ISO'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL DateStyle = 'SQL'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL application_name = 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL DateStyle = 'German'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name = 'inblock'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL application_name = 'local'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET rshlab.custom = 'a'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW rshlab.custom"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name='y'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELEC 1"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name='z'; BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET LOCAL ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "COMMIT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SELECT current_user"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "BEGIN"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET SESSION AUTHORIZATION postgres"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "ROLLBACK"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW session_authorization"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET SESSION AUTHORIZATION"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET ROLE reporting"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW role"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET ROLE"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - terminate
+      - recv: { until: close, idle_ms: 1000, timeout_ms: 3000 }
+  - id: settings-startup-reset
+    description: "RESET and SET … TO DEFAULT go back to the startup packet's values"
+    steps:
+      - startup: { version: [3, 0], params: [["user", "postgres"], ["database", "northwind"], ["application_name", "rshlabstart"], ["DateStyle", "German"]] }
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - scram: { password: "LabPg-2026", nonce: "rshlabprobeclientnonce01" }
+      - query: "SHOW DateStyle"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET application_name = 'x'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = 'SQL, DMY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "RESET ALL"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle = 'SQL, DMY'"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SET DateStyle TO DEFAULT"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }
+      - query: "SHOW application_name"
+      - recv: { until: ready, idle_ms: 1000, timeout_ms: 10000 }

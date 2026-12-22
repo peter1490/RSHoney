@@ -4,6 +4,11 @@
 //! or when the static test binary cannot be cross-built. Three small containers and two
 //! internal networks, all named `rsh-edge-*` and removed afterwards (also on failure).
 //!
+//! `RSH_EDGE_LINUX_BIN` names a prebuilt static binary (feature `test-tools`) instead of the
+//! cross build, `RSH_EDGE_DOCKER_BASE` another local base image, and
+//! `RSH_EDGE_DOCKER_NO_TIMING=1` leaves out the round-trip time report and its bound.
+//! `RSH_EDGE_DOCKER_SOCKET_FILTER=1` runs the sensor with `capture.socket_filter` on.
+//!
 //! ```text
 //!   rsh-edge-client ──(rsh-edge-front 172.31.231.0/24)── rsh-edge-sensor ──(rsh-edge-back
 //!   crafts packets as                                    claims decoys,     172.31.232.0/24)
@@ -156,6 +161,7 @@ fn same_frame(got: &[u8], want: &[u8]) -> bool {
 }
 
 fn sensor_config(hub_pub: &str) -> String {
+    let socket_filter = std::env::var_os("RSH_EDGE_DOCKER_SOCKET_FILTER").is_some();
     format!(
         r#"sensor_id: edge-docker
 private_key_file: /cfg/sensor.key
@@ -166,6 +172,7 @@ farm_nodes:
     public_key: "{hub_pub}"
 capture:
   interface: "{{iface}}"
+  socket_filter: {socket_filter}
 claim:
   addresses: ["{DECOY4}", "{DECOY6}"]
   probe_count: 1
@@ -241,8 +248,10 @@ fn docker_client_sensor_hub() {
     if docker(&["info", "--format", "{{.ServerVersion}}"]).is_err() {
         return skip("Docker is not available");
     }
-    if docker(&["image", "inspect", BASE]).is_err() {
-        return skip("pinned distroless base image not present locally (tests never pull)");
+    let other_base = std::env::var("RSH_EDGE_DOCKER_BASE").ok();
+    let base = other_base.as_deref().unwrap_or(BASE);
+    if docker(&["image", "inspect", base]).is_err() {
+        return skip("base image not present locally (tests never pull)");
     }
     let bin = match build_binary() {
         Ok(b) => b,
@@ -261,7 +270,14 @@ fn docker_client_sensor_hub() {
         ctx.join("Dockerfile"),
     )
     .expect("copy Dockerfile");
-    docker(&["build", "-q", "-t", IMAGE, ctx.to_str().expect("utf8")]).expect("image");
+    let context = ctx.to_str().expect("utf8");
+    let build_arg = other_base.as_ref().map(|b| format!("BASE={b}"));
+    let mut build = vec!["build", "-q", "-t", IMAGE];
+    if let Some(a) = &build_arg {
+        build.extend(["--build-arg", a]);
+    }
+    build.push(context);
+    docker(&build).expect("image");
 
     // Keys and configuration.
     let env = rsh_base::SystemEnv::new();
@@ -302,6 +318,8 @@ fn docker_client_sensor_hub() {
     let sensor_pub = sensor_key.public_key().to_string();
     docker(&[
         "create",
+        "--ulimit",
+        "core=1:1",
         "--name",
         HUB,
         "--network",
@@ -337,6 +355,8 @@ fn docker_client_sensor_hub() {
     );
     docker(&[
         "create",
+        "--ulimit",
+        "core=1:1",
         "--name",
         SENSOR,
         "--network",
@@ -393,6 +413,8 @@ fn docker_client_sensor_hub() {
     );
     docker(&[
         "create",
+        "--ulimit",
+        "core=1:1",
         "--name",
         CLIENT,
         "--network",
@@ -548,9 +570,11 @@ fn docker_client_sensor_hub() {
         "{problems:#?}\nclient frames:\n{}\nsensor:\n{sensor_logs}",
         seen.join("\n")
     );
-    let max_rtt = rtts.iter().map(|r| r.1).max().unwrap_or(0);
-    eprintln!("client→sensor→hub→sensor→client round trips (µs): {rtts:?}");
-    assert!(max_rtt < 1_000_000, "round trip above 1 s: {rtts:?}");
+    if std::env::var_os("RSH_EDGE_DOCKER_NO_TIMING").is_none() {
+        let max_rtt = rtts.iter().map(|r| r.1).max().unwrap_or(0);
+        eprintln!("client→sensor→hub→sensor→client round trips (µs): {rtts:?}");
+        assert!(max_rtt < 1_000_000, "round trip above 1 s: {rtts:?}");
+    }
 
     // 3. Kernel silence, seen from the client: from the sensor's MAC only claim answers and
     //    the farm's replies.

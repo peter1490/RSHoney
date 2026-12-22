@@ -38,6 +38,8 @@ use crate::sink::{Batch, DeliveryError, DeliveryItem, ItemKind, Receipt, Respons
 use crate::timestamp::Timestamp;
 
 pub mod durable;
+mod letters;
+pub mod outbox;
 pub use durable::{FileDeadLetterConfig, FileDeadLetters, FileDeliveryLog, FileLogConfig};
 
 /// Retry settings.
@@ -271,7 +273,8 @@ pub struct DeadLetter {
 
 /// Where dead letters go.
 pub trait DeadLetterStore: Send + Sync + 'static {
-    /// Stores one.
+    /// Stores one. An item is held once per destination: items an older letter of the same
+    /// destination holds are taken away from it, so storing a replayed batch again replaces it.
     fn put(&self, letter: DeadLetter);
     /// Removes and returns every letter for `destination` (all when `None`).
     fn take(&self, destination: Option<&str>) -> Vec<DeadLetter>;
@@ -286,7 +289,7 @@ pub trait DeadLetterStore: Send + Sync + 'static {
 /// An in-memory, bounded dead-letter store (oldest dropped and counted beyond capacity).
 #[derive(Debug)]
 pub struct MemoryDeadLetters {
-    inner: Mutex<VecDeque<DeadLetter>>,
+    inner: Mutex<(letters::Letters, u64)>,
     capacity: usize,
     dropped: AtomicU64,
 }
@@ -295,7 +298,7 @@ impl MemoryDeadLetters {
     /// A store holding at most `capacity` letters.
     pub fn new(capacity: usize) -> Self {
         Self {
-            inner: Mutex::new(VecDeque::new()),
+            inner: Mutex::new((letters::Letters::default(), 0)),
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
         }
@@ -308,31 +311,28 @@ impl MemoryDeadLetters {
 
     /// A copy of the stored letters.
     pub fn snapshot(&self) -> Vec<DeadLetter> {
-        self.inner.lock().iter().cloned().collect()
+        self.inner.lock().0.snapshot()
     }
 }
 
 impl DeadLetterStore for MemoryDeadLetters {
     fn put(&self, letter: DeadLetter) {
-        let mut q = self.inner.lock();
-        if q.len() >= self.capacity {
-            q.pop_front();
+        let mut guard = self.inner.lock();
+        let (live, next_seq) = &mut *guard;
+        *next_seq = next_seq.saturating_add(1);
+        live.insert(*next_seq, letter);
+        while live.len() > self.capacity && live.evict_oldest().is_some() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        q.push_back(letter);
     }
 
     fn take(&self, destination: Option<&str>) -> Vec<DeadLetter> {
-        let mut q = self.inner.lock();
-        let (taken, kept): (Vec<_>, Vec<_>) = q
-            .drain(..)
-            .partition(|d| destination.is_none_or(|n| d.destination == n));
-        *q = kept.into();
-        taken
+        let taken = self.inner.lock().0.take(destination);
+        taken.into_iter().map(|(_, d)| d).collect()
     }
 
     fn len(&self) -> usize {
-        self.inner.lock().len()
+        self.inner.lock().0.len()
     }
 }
 
@@ -442,7 +442,8 @@ pub enum LaneAction {
 pub enum LaneEvent {
     /// An attempt finished (delivered, retrying or dead-lettered).
     Attempt(DeliveryRecord),
-    /// A batch was dead-lettered.
+    /// A batch was dead-lettered. It comes before the [`LaneEvent::Attempt`] that says so:
+    /// handled in order, the letter is stored before anything records that it was.
     DeadLettered(DeadLetter),
     /// The breaker opened until the monotonic instant.
     BreakerOpened(Duration),
@@ -649,12 +650,12 @@ impl Lane {
                 self.breaker_failure(now, &mut events);
                 if p.batch.attempt >= self.policy.retry.max_attempts.max(1) {
                     let reason = DeadLetterReason::RetriesExhausted;
-                    events.push(LaneEvent::Attempt(record(
+                    let attempted = record(
                         e.class(),
                         e.status(),
                         Outcome::DeadLettered { reason },
                         e.detail().to_owned(),
-                    )));
+                    );
                     events.push(LaneEvent::DeadLettered(DeadLetter {
                         destination: self.name.clone(),
                         batch: p.batch,
@@ -662,6 +663,7 @@ impl Lane {
                         error: Some(e),
                         at: wall,
                     }));
+                    events.push(LaneEvent::Attempt(attempted));
                 } else {
                     let mut delay = backoff(&self.policy.retry, p.batch.attempt, env);
                     if let Some(ra) = e.retry_after() {
@@ -691,12 +693,12 @@ impl Lane {
                     self.breaker_success(&mut events);
                 }
                 let reason = DeadLetterReason::Permanent;
-                events.push(LaneEvent::Attempt(record(
+                let attempted = record(
                     e.class(),
                     e.status(),
                     Outcome::DeadLettered { reason },
                     e.detail().to_owned(),
-                )));
+                );
                 events.push(LaneEvent::DeadLettered(DeadLetter {
                     destination: self.name.clone(),
                     batch: p.batch,
@@ -704,6 +706,7 @@ impl Lane {
                     error: Some(e),
                     at: wall,
                 }));
+                events.push(LaneEvent::Attempt(attempted));
             }
         }
         events
@@ -966,7 +969,7 @@ impl DeliveryEngine {
                     } else {
                         DeadLetterReason::QueueFull
                     };
-                    self.shared.log.record(DeliveryRecord {
+                    let record = DeliveryRecord {
                         at: wall,
                         destination: name.clone(),
                         batch_id: batch.id.clone(),
@@ -976,7 +979,9 @@ impl DeliveryEngine {
                         status: None,
                         outcome: Outcome::DeadLettered { reason },
                         detail: "not queued".into(),
-                    });
+                    };
+                    // Stored first: a crash in between must not leave a record of a letter
+                    // that does not exist.
                     self.shared.dead.put(DeadLetter {
                         destination: name.clone(),
                         batch,
@@ -984,6 +989,7 @@ impl DeliveryEngine {
                         error: None,
                         at: wall,
                     });
+                    self.shared.log.record(record);
                     report.rejected.push(name.clone());
                 }
             }
@@ -992,22 +998,34 @@ impl DeliveryEngine {
     }
 
     /// Re-queues dead letters of `destination` (all destinations when `None`) for another
-    /// round of attempts. Returns the number of items re-queued.
+    /// round of attempts. Returns the number of items re-queued. Letters of destinations this
+    /// engine does not have are left alone, and items a full queue cannot take stay dead
+    /// letters. Re-queued items are held in memory like any queued item.
     pub fn requeue_dead_letters(&self, destination: Option<&str>) -> usize {
         let mut n = 0usize;
-        for d in self.shared.dead.take(destination) {
-            if let Some(h) = self.lanes.get(&d.destination) {
-                for it in d.batch.items {
-                    if h.lane
-                        .lock()
-                        .enqueue(it, self.shared.env.monotonic())
-                        .is_ok()
-                    {
-                        n = n.saturating_add(1);
+        let lanes = self
+            .lanes
+            .iter()
+            .filter(|(name, _)| destination.is_none_or(|d| d == name.as_str()));
+        for (name, h) in lanes {
+            for mut d in self.shared.dead.take(Some(name)) {
+                let now = self.shared.env.monotonic();
+                let mut left = Vec::new();
+                {
+                    let mut lane = h.lane.lock();
+                    for it in std::mem::take(&mut d.batch.items) {
+                        match lane.enqueue(it, now) {
+                            Ok(()) => n = n.saturating_add(1),
+                            Err(it) => left.push(it),
+                        }
                     }
                 }
-                h.notify.notify_one();
+                if !left.is_empty() {
+                    d.batch.items = left;
+                    self.shared.dead.put(d);
+                }
             }
+            h.notify.notify_one();
         }
         n
     }
@@ -1047,7 +1065,7 @@ impl DeliveryEngine {
                     let letters = h.lane.lock().abandon(Timestamp::now(env), env);
                     report.dead_lettered = report.dead_lettered.saturating_add(letters.len());
                     for d in letters {
-                        self.shared.log.record(DeliveryRecord {
+                        let record = DeliveryRecord {
                             at: d.at,
                             destination: d.destination.clone(),
                             batch_id: d.batch.id.clone(),
@@ -1059,8 +1077,9 @@ impl DeliveryEngine {
                                 reason: DeadLetterReason::Shutdown,
                             },
                             detail: "shutdown deadline".into(),
-                        });
+                        };
                         self.shared.dead.put(d);
+                        self.shared.log.record(record);
                     }
                 }
             }

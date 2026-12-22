@@ -312,6 +312,13 @@ pub enum Effect {
         /// New value (`None`: back to the initial value).
         value: Option<String>,
     },
+    /// Change a setting until the end of the transaction block (`SET LOCAL`).
+    SetLocal {
+        /// Name as written.
+        name: String,
+        /// New value (`None`: back to the initial value).
+        value: Option<String>,
+    },
     /// Reset every setting.
     ResetAll,
     /// Open a cursor over these rows (produced by the engine for `DECLARE`).
@@ -1390,6 +1397,16 @@ impl RecordedResponder {
             if !matches {
                 continue;
             }
+            // `ROLLBACK TO a` and `COMMIT PREPARED 'x'` do not end the block they are sent in.
+            let object = toks
+                .iter()
+                .skip(1)
+                .find(|t| !t.is_word("work") && !t.is_word("transaction"));
+            if tr.kind != TxKind::Begin
+                && object.is_some_and(|t| t.is_word("to") || t.is_word("prepared"))
+            {
+                return None;
+            }
             let mut r = simple_result(&format!("session:{}", tr.words.join(" ")));
             match (tr.kind, state) {
                 (TxKind::Begin, TxStatus::Idle) => {
@@ -1431,10 +1448,8 @@ impl RecordedResponder {
         let first = toks.first()?;
         if first.is_word("set") {
             let mut i = 1;
-            if toks
-                .get(i)
-                .is_some_and(|t| t.is_word("session") || t.is_word("local"))
-            {
+            let local = toks.get(i).is_some_and(|t| t.is_word("local"));
+            if local || toks.get(i).is_some_and(|t| t.is_word("session")) {
                 i += 1;
             }
             // SET TIME ZONE x
@@ -1475,7 +1490,11 @@ impl RecordedResponder {
                 Some(set_value(rest))
             };
             let mut r = simple_result("session:set");
-            r.effects.push(Effect::Set { name, value });
+            r.effects.push(if local {
+                Effect::SetLocal { name, value }
+            } else {
+                Effect::Set { name, value }
+            });
             r.completion = Completion::Tag(rules.set_tag.clone());
             return Some(r);
         }

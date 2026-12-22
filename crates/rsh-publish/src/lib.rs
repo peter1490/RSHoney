@@ -13,7 +13,7 @@
 //! | Formats | [`format`], [`taxii`] | Plain firewall lists, CSV, JSON lines, STIX 2.1, MISP; TAXII 2.1 as pure request→response functions |
 //! | Escaping | [`escape`], [`template`] | Per-format escaping of attacker strings; a small safe template language |
 //! | Delivery | [`sink`], [`delivery`] | Webhook, SIEM intake, syslog (TCP/TLS, RFC 5424, CEF), chat, paging, file; queue, retry, breaker, rate limit, dead letters, audit log, drain |
-//! | Safety | [`destination`], [`secret`], [`opsec`] | Destination validation, secrets behind a resolver and redacted, an opsec filter before anything leaves |
+//! | Safety | [`destination`], [`egress`], [`secret`], [`opsec`] | Destination validation, an HTTPS client that never reaches internal addresses, secrets behind a resolver and redacted, an opsec filter before anything leaves |
 //! | Packages | [`package`] | Evidence and disclosure packages with SHA-256 manifest and custody record |
 //!
 //! Everything an attacker sent is treated as hostile: no panics on input-derived values, bounded
@@ -35,6 +35,7 @@ pub mod compiler;
 pub mod delivery;
 pub mod destination;
 pub mod diff;
+pub mod egress;
 pub mod escape;
 pub mod format;
 pub mod indicator;
@@ -45,6 +46,7 @@ pub mod policy;
 pub mod psl;
 pub mod secret;
 pub mod sink;
+pub mod spellings;
 pub mod taxii;
 pub mod template;
 pub mod timestamp;

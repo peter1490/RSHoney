@@ -61,6 +61,11 @@ fn image() -> Option<String> {
 impl NatsContainer {
     /// Starts a server with [`NATS_CONF`] on an ephemeral local port.
     pub async fn start() -> Option<Self> {
+        Self::start_with(NATS_CONF).await
+    }
+
+    /// Starts a server with `conf`, which must accept `admin`/`adminpw`.
+    pub async fn start_with(conf: &str) -> Option<Self> {
         docker(&["info", "--format", "{{.ServerVersion}}"])?;
         let Some(img) = image() else {
             eprintln!("rsh-bus: no local NATS image (nats:2.12-alpine); skipping JetStream tests");
@@ -71,7 +76,7 @@ impl NatsContainer {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let env = format!("NATS_CONF={NATS_CONF}");
+        let env = format!("NATS_CONF={conf}");
         docker(&[
             "run",
             "-d",
@@ -121,6 +126,11 @@ impl NatsContainer {
 
     pub fn url(&self) -> String {
         format!("nats://127.0.0.1:{}", self.port)
+    }
+
+    /// Stops the server's processes, its connections staying open, or lets them go on.
+    pub fn pause(&self, on: bool) {
+        docker(&[if on { "pause" } else { "unpause" }, &self.name]);
     }
 }
 

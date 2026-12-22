@@ -7,7 +7,7 @@ files:
   - { path: "coverage.yaml", sha256: f62a20c7091146e59776ceba5bf5e32c3a6431a2c4f1373dd5e1d7a05e6160ac, size: 283 }
   - { path: "flows/login.yaml", sha256: 84bec53fd246a40d1d8f2741f89eb2e34316027655457ba3db750d6b797c5e4e, size: 924 }
   - { path: "handlers/diag.wasm", sha256: 6ee8139a36b5156cb5ba2a2d0e2135a510a628b16403c02947db23118054c25d, size: 72 }
-  - { path: "profile.yaml", sha256: f43417bf32c4193cf8f70d2d2807418059692e82067d00007e27f3c3dd2a642d, size: 5670 }
+  - { path: "profile.yaml", sha256: 9e119ea1295613405705f1379a174c5e812d07f0332733cc844f2dfe12294eb7, size: 6360 }
   - { path: "routes/conditions.yaml", sha256: 447ead6ab16155c0949b31c05df2f7171caf432a45523690d04ef71966565138, size: 6724 }
   - { path: "routes/framework.yaml", sha256: 9123f6110727bb59f341fccd27bfafaadcab05b0bc98ff92aad42f8e46fe794d, size: 5693 }
   - { path: "routes/kernel.yaml", sha256: 097b19d73d9b236195c6af4c51628bc45554bcc9d6cb3471f1c6f1235734c41c, size: 774 }

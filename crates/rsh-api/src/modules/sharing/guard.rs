@@ -540,7 +540,7 @@ fn valid_ref(id: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
-fn valid_tag(tag: &str, max: usize) -> bool {
+pub(super) fn valid_tag(tag: &str, max: usize) -> bool {
     !tag.is_empty()
         && tag.len() <= max
         && tag.bytes().all(|b| {

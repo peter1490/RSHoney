@@ -7027,3 +7027,1161 @@ recordings:
     kind: close_check
     packets: []
     end: open
+- id: cursor-fetch
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x03
+    - 4|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0c\xff\x00\x80\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x03@\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04user\x0c\xff\x00\x80\x00\x00\x00\xfe\x81\x00\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x01\x00\x00\x00\x00
+    - 4|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 5
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\x00\x00\x04root\x01%
+    - 3|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 6
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x10mysql.infoschema\x09localhost
+    - 2|\x00\x00\x0dmysql.session\x09localhost
+    - 3|\x00\x00\x09mysql.sys\x09localhost
+    - 4|\x00\x00\x04root\x09localhost
+    - 5|\xfe\x00\x00\x82\x00\x00\x00
+    end: open
+  - step: 7
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 8
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: command
+    packets: []
+    end: eof
+- id: cursor-exact
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0c\xff\x00\x80\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x03@\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04user\x0c\xff\x00\x80\x00\x00\x00\xfe\x81\x00\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x01\x00\x00\x00\x00
+    - 4|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 5
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 6
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x04root\x01%
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 7
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x10mysql.infoschema\x09localhost
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 8
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x0dmysql.session\x09localhost
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 9
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x09mysql.sys\x09localhost
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 10
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x04root\x09localhost
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 11
+    kind: fetch
+    packets:
+    - 1|\xfe\x00\x00\x82\x00\x00\x00
+    end: open
+  - step: 12
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 13
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: command
+    packets: []
+    end: eof
+- id: cursor-reset
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0c\xff\x00\x80\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x03@\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04user\x0c\xff\x00\x80\x00\x00\x00\xfe\x81\x00\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x01\x00\x00\x00\x00
+    - 4|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 5
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 6
+    kind: stmt_reset
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 8
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04user\x0c\xff\x00\x80\x00\x00\x00\xfe\x81\x00\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x01\x00\x00\x00\x00
+    - 4|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 9
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 10
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04user\x0c\xff\x00\x80\x00\x00\x00\xfe\x81\x00\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x01\x00\x00\x00\x00
+    - 4|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 11
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\x00\x00\x04root\x01%
+    - 3|\x00\x00\x10mysql.infoschema\x09localhost
+    - 4|\x00\x00\x0dmysql.session\x09localhost
+    - 5|\x00\x00\x09mysql.sys\x09localhost
+    - 6|\x00\x00\x04root\x09localhost
+    - 7|\xfe\x00\x00\x82\x00\x00\x00
+    end: open
+  - step: 12
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: command
+    packets: []
+    end: eof
+- id: cursor-zero
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0c\xff\x00\x80\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x03@\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04user\x0c\xff\x00\x80\x00\x00\x00\xfe\x81\x00\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x01\x00\x00\x00\x00
+    - 4|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 5
+    kind: fetch
+    packets:
+    - 1|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 6
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\x00\x00\x04root\x01%
+    - 3|\x00\x00\x10mysql.infoschema\x09localhost
+    - 4|\x00\x00\x0dmysql.session\x09localhost
+    - 5|\x00\x00\x09mysql.sys\x09localhost
+    - 6|\x00\x00\x04root\x09localhost
+    - 7|\xfe\x00\x00\x82\x00\x00\x00
+    end: open
+  - step: 7
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 8
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: command
+    packets: []
+    end: eof
+- id: cursor-absent
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0c\xff\x00\x80\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x03@\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 5
+    kind: execute
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0c\xff\x00\x80\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\xff\x00\xfc\x03\x00\x00\xfe\x03@\x00\x00\x00
+    - 4|\x00\x00\x07erp_app\x01%
+    - 5|\x00\x00\x04root\x01%
+    - 6|\x00\x00\x10mysql.infoschema\x09localhost
+    - 7|\x00\x00\x0dmysql.session\x09localhost
+    - 8|\x00\x00\x09mysql.sys\x09localhost
+    - 9|\x00\x00\x04root\x09localhost
+    - 10|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 7
+    kind: command
+    packets:
+    - 1|\xff\xdb\x04#HY000Unknown prepared statement handler (999) given to mysql_stmt_precheck
+    end: ok
+  - step: 8
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 9
+    kind: fetch
+    packets:
+    - 1|\xff\xdb\x04#HY000Unknown prepared statement handler (1) given to mysql_stmt_precheck
+    end: open
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: command
+    packets: []
+    end: eof
+- id: cursor-no-result
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: execute
+    packets:
+    - 1|\xff\xba\x04#HY000Incorrect arguments to with cursor
+    end: open
+  - step: 5
+    kind: fetch
+    packets:
+    - 1|\xff\x8d\x05#HY000The statement (1) has no open cursor.
+    end: open
+  - step: 6
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: command
+    packets: []
+    end: eof
+- id: metadata-optional
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: command
+    packets:
+    - 1|\x01\x01
+    - 2|\x03def\x00\x00\x00\x011\x00\x0c?\x00\x02\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: open
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: command
+    packets:
+    - 1|\x01\x00
+    - 2|\x011
+    - 3|\xfe\x00\x00\x02\x00\x00\x00
+    end: open
+  - step: 6
+    kind: command
+    packets:
+    - 1|\x02\x00
+    - 2|\x07erp_app\x01%
+    - 3|\x04root\x01%
+    - 4|\x10mysql.infoschema\x09localhost
+    - 5|\x0dmysql.session\x09localhost
+    - 6|\x09mysql.sys\x09localhost
+    - 7|\x04root\x09localhost
+    - 8|\xfe\x00\x00\x02\x00\x00\x00
+    end: open
+  - step: 7
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: execute
+    packets:
+    - 1|\x01\x00
+    - 2|\x00\x00\x01y
+    - 3|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 10
+    kind: prepare
+    packets:
+    - 1|\x00\x02\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: execute
+    packets:
+    - 1|\x02\x00
+    - 2|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 12
+    kind: fetch
+    packets:
+    - 1|\x00\x00\x07erp_app\x01%
+    - 2|\x00\x00\x04root\x01%
+    - 3|\xfe\x00\x00B\x00\x00\x00
+    end: open
+  - step: 13
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 14
+    kind: command
+    packets:
+    - 1|\x01\x00
+    - 2|\x12information_schema
+    - 3|\x05mysql
+    - 4|\x0dnorthwind_erp
+    - 5|\x12performance_schema
+    - 6|\x03sys
+    - 7|\xfe\x00\x00"\x00\x00\x00
+    end: open
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: command
+    packets:
+    - 1|\x01\x01
+    - 2|\x03def\x00\x00\x00\x011\x00\x0c?\x00\x02\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: open
+  - step: 17
+    kind: command
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: open
+  - step: 18
+    kind: command
+    packets: []
+    end: eof
+- id: metadata-optional-eof
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: command
+    packets:
+    - 1|\x01\x00
+    - 2|\xfe\x00\x00\x02\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x02\x00
+    end: open
+  - step: 5
+    kind: command
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00
+    end: open
+  - step: 6
+    kind: command
+    packets:
+    - 1|\x00\x02\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00\x00
+    - 2|\xfe\x00\x00\x02\x00
+    - 3|\xfe\x00\x00\x02\x00
+    end: open
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: command
+    packets: []
+    end: eof
+- id: metadata-without-capability
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff8\x0e#HY000The client doesn't support optional metadata transfer
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x011\x00\x0c?\x00\x02\x00\x00\x00\x08\x81\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: prepare
+    packets:
+    - 1|\x00\x01\x00\x00\x00\x01\x00\x01\x00\x00\x00\x00
+    - 2|\x03def\x00\x00\x00\x01?\x00\x0c\xff\x00\xfc\xff\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x01?\x00\x0c\xff\x00\xfc\xff\x00\x00\xfd\x00\x00\x1f\x00\x00
+    end: ok
+  - step: 6
+    kind: execute
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x01?\x00\x0c\xff\x00\xfc\xff\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x00\x00\x01y
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: stmt_close
+    packets: []
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: command
+    packets: []
+    end: eof
+- id: metadata-variable
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\xff8\x0e#HY000The client doesn't support optional metadata transfer
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'resultset_metadata' can't be set to the value of 'bogus'
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'resultset_metadata' can't be set to the value of 'NULL'
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\xff\xcc\x04#HY000Variable 'resultset_metadata' is a SESSION variable and can't be used with SET GLOBAL
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x14@@resultset_metadata\x00\x0c\xff\x00TU\x01\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x04FULL
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: command
+    packets: []
+    end: eof
+- id: metadata-results-null
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x19\x00\x17\x15character_set_results\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x09VERSION()\x00\x0c!\x00\x12\x00\x00\x00\xfd\x01\x00\x1f\x00\x00
+    - 3|\x068.4.13
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x11@@version_comment\x00\x0c!\x00\xff\xff\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 3|\x1cMySQL Community Server - GPL
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x00\x00\x06@@port\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x03def\x00\x00\x00\x17@@character_set_results\x00\x0c!\x00\xff\xff\x00\x00\xfd\x00\x00\x1f\x00\x00
+    - 4|\x043306\xfb
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x05mysql\x04user\x04user\x04user\x04User\x0cS\x00`\x00\x00\x00\xfe\x83@\x00\x00\x00
+    - 3|\x03def\x05mysql\x04user\x04user\x04host\x04Host\x0c\x0b\x00\xff\x00\x00\x00\xfe\x03@\x00\x00\x00
+    - 4|\x07erp_app\x01%
+    - 5|\x04root\x01%
+    - 6|\x10mysql.infoschema\x09localhost
+    - 7|\x0dmysql.session\x09localhost
+    - 8|\x09mysql.sys\x09localhost
+    - 9|\x04root\x09localhost
+    - 10|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x08SCHEMATA\x08schemata\x08Database\x08Database\x0cS\x00\xc0\x00\x00\x00\xfd\x81\x10\x00\x00\x00
+    - 3|\x12information_schema
+    - 4|\x05mysql
+    - 5|\x0dnorthwind_erp
+    - 6|\x12performance_schema
+    - 7|\x03sys
+    - 8|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x12performance_schema\x11session_variables\x11session_variables\x0dVariable_name\x0dVariable_name\x0c\xff\x00\x00\x01\x00\x00\xfd\x01\x10\x00\x00\x00
+    - 3|\x03def\x12performance_schema\x11session_variables\x11session_variables\x05Value\x05Value\x0c\xff\x00\x00\x10\x00\x00\xfd\x00\x00\x00\x00\x00
+    - 4|\x07version\x068.4.13
+    - 5|\xfe\x00\x00"\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: command
+    packets: []
+    end: eof
+- id: uservar-types
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v0\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v1\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x02-5
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v2\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x1418446744073709551615
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v3\x00\x0c\xff\x00\xf0\xff\xff\x0f\xfb\x00\x00\x1f\x00\x00
+    - 3|\x01x
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v4\x00\x0c\xff\x00\xf0\xff\xff\x0f\xfb\x00\x00\x1f\x00\x00
+    - 3|\x00
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 14
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v5\x00\x0c?\x00C\x00\x00\x00\xf6\x80\x00\x1e\x00\x00
+    - 3|\x041.50
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 15
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 16
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v6\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x1f\x00\x00
+    - 3|\x041000
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 17
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 18
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v7\x00\x0c?\x00\xff\xff\xff\x00\xfa\x80\x00\x1f\x00\x00
+    - 3|\xfb
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 19
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 20
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v8\x00\x0c?\x00\xff\xff\xff\x00\xfa\x80\x00\x1f\x00\x00
+    - 3|\x01A
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 21
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 22
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x03@v9\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x011
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 23
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x0a@never_set\x00\x0c?\x00\xfc\xff\x00\x00\xfd\x80\x00\x1f\x00\x00
+    - 3|\xfb
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 24
+    kind: query
+    packets:
+    - 1|\x04
+    - 2|\x03def\x00\x00\x00\x01a\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x03def\x00\x00\x00\x03@v3\x00\x0c\xff\x00\xf0\xff\xff\x0f\xfb\x00\x00\x1f\x00\x00
+    - 4|\x03def\x00\x00\x00\x03@v7\x00\x0c?\x00\xff\xff\xff\x00\xfa\x80\x00\x1f\x00\x00
+    - 5|\x03def\x00\x00\x00\x0a@never_set\x00\x0c?\x00\xfc\xff\x00\x00\xfd\x80\x00\x1f\x00\x00
+    - 6|\x011\x01x\xfb\xfb
+    - 7|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 25
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 26
+    kind: command
+    packets: []
+    end: eof
+- id: uservar-numbers
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x02@h\x00\x0c?\x00\xff\xff\xff\x00\xfa\x80\x00\x1f\x00\x00
+    - 3|\x02AB
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x02@b\x00\x0c?\x00\xff\xff\xff\x00\xfa\x80\x00\x1f\x00\x00
+    - 3|\x01A
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\x06
+    - 2|\x03def\x00\x00\x00\x02@r\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x1f\x00\x00
+    - 3|\x03def\x00\x00\x00\x02@s\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x1f\x00\x00
+    - 4|\x03def\x00\x00\x00\x02@t\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x1f\x00\x00
+    - 5|\x03def\x00\x00\x00\x02@u\x00\x0c?\x00\x17\x00\x00\x00\x05\x80\x00\x1f\x00\x00
+    - 6|\x03def\x00\x00\x00\x02@v\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 7|\x03def\x00\x00\x00\x02@w\x00\x0c?\x00\x15\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 8|\x041500\x090.0000002\x041.25\x041e22\x010\x017
+    - 9|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x02@x\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x139223372036854775808
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: query
+    packets:
+    - 1|\x01
+    - 2|\x03def\x00\x00\x00\x01y\x00\x0c?\x00\x15\x00\x00\x00\x08\xa0\x00\x00\x00\x00
+    - 3|\x139223372036854775808
+    - 4|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 12
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 13
+    kind: command
+    packets: []
+    end: eof
+- id: variables-invalid-boolean
+  steps:
+  - step: 0
+    kind: greeting
+    packets:
+    - 0|\x0a8.4.13\x00<connid:4><scramble:8>\x00\xff\xff\xff\x02\x00\xff\xdf\x15\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00<scramble:12>\x00caching_sha2_password\x00
+    end: ok
+  - step: 1
+    kind: tls
+    packets: []
+    end: ok
+  - step: 2
+    kind: login
+    packets:
+    - 3|\x01\x04
+    - 5|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 3
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'autocommit' can't be set to the value of 'bogus'
+    end: ok
+  - step: 4
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'autocommit' can't be set to the value of '2'
+    end: ok
+  - step: 5
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'autocommit' can't be set to the value of 'NULL'
+    end: ok
+  - step: 6
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02@\x00\x00\x00\x10\x00\x0e\x0aautocommit\x02ON
+    end: ok
+  - step: 7
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'foreign_key_checks' can't be set to the value of 'maybe'
+    end: ok
+  - step: 8
+    kind: query
+    packets:
+    - 1|\xff\xcf\x04#42000Variable 'sql_notes' can't be set to the value of '-1'
+    end: ok
+  - step: 9
+    kind: query
+    packets:
+    - 1|\x02
+    - 2|\x03def\x00\x00\x00\x0c@@autocommit\x00\x0c?\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 3|\x03def\x00\x00\x00\x14@@foreign_key_checks\x00\x0c?\x00\x01\x00\x00\x00\x08\x80\x00\x00\x00\x00
+    - 4|\x011\x011
+    - 5|\xfe\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 10
+    kind: query
+    packets:
+    - 1|\x00\x00\x00\x02\x00\x00\x00
+    end: ok
+  - step: 11
+    kind: command
+    packets: []
+    end: eof

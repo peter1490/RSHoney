@@ -27,7 +27,7 @@ timeline, which only grow). Attaching an item audits the item (`cases.item.add`)
 | `Repository<Case>`, `Repository<EvidenceExport>` | `MemoryRepository` | the state store (`rsh-store`, PostgreSQL) |
 | `CaseDirectory` (used by detection) | `RepoCaseDirectory` over the case repository (default); `MemoryCaseDirectory` kept for tests | same |
 | `ports::CaseToolSync` (`system`, `push`, `pull`) | `MemoryCaseTool` (keys `CASE-000001`…; `edit_remote` simulates a change there) | a case-tool adapter in the integration crate |
-| `ports::EvidencePackager` (`enqueue` → job, `status`) | `MemoryEvidencePackager`: `case.json`, `items/NNNN-<kind>.json` (item plus the resolved session summary or alert), `custody.json`, manifest via `sharing::ports::manifest_of` (`rshoney-evidence/1`) | `rsh-publish` (`EvidencePackageBuilder`) over `rsh-recorder` sealed manifests and the object store |
+| `ports::EvidencePackager` (`enqueue` → job, `status`) | `MemoryEvidencePackager`: `case.json`, `items/NNNN-<kind>.json` (item plus the resolved session summary or alert), `custody.json`, manifest via `sharing::ports::manifest_of` (`rshoney-evidence/1`) | `archive::StoreEvidencePackager` (the store backend): the same files as a tar archive built with `rsh-publish`'s `EvidencePackageBuilder`, written to the captures bucket and registered as a package; `EvidenceJob.archive_sha256` is downloaded through `downloadObject` |
 
 Evidence items are resolved through `SessionStore` (sessions module) and `Repository<Alert>`
 (detection module). `redact_internals` scrubs the documents with the operational-security

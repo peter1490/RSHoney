@@ -68,6 +68,15 @@ the replica's own answers showed in the warm-up and earlier repetitions (first b
 minus target delay, plus the floor then in use). The build report lists it per repetition, next
 to the floor measured through the rig on a fixed reply.
 
+## Recorded measurements
+
+`build` now writes what it measured into the bundle (`fidelity_gate.measured`, rsh-profile
+FORMAT.md §3), and compares response times only with `--timing`. **The bundles committed here
+predate both**: they carry no measurement, so `rsh-lab verdict --bundle …` reports every check
+`not measured`, and a farm that requires the gate refuses them. The figures below are those of
+the build reports of their time. Rebuild from fresh captures to record a measurement; without
+`--timing` it records timing as not measured.
+
 ## What the gate proves, and what it does not
 
 Proved, for every TCP HTTP probe of the corpus sets named in the build report, at the number
@@ -288,6 +297,58 @@ machine was shared with other builds during both the captures and the gate. The 
 1.30.9 revision (`http-core` only, the captures of 2026-12-15) stays; the wider bundle
 replaces it only after a gate that passes.
 
+## Other protocols
+
+Profile bundles are HTTP only. The captured behaviour of the other references is kept as
+engine personas beside the engines, each written and tested by its protocol crate; nothing is
+duplicated here. Under `crates/<crate>/tests/fixtures/captured-<reference>/`:
+
+| lab reference | crate | where each value comes from |
+|---|---|---|
+| `openssh-10.0p1` | rsh-proto-ssh | `PROVENANCE.md` |
+| `postfix-3.10.13` | rsh-proto-smtp | `PROVENANCE.md` |
+| `postgres-18.7` | rsh-proto-postgres | `PROVENANCE.md` |
+| `openldap-2.6.10` | rsh-proto-ldap | scenario ids in comments of `persona.yaml` |
+| `samba-4.22.11` | rsh-proto-smb | `PROVENANCE.md` |
+| `redis-8.12.2` | rsh-proto-redis | `PROVENANCE.md` |
+| `vsftpd-3.0.5` | rsh-proto-ftp | `PROVENANCE.md` |
+
+## TLS behaviour (`tls/`)
+
+`tls/<product>/<version>/` holds the TLS behaviour of a lab reference, taken with
+`rsh-lab tls` against variant A through the gateway on 2026-12-22 (crates/rsh-lab/README.md,
+"TLS behaviour of a server"): `observation.json` (what the server did), `persona.yaml` (the
+`rsh_tls` persona compiled from it), `provenance.json` (where each value comes from),
+`check.json` (what still differs when the persona is served and observed again) and
+`source.yaml` (reference, image, date). These are personas, not bundles: no gate result comes
+with them, and handshake timing was not measured.
+
+| reference | how TLS starts | differences left besides the certificate |
+|---|---|---|
+| nginx 1.30.9 | direct | 13 |
+| apache-httpd 2.4.72 | direct | 14 |
+| wordpress 7.2.0 (the lab's Apache 2.4.71 image) | direct | 13 |
+| vsftpd 3.0.5 | `AUTH TLS` | 6 |
+| postfix 3.10.13 | `STARTTLS` | 8 |
+| openldap 2.6.10 | StartTLS | 11 |
+
+`check.json` names each difference. All of them are things rsh-tls cannot express yet:
+
+- the groups secp521r1 and x448, and the CCM, ARIA and Camellia suites several of these
+  servers also accept;
+- application bytes as a reaction: a 400 page or a `500 OOPS` line for plain HTTP on the TLS
+  port, or a page for a record of unknown type;
+- an alert for a record of unknown type (rsh-tls just closes);
+- refusing a hello without extensions;
+- a TLS 1.2 ticket length that differs from the TLS 1.3 one;
+- answering an SSLv2-framed hello with a TLS 1.0 ServerHello (postfix).
+
+A decoy using these personas can be told apart by each of them. vsftpd also refuses any ALPN
+name but `ftp` with `no_application_protocol`; the persona reproduces that.
+
+PostgreSQL (`ssl off` in the lab reference), Samba, Redis (no TLS in the lab reference) and
+OpenSSH have no TLS observation.
+
 ## Known gaps
 
 - Only HTTP over TCP is gated: TLS probes are skipped and not replayed, so TLS, certificate
@@ -297,12 +358,19 @@ replaces it only after a gate that passes.
 - `http-malformed` is in no published bundle: nginx 1.30.9 compiles it completely (bytes
   148/148 in the gate) but the wider bundle failed the timing gate; Apache 2.4.72 drops 4 of
   its probes (leading empty lines counted, answers to header timeouts). `http-state` (format
-  2) needs a restart of the server before its `fresh_server` probes, which the build's
-  in-process replica does not do, so it is compiled but not gated.
+  2) is compiled but was not gated when these bundles were built: the replica could not start
+  afresh for its `fresh_server` probes then. It can now; the bundles have not been rebuilt.
 - Every bundle is compiled from one instance (variant A): persona bindings are
   `unconfirmed`. Variant B was captured for Apache 2.4.72 only (it confirms the bindings it
   shares with A, see above); short persona values can be bound by coincidence inside other
   text (WordPress `contact-form-7`), which only a second persona would show.
+- A request the corpus holds only in one form is answered in that form. The probes for `HEAD /`
+  and for most missing paths ask for `Connection: close`, so nginx 1.30.9 as compiled answers
+  them with `Connection: close` and a FIN to a client that did not ask, where the real server
+  keeps the connection open; `HEAD /` without `Host` gets 200 (real: 400), and `GET /` with
+  `Expect: 100-continue` no interim answer (real: `100 Continue`). Byte parity in the gate says
+  nothing about this: it replays the same probes. Probes with keep-alive and `HEAD` forms are
+  needed.
 - Request position: values counted from the position (Apache `Keep-Alive: max`) and
   `max_requests` are derived when the captures show them; nginx's `keepalive_requests`
   is never reached by a probe and stays the engine default.

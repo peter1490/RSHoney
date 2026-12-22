@@ -239,30 +239,21 @@ impl Attribute {
         let obs = (shared.attributor.is_some() || shared.classifier.is_some())
             .then(|| observe::observation(ev, &item.annotations, ms_u64(at_ms)));
         let attribution = match (shared.attributor.as_deref(), obs.as_ref()) {
-            (Some(attr), Some(obs)) => {
-                match sid.as_deref() {
-                    Some(sid) => {
-                        let mut track = self.lane_state.take_session(sid, attr);
-                        let furthest_before = track.state.stages().furthest;
-                        let a = attr.attribute_in_session(obs, &mut track.state);
-                        self.session_findings(
-                            item,
-                            at,
-                            &a,
-                            &mut track,
-                            furthest_before,
-                            &mut findings,
-                        );
-                        self.lane_state.put_session(sid, track, at_ms);
-                        Some(a)
-                    }
-                    None => {
-                        let a = attr.attribute(obs);
-                        self.event_findings(item, at, &a, &mut findings);
-                        Some(a)
-                    }
+            (Some(attr), Some(obs)) => match sid.as_deref() {
+                Some(sid) => {
+                    let mut track = self.lane_state.take_session(sid, attr);
+                    let furthest_before = track.state.stages().furthest;
+                    let a = attr.attribute_in_session(obs, &mut track.state);
+                    self.session_findings(item, at, &a, &mut track, furthest_before, &mut findings);
+                    self.lane_state.put_session(sid, track, at_ms);
+                    Some(a)
                 }
-            }
+                None => {
+                    let a = attr.attribute(obs);
+                    self.event_findings(item, at, &a, &mut findings);
+                    Some(a)
+                }
+            },
             _ => None,
         };
 

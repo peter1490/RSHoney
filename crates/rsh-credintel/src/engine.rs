@@ -10,6 +10,7 @@ use crate::detect::snapshot::SnapshotError;
 use crate::detect::{
     DefaultCredentialList, DetectionConfig, DetectorRestoreReport, DetectorSnapshot, DetectorStats,
     Detectors, RecordContext, SimilarityLink, evidence_of, internal_floor, single_entities,
+    source_of,
 };
 use crate::directory::{
     DirectoryLimits, DirectoryMatch, DirectoryMatcher, MatchClass, MatchStrength,
@@ -244,15 +245,15 @@ impl CredIntel {
         let realert = det.config().per_subject_realert_secs.saturating_mul(1000);
         let dedup_cap = det.config().max_dedup_entries;
 
+        // De-duplication counts a source as the detectors do (IPv6 by /64).
+        let source = source_of(record.context.source_ip);
+
         // Honey credentials: full matches always, partial ones de-duplicated.
         for hit in &honey {
             let kind = match hit.kind {
                 HoneyMatchKind::Full => FindingKind::HoneyCredentialUsed,
                 HoneyMatchKind::NameOnly | HoneyMatchKind::SecretOnly => {
-                    let key = format!(
-                        "honey|{}|{}|{:?}",
-                        record.context.source_ip, hit.honey_id, hit.kind
-                    );
+                    let key = format!("honey|{source}|{}|{:?}", hit.honey_id, hit.kind);
                     if !det.dedup().should_emit(key, t, realert, dedup_cap) {
                         continue;
                     }
@@ -293,7 +294,7 @@ impl CredIntel {
             } else {
                 m.account_ids.join(",")
             };
-            let key = format!("dir|{}|{:?}|{}", record.context.source_ip, m.class, subject);
+            let key = format!("dir|{source}|{:?}|{}", m.class, subject);
             if det.dedup().should_emit(key, t, realert, dedup_cap) {
                 let mut sev = self
                     .severity

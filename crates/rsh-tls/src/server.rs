@@ -7,15 +7,17 @@ use rsh_base::{ConnInfo, Env, TlsSummary};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 
-use crate::codes::{CipherSuite, NamedGroup, ProtocolVersion, SignatureScheme, content, hs};
+use crate::codes::{
+    CipherSuite, ExtensionType, NamedGroup, ProtocolVersion, SignatureScheme, content, ext, hs,
+};
 use crate::conn::{Conn, Fail, Msg};
 use crate::crypto::HashAlg;
 use crate::error::{TlsError, TlsErrorKind};
-use crate::hello::ClientHelloInfo;
+use crate::hello::{ClientHelloInfo, HelloError};
 use crate::hexser;
 use crate::identity::ServerIdentity;
 use crate::negotiate as neg;
-use crate::persona::{RenegotiationPolicy, TlsPersona};
+use crate::persona::{Reaction, RenegotiationPolicy, TlsPersona};
 use crate::session::SessionCache;
 use crate::stream::{DerivedEnv, RenegCtx, StreamCtx, TlsStream};
 use crate::suites::Bulk;
@@ -59,7 +61,8 @@ pub(crate) struct Established {
 #[derive(Clone, Debug, Serialize)]
 pub struct HandshakeInfo {
     /// The ClientHello the handshake completed with, as a handshake message (header
-    /// included). After a HelloRetryRequest this is the second hello.
+    /// included). After a HelloRetryRequest this is the second hello. For an SSL
+    /// 2.0-compatible hello it is that record as sent, its two-byte header included.
     #[serde(with = "hexser::bytes")]
     pub client_hello_raw: Vec<u8>,
     /// Parsed fields of `client_hello_raw`, in wire order.
@@ -317,6 +320,22 @@ async fn accept_inner<S: rsh_base::Io>(
     }
 }
 
+/// The reaction to first bytes that are not a TLS record.
+fn not_tls_reaction<'p>(persona: &'p TlsPersona, head: &[u8]) -> &'p Reaction {
+    let reactions = &persona.reactions;
+    // A record header of major version 3 with a type TLS does not define.
+    if head.get(1) == Some(&3)
+        && let Some(reaction) = &reactions.first_record_unknown_type
+    {
+        return reaction;
+    }
+    reactions
+        .not_tls_prefixed
+        .iter()
+        .find(|rule| rule.prefixes.iter().any(|p| head.starts_with(p.as_bytes())))
+        .map_or(&reactions.not_tls, |rule| &rule.reaction)
+}
+
 async fn run<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &ServerIdentity,
@@ -329,19 +348,57 @@ async fn run<S: rsh_base::Io>(
     let b1 = conn.rbuf.get(1).copied().unwrap_or(0);
     let b2 = conn.rbuf.get(2).copied().unwrap_or(0);
     if b0 & 0x80 != 0 && b2 == 1 {
-        return Err(Fail::react(
-            TlsErrorKind::Sslv2Hello,
-            &persona.reactions.sslv2_hello,
-        ));
+        if persona.reactions.sslv2_hello != Reaction::Continue {
+            return Err(Fail::react(
+                TlsErrorKind::Sslv2Hello,
+                &persona.reactions.sslv2_hello,
+            ));
+        }
+        let record = conn.sslv2_record().await?;
+        conn.client_hello_raw = Some(record.clone());
+        let message = record.get(2..).unwrap_or(&[]);
+        // There is no record header: what is answered before a version is chosen carries the
+        // hello's, or 0x0303 when that is none a record can have.
+        let claimed = message
+            .get(1..3)
+            .and_then(|v| v.try_into().ok())
+            .map(u16::from_be_bytes);
+        conn.hello_version = claimed;
+        conn.client_record_version = Some(
+            claimed
+                .filter(|v| (0x0300..=0x0303).contains(v))
+                .unwrap_or(0x0303),
+        );
+        let ch = ClientHelloInfo::parse_sslv2(message).map_err(|reason| {
+            // The cipher spec length follows the type and the version.
+            let no_suites = message.get(3..5) == Some(&[0, 0]);
+            malformed(persona, reason, no_suites)
+        })?;
+        conn.client_hello = Some(Box::new(ch.clone()));
+        let version = choose_version(persona, &ch)?;
+        check_extensions_block(conn, &ch, version)?;
+        return tls12::handshake(conn, identity, &ch, message, version, cache).await;
     }
     if b1 != 3 || !(content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&b0) {
         return Err(Fail::react(
             TlsErrorKind::NotTls,
-            &persona.reactions.not_tls,
+            not_tls_reaction(persona, &conn.rbuf),
         ));
     }
     if b0 != content::HANDSHAKE && b0 != content::ALERT {
         return Err(conn.unexpected(b0, None));
+    }
+    if b0 == content::ALERT
+        && let Some(reaction) = &persona.reactions.alert_before_hello
+        && *reaction != Reaction::Continue
+    {
+        return Err(Fail::react(
+            TlsErrorKind::UnexpectedMessage {
+                content_type: b0,
+                handshake_type: None,
+            },
+            reaction,
+        ));
     }
 
     let raw = match conn.next_message().await? {
@@ -354,22 +411,33 @@ async fn run<S: rsh_base::Io>(
     };
     conn.client_hello_raw = Some(raw.clone());
     let record_version = conn.client_record_version.unwrap_or(0);
-    let ch =
-        ClientHelloInfo::parse(raw.get(4..).unwrap_or(&[]), record_version).map_err(|reason| {
-            Fail::react(
-                TlsErrorKind::MalformedHello { reason },
-                &persona.reactions.malformed_hello,
-            )
-        })?;
+    let body = raw.get(4..).unwrap_or(&[]);
+    conn.hello_version = body
+        .get(..2)
+        .and_then(|v| v.try_into().ok())
+        .map(u16::from_be_bytes);
+    let ch = ClientHelloInfo::parse(body, record_version)
+        .map_err(|reason| malformed(persona, reason, lists_no_suite(body)))?;
     conn.client_hello = Some(Box::new(ch.clone()));
 
-    let version = neg::select_version(persona, &ch).ok_or_else(|| {
+    let version = choose_version(persona, &ch)?;
+    check_extensions_block(conn, &ch, version)?;
+    if version >= 0x0304 {
+        tls13::handshake(conn, identity, ch, cache).await
+    } else {
+        tls12::handshake(conn, identity, &ch, &raw, version, cache).await
+    }
+}
+
+/// The version for a first ClientHello, after the checks that do not depend on it.
+fn choose_version(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<u16, Fail> {
+    let version = neg::select_version(persona, ch).ok_or_else(|| {
         Fail::react(
             TlsErrorKind::UnsupportedVersion,
             &persona.reactions.unsupported_version,
         )
     })?;
-    if neg::is_inappropriate_fallback(persona, &ch, version) {
+    if neg::is_inappropriate_fallback(persona, ch, version) {
         return Err(Fail::react(
             TlsErrorKind::InappropriateFallback,
             &persona.reactions.inappropriate_fallback,
@@ -381,9 +449,53 @@ async fn run<S: rsh_base::Io>(
             &persona.reactions.no_null_compression,
         ));
     }
-    if version >= 0x0304 {
-        tls13::handshake(conn, identity, ch, cache).await
-    } else {
-        tls12::handshake(conn, identity, &ch, version, cache).await
+    Ok(version)
+}
+
+/// `reactions.hello_without_extensions` and `reactions.hello_empty_extensions_block`.
+fn check_extensions_block<S: rsh_base::Io>(
+    conn: &mut Conn<'_, S>,
+    ch: &ClientHelloInfo,
+    version: u16,
+) -> Result<(), Fail> {
+    if version >= 0x0304 || !ch.extensions.is_empty() {
+        return Ok(());
     }
+    let reactions = &conn.persona.reactions;
+    let rule = if ch.has_extension_block {
+        &reactions.hello_empty_extensions_block
+    } else {
+        &reactions.hello_without_extensions
+    };
+    match rule {
+        Some(reaction) if *reaction != Reaction::Continue => {
+            // The refusal carries the chosen version, as the server's flight would.
+            conn.version = Some(version);
+            Err(Fail::react(
+                TlsErrorKind::MissingExtension {
+                    ext_type: ExtensionType(ext::SIGNATURE_ALGORITHMS),
+                },
+                reaction,
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether the ClientHello body gets as far as an empty cipher suite list.
+fn lists_no_suite(body: &[u8]) -> bool {
+    // version, random, session ID.
+    let session = body.get(34).copied().map_or(0, usize::from);
+    let at = session.saturating_add(35);
+    body.get(at..at.saturating_add(2)) == Some(&[0, 0])
+}
+
+fn malformed(persona: &TlsPersona, reason: HelloError, no_suites: bool) -> Fail {
+    let reactions = &persona.reactions;
+    let reaction = reactions
+        .empty_cipher_list
+        .as_ref()
+        .filter(|_| no_suites && reason == HelloError::EmptyList)
+        .unwrap_or(&reactions.malformed_hello);
+    Fail::react(TlsErrorKind::MalformedHello { reason }, reaction)
 }

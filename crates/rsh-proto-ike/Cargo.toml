@@ -42,6 +42,9 @@ spki = { version = "0.8", features = ["std"] }
 x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
 
 [dev-dependencies]
+base64 = { workspace = true }
+# Certificates for the signature authentication tests.
+x509-cert = { version = "0.3", default-features = false, features = ["builder", "pem", "std"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }

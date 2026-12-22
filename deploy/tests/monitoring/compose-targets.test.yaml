@@ -1,0 +1,32 @@
+# promtool tests of the target rules of the compose stack, run by run.sh.
+rule_files:
+  - compose-targets.rules.yaml
+evaluation_interval: 30s
+
+tests:
+  - name: every target present raises nothing
+    interval: 30s
+    input_series:
+      - { series: 'up{job="rsh-farm",instance="rsh-farm-1"}', values: '1x40' }
+      - { series: 'up{job="rsh-workers",instance="rsh-workers-1"}', values: '1x40' }
+    promql_expr_test:
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 15m, exp_samples: [] }
+
+  - name: a target that is down is still a target
+    interval: 30s
+    input_series:
+      - { series: 'up{job="rsh-farm",instance="rsh-farm-1"}', values: '0x40' }
+      - { series: 'up{job="rsh-workers",instance="rsh-workers-1"}', values: '0x40' }
+    promql_expr_test:
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 15m, exp_samples: [] }
+
+  - name: no target at all
+    interval: 30s
+    input_series: []
+    promql_expr_test:
+      - { expr: 'ALERTS{alertstate="firing"}', eval_time: 4m, exp_samples: [] }
+      - expr: 'sum by (alertname, job, severity) (ALERTS{alertstate="firing"})'
+        eval_time: 6m
+        exp_samples:
+          - { labels: '{alertname="RshTargetMissing",job="rsh-farm",severity="critical"}', value: 1 }
+          - { labels: '{alertname="RshTargetMissing",job="rsh-workers",severity="critical"}', value: 1 }

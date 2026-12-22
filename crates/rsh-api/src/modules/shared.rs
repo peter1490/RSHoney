@@ -111,6 +111,24 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn writable_by(_stored: &Stored<Self>, _principal: &str) -> bool {
         true
     }
+    /// Whether [`Resource::check_applicable`] can refuse, so that the contract says so.
+    const MAY_BE_NOT_CONFIGURED: bool = false;
+    /// What the contract says of creating and replacing one: who acts on it, when that is not
+    /// what the caller would expect.
+    const WRITE_NOTE: &'static str = "";
+    /// Refuses a creation or replacement that nothing would act on (`not_configured`).
+    fn check_applicable(_ctx: &Ctx) -> Result<(), ApiError> {
+        Ok(())
+    }
+    /// For a resource that another component has to load before it has any effect: whether
+    /// that component runs each of these stored revisions (served as `enforced`). `None` for
+    /// every other resource.
+    fn enforced<'a>(
+        _ctx: &'a Ctx,
+        _items: &'a [(String, Versioned<Stored<Self>>)],
+    ) -> BoxFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async { None })
+    }
     /// Refuses deletion while referenced.
     fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
@@ -131,6 +149,44 @@ fn view<R: Resource>(ctx: &Ctx, id: &str, v: &Versioned<Stored<R>>) -> View<R> {
     let mut out = View::of(R::KIND, id, v);
     out.spec = out.spec.redact(ctx);
     out
+}
+
+/// A [`View`] with what the server knows beyond the stored record.
+#[derive(Serialize)]
+struct Served<S> {
+    #[serde(flatten)]
+    view: View<S>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enforced: Option<bool>,
+}
+
+async fn served<R: Resource>(
+    ctx: &Ctx,
+    items: Vec<(String, Versioned<Stored<R>>)>,
+) -> Vec<Served<R>> {
+    let enforced = R::enforced(ctx, &items).await;
+    items
+        .iter()
+        .enumerate()
+        .map(|(i, (id, v))| Served {
+            view: view(ctx, id, v),
+            enforced: enforced.as_ref().map(|e| e.get(i) == Some(&true)),
+        })
+        .collect()
+}
+
+/// The response that serves one stored value.
+async fn one<R: Resource>(
+    ctx: &Ctx,
+    status: StatusCode,
+    key: String,
+    v: Versioned<Stored<R>>,
+) -> Result<Response, ApiError> {
+    let out = served(ctx, vec![(key, v)])
+        .await
+        .pop()
+        .ok_or_else(ApiError::internal)?;
+    Ok(tagged(status, &out.view.meta.etag, &out))
 }
 
 /// Loads `key` or 404 (also when the caller may not see it).
@@ -164,20 +220,20 @@ pub async fn list_resources<R: Resource>(
     let repo = repo_of::<R>(&ctx)?;
     // Owner-scoped resources: rows the caller may not see are dropped from each page (pages
     // can then be shorter than `limit`; the cursor stays valid).
-    let source: Arc<dyn ListSource<View<R>>> = Arc::new(
-        move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<View<R>>, ApiError>> {
+    let source: Arc<dyn ListSource<Served<R>>> = Arc::new(
+        move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<Served<R>>, ApiError>> {
             let repo = repo.clone();
             let c3 = c2.clone();
             let me = me.clone();
             Box::pin(async move {
                 let page = repo.list(&q).await?;
+                let visible = page
+                    .items
+                    .into_iter()
+                    .filter(|(_, v)| R::visible_to(&v.value, &me))
+                    .collect();
                 Ok(PageOut {
-                    items: page
-                        .items
-                        .into_iter()
-                        .filter(|(_, v)| R::visible_to(&v.value, &me))
-                        .map(|(id, v)| view(&c3, &id, &v))
-                        .collect(),
+                    items: served(&c3, visible).await,
                     next: page.next,
                     total: None,
                 })
@@ -193,8 +249,7 @@ pub async fn get_resource<R: Resource>(
     ApiPath(key): ApiPath<String>,
 ) -> Result<Response, ApiError> {
     let v = load::<R>(&ctx, &key).await?;
-    let out = view(&ctx, &key, &v);
-    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+    one(&ctx, StatusCode::OK, key, v).await
 }
 
 /// `POST` collection.
@@ -202,6 +257,7 @@ pub async fn create_resource<R: Resource>(
     ctx: Ctx,
     ApiJson(mut spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
+    R::check_applicable(&ctx)?;
     spec.prepare_new(&ctx);
     spec.check_new(&ctx)?;
     spec.validate(&ctx)?;
@@ -217,8 +273,7 @@ pub async fn create_resource<R: Resource>(
     ctx.audit_write(AuditEvent::object(R::KIND, &key).after(&stored))
         .await?;
     let v = repo.insert(&key, stored).await?;
-    let out = view(&ctx, &key, &v);
-    Ok(tagged(StatusCode::CREATED, &out.meta.etag.clone(), &out))
+    one(&ctx, StatusCode::CREATED, key, v).await
 }
 
 /// `PUT` one (with `If-Match`).
@@ -228,6 +283,7 @@ pub async fn replace_resource<R: Resource>(
     ApiPath(key): ApiPath<String>,
     ApiJson(spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
+    R::check_applicable(&ctx)?;
     let current = load_for_write::<R>(&ctx, &key).await?;
     if_match.check(&etag(R::KIND, &key, current.revision))?;
     if spec.key() != key {
@@ -252,8 +308,7 @@ pub async fn replace_resource<R: Resource>(
     let v = repo_of::<R>(&ctx)?
         .update(&key, current.revision, next)
         .await?;
-    let out = view(&ctx, &key, &v);
-    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+    one(&ctx, StatusCode::OK, key, v).await
 }
 
 /// `DELETE` one (with `If-Match`).
@@ -283,6 +338,22 @@ pub fn crud<R: Resource, M: JsonSchema>(
     write: Permission,
     default_sort: &'static str,
 ) {
+    crud_served::<R, M, View<M>>(r, base, item, ids, noun, read, write, default_sort);
+}
+
+/// [`crud`] for a resource served as `Out` rather than [`View<M>`] (the schema only: the
+/// handlers add what [`Resource::enforced`] says).
+#[allow(clippy::too_many_arguments)]
+pub fn crud_served<R: Resource, M: JsonSchema, Out: JsonSchema>(
+    r: &mut Registrar,
+    base: &'static str,
+    item: &'static str,
+    ids: [&'static str; 5],
+    noun: [&'static str; 5],
+    read: Permission,
+    write: Permission,
+    default_sort: &'static str,
+) {
     let spec = ListSpec {
         fields: R::fields,
         default_sort,
@@ -295,36 +366,45 @@ pub fn crud<R: Resource, M: JsonSchema>(
     r.add(
         Op::get(base, ids[0], Access::Permission(read))
             .summary(noun[0])
-            .list::<View<M>, NoParams>(spec),
+            .list::<Out, NoParams>(spec),
         list_resources::<R>,
     );
+    let refusable: &[ErrorCode] = if R::MAY_BE_NOT_CONFIGURED {
+        &[ErrorCode::NotConfigured]
+    } else {
+        &[]
+    };
     r.add(
         Op::post(base, ids[1], Access::Permission(write))
             .summary(noun[1])
+            .describe(R::WRITE_NOTE)
             .body::<M>()
-            .ok::<View<M>>(201, "Created.")
+            .ok::<Out>(201, "Created.")
             .etag()
-            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation]),
+            .errors(&[ErrorCode::AlreadyExists, ErrorCode::PolicyViolation])
+            .errors(refusable),
         create_resource::<R>,
     );
     r.add(
         Op::get(item, ids[2], Access::Permission(read))
             .summary(noun[2])
             .path_param::<String>("id", "Identifier.")
-            .ok::<View<M>>(200, "The resource.")
+            .ok::<Out>(200, "The resource.")
             .etag(),
         get_resource::<R>,
     );
     r.add(
         Op::put(item, ids[3], Access::Permission(write))
             .summary(noun[3])
+            .describe(R::WRITE_NOTE)
             .path_param::<String>("id", "Identifier.")
             .if_match()
             .body::<M>()
-            .ok::<View<M>>(200, "Replaced.")
+            .ok::<Out>(200, "Replaced.")
             .etag()
             .errors(&[ErrorCode::PolicyViolation, ErrorCode::ApprovalRequired])
-            .errors(owned),
+            .errors(owned)
+            .errors(refusable),
         replace_resource::<R>,
     );
     r.add(

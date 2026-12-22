@@ -33,6 +33,16 @@ use crate::list::{FieldSet, ListQuery, PageOut};
 use crate::macros::api_enum;
 use crate::store::{Repository, Versioned};
 
+/// Sends the audit log to the integrations that ask for it (`forward_audit`). Without one, an
+/// integration that claims to receive the audit log would receive nothing.
+pub trait AuditForwarder: Send + Sync + 'static {}
+
+/// The development and test [`AuditForwarder`]: it forwards nothing.
+#[derive(Default)]
+pub struct MemoryAuditForwarder;
+
+impl AuditForwarder for MemoryAuditForwarder {}
+
 /// Kind name (audit objects, entity tags).
 pub const KIND: &str = "integration";
 /// Most secrets per integration.
@@ -476,6 +486,9 @@ pub(super) async fn create(
     ApiJson(spec): ApiJson<IntegrationSpec>,
 ) -> Result<Response, ApiError> {
     validate(&spec)?;
+    if spec.enabled && spec.forward_audit {
+        ctx.port::<dyn AuditForwarder>()?;
+    }
     let id = IntegrationId::generate(ctx.env());
     let (secrets, set, _) = merge_secrets(&ctx, id, BTreeMap::new(), &spec.secrets).await?;
     let now = ctx.now();
@@ -542,6 +555,9 @@ pub(super) async fn replace(
         if spec.endpoint != old.endpoint {
             return Err(approval_needed("Pointing elsewhere the audit forwarding"));
         }
+    }
+    if spec.enabled && spec.forward_audit {
+        ctx.port::<dyn AuditForwarder>()?;
     }
     let (secrets, set, removed) =
         merge_secrets(&ctx, id, old.secrets.clone(), &spec.secrets).await?;

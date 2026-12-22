@@ -8,9 +8,9 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rsh_base::Env;
-use rsh_core::ports::PortError;
+use rsh_core::ports::{ActorStateStore, PortError, SwapOutcome};
 
-use super::{Clock, Outcome, ctx, ensure};
+use super::{Clock, Failure, Outcome, ctx, ensure};
 use crate::actor_state::{CasActorStateStore, CasOutcome};
 use crate::error::StoreError;
 
@@ -43,6 +43,8 @@ pub async fn run(store: &dyn CasActorStateStore, env: &dyn Env, clock: Clock<'_>
     expiry(store, &ns, clock).await?;
     cas(store, &ns, clock).await?;
     concurrent_cas(store, &ns).await?;
+    port_revisions(store, &ns, clock).await?;
+    paging(store, &ns, clock).await?;
     limits(store, &ns).await?;
     Ok(())
 }
@@ -360,6 +362,223 @@ async fn concurrent_cas(store: &dyn CasActorStateStore, ns: &str) -> Outcome {
     }
     ensure!(applied == 1, "{applied} of 10 concurrent writers won");
     store.delete(ns, "counter").await.map_err(ctx("cleanup"))?;
+    Ok(())
+}
+
+/// The revision methods of the port itself, which is what rsh-api and the workers call.
+async fn port_revisions(store: &dyn CasActorStateStore, ns: &str, clock: Clock<'_>) -> Outcome {
+    let store: &dyn ActorStateStore = store;
+    let ns = &format!("{ns}-port");
+    let v = |s: &'static str| Bytes::from_static(s.as_bytes());
+    ensure!(store.supports_revisions(), "revisions supported");
+    let got = store.get_revisioned(ns, "k").await.map_err(ctx("absent"))?;
+    ensure!(got.is_none(), "absent key: {got:?}");
+    let first = store
+        .compare_and_swap(ns, "k", None, v("one"), None)
+        .await
+        .map_err(ctx("create"))?;
+    let SwapOutcome::Applied { revision: r1 } = first else {
+        return Err(Failure(format!("create: {first:?}")));
+    };
+    let again = store
+        .compare_and_swap(ns, "k", None, v("two"), None)
+        .await
+        .map_err(ctx("create twice"))?;
+    ensure!(
+        again == SwapOutcome::Conflict { current: Some(r1) },
+        "create over a live key: {again:?}"
+    );
+    // A revision nothing carries, including one no signed column can hold.
+    for wrong in [r1.saturating_add(1_000_000), 0, u64::MAX] {
+        let o = store
+            .compare_and_swap(ns, "k", Some(wrong), v("two"), None)
+            .await
+            .map_err(ctx("wrong revision"))?;
+        ensure!(
+            o == SwapOutcome::Conflict { current: Some(r1) },
+            "swap expecting {wrong}: {o:?}"
+        );
+        let o = store
+            .delete_if_revision(ns, "k", wrong)
+            .await
+            .map_err(ctx("wrong delete"))?;
+        ensure!(
+            o == SwapOutcome::Conflict { current: Some(r1) },
+            "delete expecting {wrong}: {o:?}"
+        );
+    }
+    let got = store.get_revisioned(ns, "k").await.map_err(ctx("read"))?;
+    ensure!(
+        got.as_ref()
+            .is_some_and(|g| g.revision == r1 && g.value == v("one")),
+        "a refused write changes nothing: {got:?}"
+    );
+    let second = store
+        .compare_and_swap(ns, "k", Some(r1), v("two"), None)
+        .await
+        .map_err(ctx("swap"))?;
+    let SwapOutcome::Applied { revision: r2 } = second else {
+        return Err(Failure(format!("swap: {second:?}")));
+    };
+    ensure!(r2 > r1, "revisions increase: {r1} then {r2}");
+    // An unconditional write moves the revision too: a swap on the older read loses.
+    store
+        .put(ns, "k", v("three"), None)
+        .await
+        .map_err(ctx("put"))?;
+    let stale = store
+        .compare_and_swap(ns, "k", Some(r2), v("lost"), None)
+        .await
+        .map_err(ctx("stale"))?;
+    let current = store
+        .get_revisioned(ns, "k")
+        .await
+        .map_err(ctx("read"))?
+        .ok_or_else(|| Failure("the key is gone".into()))?;
+    ensure!(
+        current.revision > r2 && current.value == v("three"),
+        "after put: {current:?}"
+    );
+    ensure!(
+        stale
+            == SwapOutcome::Conflict {
+                current: Some(current.revision)
+            },
+        "stale swap: {stale:?}"
+    );
+    let gone = store
+        .delete_if_revision(ns, "k", current.revision)
+        .await
+        .map_err(ctx("delete"))?;
+    ensure!(
+        gone == SwapOutcome::Applied {
+            revision: current.revision
+        },
+        "delete: {gone:?}"
+    );
+    let o = store
+        .delete_if_revision(ns, "k", current.revision)
+        .await
+        .map_err(ctx("delete twice"))?;
+    ensure!(o == SwapOutcome::Conflict { current: None }, "{o:?}");
+    let o = store
+        .compare_and_swap(ns, "k", Some(current.revision), v("four"), None)
+        .await
+        .map_err(ctx("swap deleted"))?;
+    ensure!(o == SwapOutcome::Conflict { current: None }, "{o:?}");
+    // Written again, the key never carries an old revision; expired, it is absent.
+    let o = store
+        .compare_and_swap(ns, "k", None, v("five"), Some(Duration::from_secs(1)))
+        .await
+        .map_err(ctx("recreate"))?;
+    let SwapOutcome::Applied { revision: r5 } = o else {
+        return Err(Failure(format!("recreate: {o:?}")));
+    };
+    ensure!(r5 > current.revision, "revision reused: {r5}");
+    clock(Duration::from_secs(2));
+    let got = store
+        .get_revisioned(ns, "k")
+        .await
+        .map_err(ctx("expired"))?;
+    ensure!(got.is_none(), "expired: {got:?}");
+    let o = store
+        .compare_and_swap(ns, "k", Some(r5), v("six"), None)
+        .await
+        .map_err(ctx("swap expired"))?;
+    ensure!(o == SwapOutcome::Conflict { current: None }, "{o:?}");
+    let o = store
+        .compare_and_swap(ns, "k", None, v("six"), None)
+        .await
+        .map_err(ctx("create over expired"))?;
+    ensure!(o.is_applied(), "create over an expired key: {o:?}");
+    let big = Bytes::from(vec![0u8; 1 + (1 << 20)]);
+    let e = store.compare_and_swap(ns, "big", None, big, None).await;
+    ensure!(
+        matches!(e, Err(PortError::LimitExceeded { .. })),
+        "oversized value: {e:?}"
+    );
+    store.delete(ns, "k").await.map_err(ctx("cleanup"))?;
+    Ok(())
+}
+
+/// Walks `ns` with `keys_after` in pages of `size`.
+async fn walk(
+    store: &dyn CasActorStateStore,
+    ns: &str,
+    size: usize,
+) -> Result<Vec<String>, Failure> {
+    let mut out: Vec<String> = Vec::new();
+    loop {
+        let page = store
+            .keys_after(ns, out.last().map(String::as_str), size)
+            .await
+            .map_err(ctx("keys_after"))?;
+        ensure!(page.len() <= size, "page of {} for {size}", page.len());
+        let last = page.len() < size.min(store.limits().max_entries);
+        out.extend(page);
+        ensure!(out.len() <= 1000, "the walk does not end: {out:?}");
+        if last {
+            return Ok(out);
+        }
+    }
+}
+
+async fn paging(store: &dyn CasActorStateStore, ns: &str, clock: Clock<'_>) -> Outcome {
+    let ns = &format!("{ns}-paging");
+    // Byte order: upper case before lower case, ASCII before the rest, whatever the
+    // database's collation is. Kept under the entry limit of a small store.
+    let ordered = ["B", "a", "a b", "a-b", "ab", "z", "~", "é"];
+    let ordered = &ordered[..ordered.len().min(store.limits().max_entries)];
+    for k in ordered.iter().rev() {
+        store
+            .put(ns, k, Bytes::new(), None)
+            .await
+            .map_err(ctx("put"))?;
+    }
+    for size in [1, 3, ordered.len(), 1000] {
+        let got = walk(store, ns, size).await?;
+        ensure!(got == ordered, "pages of {size}: {got:?}");
+    }
+    let got = store.keys(ns, 1000).await.map_err(ctx("keys"))?;
+    ensure!(got == ordered, "keys: {got:?}");
+    let got = store.keys_after(ns, None, 0).await.map_err(ctx("none"))?;
+    ensure!(got.is_empty(), "limit 0: {got:?}");
+    let got = store
+        .keys_after(ns, ordered.last().copied(), 10)
+        .await
+        .map_err(ctx("end"))?;
+    ensure!(got.is_empty(), "after the last: {got:?}");
+    // The cursor is a position, not a key that has to exist.
+    let got = store
+        .keys_after(ns, Some("a b!"), 2)
+        .await
+        .map_err(ctx("between"))?;
+    ensure!(got == ["a-b", "ab"], "between two keys: {got:?}");
+    store.delete(ns, "a").await.map_err(ctx("delete"))?;
+    let got = store
+        .keys_after(ns, Some("a"), 2)
+        .await
+        .map_err(ctx("deleted cursor"))?;
+    ensure!(got == ["a b", "a-b"], "after a deleted key: {got:?}");
+    let e = store.keys_after(ns, Some("a\0"), 2).await;
+    ensure!(
+        matches!(e, Err(StoreError::Invalid(_))),
+        "NUL in the cursor: {e:?}"
+    );
+    // Expired keys take no place in a page.
+    store
+        .put(ns, "a-b", Bytes::new(), Some(Duration::from_secs(1)))
+        .await
+        .map_err(ctx("short-lived"))?;
+    clock(Duration::from_secs(2));
+    let got = store
+        .keys_after(ns, Some("a b"), 2)
+        .await
+        .map_err(ctx("expired"))?;
+    ensure!(got == ["ab", "z"], "expired key listed: {got:?}");
+    for k in ordered {
+        store.delete(ns, k).await.map_err(ctx("cleanup"))?;
+    }
     Ok(())
 }
 

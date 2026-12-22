@@ -212,8 +212,8 @@ fn signatures() {
 fn fidelity_gate() {
     let profile = replace_in(
         "profile.yaml",
-        "    byte_parity: 0.93\n",
-        "    byte_parity: 0.80\n",
+        "      bytes: { state: passed, value: 0.93,",
+        "      bytes: { state: passed, value: 0.80,",
     );
     let b = load_edited(&[("profile.yaml", Some(&profile))]);
     assert!(
@@ -226,11 +226,10 @@ fn fidelity_gate() {
     let e = error_of(edited_files(&[("profile.yaml", Some(&profile))]), &opts);
     assert!(e.mentions("fidelity gate not passed"), "{e}");
 
-    let profile = replace_in(
-        "profile.yaml",
-        "  measured:\n    tool_parity: 0.97\n    byte_parity: 0.93\n    detector_hits: 0\n    run: diff-illustrative-1\n",
-        "",
-    );
+    let text = replace_in("profile.yaml", "  measured:\n", "  measured:\n");
+    let from = text.find("  measured:\n").expect("measured block");
+    let to = text.find("\nencoders:").expect("end of the gate block");
+    let profile = format!("{}{}", &text[..from], &text[to..]);
     let b = load_edited(&[("profile.yaml", Some(&profile))]);
     assert_eq!(b.gate_status(), GateStatus::NotMeasured);
 }

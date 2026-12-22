@@ -48,11 +48,13 @@
     mode: "0755"
     checksum: "{{ twin_host_firecracker_sha256 }}"
 
+# files/daemon.json: no firewall or bridge of Docker's own, bounded container
+# logs (a twin's output is attacker-written) and no core dumps.
 - name: Keep Docker away from the firewall and from our bridges
   when: "'docker' in twin_host_drivers"
   ansible.builtin.copy:
+    src: daemon.json
     dest: /etc/docker/daemon.json
-    content: "{{ {'iptables': false, 'ip6tables': false, 'ip-forward': false, 'bridge': 'none', 'userland-proxy': false, 'icc': false, 'no-new-privileges': true, 'live-restore': true} | to_nice_json }}\n"
     owner: root
     group: root
     mode: "0644"

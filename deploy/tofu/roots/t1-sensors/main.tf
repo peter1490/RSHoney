@@ -45,6 +45,22 @@ variable "log_tls" {
   default     = {}
 }
 
+variable "node_credentials" {
+  description = "Node token and node-gateway CA per sensor that pulls signed state and kill switches (TF_VAR_node_credentials, from the secret store). A sensor without an entry is tunnel-only and gets no signed kill switches."
+  type        = map(object({ node_token = string, ca = string }))
+  sensitive   = true
+  default     = {}
+}
+
+# Every sensor of this root faces the internet. One that pulls no signed kill list
+# can only be stopped at the farm or at its provider: say so in every plan.
+check "signed_kill_switches" {
+  assert {
+    condition     = length(setsubtract(keys(var.sensors), nonsensitive(keys(var.node_credentials)))) == 0
+    error_message = "No node credentials, so no signed kill switches, for: ${join(", ", setsubtract(keys(var.sensors), nonsensitive(keys(var.node_credentials))))} (runbooks/add-sensor.md, step 4)."
+  }
+}
+
 module "rules" {
   source     = "../../modules/zone-rules"
   rules_file = "${path.module}/../../zone-rules/${var.environment}.json"
@@ -64,6 +80,7 @@ module "cloudinit" {
   sensor_config = merge(each.value.sensor_config, { sensor_id = each.key })
   tunnel_key    = var.tunnel_keys[each.key]
   log_tls       = lookup(var.log_tls, each.key, null)
+  control       = lookup(var.node_credentials, each.key, null)
 }
 
 module "firewall_hcloud" {

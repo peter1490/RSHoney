@@ -11,6 +11,7 @@
 //! clock.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ops::Bound;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -989,6 +990,29 @@ impl KvStore for MemoryKv {
         let st = self.bucket.state.lock();
         let mut out = KeyListing::default();
         for (k, slot) in &st.entries {
+            if !k.starts_with(prefix) || Self::live(Some(slot), now).is_none() {
+                continue;
+            }
+            if out.keys.len() >= limit {
+                out.truncated = true;
+                break;
+            }
+            out.keys.push(k.clone());
+        }
+        Ok(out)
+    }
+
+    async fn keys_after(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyListing, BusError> {
+        let now = self.bucket.env.monotonic();
+        let st = self.bucket.state.lock();
+        let from = after.map_or(Bound::Unbounded, Bound::Excluded);
+        let mut out = KeyListing::default();
+        for (k, slot) in st.entries.range::<str, _>((from, Bound::Unbounded)) {
             if !k.starts_with(prefix) || Self::live(Some(slot), now).is_none() {
                 continue;
             }

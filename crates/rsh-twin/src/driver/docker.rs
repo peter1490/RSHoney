@@ -13,8 +13,14 @@
 //!   servers.
 //! * **Twin container**: read-only root (writable paths are size-capped tmpfs), every
 //!   capability dropped except an allow-list, `no-new-privileges`, CPU, memory (no swap) and
-//!   process limits, no volume, no device, no privileged mode, no host namespace, no Docker
-//!   socket. The command-line builder cannot express any of those.
+//!   process limits, no logs kept (`--log-driver none`), a private cgroup namespace, no
+//!   volume, no bind mount of ours, no device, no privileged mode, no host namespace, no
+//!   Docker socket. The command-line builder cannot express any of those. An image that
+//!   declares a `VOLUME` is refused unless the descriptor puts a tmpfs on each such path:
+//!   an anonymous volume would be host disk outside every limit.
+//! * **Names**: what Docker's resolver tells a twin about its neighbours (and itself) are
+//!   object names, so those are opaque: [`DockerDriverConfig::name_prefix`] followed by a
+//!   digest. Objects are found by their labels.
 //! * **Forwarder**: a small nginx stream proxy (our container, not the attacker's) on a
 //!   separate access network, listening only on its access-network address, publishing one
 //!   port per service on the configured loopback address. It is the only way into the twin
@@ -198,8 +204,29 @@ fn d_docker() -> PathBuf {
     PathBuf::from("docker")
 }
 fn d_prefix() -> String {
-    "rsh-twin".to_owned()
+    "c".to_owned()
 }
+/// The host name of a twin whose descriptor names none: Docker's default is the container id,
+/// which says what the twin is.
+const DEFAULT_HOSTNAME: &str = "localhost";
+/// Logs of the helper containers: kept for operators, never larger than this. (Docker
+/// refuses to start a container with one file and compression on.)
+pub(crate) const HELPER_LOGS: [&str; 8] = [
+    "--log-driver",
+    "local",
+    "--log-opt",
+    "max-size=1m",
+    "--log-opt",
+    "max-file=1",
+    "--log-opt",
+    "compress=false",
+];
+/// No core dumps, of the twin or of a helper beside it: a limit of 1 is the value for which
+/// the kernel does not start the program `kernel.core_pattern` names either (0 would). It
+/// would run as root on the host, on what a compromised process feeds it, and keep a file
+/// there.
+pub(crate) const NO_CORE: [&str; 2] = ["--ulimit", "core=1:1"];
+
 fn d_cmd_timeout() -> u64 {
     60_000
 }
@@ -247,7 +274,8 @@ pub struct DockerDriverConfig {
     pub docker_binary: PathBuf,
     /// Name of this driver instance (farm node). Scopes [`TwinDriver::sweep`].
     pub instance: String,
-    /// Prefix of every Docker object name.
+    /// Prefix of every Docker object name (default `c`). A twin can learn these names from
+    /// Docker's resolver: keep it neutral.
     #[serde(default = "d_prefix")]
     pub name_prefix: String,
     /// Bound on each Docker command.
@@ -261,6 +289,11 @@ pub struct DockerDriverConfig {
     /// to cap the writable layer when the root is not read-only.
     #[serde(default)]
     pub storage_opt_size: bool,
+    /// Accept descriptors with `read_only_root: false`. Off by default: with a writable root
+    /// the twin can also write `/etc/hosts`, `/etc/hostname` and `/etc/resolv.conf`, which
+    /// are files on the host that no limit covers, so it can fill the host's disk.
+    #[serde(default)]
+    pub allow_writable_root: bool,
     /// Health check: how long a fresh connection must stay open (or produce data).
     #[serde(default = "d_health_hold")]
     pub health_hold_ms: u64,
@@ -292,6 +325,7 @@ impl DockerDriverConfig {
             command_timeout_ms: d_cmd_timeout(),
             isolated_gateway_mode: true,
             storage_opt_size: false,
+            allow_writable_root: false,
             health_hold_ms: d_health_hold(),
             forwarder: ForwarderConfig::default(),
             helper_image: d_helper_image(),
@@ -387,6 +421,55 @@ fn os(args: &[&str]) -> Vec<OsString> {
     args.iter().map(OsString::from).collect()
 }
 
+/// FNV-1a over the parts, each ended: stable from one build to the next, which the removal of
+/// an earlier run's objects by name relies on. It hides nothing secret.
+fn digest(parts: &[&str]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for part in parts {
+        for byte in part.bytes().chain([0]) {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    hash
+}
+
+/// The paths of `{{json .Config.Volumes}}`, without trailing slashes.
+fn parse_volumes(json: &str) -> Option<Vec<String>> {
+    match serde_json::from_str::<serde_json::Value>(json.trim()).ok()? {
+        serde_json::Value::Null => Some(Vec::new()),
+        serde_json::Value::Object(map) => Some(map.keys().map(|k| trimmed_path(k)).collect()),
+        _ => None,
+    }
+}
+
+fn trimmed_path(path: &str) -> String {
+    let t = path.trim_end_matches('/');
+    if t.is_empty() {
+        "/".to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+/// Whether the egress agent's filter is in place: `iptables -S OUTPUT` followed by
+/// `iptables -S RSH_EGRESS_F`. Every packet goes through the chain first, the chain blocks
+/// Docker's resolver and ends by dropping.
+fn filter_installed(rules: &str) -> bool {
+    let of = |chain: &str| {
+        let head = format!("-A {chain} ");
+        rules
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with(&head))
+            .collect::<Vec<_>>()
+    };
+    let chain = of("RSH_EGRESS_F");
+    of("OUTPUT").first() == Some(&"-A OUTPUT -j RSH_EGRESS_F")
+        && chain.last() == Some(&"-A RSH_EGRESS_F -j DROP")
+        && chain.contains(&"-A RSH_EGRESS_F -d 127.0.0.11/32 -j DROP")
+}
+
 fn mib(n: u32) -> String {
     format!("{n}m")
 }
@@ -410,18 +493,25 @@ impl DockerDriver {
         &self.config
     }
 
-    /// Object names of a twin (deterministic from its id).
+    /// Object names of a twin: deterministic from the instance and the twin id, and saying
+    /// nothing about either.
     pub fn objects(&self, id: &TwinId) -> DockerObjects {
-        let p = &self.config.name_prefix;
+        let name = |role: &str| {
+            format!(
+                "{}{:016x}",
+                self.config.name_prefix,
+                digest(&[&self.config.instance, id.as_str(), role])
+            )
+        };
         DockerObjects {
-            twin_container: format!("{p}-{id}-svc"),
-            forwarder_container: format!("{p}-{id}-fwd"),
-            twin_network: format!("{p}-{id}-net"),
-            access_network: format!("{p}-{id}-acc"),
-            gateway_container: format!("{p}-{id}-gw"),
-            egress_container: format!("{p}-{id}-egr"),
-            shaper_container: format!("{p}-{id}-shp"),
-            uplink_network: format!("{p}-{id}-upl"),
+            twin_container: name("twin"),
+            forwarder_container: name("forwarder"),
+            twin_network: name("twin-network"),
+            access_network: name("access-network"),
+            gateway_container: name("gateway"),
+            egress_container: name("egress"),
+            shaper_container: name("shaper"),
+            uplink_network: name("uplink-network"),
         }
     }
 
@@ -472,7 +562,16 @@ impl DockerDriver {
 
     /// `docker network create` arguments for the twin network.
     pub fn twin_network_args(&self, id: &TwinId, spec: &TwinSpec) -> Vec<OsString> {
-        let mut a = os(&["network", "create", "--driver", "bridge", "--internal"]);
+        // Whatever the daemon's defaults for new networks, no IPv6: a link-local address
+        // would be a second way to the host that the IPv4 rules do not see.
+        let mut a = os(&[
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--internal",
+            "--ipv6=false",
+        ]);
         if self.config.isolated_gateway_mode {
             a.extend(os(&[
                 "-o",
@@ -496,7 +595,14 @@ impl DockerDriver {
             .gateway
             .as_ref()
             .is_some_and(|g| g.uplink_masquerade);
-        let mut a = os(&["network", "create", "--driver", "bridge", "-o"]);
+        let mut a = os(&[
+            "network",
+            "create",
+            "--driver",
+            "bridge",
+            "--ipv6=false",
+            "-o",
+        ]);
         a.push(format!("com.docker.network.bridge.enable_ip_masquerade={masquerade}").into());
         a.extend(os(&["-o", "com.docker.network.bridge.enable_icc=false"]));
         a.extend(self.labels(Some(id), None, "uplink-network"));
@@ -511,6 +617,7 @@ impl DockerDriver {
             "create",
             "--driver",
             "bridge",
+            "--ipv6=false",
             "-o",
             "com.docker.network.bridge.enable_ip_masquerade=false",
             "-o",
@@ -543,9 +650,13 @@ impl DockerDriver {
     ) -> Vec<OsString> {
         let objects = self.objects(id);
         let l = &spec.limits;
-        let mut a: Vec<OsString> = os(&["create", "--name"]);
+        let mut a: Vec<OsString> = os(&["create", "--pull", "never", "--name"]);
         a.push(objects.twin_container.into());
         a.extend(self.labels(Some(id), Some(spec.kind.as_str()), "twin"));
+        // What the twin writes to its output goes nowhere; its host disk use would have no
+        // limit otherwise.
+        a.extend(os(&["--log-driver", "none", "--cgroupns", "private"]));
+        a.extend(os(&NO_CORE));
         a.push("--network".into());
         a.push(objects.twin_network.into());
         a.push("--ip".into());
@@ -562,10 +673,16 @@ impl DockerDriver {
             a.push("--dns".into());
             a.push(gw.to_string().into());
         }
-        if let Some(h) = &docker.hostname {
-            a.push("--hostname".into());
-            a.push(h.into());
-        }
+        // Nor its search domain and resolver options, which name the host's network.
+        a.extend(os(&["--dns-search", ".", "--dns-option", "ndots:0"]));
+        a.push("--hostname".into());
+        a.push(
+            docker
+                .hostname
+                .as_deref()
+                .unwrap_or(DEFAULT_HOSTNAME)
+                .into(),
+        );
         if docker.read_only_root {
             a.push("--read-only".into());
         } else if self.config.storage_opt_size {
@@ -645,9 +762,11 @@ impl DockerDriver {
     ) -> Vec<OsString> {
         let objects = self.objects(id);
         let f = &self.config.forwarder;
-        let mut a: Vec<OsString> = os(&["create", "--name"]);
+        let mut a: Vec<OsString> = os(&["create", "--pull", "never", "--name"]);
         a.push(objects.forwarder_container.into());
         a.extend(self.labels(Some(id), None, "forwarder"));
+        a.extend(os(&HELPER_LOGS));
+        a.extend(os(&NO_CORE));
         a.push("--network".into());
         a.push(objects.access_network.into());
         a.push("--ip".into());
@@ -722,6 +841,28 @@ impl DockerDriver {
         })
     }
 
+    /// Refuses an image whose `VOLUME` paths are not all tmpfs mounts of the descriptor
+    /// (also an image that is not present: nothing is pulled).
+    async fn refuse_volumes(&self, docker: &DockerSpec) -> Result<(), TwinError> {
+        let mut a = os(&["image", "inspect", "--format", "{{json .Config.Volumes}}"]);
+        a.push(docker.image.clone().into());
+        let out = self.run_ok("inspect image", a).await?;
+        let volumes = parse_volumes(&out).ok_or_else(|| {
+            TwinError::driver(DRIVER, "inspect image", format!("volumes {out:?}"))
+        })?;
+        let uncovered = volumes
+            .iter()
+            .find(|v| !docker.tmpfs.iter().any(|t| trimmed_path(&t.path) == **v));
+        match uncovered {
+            Some(path) => Err(TwinError::config(format!(
+                "image {} declares a volume at {path:?}: give that path a tmpfs, or use \
+                 an image without the volume",
+                docker.image
+            ))),
+            None => Ok(()),
+        }
+    }
+
     async fn prepare_inner(
         &self,
         id: &TwinId,
@@ -729,6 +870,13 @@ impl DockerDriver {
         docker: &DockerSpec,
     ) -> Result<DockerTwin, TwinError> {
         let objects = self.objects(id);
+        if !docker.read_only_root && !self.config.allow_writable_root {
+            return Err(TwinError::config(
+                "read_only_root is off: the twin could fill the host's disk; the driver \
+                 takes that only with allow_writable_root",
+            ));
+        }
+        self.refuse_volumes(docker).await?;
         self.run_ok("network create", self.twin_network_args(id, spec))
             .await?;
         let (subnet, ipam_gateway) = self.network_subnet(&objects.twin_network).await?;
@@ -1089,7 +1237,7 @@ impl TwinDriver for DockerDriver {
             enforced: EnforcedLimits {
                 cpu: true,
                 memory: true,
-                disk: read_only || self.config.storage_opt_size,
+                disk: read_only,
                 bandwidth: self.config.shape_bandwidth,
                 pids: true,
             },
@@ -1193,6 +1341,27 @@ impl TwinDriver for DockerDriver {
                 return Ok(TwinHealth::Unhealthy {
                     reason: "no endpoint yet".into(),
                 });
+            }
+            let egress = self
+                .twins
+                .lock()
+                .get(id)
+                .filter(|t| t.gateway.is_some())
+                .map(|t| t.objects.egress_container.clone());
+            if let Some(egress) = egress {
+                let mut a = os(&["exec"]);
+                a.push(egress.into());
+                a.extend(os(&[
+                    "/bin/sh",
+                    "-c",
+                    "iptables -S OUTPUT && iptables -S RSH_EGRESS_F",
+                ]));
+                let out = self.run("inspect egress filter", a).await?;
+                if !out.success || !filter_installed(&out.stdout_text()) {
+                    return Ok(TwinHealth::Unhealthy {
+                        reason: "the egress filter is not installed".into(),
+                    });
+                }
             }
             let hold = Duration::from_millis(self.config.health_hold_ms);
             for ep in endpoints {
@@ -1412,8 +1581,16 @@ mod tests {
             "--cpus 0.500",
             "--pids-limit 128",
             "--dns 10.66.0.53",
-            "--network rsh-twin-twn0123456789abcdef-net",
+            // The host's search domain and resolver options stay outside.
+            "--dns-search . --dns-option ndots:0",
             "--tmpfs /var/cache/nginx:rw,size=16m,mode=1777",
+            // Nothing the twin prints is written to the host's disk, nothing of the host's
+            // cgroup tree is named inside, and nothing is pulled.
+            "--log-driver none",
+            "--ulimit core=1:1",
+            "--cgroupns private",
+            "--pull never",
+            "--hostname web01",
             "--label rsh-twin.instance=unit",
         ] {
             assert!(joined.contains(needle), "missing {needle} in {joined}");
@@ -1442,6 +1619,185 @@ mod tests {
             );
         }
         assert_eq!(args.last().map(String::as_str), Some("nginx:alpine"));
+        let network = format!("--network {}", d.objects(&id).twin_network);
+        assert!(joined.contains(&network), "missing {network} in {joined}");
+    }
+
+    #[test]
+    fn nothing_a_twin_can_see_says_what_it_is() {
+        let d = DockerDriver::new(DockerDriverConfig::new("unit")).expect("driver");
+        let other = DockerDriver::new(DockerDriverConfig::new("unit2")).expect("driver");
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        let second = TwinId::parse("twn0123456789abcde0").expect("id");
+        let names = |o: DockerObjects| {
+            [
+                o.twin_container,
+                o.forwarder_container,
+                o.twin_network,
+                o.access_network,
+                o.gateway_container,
+                o.egress_container,
+                o.shaper_container,
+                o.uplink_network,
+            ]
+        };
+        let all = names(d.objects(&id));
+        for name in &all {
+            assert!(name.len() == 17 && name.starts_with('c'), "{name}");
+            assert!(name.bytes().all(|b| b.is_ascii_hexdigit()), "{name}");
+        }
+        // The same after a restart, so that leftovers are found; different per role, twin
+        // and instance.
+        assert_eq!(all, names(d.objects(&id)));
+        let distinct: std::collections::BTreeSet<String> = all
+            .iter()
+            .cloned()
+            .chain(names(d.objects(&second)))
+            .chain(names(other.objects(&id)))
+            .collect();
+        assert_eq!(distinct.len(), 24);
+        // A descriptor that names no host does not get the container id as one.
+        let mut s = spec();
+        let BackendSpec::Docker(docker) = &mut s.backend else {
+            panic!("docker spec")
+        };
+        docker.hostname = None;
+        let docker = docker.clone();
+        let args = strings(&d.twin_container_args(&id, &s, &docker, Ipv4Addr::new(10, 1, 2, 10)));
+        assert!(args.join(" ").contains("--hostname localhost"), "{args:?}");
+    }
+
+    #[test]
+    fn every_container_has_a_bounded_log() {
+        let d = DockerDriver::new(DockerDriverConfig::new("unit")).expect("driver");
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        let ip = Ipv4Addr::new(10, 1, 2, 10);
+        let forwarder = strings(&d.forwarder_args(&id, ip, ip, &[("http".into(), 80)]));
+        let joined = forwarder.join(" ");
+        assert!(
+            joined.contains(
+                "--log-driver local --log-opt max-size=1m --log-opt max-file=1 \
+                 --log-opt compress=false"
+            ),
+            "{joined}"
+        );
+        assert!(joined.contains("--pull never"), "{joined}");
+    }
+
+    /// A stand-in for the Docker CLI: records its arguments, answers `image inspect` with
+    /// `volumes` and `exec` with the contents of the file `rules` beside it.
+    #[cfg(unix)]
+    fn stub_docker(dir: &std::path::Path, volumes: &str) -> DockerDriver {
+        let path = dir.join("docker");
+        let here = dir.display();
+        crate::driver::write_stub(
+            &path,
+            &format!(
+                "echo \"$*\" >> '{here}/calls'\n\
+                 case \"$1\" in\n\
+                 image) echo '{volumes}' ;;\n\
+                 exec) while read -r line; do echo \"$line\"; done < '{here}/rules' ;;\n\
+                 inspect) shift 3; for c in \"$@\"; do echo 'true false'; done ;;\n\
+                 *) exit 1 ;;\n\
+                 esac\n"
+            ),
+        );
+        let mut c = DockerDriverConfig::new("unit");
+        c.docker_binary = path;
+        DockerDriver::new(c).expect("driver")
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_image_with_an_uncovered_volume_is_refused_before_anything_is_created() {
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        let s = spec();
+        let calls =
+            |dir: &std::path::Path| std::fs::read_to_string(dir.join("calls")).unwrap_or_default();
+        // A tmpfs above the volume does not stop Docker making one.
+        for volumes in [
+            r#"{"/data":{}}"#,
+            r#"{"/var/cache":{}}"#,
+            r#"{"/var/cache/nginx":{},"/var/cache/nginx/deeper":{}}"#,
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let d = stub_docker(dir.path(), volumes);
+            let err = d.prepare(&id, &s).await.expect_err("refused");
+            assert!(err.to_string().contains("declares a volume"), "{err}");
+            let calls = calls(dir.path());
+            assert_eq!(calls.lines().count(), 1, "{calls}");
+        }
+        // Covered by a tmpfs at exactly that path: on to creating.
+        for volumes in ["null", r#"{"/var/cache/nginx/":{}}"#] {
+            let dir = tempfile::tempdir().expect("dir");
+            let d = stub_docker(dir.path(), volumes);
+            d.prepare(&id, &s)
+                .await
+                .expect_err("the stub creates nothing");
+            let calls = calls(dir.path());
+            assert!(calls.contains("network create"), "{calls}");
+        }
+        // An answer that cannot be read refuses too.
+        let dir = tempfile::tempdir().expect("dir");
+        let d = stub_docker(dir.path(), "[1]");
+        d.prepare(&id, &s).await.expect_err("refused");
+        assert_eq!(calls(dir.path()).lines().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_writable_root_needs_the_operators_word() {
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+        let mut s = spec();
+        let BackendSpec::Docker(docker) = &mut s.backend else {
+            panic!("docker spec")
+        };
+        docker.read_only_root = false;
+        let dir = tempfile::tempdir().expect("dir");
+        let d = stub_docker(dir.path(), "null");
+        let err = d.prepare(&id, &s).await.expect_err("refused");
+        assert!(err.to_string().contains("allow_writable_root"), "{err}");
+        assert!(!dir.path().join("calls").exists());
+        // Whatever bounds the writable layer, the host files stay unbounded.
+        for storage_opt_size in [false, true] {
+            let mut c = d.config().clone();
+            c.allow_writable_root = true;
+            c.storage_opt_size = storage_opt_size;
+            let allowed = DockerDriver::new(c).expect("driver");
+            assert!(!allowed.capabilities(&s).enforced.disk);
+            allowed
+                .prepare(&id, &s)
+                .await
+                .expect_err("the stub creates nothing");
+        }
+        let calls = std::fs::read_to_string(dir.path().join("calls")).expect("calls");
+        assert!(calls.contains("network create"), "{calls}");
+        assert!(d.capabilities(&spec()).enforced.disk);
+    }
+
+    #[test]
+    fn an_egress_filter_is_recognised_only_when_whole() {
+        let whole = "-P OUTPUT ACCEPT\n\
+                     -A OUTPUT -j RSH_EGRESS_F\n\
+                     -N RSH_EGRESS_F\n\
+                     -A RSH_EGRESS_F -d 127.0.0.11/32 -j DROP\n\
+                     -A RSH_EGRESS_F -o lo -j RETURN\n\
+                     -A RSH_EGRESS_F -j DROP\n";
+        assert!(filter_installed(whole));
+        for broken in [
+            "",
+            "-P OUTPUT ACCEPT\n-N RSH_EGRESS_F\n",
+            &whole.replace("-A OUTPUT -j RSH_EGRESS_F\n", ""),
+            &whole.replace(
+                "-A OUTPUT -j RSH_EGRESS_F\n",
+                "-A OUTPUT -j ACCEPT\n-A OUTPUT -j RSH_EGRESS_F\n",
+            ),
+            &whole.replace("-A RSH_EGRESS_F -j DROP\n", ""),
+            &format!("{whole}-A RSH_EGRESS_F -j RETURN\n"),
+            &whole.replace("-A RSH_EGRESS_F -d 127.0.0.11/32 -j DROP\n", ""),
+        ] {
+            assert!(!filter_installed(broken), "{broken}");
+        }
     }
 
     #[test]
@@ -1476,6 +1832,10 @@ mod tests {
         ));
         assert!(args.iter().any(|a| a == "127.0.0.1::20000/tcp"));
         assert!(args.iter().any(|a| a == "--read-only"));
+        assert!(
+            args.windows(2).any(|w| w == ["--ulimit", "core=1:1"]),
+            "{args:?}"
+        );
     }
 
     #[test]

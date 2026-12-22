@@ -29,6 +29,8 @@ enricher.provider_health();                          // breaker state, quota, co
 // Provider requests skipped by a rate limit or a quota are queued (provider_retry config).
 enricher.spawn_provider_retry();                     // or retry_provider_requests().await
 enricher.provider_retry_stats();  enricher.pending_provider_retries();
+let queue: RetrySnapshot = enricher.provider_retry_snapshot();   // keep it (serde)
+let done: RetryRestore = enricher.restore_provider_retries(&queue)?;  // at start-up
 
 // Scheduled list refresh: the caller supplies the fetcher, the crate opens no connection.
 impl ListFetcher for MyFetcher { fn fetch<'a>(&'a self, r: &'a FetchRequest)
@@ -47,17 +49,17 @@ Building blocks, usable on their own:
 |---|---|
 | `prefix` | `PrefixTable<V>`: immutable longest-prefix match for IPv4 and IPv6 (sorted disjoint intervals + parent chain; binary search). `longest_match`, `matches`, `covering`, `within`. IPv4-mapped IPv6 folded into IPv4. |
 | `lists` | `NetList` (name, source, class, freshness, label, reason; prefixes and ASNs), `ListEngine` (all lists an address or ASN is on, most specific prefix per list). |
-| `listfmt` | `parse_list` (one entry per line: prefix, address, `a-b` range, `AS64500`; `#`, `;`, `//` comments; bounded; or `ListFormat::TorExitAddresses` / `ListFormat::Csv(CsvFormat { column, delimiter, header, bare_asn })`), `aggregate`/`merge` (dedupe, merge adjacent), `overlaps` (block candidates vs allow-list or every block-exempt class), `overlaps_with_asns` (ASN entries expanded through an `AsnPrefixes`), `load_list` (file, size-bounded, mtime as freshness). |
+| `listfmt` | `parse_list` (one entry per line: prefix, address, `a-b` range, `AS64500`; `#`, `;`, `//` comments; bounded; or `ListFormat::TorExitAddresses` / `ListFormat::Csv(CsvFormat { column, delimiter, header, bare_asn })`, see below), `aggregate`/`merge` (dedupe, merge adjacent), `overlaps` (block candidates vs allow-list or every block-exempt class), `overlaps_with_asns` (ASN entries expanded through an `AsnPrefixes`), `load_list` (file, size-bounded, mtime as freshness). |
 | `asndb` | `AsnPrefixes`: prefixes per ASN, from an ASN `.mmdb` (`MmdbDatabase::for_each_asn_network`), a prefix-to-AS text table (`pfx2as` tab layout or `prefix asn`), or pairs. |
 | `refresh` | `ListFetcher` trait (caller-supplied), `RefreshSpec` (in `ListSource::refresh`), `ListRefresher` (schedule with `Env` jitter, validators, `min_entries` / `max_shrink_percent` acceptance, atomic persist), `RefreshReport`, `RefreshState`. |
-| `retry` | `RetryConfig`, `RetryStats`: bounded queue of provider requests skipped by rate limit or quota. |
+| `retry` | `RetryConfig`, `RetryStats`, `RetrySnapshot`, `PendingRetry`, `RetryRestore`: bounded queue of provider requests skipped by rate limit or quota, see below. |
 | `mmdb` | `MmdbDatabase`: MaxMind-format reader with field paths (`/country/iso_code`) for geography, ASN and class flags; `reload_if_changed`, `spawn_watcher`. |
 | `rdns` | `Resolver` trait, `MockResolver`, `resolve` (PTR + forward confirmation, sanitised names), `NameRule`/`NameRuleSet` (regex rules over names, as data). |
 | `rdns_system` | `SystemResolver` (hickory, pure Rust): system configuration or explicit name servers. Feature `system-resolver`. |
 | `provider` | `Provider` trait, `ProviderFacts`, `ProviderPolicy` (off by default; rate, burst, daily quota, timeout, breaker, TTLs), `MockProvider`, `PrivacyConfig`. |
 | `provider::http` | `HttpJsonProvider` driven by `HttpProviderConfig` + `FieldMapping` (JSON pointers). Feature `http-provider`. |
 | `cache` | `TtlCache` (LRU + TTL on `Env` time), `CacheStore` trait, `MemoryCacheStore`, `Coalescer`. |
-| `special` | IANA special-purpose (non-public) ranges. |
+| `special` | IANA special-purpose (non-public) ranges, and what else is never told to a provider. |
 
 ## SourceContext
 
@@ -116,7 +118,8 @@ providers:
   enabled: false                  # master switch
   never_send_classes: [own_network, own_tooling, internal]
   never_send: []                  # extra prefixes
-  send_non_public: false
+  send_non_public: false          # true lifts every range rule of `special`
+  send_documentation: false       # documentation ranges: stand-ins in tests and demos only
   deadline_ms: 1500
   http:
     - name: rep
@@ -147,6 +150,36 @@ privacy:
   forbidden_terms: ["<organisation name>", "<org domain>", "dcy_", "ses_"]
 ```
 
+### Provider retry queue
+
+A (provider, address) pair skipped by a rate limit or a daily quota is queued for one token
+interval, or until the next UTC day.
+
+* A pass takes no more pairs of a provider than it would admit then (tokens, quota left,
+  circuit breaker); the others wait, and waiting is not an attempt. `max_attempts` bounds the
+  retries of a pair that are themselves refused because other traffic took the token first.
+* Further lookups of a queued address change nothing.
+* A pass that is cancelled (its task aborted, its future dropped) puts the pairs it had taken
+  back in the queue without counting an attempt.
+* `provider_retry_snapshot` / `restore_provider_retries` carry it across a restart. Providers
+  are matched by name; times are wall-clock, so waits and `max_age_secs` go on while the
+  process is down. Restoring keeps pairs already queued and reports what it left out
+  (expired, unknown or disabled provider, duplicate, no room). The document is
+  `{ version: 1, pending: [{ provider, ip, attempts, first_skipped_ms, not_before_ms }] }`.
+  Where it is kept, and how often it is taken, is the caller's choice.
+* The provider's own count of today's quota is **not** kept: after a restart a provider may be
+  asked up to `daily_quota` more times that day. Pairs queued for quota still wait for the
+  next day.
+
+### CSV lists
+
+Fields may be quoted (`"…"`, `""` for a quote) and a quoted field may contain line breaks.
+Lines are joined into one record only when the closing quote is followed by the delimiter or
+the end of its line and the record is at most `list_limits.max_line_len` bytes. Otherwise
+they are read one by one, so that a stray quote in a feed cannot swallow the entries after
+it; a line with an open quote keeps its entry if the column comes before the quote, and is
+reported otherwise. Issues carry the number of the first line of a record.
+
 ## Safety properties (and where they are tested)
 
 - **Nothing but the address leaves.** `Provider::lookup` receives only an `IpAddr`. The HTTP
@@ -158,6 +191,14 @@ privacy:
 - **Own ranges never sent.** Addresses on lists of `never_send_classes`, in `never_send`, or
   in non-public ranges are skipped before any provider or external-cache lookup
   (`tests/enricher.rs::own_ranges_and_non_public_addresses_never_reach_providers`).
+- **Addresses that carry other addresses are not sent** either: NAT64 (`64:ff9b::/96`,
+  `64:ff9b:1::/48`), 6to4, Teredo, IPv4-compatible and IPv4-translated, site-local and unique
+  local addresses, benchmarking and documentation ranges, whatever IPv4 address they embed.
+  A translation or tunnel address is flagged internal only when the embedded address is
+  non-public. A network-specific NAT64 prefix cannot be recognised: list it in
+  `never_send` (`tests/enricher.rs::addresses_that_embed_or_denote_internal_ones_never_reach_providers`).
+- **Provider timestamps** that RFC 3339 cannot write (a year before 0) are dropped, so that
+  every document stays serialisable.
 - **Off by default.** Master switch and per-provider `enabled` both default to false.
 - **Never blocks.** `enrich_fast` does no I/O. `enrich_full` waits at most its deadline;
   late lookups keep running in their own task and fill the cache (`Pending` status).
@@ -165,8 +206,9 @@ privacy:
 - **Spoofed PTR names do not classify.** Name rules need forward confirmation by default.
 - **Hostile input.** No `unwrap`/`expect` or unchecked arithmetic on input-derived values in
   library code; bounded names, tags, responses, list lines and entries; property tests feed
-  arbitrary text and bytes to the list parser, name sanitiser, field-path parser and
-  provider mapping, and check the prefix table against a naive model.
+  arbitrary text and bytes to the list parser (CSV quoting included), name sanitiser,
+  field-path parser, provider mapping and retry snapshot, and check the prefix table against
+  a naive model. Joining quoted CSV lines does work linear in the size of the text.
 
 ## Verified against a real system vs assumed
 
@@ -181,6 +223,9 @@ resolver, mock providers and a local HTTP server.
 - The HTTP provider is tested over plain HTTP only; the TLS path (rustls + ring + platform
   verifier) is constructed in every test but no TLS handshake is exercised.
 - No real reputation service mapping is shipped; mappings are configuration.
+- Multi-line CSV fields follow RFC 4180 quoting; no real feed with such fields was read.
+- The retry queue (pacing, quota day, breaker, bounds, restart) is tested with mock providers
+  and the test clock only (`tests/retry.rs`).
 - The Tor exit list layout (`ExitAddress` keyword) and the RouteViews `pfx2as` layout are
   parsed as publicly documented, not from a captured file.
 
@@ -191,11 +236,11 @@ resolver, mock providers and a local HTTP server.
 - Reverse DNS sends a PTR query for the attacker's address through the configured
   resolver, which the attacker's DNS server sees. Point it at resolvers unrelated to the
   organisation (plan 07 §5.1) or disable it.
-- The provider retry queue lives in memory: it does not survive a restart.
+- The daily quota a provider has used is kept in memory only (see "Provider retry queue").
+- Lookups skipped because a provider's circuit is open are not queued.
 - `overlaps_with_asns` builds a prefix table of the listed ASNs at each call; an ASN unknown
   to the database is not reported (use `AsnPrefixes::missing`). `AsnPrefixes::from_mmdb`
   walks the whole file (blocking).
 - A list refresh rebuilds the whole list snapshot from `ListEngine::to_lists`, which
   reports canonical, deduplicated prefixes (aggregation-equivalent to the source, not the
-  original lines). CSV fields are read from one line: quoted fields spanning lines are not
-  supported.
+  original lines).

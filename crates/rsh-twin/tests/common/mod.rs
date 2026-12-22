@@ -66,6 +66,7 @@ pub fn pool_config(kinds: Vec<KindConfig>, max_total: usize) -> PoolConfig {
         },
         quotas: Default::default(),
         replenish_parallelism: 2,
+        state_file: None,
     }
 }
 

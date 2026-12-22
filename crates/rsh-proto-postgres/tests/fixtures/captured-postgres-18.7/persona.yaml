@@ -30,6 +30,17 @@ startup:
     logical: [database]                                                   # exact case
     off: ["false", "fals", "fal", "fa", "f", "no", "n", "off", "of", "0"] # any case
     invalid_error: replication_invalid
+    # Captured with a `replication` line added to pg_hba.conf (PROVENANCE.md, "Replication").
+    physical_sql_error: replication_physical_sql
+    # The commands of the replication protocol. Only SHOW and IDENTIFY_SYSTEM were probed, and
+    # no answer of IDENTIFY_SYSTEM is recorded (it is a miss).
+    commands: [identify_system, timeline_history, create_replication_slot, drop_replication_slot,
+               alter_replication_slot, read_replication_slot, start_replication, base_backup,
+               upload_manifest]
+    extended_query_error: replication_extended_query
+    function_call_error: replication_function_call
+    role_denied_error: replication_role_denied
+    roles: []                  # no role but the superuser has the REPLICATION attribute
   parameter_status:            # login-postgres, login-reporting, login-default-db (order as sent)
     - { name: in_hot_standby, value: "{setting.in_hot_standby}" }
     - { name: integer_datetimes, value: "{setting.integer_datetimes}" }
@@ -72,8 +83,57 @@ auth:
     mechanisms_plain: [SCRAM-SHA-256]  # login-*: AuthenticationSASL offers only this
     mechanisms_tls: [SCRAM-SHA-256-PLUS, SCRAM-SHA-256]   # not reachable: no TLS
     unverifiable_binding: reject
+    saslprep: true             # PROVENANCE.md, "SASLprep"
+  gss:                         # reached only by an operator's own gss rule (PROVENANCE.md, "GSSAPI")
+    max_token_bytes: 65539
 
 superusers: [postgres]         # \du (postgres-psql): postgres is Superuser
+roles:                         # roles-superuser, roles-ordinary, settings-transaction
+  role_setting: role
+  no_role_value: none
+  session_setting: session_authorization
+  follow_role: [is_superuser]
+  switching:
+    roles:                     # SELECT rolname FROM pg_roles on the reference
+      - postgres
+      - pg_monitor
+      - pg_read_all_settings
+      - pg_read_all_stats
+      - pg_stat_scan_tables
+      - pg_signal_backend
+      - pg_checkpoint
+      - pg_use_reserved_connections
+      - pg_read_server_files
+      - pg_write_server_files
+      - pg_execute_server_program
+      - pg_database_owner
+      - pg_read_all_data
+      - pg_write_all_data
+      - pg_create_subscription
+      - pg_maintain
+      - pg_signal_autovacuum_worker
+      - reporting
+    members:                   # pg_auth_members
+      pg_monitor: [pg_read_all_settings, pg_read_all_stats, pg_stat_scan_tables]
+    unknown_error: role_unknown
+    set_role_denied_error: set_role_denied
+    authorization_denied_error: session_authorization_denied
+    set_tag: SET
+    reset_tag: RESET
+cursors:                       # cursor-* scenarios
+  declare_tag: DECLARE CURSOR
+  fetch_tag: FETCH
+  move_tag: MOVE
+  close_tag: CLOSE CURSOR
+  close_all_tag: CLOSE CURSOR ALL
+  scroll_by_default: true
+  missing_error: cursor_missing
+  close_missing_error: cursor_close_missing
+  exists_error: cursor_exists
+  no_transaction_error: cursor_no_transaction
+  no_scroll_error: cursor_no_scroll
+  rewind_error: cursor_no_rewind
+  not_query_error: cursor_not_query
 custom_settings: true          # SET rshlab.custom, startup-custom-param
 databases: [postgres, northwind, template1, template0]   # SELECT datname FROM pg_database
 database_errors:
@@ -567,6 +627,43 @@ pacing:                        # corpus timings (PROVENANCE.md, "Timing")
   query_ms: [0, 0]
 
 errors:
+  # Cursors, roles, cancel, SET LOCAL, replication and GSSAPI (PROVENANCE.md).
+  cursor_missing:              # cursor-errors
+    fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "cursor \"{name}\" does not exist"], [F, portalcmds.c], [L, "197"], [R, PerformPortalFetch]]
+  cursor_close_missing:        # cursor-errors
+    fields: [[S, ERROR], [V, ERROR], [C, "34000"], [M, "cursor \"{name}\" does not exist"], [F, portalcmds.c], [L, "250"], [R, PerformPortalClose]]
+  cursor_exists:               # cursor-errors
+    fields: [[S, ERROR], [V, ERROR], [C, "42P03"], [M, "cursor \"{name}\" already exists"], [F, portalmem.c], [L, "185"], [R, CreatePortal]]
+  cursor_no_transaction:       # cursor-errors
+    fields: [[S, ERROR], [V, ERROR], [C, "25P01"], [M, "DECLARE CURSOR can only be used in transaction blocks"], [F, xact.c], [L, "3764"], [R, CheckTransactionBlock]]
+  cursor_no_scroll:            # cursor-no-scroll, cursor-zero
+    fields: [[S, ERROR], [V, ERROR], [C, "55000"], [M, "cursor can only scan forward"], [H, "Declare it with SCROLL option to enable backward scan."], [F, pquery.c], [L, "942"], [R, PortalRunSelect]]
+  cursor_no_rewind:            # cursor-no-scroll
+    fields: [[S, ERROR], [V, ERROR], [C, "55000"], [M, "cursor can only scan forward"], [H, "Declare it with SCROLL option to enable backward scan."], [F, pquery.c], [L, "1686"], [R, DoPortalRewind]]
+  cursor_not_query:            # cursor-errors
+    fields: [[S, ERROR], [V, ERROR], [C, "42601"], [M, "syntax error at or near \"{token}\""], [P, "{position}"], [F, scan.l], [L, "1236"], [R, scanner_yyerror]]
+  query_canceled:              # cancel request during pg_sleep (PROVENANCE.md, "Cancel")
+    fields: [[S, ERROR], [V, ERROR], [C, "57014"], [M, "canceling statement due to user request"], [F, postgres.c], [L, "3468"], [R, ProcessInterrupts]]
+  role_unknown:                # roles-superuser, roles-ordinary
+    fields: [[S, ERROR], [V, ERROR], [C, "22023"], [M, "role \"{name}\" does not exist"], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  set_role_denied:             # roles-ordinary
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "permission denied to set role \"{name}\""], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  session_authorization_denied:   # roles-ordinary
+    fields: [[S, ERROR], [V, ERROR], [C, "42501"], [M, "permission denied to set session authorization \"{name}\""], [F, guc.c], [L, "6936"], [R, call_string_check_hook]]
+  set_local_no_transaction:    # settings-transaction
+    fields: [[S, WARNING], [V, WARNING], [C, "25P01"], [M, "SET LOCAL can only be used in transaction blocks"], [F, xact.c], [L, "3764"], [R, CheckTransactionBlock]]
+  replication_physical_sql:
+    fields: [[S, ERROR], [V, ERROR], [C, "0A000"], [M, "cannot execute SQL commands in WAL sender for physical replication"], [F, walsender.c], [L, "2101"], [R, exec_replication_command]]
+  replication_extended_query:
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "extended query protocol not supported in a replication connection"], [F, postgres.c], [L, "5049"], [R, forbidden_in_wal_sender]]
+  replication_function_call:
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "fastpath function calls not supported in a replication connection"], [F, postgres.c], [L, "5045"], [R, forbidden_in_wal_sender]]
+  replication_role_denied:
+    fields: [[S, FATAL], [V, FATAL], [C, "42501"], [M, "permission denied to start WAL sender"], [D, "Only roles with the REPLICATION attribute may start a WAL sender process."], [F, postinit.c], [L, "960"], [R, InitPostgres]]
+  gss_auth_failed:             # malformed, empty and oversized tokens
+    fields: [[S, FATAL], [V, FATAL], [C, "28000"], [M, "GSSAPI authentication failed for user \"{user}\""], [F, auth.c], [L, "317"], [R, auth_failed]]
+  gss_unexpected_message:
+    fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "expected GSS response, got message type {type}"], [F, auth.c], [L, "981"], [R, pg_GSS_recvauth]]
   unsupported_protocol:        # startup-proto-4, corpus ssl-request-twice
     fields: [[S, FATAL], [V, FATAL], [C, "0A000"], [M, "unsupported frontend protocol {major}.{minor}: server supports 3.0 to 3.2"], [F, backend_startup.c], [L, "756"], [R, ProcessStartupPacket]]
   unsupported_protocol_legacy: # startup-proto-2 (pre-3.0 error format)
@@ -592,6 +689,14 @@ errors:
   protocol_violation:          # protocol-unknown-message
     fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "invalid frontend message type {type}"], [F, postgres.c], [L, "454"], [R, SocketBackend]]
     fatal: true
+  invalid_string:              # malformed-messages
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "invalid string in message"], [F, pqformat.c], [L, "593"], [R, pq_getmsgstring]]
+  invalid_message_format:      # malformed-messages
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "invalid message format"], [F, pqformat.c], [L, "638"], [R, pq_getmsgend]]
+  insufficient_data:           # malformed-messages
+    fields: [[S, ERROR], [V, ERROR], [C, "08P01"], [M, "insufficient data left in message"], [F, pqformat.c], [L, "531"], [R, pq_copymsgbytes]]
+  portal_exists:               # malformed-messages
+    fields: [[S, ERROR], [V, ERROR], [C, "42P03"], [M, "cursor \"{name}\" already exists"], [F, portalmem.c], [L, "185"], [R, CreatePortal]]
   sasl_unexpected_message:     # query-before-auth (81), terminate-before-auth (88)
     fields: [[S, FATAL], [V, FATAL], [C, "08P01"], [M, "expected SASL response, got message type {type}"], [F, auth-sasl.c], [L, "87"], [R, CheckSASLAuth]]
   scram_invalid_mechanism:     # password-instead-of-sasl, sasl-plain, sasl-plus-plain

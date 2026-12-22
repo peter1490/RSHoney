@@ -4,13 +4,13 @@
 //! |---|---|---|
 //! | [`CaseDirectory`](super::CaseDirectory) | [`RepoCaseDirectory`](super::RepoCaseDirectory) (over the case repository) | same, or the case-tool adapter |
 //! | [`CaseToolSync`] | [`MemoryCaseTool`] | an adapter of the organisation's case tool (integration crate) |
-//! | [`EvidencePackager`] | [`MemoryEvidencePackager`] (JSON documents, SHA-256 manifest, custody) | `rsh-publish` (`EvidencePackageBuilder`) over `rsh-recorder` manifests and the object store |
+//! | [`EvidencePackager`] | [`MemoryEvidencePackager`] (JSON documents, SHA-256 manifest, custody) | [`super::archive::StoreEvidencePackager`] (`rsh-publish`'s tar archive in the object store), injected by the binary |
 
 use std::collections::BTreeMap;
 
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
-use rsh_core::Timestamp;
+use rsh_core::{Sha256Digest, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -185,6 +185,13 @@ pub struct EvidenceJob {
     /// Completion time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
+    /// SHA-256 of the stored archive: `downloadObject` serves it. Absent when the packager
+    /// keeps no archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<Sha256Digest>,
+    /// Size of the archive, bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_size: Option<u64>,
 }
 
 /// Packages case evidence (a long job).
@@ -218,6 +225,47 @@ impl MemoryEvidencePackager {
     }
 }
 
+/// One entry of the custody record of an evidence package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custody {
+    /// When.
+    pub at: Timestamp,
+    /// Who.
+    pub actor: String,
+    /// What (`opened`, `exported`, `redacted`).
+    pub action: &'static str,
+    /// Why, or what was done.
+    pub note: String,
+}
+
+/// The custody record of a request: who opened the case, who exported it and why, and whether
+/// the documents were scrubbed.
+pub fn custody_of(req: &EvidenceRequest) -> Vec<Custody> {
+    let mut custody = vec![
+        Custody {
+            at: req.case.created_at,
+            actor: req.case.created_by.clone(),
+            action: "opened",
+            note: String::new(),
+        },
+        Custody {
+            at: req.requested_at,
+            actor: req.requested_by.clone(),
+            action: "exported",
+            note: req.reason.clone(),
+        },
+    ];
+    if req.redact.is_some() {
+        custody.push(Custody {
+            at: req.requested_at,
+            actor: req.requested_by.clone(),
+            action: "redacted",
+            note: "operational-security filter applied to the documents".to_owned(),
+        });
+    }
+    custody
+}
+
 /// Builds the files of an evidence package (pure).
 pub fn evidence_files(req: &EvidenceRequest) -> Vec<(String, String, Vec<u8>, bool)> {
     let filter = req.redact.as_ref().map(OpsecFilter::new);
@@ -246,21 +294,10 @@ pub fn evidence_files(req: &EvidenceRequest) -> Vec<(String, String, Vec<u8>, bo
             redacted,
         ));
     }
-    let mut custody: Vec<Value> = vec![json!({
-        "at": req.case.created_at, "actor": req.case.created_by, "action": "opened", "note": ""
-    })];
-    custody.push(json!({
-        "at": req.requested_at,
-        "actor": req.requested_by,
-        "action": "exported",
-        "note": req.reason,
-    }));
-    if redacted {
-        custody.push(json!({
-            "at": req.requested_at, "actor": req.requested_by, "action": "redacted",
-            "note": "operational-security filter applied to the documents"
-        }));
-    }
+    let custody: Vec<Value> = custody_of(req)
+        .into_iter()
+        .map(|c| json!({"at": c.at, "actor": c.actor, "action": c.action, "note": c.note}))
+        .collect();
     files.push((
         "custody.json".to_owned(),
         "application/json".to_owned(),
@@ -287,6 +324,8 @@ impl EvidencePackager for MemoryEvidencePackager {
                 manifest: Some(manifest),
                 detail: None,
                 finished_at: Some(req.requested_at),
+                archive_sha256: None,
+                archive_size: None,
             };
             let mut jobs = self.jobs.write();
             if jobs.len() >= MAX_EXPORTS {

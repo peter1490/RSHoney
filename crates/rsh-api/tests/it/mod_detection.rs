@@ -9,13 +9,36 @@ mod support;
 
 use std::sync::Arc;
 
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use common::{Harness, relaxed};
 use http::{Method, StatusCode};
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
+use rsh_api::modules::detection::backtest::{
+    BacktestScheduler, BacktestSource, EventStoreSource, LEASE, MAX_ATTEMPTS, Pass,
+    QueuedRuleTester, Scan,
+};
 use rsh_api::modules::detection::drafts::DraftFormat;
-use rsh_api::modules::detection::jobs::{MemoryRuleRepository, RuleRepository};
+use rsh_api::modules::detection::export::DirectoryRuleRepository;
+use rsh_api::modules::detection::jobs::{
+    MemoryRuleRepository, MemoryRuleTester, RuleRepository, RuleTester,
+};
+use rsh_api::modules::detection::live::{
+    LiveAlertConfig, LoadedAlertConfig, MemoryLiveAlertConfig,
+};
 use rsh_api::modules::detection::render::well_formed;
+use rsh_api::modules::detection::rules::AlertRule;
+use rsh_api::modules::sessions::model::{MemorySessionStore, record_from_events};
+use rsh_api::modules::shared::Stored;
+use rsh_api::store::Repository;
+use rsh_base::{ConnInfo, TestEnv};
+use rsh_core::event::{Dataset, Url};
 use rsh_core::vocab::AttackStage;
+use rsh_core::{Event, SessionId, Timestamp, TransactionId};
+use rsh_store::config::QueryLimits;
+use rsh_store::events::MemoryEventStore;
 use serde_json::{Value, json};
 use support::{Spec, World, enc, ids};
 
@@ -676,4 +699,460 @@ fn hostile_drafts_never_fail_inside_and_always_render_well_formed() {
         })
         .map_err(|e: proptest::test_runner::TestError<_>| TestCaseError::fail(e.to_string()))
         .unwrap();
+}
+
+/// An application whose back-tests are queued and read an events store, as a deployment's do.
+async fn queued_world() -> (World, Arc<MemoryEventStore>) {
+    let events = Arc::new(MemoryEventStore::new(
+        Arc::new(TestEnv::new(common::START, 3)),
+        QueryLimits::default(),
+        10_000,
+    ));
+    let source = events.clone();
+    let w = World::new(move |b| {
+        b.with_port::<dyn RuleTester>(Arc::new(QueuedRuleTester::new(MemoryRuleTester::new(
+            Arc::new(MemorySessionStore::default()),
+        ))))
+        .with_port::<dyn BacktestSource>(Arc::new(EventStoreSource::new(source)))
+    })
+    .await;
+    (w, events)
+}
+
+/// Stores one HTTP event per `(seconds before now, address, path)` under `session`.
+async fn record(events: &MemoryEventStore, session: SessionId, hits: &[(u64, &str, &str)]) {
+    let ids = TestEnv::new(common::START, 100 + hits.len() as u64 + hits[0].0);
+    let rows = hits
+        .iter()
+        .map(|(ago, ip, path)| {
+            let at = Timestamp::from_unix_seconds((common::START - ago) as i64).unwrap();
+            let mut e = Event::new(at, Dataset::Http);
+            let mut conn = ConnInfo::for_test();
+            conn.peer = SocketAddr::new(ip.parse().unwrap(), 50_000);
+            conn.session_id = session.to_string();
+            e.set_conn(&conn);
+            e.url = Some(Url {
+                original: Some((*path).to_owned()),
+                ..Default::default()
+            });
+            (TransactionId::generate(&ids), e)
+        })
+        .collect();
+    let rec = record_from_events(session, rows).unwrap();
+    common::insert_events(events, &rec).await;
+}
+
+async fn three_logins_and_noise(events: &MemoryEventStore) -> [SessionId; 3] {
+    let ids = TestEnv::new(common::START, 9);
+    let sessions = [(); 3].map(|()| SessionId::generate(&ids));
+    let [one, two, other] = sessions;
+    // Three logins from one address within ten minutes, over two sessions.
+    record(events, one, &[(600, IP, "/login"), (590, IP, "/login")]).await;
+    record(events, two, &[(300, IP, "/login")]).await;
+    // Two from another address, far apart, and a request that is not a login.
+    record(
+        events,
+        other,
+        &[
+            (7_200, "45.33.32.9", "/login"),
+            (3_600, "45.33.32.9", "/login"),
+            (60, "45.33.32.9", "/index.html"),
+        ],
+    )
+    .await;
+    sessions
+}
+
+#[tokio::test]
+async fn a_backtest_is_a_job_that_runs_the_alert_engine_over_stored_events() {
+    let (w, events) = queued_world().await;
+    let c = w.h.contract();
+    let det = w.h.token("dee", &["detection"]);
+    let ana = w.h.token("ana", &["analyst"]);
+    let [one, two, other] = three_logins_and_noise(&events).await;
+    // Older than the window: never read.
+    let early = SessionId::generate(&TestEnv::new(common::START, 77));
+    record(&events, early, &[(30 * 86_400, IP, "/login")]).await;
+
+    let mut brute = rule(
+        "login.brute",
+        1,
+        json!({"field": "url.original", "contains": "login"}),
+    );
+    brute["threshold"] = json!({"window": "10m", "by": ["source.ip"], "gte": 3});
+    let r = w.h.post("/api/v1/detection/rules", &det, brute).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let bt = "/api/v1/detection/rules/login.brute/backtest";
+
+    // Refused without the permission and without the audit log: nothing is queued.
+    assert_eq!(
+        w.h.post(bt, &ana, json!({})).await.status,
+        StatusCode::FORBIDDEN
+    );
+    w.h.audit.set_failing(true);
+    let r = w.h.post(bt, &det, json!({})).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    w.h.audit.set_failing(false);
+    let scheduler = BacktestScheduler::default();
+    assert_eq!(scheduler.run_once(w.h.app.state()).await, Pass::default());
+
+    let r = w.h.post(bt, &det, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    c.check("backtestAlertRule", &r);
+    assert_eq!(r.json["state"], "queued");
+    assert!(r.json.get("backtest").is_none(), "{}", r.text());
+    let job = format!("/api/v1/detection/jobs/{}", r.json["id"].as_str().unwrap());
+    assert_eq!(w.h.get(&job, &det).await.json["state"], "queued");
+
+    let pass = scheduler.run_once(w.h.app.state()).await;
+    assert_eq!(
+        pass,
+        Pass {
+            finished: 1,
+            failed: 0
+        }
+    );
+    let r = w.h.get(&job, &det).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("getDetectionJob", &r);
+    assert_eq!(r.json["state"], "succeeded", "{}", r.text());
+    let found = &r.json["backtest"];
+    assert_eq!(found["events_scanned"], 6, "{found}");
+    assert_eq!(found["matches"], 5);
+    assert_eq!(found["sessions_matched"], 3);
+    let mut samples: Vec<String> = serde_json::from_value(found["samples"].clone()).unwrap();
+    samples.sort();
+    let mut expected = [one, two, other].map(|s| s.to_string());
+    expected.sort();
+    assert_eq!(samples, expected);
+    // The threshold is the engine's: only the address with three hits in ten minutes.
+    assert_eq!(found["firings"], 1, "{found}");
+    assert_eq!(found["alerts_opened"], 1);
+    assert_eq!(found["approximate"], false);
+    assert_eq!(found["truncated"], false);
+    assert_eq!(found["unreadable"], 0);
+    let at = |ago: u64| json!(Timestamp::from_unix_seconds((common::START - ago) as i64).unwrap());
+    assert_eq!(found["first_event"], at(7_200));
+    assert_eq!(found["last_event"], at(60));
+    assert!(found.get("absent_fields").is_none(), "{found}");
+    let caveats = found["caveats"].to_string();
+    assert!(caveats.contains("Stored events only"), "{caveats}");
+
+    // Done once.
+    assert_eq!(scheduler.run_once(w.h.app.state()).await, Pass::default());
+}
+
+#[tokio::test]
+async fn a_backtest_says_what_it_could_not_judge_or_read() {
+    let (w, events) = queued_world().await;
+    let det = w.h.token("dee", &["detection"]);
+    three_logins_and_noise(&events).await;
+    let blind = rule(
+        "needs.source",
+        1,
+        json!({"all": [{"field": "url.original", "contains": "login"},
+                       {"field": "rshoney.source.own_tooling", "eq": false}]}),
+    );
+    let r = w.h.post("/api/v1/detection/rules", &det, blind).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r =
+        w.h.post(
+            "/api/v1/detection/rules/needs.source/backtest",
+            &det,
+            json!({}),
+        )
+        .await;
+    let job = format!("/api/v1/detection/jobs/{}", r.json["id"].as_str().unwrap());
+    // Only the first two events of the window are read.
+    BacktestScheduler { max_events: 2 }
+        .run_once(w.h.app.state())
+        .await;
+    let found = w.h.get(&job, &det).await.json["backtest"].clone();
+    assert_eq!(found["events_scanned"], 2, "{found}");
+    assert_eq!(found["truncated"], true);
+    assert_eq!(found["matches"], 0);
+    assert_eq!(
+        found["absent_fields"],
+        json!(["rshoney.source.own_tooling"])
+    );
+    let caveats = found["caveats"].to_string();
+    assert!(caveats.contains("first 2"), "{caveats}");
+    assert!(caveats.contains("could not be judged"), "{caveats}");
+}
+
+/// The replay's clock stops with the last event, and the result of a rule that fires on
+/// silence says so.
+#[tokio::test]
+async fn a_backtest_of_an_absence_rule_says_where_it_stopped_looking() {
+    let (w, events) = queued_world().await;
+    let det = w.h.token("dee", &["detection"]);
+    three_logins_and_noise(&events).await;
+    let mut quiet = rule(
+        "source.quiet",
+        1,
+        json!({"field": "url.original", "contains": "login"}),
+    );
+    quiet["absence"] = json!({"after": "6h", "by": ["source.ip"]});
+    let r = w.h.post("/api/v1/detection/rules", &det, quiet).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r =
+        w.h.post(
+            "/api/v1/detection/rules/source.quiet/backtest",
+            &det,
+            json!({}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let job = format!("/api/v1/detection/jobs/{}", r.json["id"].as_str().unwrap());
+    BacktestScheduler::default().run_once(w.h.app.state()).await;
+    let found = w.h.get(&job, &det).await.json["backtest"].clone();
+    assert_eq!(found["firings"], 0, "{found}");
+    let caveats = found["caveats"].to_string();
+    assert!(caveats.contains("fires on silence"), "{caveats}");
+}
+
+/// A source that is down, and whose error names things a response must not.
+struct Broken;
+
+impl BacktestSource for Broken {
+    fn read(
+        &self,
+        _from: Timestamp,
+        _to: Timestamp,
+        _max: u64,
+        _sink: tokio::sync::mpsc::Sender<Value>,
+    ) -> rsh_base::BoxFuture<'_, Result<Scan, String>> {
+        Box::pin(async { Err("clickhouse://writer:hunter2@10.0.0.9 refused".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn a_backtest_is_retried_then_failed_and_held_by_one_runner() {
+    let w = World::new(|b| {
+        b.with_port::<dyn RuleTester>(Arc::new(QueuedRuleTester::new(MemoryRuleTester::new(
+            Arc::new(MemorySessionStore::default()),
+        ))))
+        .with_port::<dyn BacktestSource>(Arc::new(Broken))
+    })
+    .await;
+    let det = w.h.token("dee", &["detection"]);
+    let when = json!({"field": "url.original", "contains": "login"});
+    let r =
+        w.h.post("/api/v1/detection/rules", &det, rule("r.one", 1, when))
+            .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r =
+        w.h.post("/api/v1/detection/rules/r.one/backtest", &det, json!({}))
+            .await;
+    let job = format!("/api/v1/detection/jobs/{}", r.json["id"].as_str().unwrap());
+    let scheduler = BacktestScheduler::default();
+    let failed_once = Pass {
+        finished: 0,
+        failed: 1,
+    };
+    assert_eq!(scheduler.run_once(w.h.app.state()).await, failed_once);
+    assert_eq!(w.h.get(&job, &det).await.json["state"], "queued");
+    // The claim holds until its lease ends: another runner leaves the run alone.
+    assert_eq!(scheduler.run_once(w.h.app.state()).await, Pass::default());
+    for attempt in 2..=MAX_ATTEMPTS {
+        w.h.env.advance(LEASE + Duration::from_secs(1));
+        let det = w.h.token("dee", &["detection"]);
+        let pass = scheduler.run_once(w.h.app.state()).await;
+        let state = w.h.get(&job, &det).await.json["state"].clone();
+        if attempt < MAX_ATTEMPTS {
+            assert_eq!((pass, state), (failed_once, json!("queued")));
+        } else {
+            assert_eq!(
+                pass,
+                Pass {
+                    finished: 1,
+                    failed: 0
+                }
+            );
+            assert_eq!(state, "failed");
+        }
+    }
+    let det = w.h.token("dee", &["detection"]);
+    let r = w.h.get(&job, &det).await;
+    assert_eq!(r.json["failure"], "the stored events could not be read");
+    assert!(!r.text().contains("hunter2"), "{}", r.text());
+    assert_eq!(scheduler.run_once(w.h.app.state()).await, Pass::default());
+}
+
+#[tokio::test]
+async fn rules_are_exported_into_the_configured_directory() {
+    // The suite runs once per backend in one process: one directory each.
+    let root = std::env::temp_dir().join(format!(
+        "rsh-api-export-{}-{}",
+        module_path!().replace("::", "-"),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let repository = Arc::new(DirectoryRuleRepository::open(&root).unwrap());
+    let w = World::new(move |b| b.with_port::<dyn RuleRepository>(repository)).await;
+    let det = w.h.token("dee", &["detection"]);
+    let viewer = w.h.token("vic", &["viewer"]);
+    let s = w.session(Spec::http(IP, "/remote/logincheck").stage(AttackStage::Trigger));
+    let r =
+        w.h.post(
+            "/api/v1/detection/drafts",
+            &det,
+            json!({"name": "login probe", "format": "sigma", "source": {"session": s},
+                   "conditions": [{"field": "http.uri", "op": "contains",
+                                   "value": "logincheck"}]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let id = r.json["id"].as_str().unwrap().to_owned();
+    let path = |p: &str| format!("/api/v1/detection/drafts/{id}/{p}");
+    let r = post_if(&w, &path("test"), &det, &r.etag(), json!({})).await;
+    assert_eq!(r.json["test"]["passed"], true, "{}", r.text());
+    let r =
+        w.h.get(&format!("/api/v1/detection/drafts/{id}"), &det)
+            .await;
+    let etag = r.etag();
+    let exported = root.join(format!("sigma/{id}.yml"));
+
+    let r = post_if(&w, &path("export"), &viewer, &etag, json!({})).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    w.h.audit.set_failing(true);
+    let r = post_if(&w, &path("export"), &det, &etag, json!({})).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    w.h.audit.set_failing(false);
+    assert!(!exported.exists());
+
+    let r = post_if(&w, &path("export"), &det, &etag, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    w.h.contract().check("exportRuleDraft", &r);
+    let receipt = &r.json["export"];
+    assert_eq!(receipt["location"], format!("sigma/{id}.yml"));
+    let text = std::fs::read(&exported).unwrap();
+    assert!(well_formed(
+        DraftFormat::Sigma,
+        &String::from_utf8_lossy(&text)
+    ));
+    let sha = rsh_core::Sha256Digest::of(&text).to_hex();
+    assert_eq!(receipt["revision"], sha);
+    assert!(!r.text().contains(root.to_str().unwrap()), "{}", r.text());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A back-test asked of `first` is taken up by `second`, an application on the same stores:
+/// the queue, the rule and the job are all there, the events in the events store.
+#[allow(dead_code)] // Called by the Docker round trip, from the store build of this module.
+pub(crate) async fn a_backtest_is_shared(
+    first: &common::Harness,
+    second: &common::Harness,
+    events: &dyn rsh_store::events::EventStore,
+) {
+    let det = first.token("dee", &["detection"]);
+    let ids = TestEnv::new(common::START, 4_000);
+    let session = SessionId::generate(&ids);
+    let mut e = Event::new(
+        Timestamp::from_unix_seconds(common::START as i64 - 30).unwrap(),
+        Dataset::Http,
+    );
+    let mut conn = ConnInfo::for_test();
+    conn.session_id = session.to_string();
+    e.set_conn(&conn);
+    e.url = Some(Url {
+        original: Some("/backtest-on-the-stores".to_owned()),
+        ..Default::default()
+    });
+    let rec = record_from_events(session, vec![(TransactionId::generate(&ids), e)]).unwrap();
+    common::insert_events(events, &rec).await;
+    let when = json!({"field": "url.original", "eq": "/backtest-on-the-stores"});
+    let r = first
+        .post(
+            "/api/v1/detection/rules",
+            &det,
+            rule("shared.backtest", 1, when),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let r = first
+        .post(
+            "/api/v1/detection/rules/shared.backtest/backtest",
+            &det,
+            json!({}),
+        )
+        .await;
+    assert_eq!(r.json["state"], "queued", "{}", r.text());
+    let job = format!("/api/v1/detection/jobs/{}", r.json["id"].as_str().unwrap());
+    let pass = BacktestScheduler::default()
+        .run_once(second.app.state())
+        .await;
+    assert_eq!(
+        pass,
+        Pass {
+            finished: 1,
+            failed: 0
+        }
+    );
+    let r = first.get(&job, &det).await;
+    assert_eq!(r.json["state"], "succeeded", "{}", r.text());
+    assert_eq!(r.json["backtest"]["matches"], 1, "{}", r.text());
+    assert_eq!(r.json["backtest"]["samples"], json!([session.to_string()]));
+}
+
+/// `enforced` is what the engine reports running, revision for revision, and nothing less.
+#[tokio::test]
+async fn a_rule_is_enforced_only_while_the_engine_runs_that_revision() {
+    let live = Arc::new(MemoryLiveAlertConfig::default());
+    let port = live.clone();
+    let h = Harness::build(relaxed(), |b| b.with_port::<dyn LiveAlertConfig>(port)).await;
+    let det = h.token("dee", &["detection"]);
+    let when = json!({"field": "url.original", "contains": "login"});
+    let r = h
+        .post(
+            "/api/v1/detection/rules",
+            &det,
+            rule("live.login", 1, when.clone()),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    h.contract().check("createAlertRule", &r);
+    assert_eq!(r.json["enforced"], false, "{}", r.text());
+
+    let one = "/api/v1/detection/rules/live.login";
+    let rules = h.app.port::<dyn Repository<Stored<AlertRule>>>().unwrap();
+    let stored = rules.get("live.login").await.unwrap().unwrap();
+    let written = stored.value.meta.updated_at;
+    let loads = |loaded_at: Timestamp, revision: u64| {
+        live.report(Some(LoadedAlertConfig {
+            loaded_at,
+            rules: [("live.login".to_owned(), revision)].into(),
+        }));
+    };
+    loads(written, stored.revision);
+    let r = h.get(one, &det).await;
+    assert_eq!(r.json["enforced"], true, "{}", r.text());
+    h.contract().check("getAlertRule", &r);
+    let r = h.get("/api/v1/detection/rules", &det).await;
+    assert_eq!(r.json["items"][0]["enforced"], true, "{}", r.text());
+    h.contract().check("listAlertRules", &r);
+    // Loaded before this was written, or another revision: not this rule.
+    let earlier = written.checked_sub(Duration::from_secs(1)).unwrap();
+    for (at, revision) in [(earlier, stored.revision), (written, stored.revision + 1)] {
+        loads(at, revision);
+        let r = h.get(one, &det).await;
+        assert_eq!(r.json["enforced"], false, "{}", r.text());
+    }
+    // A change is not enforced until the engine has taken it.
+    loads(written, stored.revision);
+    let tag = h.get(one, &det).await.etag();
+    h.env.advance(Duration::from_secs(1));
+    let r = h
+        .call_with(
+            Method::PUT,
+            one,
+            Some(&det),
+            Some(rule("live.login", 2, when)),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json["enforced"], false, "{}", r.text());
+    h.contract().check("replaceAlertRule", &r);
 }

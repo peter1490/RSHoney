@@ -47,6 +47,8 @@ use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
 
 /// Read-merge-write attempts on a row before reporting contention (retryable).
 const ROW_ATTEMPTS: usize = 8;
+/// `CloseReason::Superseded` as a row holds it.
+const SUPERSEDED: &str = "superseded";
 /// Most entries in each in-memory lookup cache (cleared when full).
 const CACHE_ENTRIES: usize = 50_000;
 
@@ -205,11 +207,12 @@ impl StoreDerivedSink {
         let mut versioned: BTreeMap<(DocKind, String), usize> = BTreeMap::new();
         for d in batch {
             let Some(p) = doc_of(d) else { continue };
-            if let DocMode::Versioned(v) = p.mode {
+            if let DocMode::Versioned(v) | DocMode::Replace(v) = p.mode {
                 let k = (p.kind, p.entity.clone());
                 match versioned.get(&k) {
                     Some(&i) => {
-                        if let Some(DocMode::Versioned(cur)) = puts.get(i).map(|x| x.mode)
+                        if let Some(DocMode::Versioned(cur) | DocMode::Replace(cur)) =
+                            puts.get(i).map(|x| x.mode)
                             && v > cur
                             && let Some(slot) = puts.get_mut(i)
                         {
@@ -624,14 +627,24 @@ impl StoreDerivedSink {
         Err(contention("sessions"))
     }
 
-    /// A `visits` row: later versions replace earlier ones.
+    /// A `visits` row: later versions replace earlier ones. It is found by the visit's key,
+    /// since its identifier carries the time of the first activity known when it was created,
+    /// which a later record (or a replay) need not repeat. A retraction only closes a row
+    /// that is there, which keeps what it says about when.
     async fn visit_row(&self, r: &VisitRow) -> Result<RowOutcome, StoreError> {
+        let retraction = r.close_reason.as_deref() == Some(SUPERSEDED);
+        let by_key = ListQuery::new(1).when(Cond::Eq(
+            "visit_key".into(),
+            SqlValue::Text(r.visit_key.clone()),
+        ));
         for _ in 0..ROW_ATTEMPTS {
-            match self.state.get::<VisitRow>(r.id).await? {
+            let found = self.state.list::<VisitRow>(&by_key).await?;
+            match found.items.into_iter().next() {
+                None if retraction => return Ok(RowOutcome::Unchanged),
                 None => match self.state.create(self.actor_name(), r).await {
                     Ok(_) => return Ok(RowOutcome::Written),
                     Err(StoreError::Constraint(m)) => {
-                        if self.state.get::<VisitRow>(r.id).await?.is_none() {
+                        if self.state.list::<VisitRow>(&by_key).await?.items.is_empty() {
                             return Err(StoreError::Constraint(m));
                         }
                         continue;
@@ -642,9 +655,15 @@ impl StoreDerivedSink {
                     if cur.record.version >= r.version {
                         return Ok(RowOutcome::Unchanged);
                     }
+                    let mut n = r.clone();
+                    n.id = cur.record.id;
+                    if retraction {
+                        n.first_seen = cur.record.first_seen;
+                        n.last_seen = cur.record.last_seen;
+                    }
                     match self
                         .state
-                        .update(self.actor_name(), r, cur.meta.revision)
+                        .update(self.actor_name(), &n, cur.meta.revision)
                         .await
                     {
                         Ok(_) => return Ok(RowOutcome::Written),

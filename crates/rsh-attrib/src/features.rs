@@ -21,7 +21,8 @@
 //! (counted once per observation, each token once).
 //!
 //! **Organisation-specific names**: the configured `org_terms` and `org_domains` (substring,
-//! case-insensitive) found in what the client sent, and credentials whose user name is in
+//! case-insensitive, as written or with percent, `+` and `\uXXXX` escapes decoded) found in
+//! what the client sent, and credentials whose user name is in
 //! `org_usernames` (domain prefix or suffix ignored). A term the decoy itself disclosed
 //! earlier in the session does not count (reusing it is adaptation, not prior knowledge).
 //! The count is the number of distinct terms and user names.
@@ -45,6 +46,7 @@ use crate::combine::Attribution;
 use crate::observation::Observation;
 use crate::session::timing_stats;
 use crate::stage::Stage;
+use crate::transform::url_decode_all;
 
 /// Settings of feature extraction.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -53,9 +55,14 @@ pub struct FeatureConfig {
     /// Organisation-specific terms (brand and product code names, internal host names…),
     /// matched case-insensitively as substrings of what the client sent.
     pub org_terms: Vec<String>,
-    /// Organisation domains, matched like terms (`user@domain`, `Host:`, URLs, credential
-    /// domains).
+    /// Organisation domains, matched like terms (`user@domain`, URLs, credential domains).
     pub org_domains: Vec<String>,
+    /// Names the decoys present themselves by: host names, mail and Windows domains. A
+    /// term or domain found in one of them is no evidence of targeting, wherever the client
+    /// sends it. Names that arrive as `Host`, `:authority`, TLS SNI or in an absolute
+    /// request target are treated the same way without being listed here, since anyone who
+    /// reaches the decoy by name has to send them.
+    pub own_names: Vec<String>,
     /// User names of the organisation (compared case-insensitively, without a `DOMAIN\`
     /// prefix or an `@domain` suffix).
     pub org_usernames: Vec<String>,
@@ -100,6 +107,7 @@ impl Default for FeatureConfig {
         Self {
             org_terms: Vec::new(),
             org_domains: Vec::new(),
+            own_names: Vec::new(),
             org_usernames: Vec::new(),
             branded_decoys: Vec::new(),
             branded_personas: Vec::new(),
@@ -175,6 +183,8 @@ pub struct FeatureExtractor {
     cfg: FeatureConfig,
     org: Option<AhoCorasick>,
     org_labels: Vec<String>,
+    /// Terms found in [`FeatureConfig::own_names`].
+    own_terms: BTreeSet<u32>,
     usernames: BTreeSet<String>,
     branded_decoys: BTreeSet<String>,
     branded_personas: BTreeSet<String>,
@@ -210,12 +220,91 @@ fn push_bounded(out: &mut Vec<u8>, src: &[u8], limit: usize) {
     }
 }
 
+/// `bytes` with percent escapes, `+` and JSON `\uXXXX` escapes decoded; `None` when there is
+/// nothing of the kind. Never longer than the input.
+fn unescaped(bytes: &[u8]) -> Option<Vec<u8>> {
+    let percent = memchr::memchr2(b'%', b'+', bytes).is_some();
+    let unicode = memchr::memmem::find(bytes, b"\\u").is_some();
+    if !percent && !unicode {
+        return None;
+    }
+    let spaced: Vec<u8> = bytes
+        .iter()
+        .map(|&b| if b == b'+' { b' ' } else { b })
+        .collect();
+    let decoded = url_decode_all(&spaced, spaced.len(), 3);
+    Some(if unicode {
+        json_unescape(&decoded)
+    } else {
+        decoded
+    })
+}
+
+/// Decodes `\uXXXX`, joining surrogate pairs; everything else is copied.
+fn json_unescape(bytes: &[u8]) -> Vec<u8> {
+    let unit = |s: &[u8]| -> Option<u16> {
+        let hex = s.strip_prefix(b"\\u")?.get(..4)?;
+        if !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok()
+    };
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some((&first, tail)) = rest.split_first() {
+        if let Some(a) = unit(rest) {
+            let pair = rest.get(6..).and_then(unit);
+            let units = [Some(a), pair];
+            let mut chars = char::decode_utf16(units.into_iter().flatten());
+            if let Some(Ok(c)) = chars.next() {
+                out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                let used = if c.len_utf16() == 2 { 12 } else { 6 };
+                rest = rest.get(used..).unwrap_or_default();
+                continue;
+            }
+        }
+        out.push(first);
+        rest = tail;
+    }
+    out
+}
+
 fn normalise_user(u: &str) -> String {
     let u = u.trim();
     let u = u.rsplit_once('\\').map_or(u, |(_, x)| x);
     let u = u.split_once('@').map_or(u, |(x, _)| x);
     u.to_lowercase()
 }
+
+/// Most `Host` headers of one request that are looked at.
+const MAX_HOSTS: usize = 4;
+
+/// The names under which the client addressed the decoy: `Host`, `:authority`, the TLS server
+/// name and the authority of an absolute request target.
+fn presented_names(obs: &Observation) -> impl Iterator<Item = &[u8]> {
+    let hosts = obs.http.iter().flat_map(|h| {
+        h.headers
+            .iter()
+            .filter(|x| {
+                x.name.eq_ignore_ascii_case("host") || x.name.eq_ignore_ascii_case(":authority")
+            })
+            .take(MAX_HOSTS)
+            .map(|x| x.value.as_slice())
+    });
+    let target = obs.http.as_ref().and_then(|h| authority(&h.target));
+    let sni = obs.connection.sni.as_ref().map(String::as_bytes);
+    hosts.chain(target).chain(sni)
+}
+
+/// The authority of an absolute-form request target.
+fn authority(target: &[u8]) -> Option<&[u8]> {
+    let at = target.windows(3).take(8).position(|w| w == b"://")?;
+    let rest = target.get(at + 3..)?;
+    rest.split(|b| matches!(b, b'/' | b'?' | b'#')).next()
+}
+
+/// Most term occurrences looked at in one text.
+const MAX_ORG_MATCHES: usize = 65_536;
 
 impl FeatureExtractor {
     /// Compiles a configuration; fails when the organisation terms cannot be compiled.
@@ -252,9 +341,10 @@ impl FeatureExtractor {
                 .filter(|s| !s.is_empty())
                 .collect()
         };
-        Ok(Self {
+        let mut extractor = Self {
             org,
             org_labels: labels,
+            own_terms: BTreeSet::new(),
             usernames: cfg
                 .org_usernames
                 .iter()
@@ -270,7 +360,14 @@ impl FeatureExtractor {
                 .map(|t| fnv(t.trim().to_ascii_lowercase().as_bytes()))
                 .collect(),
             cfg,
-        })
+        };
+        extractor.own_terms = extractor
+            .cfg
+            .own_names
+            .iter()
+            .flat_map(|name| extractor.org_matches(name.as_bytes()))
+            .collect();
+        Ok(extractor)
     }
 
     /// The configuration.
@@ -317,17 +414,11 @@ impl FeatureExtractor {
         let bytes = response
             .get(..response.len().min(self.cfg.max_response_bytes))
             .unwrap_or_default();
-        if let Some(ac) = &self.org
-            && let Ok(it) = ac.try_find_overlapping_iter(bytes)
-        {
-            for m in it.take(self.cfg.max_distinct) {
-                if t.org_disclosed.len() >= self.cfg.max_distinct {
-                    break;
-                }
-                if let Ok(id) = u32::try_from(m.pattern().as_usize()) {
-                    t.org_disclosed.insert(id);
-                }
+        for id in self.org_matches(bytes) {
+            if t.org_disclosed.len() >= self.cfg.max_distinct {
+                break;
             }
+            t.org_disclosed.insert(id);
         }
         for tok in self.tokens(bytes) {
             if t.disclosed.len() >= self.cfg.max_disclosed_tokens {
@@ -369,7 +460,6 @@ impl FeatureExtractor {
             for hd in &h.headers {
                 push_bounded(&mut m, &hd.value, limit);
             }
-            push_bounded(&mut m, &h.body_prefix, limit);
         }
         for c in &obs.commands {
             push_bounded(&mut m, c.as_bytes(), limit);
@@ -395,7 +485,32 @@ impl FeatureExtractor {
             }
         }
         push_bounded(&mut m, &obs.payload, limit);
+        // Last, so that a large body cannot push the rest out of the budget.
+        if let Some(h) = &obs.http {
+            push_bounded(&mut m, &h.body_prefix, limit);
+        }
         m
+    }
+
+    /// Organisation terms (pattern indexes) in `bytes`, as written and with escapes decoded.
+    fn org_matches(&self, bytes: &[u8]) -> BTreeSet<u32> {
+        let mut found = BTreeSet::new();
+        let Some(ac) = &self.org else {
+            return found;
+        };
+        let decoded = unescaped(bytes);
+        for text in std::iter::once(bytes).chain(decoded.as_deref()) {
+            let Ok(matches) = ac.try_find_overlapping_iter(text) else {
+                continue;
+            };
+            for m in matches.take(MAX_ORG_MATCHES) {
+                if found.len() >= self.cfg.max_distinct {
+                    return found;
+                }
+                found.extend(u32::try_from(m.pattern().as_usize()));
+            }
+        }
+        found
     }
 
     fn behaviour(obs: &Observation, attribution: Option<&Attribution>) -> u64 {
@@ -570,21 +685,28 @@ impl FeatureExtractor {
                 .saturating_add(obs.commands.len() as u64);
         }
 
-        // Organisation-specific names.
+        // Organisation-specific names. Those the client had to send to reach the decoy are
+        // as good as disclosed by it.
+        for name in presented_names(obs) {
+            for id in self.org_matches(name) {
+                if t.org_disclosed.len() < cap {
+                    t.org_disclosed.insert(id);
+                }
+            }
+        }
         let material = self.request_material(obs);
-        if let Some(ac) = &self.org
-            && let Ok(it) = ac.try_find_overlapping_iter(&material)
-        {
-            for m in it.take(cap) {
-                let Ok(id) = u32::try_from(m.pattern().as_usize()) else {
-                    continue;
-                };
-                if t.org_disclosed.contains(&id) || t.org_names.len() >= cap {
-                    continue;
-                }
-                if let Some(label) = self.org_labels.get(m.pattern().as_usize()) {
-                    t.org_names.insert(format!("term:{}", label.to_lowercase()));
-                }
+        for id in self.org_matches(&material) {
+            if t.org_disclosed.contains(&id)
+                || self.own_terms.contains(&id)
+                || t.org_names.len() >= cap
+            {
+                continue;
+            }
+            let label = usize::try_from(id)
+                .ok()
+                .and_then(|i| self.org_labels.get(i));
+            if let Some(label) = label {
+                t.org_names.insert(format!("term:{}", label.to_lowercase()));
             }
         }
         for c in &obs.credentials {
@@ -742,5 +864,20 @@ impl FeatureTrackers {
     /// True when empty.
     pub fn is_empty(&self) -> bool {
         self.trackers.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_surrogate_pair_is_one_character_and_both_halves_are_consumed() {
+        assert_eq!(
+            json_unescape(br"a\ud83d\ude00b\u0041"),
+            "a\u{1f600}bA".as_bytes()
+        );
+        // Half a pair stays as written.
+        assert_eq!(json_unescape(br"\ud83dx"), br"\ud83dx");
     }
 }

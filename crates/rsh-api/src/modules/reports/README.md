@@ -12,6 +12,17 @@ reports, rendered as queued jobs; report schedules. Status: `complete`.
 | `getReport` | `GET /api/v1/reports/{id}` | `read` | `ReportView`, ETag |
 | `listReportSchedules` | `GET /api/v1/report-schedules` | `read` | page of `ScheduleView`, by `next_run_at` |
 | `createReportSchedule` | `POST /api/v1/report-schedules` | `intel.write` | 201 `ScheduleView` with `next_run_at` |
+| `replaceReportSchedule` `deleteReportSchedule` | `/api/v1/report-schedules/{id}` | `intel.write`, `If-Match` | audited |
+
+`schedule.rs` runs the schedules (`ReportScheduler`, run by the binary every 30 s). A run is a
+record keyed by schedule and due time, claimed with a 10-minute lease, so that two processes do
+not generate it twice; a dead process's run is taken over with the same report identifier. Missed
+runs are not backfilled. When the report is rendered the recipients are told through the
+notification receiver and `report.ready` subscriptions (at least once, same delivery id);
+after 5 failed attempts the run is given up and logged. A schedule with recipients is refused
+(`not_configured`, `report_delivery`) without a notification receiver. `include_internals` is
+checked against the caller when the schedule is written, not at each run; titles of reports that
+keep internals are left out of the notification.
 
 Validation: the period defaults to 7, 30 or 90 days before now by kind and spans at most 400
 days; `subject` is required for `vulnerability` (`[A-Za-z0-9._-]{1,64}`) and `actor` (`act_…`)
@@ -53,11 +64,11 @@ Helvetica in WinAnsi, text and rules only, at most 500 pages).
 ## Assumptions
 
 - Sections of each kind follow docs/05 §2.15.
-- Schedules only compute `next_run_at` (UTC); delivery to recipients is not specified beyond
-  principals of the organisation.
+- Schedule times are UTC. Recipients are principals: the notification receiver is given their
+  names and is expected to know how to reach them (no receiver was tried).
 
 ## Gaps
 
-- Nothing runs schedules yet (no scheduler port); no update or delete for reports or schedules.
+- No update or delete for reports.
 - The content is gathered in the request (bounded reads), not by a worker.
 - PDF text outside WinAnsi prints as `?` (no embedded font).

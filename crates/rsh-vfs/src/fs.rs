@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use rsh_base::Env;
-use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 
 use crate::base::{BaseContent, BaseKind, BaseNode, BaseTree, NodeId, unused_short_name};
 use crate::config::VfsConfig;
@@ -19,8 +19,9 @@ use crate::meta::{
     Actor, Creds, DirEntry, FileType, Metadata, Mode, SecurityDescriptor, Stat, attr,
 };
 use crate::overlay::{
-    self, FileContent, FileTarget, HandleTarget, OpenHandle, OvDir, OvEntry, OvFile, OvKind,
-    OvNode, OverlaySnapshot, OverlayState, RestoreLimits, SharedInode, Usage, len64,
+    self, Authors, FileContent, FileTarget, HandleTarget, OpenHandle, OvDir, OvEntry, OvFile,
+    OvKind, OvNode, OverlaySnapshot, OverlayState, RestoreLimits, SharedInode, Usage, Writer,
+    len64,
 };
 use crate::path::{Anchor, Comp, DirLinkCount, DotDot, Flavor, PathRules, VPath};
 use crate::store::{BlobStore, MemoryBlobStore, MemoryOverlayStore, OverlayStore, Sha256};
@@ -107,6 +108,8 @@ pub struct Vfs {
     providers: HashMap<String, Arc<dyn ContentProvider>>,
     worlds: parking_lot::Mutex<HashMap<String, Arc<AsyncMutex<Slot>>>>,
     blob_cache: parking_lot::Mutex<BlobCache>,
+    /// Blobs being fetched, so that concurrent readers of one blob share one fetch.
+    blob_fetches: parking_lot::Mutex<HashMap<Sha256, Arc<OnceCell<Bytes>>>>,
     /// Source of [`OverlayState::epoch`] values (handles of an earlier state are refused).
     epochs: std::sync::atomic::AtomicU64,
 }
@@ -186,6 +189,7 @@ impl VfsBuilder {
             providers: self.providers,
             worlds: parking_lot::Mutex::new(HashMap::new()),
             blob_cache: parking_lot::Mutex::new(BlobCache::default()),
+            blob_fetches: parking_lot::Mutex::default(),
             epochs: std::sync::atomic::AtomicU64::new(1),
         })
     }
@@ -383,13 +387,21 @@ impl<'a> NRef<'a> {
                 StreamSrc::Base(&b.streams)
             };
         }
-        let Some(f) = self.file() else {
-            return StreamSrc::Empty;
+        let (owned, below) = match (self, self.file()) {
+            (_, Some(f)) => (&f.streams, f.origin),
+            (
+                NRef::Ov(OvNode {
+                    kind: OvKind::Dir(d),
+                    ..
+                }),
+                None,
+            ) => (&d.streams, d.lower),
+            _ => return StreamSrc::Empty,
         };
-        if let Some(m) = &f.streams {
+        if let Some(m) = owned {
             return StreamSrc::Owned(m);
         }
-        match f.origin.and_then(|o| base.node(o).ok()) {
+        match below.and_then(|o| base.node(o).ok()) {
             Some(b) if !b.streams.is_empty() => StreamSrc::Base(&b.streams),
             _ => StreamSrc::Empty,
         }
@@ -397,7 +409,13 @@ impl<'a> NRef<'a> {
 
     /// Usage charged for this file's entry and content (what moves to a new writer).
     fn charged_usage(self) -> Usage {
-        let mut u = self.file().map(OvFile::usage).unwrap_or_default();
+        let mut u = match self {
+            NRef::Ov(OvNode {
+                kind: OvKind::Dir(d),
+                ..
+            }) => overlay::streams_usage(&d.streams),
+            _ => self.file().map(OvFile::usage).unwrap_or_default(),
+        };
         if !matches!(self, NRef::Shared { .. }) {
             u.nodes = u.nodes.saturating_add(1);
         }
@@ -644,6 +662,8 @@ struct PendingUpload {
     sha: Sha256,
     size: u64,
     created: bool,
+    /// Who made the change; the report is theirs, whoever causes it.
+    by: Option<Writer>,
 }
 
 /// Pending uploads of one file: its content and its named streams.
@@ -663,21 +683,33 @@ fn file_uploads(
             sha: Sha256::digest(v),
             size: len64(v.len()),
             created: f.created,
+            by: f.authors.last.clone(),
         });
     }
-    if let Some(m) = &f.streams {
-        for (k, st) in m {
-            if st.upload_pending {
-                out.push(PendingUpload {
-                    keys: keys.to_vec(),
-                    names: names.to_vec(),
-                    stream: Some((k.clone(), st.name.clone())),
-                    inode,
-                    sha: Sha256::digest(&st.data),
-                    size: len64(st.data.len()),
-                    created: f.created,
-                });
-            }
+    stream_uploads(&f.streams, keys, names, inode, f.created, out);
+}
+
+/// Pending uploads of the named streams of a file or directory.
+fn stream_uploads(
+    streams: &Option<overlay::StreamMap>,
+    keys: &[String],
+    names: &[String],
+    inode: Option<u64>,
+    created: bool,
+    out: &mut Vec<PendingUpload>,
+) {
+    for (k, st) in streams.iter().flatten() {
+        if st.upload_pending {
+            out.push(PendingUpload {
+                keys: keys.to_vec(),
+                names: names.to_vec(),
+                stream: Some((k.clone(), st.name.clone())),
+                inode,
+                sha: Sha256::digest(&st.data),
+                size: len64(st.data.len()),
+                created,
+                by: st.authors.last.clone(),
+            });
         }
     }
 }
@@ -696,22 +728,40 @@ fn inode_uploads(st: &OverlayState, only: Option<u64>) -> Vec<PendingUpload> {
 /// Marks reported uploads as reported.
 fn clear_uploads(base: &BaseTree, st: &mut OverlayState, ups: &[PendingUpload]) {
     for u in ups {
-        let file = match u.inode {
-            Some(id) => st.inodes.get_mut(&id).map(|i| &mut i.file),
+        let (main, streams) = match u.inode {
+            Some(id) => match st.inodes.get_mut(&id) {
+                Some(i) => (
+                    Some((&mut i.file.upload_pending, &mut i.file.authors)),
+                    &mut i.file.streams,
+                ),
+                None => continue,
+            },
             None => match st.node_mut(base, &u.keys) {
                 Ok(OvNode {
                     kind: OvKind::File(f),
                     ..
-                }) => Some(f),
-                _ => None,
+                }) => (
+                    Some((&mut f.upload_pending, &mut f.authors)),
+                    &mut f.streams,
+                ),
+                Ok(OvNode {
+                    kind: OvKind::Dir(d),
+                    ..
+                }) => (None, &mut d.streams),
+                _ => continue,
             },
         };
-        let Some(f) = file else { continue };
         match &u.stream {
-            None => f.upload_pending = false,
+            None => {
+                if let Some((flag, authors)) = main {
+                    *flag = false;
+                    *authors = Authors::default();
+                }
+            }
             Some((k, _)) => {
-                if let Some(s) = f.streams.as_mut().and_then(|m| m.get_mut(k)) {
+                if let Some(s) = streams.as_mut().and_then(|m| m.get_mut(k)) {
                     s.upload_pending = false;
+                    s.authors = Authors::default();
                 }
             }
         }
@@ -719,6 +769,19 @@ fn clear_uploads(base: &BaseTree, st: &mut OverlayState, ups: &[PendingUpload]) 
     if !ups.is_empty() {
         st.dirty = true;
     }
+}
+
+fn writer_of(actor: &Actor) -> Writer {
+    Writer {
+        actor: actor.id.clone(),
+        session: actor.session_id.clone(),
+    }
+}
+
+/// The (actor, session) a handle belongs to, when the actor names a session.
+fn session_of(actor: &Actor) -> Option<(String, String)> {
+    let session = actor.session_id.as_ref()?;
+    Some((actor.id.clone(), session.clone()))
 }
 
 fn truncate_for_event(s: &str, max: usize) -> String {
@@ -739,6 +802,7 @@ fn pending_uploads(node: &OvNode, keys: Vec<String>, names: Vec<String>) -> Vec<
         match &n.kind {
             OvKind::File(f) => file_uploads(f, &k, &nm, None, &mut out),
             OvKind::Dir(d) => {
+                stream_uploads(&d.streams, &k, &nm, None, d.lower.is_none(), &mut out);
                 for (key, e) in &d.entries {
                     if let OvEntry::Node(c) = e {
                         let mut ck = k.clone();
@@ -1739,6 +1803,24 @@ impl Vfs {
     }
 
     /// The account an actor's additions are charged to (shared mode with per-actor quotas).
+    /// Open handles one actor may keep in a shared world.
+    fn handle_share(&self) -> Option<usize> {
+        let l = &self.config.limits;
+        (self.config.world_mode == crate::config::WorldMode::Shared).then(|| {
+            l.max_open_handles_per_actor
+                .unwrap_or_else(|| (l.max_open_handles / 4).max(1))
+        })
+    }
+
+    /// Access-control bytes one actor may hold in a shared world.
+    fn security_share(&self) -> Option<u64> {
+        let l = &self.config.limits;
+        (self.config.world_mode == crate::config::WorldMode::Shared).then(|| {
+            l.max_security_bytes_per_actor
+                .unwrap_or(l.max_security_bytes / 4)
+        })
+    }
+
     fn actor_key(&self, actor: &Actor) -> Option<String> {
         if self.config.world_mode != crate::config::WorldMode::Shared
             || self.config.actor_quota.is_none()
@@ -1848,6 +1930,7 @@ impl Vfs {
             inode: st.take_inode(),
             short_name: None,
             security: None,
+            security_by: None,
         }
     }
 
@@ -1880,8 +1963,42 @@ impl Vfs {
     // Content
     // -----------------------------------------------------------------------------------------
 
+    fn cached_blob(&self, sha: &Sha256) -> Option<Bytes> {
+        self.blob_cache.lock().map.get(sha).cloned()
+    }
+
+    /// The blob `sha` from the cache or the blob store. Readers asking for the same blob
+    /// while it is fetched wait for that fetch instead of starting their own.
     async fn fetch_blob(&self, sha: &Sha256, size: u64) -> Result<Bytes, VfsError> {
-        if let Some(b) = self.blob_cache.lock().map.get(sha).cloned() {
+        let data = match self.cached_blob(sha) {
+            Some(b) => b,
+            None => {
+                let cell = self.blob_fetches.lock().entry(*sha).or_default().clone();
+                let data = cell
+                    .get_or_try_init(|| self.load_blob(sha, size))
+                    .await
+                    .cloned();
+                if data.is_ok() {
+                    let mut fetches = self.blob_fetches.lock();
+                    if fetches.get(sha).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                        fetches.remove(sha);
+                    }
+                }
+                data?
+            }
+        };
+        // Another manifest entry may give the same digest a wrong size, and the bytes
+        // may have come from the cache or from that entry's fetch.
+        if len64(data.len()) == size {
+            Ok(data)
+        } else {
+            Err(VfsError::Io)
+        }
+    }
+
+    /// Fetches a blob from the store, checks it and caches it.
+    async fn load_blob(&self, sha: &Sha256, size: u64) -> Result<Bytes, VfsError> {
+        if let Some(b) = self.cached_blob(sha) {
             return Ok(b);
         }
         let data = self
@@ -2016,6 +2133,64 @@ impl Vfs {
         }
     }
 
+    /// The content of base file `id` as far as it is available under the world's lock:
+    /// a blob that is not cached is only named, to be fetched once the lock is released
+    /// (base content never changes).
+    async fn locate_base(
+        &self,
+        st: &mut OverlayState,
+        world: &str,
+        actor: &Actor,
+        id: NodeId,
+    ) -> Result<Content, VfsError> {
+        if let BaseKind::File(BaseContent::Blob { sha, size }) = &self.base.node(id)?.kind {
+            let (sha, size) = (*sha, *size);
+            return Ok(match self.cached_blob(&sha) {
+                Some(b) if len64(b.len()) == size => Content::Ready(b),
+                _ => Content::Blob { sha, size },
+            });
+        }
+        Ok(Content::Ready(self.base_bytes(st, world, actor, id).await?))
+    }
+
+    /// Cuts the requested range out of located content and reports a honeytoken read.
+    /// Runs without the world's lock.
+    async fn deliver(
+        &self,
+        world: &str,
+        actor: &Actor,
+        located: Located,
+        offset: u64,
+        len: u64,
+    ) -> Result<Bytes, VfsError> {
+        let content = match located.content {
+            Content::Ready(b) => b,
+            Content::Blob { sha, size } => self.fetch_blob(&sha, size).await?,
+        };
+        let total = len64(content.len());
+        let start = offset.min(total);
+        let want = len.min(len64(self.config.limits.max_read_len));
+        let end = start.saturating_add(want).min(total);
+        let out = content.slice(to_usize(start)?..to_usize(end)?);
+        if let Some(id) = located.base_id
+            && let Ok(node) = self.base.node(id)
+            && let Some(ht) = &node.honeytoken
+        {
+            self.emit(
+                world,
+                actor,
+                VfsEventKind::HoneytokenRead {
+                    token_id: ht.id.clone(),
+                    token_kind: ht.kind.clone(),
+                    path: located.path,
+                    offset: start,
+                    len: end.saturating_sub(start),
+                },
+            );
+        }
+        Ok(out)
+    }
+
     /// Generates (and caches) content of generated files among `ids`, returning sizes of
     /// those that could not be cached.
     async fn ensure_generated(
@@ -2126,11 +2301,20 @@ impl Vfs {
     /// Metadata of a named stream: the file's, with the stream's size and name.
     fn stream_stat(&self, file: Stat, name: &str, size: u64) -> Stat {
         let bs = self.rules().block_size;
+        let mut meta = file.meta.clone();
+        meta.attributes.0 &= !attr::DIRECTORY;
         Stat {
             path: format!("{}:{name}", file.path),
             name: format!("{}:{name}", file.name),
+            file_type: FileType::File,
+            nlink: if file.file_type == FileType::Dir {
+                1
+            } else {
+                file.nlink
+            },
             size,
             blocks: size.div_ceil(bs).saturating_mul(bs / 512),
+            meta,
             ..file
         }
     }
@@ -2142,8 +2326,15 @@ impl Vfs {
         }
     }
 
+    /// Reports uploads, each under the actor and session that wrote it (`actor` for one
+    /// whose writer is not known).
     fn emit_uploads(&self, world: &str, actor: &Actor, uploads: Vec<PendingUpload>) {
         for u in uploads {
+            let writer = u.by.map(|w| Actor {
+                id: w.actor,
+                session_id: w.session,
+                creds: None,
+            });
             let mut path = self.rules().display(&VPath::from_names(u.names));
             if let Some((_, name)) = &u.stream {
                 path.push(':');
@@ -2151,7 +2342,7 @@ impl Vfs {
             }
             self.emit(
                 world,
-                actor,
+                writer.as_ref().unwrap_or(actor),
                 VfsEventKind::Upload {
                     path,
                     sha256: u.sha,
@@ -2174,6 +2365,98 @@ impl Vfs {
         ups.extend(inode_uploads(st, None));
         clear_uploads(&self.base, st, &ups);
         self.emit_uploads(world, actor, ups);
+    }
+
+    /// Reports the pending uploads of the ending session: what it wrote itself (and what
+    /// its actor wrote outside any session). The others stay pending for their writers.
+    fn flush_session_uploads(&self, world: &str, actor: &Actor, st: &mut OverlayState) {
+        // Only a private world makes an upload of unknown writer this actor's.
+        let private = self.config.world_mode != crate::config::WorldMode::Shared;
+        let mut ups = pending_uploads(&st.root, Vec::new(), Vec::new());
+        ups.extend(inode_uploads(st, None));
+        ups.retain(|u| match &u.by {
+            Some(w) => {
+                w.actor == actor.id
+                    && (w.session.is_none()
+                        || actor.session_id.is_none()
+                        || w.session == actor.session_id)
+            }
+            None => private,
+        });
+        clear_uploads(&self.base, st, &ups);
+        self.emit_uploads(world, actor, ups);
+    }
+
+    /// Before `actor` changes content whose upload another actor still owes, reports that
+    /// actor's version of it (the named stream `stream`, or the main content), which the
+    /// change would otherwise destroy or attribute to `actor`.
+    fn report_displaced(
+        &self,
+        st: &OverlayState,
+        world: &str,
+        actor: &Actor,
+        at: EditAt<'_>,
+        stream: Option<&str>,
+    ) {
+        let Ok(node) = self.edit_view(st, at) else {
+            return;
+        };
+        let (names, inode): (Vec<String>, Option<u64>) = match (at, node) {
+            (EditAt::Path(r), NRef::Shared { id, .. }) => (r.names.clone(), Some(id)),
+            (EditAt::Path(r), _) => (r.names.clone(), None),
+            (EditAt::Inode(id), NRef::Shared { inode, .. }) => (inode.names.clone(), Some(id)),
+            (EditAt::Inode(id), _) => (Vec::new(), Some(id)),
+        };
+        let upload = match stream {
+            None => {
+                let Some(f) = node.file() else { return };
+                let FileContent::Owned(v) = &f.content else {
+                    return;
+                };
+                if !f.upload_pending || f.authors.displaced(&actor.id).is_none() {
+                    return;
+                }
+                PendingUpload {
+                    keys: Vec::new(),
+                    names,
+                    stream: None,
+                    inode,
+                    sha: Sha256::digest(v),
+                    size: len64(v.len()),
+                    created: f.created,
+                    by: f.authors.last.clone(),
+                }
+            }
+            Some(key) => {
+                let owned = match (node, node.file()) {
+                    (_, Some(f)) => f.streams.as_ref().map(|m| (m, f.created)),
+                    (
+                        NRef::Ov(OvNode {
+                            kind: OvKind::Dir(d),
+                            ..
+                        }),
+                        None,
+                    ) => d.streams.as_ref().map(|m| (m, d.lower.is_none())),
+                    _ => None,
+                };
+                let Some((map, created)) = owned else { return };
+                let Some(s) = map.get(key) else { return };
+                if !s.upload_pending || s.authors.displaced(&actor.id).is_none() {
+                    return;
+                }
+                PendingUpload {
+                    keys: Vec::new(),
+                    names,
+                    stream: Some((key.to_owned(), s.name.clone())),
+                    inode,
+                    sha: Sha256::digest(&s.data),
+                    size: len64(s.data.len()),
+                    created,
+                    by: s.authors.last.clone(),
+                }
+            }
+        };
+        self.emit_uploads(world, actor, vec![upload]);
     }
 
     /// Removes one name of each hard link in `links`: the link count drops, and an inode
@@ -2400,18 +2683,23 @@ impl Vfs {
         rec.offset = Some(offset);
         rec.len = Some(len);
         let (world, mut slot) = self.open_world(actor).await?;
-        let res = self
-            .read_inner(&mut slot, &world, actor, cwd, path, offset, len, &mut rec)
+        let located = self
+            .read_inner(&mut slot, &world, actor, cwd, path, &mut rec)
             .await;
+        self.after_op(&world, actor, &mut slot, false).await;
+        // A blob is fetched without holding the world, so it does not stall others.
+        drop(slot);
+        let res = match located {
+            Ok(l) => self.deliver(&world, actor, l, offset, len).await,
+            Err(e) => Err(e),
+        };
         if let Ok(b) = &res {
             rec.size = Some(len64(b.len()));
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
         res
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn read_inner(
         &self,
         slot: &mut SlotGuard,
@@ -2419,21 +2707,16 @@ impl Vfs {
         actor: &Actor,
         cwd: &VPath,
         path: &str,
-        offset: u64,
-        len: u64,
         rec: &mut Rec,
-    ) -> Result<Bytes, VfsError> {
+    ) -> Result<Located, VfsError> {
         let st = slot.state.as_mut().ok_or(VfsError::Io)?;
         let r = self.resolve_any(st, actor, cwd, path, true, &mut rec.anomalies)?;
         rec.resolved = Some(r.stream_display());
         if !r.found {
             return Err(VfsError::NotFound);
         }
-        if r.ftype == Some(FileType::Dir) {
-            return Err(match r.stream {
-                Some(_) => VfsError::NotFound,
-                None => VfsError::IsADirectory,
-            });
+        if r.ftype == Some(FileType::Dir) && r.stream.is_none() {
+            return Err(VfsError::IsADirectory);
         }
         if let Some(m) = &r.meta {
             self.access(actor.creds.as_ref(), m, FileType::File, 4)?;
@@ -2455,8 +2738,8 @@ impl Vfs {
             }
         };
         let content = match (owned, base_id) {
-            (Some(b), _) => b,
-            (None, Some(id)) => self.base_bytes(st, world, actor, id).await?,
+            (Some(b), _) => Content::Ready(b),
+            (None, Some(id)) => self.locate_base(st, world, actor, id).await?,
             (None, None) => return Err(VfsError::Io),
         };
         if let Some(m) = &r.meta
@@ -2468,28 +2751,11 @@ impl Vfs {
                 let _ = self.update_meta(st, &r.keys, |m| m.atime = now);
             }
         }
-        let total = len64(content.len());
-        let start = offset.min(total);
-        let want = len.min(len64(self.config.limits.max_read_len));
-        let end = start.saturating_add(want).min(total);
-        let out = content.slice(to_usize(start)?..to_usize(end)?);
-        if let Some(id) = base_id
-            && let Ok(node) = self.base.node(id)
-            && let Some(ht) = &node.honeytoken
-        {
-            self.emit(
-                world,
-                actor,
-                VfsEventKind::HoneytokenRead {
-                    token_id: ht.id.clone(),
-                    token_kind: ht.kind.clone(),
-                    path: r.display.clone(),
-                    offset: start,
-                    len: end.saturating_sub(start),
-                },
-            );
-        }
-        Ok(out)
+        Ok(Located {
+            content,
+            base_id,
+            path: r.display,
+        })
     }
 
     /// Target of a symbolic link, as stored.
@@ -2601,16 +2867,7 @@ impl Vfs {
         if exclusive && stream_exists {
             return Err(VfsError::AlreadyExists);
         }
-        if r.ftype == Some(FileType::Dir) {
-            return Err(match r.stream {
-                Some(_) => VfsError::InvalidName,
-                None => VfsError::IsADirectory,
-            });
-        }
-        if let Some(m) = &r.meta {
-            self.access(actor.creds.as_ref(), m, FileType::File, 2)?;
-        }
-        self.check_win_readonly(r.meta.as_ref())?;
+        self.check_write_target(actor, r)?;
         if truncate || !stream_exists {
             self.modify_content(st, world, actor, r, ContentEdit::SetLen(0), true)
                 .await?;
@@ -2690,13 +2947,7 @@ impl Vfs {
             if !r.found {
                 return Err(VfsError::NotFound);
             }
-            if r.ftype == Some(FileType::Dir) {
-                return Err(VfsError::IsADirectory);
-            }
-            if let Some(m) = &r.meta {
-                self.access(actor.creds.as_ref(), m, FileType::File, 2)?;
-            }
-            self.check_win_readonly(r.meta.as_ref())?;
+            self.check_write_target(actor, &r)?;
             self.modify_content(st, &world, actor, &r, ContentEdit::SetLen(size), false)
                 .await
         }
@@ -2739,17 +2990,16 @@ impl Vfs {
                 if !create {
                     return Err(VfsError::NotFound);
                 }
-                if r.trailing_sep {
-                    return Err(match self.rules().flavor {
-                        Flavor::Unix => VfsError::IsADirectory,
-                        Flavor::Windows => VfsError::InvalidName,
-                    });
-                }
                 if r.stream.is_some() {
                     self.create_file(st, actor, &r, None, Vec::new())?;
                     return self.modify_content(st, &world, actor, &r, edit, true).await;
                 }
-                let off = to_usize(offset.unwrap_or(0))?;
+                // A write of no bytes makes an empty file, wherever it points.
+                let off = if data.is_empty() {
+                    0
+                } else {
+                    to_usize(offset.unwrap_or(0))?
+                };
                 let end = off.checked_add(data.len()).ok_or(VfsError::FileTooLarge)?;
                 if len64(end) > self.config.quota.max_file_size {
                     return Err(self.config.quota.file_size_error.into());
@@ -2759,16 +3009,7 @@ impl Vfs {
                 self.create_file(st, actor, &r, None, content)?;
                 return Ok(len64(end));
             }
-            if r.ftype == Some(FileType::Dir) {
-                return Err(match r.stream {
-                    Some(_) => VfsError::InvalidName,
-                    None => VfsError::IsADirectory,
-                });
-            }
-            if let Some(m) = &r.meta {
-                self.access(actor.creds.as_ref(), m, FileType::File, 2)?;
-            }
-            self.check_win_readonly(r.meta.as_ref())?;
+            self.check_write_target(actor, &r)?;
             self.modify_content(st, &world, actor, &r, edit, create)
                 .await
         }
@@ -2781,6 +3022,22 @@ impl Vfs {
         res
     }
 
+    /// Whether the content of an existing file, or a named stream of a file or directory,
+    /// may be written. A directory's read-only attribute does not protect its streams.
+    fn check_write_target(&self, actor: &Actor, r: &Resolved) -> Result<(), VfsError> {
+        let dir = r.ftype == Some(FileType::Dir);
+        if dir && r.stream.is_none() {
+            return Err(VfsError::IsADirectory);
+        }
+        if let Some(m) = &r.meta {
+            self.access(actor.creds.as_ref(), m, FileType::File, 2)?;
+        }
+        if dir {
+            return Ok(());
+        }
+        self.check_win_readonly(r.meta.as_ref())
+    }
+
     /// Creates a new file under an existing parent (no checks on the leaf's existence).
     fn create_file(
         &self,
@@ -2791,6 +3048,12 @@ impl Vfs {
         content: Vec<u8>,
     ) -> Result<(), VfsError> {
         self.check_parent_write(actor, r)?;
+        if r.trailing_sep {
+            return Err(match self.rules().flavor {
+                Flavor::Unix => VfsError::IsADirectory,
+                Flavor::Windows => VfsError::InvalidName,
+            });
+        }
         self.check_new_location(r)?;
         let len = len64(content.len());
         self.check_content(st, None, len)?;
@@ -2803,7 +3066,7 @@ impl Vfs {
         let node = OvNode {
             name,
             meta,
-            kind: OvKind::File(OvFile::created(content)),
+            kind: OvKind::File(OvFile::created(content, writer_of(actor))),
             charge: self.actor_key(actor),
         };
         let now = self.now();
@@ -2828,7 +3091,9 @@ impl Vfs {
                 self.edit_main(st, world, actor, EditAt::Path(r), edit)
                     .await
             }
-            Some(name) => self.edit_stream(st, actor, EditAt::Path(r), name, edit, create_stream),
+            Some(name) => {
+                self.edit_stream(st, world, actor, EditAt::Path(r), name, edit, create_stream)
+            }
         }
     }
 
@@ -2880,12 +3145,24 @@ impl Vfs {
             (None, Some(l)) => l,
             (None, None) => 0,
         };
-        let new_len = edit.new_len(cur_len)?;
-        self.check_content(st, old_owned, new_len)?;
-        if let EditAt::Path(r) = at {
-            self.check_nodes(st, st.copy_up_cost(&r.keys))?;
+        // Writing nothing changes nothing, least of all whose content it is.
+        if edit.changes_nothing() {
+            return Ok(cur_len);
         }
-        let who = self.actor_key(actor);
+        // Nor does setting the length a file already has, though that sets its times.
+        let same = matches!(edit, ContentEdit::SetLen(n) if old_owned == Some(n));
+        let new_len = edit.new_len(cur_len)?;
+        // Truncating content the overlay already holds only gives room back, so no quota
+        // refuses it: a caller out of quota can still empty a file that is not theirs.
+        // (Truncating an untouched base file makes an overlay file, and is checked.)
+        let frees = old_owned.is_some_and(|owned| edit.only_removes(owned));
+        if !frees {
+            self.check_content(st, old_owned, new_len)?;
+            if let EditAt::Path(r) = at {
+                self.check_nodes(st, st.copy_up_cost(&r.keys))?;
+            }
+        }
+        let mut who = self.actor_key(actor);
         let mut after = charged;
         after.bytes = after
             .bytes
@@ -2897,10 +3174,20 @@ impl Vfs {
         } else {
             Usage::default()
         };
-        self.check_actor(st, who.as_deref(), after, sub, Some(new_len))?;
+        if let Err(e) = self.check_actor(st, who.as_deref(), after, sub, Some(new_len)) {
+            if !frees {
+                return Err(e);
+            }
+            // What is left stays charged where it was.
+            who = prev_who;
+        }
         let new_len_usize = to_usize(new_len)?;
         let now = self.now();
         let modify_attrs = self.config.new_entries.modify_attributes.0;
+        if !same {
+            self.report_displaced(st, world, actor, at, None);
+        }
+        let writer = writer_of(actor);
         st.edit_file(&self.base, at.target(), who.as_deref(), |f, meta| {
             if let Some(b) = base_bytes {
                 f.content = FileContent::Owned(b.to_vec());
@@ -2909,8 +3196,11 @@ impl Vfs {
                 return Err(VfsError::Io);
             };
             edit.apply(v, cur_len, new_len_usize)?;
-            f.upload_pending = true;
-            f.stored_as = None;
+            if !same {
+                f.upload_pending = true;
+                f.authors.changed_by(writer);
+                f.stored_as = None;
+            }
             meta.mtime = now;
             meta.ctime = now;
             meta.attributes.0 |= modify_attrs;
@@ -2984,9 +3274,11 @@ impl Vfs {
     }
 
     /// Changes a named stream of a file. Returns the stream's new size.
+    #[allow(clippy::too_many_arguments)]
     fn edit_stream(
         &self,
         st: &mut OverlayState,
+        world: &str,
         actor: &Actor,
         at: EditAt<'_>,
         name: &str,
@@ -2996,7 +3288,14 @@ impl Vfs {
         let key = self.rules().fold(name);
         let (cur, list, owned, charged, prev_who) = {
             let node = self.edit_view(st, at)?;
-            if node.file_type() != FileType::File {
+            // Files and directories have streams; the virtual root above the drives and
+            // symbolic links do not.
+            let holds = match node.file_type() {
+                FileType::File => true,
+                FileType::Dir => !matches!(at, EditAt::Path(r) if r.keys.is_empty()),
+                FileType::Symlink => false,
+            };
+            if !holds {
                 return Err(VfsError::InvalidName);
             }
             let src = node.streams(&self.base);
@@ -3015,9 +3314,16 @@ impl Vfs {
             return Err(self.config.quota.files_error.into());
         }
         let cur_len = cur.unwrap_or(0);
+        // As for the main content: neither changes whose content it is.
+        if cur.is_some() && edit.changes_nothing() {
+            return Ok(cur_len);
+        }
+        let same = owned && matches!(edit, ContentEdit::SetLen(n) if cur == Some(n));
         let new_len = edit.new_len(cur_len)?;
+        // As for the main content: truncating a stream that exists is never refused.
+        let frees = owned && cur.is_some() && edit.only_removes(cur_len);
         let (own, proj) = Self::stream_projection(&list, owned, cur, Some(new_len));
-        self.check_streams(
+        let checked = self.check_streams(
             st,
             actor,
             at,
@@ -3026,21 +3332,38 @@ impl Vfs {
             own,
             proj,
             Some(new_len),
-        )?;
+        );
+        if !frees {
+            checked?;
+        }
         let new_len_usize = to_usize(new_len)?;
         let now = self.now();
-        let modify_attrs = self.config.new_entries.modify_attributes.0;
-        let base = &self.base;
-        let who = self.actor_key(actor);
-        st.edit_file(base, at.target(), who.as_deref(), |f, meta| {
-            let m = f.own_streams(base);
+        // The archive bit marks changed files, not directories.
+        let modify_attrs = match self.edit_view(st, at)?.file_type() {
+            FileType::Dir => 0,
+            _ => self.config.new_entries.modify_attributes.0,
+        };
+        let who = if checked.is_ok() {
+            self.actor_key(actor)
+        } else {
+            prev_who
+        };
+        if !same {
+            self.report_displaced(st, world, actor, at, Some(&key));
+        }
+        let writer = writer_of(actor);
+        st.edit_streams(&self.base, at.target(), who.as_deref(), |m, meta| {
             let s = m.entry(key).or_insert_with(|| overlay::OvStream {
                 name: name.to_owned(),
                 data: Vec::new(),
                 upload_pending: true,
+                authors: Authors::default(),
             });
             edit.apply(&mut s.data, cur_len, new_len_usize)?;
-            s.upload_pending = true;
+            if !same {
+                s.upload_pending = true;
+                s.authors.changed_by(writer);
+            }
             meta.mtime = now;
             meta.ctime = now;
             meta.attributes.0 |= modify_attrs;
@@ -3074,15 +3397,27 @@ impl Vfs {
         if cur.is_none() {
             return Err(VfsError::NotFound);
         }
+        // A deletion is refused by no quota. The rest of the file is charged to the caller
+        // if their share can take it, and stays charged where it was otherwise.
         let (own, proj) = Self::stream_projection(&list, owned, cur, None);
-        self.check_streams(st, actor, at, charged, prev_who.as_deref(), own, proj, None)?;
+        let who = match self.check_streams(
+            st,
+            actor,
+            at,
+            charged,
+            prev_who.as_deref(),
+            own,
+            proj,
+            None,
+        ) {
+            Ok(()) => self.actor_key(actor),
+            Err(_) => prev_who,
+        };
         let now = self.now();
-        let base = &self.base;
-        let who = self.actor_key(actor);
-        let removed = st.edit_file(base, at.target(), who.as_deref(), |f, meta| {
+        let removed = st.edit_streams(&self.base, at.target(), who.as_deref(), |m, meta| {
             meta.mtime = now;
             meta.ctime = now;
-            Ok(f.own_streams(base).remove(&key))
+            Ok(m.remove(&key))
         })?;
         if let Some(s) = removed
             && s.upload_pending
@@ -3098,6 +3433,7 @@ impl Vfs {
                     sha: Sha256::digest(&s.data),
                     size: len64(s.data.len()),
                     created: false,
+                    by: s.authors.last,
                 }],
             );
         }
@@ -3140,6 +3476,15 @@ impl Vfs {
                 return Err(VfsError::NotFound);
             }
             let mut ups = match node_at(&self.base, st, &r.keys) {
+                Some(NRef::Ov(OvNode {
+                    kind: OvKind::Dir(d),
+                    ..
+                })) if r.stream.is_some() => {
+                    let mut v = Vec::new();
+                    let new = d.lower.is_none();
+                    stream_uploads(&d.streams, &r.keys, &r.names, None, new, &mut v);
+                    v
+                }
                 Some(NRef::Ov(n)) => pending_uploads(n, r.keys.clone(), r.names.clone()),
                 Some(NRef::Shared { id, .. }) => {
                     let mut v = inode_uploads(st, Some(id));
@@ -3174,11 +3519,26 @@ impl Vfs {
         Ok(())
     }
 
-    /// End of a session: reports pending uploads and saves the overlay.
+    /// End of a session: closes the handles the session still has open (those opened with
+    /// the same actor and session identifier; none when `actor` carries no session), reports
+    /// the uploads that session still owes and saves the overlay. In a shared world, what
+    /// others wrote stays pending: it is reported when their session ends, or with the
+    /// world (eviction, expiry), always under their own identity.
     pub async fn end_session(&self, actor: &Actor) -> Result<(), VfsError> {
         let (world, mut slot) = self.open_world(actor).await?;
         if let Some(st) = slot.state.as_mut() {
-            self.flush_all_uploads(&world, actor, st);
+            if let Some(owner) = session_of(actor) {
+                let left: Vec<u64> = st
+                    .handles
+                    .iter()
+                    .filter(|(_, h)| h.owner.as_ref() == Some(&owner))
+                    .map(|(id, _)| *id)
+                    .collect();
+                for hid in left {
+                    self.close_handle(st, &world, actor, hid)?;
+                }
+            }
+            self.flush_session_uploads(&world, actor, st);
         }
         self.after_op(&world, actor, &mut slot, true).await;
         Ok(())
@@ -3216,6 +3576,7 @@ impl Vfs {
                 kind: OvKind::Dir(OvDir {
                     entries: BTreeMap::new(),
                     lower: None,
+                    streams: None,
                 }),
                 charge: self.actor_key(actor),
             };
@@ -3255,6 +3616,12 @@ impl Vfs {
             rec.resolved = Some(r.display.clone());
             if r.found {
                 return Err(VfsError::AlreadyExists);
+            }
+            if r.trailing_sep {
+                return Err(match self.rules().flavor {
+                    Flavor::Unix => VfsError::NotFound,
+                    Flavor::Windows => VfsError::InvalidName,
+                });
             }
             self.check_parent_write(actor, &r)?;
             self.check_new_location(&r)?;
@@ -3317,7 +3684,9 @@ impl Vfs {
                 if !r.found {
                     return Err(VfsError::NotFound);
                 }
-                self.check_win_readonly(r.meta.as_ref())?;
+                if r.ftype != Some(FileType::Dir) {
+                    self.check_win_readonly(r.meta.as_ref())?;
+                }
                 return self.delete_stream(st, &world, actor, &r, name);
             }
             if !r.found {
@@ -3603,6 +3972,7 @@ impl Vfs {
             let now = self.now();
             let mut meta = st.inodes.get(&id).ok_or(VfsError::Io)?.meta.clone();
             meta.short_name = self.new_short_name(st, dst.parent_keys(), &name, None);
+            meta.security = None;
             let node = OvNode {
                 name,
                 meta,
@@ -3658,6 +4028,42 @@ impl Vfs {
     // Open handles
     // -----------------------------------------------------------------------------------------
 
+    /// Removes handle `hid`: reports what was written through it and drops a file nothing
+    /// names or holds any more.
+    fn close_handle(
+        &self,
+        st: &mut OverlayState,
+        world: &str,
+        actor: &Actor,
+        hid: u64,
+    ) -> Result<(), VfsError> {
+        let oh = st.handles.remove(&hid).ok_or(VfsError::InvalidArgument)?;
+        let HandleTarget::Shared(id) = oh.target else {
+            return Ok(());
+        };
+        if let Some(i) = st.inodes.get_mut(&id) {
+            i.open = i.open.saturating_sub(1);
+        }
+        if oh.written {
+            let mut ups = inode_uploads(st, Some(id));
+            for u in &mut ups {
+                u.names.clone_from(&oh.names);
+            }
+            clear_uploads(&self.base, st, &ups);
+            self.emit_uploads(world, actor, ups);
+        }
+        if st
+            .inodes
+            .get(&id)
+            .is_some_and(|i| i.nlink == 0 && i.open == 0)
+        {
+            let ups = inode_uploads(st, Some(id));
+            st.release_inode(id);
+            self.emit_uploads(world, actor, ups);
+        }
+        Ok(())
+    }
+
     /// Opens a file (or a named stream) and returns a handle with the file's metadata. The
     /// handle reads and writes the file it opened even after the file is renamed or its last
     /// name removed; such a file is dropped at [`Vfs::close`] of its last handle.
@@ -3699,7 +4105,11 @@ impl Vfs {
             self.writable()?;
         }
         let st = slot.state.as_mut().ok_or(VfsError::Io)?;
-        if st.handles.len() >= self.config.limits.max_open_handles {
+        if st.handles.len() >= self.config.limits.max_open_handles
+            || self.handle_share().is_some_and(|share| {
+                st.handles.values().filter(|h| h.actor == actor.id).count() >= share
+            })
+        {
             return Err(VfsError::Busy);
         }
         let exclusive = opts.create && opts.exclusive;
@@ -3771,6 +4181,8 @@ impl Vfs {
                 stream: r.stream.as_ref().map(|n| (rules.fold(n), n.clone())),
                 names: r.names.clone(),
                 written: false,
+                owner: session_of(actor),
+                actor: actor.id.clone(),
             },
         );
         let handle = FileHandle {
@@ -3888,7 +4300,7 @@ impl Vfs {
         let mut rec = self.rec(OpKind::Read, &self.handle_display(&slot, &world, h));
         rec.offset = Some(offset);
         rec.len = Some(len);
-        let res = async {
+        let located = async {
             let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             let oh = self.handle_ref(st, &world, h)?.clone();
             if !oh.read {
@@ -3911,15 +4323,10 @@ impl Vfs {
                 }
             };
             let content = match (owned, base_id) {
-                (Some(b), _) => b,
-                (None, Some(id)) => self.base_bytes(st, &world, actor, id).await?,
+                (Some(b), _) => Content::Ready(b),
+                (None, Some(id)) => self.locate_base(st, &world, actor, id).await?,
                 (None, None) => return Err(VfsError::Io),
             };
-            let total = len64(content.len());
-            let start = offset.min(total);
-            let want = len.min(len64(self.config.limits.max_read_len));
-            let end = start.saturating_add(want).min(total);
-            let out = content.slice(to_usize(start)?..to_usize(end)?);
             if let HandleTarget::Shared(id) = oh.target
                 && let Some(i) = st.inodes.get_mut(&id)
                 && self.atime_due(&i.meta)
@@ -3927,30 +4334,23 @@ impl Vfs {
                 i.meta.atime = self.now();
                 st.dirty = true;
             }
-            if let Some(id) = base_id
-                && let Ok(node) = self.base.node(id)
-                && let Some(ht) = &node.honeytoken
-            {
-                self.emit(
-                    &world,
-                    actor,
-                    VfsEventKind::HoneytokenRead {
-                        token_id: ht.id.clone(),
-                        token_kind: ht.kind.clone(),
-                        path: self.rules().display(&VPath::from_names(oh.names.clone())),
-                        offset: start,
-                        len: end.saturating_sub(start),
-                    },
-                );
-            }
-            Ok(out)
+            Ok(Located {
+                content,
+                base_id,
+                path: self.rules().display(&VPath::from_names(oh.names.clone())),
+            })
         }
         .await;
+        self.after_op(&world, actor, &mut slot, false).await;
+        drop(slot);
+        let res = match located {
+            Ok(l) => self.deliver(&world, actor, l, offset, len).await,
+            Err(e) => Err(e),
+        };
         if let Ok(b) = &res {
             rec.size = Some(len64(b.len()));
         }
         self.finish(&world, actor, rec, &res);
-        self.after_op(&world, actor, &mut slot, false).await;
         res
     }
 
@@ -4032,7 +4432,9 @@ impl Vfs {
                 self.edit_main(st, world, actor, EditAt::Inode(id), edit)
                     .await?
             }
-            Some((_, name)) => self.edit_stream(st, actor, EditAt::Inode(id), name, edit, true)?,
+            Some((_, name)) => {
+                self.edit_stream(st, world, actor, EditAt::Inode(id), name, edit, true)?
+            }
         };
         if let Some(h) = st.handles.get_mut(&hid) {
             h.written = true;
@@ -4041,38 +4443,15 @@ impl Vfs {
     }
 
     /// Closes a handle. When it wrote, the file is reported as an upload; a file whose last
-    /// name is gone is dropped with its last handle.
+    /// name is gone is dropped with its last handle. [`Vfs::end_session`] closes the handles
+    /// a session left open.
     pub async fn close(&self, actor: &Actor, h: &FileHandle) -> Result<(), VfsError> {
         let (world, mut slot) = self.open_world(actor).await?;
         let rec = self.rec(OpKind::Close, &self.handle_display(&slot, &world, h));
         let res = (|| {
             let st = slot.state.as_mut().ok_or(VfsError::Io)?;
             self.handle_ref(st, &world, h)?;
-            let oh = st.handles.remove(&h.id).ok_or(VfsError::InvalidArgument)?;
-            let HandleTarget::Shared(id) = oh.target else {
-                return Ok(());
-            };
-            if let Some(i) = st.inodes.get_mut(&id) {
-                i.open = i.open.saturating_sub(1);
-            }
-            if oh.written {
-                let mut ups = inode_uploads(st, Some(id));
-                for u in &mut ups {
-                    u.names.clone_from(&oh.names);
-                }
-                clear_uploads(&self.base, st, &ups);
-                self.emit_uploads(&world, actor, ups);
-            }
-            if st
-                .inodes
-                .get(&id)
-                .is_some_and(|i| i.nlink == 0 && i.open == 0)
-            {
-                let ups = inode_uploads(st, Some(id));
-                st.release_inode(id);
-                self.emit_uploads(&world, actor, ups);
-            }
-            Ok(())
+            self.close_handle(st, &world, actor, h.id)
         })();
         self.finish(&world, actor, rec, &res);
         self.after_op(&world, actor, &mut slot, false).await;
@@ -4278,7 +4657,38 @@ impl Vfs {
                 return Err(VfsError::NotFound);
             }
             let mut meta = r.meta.clone().ok_or(VfsError::Io)?;
+            let held = |m: &Metadata| m.security.as_ref().map_or(0, |s| len64(s.data.len()));
+            let before = held(&meta);
             f(self, actor, &mut meta)?;
+            let after = held(&meta);
+            if after > before
+                && st
+                    .security_bytes(None)
+                    .saturating_sub(before)
+                    .saturating_add(after)
+                    > self.config.limits.max_security_bytes
+            {
+                return Err(self.config.quota.bytes_error.into());
+            }
+            if op == OpKind::SetSecurity {
+                // A descriptor counts against whoever stored it last.
+                let held_already = if meta.security_by.as_deref() == Some(actor.id.as_str()) {
+                    before
+                } else {
+                    0
+                };
+                if after > held_already
+                    && self.security_share().is_some_and(|share| {
+                        st.security_bytes(Some(&actor.id))
+                            .saturating_sub(held_already)
+                            .saturating_add(after)
+                            > share
+                    })
+                {
+                    return Err(self.config.quota.bytes_error.into());
+                }
+                meta.security_by = meta.security.is_some().then(|| actor.id.clone());
+            }
             self.check_nodes(st, st.copy_up_cost(&r.keys))?;
             meta.ctime = self.now();
             self.update_meta(st, &r.keys, |m| *m = meta)?;
@@ -4288,6 +4698,25 @@ impl Vfs {
         self.after_op(&world, actor, &mut slot, false).await;
         res
     }
+}
+
+/// Content of a file as found under the world's lock.
+enum Content {
+    Ready(Bytes),
+    /// A base blob still to be fetched.
+    Blob {
+        sha: Sha256,
+        size: u64,
+    },
+}
+
+/// What a read found under the world's lock.
+struct Located {
+    content: Content,
+    /// Base file whose content this is, when unchanged (honeytoken reporting).
+    base_id: Option<NodeId>,
+    /// Display path for events.
+    path: String,
 }
 
 /// A change to a file's content.
@@ -4302,11 +4731,29 @@ enum ContentEdit<'a> {
 }
 
 impl ContentEdit<'_> {
+    /// Whether this is a write of no bytes. Wherever it points, it changes nothing: it does
+    /// not extend the content up to its offset either, as `write` of zero bytes does not.
+    fn changes_nothing(self) -> bool {
+        matches!(self, ContentEdit::WriteAt(_, data) if data.is_empty())
+    }
+
+    /// Whether the edit only takes away from content of which the overlay holds `owned`
+    /// bytes: nothing new is stored.
+    fn only_removes(self, owned: u64) -> bool {
+        match self {
+            ContentEdit::SetLen(n) => n <= owned,
+            ContentEdit::Replace(data) => data.is_empty(),
+            ContentEdit::WriteAt(..) => false,
+        }
+    }
+
     /// Length after the edit of content now `cur_len` long.
     fn new_len(self, cur_len: u64) -> Result<u64, VfsError> {
         Ok(match self {
             ContentEdit::Replace(d) => len64(d.len()),
             ContentEdit::SetLen(n) => n,
+            // A file or stream made by an empty write is empty.
+            ContentEdit::WriteAt(_, []) => cur_len,
             ContentEdit::WriteAt(off, d) => {
                 let off = off.unwrap_or(cur_len);
                 cur_len.max(
@@ -4325,6 +4772,7 @@ impl ContentEdit<'_> {
                 v.extend_from_slice(d);
             }
             ContentEdit::SetLen(_) => v.resize(new_len, 0),
+            ContentEdit::WriteAt(_, []) => {}
             ContentEdit::WriteAt(off, d) => {
                 let off = to_usize(off.unwrap_or(cur_len))?;
                 let end = off.checked_add(d.len()).ok_or(VfsError::FileTooLarge)?;

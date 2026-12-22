@@ -98,6 +98,45 @@ async fn caching_sha2_fast_auth_for_verified_honey_account() {
     }
 }
 
+/// Without TLS and without leave to ask for the public key, a client ends the login when it is
+/// asked for the password: its scramble response is recorded all the same, once.
+#[tokio::test]
+async fn caching_sha2_client_that_leaves_at_full_auth_is_captured() {
+    for asks_for_key in [false, true] {
+        let mut h = start(Opts::new(alpha()));
+        let mut raw = Raw::new(&mut h.client);
+        let g = parse_greeting(&raw.read_payload().await);
+        let auth = sha2_scramble("guess", &g.scramble);
+        raw.write(&handshake_response(&Hello {
+            caps: cap::BASE,
+            user: "admin",
+            auth: auth.clone(),
+            db: Some("shop"),
+            plugin: Some("caching_sha2_password"),
+            attrs: vec![],
+        }))
+        .await;
+        assert_eq!(raw.read_payload().await, [1, 4], "asked for the password");
+        if asks_for_key {
+            raw.write(&[2]).await;
+            assert_eq!(raw.read_payload().await.first(), Some(&1), "public key");
+        }
+        let (_, ev) = finish(h).await;
+        let creds = creds(&ev);
+        assert_eq!(creds.len(), 1, "asks_for_key {asks_for_key}");
+        assert!(!accepted(&creds[0]));
+        assert_eq!(creds[0].verified, Some(false));
+        match &creds[0].secret {
+            CapturedSecret::ChallengeResponse {
+                challenge,
+                response,
+                ..
+            } => assert_eq!((challenge, response), (&g.scramble, &auth)),
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 #[tokio::test]
 async fn caching_sha2_wrong_password_goes_full_auth_and_captures_clear_text_over_rsa() {
     let persona = alpha();

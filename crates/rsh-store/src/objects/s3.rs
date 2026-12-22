@@ -636,6 +636,18 @@ impl S3ObjectStore {
         let part = COPY_PART
             .max(size.div_ceil(u64::from(MAX_PARTS)))
             .max(MIN_PART);
+        self.copy_in_parts(from, to, size, part, expirable).await
+    }
+
+    /// The multipart copy of [`Self::copy_multipart`] in parts of `part` bytes.
+    async fn copy_in_parts(
+        &self,
+        from: &str,
+        to: &str,
+        size: u64,
+        part: u64,
+        expirable: bool,
+    ) -> StoreResult<()> {
         if part > COPY_LIMIT {
             return Err(StoreError::LimitExceeded {
                 what: "multipart copy size",
@@ -1407,6 +1419,9 @@ fn is_bucket_name(s: &str) -> bool {
         && b.last().is_some_and(u8::is_ascii_alphanumeric)
         && !s.contains("..")
 }
+
+#[cfg(test)]
+mod copy_tests;
 
 #[cfg(test)]
 mod tests {

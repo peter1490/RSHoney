@@ -94,6 +94,24 @@ pub enum AnomalyKind {
     UserChange,
 }
 
+/// What a `hostbased` request says about the machine the client claims to come from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostbasedClient {
+    /// Client host name as sent (lossy).
+    pub host_name: String,
+    /// User name on that host (lossy).
+    pub user_name: String,
+}
+
+/// What a `gssapi-with-mic` request offers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GssapiOffer {
+    /// Mechanism object identifiers, DER encoded as sent.
+    pub mechanisms: Vec<Vec<u8>>,
+    /// The first context token, when the exchange got that far.
+    pub token: Vec<u8>,
+}
+
 /// Authentication method family of an attempt.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthAttempt {
@@ -124,6 +142,14 @@ pub struct AuthAttempt {
     /// Public key: what a security key reported with its signature.
     #[serde(default)]
     pub security_key: Option<crate::userkey::SecurityKeySignature>,
+    /// Host-based: the client's claim; the host key is in `credential` and the check of its
+    /// signature in `signature`. Such an attempt is never accepted.
+    #[serde(default)]
+    pub hostbased: Option<HostbasedClient>,
+    /// GSSAPI: the mechanisms offered and the token sent. Never accepted: the engine holds
+    /// no key to verify it with.
+    #[serde(default)]
+    pub gssapi: Option<GssapiOffer>,
 }
 
 /// Direction of channel data.

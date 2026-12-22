@@ -56,6 +56,11 @@ pub struct Derived {
     /// `ParameterStatus` of each login scenario: scenario → (name, value) in order.
     pub status: BTreeMap<String, Vec<(String, String)>>,
     session: SessionBits,
+    /// The persona's engine answers role switches itself (`roles.switching`), so they are
+    /// not recorded as exchanges.
+    pub engine_roles: bool,
+    /// The persona has `cursors`: cursor statements are not recorded as exchanges.
+    pub engine_cursors: bool,
     /// Things that could not be derived.
     pub notes: Vec<String>,
 }
@@ -138,6 +143,23 @@ fn data_row(b: &[u8]) -> Option<Vec<Option<Vec<u8>>>> {
         }
     }
     Some(out)
+}
+
+/// `current_user`, `user` and `session_user` name the session's own roles.
+fn template_session_columns(r: &mut ResultSpec) {
+    let Some(columns) = &r.columns else { return };
+    for (i, c) in columns.iter().enumerate() {
+        let var = match (c.type_oid, c.name.as_str()) {
+            (19, "current_user" | "user") => "{session.current_user}",
+            (19, "session_user") => "{session.session_user}",
+            _ => continue,
+        };
+        for row in &mut r.rows {
+            if let Some(cell @ Some(_)) = row.get_mut(i) {
+                *cell = Some(ValueSpec::Form(ValueForm::Template(Template::new(var))));
+            }
+        }
+    }
 }
 
 fn tpl(s: &str) -> Template {
@@ -392,6 +414,7 @@ impl Walk<'_> {
             .map(|(_, b)| error_spec(&b));
         let s = &mut self.d.session;
         match first {
+            "declare" | "fetch" | "move" | "close" if self.d.engine_cursors => return,
             "begin" | "commit" | "rollback" | "start" | "end" | "abort" => {
                 if let Some(t) = &tag {
                     match (first, before) {
@@ -431,6 +454,9 @@ impl Walk<'_> {
                     if error.is_none() {
                         s.set_tag = tag;
                     }
+                    return;
+                }
+                if self.d.engine_roles {
                     return;
                 }
             }
@@ -691,6 +717,13 @@ impl Walk<'_> {
                         1 => p.formats.first().copied().unwrap_or(0),
                         _ => p.formats.get(i).copied().unwrap_or(0),
                     };
+                    // The engine's own cursors answer these, whatever the reference said.
+                    let skip = self.d.engine_cursors
+                        && self.stmts.get(&p.stmt).is_some_and(|s| {
+                            words(&s.query).first().is_some_and(|w| {
+                                ["declare", "fetch", "move", "close"].contains(&w.as_str())
+                            })
+                        });
                     let mut done: Option<ResultSpec> = None;
                     loop {
                         let Some((tag, b)) = msgs.get(k) else {
@@ -698,6 +731,7 @@ impl Walk<'_> {
                         };
                         k += 1;
                         match tag {
+                            b'D' if skip => {}
                             b'D' => {
                                 let Some(cells) = data_row(b) else {
                                     return self.lost("data row");
@@ -763,7 +797,7 @@ impl Walk<'_> {
                             _ => return self.lost("execute reply"),
                         }
                     }
-                    if let Some(result) = done {
+                    if let Some(result) = done.filter(|_| !skip) {
                         let (stmt_name, params) = (p.stmt.clone(), p.params.clone());
                         let Some(s) = self.stmts.get(&stmt_name) else {
                             continue;
@@ -841,7 +875,9 @@ impl Derived {
             if !groups.contains_key(&key) {
                 order.push(key.clone());
             }
-            groups.entry(key).or_default().push(o.clone());
+            let mut o = o.clone();
+            template_session_columns(&mut o.result);
+            groups.entry(key).or_default().push(o);
         }
         let mut exchanges = Vec::new();
         for key in order {

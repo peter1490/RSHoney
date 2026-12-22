@@ -1,0 +1,13 @@
+{
+  "bridge": "none",
+  "default-ulimits": { "core": { "Hard": 1, "Name": "core", "Soft": 1 } },
+  "icc": false,
+  "ip-forward": false,
+  "ip6tables": false,
+  "iptables": false,
+  "live-restore": true,
+  "log-driver": "json-file",
+  "log-opts": { "max-file": "3", "max-size": "10m" },
+  "no-new-privileges": true,
+  "userland-proxy": false
+}

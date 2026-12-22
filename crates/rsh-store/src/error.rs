@@ -97,6 +97,10 @@ impl From<StoreError> for PortError {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::Unavailable(m) | StoreError::Timeout(m) => PortError::Unavailable(m),
+            // A missing table or a revoked grant is for an operator to repair: the value is
+            // not at fault, so the caller keeps it and retries.
+            StoreError::Schema(m) => PortError::Unavailable(format!("schema: {m}")),
+            StoreError::Forbidden(m) => PortError::Unavailable(format!("forbidden: {m}")),
             StoreError::LimitExceeded { what, limit } => PortError::LimitExceeded { what, limit },
             StoreError::Integrity(m) => PortError::Integrity(m),
             StoreError::Closed => PortError::Unavailable("store closed".into()),
@@ -141,5 +145,26 @@ mod tests {
         assert_eq!(p, PortError::Integrity("bad".into()));
         let s: StoreError = PortError::Unavailable("down".into()).into();
         assert!(s.is_retryable());
+    }
+
+    /// What a port user keeps and retries, and what it gives up on.
+    #[test]
+    fn port_errors_say_whether_to_retry() {
+        for later in [
+            StoreError::Timeout("x".into()),
+            StoreError::Schema("x".into()),
+            StoreError::Forbidden("x".into()),
+            StoreError::Closed,
+        ] {
+            let p: PortError = later.into();
+            assert!(matches!(p, PortError::Unavailable(_)), "{p:?}");
+        }
+        for never in [
+            StoreError::Invalid("x".into()),
+            StoreError::Rejected("x".into()),
+        ] {
+            let p: PortError = never.into();
+            assert!(matches!(p, PortError::Invalid(_)), "{p:?}");
+        }
     }
 }

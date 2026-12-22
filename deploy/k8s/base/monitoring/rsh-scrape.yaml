@@ -1,0 +1,36 @@
+# What the cluster's Prometheus (zone z3_monitoring, not ours) scrapes of the
+# platform: list this file under `scrape_config_files`. Its service account needs
+# get, list and watch on pods of the three namespaces. Scraping is cluster-local
+# and limited to Z3 (flow monitoring-scrape): the farm, the tunnel hub, sensors
+# and twin hosts are never scraped (zones.yaml: "Z3 never scrapes Z0-Z2").
+scrape_configs:
+  - job_name: rsh-api
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: { names: [rsh-control] }
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_name]
+        regex: rsh-api;metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+  - job_name: rsh-workers
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: { names: [rsh-workers] }
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_name]
+        regex: rsh-workers;metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod
+  - job_name: rsh-intake
+    kubernetes_sd_configs:
+      - role: pod
+        namespaces: { names: [rsh-data] }
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_label_app_kubernetes_io_name, __meta_kubernetes_pod_container_port_name]
+        regex: rsh-intake;metrics
+        action: keep
+      - source_labels: [__meta_kubernetes_pod_name]
+        target_label: pod

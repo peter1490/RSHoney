@@ -5,9 +5,11 @@ apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
   - namespaces.yaml
+  - control/rsh-api-config.yaml
   - control/rsh-api.yaml
   - control/console.yaml
   - control/oauth2-proxy.yaml
+  - workers/rsh-workers-config.yaml
   - workers/rsh-workers.yaml
   - data/intake.yaml
   - data/postgres.yaml
@@ -16,3 +18,26 @@ resources:
   - secrets/secret-store.yaml
   - secrets/external-secrets.yaml
   - policy/image-signatures.yaml
+# The alert rules (deploy/tests/monitoring/ tests them) and the scrape
+# configuration, for the cluster's Prometheus, which is not ours (zones.yaml,
+# z3_monitoring): mount both ConfigMaps there, list the rule files under
+# `rule_files` and rsh-scrape.yaml under `scrape_config_files`. Fixed names, so
+# that the mounts keep working.
+configMapGenerator:
+  - name: rsh-alert-rules
+    namespace: monitoring
+    files:
+      - monitoring/rsh-alerts.rules.yaml
+      - monitoring/rsh-targets.rules.yaml
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: rsh
+  - name: rsh-scrape-config
+    namespace: monitoring
+    files:
+      - monitoring/rsh-scrape.yaml
+    options:
+      disableNameSuffixHash: true
+      labels:
+        app.kubernetes.io/part-of: rsh

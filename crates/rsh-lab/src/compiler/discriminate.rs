@@ -12,12 +12,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use rsh_profile::ByteLit;
 use rsh_profile::spec::{
     ConditionSpec, CountScopeSpec, FlowStateCondSpec, HeaderCondSpec, OccurrenceSpec,
     RequestCountSpec,
 };
+use rsh_profile::{ByteLit, FormSpec};
 
+use crate::compiler::config::FormsConfig;
+use crate::compiler::forms;
 use crate::compiler::plan::SESSION_FLOW;
 use crate::compiler::plan::{self, Feature, ProbeIr};
 use crate::compiler::request::{asks_before_body, head_view};
@@ -211,24 +213,90 @@ fn member_runs(
         .collect()
 }
 
-/// The requests route `j` must not take: every request of the other routes, and for a route
-/// that answers on the head (`before_body`), the heads of the other routes' requests too (the
-/// runtime selects on the head first).
+/// The request forms of the routes of one key: what each route answers at all, and the form of
+/// every run (aligned with [`member_runs`]).
+#[derive(Debug, Default)]
+struct Formed {
+    /// Per route; empty: any form.
+    allowed: Vec<Vec<FormSpec>>,
+    runs: Vec<Vec<Vec<Option<FormSpec>>>>,
+    heads: Vec<Vec<Vec<Option<FormSpec>>>>,
+}
+
+impl Formed {
+    /// Whether route `j` can be asked a request of form `f`.
+    fn reaches(&self, j: usize, f: Option<&FormSpec>) -> bool {
+        match (self.allowed.get(j), f) {
+            (Some(allowed), Some(f)) if !allowed.is_empty() => allowed.contains(f),
+            _ => true,
+        }
+    }
+
+    /// The runs of `of` that route `j` can be asked.
+    fn reachable<'a>(
+        &'a self,
+        j: usize,
+        runs: &'a [Vec<Vec<Feature>>],
+        forms: Option<&'a Vec<Vec<Option<FormSpec>>>>,
+    ) -> impl Iterator<Item = &'a Vec<Feature>> {
+        runs.iter().enumerate().flat_map(move |(m, member)| {
+            member.iter().enumerate().filter_map(move |(r, run)| {
+                let form = forms
+                    .and_then(|f| f.get(m))
+                    .and_then(|f| f.get(r))
+                    .and_then(Option::as_ref);
+                self.reaches(j, form).then_some(run)
+            })
+        })
+    }
+}
+
+/// The requests route `j` must not take: every request of the other routes that is of a form
+/// route `j` answers, and for a route that answers on the head (`before_body`), the heads of
+/// the other routes' requests too (the runtime selects on the head first).
 fn others_of<'a>(
     j: usize,
     among: &[usize],
     runs: &'a [Vec<Vec<Vec<Feature>>>],
     heads: &'a [Vec<Vec<Vec<Feature>>>],
     early: &[bool],
+    formed: &'a Formed,
 ) -> Vec<&'a Vec<Feature>> {
     let mut out = Vec::new();
     for &o in among.iter().filter(|&&o| o != j) {
-        out.extend(runs[o].iter().flatten());
+        out.extend(formed.reachable(j, &runs[o], formed.runs.get(o)));
         if early.get(j).copied().unwrap_or(false) && !early.get(o).copied().unwrap_or(false) {
-            out.extend(heads[o].iter().flatten());
+            out.extend(formed.reachable(j, &heads[o], formed.heads.get(o)));
         }
     }
     out
+}
+
+/// The form of every run of every member, filtered like [`member_runs`].
+fn member_forms(
+    r: &RouteOut,
+    probes: &[ProbeIr<'_>],
+    cfg: &FormsConfig,
+    head: bool,
+) -> Vec<Vec<Option<FormSpec>>> {
+    r.members
+        .iter()
+        .map(|&(pi, k)| {
+            probes.get(pi).map_or_else(Vec::new, |p| {
+                p.runs
+                    .iter()
+                    .zip(&p.exchanges)
+                    .filter_map(|(_, ex)| {
+                        let e = ex.get(k)?;
+                        if head && !asks_before_body(&e.view) {
+                            return None;
+                        }
+                        Some(forms::form_of(e, cfg))
+                    })
+                    .collect()
+            })
+        })
+        .collect()
 }
 
 /// A conjunction of separators that every run in `mine` satisfies and no run in `others` does;
@@ -318,7 +386,7 @@ fn pick(
     remaining: &[usize],
     runs: &[Vec<Vec<Vec<Feature>>>],
 ) -> Option<(usize, usize, Option<ConditionSpec>)> {
-    pick_with(remaining, runs, &[], &[])
+    pick_with(remaining, runs, &[], &[], &Formed::default())
 }
 
 /// [`pick`] with the head features of every route's requests and which routes answer on the
@@ -328,9 +396,10 @@ fn pick_with(
     runs: &[Vec<Vec<Vec<Feature>>>],
     heads: &[Vec<Vec<Vec<Feature>>>],
     early: &[bool],
+    formed: &Formed,
 ) -> Option<(usize, usize, Option<ConditionSpec>)> {
     'routes: for (pos, &j) in remaining.iter().enumerate() {
-        let others = others_of(j, remaining, runs, heads, early);
+        let others = others_of(j, remaining, runs, heads, early, formed);
         let mut alts: Vec<ConditionSpec> = Vec::new();
         for m in runs[j].iter().filter(|m| !m.is_empty()) {
             let Some(seps) = separate(m, &others) else {
@@ -451,6 +520,7 @@ pub(crate) fn discriminate(
     routes: &mut [RouteOut],
     probes: &[ProbeIr<'_>],
     cand_route: &HashMap<(usize, usize), usize>,
+    forms_cfg: &FormsConfig,
     ref_values: &[Vec<u8>],
     flow_states: &mut BTreeMap<String, Vec<String>>,
     report: &mut Vec<FlowReport>,
@@ -473,6 +543,17 @@ pub(crate) fn discriminate(
             .iter()
             .map(|&i| routes[i].spec.before_body.is_some())
             .collect();
+        let formed = Formed {
+            allowed: idxs.iter().map(|&i| routes[i].spec.forms.clone()).collect(),
+            runs: idxs
+                .iter()
+                .map(|&i| member_forms(&routes[i], probes, forms_cfg, false))
+                .collect(),
+            heads: idxs
+                .iter()
+                .map(|&i| member_forms(&routes[i], probes, forms_cfg, true))
+                .collect(),
+        };
         // Positions in `idxs`; routes with fewer runs are tried first, so the broadest route
         // tends to be left as the default.
         let mut remaining: Vec<usize> = (0..idxs.len()).collect();
@@ -487,7 +568,7 @@ pub(crate) fn discriminate(
         let mut by_position: Option<(Vec<usize>, Vec<BTreeSet<i64>>)> = None;
         loop {
             while remaining.len() > 1 {
-                match pick_with(&remaining, &runs, &heads, &early) {
+                match pick_with(&remaining, &runs, &heads, &early, &formed) {
                     Some((pos, j, cond)) => {
                         remaining.remove(pos);
                         order.push((j, cond));
@@ -515,7 +596,7 @@ pub(crate) fn discriminate(
             // again: the smallest that has a true twin (a route it cannot be told from, nor
             // that route from it), else the smallest; the twin is reported with it.
             let inseparable = |a: usize, b: usize| {
-                let others = others_of(a, &[a, b], &runs, &heads, &early);
+                let others = others_of(a, &[a, b], &runs, &heads, &early, &formed);
                 runs[a]
                     .iter()
                     .filter(|m| !m.is_empty())
@@ -554,7 +635,7 @@ pub(crate) fn discriminate(
             let victim = remaining.remove(vpos);
             // Only the members that no feature tells from what is left fail; the route's
             // other members are compiled again without them.
-            let left = others_of(victim, &remaining, &runs, &heads, &early);
+            let left = others_of(victim, &remaining, &runs, &heads, &early, &formed);
             let mut failing: Vec<usize> = runs[victim]
                 .iter()
                 .enumerate()

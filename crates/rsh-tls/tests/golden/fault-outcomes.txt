@@ -1,0 +1,95 @@
+1.2 clean	ok	ok
+1.2 heartbeat-before-ccs	alert(2,10)	ok
+1.2 heartbeat-before-finished	alert(2,10)	ok
+1.2 ccs-twice	alert(2,20)	alert(2,20)
+1.2 ccs-value-2	alert(2,10)	alert(2,10)
+1.2 finished-short	alert(2,50)	alert(2,51)
+1.2 finished-long	alert(2,50)	alert(2,51)
+1.2 plain-handshake-after-ccs	alert(2,20)	alert(2,20)
+1.2 empty-handshake-before-ccs	ok	ok
+1.2 empty-handshake-sealed	ok	ok
+1.2 empty-data-sealed	alert(2,10)	alert(2,10)
+1.2 user-canceled-before-ccs	ok	ok
+1.2 warning-before-ccs	ok	ok
+1.2 type99-before-ccs	alert(2,10)	alert(2,50)
+1.2 type99-sealed	alert(2,10)	alert(2,50)
+1.2 split-cke-warning	ok	ok
+1.2 split-cke-data	alert(2,10)	alert(2,10)
+1.2 split-cke-empty-data	alert(2,10)	alert(2,10)
+1.2 split-cke-ccs	alert(2,10)	alert(2,10)
+1.3 clean	ok	ok
+1.3 heartbeat-sealed	alert(2,10)	ok
+1.3 heartbeat-plain	alert(2,10)	alert(2,50)
+1.3 ccs-once	ok	ok
+1.3 ccs-twice	ok	alert(2,10)
+1.3 ccs-32	ok	alert(2,10)
+1.3 ccs-33	alert(2,10)	alert(2,10)
+1.3 ccs-many	alert(2,10)	alert(2,10)
+1.3 ccs-value-2	alert(2,47)	alert(2,10)
+1.3 finished-short	alert(2,50)	alert(2,51)
+1.3 finished-long	alert(2,50)	alert(2,51)
+1.3 plain-handshake-after-keys	alert(2,10)	alert(2,50)
+1.3 plain-alert-after-keys	ok	alert(2,50)
+1.3 empty-handshake-sealed	alert(2,10)	ok
+1.3 empty-data-sealed	alert(2,10)	alert(2,10)
+1.3 user-canceled-sealed	ok	closed
+1.3 user-canceled-fatal-sealed	ok	closed
+1.3 warning-sealed	closed	closed
+1.3 type99-sealed	alert(2,10)	alert(2,10)
+1.2 after heartbeat	alert(2,10)	ok
+1.3 after heartbeat	alert(2,10)	ok
+1.2 after ccs	alert(2,10)	alert(2,10)
+1.3 after ccs	alert(2,10)	alert(2,10)
+1.2 after empty-handshake	ok	ok
+1.3 after empty-handshake	alert(2,10)	ok
+1.2 after empty-data	ok	ok
+1.3 after empty-data	ok	ok
+1.2 after user-canceled	ok	ok
+1.3 after user-canceled	ok	closed
+1.2 after warning	ok	ok
+1.3 after warning	closed	closed
+1.2 after type99	alert(2,10)	alert(2,50)
+1.3 after type99	alert(2,10)	alert(2,10)
+1.2 after plain-handshake	alert(2,20)	alert(2,20)
+1.3 after plain-handshake	alert(2,10)	alert(2,50)
+first split-hello	hello(3.3,c02f) open	hello(3.3,c02f) open
+first split-hello-warning	alert(2,10)@3.1 closed	hello(3.3,c02f) open
+first split-hello-data	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first split-hello-empty-data	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first split-hello-heartbeat	alert(2,10)@3.1 closed	hello(3.3,c02f) open
+first split-hello-ccs	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first http-get	closed	closed
+first http-post	closed	closed
+first http-options	closed	closed
+first ssh-banner	closed	closed
+first type99	alert(2,10)@3.1 closed	closed
+first type99-version-2	closed	closed
+first handshake-version-2	closed	closed
+first heartbeat-first	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first ccs-first	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first data-first	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first empty-handshake-first	hello(3.3,c02f) open	hello(3.3,c02f) open
+first empty-data-first	alert(2,10)@3.1 closed	alert(2,10)@3.1 closed
+first warning-first	alert(2,10)@3.1 closed	hello(3.3,c02f) open
+first user-canceled-first	alert(2,10)@3.1 closed	hello(3.3,c02f) open
+first hello-then-heartbeat	hello(3.3,c02f) alert(2,10)@3.3 closed	hello(3.3,c02f) open
+first hello-then-empty-handshake	hello(3.3,c02f) open	hello(3.3,c02f) open
+first hello-then-type99	hello(3.3,c02f) alert(2,10)@3.3 closed	hello(3.3,c02f) alert(2,50)@3.3 closed
+first bare-ecdhe	alert(2,40)@3.3 closed	hello(3.3,c02f) open
+first bare-rsa	alert(2,40)@3.3 closed	hello(3.3,009c) open
+first empty-block-rsa	alert(2,40)@3.3 closed	hello(3.3,009c) open
+first no-sigalgs-ecdhe	alert(2,40)@3.3 closed	hello(3.3,c02f) open
+first no-sigalgs-rsa	alert(2,40)@3.3 closed	hello(3.3,009c) open
+first sslv2	alert(2,40)@3.3 closed	closed
+first sslv2-tls10	alert(2,70)@3.1 closed	closed
+first sslv2-ssl2	alert(2,70)@3.3 closed	closed
+first sslv2-unknown-cipher	alert(2,40)@3.3 closed	closed
+first sslv2-only-v2-ciphers	alert(2,40)@3.3 closed	closed
+first sslv2-no-cipher	alert(2,47)@3.3 closed	closed
+first sslv2-long-challenge	alert(2,40)@3.3 closed	closed
+first sslv2-short-challenge	alert(2,40)@3.3 closed	closed
+first sslv2-bad-lengths	alert(2,50)@3.3 closed	closed
+first sslv2-scsv	alert(2,40)@3.3 closed	closed
+first sslv2-tls13	alert(2,40)@3.3 closed	closed
+first no-ciphers	alert(2,47)@3.3 closed	alert(2,50)@3.1 closed
+first no-ciphers-ext	alert(2,47)@3.3 closed	alert(2,50)@3.1 closed

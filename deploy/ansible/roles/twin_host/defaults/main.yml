@@ -28,6 +28,9 @@ twin_host_sysctl:
   net.bridge.bridge-nf-call-iptables: 0
   net.bridge.bridge-nf-call-ip6tables: 0
   net.bridge.bridge-nf-call-arptables: 0
+  # A twin's processes dump nothing on the host: a core is attacker-written
+  # data, and can hold captured secrets. (A pipe pattern ignores ulimits.)
+  kernel.core_pattern: "|/bin/false"
 
 # Egress self-test: runs before the twin agent starts and every
 # twin_host_selftest_interval; a failure stops the agent (fail closed).

@@ -11,24 +11,28 @@
 //! `plan.delay - floor` from the moment the engine hands the request over, so the rig sees the
 //! reference's distribution again.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use rsh_base::{ConnInfo, Env, Transport};
 use rsh_http::{
-    After, Anomaly, BodyAction, BodyInfo, ConnPolicy, ExchangeInput, HttpHandler, Payload,
+    After, Anomaly, BodyAction, BodyInfo, ConnPolicy, ExchangeInput, HttpHandler, Interim, Payload,
     RequestHead, Segment, async_trait,
 };
 use rsh_profile::spec::BodyFate;
-use rsh_profile::{ConnectionDisposition, RequestContext, Runtime};
+use rsh_profile::{
+    ConnectionDisposition, HeadCheck, HeadOutcome, InterimResponse, RequestContext, Runtime,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
+use crate::capture::FreshServer;
 use crate::compiler::request::{view_of_exchange, view_of_head};
+use crate::error::LabError;
 
 /// What the replica does on a miss without a degraded answer.
 pub const MISS_AFTER: After = After::Close;
@@ -45,23 +49,63 @@ pub fn after_of(d: ConnectionDisposition) -> After {
     }
 }
 
-/// Converts a runtime plan into an engine plan (no byte added or removed).
+/// Whole milliseconds, rounded up (the engine's unit).
+fn ceil_ms(d: Duration) -> u64 {
+    u64::try_from(d.as_micros().div_ceil(1000)).unwrap_or(u64::MAX)
+}
+
+/// The engine's interim writes for the profile's interim responses, each its exact bytes after
+/// its pause.
+fn interim_writes(interim: &[InterimResponse]) -> Vec<Interim> {
+    interim
+        .iter()
+        .map(|i| Interim {
+            delay_ms: ceil_ms(i.delay),
+            payload: Payload::Raw {
+                segments: vec![Segment::new(i.message.wire_bytes())],
+            },
+        })
+        .collect()
+}
+
+/// When the first byte of an answer is due: the first interim response's pause, else the
+/// answer's delay.
+fn first_write_due(p: &rsh_profile::ResponsePlan) -> Duration {
+    p.interim.first().map_or(p.delay, |i| i.delay)
+}
+
+/// Converts a runtime plan into an engine plan (no byte added or removed). The caller has
+/// already waited [`first_write_due`]; later pauses are the engine's.
 pub fn to_http_plan(p: &rsh_profile::ResponsePlan) -> rsh_http::ResponsePlan {
-    let bytes = p.wire_bytes();
-    let after = after_of(p.connection);
+    let bytes = p
+        .message
+        .as_ref()
+        .map(|m| m.wire_bytes())
+        .unwrap_or_default();
+    let mut interim = interim_writes(&p.interim);
+    let rest = match interim.first_mut() {
+        Some(first) => {
+            first.delay_ms = 0;
+            ceil_ms(p.delay_after_interim())
+        }
+        None => 0,
+    };
     rsh_http::ResponsePlan {
         delay_ms: 0,
-        interim: Vec::new(),
-        response: if bytes.is_empty() {
+        interim,
+        response: if bytes.is_empty() && rest == 0 {
             Payload::None
         } else {
             Payload::Raw {
-                segments: vec![Segment::new(bytes)],
+                segments: vec![Segment::delayed(rest, bytes)],
             }
         },
-        after,
+        after: after_of(p.connection),
     }
 }
+
+/// Most head checks kept between a request's head and its body.
+const MAX_PENDING_HEADS: usize = 1024;
 
 /// Last stretch of a padding delay spent yielding instead of sleeping.
 pub const SPIN_MARGIN: Duration = Duration::from_millis(3);
@@ -128,7 +172,7 @@ pub const MAX_ROUTE_FLOORS: usize = 1 << 16;
 
 /// [`HttpHandler`] over a profile [`Runtime`].
 pub struct ReplicaHandler {
-    runtime: Arc<Runtime>,
+    runtime: RwLock<Arc<Runtime>>,
     misses: AtomicU64,
     answers: AtomicU64,
     calibrating: AtomicBool,
@@ -138,19 +182,51 @@ pub struct ReplicaHandler {
     route_floors: Mutex<HashMap<String, i64>>,
     /// The first answer on each connection, by client address.
     delays: Mutex<HashMap<SocketAddr, FirstAnswer>>,
+    /// Checks of request heads whose body is being read, oldest first.
+    heads: Mutex<VecDeque<((SocketAddr, u64), HeadCheck)>>,
 }
 
 impl ReplicaHandler {
     pub fn new(runtime: Arc<Runtime>) -> Self {
         Self {
-            runtime,
+            runtime: RwLock::new(runtime),
             misses: AtomicU64::new(0),
             answers: AtomicU64::new(0),
             calibrating: AtomicBool::new(false),
             floor_us: AtomicU64::new(0),
             route_floors: Mutex::new(HashMap::new()),
             delays: Mutex::new(HashMap::new()),
+            heads: Mutex::new(VecDeque::new()),
         }
+    }
+
+    fn runtime(&self) -> Arc<Runtime> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Serves from `runtime` from now on, as a server restarted: what the previous one kept
+    /// (sessions, counts, flows, token exchanges, pending heads) is gone.
+    pub fn set_runtime(&self, runtime: Arc<Runtime>) {
+        *self.runtime.write().unwrap_or_else(|e| e.into_inner()) = runtime;
+        self.heads.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    fn keep_head(&self, key: (SocketAddr, u64), check: HeadCheck) {
+        let mut heads = self.heads.lock().unwrap_or_else(|e| e.into_inner());
+        heads.retain(|(k, _)| *k != key);
+        if heads.len() >= MAX_PENDING_HEADS {
+            heads.pop_front();
+        }
+        heads.push_back((key, check));
+    }
+
+    fn take_head(&self, key: (SocketAddr, u64)) -> Option<HeadCheck> {
+        let mut heads = self.heads.lock().unwrap_or_else(|e| e.into_inner());
+        let at = heads.iter().position(|(k, _)| *k == key)?;
+        heads.remove(at).map(|(_, h)| h)
     }
 
     /// Notes the first answer on `peer`'s connection.
@@ -229,7 +305,11 @@ impl HttpHandler for ReplicaHandler {
         }
         let view = view_of_exchange(&input.exchange);
         let ctx = RequestContext { conn, actor: None };
-        let out = self.runtime.respond(&view, &ctx).await;
+        let runtime = self.runtime();
+        let out = match self.take_head((conn.peer, input.index)) {
+            Some(check) => runtime.respond_after_head(&view, &ctx, check).await,
+            None => runtime.respond(&view, &ctx).await,
+        };
         if out.is_miss() {
             self.misses.fetch_add(1, Ordering::Relaxed);
         } else {
@@ -238,8 +318,9 @@ impl HttpHandler for ReplicaHandler {
         match out.plan() {
             Some(plan) => {
                 let floor = self.floor_for(&plan.annotations.route_id);
-                self.note_delay(conn.peer, plan.delay, floor, &plan.annotations.route_id);
-                pad(start, plan.delay.saturating_sub(floor)).await;
+                let due = first_write_due(plan);
+                self.note_delay(conn.peer, due, floor, &plan.annotations.route_id);
+                pad(start, due.saturating_sub(floor)).await;
                 to_http_plan(plan)
             }
             None => rsh_http::ResponsePlan::silent(MISS_AFTER),
@@ -247,12 +328,13 @@ impl HttpHandler for ReplicaHandler {
     }
 
     /// Routes compiled with `before_body` answer on the head; the body then meets its fate.
+    /// Any other request has its `before: body` interim responses written and its body read.
     async fn before_body(
         &self,
         conn: &ConnInfo,
         head: &RequestHead,
         anomalies: &[Anomaly],
-        _info: &BodyInfo,
+        info: &BodyInfo,
     ) -> BodyAction {
         if self.calibrating.load(Ordering::Relaxed) {
             return BodyAction::read();
@@ -260,18 +342,19 @@ impl HttpHandler for ReplicaHandler {
         let start = Instant::now();
         let view = view_of_head(head, anomalies);
         let ctx = RequestContext { conn, actor: None };
-        let Some(early) = self.runtime.respond_before_body(&view, &ctx).await else {
-            return BodyAction::read();
+        let early = match self.runtime().check_head(&view, &ctx).await {
+            HeadOutcome::Answer(early) => early,
+            HeadOutcome::Continue(check) => {
+                let interim = interim_writes(check.interim());
+                self.keep_head((conn.peer, info.index), check);
+                return BodyAction::Read { interim };
+            }
         };
         self.answers.fetch_add(1, Ordering::Relaxed);
         let floor = self.floor_for(&early.plan.annotations.route_id);
-        self.note_delay(
-            conn.peer,
-            early.plan.delay,
-            floor,
-            &early.plan.annotations.route_id,
-        );
-        pad(start, early.plan.delay.saturating_sub(floor)).await;
+        let due = first_write_due(&early.plan);
+        self.note_delay(conn.peer, due, floor, &early.plan.annotations.route_id);
+        pad(start, due.saturating_sub(floor)).await;
         let plan = to_http_plan(&early.plan);
         match early.body {
             BodyFate::Drain => BodyAction::RespondThenDrain { plan },
@@ -280,6 +363,29 @@ impl HttpHandler for ReplicaHandler {
                 drain_body: false,
             },
         }
+    }
+}
+
+/// Makes the replica's runtime again for every probe that needs a fresh server.
+struct FreshReplica<F> {
+    handler: Arc<ReplicaHandler>,
+    make: F,
+}
+
+impl<F> std::fmt::Debug for FreshReplica<F> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FreshReplica")
+    }
+}
+
+impl<F> FreshServer for FreshReplica<F>
+where
+    F: Fn() -> Result<Runtime, String> + Send + Sync,
+{
+    fn reset(&self) -> Result<(), LabError> {
+        let runtime = (self.make)().map_err(|e| LabError::Invalid(format!("replica: {e}")))?;
+        self.handler.set_runtime(Arc::new(runtime));
+        Ok(())
     }
 }
 
@@ -299,6 +405,18 @@ impl Replica {
     /// (answers, misses) so far.
     pub fn counts(&self) -> (u64, u64) {
         self.handler.counts()
+    }
+
+    /// What [`crate::capture::CaptureOptions::fresh`] needs to restart this replica: `make`
+    /// returns a new runtime of the same bundle.
+    pub fn fresh_server<F>(&self, make: F) -> Arc<dyn FreshServer>
+    where
+        F: Fn() -> Result<Runtime, String> + Send + Sync + 'static,
+    {
+        Arc::new(FreshReplica {
+            handler: self.handler.clone(),
+            make,
+        })
     }
 
     /// Measures the replica's first-byte floor over `n` loopback exchanges: a fixed reply padded

@@ -62,10 +62,20 @@ enum Cmd {
     /// Compare server fingerprints (rsh-fingerprint) and cross-service consistency of
     /// candidate captures with reference captures.
     Fingerprints(FingerprintsArgs),
+    /// Observe the TLS behaviour of a server, compile it into an rsh-tls persona, serve the
+    /// persona and list where it behaves differently.
+    Tls(TlsArgs),
+    /// Observe a server's TLS behaviour and list where it differs from an observation.
+    TlsCompare(TlsCompareArgs),
+    /// Turn the requests decoys could not answer (the platform's miss export) into probes
+    /// and capture the answers of a lab reference started for them, with no network at all.
+    ImportMisses(ImportMissesArgs),
     /// Compile analyses and their captures into an rsh-profile bundle.
     Compile(CompileArgs),
     /// Compile (optional), serve the bundle in-process over TCP, replay the corpus, gate.
     Build(BuildArgs),
+    /// What the measurement recorded in a bundle amounts to, as a farm would judge it.
+    Verdict(VerdictArgs),
     /// Where a byte of a compiled response comes from.
     Explain(ExplainArgs),
     /// Recompile a bundle with new captures; report routes added, changed, generalised.
@@ -180,6 +190,10 @@ struct DiffArgs {
     corpus: Option<PathBuf>,
     #[command(flatten)]
     rig: RigArgs,
+    /// Compare response times too (the KS family). Off by default: the report then says
+    /// timing was not measured.
+    #[arg(long)]
+    timing: bool,
     /// KS significance level.
     #[arg(long, default_value_t = 0.05)]
     alpha: f64,
@@ -315,6 +329,21 @@ struct BuildArgs {
     /// Where replica captures go.
     #[arg(long, default_value = "lab/captures")]
     captures_out: PathBuf,
+    /// Run the timing part of the gate (latency distributions). Off by default: timing is
+    /// then recorded in the bundle as not measured and the release gate is not passed.
+    #[arg(long)]
+    timing: bool,
+    /// Do not write the measurement into the bundle.
+    #[arg(long)]
+    no_record: bool,
+    /// Capture directories of held-out probe sets (`held_out: true`), taken from the
+    /// reference: replayed by the gate alone, as the `generalisation` check.
+    #[arg(long = "held-out", num_args = 1..)]
+    held_out: Vec<PathBuf>,
+    /// Exit 0 when these checks passed (bytes, tools, fingerprints, detectors, consistency,
+    /// timing, generalisation) instead of requiring the whole gate. Not with --no-record.
+    #[arg(long = "require", value_delimiter = ',', conflicts_with = "no_record")]
+    require: Vec<rsh_profile::GateCheck>,
     /// KS significance level of the timing test.
     #[arg(long, default_value_t = 0.05)]
     timing_alpha: f64,
@@ -331,6 +360,98 @@ struct BuildArgs {
     /// Build report (Markdown).
     #[arg(long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct VerdictArgs {
+    /// Compiled bundle directory.
+    #[arg(long)]
+    bundle: PathBuf,
+    /// Checks required (default: every check, the release gate of docs/03 §10).
+    #[arg(long = "require", value_delimiter = ',')]
+    require: Vec<rsh_profile::GateCheck>,
+}
+
+#[derive(Args)]
+struct TlsArgs {
+    /// Address of the TLS port (`ip:port`).
+    #[arg(long)]
+    addr: std::net::SocketAddr,
+    /// Server name of the site.
+    #[arg(long)]
+    sni: String,
+    /// Name of the persona.
+    #[arg(long)]
+    name: String,
+    /// Directory for observation.json, persona.yaml, provenance.json and check.json.
+    #[arg(long)]
+    out: PathBuf,
+    /// Another name, offered with a session made for --sni.
+    #[arg(long, default_value = "unknown.invalid")]
+    other_name: String,
+    /// Longest wait (seconds) to learn whether TLS 1.3 ticket chains end (1.5 lifetimes).
+    #[arg(long, default_value_t = 0)]
+    lifetime_wait: u64,
+    /// What to ask for before the handshake: smtp, ftp, ldap or postgres.
+    #[arg(long, value_parser = parse_starttls)]
+    starttls: Option<rsh_lab::tlsref::StartTls>,
+}
+
+fn parse_starttls(s: &str) -> Result<rsh_lab::tlsref::StartTls, String> {
+    use rsh_lab::tlsref::StartTls;
+    match s {
+        "smtp" => Ok(StartTls::Smtp),
+        "ftp" => Ok(StartTls::Ftp),
+        "ldap" => Ok(StartTls::Ldap),
+        "postgres" => Ok(StartTls::Postgres),
+        _ => Err("expected smtp, ftp, ldap or postgres".into()),
+    }
+}
+
+#[derive(Args)]
+struct TlsCompareArgs {
+    /// observation.json of the reference.
+    #[arg(long)]
+    reference: PathBuf,
+    /// Address of the candidate's TLS port (`ip:port`).
+    #[arg(long)]
+    addr: std::net::SocketAddr,
+    /// Another name, as for the reference.
+    #[arg(long, default_value = "unknown.invalid")]
+    other_name: String,
+    /// Differences (JSON).
+    #[arg(long)]
+    json: Option<PathBuf>,
+    /// What the candidate needs before the handshake, when the reference's observation says
+    /// it needed something: smtp, ftp, ldap, postgres or none.
+    #[arg(long)]
+    starttls: Option<String>,
+}
+
+#[derive(Args)]
+struct ImportMissesArgs {
+    /// Export of the miss list (JSON page, array or JSON lines).
+    #[arg(long)]
+    misses: PathBuf,
+    /// Directory holding the raw requests, one file per SHA-256.
+    #[arg(long)]
+    objects: PathBuf,
+    /// Target definition of the lab reference (lab/refs/<ref>/<variant>/target.yaml). Its
+    /// compose file is what gets started; a stack that is already running is never used.
+    #[arg(long)]
+    target: PathBuf,
+    /// Output directory: corpus/, captures/ and import-report.json.
+    #[arg(long)]
+    out: PathBuf,
+    /// Most distinct requests replayed (hard limit 5000).
+    #[arg(long, default_value_t = rsh_lab::misses::DEFAULT_MAX_PROBES)]
+    max_probes: usize,
+    /// Repetitions of every probe.
+    #[arg(long, default_value_t = 3)]
+    reps: u32,
+    /// Write the probes and the report; send nothing.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -385,13 +506,17 @@ struct DriftArgs {
     /// Fresh capture directories of the reference.
     #[arg(long = "fresh", num_args = 1.., required = true)]
     fresh: Vec<PathBuf>,
+    /// Compare response times too. Off by default.
+    #[arg(long)]
+    timing: bool,
     /// KS significance level of the timing comparison.
     #[arg(long, default_value_t = 0.05)]
     timing_alpha: f64,
     /// Drift report (JSON, `rsh-lab/drift@1`).
     #[arg(long = "json")]
     json: Option<PathBuf>,
-    /// Drift report (Markdown).
+    /// Drift report: JSON (the same as `--json`) when the path ends in `.json`, Markdown
+    /// otherwise. It names the profile and both references, ready to be posted.
     #[arg(long)]
     report: Option<PathBuf>,
 }
@@ -640,6 +765,42 @@ fn read_json<T: serde::de::DeserializeOwned>(p: &Path, schema: &str) -> Result<T
     Ok(serde_json::from_value(v)?)
 }
 
+/// Evaluates the recorded measurement of a bundle for the required checks (all when none are
+/// named): 0 when they passed, 3 otherwise.
+fn bundle_verdict(bundle: &Path, require: &[rsh_profile::GateCheck], print: bool) -> Result<u8> {
+    let loaded = rsh_profile::Bundle::load_dir(bundle, &rsh_profile::LoadOptions::default())
+        .with_context(|| format!("loading {}", bundle.display()))?;
+    let policy = if require.is_empty() {
+        rsh_profile::GatePolicy::default()
+    } else {
+        rsh_profile::GatePolicy::requiring(require.iter().copied())
+    };
+    let report = loaded.gate_verdict(&policy);
+    if print {
+        for c in &report.checks {
+            println!(
+                "{}{:<13} {}{}",
+                if c.required { "* " } else { "  " },
+                c.check.to_string(),
+                c.state,
+                if c.reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {}", c.reason)
+                }
+            );
+        }
+    }
+    let status = match &report.status {
+        rsh_profile::GateStatus::Passed => "passed".to_owned(),
+        rsh_profile::GateStatus::NotMeasured => "not measured".to_owned(),
+        rsh_profile::GateStatus::Incomplete => "incomplete".to_owned(),
+        rsh_profile::GateStatus::Failed(f) => format!("failed: {}", f.join("; ")),
+    };
+    eprintln!("verdict: {status}");
+    Ok(if report.passed() { 0 } else { FAILED })
+}
+
 fn condition(kind: &str, label: Option<String>, note: Option<String>) -> Result<Condition> {
     let k: ConditionKind = serde_json::from_value(serde_json::Value::String(kind.into()))
         .with_context(|| format!("unknown condition {kind:?}"))?;
@@ -673,6 +834,121 @@ async fn run_capture(
     std::fs::create_dir_all(&rig.out).with_context(|| format!("creating {}", rig.out.display()))?;
     let dir = capture(&set, &target, &opts, Arc::new(SystemEnv::new()), &rig.out).await?;
     Ok(dir)
+}
+
+async fn import_misses(a: ImportMissesArgs) -> Result<u8> {
+    use rsh_lab::{isolation, misses};
+    let mut document = Vec::new();
+    std::fs::File::open(&a.misses)
+        .and_then(|f| {
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(f, misses::MAX_DOCUMENT_BYTES + 1),
+                &mut document,
+            )
+        })
+        .with_context(|| format!("reading {}", a.misses.display()))?;
+    let (records, unreadable) = misses::parse_misses(&document)?;
+    let (probes, mut report) = misses::select(&records, &a.objects, a.max_probes);
+    if unreadable > 0 {
+        report
+            .skipped
+            .insert("not a miss record".to_owned(), unreadable);
+    }
+    std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
+    let report_path = a.out.join("import-report.json");
+    write_json(&serde_json::json!({"import": report}), Some(&report_path))?;
+    println!(
+        "{} record(s): {} probe(s), {} duplicate(s), {} left out",
+        report.records + unreadable,
+        report.probes,
+        report.duplicates,
+        report.skipped.values().sum::<usize>(),
+    );
+    if probes.is_empty() {
+        return Ok(0);
+    }
+    let dir = misses::write_probe_set(&a.out.join("corpus"), "misses", &probes)?;
+    if a.dry_run {
+        println!("probes in {} (nothing was sent)", dir.display());
+        return Ok(0);
+    }
+    let set = rsh_lab::corpus::load_set(&dir)?;
+    let target = rsh_lab::target::load_target(&a.target)?;
+    let services = probes.iter().map(|p| p.service.clone()).collect();
+    // A reference of its own, with no network, for these requests and nothing else.
+    let docker: Arc<dyn isolation::Docker> = Arc::new(isolation::DockerCli::local()?);
+    let plan = isolation::Plan::from_lab(docker.as_ref(), &a.target, &target, &services)?;
+    let route = tokio::task::spawn_blocking(move || {
+        isolation::Route::start(docker, plan, &SystemEnv::new())
+    })
+    .await??;
+    let isolated = route.verified();
+    let mut opts = CaptureOptions::new(Condition {
+        kind: ConditionKind::State,
+        label: "misses".into(),
+        note: Some("requests decoys could not answer".into()),
+    });
+    opts.reps = a.reps;
+    opts.isolated = Some(route);
+    let captured = capture(
+        &set,
+        &target,
+        &opts,
+        Arc::new(SystemEnv::new()),
+        &a.out.join("captures"),
+    )
+    .await?;
+    write_json(
+        &serde_json::json!({
+            "import": report,
+            "verified": isolated,
+            "capture": captured,
+        }),
+        Some(&report_path),
+    )?;
+    println!("captured in {}", captured.display());
+    Ok(0)
+}
+
+async fn tls_profile(a: TlsArgs) -> Result<u8> {
+    use rsh_lab::tlsref::{ObserveOptions, compile, observe};
+    let mut opts = ObserveOptions::new(a.sni);
+    opts.other_name = a.other_name;
+    opts.lifetime_wait = std::time::Duration::from_secs(a.lifetime_wait);
+    if let Some(protocol) = a.starttls {
+        opts = opts.with_protocol(protocol);
+    }
+    let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
+    std::fs::create_dir_all(&a.out).with_context(|| format!("creating {}", a.out.display()))?;
+    let observation = observe(a.addr, &opts, env.clone()).await?;
+    write_json(&observation, Some(&a.out.join("observation.json")))?;
+    let compiled = compile::compile(&observation, &a.name)?;
+    let persona = serde_yaml_ng::to_string(&compiled.persona)?;
+    write_report(persona, Some(&a.out.join("persona.yaml")))?;
+    write_json(
+        &serde_json::json!({
+            "provenance": compiled.provenance,
+            "unknown": compiled.unknown,
+            "warnings": compiled.warnings,
+        }),
+        Some(&a.out.join("provenance.json")),
+    )?;
+    let (_, differences) = compile::check(&compiled.persona, &observation, &opts, env).await?;
+    write_json(&differences, Some(&a.out.join("check.json")))?;
+    let other: Vec<&str> = differences
+        .iter()
+        .map(|d| d.field.as_str())
+        .filter(|f| *f != "certificates")
+        .collect();
+    println!(
+        "persona {}: {} unknown(s); served back, {} field(s) differ besides the certificate{}{}",
+        a.name,
+        compiled.unknown.len(),
+        other.len(),
+        if other.is_empty() { "" } else { ": " },
+        other.join(", "),
+    );
+    Ok(if other.is_empty() { 0 } else { 3 })
 }
 
 async fn main_inner(cli: Cli) -> Result<u8> {
@@ -737,6 +1013,7 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                 time_tolerance_s: a.time_tolerance_s,
                 timing_alpha: a.alpha,
                 timing_min_samples: a.timing_min_samples,
+                timing: a.timing,
                 ..DiffOptions::default()
             };
             let d = diff(&an, &caps, &opts);
@@ -749,6 +1026,7 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                 match d.timing_passed {
                     Some(true) => "passed",
                     Some(false) => "FAILED",
+                    None if !a.timing => "not measured (use --timing)",
                     None => "not measured",
                 }
             );
@@ -907,6 +1185,9 @@ async fn main_inner(cli: Cli) -> Result<u8> {
             let mut opts = BuildOptions::new(a.corpora.clone(), a.captures_out.clone());
             opts.reps = a.reps;
             opts.diff.timing_alpha = a.timing_alpha;
+            opts.timing = a.timing;
+            opts.record = !a.no_record;
+            opts.held_out = a.held_out.clone();
             opts.class_floors = !a.global_floor;
             opts.class_floor_min_samples = a.class_floor_min_samples;
             if let Some(p) = &a.persona {
@@ -933,9 +1214,51 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                     .iter()
                     .filter(|p| p.tier == "failed")
                     .count(),
-                out.report.not_measured.join(", ")
+                out.report.not_measured.join("; ")
             );
-            Ok(if out.report.passed() { 0 } else { FAILED })
+            if out.report.signature_removed {
+                eprintln!("build: the previous signature no longer applies and was removed");
+            }
+            if !out.report.release_gate.is_empty() {
+                eprintln!(
+                    "build: release gate {}{}",
+                    out.report.release_gate,
+                    if out.report.release_reasons.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", out.report.release_reasons.join("; "))
+                    }
+                );
+            }
+            if a.require.is_empty() {
+                return Ok(if out.report.passed() { 0 } else { FAILED });
+            }
+            bundle_verdict(&a.bundle, &a.require, false)
+        }
+        Cmd::Verdict(a) => bundle_verdict(&a.bundle, &a.require, true),
+        Cmd::Tls(a) => tls_profile(a).await,
+        Cmd::ImportMisses(a) => import_misses(a).await,
+        Cmd::TlsCompare(a) => {
+            use rsh_lab::tlsref::{OBSERVATION_SCHEMA, ObserveOptions, TlsObservation};
+            let reference: TlsObservation = read_json(&a.reference, OBSERVATION_SCHEMA)?;
+            let mut opts = ObserveOptions::new(reference.sni.clone());
+            opts.other_name = a.other_name;
+            let protocol = match a.starttls.as_deref() {
+                None | Some("none") => reference.starttls,
+                Some(s) => Some(parse_starttls(s).map_err(anyhow::Error::msg)?),
+            };
+            if let Some(protocol) = protocol {
+                opts = opts.with_protocol(protocol);
+            }
+            if a.starttls.as_deref() == Some("none") {
+                opts.starttls = None;
+            }
+            let env: Arc<dyn rsh_base::Env> = Arc::new(SystemEnv::new());
+            let candidate = rsh_lab::tlsref::observe(a.addr, &opts, env).await?;
+            let differences = rsh_lab::tlsref::compare(&reference, &candidate);
+            write_json(&differences, a.json.as_deref())?;
+            println!("{} field(s) differ", differences.len());
+            Ok(if differences.is_empty() { 0 } else { 3 })
         }
         Cmd::Explain(a) => {
             let prov = rsh_lab::compiler::load_provenance(&a.bundle)?;
@@ -1030,13 +1353,17 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                     return Ok(compile_failure(&e));
                 }
             };
-            eprintln!("build: {:?}", b.report.verdict);
+            eprintln!(
+                "build: {:?}, release gate {} (`rsh-lab verdict` judges single checks)",
+                b.report.verdict, b.report.release_gate
+            );
             Ok(if b.report.passed() { 0 } else { FAILED })
         }
         Cmd::Drift(a) => {
             let sources = SourcesFile::load(&a.bundle)?.sources()?;
             let opts = DiffOptions {
                 timing_alpha: a.timing_alpha,
+                timing: a.timing,
                 ..DiffOptions::default()
             };
             let mut report = rsh_lab::compiler::drift::DriftReport::default();
@@ -1053,6 +1380,7 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                     None => groups.push((set, vec![d.clone()])),
                 }
             }
+            let mut fresh_captures = Vec::new();
             for (set, dirs) in groups {
                 let src = sources
                     .iter()
@@ -1060,11 +1388,36 @@ async fn main_inner(cli: Cli) -> Result<u8> {
                     .with_context(|| format!("the bundle was not compiled from corpus {set}"))?;
                 let fresh = Captures::load(&dirs)?;
                 report.merge(rsh_lab::compiler::drift::drift(src, &fresh, &opts));
+                fresh_captures.push(fresh);
+            }
+            let loaded =
+                rsh_profile::Bundle::load_dir(&a.bundle, &rsh_profile::LoadOptions::default())
+                    .with_context(|| format!("loading {}", a.bundle.display()))?;
+            let spec = loaded.spec();
+            report.identify(
+                rsh_lab::compiler::drift::DriftProfile {
+                    id: spec.id.clone(),
+                    vendor: spec.product.vendor.clone(),
+                    product: spec.product.name.clone(),
+                    version: spec.product.version.clone(),
+                    build: spec.product.build.clone(),
+                    content_sha256: loaded.content_sha256().to_owned(),
+                },
+                &sources.iter().map(|s| &s.captures).collect::<Vec<_>>(),
+                &fresh_captures.iter().collect::<Vec<_>>(),
+                a.timing,
+                &SystemEnv::new(),
+            );
+            let as_json = |p: &PathBuf| p.extension().is_some_and(|e| e == "json");
+            if let Some(p) = a.report.as_ref().filter(|p| as_json(p)) {
+                write_json(&report, Some(p))?;
             }
             write_json(&report, a.json.as_deref())?;
             write_report(
                 rsh_lab::compiler::drift::markdown(&report),
-                a.report.as_deref(),
+                a.report
+                    .as_deref()
+                    .filter(|_| !a.report.as_ref().is_some_and(as_json)),
             )?;
             eprintln!(
                 "drift: {} probe(s) compared, {} unchanged, {}",

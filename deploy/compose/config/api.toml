@@ -21,6 +21,38 @@ cli_client_id = "rsh-cli"
 # Ed25519 seed that signs the fleet desired state; the farm pins its key id.
 key_file = "/run/rsh/control/fleet-signing.key"
 
+[sealing]
+# Keys that seal what the API stores and must read back (honeytoken values,
+# webhook and integration secrets). Created by the `init` job; rotation:
+# deploy/runbooks/rotate-keys.md. Losing it loses those values: back it up with
+# the other control keys.
+key_file = "/run/rsh/control/sealing.key"
+
+[delivery]
+# Webhooks and notifications. Every private, loopback, link-local and other
+# special-purpose address is refused unless listed in allow_networks; add your
+# internal receivers' networks there, and your own networks that must never
+# receive anything to deny_networks. A deny wins.
+enabled = true
+allow_networks = []
+deny_networks = []
+# New unanswered request shapes within an hour that raise a miss_surge event.
+miss_surge = 20
+# Live-pin and kill-switch notifications. Unset: they notify nobody. Both or
+# neither; the secret (at least 16 bytes) signs what is sent.
+# notification_url = "https://alerts.example.net/rsh"
+# notification_secret_file = "/run/rsh/control/notification-secret"
+
+[detection]
+# Exported detection rules are written here (volume rule-export):
+#   docker compose -f deploy/compose/compose.yaml cp api:/var/lib/rsh-api/rules ./rules
+rule_export_dir = "/var/lib/rsh-api/rules"
+
+[evidence]
+# Public keys of the farm nodes' recording manifests (created by the `init`
+# job), so that custody records say who sealed them.
+recorder_keys_file = "/run/rsh/control/recorder-keys.yaml"
+
 [honeytokens]
 keyring_file = "/run/rsh/control/honeytoken-keyring.yaml"
 # UNVERIFIED — illustrative honeytoken kinds of the local demo.

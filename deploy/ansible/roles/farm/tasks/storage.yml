@@ -27,6 +27,16 @@
     - "{{ farm_spool_dir }}"
     - "{{ farm_recordings_dir }}"
 
+- name: A quota limits only what is on the volume
+  when: farm_storage_device | length > 0
+  ansible.builtin.assert:
+    that: item.path.startswith(farm_storage_mount ~ '/')
+    fail_msg: "farm_quotas: {{ item.path }} is not under {{ farm_storage_mount }}"
+    quiet: true
+  loop: "{{ farm_quotas }}"
+  loop_control:
+    label: "{{ item.name }}"
+
 - name: Declare the quota projects
   when: farm_storage_device | length > 0
   ansible.builtin.copy:

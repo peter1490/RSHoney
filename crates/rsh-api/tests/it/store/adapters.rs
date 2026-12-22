@@ -22,6 +22,7 @@ use rsh_api::list::{ListQuery, SortSpec};
 use rsh_api::modules::sessions::model::{
     MemorySessionStore, SessionRecord, SessionStore, record_from_events, session_fields,
 };
+use rsh_api::store::Repository;
 use rsh_base::{ConnInfo, Env, TestEnv};
 use rsh_core::event::{Dataset, Event, Url, UserAgent};
 use rsh_core::vocab::{AttackStage, Severity};
@@ -971,4 +972,104 @@ async fn pipeline_feeds_and_their_indicators_are_served_read_only() {
         )
         .await;
     assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+}
+
+#[tokio::test]
+async fn an_exploit_page_names_the_rules_and_campaigns_about_it() {
+    use rsh_api::modules::detection::drafts::DraftRecord;
+    use rsh_store::state::StateStoreExt;
+    use rsh_store::state::model::{Campaign, CampaignStatus};
+
+    let h = Harness::with_config(relaxed()).await;
+    let state = backend(&h).shared().state().clone();
+    let env: &dyn Env = h.env.as_ref();
+    let at = Timestamp::from_unix_millis(1_797_000_000_000).unwrap();
+    let tried = rsh_core::SessionId::generate(env);
+    let other = rsh_core::SessionId::generate(env);
+    for (i, (vuln, session)) in [("CVE-2026-0001", tried), ("CVE-2026-00012", other)]
+        .into_iter()
+        .enumerate()
+    {
+        let row = rsh_store::state::FindingRow {
+            id: rsh_core::ids::Id::generate(env),
+            record_key: format!("evt:{i}/attribute/finding/0"),
+            stage: "attribute".into(),
+            kind: "exploit_attempt".into(),
+            severity: Severity::High,
+            detected_at: at,
+            source_ip: Some("192.0.2.7".parse().unwrap()),
+            session_id: Some(session.to_string()),
+            decoy_id: None,
+            event_key: None,
+            summary: "attempt".into(),
+            detail: json!({"vuln": vuln, "session_id": session.to_string()}),
+        };
+        state.create("system:workers", &row).await.unwrap();
+    }
+    let mut campaigns = Vec::new();
+    for (name, tag) in [
+        ("about-it", "vuln:CVE-2026-0001"),
+        ("about-another", "vuln:CVE-2026-00012"),
+    ] {
+        let row = Campaign {
+            id: rsh_core::ids::Id::generate(env),
+            name: name.into(),
+            status: CampaignStatus::Active,
+            summary: None,
+            first_seen: at,
+            last_seen: at,
+            tags: vec![tag.into()],
+        };
+        state.create("system:workers", &row).await.unwrap();
+        campaigns.push(rsh_core::CampaignId::from_uuid(row.id.uuid()).unwrap());
+    }
+    let drafts = h.app.port::<dyn Repository<DraftRecord>>().unwrap();
+    for (n, (name, description, source)) in [
+        ("Traversal", Some("seen as CVE-2026-0001."), json!({})),
+        (
+            "From the session",
+            None,
+            json!({"session": tried.to_string()}),
+        ),
+        ("CVE-2026-00012 probe", None, json!({})),
+        ("Unrelated", None, json!({"cluster": [other.to_string()]})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = rsh_api::ids::RuleDraftId::generate(env);
+        let record: DraftRecord = serde_json::from_value(json!({
+            "id": id.to_string(), "name": name, "description": description, "format": "sigma",
+            "source": source, "status": "draft", "definition_revision": 1, "sid": 1000 + n,
+            "created_at": "2026-01-01T00:00:00Z", "created_by": "user:ann",
+            "updated_at": "2026-01-01T00:00:00Z", "updated_by": "user:ann"
+        }))
+        .unwrap();
+        drafts.insert(&id.to_string(), record).await.unwrap();
+    }
+
+    let vic = h.token("vic", &["viewer"]);
+    let r = h.get("/api/v1/exploits/cve-2026-0001", &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    h.contract().check("getExploit", &r);
+    let rules: Vec<&str> = r.json["rules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(rules, ["From the session", "Traversal"]);
+    assert_eq!(r.json["rules"][0]["format"], "sigma");
+    assert_eq!(r.json["rule_count"], 2);
+    assert_eq!(r.json["campaigns"], json!([campaigns[0].to_string()]));
+    // The list counts and filters on the same links.
+    let r = h.get("/api/v1/exploits?q=rules:%3E0&sort=vuln", &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let listed: Vec<&str> = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["vuln"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["CVE-2026-0001", "CVE-2026-00012"]);
 }

@@ -530,6 +530,7 @@ async fn qemu_driver_restores_from_snapshot_and_destroys() {
             },
             quotas: Default::default(),
             replenish_parallelism: 2,
+            state_file: None,
         },
         driver.clone(),
         Arc::new(TestEnv::default()),

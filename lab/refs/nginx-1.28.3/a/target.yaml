@@ -8,6 +8,8 @@ description: "nginx 1.28.3, persona northwind (www.northwind-trading.example)"
 product:
   name: nginx
   version: "1.28.3"
+  # Where the image itself says its version (checked against what runs).
+  version_env: NGINX_VERSION
   server_header: nginx/1.28.3
   image: nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
   os: "Alpine Linux 3.23.3, container"

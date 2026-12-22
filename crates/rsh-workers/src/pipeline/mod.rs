@@ -80,6 +80,11 @@ pub struct PipelineConfig {
     pub fetch_wait_ms: u64,
     /// Committed message identities remembered to recognise redeliveries.
     pub done_capacity: usize,
+    /// How long after a restart the bus may still hold messages the previous run did not
+    /// acknowledge, milliseconds: until then ticks do not treat an idle source as caught up.
+    /// At least the consumers' acknowledgement wait (the workers raise it to the longest one
+    /// of the configured topology).
+    pub redelivery_wait_ms: u64,
     /// Admission.
     pub admission: AdmissionConfig,
 }
@@ -100,6 +105,7 @@ impl Default for PipelineConfig {
             fetch_batch: 256,
             fetch_wait_ms: 200,
             done_capacity: 100_000,
+            redelivery_wait_ms: 30_000,
             admission: AdmissionConfig::default(),
         }
     }
@@ -285,6 +291,13 @@ impl PipelineBuilder {
 
         // Restore.
         let checkpoint = self.state.load_latest().await?;
+        let redelivery_until = if checkpoint.is_some() {
+            self.env
+                .monotonic()
+                .saturating_add(Duration::from_millis(cfg.redelivery_wait_ms))
+        } else {
+            Duration::ZERO
+        };
         let (mut restored, mut pstate, next_checkpoint) = match &checkpoint {
             Some(c) => {
                 let ps: PipelineState = if c.pipeline.is_empty() {
@@ -499,6 +512,10 @@ impl PipelineBuilder {
         ));
         let (control_tx, control_rx) = mpsc::channel(64);
         let draining = Arc::new(AtomicBool::new(false));
+        let source_idle = Arc::new(front::SourceIdle::new(
+            self.env.clone(),
+            Duration::from_millis(cfg.fetch_wait_ms),
+        ));
         let bytes_total = cfg.in_flight_bytes_max;
         let now = Instant::now();
         let front = Front {
@@ -518,6 +535,11 @@ impl PipelineBuilder {
             cancel: cancel.clone(),
             next_checkpoint,
             draining: draining.clone(),
+            source_idle: source_idle.clone(),
+            fetch_asked: self.env.now(),
+            bus_time: front::BusTime::default(),
+            restored_until: redelivery_until,
+            redelivery_until,
             outstanding: None,
             requested: Vec::new(),
             waiting: Vec::new(),
@@ -552,6 +574,7 @@ impl PipelineBuilder {
             tracker,
             plan: plan_names,
             draining,
+            source_idle,
             ready: Arc::new(AtomicBool::new(true)),
         })
     }
@@ -570,6 +593,8 @@ pub struct PipelineStatus {
     pub checkpoints: u64,
     /// Draining.
     pub draining: bool,
+    /// The last fetch found nothing, and was asked for recently enough to be believed.
+    pub source_idle: bool,
 }
 
 /// A running pipeline.
@@ -583,6 +608,7 @@ pub struct Pipeline {
     tracker: Arc<Mutex<tracker::AckTracker>>,
     plan: Vec<String>,
     draining: Arc<AtomicBool>,
+    source_idle: Arc<front::SourceIdle>,
     ready: Arc<AtomicBool>,
 }
 
@@ -642,11 +668,12 @@ impl Pipeline {
     /// Counters.
     pub fn status(&self) -> PipelineStatus {
         PipelineStatus {
-            received: self.metrics.received.load(Ordering::Relaxed),
+            received: self.metrics.received.load(Ordering::Acquire),
             committed: self.metrics.committed.load(Ordering::Relaxed),
             in_flight: self.tracker.lock().in_flight(),
             checkpoints: self.metrics.checkpoints.load(Ordering::Relaxed),
             draining: self.draining.load(Ordering::SeqCst),
+            source_idle: self.source_idle.holds(),
         }
     }
 

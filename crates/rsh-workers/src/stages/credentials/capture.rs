@@ -56,7 +56,10 @@ pub fn wipe_clear(c: &mut rsh_core::event::CredentialDetail) {
 /// Whether the event carries a secret in clear.
 pub fn has_clear(ev: &Event) -> bool {
     matches!(
-        ev.rshoney.credential.as_ref().and_then(|c| c.secret.as_ref()),
+        ev.rshoney
+            .credential
+            .as_ref()
+            .and_then(|c| c.secret.as_ref()),
         Some(SecretField::Clear { .. })
     )
 }

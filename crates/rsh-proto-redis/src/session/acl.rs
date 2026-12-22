@@ -12,8 +12,9 @@ use super::{
     Done, Reply, Session, Vars, arg, bulk, count, lossy, null, parse_int, raw_text, upper,
 };
 use crate::events::{AnomalyKind, EndReason};
-use crate::persona::{AclField, AclRuleKind, AclSpec};
-use crate::state::{AclLogEntry, AclUser};
+use crate::persona::{AclField, AclRuleKind, AclSpec, RedisPersona};
+use crate::resp::Value;
+use crate::state::{AclLogEntry, AclSelector, AclUser};
 
 /// SHA-256 of a password, lower-case hexadecimal (as `ACL LIST` shows it after `#`).
 fn password_hash(pass: &[u8]) -> String {
@@ -28,17 +29,167 @@ fn rule_count(u: &AclUser) -> usize {
         .saturating_add(u.keys.len())
         .saturating_add(u.channels.len())
         .saturating_add(u.commands.len())
+        .saturating_add(
+            u.selectors
+                .iter()
+                .map(|s| 1 + s.commands.len() + s.keys.len() + s.channels.len())
+                .sum(),
+        )
 }
 
-/// Adds `item` to `list` once, at the end.
+/// Joins the arguments of each selector (`(~a` `+get)` is one rule). `Err`: the argument that
+/// opened a selector which is never closed.
+fn merge_selectors(rules: &[Bytes]) -> Result<Vec<Bytes>, Bytes> {
+    let mut out = Vec::with_capacity(rules.len());
+    let mut open: Option<(Bytes, Vec<u8>)> = None;
+    for rule in rules {
+        let closes = rule.ends_with(b")");
+        match &mut open {
+            Some((_, text)) => {
+                text.push(b' ');
+                text.extend_from_slice(rule);
+                if closes && let Some((_, text)) = open.take() {
+                    out.push(Bytes::from(text));
+                }
+            }
+            None if rule.starts_with(b"(") && !closes => {
+                open = Some((rule.clone(), rule.to_vec()));
+            }
+            None => out.push(rule.clone()),
+        }
+    }
+    match open {
+        Some((start, _)) => Err(start),
+        None => Ok(out),
+    }
+}
+
+/// The selector `(…)` with the rules between its parentheses.
+fn selector(
+    rules: &[u8],
+    spec: &AclSpec,
+    p: &RedisPersona,
+    max_len: usize,
+) -> Result<AclSelector, Refused> {
+    let mut s = AclUser::new("");
+    s.commands = vec!["-@all".into()];
+    for rule in rules.split(|&b| b == b' ').filter(|r| !r.is_empty()) {
+        let text = raw_text(rule).to_ascii_lowercase();
+        let allowed = matches!(rule.first(), Some(b'~' | b'%' | b'&' | b'+' | b'-'))
+            || matches!(
+                text.as_str(),
+                "allkeys"
+                    | "resetkeys"
+                    | "allchannels"
+                    | "resetchannels"
+                    | "allcommands"
+                    | "nocommands"
+            );
+        if !allowed {
+            return Err(Refused::Syntax);
+        }
+        apply_rule(&mut s, rule, spec, p, max_len)?;
+        if rule_count(&s) > spec.max_rules {
+            break;
+        }
+    }
+    let mut out = AclSelector::default();
+    (out.commands, out.keys, out.channels) = (s.commands, s.keys, s.channels);
+    Ok(out)
+}
+
+/// Adds `item` to `list` once; one already there keeps its place.
 fn push_unique(list: &mut Vec<String>, item: String) {
-    list.retain(|x| *x != item);
-    list.push(item);
+    if !list.contains(&item) {
+        list.push(item);
+    }
 }
 
-/// Applies one `ACL SETUSER` rule. `Err`: the rule is not understood.
-fn apply_rule(u: &mut AclUser, rule: &[u8], spec: &AclSpec, max_len: usize) -> Result<(), ()> {
+/// Why a rule is refused.
+#[derive(Debug)]
+enum Refused {
+    UnknownName,
+    Syntax,
+    NoPassword,
+    BadHash,
+    PatternAfterAll,
+    KeyAfterAll,
+    Unmatched,
+}
+
+/// A `+command` or `-@category` rule names something the persona has.
+fn check_name(body: &str, spec: &AclSpec, p: &RedisPersona) -> Result<(), Refused> {
+    if let Some(category) = body.strip_prefix('@') {
+        let known = category.eq_ignore_ascii_case("all")
+            || spec
+                .categories
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(category));
+        return if known {
+            Ok(())
+        } else {
+            Err(Refused::UnknownName)
+        };
+    }
+    let (command, first) = match body.split_once('|') {
+        Some((c, f)) => (c, Some(f)),
+        None => (body, None),
+    };
+    if first.is_some_and(str::is_empty) {
+        return Err(Refused::Syntax);
+    }
+    if command.is_empty() || p.command(&command.to_ascii_uppercase()).is_none() {
+        return Err(Refused::UnknownName);
+    }
+    Ok(())
+}
+
+/// `%R~x`, `%W~x`, `%RW~x`: the pattern as the server stores it.
+fn key_pattern(text: &str) -> Result<String, Refused> {
+    let (mut read, mut write) = (false, false);
+    let mut rest = text.get(1..).unwrap_or("").chars();
+    let pattern = loop {
+        match rest.next() {
+            Some('R' | 'r') => read = true,
+            Some('W' | 'w') => write = true,
+            Some('~') => break rest.as_str(),
+            None => break "",
+            Some(_) => return Err(Refused::Syntax),
+        }
+    };
+    match (read, write) {
+        (true, true) => Ok(format!("~{pattern}")),
+        (true, false) => Ok(format!("%R~{pattern}")),
+        (false, true) => Ok(format!("%W~{pattern}")),
+        (false, false) => Err(Refused::Syntax),
+    }
+}
+
+/// Adds a key pattern; a strict persona refuses another one after all keys.
+fn add_key(u: &mut AclUser, pattern: String, strict: bool) -> Result<(), Refused> {
+    if strict && pattern != "~*" && u.keys.iter().any(|k| k == "~*") {
+        return Err(Refused::KeyAfterAll);
+    }
+    push_unique(&mut u.keys, pattern);
+    Ok(())
+}
+
+/// What a user lacks for a command line.
+pub(super) enum Denied {
+    Command,
+    Key(Bytes),
+}
+
+/// Applies one `ACL SETUSER` rule.
+fn apply_rule(
+    u: &mut AclUser,
+    rule: &[u8],
+    spec: &AclSpec,
+    p: &RedisPersona,
+    max_len: usize,
+) -> Result<(), Refused> {
     let text = bounded(raw_text(rule), max_len);
+    let strict = spec.rule_errors.is_some();
     let lower = text.to_ascii_lowercase();
     match lower.as_str() {
         "on" => u.enabled = true,
@@ -57,12 +208,14 @@ fn apply_rule(u: &mut AclUser, rule: &[u8], spec: &AclSpec, max_len: usize) -> R
         "resetchannels" => u.channels.clear(),
         "allcommands" | "+@all" => u.commands = vec!["+@all".into()],
         "nocommands" | "-@all" => u.commands = vec!["-@all".into()],
+        // A rule of nothing changes nothing.
+        "" if strict => {}
         "sanitize-payload" | "skip-sanitize-payload" => {
             u.flags
                 .retain(|f| f != "sanitize-payload" && f != "skip-sanitize-payload");
             u.flags.push(lower);
         }
-        "clearselectors" => {}
+        "clearselectors" => u.selectors.clear(),
         "reset" => {
             let name = std::mem::take(&mut u.name);
             *u = AclUser::new(&name);
@@ -72,7 +225,7 @@ fn apply_rule(u: &mut AclUser, rule: &[u8], spec: &AclSpec, max_len: usize) -> R
                 .iter()
                 .filter(|r| !r.eq_ignore_ascii_case("reset"))
             {
-                apply_rule(u, r.as_bytes(), spec, max_len)?;
+                apply_rule(u, r.as_bytes(), spec, p, max_len)?;
             }
         }
         _ => match rule.first() {
@@ -86,51 +239,89 @@ fn apply_rule(u: &mut AclUser, rule: &[u8], spec: &AclSpec, max_len: usize) -> R
             Some(b'<') => {
                 let h = password_hash(rule.get(1..).unwrap_or(&[]));
                 if !u.passwords.contains(&h) {
-                    return Err(());
+                    return Err(Refused::NoPassword);
                 }
                 u.passwords.retain(|x| *x != h);
             }
             Some(b'#') | Some(b'!') => {
-                let h = text.get(1..).unwrap_or("").to_ascii_lowercase();
-                if h.len() != 64 || !h.bytes().all(|c| c.is_ascii_hexdigit()) {
-                    return Err(());
+                let given = text.get(1..).unwrap_or("");
+                let h = given.to_ascii_lowercase();
+                if h.len() != 64
+                    || !h.bytes().all(|c| c.is_ascii_hexdigit())
+                    || (strict && given != h)
+                {
+                    return Err(Refused::BadHash);
                 }
                 if rule.first() == Some(&b'#') {
                     u.nopass = false;
                     push_unique(&mut u.passwords, h);
                 } else {
                     if !u.passwords.contains(&h) {
-                        return Err(());
+                        return Err(Refused::NoPassword);
                     }
                     u.passwords.retain(|x| *x != h);
                 }
             }
-            Some(b'~') => push_unique(&mut u.keys, text),
-            Some(b'%') if text.contains('~') => push_unique(&mut u.keys, text),
-            Some(b'&') => push_unique(&mut u.channels, text),
+            Some(b'~') => add_key(u, text, strict)?,
+            Some(b'%') if strict => add_key(u, key_pattern(&text)?, strict)?,
+            Some(b'%') if text.contains('~') => add_key(u, text, strict)?,
+            Some(b'&') => {
+                if strict && u.channels.iter().any(|c| c == "&*") && text != "&*" {
+                    return Err(Refused::PatternAfterAll);
+                }
+                push_unique(&mut u.channels, text);
+            }
             Some(b'+') | Some(b'-') if rule.len() > 1 => {
-                // A later rule for the same command replaces the earlier one.
                 let body = text.get(1..).unwrap_or("").to_owned();
+                if strict {
+                    check_name(&body, spec, p)?;
+                }
+                // A later rule for the same command replaces the earlier one.
                 u.commands.retain(|c| c.get(1..) != Some(body.as_str()));
                 u.commands.push(text);
             }
-            _ => return Err(()),
+            Some(b'(') if strict => {
+                let Some(inner) = rule.get(1..).and_then(|r| r.strip_suffix(b")")) else {
+                    return Err(Refused::Unmatched);
+                };
+                let s = selector(inner, spec, p, max_len)?;
+                u.selectors.push(s);
+            }
+            _ => return Err(Refused::Syntax),
         },
     }
     Ok(())
 }
 
 /// The rules of `u` in `ACL LIST` form.
-fn describe(u: &AclUser, order: &[AclRuleKind]) -> String {
+fn describe(u: &AclUser, spec: &AclSpec) -> String {
     let mut parts: Vec<String> = Vec::new();
-    for k in order {
+    for k in &spec.rule_order {
         match k {
             AclRuleKind::Flags => parts.extend(flags(u)),
             AclRuleKind::Passwords => parts.extend(u.passwords.iter().map(|h| format!("#{h}"))),
             AclRuleKind::Keys => parts.extend(u.keys.iter().cloned()),
-            AclRuleKind::Channels => parts.extend(u.channels.iter().cloned()),
+            AclRuleKind::Channels => {
+                if let Some(reset) = &spec.list_reset_channels
+                    && !u.channels.iter().any(|c| c == "&*")
+                {
+                    parts.push(reset.clone());
+                }
+                parts.extend(u.channels.iter().cloned());
+            }
             AclRuleKind::Commands => parts.extend(u.commands.iter().cloned()),
         }
+    }
+    for s in &u.selectors {
+        let mut inner = s.keys.clone();
+        if let Some(reset) = &spec.list_reset_channels
+            && !s.channels.iter().any(|c| c == "&*")
+        {
+            inner.push(reset.clone());
+        }
+        inner.extend(s.channels.iter().cloned());
+        inner.extend(s.commands.iter().cloned());
+        parts.push(format!("({})", inner.join(" ")));
     }
     parts.join(" ")
 }
@@ -164,7 +355,13 @@ impl Session {
         let mut u = AclUser::new(&us.name);
         for r in &us.rules {
             // Validated by nothing else: an unknown rule is skipped.
-            let _ = apply_rule(&mut u, r.as_bytes(), spec, self.p.limits.max_state_value);
+            let _ = apply_rule(
+                &mut u,
+                r.as_bytes(),
+                spec,
+                &self.p,
+                self.p.limits.max_state_value,
+            );
         }
         Some(u)
     }
@@ -181,6 +378,76 @@ impl Session {
         out.extend(created);
         out.sort_by(|a, b| a.name.as_bytes().cmp(b.name.as_bytes()));
         out
+    }
+
+    /// What `name` lacks to run `command` (lower case, `container|sub` for a subcommand) on
+    /// `keys` (with their access flags); `None`: not decided here (no ACL block, a selector
+    /// or a channel pattern could change it).
+    pub(super) fn acl_dryrun(
+        &self,
+        name: &str,
+        command: &str,
+        categories: &[String],
+        keys: &[(Bytes, Vec<String>)],
+    ) -> Option<Result<(), Denied>> {
+        let spec = self.p.acl.clone()?;
+        let u = self.acl_user(&spec, name)?;
+        let container = command.split('|').next().unwrap_or(command);
+        let mut allowed = false;
+        for rule in &u.commands {
+            let (yes, what) = match rule.strip_prefix('+') {
+                Some(what) => (true, what),
+                None => (false, rule.strip_prefix('-').unwrap_or(rule)),
+            };
+            let covers = match what.strip_prefix('@') {
+                Some("all") => true,
+                Some(category) => categories.iter().any(|c| c == category),
+                None => what == command || what == container,
+            };
+            if covers {
+                allowed = yes;
+            }
+        }
+        let denied = if !allowed {
+            Some(Denied::Command)
+        } else {
+            keys.iter()
+                .find(|(key, flags)| {
+                    let has = |f: &str| flags.iter().any(|x| x == f);
+                    let reads = has("RO") || has("RW") || has("access");
+                    let writes =
+                        has("OW") || has("RW") || has("RM") || has("update") || has("insert");
+                    !u.keys.iter().any(|pattern| {
+                        let (read, write, glob) = match pattern.split_once('~') {
+                            Some(("", g)) | Some(("%RW", g)) | Some(("%WR", g)) => (true, true, g),
+                            Some(("%R", g)) => (true, false, g),
+                            Some(("%W", g)) => (false, true, g),
+                            _ => return false,
+                        };
+                        (read || !reads)
+                            && (write || !writes)
+                            && crate::keyspace::glob_match(glob.as_bytes(), key, false)
+                    })
+                })
+                .map(|(key, _)| Denied::Key(key.clone()))
+        };
+        match denied {
+            None if command.contains("publish") || command.contains("subscribe") => {
+                u.channels.iter().any(|c| c == "&*").then_some(Ok(()))
+            }
+            None => Some(Ok(())),
+            // A selector could still allow it.
+            Some(d) => u.selectors.is_empty().then_some(Err(d)),
+        }
+    }
+
+    /// Whether the scope has the user `name`.
+    pub(super) fn acl_user_exists(&self, name: &[u8]) -> bool {
+        let name = String::from_utf8_lossy(name);
+        match self.p.acl.clone() {
+            Some(spec) => self.acl_user(&spec, &name).is_some(),
+            None => name == self.p.auth.default_user,
+        }
     }
 
     /// The user `name`, if the scope has one.
@@ -334,10 +601,8 @@ impl Session {
                     .acl_users(&spec)
                     .into_iter()
                     .map(|u| {
-                        let v: Vars = vec![
-                            ("name", u.name.clone()),
-                            ("acl_rules", describe(&u, &spec.rule_order)),
-                        ];
+                        let v: Vars =
+                            vec![("name", u.name.clone()), ("acl_rules", describe(&u, &spec))];
                         bulk(Bytes::from(self.render(&spec.list_line, &v)))
                     })
                     .collect();
@@ -367,12 +632,34 @@ impl Session {
             .iter()
             .map(|f| {
                 let value = match f {
-                    AclField::Flags => self.agg_array(strings(&flags(u))),
+                    // A set in RESP3.
+                    AclField::Flags => Reply::V(Value::Set(
+                        flags(u)
+                            .into_iter()
+                            .map(|f| Value::Bulk(Bytes::from(f)))
+                            .collect(),
+                    )),
                     AclField::Passwords => self.agg_array(strings(&u.passwords)),
                     AclField::Commands => joined(&u.commands),
                     AclField::Keys => joined(&u.keys),
                     AclField::Channels => joined(&u.channels),
-                    AclField::Selectors => self.agg_array(vec![]),
+                    AclField::Selectors => {
+                        let selectors = u
+                            .selectors
+                            .iter()
+                            .map(|s| {
+                                let pair = |field: AclField, v: &[String]| {
+                                    (bulk(Bytes::from_static(field.name().as_bytes())), joined(v))
+                                };
+                                self.agg_map(vec![
+                                    pair(AclField::Commands, &s.commands),
+                                    pair(AclField::Keys, &s.keys),
+                                    pair(AclField::Channels, &s.channels),
+                                ])
+                            })
+                            .collect();
+                        self.agg_array(selectors)
+                    }
                 };
                 (bulk(Bytes::from_static(f.name().as_bytes())), value)
             })
@@ -385,6 +672,11 @@ impl Session {
         let max_len = p.limits.max_state_value;
         let name = bounded(raw_text(arg(args, 2)), max_len);
         self.admin("ACL SETUSER", args);
+        if let Some(refusal) = &spec.bad_username
+            && arg(args, 2).iter().any(|&b| b == b' ' || b == 0)
+        {
+            return Done::reply(self.err(refusal, canon, args));
+        }
         let existing = self.acl_user(spec, &name);
         let is_new = existing.is_none();
         let mut u = match existing {
@@ -392,14 +684,38 @@ impl Session {
             None => {
                 let mut u = AclUser::new(&name);
                 for r in &spec.new_user_rules {
-                    let _ = apply_rule(&mut u, r.as_bytes(), spec, max_len);
+                    let _ = apply_rule(&mut u, r.as_bytes(), spec, &p, max_len);
                 }
                 u
             }
         };
-        for rule in args.iter().skip(3) {
-            if apply_rule(&mut u, rule, spec, max_len).is_err() {
-                return match &spec.bad_rule {
+        let given = args.get(3..).unwrap_or(&[]);
+        let rules = match &spec.rule_errors {
+            Some(e) => match merge_selectors(given) {
+                Ok(rules) => rules,
+                Err(start) => {
+                    let v: Vars = vec![("arg", raw_text(&start))];
+                    return Done::reply(self.err_with(&e.unmatched_selector, canon, args, v));
+                }
+            },
+            None => given.to_vec(),
+        };
+        for rule in &rules {
+            if let Err(why) = apply_rule(&mut u, rule, spec, &p, max_len) {
+                let by_kind = spec.rule_errors.as_ref().map(|e| match why {
+                    Refused::UnknownName => &e.unknown_command,
+                    Refused::Syntax => &e.syntax,
+                    Refused::NoPassword => &e.no_password,
+                    Refused::BadHash => &e.bad_hash,
+                    Refused::PatternAfterAll => &e.pattern_after_all,
+                    Refused::KeyAfterAll => &e.key_after_all,
+                    Refused::Unmatched => &e.unmatched_selector,
+                });
+                let fallback = spec
+                    .bad_rule
+                    .as_ref()
+                    .filter(|_| spec.rule_errors.is_none());
+                return match by_kind.or(fallback) {
                     Some(r) => {
                         let v: Vars = vec![("arg", raw_text(rule))];
                         Done::reply(self.err_with(r, canon, args, v))

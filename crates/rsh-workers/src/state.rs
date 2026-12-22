@@ -321,6 +321,8 @@ struct IncrementalState {
     garbage: BTreeSet<String>,
     /// Commits that moved the head since start.
     commits: u64,
+    /// Where the next orphan sweep lists from (`None`: the first key).
+    sweep_after: Option<String>,
 }
 
 /// Orphan sweep of the chunked backends (see the module documentation).
@@ -329,8 +331,9 @@ struct IncrementalState {
 pub struct OrphanSweep {
     /// Sweep after every `every` commits, the first commit after start included; 0: never.
     pub every: u32,
-    /// Most keys listed per sweep (orphans beyond are found by a later sweep once the
-    /// earlier ones are gone).
+    /// Most keys listed per sweep. Each sweep goes on where the last one stopped and starts
+    /// over after the last key, so every key is reached. The cursor lives in memory: a restart
+    /// begins at the first key again.
     pub max_keys: usize,
     /// Most keys deleted per sweep.
     pub max_deletes: usize,
@@ -378,21 +381,34 @@ fn sweep_due(inc: &Mutex<IncrementalState>, sweep: &OrphanSweep) -> bool {
     due
 }
 
+/// What a backend brings to a sweep of its namespace.
+struct Sweeping<'a> {
+    sweep: &'a OrphanSweep,
+    inc: &'a Mutex<IncrementalState>,
+    stats: &'a SweepStats,
+    namespace: &'a str,
+}
+
 /// Deletes the chunk keys and head parts of the namespace that `head` and `manifest` (the
 /// checkpoint just committed) do not use.
 async fn sweep_orphans(
     io: &dyn ChunkIo,
     head: &KvHead,
     manifest: &Manifest,
-    sweep: &OrphanSweep,
-    stats: &SweepStats,
-    namespace: &str,
+    on: Sweeping<'_>,
     key: impl Fn(u64, u32) -> String,
 ) {
+    let Sweeping {
+        sweep,
+        inc,
+        stats,
+        namespace,
+    } = on;
     stats.sweeps.fetch_add(1, Ordering::Relaxed);
+    let after = inc.lock().sweep_after.clone();
     let listed = tokio::time::timeout(
         Duration::from_millis(sweep.list_timeout_ms.max(1)),
-        io.list(sweep.max_keys),
+        io.list(after.as_deref(), sweep.max_keys),
     )
     .await;
     let (keys, mut truncated) = match listed {
@@ -415,19 +431,30 @@ async fn sweep_orphans(
         .collect();
     let keep_parts: BTreeSet<String> = (0..head.chunks).map(|n| key(head.id, n)).collect();
     let mut deleted = 0usize;
-    for k in keys {
-        let orphan = (incremental::is_chunk_key(&k) && !keep_chunks.contains(&k))
-            || (is_head_part_key(&k) && !keep_parts.contains(&k));
-        if !orphan {
-            continue;
+    let mut capped = false;
+    let mut examined: Option<&String> = None;
+    for k in &keys {
+        let orphan = (incremental::is_chunk_key(k) && !keep_chunks.contains(k))
+            || (is_head_part_key(k) && !keep_parts.contains(k));
+        if orphan {
+            if deleted >= sweep.max_deletes {
+                capped = true;
+                break;
+            }
+            io.delete(k).await;
+            deleted = deleted.saturating_add(1);
         }
-        if deleted >= sweep.max_deletes {
-            truncated = true;
-            break;
-        }
-        io.delete(&k).await;
-        deleted = deleted.saturating_add(1);
+        examined = Some(k);
     }
+    // The next sweep goes on from here, and from the first key once this one reached the end.
+    inc.lock().sweep_after = if capped {
+        examined.cloned().or(after)
+    } else if truncated {
+        keys.last().cloned()
+    } else {
+        None
+    };
+    truncated |= capped;
     stats.deleted.fetch_add(
         u64::try_from(deleted).unwrap_or(u64::MAX),
         Ordering::Relaxed,
@@ -583,11 +610,16 @@ impl ChunkIo for KvChunks<'_> {
     async fn delete(&self, key: &str) {
         let _ = self.kv.delete(&format!("{}.{key}", self.namespace)).await;
     }
-    async fn list(&self, limit: usize) -> Result<(Vec<String>, bool), StateError> {
+    async fn list(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), StateError> {
         let prefix = format!("{}.", self.namespace);
+        let after = after.map(|a| format!("{prefix}{a}"));
         let l = self
             .kv
-            .keys(&prefix, limit)
+            .keys_after(&prefix, after.as_deref(), limit)
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
         let keys = l
@@ -621,10 +653,14 @@ impl ChunkIo for StoreChunks<'_> {
     async fn delete(&self, key: &str) {
         let _ = self.store.delete(self.namespace, key).await;
     }
-    async fn list(&self, limit: usize) -> Result<(Vec<String>, bool), StateError> {
+    async fn list(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), StateError> {
         let mut keys = self
             .store
-            .keys(self.namespace, limit.saturating_add(1))
+            .keys_after(self.namespace, after, limit.saturating_add(1))
             .await
             .map_err(|e| StateError::Backend(e.to_string()))?;
         let truncated = keys.len() > limit;
@@ -762,9 +798,12 @@ impl StateBackend for KvStateBackend {
                 &io,
                 &head,
                 &m,
-                &self.sweep,
-                &self.sweep_stats,
-                &self.namespace,
+                Sweeping {
+                    sweep: &self.sweep,
+                    inc: &self.inc,
+                    stats: &self.sweep_stats,
+                    namespace: &self.namespace,
+                },
                 head_chunk_key,
             )
             .await;
@@ -953,9 +992,12 @@ impl StateBackend for StoreStateBackend {
                 &io,
                 &head,
                 &m,
-                &self.sweep,
-                &self.sweep_stats,
-                &self.namespace,
+                Sweeping {
+                    sweep: &self.sweep,
+                    inc: &self.inc,
+                    stats: &self.sweep_stats,
+                    namespace: &self.namespace,
+                },
                 head_chunk_key,
             )
             .await;
@@ -1166,5 +1208,176 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(b.load_latest().await, Err(StateError::Corrupt(_))));
+    }
+
+    /// A checkpoint of many different chunks.
+    fn many_chunks(id: u64) -> Checkpoint {
+        let mut c = sample();
+        c.id = id;
+        c.stages[1].data = (0..20_000u32)
+            .map(|i| u8::try_from(i.wrapping_mul(2_654_435_761) >> 24).unwrap_or(0))
+            .collect();
+        c
+    }
+
+    /// Keys a writer that died may leave behind: head parts and chunks no head names.
+    fn orphans() -> Vec<String> {
+        vec![
+            "c1.0".to_owned(),
+            "c1.1".to_owned(),
+            chunk("00", 0),
+            chunk("00", 1),
+            chunk("ff", 0),
+            chunk("ff", 1),
+        ]
+    }
+
+    /// A chunk-shaped key sorting before (`00`) or after (`ff`) real digests.
+    fn chunk(edge: &str, n: u8) -> String {
+        format!("k{}{n:02x}", edge.repeat(31))
+    }
+
+    #[tokio::test]
+    async fn the_store_orphan_sweep_reaches_every_key_and_spares_the_checkpoint() {
+        use rsh_base::{Env, TestEnv};
+        use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore};
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let store: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env));
+        let ns = "rsh-workers/checkpoint/main";
+        for k in orphans().iter().map(String::as_str).chain(["note"]) {
+            store
+                .put(ns, k, Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+        }
+        // Far fewer keys a sweep than the checkpoint has, and fewer deletes than orphans.
+        let backend = || {
+            StoreStateBackend::new(store.clone(), "main", 1024)
+                .unwrap()
+                .with_orphan_sweep(OrphanSweep {
+                    every: 1,
+                    max_keys: 4,
+                    max_deletes: 1,
+                    list_timeout_ms: 1000,
+                })
+        };
+        let b = backend();
+        b.commit(&many_chunks(2)).await.unwrap();
+        assert!(store.keys(ns, 1000).await.unwrap().len() > 20);
+        for id in 3..40 {
+            b.commit(&many_chunks(id)).await.unwrap();
+        }
+        let keys = store.keys(ns, 1000).await.unwrap();
+        for k in orphans() {
+            assert!(!keys.contains(&k), "{k} left: {keys:?}");
+        }
+        assert!(keys.iter().any(|k| k == "note"), "not a chunk: kept");
+        assert_eq!(b.load_latest().await.unwrap(), Some(many_chunks(39)));
+        assert_eq!(
+            backend().load_latest().await.unwrap(),
+            Some(many_chunks(39))
+        );
+        let stats = b.sweep_stats();
+        assert_eq!(stats.deleted.load(Ordering::Relaxed), 6);
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
+        assert!(stats.truncated.load(Ordering::Relaxed) > 0);
+    }
+
+    #[tokio::test]
+    async fn the_bus_orphan_sweep_reaches_every_key_and_spares_the_checkpoint() {
+        use rsh_base::{Env, TestEnv};
+        use rsh_bus::{KvBucketSpec, KvSource, Provisioner, Topology};
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let bus = rsh_bus::memory::MemoryBus::new(env, rsh_bus::Telemetry::default());
+        bus.provision(&Topology {
+            kv_buckets: vec![KvBucketSpec {
+                bucket: "WORKERS".into(),
+                max_age_secs: 0,
+                per_key_ttl: false,
+                max_bytes: 0,
+                max_value_bytes: 2048,
+                replicas: 1,
+                storage: Default::default(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let kv = bus.open_kv("WORKERS").await.unwrap();
+        for k in orphans().iter().map(String::as_str).chain(["note"]) {
+            kv.put(&format!("main.{k}"), Bytes::from_static(b"x"), None)
+                .await
+                .unwrap();
+        }
+        // Far fewer keys a sweep than the checkpoint has, and fewer deletes than orphans:
+        // the orphans that sort after the live chunks are reached only by going on.
+        let b = KvStateBackend::new(kv.clone(), "main", 1024)
+            .unwrap()
+            .with_orphan_sweep(OrphanSweep {
+                every: 1,
+                max_keys: 4,
+                max_deletes: 1,
+                list_timeout_ms: 1000,
+            });
+        b.commit(&many_chunks(2)).await.unwrap();
+        assert!(kv.keys("main.", 1000).await.unwrap().keys.len() > 20);
+        for id in 3..40 {
+            b.commit(&many_chunks(id)).await.unwrap();
+        }
+        let keys = kv.keys("main.", 1000).await.unwrap().keys;
+        for k in orphans() {
+            assert!(!keys.contains(&format!("main.{k}")), "{k} left: {keys:?}");
+        }
+        assert!(keys.iter().any(|k| k == "main.note"), "not a chunk: kept");
+        assert_eq!(b.load_latest().await.unwrap(), Some(many_chunks(39)));
+        let stats = b.sweep_stats();
+        assert_eq!(stats.deleted.load(Ordering::Relaxed), 6);
+        assert_eq!(stats.failed.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn the_bus_orphan_sweep_stays_in_its_namespace() {
+        use rsh_base::{Env, TestEnv};
+        use rsh_bus::{KvBucketSpec, KvSource, Provisioner, Topology};
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let bus = rsh_bus::memory::MemoryBus::new(env, rsh_bus::Telemetry::default());
+        bus.provision(&Topology {
+            kv_buckets: vec![KvBucketSpec {
+                bucket: "WORKERS".into(),
+                max_age_secs: 0,
+                per_key_ttl: false,
+                max_bytes: 0,
+                max_value_bytes: 2048,
+                replicas: 1,
+                storage: Default::default(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let kv = bus.open_kv("WORKERS").await.unwrap();
+        let other: Vec<String> = orphans().iter().map(|k| format!("main2.{k}")).collect();
+        for k in orphans()
+            .iter()
+            .map(|k| format!("main.{k}"))
+            .chain(other.clone())
+        {
+            kv.put(&k, Bytes::from_static(b"x"), None).await.unwrap();
+        }
+        let b = KvStateBackend::new(kv.clone(), "main", 1024)
+            .unwrap()
+            .with_orphan_sweep(OrphanSweep {
+                every: 1,
+                ..OrphanSweep::default()
+            });
+        b.commit(&many_chunks(2)).await.unwrap();
+        let keys = kv.keys("", 1000).await.unwrap().keys;
+        for k in orphans() {
+            assert!(!keys.contains(&format!("main.{k}")), "{k} left");
+        }
+        for k in &other {
+            assert!(keys.contains(k), "{k} of another namespace deleted");
+        }
+        assert_eq!(b.load_latest().await.unwrap(), Some(many_chunks(2)));
     }
 }

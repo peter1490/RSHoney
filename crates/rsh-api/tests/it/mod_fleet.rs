@@ -17,10 +17,13 @@ use proptest::test_runner::{Config, TestRunner};
 use rsh_api::modules::fleet::health::{
     DecoyTelemetry, FleetTelemetry, MemoryTelemetry, NodeTelemetry,
 };
-use rsh_api::modules::fleet::model::{LocalSigner, Published, Signer};
+use rsh_api::modules::fleet::model::{
+    LocalSigner, ProfileVersion, Published, ReleaseChannel, Signer,
+};
 use rsh_api::modules::fleet::templates::CampaignTemplate;
 use rsh_api::modules::profiles::model::BundleRecord;
 use rsh_api::modules::profiles::ports::{MemoryProfileRegistry, ProfileRegistry};
+use rsh_api::modules::shared::Stored;
 use rsh_api::store::Repository;
 use rsh_base::TestEnv;
 use rsh_core::fleet::signing::TrustedKeys;
@@ -931,4 +934,285 @@ fn arbitrary_inputs_never_fail_inside() {
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+#[tokio::test]
+async fn campaign_templates_are_written_by_deployers_and_audited() {
+    let fx = setup().await;
+    let h = &fx.h;
+    let dee = fx.dee.clone();
+    let ann = h.token("ann", &["analyst"]);
+    let vic = h.token("vic", &["viewer"]);
+    let base = "/api/v1/fleet/templates";
+    let one = "/api/v1/fleet/templates/new-campaign";
+    let template = json!({
+        "name": "new-campaign", "profile": "example-portal@1.0.0",
+        "surfaces": [{"port": 443, "protocol": "https"}],
+        "exposure": "external_unattributed",
+        "placements": [{"sensor_group": "eu", "count": 1}]
+    });
+    let put = |tag: &str, body: Value, who: &str| {
+        let (tag, who) = (tag.to_owned(), who.to_owned());
+        async move {
+            h.call_with(
+                Method::PUT,
+                one,
+                Some(&who),
+                Some(body),
+                &[("if-match", &tag)],
+            )
+            .await
+        }
+    };
+    let delete = |tag: &str, who: &str| {
+        let (tag, who) = (tag.to_owned(), who.to_owned());
+        async move {
+            h.call_with(Method::DELETE, one, Some(&who), None, &[("if-match", &tag)])
+                .await
+        }
+    };
+
+    // Only those who may deploy write templates.
+    for who in [&vic, &ann] {
+        let r = h.post(base, who, template.clone()).await;
+        assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+        check(h, "createCampaignTemplate", &r);
+    }
+    assert_eq!(h.get(one, &vic).await.status, StatusCode::NOT_FOUND);
+
+    // A log that cannot record the change does not let it happen.
+    h.audit.set_failing(true);
+    let r = h.post(base, &dee, template.clone()).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    h.audit.set_failing(false);
+    assert_eq!(h.get(one, &vic).await.status, StatusCode::NOT_FOUND);
+
+    // Refused as written.
+    for (field, value, needle) in [
+        ("name", json!(".."), "name"),
+        ("name", json!("a/b"), "name"),
+        ("surfaces", json!([]), "surfaces"),
+        ("placements", json!([]), "placements"),
+        (
+            "placements",
+            json!([{"sensor_group": "eu", "count": 100000}]),
+            "1000",
+        ),
+        ("addresses_per_decoy", json!(17), "addresses_per_decoy"),
+        ("duration_days", json!(0), "duration_days"),
+        ("labels", json!({"rsh.campaign": "mine"}), "labels"),
+        ("vuln_packs", json!(["nope"]), "no pack"),
+    ] {
+        let mut bad = template.clone();
+        bad[field] = value;
+        let r = h.post(base, &dee, bad).await;
+        assert_eq!(r.code(), "validation_failed", "{field}: {}", r.text());
+        assert!(r.text().contains(needle), "{needle}: {}", r.text());
+        check(h, "createCampaignTemplate", &r);
+    }
+    let mut unknown = template.clone();
+    unknown["profile"] = json!("example-portal@9.9.9");
+    let r = h.post(base, &dee, unknown).await;
+    assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    check(h, "createCampaignTemplate", &r);
+
+    // Create.
+    let r = h.post(base, &dee, template.clone()).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    check(h, "createCampaignTemplate", &r);
+    assert!(audited(h, "fleet.template.create", "user:dee"));
+    let r = h.post(base, &dee, template.clone()).await;
+    assert_eq!(r.code(), "already_exists", "{}", r.text());
+    check(h, "createCampaignTemplate", &r);
+    let got = h.get(one, &vic).await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    check(h, "getCampaignTemplate", &got);
+    let tag = got.etag();
+
+    // Writing it for the Internet exposes nothing: applying it still takes a second person.
+    let r = h
+        .post("/api/v1/personas", &dee, persona("template-1", None))
+        .await;
+    let edge = r.json["id"].as_str().unwrap().to_owned();
+    let apply = format!("{one}/apply");
+    let r = h
+        .post(
+            &apply,
+            &dee,
+            json!({"personas": [edge], "reason": "x", "activate": true}),
+        )
+        .await;
+    assert_eq!(r.code(), "approval_required", "{}", r.text());
+    let r = h
+        .post(&apply, &dee, json!({"personas": [edge], "reason": "x"}))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    assert_eq!(r.json["decoys"][0]["spec"]["exposure"], "lab");
+    assert_eq!(r.json["decoys"][0]["spec"]["lifecycle"], "draft");
+    assert_eq!(items(&r.json, "approvals_needed").len(), 1);
+
+    // Replace: permission, precondition, name, audit.
+    let mut changed = template.clone();
+    changed["description"] = json!("edge devices");
+    let r = put(&tag, changed.clone(), &ann).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = put("\"stale\"", changed.clone(), &dee).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    check(h, "replaceCampaignTemplate", &r);
+    let mut renamed = changed.clone();
+    renamed["name"] = json!("another");
+    let r = put(&tag, renamed, &dee).await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+    h.audit.set_failing(true);
+    let r = put(&tag, changed.clone(), &dee).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    h.audit.set_failing(false);
+    assert_eq!(h.get(one, &vic).await.json["description"], "");
+    let r = put(&tag, changed.clone(), &dee).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    check(h, "replaceCampaignTemplate", &r);
+    assert_eq!(r.json["description"], "edge devices");
+    assert!(audited(h, "fleet.template.replace", "user:dee"));
+    let fresh = r.etag();
+    assert_ne!(fresh, tag);
+    let r = delete(&tag, &dee).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED, "{}", r.text());
+    check(h, "deleteCampaignTemplate", &r);
+
+    // Delete.
+    let r = delete(&fresh, &ann).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    h.audit.set_failing(true);
+    let r = delete(&fresh, &dee).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    h.audit.set_failing(false);
+    assert_eq!(h.get(one, &vic).await.status, StatusCode::OK);
+    let r = delete(&fresh, &dee).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    check(h, "deleteCampaignTemplate", &r);
+    assert!(audited(h, "fleet.template.delete", "user:dee"));
+    assert_eq!(h.get(one, &vic).await.status, StatusCode::NOT_FOUND);
+}
+
+/// Templates written on one application are read, replaced and deleted on another over the same
+/// stores.
+#[allow(dead_code)]
+pub(crate) async fn templates_survive(first: &Harness, second: &Harness) {
+    let dee = first.token("dee", &["deception"]);
+    common::seed_profile_version(
+        first,
+        &dee,
+        "stored-portal@1.0.0",
+        &"7a".repeat(32),
+        "fleet",
+    )
+    .await;
+    let template = json!({
+        "name": "kept", "profile": "stored-portal@1.0.0",
+        "surfaces": [{"port": 443, "protocol": "https"}], "exposure": "internal",
+        "placements": [{"sensor_group": "eu", "count": 1}]
+    });
+    let r = first
+        .post("/api/v1/fleet/templates", &dee, template.clone())
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let created = r.etag();
+    let elsewhere = second.token("dee", &["deception"]);
+    let path = "/api/v1/fleet/templates/kept";
+    let r = second.get(path, &elsewhere).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.etag(), created);
+    let mut changed = template;
+    changed["duration_days"] = json!(14);
+    let r = second
+        .call_with(
+            Method::PUT,
+            path,
+            Some(&elsewhere),
+            Some(changed),
+            &[("if-match", &created)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let replaced = r.etag();
+    let r = first.get(path, &dee).await;
+    assert_eq!(r.json["duration_days"], 14, "{}", r.text());
+    let r = first
+        .call_with(
+            Method::DELETE,
+            path,
+            Some(&dee),
+            None,
+            &[("if-match", &replaced)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(
+        second.get(path, &elsewhere).await.status,
+        StatusCode::NOT_FOUND
+    );
+}
+
+/// A withdrawn version is deployed by nothing: a template naming it cannot be written, and
+/// one written before the withdrawal can no longer be applied.
+#[tokio::test]
+async fn a_template_naming_a_withdrawn_profile_is_refused() {
+    let fx = setup().await;
+    let h = &fx.h;
+    let dee = fx.dee.clone();
+    let base = "/api/v1/fleet/templates";
+    let template = |name: &str, profile: &str| {
+        json!({
+            "name": name, "profile": profile,
+            "surfaces": [{"port": 443, "protocol": "https"}],
+            "exposure": "lab",
+            "placements": [{"sensor_group": "eu", "count": 1}]
+        })
+    };
+    common::seed_profile_version(
+        h,
+        &dee,
+        "example-portal@1.2.0",
+        &"33".repeat(32),
+        "withdrawn",
+    )
+    .await;
+    let r = h
+        .post(base, &dee, template("late", "example-portal@1.2.0"))
+        .await;
+    assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    assert!(r.text().contains("is withdrawn"), "{}", r.text());
+    assert_eq!(
+        h.get(&format!("{base}/late"), &dee).await.status,
+        StatusCode::NOT_FOUND
+    );
+
+    common::seed_profile_version(h, &dee, "example-portal@1.3.0", &"44".repeat(32), "fleet").await;
+    let r = h
+        .post(base, &dee, template("early", "example-portal@1.3.0"))
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let versions = h
+        .app
+        .port::<dyn Repository<Stored<ProfileVersion>>>()
+        .unwrap();
+    let current = versions.get("example-portal@1.3.0").await.unwrap().unwrap();
+    let mut withdrawn = current.value.clone();
+    withdrawn.spec.channel = ReleaseChannel::Withdrawn;
+    versions
+        .update("example-portal@1.3.0", current.revision, withdrawn)
+        .await
+        .unwrap();
+    let before = items(&h.get("/api/v1/decoys", &dee).await.json, "items").len();
+    let r = h
+        .post(
+            &format!("{base}/early/apply"),
+            &dee,
+            json!({"personas": [fx.personas[0]], "reason": "x"}),
+        )
+        .await;
+    assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    assert!(r.text().contains("is withdrawn"), "{}", r.text());
+    let after = items(&h.get("/api/v1/decoys", &dee).await.json, "items").len();
+    assert_eq!(after, before);
 }

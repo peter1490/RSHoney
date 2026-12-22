@@ -7,6 +7,7 @@
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
+pub use crate::form::{BodyForm, FormSpec, HostForm};
 use crate::lit::{ByteLit, TemplateSource};
 
 /// Format identifier of `profile.yaml` this crate reads.
@@ -36,6 +37,10 @@ pub fn to_yaml<T: Serialize>(value: &T) -> Result<String, String> {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 
 fn default_true() -> bool {
@@ -86,6 +91,11 @@ pub struct ProfileSpec {
     pub miss: MissSpec,
     #[serde(default)]
     pub limits: LimitsSpec,
+    /// The product answers `HEAD` as it answers `GET`: a `HEAD` request no route answers is
+    /// answered by the route a `GET` of the same target selects, and no answer to `HEAD`
+    /// carries a body. Off by default: set it only when captures show it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub head_as_get: bool,
 }
 
 /// What product and build the profile describes.
@@ -157,26 +167,153 @@ pub struct FidelityGateSpec {
     pub fingerprints_equal: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub timing_test: bool,
-    /// Results of the last differential run.
+    /// Share of the held-out probes (never seen by the compiler) the profile must answer like
+    /// the reference. Zero: not required.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub held_out_parity: f64,
+    /// What the lab measured on exactly this content (absent: nothing was measured).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measured: Option<GateMeasurement>,
 }
 
-/// Results of a differential run.
+/// One check of the fidelity gate (docs/03 §10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateCheck {
+    /// Status line, header names, order and casing, values, body, framing, outcome, variables.
+    Bytes,
+    /// Verdicts of external tools (scanners, fingerprinters).
+    Tools,
+    /// TLS, SSH, TCP and HTTP/2 server fingerprints.
+    Fingerprints,
+    /// Honeypot detectors.
+    Detectors,
+    /// Persona facts as seen through every protocol.
+    Consistency,
+    /// Distribution of response times per route class.
+    Timing,
+    /// Byte parity over held-out probes, which the compiler never saw: what the profile does
+    /// with requests it was not made from.
+    Generalisation,
+}
+
+/// Outcome of one check of a measurement. A check that did not run is `not_measured`, never
+/// `passed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Passed,
+    Failed,
+    NotMeasured,
+    /// The check ran over only part of its probe set: not a pass, whatever that part showed.
+    Incomplete,
+}
+
+/// What the lab recorded about one check.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckRecord {
+    pub state: CheckState,
+    /// The measured value: a ratio for `bytes` and `tools`, a count for `detectors` and
+    /// `consistency`. Absent when not measured, and for `fingerprints` and `timing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<f64>,
+    /// What was compared, or why nothing was.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// A reference installation a measurement compared with.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredReference {
+    /// Lab reference identifier.
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    /// Product version the reference ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// Image of the reference, pinned by digest where the lab has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// When the reference was captured (RFC 3339).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured: Option<String>,
+}
+
+/// A probe set a measurement replayed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredCorpus {
+    pub set: String,
+    pub version: u32,
+    /// SHA-256 of the probe set.
+    pub sha256: String,
+    /// Probes of the set.
+    pub probes: u32,
+    /// Probes replayed against the decoy and compared.
+    pub replayed: u32,
+    /// Replayed probes that matched the reference.
+    pub passed: u32,
+    /// Repetitions of each probe.
+    pub repetitions: u32,
+}
+
+/// The results of a differential run over this content (`fidelity_gate.measured`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GateMeasurement {
-    pub tool_parity: f64,
-    pub byte_parity: f64,
-    pub detector_hits: u32,
-    #[serde(default)]
-    pub consistency_contradictions: u32,
-    #[serde(default)]
-    pub fingerprints_equal: bool,
-    #[serde(default)]
-    pub timing_test: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub run: Option<String>,
+    /// When it was measured (RFC 3339, UTC).
+    pub at: String,
+    /// The tool and version that measured, for example `rsh-lab 0.1.0`.
+    pub by: String,
+    /// [`crate::content_digest`] of the bundle that was measured. A measurement taken over
+    /// other content counts as none.
+    pub content_sha256: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<MeasuredReference>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub corpus: Vec<MeasuredCorpus>,
+    /// The held-out sets, which the compiler never saw (the `generalisation` check).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub held_out: Vec<MeasuredCorpus>,
+    /// One entry per check; a missing entry is `not_measured`, a second one is refused.
+    #[serde(default, deserialize_with = "one_record_per_check")]
+    pub checks: IndexMap<GateCheck, CheckRecord>,
+    /// Everything that was not measured, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_measured: Vec<String>,
+}
+
+/// Refuses a check named twice: the last record would silently replace the first.
+fn one_record_per_check<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<IndexMap<GateCheck, CheckRecord>, D::Error> {
+    struct Checks;
+    impl<'de> serde::de::Visitor<'de> for Checks {
+        type Value = IndexMap<GateCheck, CheckRecord>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of gate checks")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut out = IndexMap::new();
+            while let Some((check, record)) = map.next_entry::<GateCheck, CheckRecord>()? {
+                if out.insert(check, record).is_some() {
+                    return Err(serde::de::Error::custom(format!(
+                        "check {check} is recorded twice"
+                    )));
+                }
+            }
+            Ok(out)
+        }
+    }
+    d.deserialize_map(Checks)
 }
 
 /// A named encoder (filter). Exactly one field must be set.
@@ -1436,6 +1573,10 @@ pub struct RouteSpec {
     pub matcher: MatchSpec,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<ConditionSpec>,
+    /// The request forms this route answers: the ones it was captured with. A request of
+    /// another form is not answered by it. Empty: any form.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forms: Vec<FormSpec>,
     /// Higher first within a tier.
     #[serde(default)]
     pub priority: i32,

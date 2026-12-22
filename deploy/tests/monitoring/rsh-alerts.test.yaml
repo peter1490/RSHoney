@@ -1,0 +1,252 @@
+# promtool unit tests of deploy/k8s/base/monitoring/rsh-alerts.rules.yaml,
+# run by deploy/tests/monitoring/run.sh. Every alert has a case that fires it
+# (run.sh fails when one does not), and the healthy case fires nothing.
+rule_files:
+  - rsh-alerts.rules.yaml
+evaluation_interval: 30s
+
+tests:
+  - name: a healthy platform raises nothing
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_rsh_farm_twin_gate_open{instance="farm-1",job="rsh-farm"}', values: '1x80' }
+      - { series: 'rsh_farm_rsh_farm_node_killed{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_rsh_farm_bus_connected{instance="farm-1",job="rsh-farm"}', values: '1x80' }
+      - { series: 'rsh_farm_rsh_farm_spool_bytes{instance="farm-1",job="rsh-farm"}', values: '100x80' }
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-1",job="rsh-farm"}', values: '3x80' }
+      - { series: 'rsh_farm_desired_state_refused{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_recorder_failures{instance="farm-1",job="rsh-farm"}', values: '0x80' }
+      - { series: 'rsh_farm_tunnel_heartbeats{instance="farm-1",job="rsh-farm"}', values: '0+4x80' }
+      - { series: 'rsh_farm_tunnel_sensors_authorised{instance="farm-1",job="rsh-farm"}', values: '2x80' }
+      - { series: 'rsh_workers_bus_connected{instance="w",job="rsh-workers"}', values: '1x80' }
+      - { series: 'rsh_workers_bus_lag_seconds{instance="w",job="rsh-workers"}', values: '2x80' }
+      - { series: 'rsh_workers_sink_failing{sink="store",instance="w",job="rsh-workers"}', values: '0x80' }
+      - { series: 'rsh_workers_ready{instance="w",job="rsh-workers"}', values: '1x80' }
+      - { series: 'up{instance="w",job="rsh-workers"}', values: '1x80' }
+      - { series: 'up{instance="x",job="clickhouse"}', values: '0x80' }
+      - { series: 'node_filesystem_avail_bytes{instance="h",mountpoint="/",fstype="ext4"}', values: '50x80' }
+      - { series: 'node_filesystem_size_bytes{instance="h",mountpoint="/",fstype="ext4"}', values: '100x80' }
+      - { series: 'probe_ssl_earliest_cert_expiry{instance="https://gw"}', values: '31536000x80' }
+    promql_expr_test:
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 3m, exp_samples: [] }
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 20m, exp_samples: [] }
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 40m, exp_samples: [] }
+
+  - name: gate closed, under today's metric name and under the corrected one
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_rsh_farm_twin_gate_open{instance="farm-1",job="rsh-farm"}', values: '1 1 0x40' }
+      - { series: 'rsh_farm_twin_gate_open{instance="farm-2",job="rsh-farm"}', values: '1 1 0x40' }
+      - { series: 'rsh_farm_rsh_farm_node_killed{instance="farm-1",job="rsh-farm"}', values: '0 0 1x40' }
+      - { series: 'rsh_farm_node_killed{instance="farm-2",job="rsh-farm"}', values: '0 0 1x40' }
+      - { series: 'rsh_farm_rsh_farm_bus_connected{instance="farm-1",job="rsh-farm"}', values: '0x40' }
+      - { series: 'rsh_farm_bus_connected{instance="farm-2",job="rsh-farm"}', values: '0x40' }
+    promql_expr_test:
+      - expr: 'count by (instance) (ALERTS{alertname="RshTwinGateClosed",alertstate="firing"})'
+        eval_time: 5m
+        exp_samples:
+          - { labels: '{instance="farm-1"}', value: 1 }
+          - { labels: '{instance="farm-2"}', value: 1 }
+      - expr: 'count by (instance) (ALERTS{alertname="RshNodeKillEngaged",alertstate="firing"})'
+        eval_time: 2m
+        exp_samples:
+          - { labels: '{instance="farm-1"}', value: 1 }
+          - { labels: '{instance="farm-2"}', value: 1 }
+      - expr: 'count by (instance) (ALERTS{alertname="RshFarmBusDisconnected",alertstate="firing"})'
+        eval_time: 10m
+        exp_samples:
+          - { labels: '{instance="farm-1"}', value: 1 }
+          - { labels: '{instance="farm-2"}', value: 1 }
+
+  - name: a node that cannot pull, then has old kill switches
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-1",job="rsh-farm"}', values: '0+1x40' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertname="RshFarmKillPathDown",alertstate="firing"})'
+        eval_time: 3m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillPathDown"}', value: 1 }
+      - expr: 'count by (alertname) (ALERTS{alertname="RshFarmKillListStale",alertstate="firing"})'
+        eval_time: 10m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillListStale"}', value: 1 }
+
+  # What rsh-farm counts when its HTTPS pull gets no answer: `refused`, one every
+  # 40 s (30 s between polls and a 10 s timeout), seen by scrapes every 30 s.
+  - name: the control plane does not answer
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-1",job="rsh-farm"}', values: '0x40' }
+      - { series: 'rsh_farm_desired_state_refused{instance="farm-1",job="rsh-farm"}', values: '0 0 1 2 3 3 4 5 6 6 7 8 9 9 10 11 12 12 13 14 15 15 16 17 18 18 19 20 21 21 22 23 24' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing",alertname=~"RshFarmKill.*"})'
+        eval_time: 5m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillPathDown"}', value: 1 }
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing",alertname=~"RshFarmKill.*"})'
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillPathDown"}', value: 1 }
+          - { labels: '{alertname="RshFarmKillListStale"}', value: 1 }
+
+  # Prometheus's default scrape interval.
+  - name: the control plane does not answer, scraped every minute
+    interval: 60s
+    input_series:
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-1",job="rsh-farm"}', values: '0+2x30' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillPathDown"}', value: 1 }
+          - { labels: '{alertname="RshFarmKillListStale"}', value: 1 }
+
+  - name: the control plane comes back
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-1",job="rsh-farm"}', values: '0+1x20 20x40' }
+    promql_expr_test:
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 16m, exp_samples: [] }
+
+  # A node that exports the age of its kill list: the age decides, and failing
+  # desired-state pulls alone do not call the list stale.
+  - name: an old kill list, by its age
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_rsh_farm_kill_list_age_seconds{instance="farm-1",job="rsh-farm"}', values: '10+30x40' }
+      - { series: 'rsh_farm_rsh_farm_kill_list_age_seconds{instance="farm-2",job="rsh-farm"}', values: '10x40' }
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-2",job="rsh-farm"}', values: '0+1x40' }
+      - { series: 'rsh_farm_rsh_farm_kill_list_stops_everything{instance="farm-3",job="rsh-farm"}', values: '1x40' }
+      - { series: 'rsh_farm_kill_list_refused{instance="farm-4",job="rsh-farm"}', values: '0+1x40' }
+    promql_expr_test:
+      - { expr: 'ALERTS{alertstate="firing",alertname="RshFarmKillListStale"}', eval_time: 4m, exp_samples: [] }
+      - expr: 'sum by (alertname, instance) (ALERTS{alertstate="firing",alertname=~"RshFarm(KillListStale|StoppedByKillList)"})'
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillListStale",instance="farm-1"}', value: 1 }
+          - { labels: '{alertname="RshFarmStoppedByKillList",instance="farm-3"}', value: 1 }
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing",instance="farm-4"})'
+        eval_time: 5m
+        exp_samples:
+          - { labels: '{alertname="RshFarmKillPathDown"}', value: 1 }
+
+  - name: one failed pull is not an outage
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_desired_state_unreachable{instance="farm-1",job="rsh-farm"}', values: '0 0 0 0 1x40' }
+    promql_expr_test:
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 2m, exp_samples: [] }
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 4m, exp_samples: [] }
+      - { expr: 'count by (alertname) (ALERTS{alertstate="firing"})', eval_time: 12m, exp_samples: [] }
+
+  - name: refused documents, twins and evidence
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_desired_state_refused{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_twin_refused{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_twin_failures{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_recorder_failures{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_objects_upload_failures{instance="farm-1",job="rsh-farm"}', values: '0+1x60' }
+      - { series: 'rsh_farm_objects_spool_evicted{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_events_rejected{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 2m
+        exp_samples:
+          - { labels: '{alertname="RshDesiredStateRefused"}', value: 1 }
+          - { labels: '{alertname="RshTwinsRefused"}', value: 1 }
+          - { labels: '{alertname="RshTwinFailures"}', value: 1 }
+          - { labels: '{alertname="RshRecorderFailing"}', value: 1 }
+          - { labels: '{alertname="RshEvidenceLost"}', value: 1 }
+          - { labels: '{alertname="RshEventsLost"}', value: 1 }
+      - expr: 'count by (alertname) (ALERTS{alertname="RshEvidenceUploadFailing",alertstate="firing"})'
+        eval_time: 16m
+        exp_samples:
+          - { labels: '{alertname="RshEvidenceUploadFailing"}', value: 1 }
+
+  - name: sensors
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_tunnel_sensor_down{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_tunnel_sensors_refused{instance="farm-1",job="rsh-farm"}', values: '0 0 1x60' }
+      - { series: 'rsh_farm_tunnel_heartbeats{instance="farm-1",job="rsh-farm"}', values: '5x60' }
+      - { series: 'rsh_farm_tunnel_sensors_authorised{instance="farm-1",job="rsh-farm"}', values: '1x60' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 2m
+        exp_samples:
+          - { labels: '{alertname="RshSensorDown"}', value: 1 }
+          - { labels: '{alertname="RshSensorKeyRefused"}', value: 1 }
+      - expr: 'count by (alertname) (ALERTS{alertname="RshSensorsSilent",alertstate="firing"})'
+        eval_time: 15m
+        exp_samples:
+          - { labels: '{alertname="RshSensorsSilent"}', value: 1 }
+
+  - name: event buffers that keep growing
+    interval: 30s
+    input_series:
+      - { series: 'rsh_farm_rsh_farm_spool_bytes{instance="farm-1",job="rsh-farm"}', values: '0+1000x80' }
+      - { series: 'rsh_workers_bus_spool_bytes{instance="w",job="rsh-workers"}', values: '0+1000x80' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 30m
+        exp_samples:
+          - { labels: '{alertname="RshFarmEventBufferGrowing"}', value: 1 }
+          - { labels: '{alertname="RshBusSpoolGrowing"}', value: 1 }
+
+  - name: pipeline
+    interval: 30s
+    input_series:
+      - { series: 'rsh_workers_bus_connected{instance="w",job="rsh-workers"}', values: '0x60' }
+      - { series: 'rsh_workers_bus_lag_seconds{instance="w",job="rsh-workers"}', values: '400x60' }
+      - { series: 'rsh_workers_dead_lettered_total{instance="w",job="rsh-workers"}', values: '0 0 1x60' }
+      - { series: 'rsh_workers_sink_failing{sink="store",instance="w",job="rsh-workers"}', values: '1x60' }
+      - { series: 'rsh_workers_ready{instance="w",job="rsh-workers"}', values: '0x60' }
+      - { series: 'rsh_workers_stage_panics_total{stage="x",instance="w",job="rsh-workers"}', values: '0x30 1x30' }
+      - { series: 'rsh_api_responses_total{class="5xx",instance="a",job="rsh-api"}', values: '0+5x60' }
+      - { series: 'up{instance="a",job="rsh-api"}', values: '0x60' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 16m
+        exp_samples:
+          - { labels: '{alertname="RshBusDisconnected"}', value: 1 }
+          - { labels: '{alertname="RshPipelineLag"}', value: 1 }
+          - { labels: '{alertname="RshSinkFailing"}', value: 1 }
+          - { labels: '{alertname="RshWorkersNotReady"}', value: 1 }
+          - { labels: '{alertname="RshWorkerPanics"}', value: 1 }
+          - { labels: '{alertname="RshApiErrors"}', value: 1 }
+          - { labels: '{alertname="RshTargetDown"}', value: 1 }
+      - expr: 'count by (alertname) (ALERTS{alertname="RshDeadLetters",alertstate="firing"})'
+        eval_time: 3m
+        exp_samples:
+          - { labels: '{alertname="RshDeadLetters"}', value: 1 }
+
+  - name: a farm node the workers no longer hear from
+    interval: 1m
+    input_series:
+      - { series: 'rsh_workers_producer_events_total{producer="farm-1",instance="w",job="rsh-workers"}', values: '50x500' }
+      - { series: 'rsh_workers_producer_events_total{producer="farm-2",instance="w",job="rsh-workers"}', values: '0+1x500' }
+    promql_expr_test:
+      - expr: 'sum by (alertname, producer) (ALERTS{alertstate="firing"})'
+        eval_time: 370m
+        exp_samples:
+          - { labels: '{alertname="RshProducerSilent",producer="farm-1"}', value: 1 }
+
+  - name: disk and certificates
+    interval: 1m
+    input_series:
+      - { series: 'node_filesystem_avail_bytes{instance="h",mountpoint="/",fstype="ext4"}', values: '5x90' }
+      - { series: 'node_filesystem_size_bytes{instance="h",mountpoint="/",fstype="ext4"}', values: '100x90' }
+      - { series: 'node_filesystem_avail_bytes{instance="h",mountpoint="/run",fstype="tmpfs"}', values: '1x90' }
+      - { series: 'node_filesystem_size_bytes{instance="h",mountpoint="/run",fstype="tmpfs"}', values: '100x90' }
+      - { series: 'kubelet_volume_stats_available_bytes{persistentvolumeclaim="pg"}', values: '1x90' }
+      - { series: 'kubelet_volume_stats_capacity_bytes{persistentvolumeclaim="pg"}', values: '100x90' }
+      - { series: 'probe_ssl_earliest_cert_expiry{instance="https://gw"}', values: '259200x90' }
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 70m
+        exp_samples:
+          - { labels: '{alertname="RshDiskAlmostFull"}', value: 1 }
+          - { labels: '{alertname="RshVolumeAlmostFull"}', value: 1 }
+          - { labels: '{alertname="RshCertificateExpiring"}', value: 1 }

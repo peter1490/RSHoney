@@ -31,7 +31,7 @@ use crate::audit::{
 use crate::auth::apikey::{ApiKeyRecord, ApiKeys};
 use crate::auth::node::{NodeCredentialRecord, NodeCredentials};
 use crate::auth::oidc::OidcVerifier;
-use crate::auth::{Authenticator, Principal, unauthenticated};
+use crate::auth::{Authenticator, Principal, PrincipalKind, unauthenticated};
 use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Approvals};
 use crate::authz::grants::{Grant, RepoGrantStore};
 use crate::authz::{Access, Authorizer, Decision, Permission};
@@ -41,26 +41,117 @@ use crate::contract::{AuditPolicy, ModuleInfo, Op, OperationSpec};
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location, clip, current_request_id};
 use crate::http::{AccessInfo, RateLimiter, rate_limited};
 use crate::ids::AuditRecordId;
+use crate::inventory::{Capability, PortClass, PortEntry, PortSource, StandInPolicy, classify};
 use crate::list::export::{ListSource, respond};
 use crate::list::{ExportFormat, ListRequest};
 use crate::store::{MemoryRepository, Repository};
 
 /// Ports and services by type (`Arc<dyn Trait>` or `Arc<Concrete>`).
 #[derive(Default)]
-pub struct PortMap(HashMap<TypeId, Box<dyn Any + Send + Sync>>);
+pub struct PortMap(HashMap<TypeId, Slot>);
+
+struct Slot {
+    value: Box<dyn Any + Send + Sync>,
+    name: &'static str,
+    source: PortSource,
+    /// Set for a stand-in the policy does not let answer.
+    unconfigured: Option<Capability>,
+}
 
 impl PortMap {
-    /// Inserts (or replaces) the port `P`.
+    /// Inserts (or replaces) the port `P` with an adapter.
     pub fn insert<P: ?Sized + Send + Sync + 'static>(&mut self, port: Arc<P>) {
-        self.0.insert(TypeId::of::<P>(), Box::new(port));
+        self.insert_from(port, PortSource::Injected);
     }
 
-    /// The port `P`.
+    fn insert_from<P: ?Sized + Send + Sync + 'static>(&mut self, port: Arc<P>, source: PortSource) {
+        self.0.insert(
+            TypeId::of::<P>(),
+            Slot {
+                value: Box::new(port),
+                name: std::any::type_name::<P>(),
+                source,
+                unconfigured: None,
+            },
+        );
+    }
+
+    /// The port `P`; `None` also for a stand-in that may not answer.
     pub fn get<P: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<P>> {
         self.0
             .get(&TypeId::of::<P>())
-            .and_then(|b| b.downcast_ref::<Arc<P>>())
+            .filter(|s| s.unconfigured.is_none())
+            .and_then(|s| s.value.downcast_ref::<Arc<P>>())
             .cloned()
+    }
+
+    /// The capability `P` stands for, when nothing real is behind it.
+    fn unconfigured<P: ?Sized + 'static>(&self) -> Option<Capability> {
+        self.0.get(&TypeId::of::<P>()).and_then(|s| s.unconfigured)
+    }
+
+    /// Every port, by name.
+    fn inventory(&self) -> Vec<PortEntry> {
+        let mut out: Vec<PortEntry> = self
+            .0
+            .iter()
+            .map(|(id, s)| PortEntry {
+                port: s.name,
+                source: s.source,
+                class: match s.source {
+                    PortSource::Default => classify(*id),
+                    _ => None,
+                },
+                unconfigured: s.unconfigured,
+            })
+            .collect();
+        out.sort_by_key(|e| e.port);
+        out
+    }
+
+    /// Applies `policy` to the stand-ins.
+    fn apply(&mut self, policy: StandInPolicy) -> Result<(), String> {
+        if policy == StandInPolicy::Keep {
+            return Ok(());
+        }
+        let production = policy == StandInPolicy::Production;
+        let (mut unknown, mut missing) = (Vec::new(), Vec::new());
+        for (id, slot) in &mut self.0 {
+            match slot.source {
+                PortSource::Injected | PortSource::Repository => {}
+                PortSource::MemoryRepository => {
+                    if production {
+                        missing.push(slot.name);
+                    }
+                }
+                PortSource::Default => match classify(*id) {
+                    None => unknown.push(slot.name),
+                    Some(PortClass::Capability(c)) => slot.unconfigured = Some(c),
+                    Some(PortClass::Required) => {
+                        if production {
+                            missing.push(slot.name);
+                        }
+                    }
+                    Some(PortClass::Builtin | PortClass::Reviewed(_)) => {}
+                },
+            }
+        }
+        unknown.sort_unstable();
+        missing.sort_unstable();
+        if !unknown.is_empty() {
+            return Err(format!(
+                "in-memory ports that are not classified in `inventory::classify`: {}",
+                unknown.join(", ")
+            ));
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "outside development these ports need an adapter and have only an in-memory \
+                 stand-in: {}",
+                missing.join(", ")
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -76,6 +167,8 @@ struct Inner {
     audit: Arc<dyn AuditLog>,
     approvals: Arc<Approvals>,
     ports: PortMap,
+    /// The repository collections the modules registered.
+    collections: Vec<&'static str>,
     ops: Vec<Arc<OperationSpec>>,
     modules: Vec<ModuleInfo>,
     webhooks: Vec<WebhookSpec>,
@@ -111,9 +204,18 @@ impl AppState {
     pub fn approvals(&self) -> &Arc<Approvals> {
         &self.0.approvals
     }
-    /// A port.
+    /// A port; `None` also for one that answers `not_configured`.
     pub fn port<P: ?Sized + Send + Sync + 'static>(&self) -> Option<Arc<P>> {
         self.0.ports.get::<P>()
+    }
+    /// The collections the modules registered a repository for. One whose repository was
+    /// injected before its module asked for it is not listed.
+    pub fn collections(&self) -> &[&'static str] {
+        &self.0.collections
+    }
+    /// Every port: where it came from, and what answers `not_configured` because of it.
+    pub fn inventory(&self) -> Vec<PortEntry> {
+        self.0.ports.inventory()
     }
     /// Every operation.
     pub fn operations(&self) -> &[Arc<OperationSpec>] {
@@ -197,7 +299,7 @@ impl Registrar {
             return p;
         }
         let p = default();
-        self.ports.insert(p.clone());
+        self.ports.insert_from(p.clone(), PortSource::Default);
         p
     }
     /// The repository of `V` named `collection`: the injected one, else one on the configured
@@ -234,8 +336,12 @@ impl Registrar {
                 "collection `{collection}` is used by two record types"
             ));
         }
+        let mut source = PortSource::Repository;
         let repo: Arc<dyn Repository<V>> = match &self.repos {
-            RepoBackend::Memory => Arc::new(MemoryRepository::<V>::new(capacity)),
+            RepoBackend::Memory => {
+                source = PortSource::MemoryRepository;
+                Arc::new(MemoryRepository::<V>::new(capacity))
+            }
             RepoBackend::State(shared) => {
                 let mut d = crate::backend::docs::DocRepository::<V>::new(
                     shared.clone(),
@@ -248,7 +354,7 @@ impl Registrar {
                 Arc::new(d)
             }
         };
-        self.ports.insert(repo.clone());
+        self.ports.insert_from(repo.clone(), source);
         repo
     }
 
@@ -262,7 +368,7 @@ impl Registrar {
 
     /// Publishes a service for handlers (`ctx.port::<P>()`).
     pub fn provide<P: ?Sized + Send + Sync + 'static>(&mut self, value: Arc<P>) {
-        self.ports.insert(value);
+        self.ports.insert_from(value, PortSource::Default);
     }
     fn push(&mut self, op: Op, router: MethodRouter<AppState>) {
         let module = self.module.map(|m| m.name).unwrap_or("system");
@@ -291,6 +397,18 @@ impl Registrar {
             None => self.errors.push(format!("{}: unsupported method", op.0.id)),
         }
     }
+    /// Declares one more code an already registered operation answers (for operations built by
+    /// a generic helper, such as [`crate::modules::shared::crud`]).
+    pub fn also_answers(&mut self, id: &str, code: ErrorCode) {
+        match self.routes.iter_mut().find(|(spec, _)| spec.id == id) {
+            Some((spec, _)) => {
+                Arc::make_mut(spec).errors.insert(code);
+            }
+            None => self
+                .errors
+                .push(format!("no operation `{id}` to declare `{code}` on")),
+        }
+    }
     /// Declares a webhook event.
     pub fn webhook(&mut self, w: WebhookSpec) {
         self.webhooks.push(w);
@@ -313,6 +431,8 @@ pub struct ApiBuilder {
     oidc: Option<Arc<OidcVerifier>>,
     extra: Vec<(ModuleInfo, ExtraModule)>,
     repos: RepoBackend,
+    stand_ins: StandInPolicy,
+    delivery: Option<crate::outbound::DeliveryConfig>,
 }
 
 /// Registration function of a module added with [`ApiBuilder::with_module`].
@@ -339,7 +459,22 @@ impl ApiBuilder {
             oidc: None,
             extra: Vec::new(),
             repos: RepoBackend::Memory,
+            stand_ins: StandInPolicy::Keep,
+            delivery: None,
         }
+    }
+
+    /// Sends webhooks and notifications through the outbound queue ([`crate::outbound`]).
+    pub fn with_delivery(mut self, delivery: crate::outbound::DeliveryConfig) -> Self {
+        self.delivery = Some(delivery);
+        self
+    }
+
+    /// What to do with ports that are still in-memory stand-ins once everything is registered
+    /// (default: keep them, for tests; the binary is strict, see [`crate::inventory`]).
+    pub fn with_stand_ins(mut self, policy: StandInPolicy) -> Self {
+        self.stand_ins = policy;
+        self
     }
 
     /// Keeps every repository the modules register on this backend (default: memory).
@@ -413,6 +548,11 @@ impl ApiBuilder {
         if !r.errors.is_empty() {
             return Err(BuildError(r.errors.join("; ")));
         }
+        if let Some(delivery) = self.delivery {
+            crate::outbound::install(&mut r.ports, delivery, self.env.clone())
+                .map_err(BuildError)?;
+        }
+        r.ports.apply(self.stand_ins).map_err(BuildError)?;
         let mut seen_ids = BTreeSet::new();
         let mut seen_routes = BTreeSet::new();
         for (op, _) in &r.routes {
@@ -457,6 +597,7 @@ impl ApiBuilder {
             authz,
             audit,
             approvals,
+            collections: r.collections.keys().copied().collect(),
             ports: r.ports,
             ops: routes.iter().map(|(s, _)| s.clone()).collect(),
             modules: r.modules,
@@ -569,6 +710,46 @@ pub struct Ctx {
     pub req: Arc<RequestCtx>,
 }
 
+impl Ctx {
+    /// The context of work the platform does on a person's standing order, outside any
+    /// request: it acts as `system:<component>` and is audited under `operation`, the one it
+    /// carries out. `None` when no such operation is registered.
+    pub(crate) fn system(
+        state: &AppState,
+        component: &str,
+        operation: &str,
+        permission: Permission,
+        request_id: String,
+    ) -> Option<Ctx> {
+        let op = state
+            .operations()
+            .iter()
+            .find(|o| o.id == operation)?
+            .clone();
+        Some(Ctx {
+            state: state.clone(),
+            req: Arc::new(RequestCtx {
+                request_id,
+                principal: Principal {
+                    id: format!("system:{component}"),
+                    kind: PrincipalKind::System,
+                    display_name: None,
+                    email: None,
+                    roles: Default::default(),
+                    expires_at: None,
+                    node: None,
+                    api_key: None,
+                    owner: None,
+                },
+                decision: Decision::Direct(permission),
+                op,
+                source: None,
+                audited: AtomicBool::new(false),
+            }),
+        })
+    }
+}
+
 impl FromRequestParts<AppState> for Ctx {
     type Rejection = ApiError;
 
@@ -602,8 +783,12 @@ impl Ctx {
     pub fn config(&self) -> &ApiConfig {
         self.state.config()
     }
-    /// A port or service; 500 if missing (a wiring error).
+    /// A port or service; `not_configured` when nothing real stands behind it, 500 if it was
+    /// never registered (a wiring error). Ask before writing anything the port would act on.
     pub fn port<P: ?Sized + Send + Sync + 'static>(&self) -> Result<Arc<P>, ApiError> {
+        if let Some(capability) = self.state.0.ports.unconfigured::<P>() {
+            return Err(ApiError::not_configured(capability));
+        }
         self.state.port::<P>().ok_or_else(|| {
             tracing::error!(port = std::any::type_name::<P>(), "port not registered");
             ApiError::internal()
@@ -627,7 +812,7 @@ impl Ctx {
         crate::authz::best_mode(&self.principal().roles, p) == Some(crate::authz::Mode::Direct)
             && matches!(
                 self.principal().kind,
-                crate::auth::PrincipalKind::User | crate::auth::PrincipalKind::ApiKey
+                PrincipalKind::User | PrincipalKind::ApiKey
             )
     }
 
@@ -706,7 +891,7 @@ impl Ctx {
             })
     }
 
-    async fn audit_outcome(
+    pub(crate) async fn audit_outcome(
         &self,
         outcome: AuditOutcome,
         permission: Option<Permission>,
@@ -956,11 +1141,21 @@ async fn operation_inner(
             return header_problem(rate_limited(1));
         }
         let from = source.map(|s| s.to_string());
-        match state
-            .authn()
-            .authenticate(req.headers(), now, from.as_deref())
-            .await
-        {
+        let authenticated = if matches!(spec.access, Access::FeedKey) {
+            // The one route a feed key opens, and the only credential it takes.
+            crate::modules::sharing::keys::authenticate(&state, req.headers(), now, from.as_deref())
+                .await
+                .map(|(principal, scope)| {
+                    req.extensions_mut().insert(scope);
+                    principal
+                })
+        } else {
+            state
+                .authn()
+                .authenticate(req.headers(), now, from.as_deref())
+                .await
+        };
+        match authenticated {
             Ok(p) if p.is_authenticated() => p,
             Ok(_) => {
                 let _ = state.0.address_limiter.take(&addr_key, env.as_ref());
@@ -978,7 +1173,11 @@ async fn operation_inner(
         return header_problem(rate_limited(wait));
     }
     let request_id = current_request_id().unwrap_or_default();
-    let decision = state.authz().decide(&principal, spec.access, now).await;
+    let decision = if matches!(spec.access, Access::FeedKey) {
+        Ok(Decision::FeedKey)
+    } else {
+        state.authz().decide(&principal, spec.access, now).await
+    };
     let info = AccessInfo {
         principal: principal.id.clone(),
         operation: spec.id,

@@ -85,6 +85,10 @@ pub struct Ipv6Spec {
     /// Interface identifiers of workstations.
     #[serde(default = "random_ids")]
     pub workstations: InterfaceIdScheme,
+    /// Give firewall and VPN gateway configurations IPv6 address objects and policies, derived
+    /// from their IPv4 ones. Off by default.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub device_policies: bool,
 }
 
 fn v4_suffix() -> InterfaceIdScheme {
@@ -102,6 +106,7 @@ impl Default for Ipv6Spec {
             public_prefix: None,
             servers: InterfaceIdScheme::V4Suffix,
             workstations: InterfaceIdScheme::Random,
+            device_policies: false,
         }
     }
 }
@@ -132,6 +137,21 @@ pub struct ContentSpec {
     /// Staff turnover per year, per mille of the active headcount: a refresh removes and hires
     /// about this many people over its window.
     pub turnover_permille_per_year: u32,
+    /// Generate the DNS zones of the organisation: internal (split-horizon included), reverse
+    /// and public. Off by default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dns_zones: bool,
+    /// Generate configurations for routers and switches too (firewalls and VPN gateways
+    /// always get one). Off by default.
+    #[serde(skip_serializing_if = "is_false")]
+    pub network_devices: bool,
+}
+
+/// Keeps switches that are off out of the serialised specification, so that a world which
+/// does not use them is byte for byte what it was.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl Default for ContentSpec {
@@ -147,6 +167,8 @@ impl Default for ContentSpec {
             directory: true,
             background_hosts: 6,
             turnover_permille_per_year: 120,
+            dns_zones: false,
+            network_devices: false,
         }
     }
 }

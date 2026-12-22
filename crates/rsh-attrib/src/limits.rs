@@ -43,8 +43,11 @@ pub struct Limits {
     /// Shortest embedded base64 run decoded by `base64_decode` when the whole value is not
     /// base64.
     pub min_base64_run: usize,
-    /// Most query or form parameters parsed from one request.
+    /// Most query and body parameters parsed from one request.
     pub max_params: usize,
+    /// Bytes of one request body read for parameters and template markers. The `http.body`
+    /// field itself is bounded by `max_value_len`.
+    pub max_body_bytes: usize,
     /// Most prior observations considered by the stateless [`crate::Attributor::attribute`]
     /// (the most recent are kept).
     pub max_prior_observations: usize,
@@ -94,6 +97,7 @@ impl Default for Limits {
             max_transform_outputs: 16,
             min_base64_run: 16,
             max_params: 256,
+            max_body_bytes: 1024 * 1024,
             max_prior_observations: 64,
             max_ids_alerts_per_observation: 64,
             max_session_sequence_rules: 1024,

@@ -11,8 +11,12 @@
 | Job | What fails it |
 |---|---|
 | `rustfmt` | `cargo fmt --all --check` |
-| `clippy` | `cargo clippy --workspace --all-targets --locked -- -D warnings` |
-| `test (x86_64, aarch64)` | `cargo test --workspace --locked --no-fail-fast` on native x86_64 and arm64 runners. Tests that need Docker skip themselves when it is missing. |
+| `clippy` | `cargo clippy --workspace --all-targets --features rsh-farm/all-services --locked -- -D warnings` |
+| `test (x86_64, aarch64)` | `cargo test` of the workspace with `rsh-farm/all-services`, on native x86_64 and arm64 runners, without the performance and scale tests; then any test that skipped itself and is not on the allow list |
+| `network namespace tests` | `crates/rsh-fakenet/tests/netns.sh`, `crates/rsh-edge/tests/netns.sh`: netfilter, TPROXY and packet sockets in containers with their own network namespace |
+| `sensor in containers` | `cargo test -p rsh-edge --test docker` with `RSH_EDGE_DOCKER=1`, without its round-trip time bound |
+| `twin containment in containers` | `cargo test -p rsh-twin --test docker_containment`, after building the gateway image |
+| `deployment checks` | `deploy/validate.sh --strict`: zone model, firewall rules, OpenTofu, Kubernetes, policies, every shipped configuration parsed by the real binary, systemd units, the fetch proxy, alert rules, runbooks, Ansible lint and role convergence |
 | `cargo-deny` | `cargo deny --all-features check`: advisories, licences, bans (OpenSSL), sources. Policy in `/deny.toml`. |
 | `dependency audit` | `just audit` (cargo-audit with the accepted advisories of `deny.toml`); on PRs, GitHub dependency review (informative until the dependency graph is enabled on the repository) |
 | `SBOM (CycloneDX)` | `just sbom` (one CycloneDX 1.5 JSON per workspace crate) and `npm sbom` for the console; uploaded as artifact `sbom-<sha>` (30 days) |
@@ -23,6 +27,23 @@
 
 The daily run exists so that a new RustSec advisory fails CI without anyone
 pushing.
+
+## Skipped tests
+
+Tests that need Docker, a tool or a reference system return early and print why.
+Cargo counts them as passed, so the jobs run with `--show-output` and
+[`ci/skips.py`](../ci/skips.py) prints every `SKIPPED` line and fails the job on
+one that [`ci/allowed-skips.txt`](../ci/allowed-skips.txt) does not list, with
+its reason, for that job. The container jobs allow none. A test that returns
+early without printing "skip" is not seen.
+
+## Performance tests
+
+No performance or scale test decides a build. They are listed with their reason
+in [`ci/performance-tests.txt`](../ci/performance-tests.txt) and passed to the
+test binaries as `--skip`; rsh-store's ClickHouse `load` step is left out of
+`RSH_STORE_STEPS`, `RSH_LAB_TIMING` is not set and `RSH_EDGE_DOCKER_NO_TIMING`
+is.
 
 ## Security conventions
 
@@ -46,8 +67,9 @@ pushing.
 
 ## Release (`release.yml`)
 
-1. **gate**: tag must equal the workspace version; fmt, clippy, tests,
-   cargo-deny, pins.
+1. **gate**: tag must equal the workspace version; fmt, clippy and tests (with
+   `rsh-farm/all-services`, without the performance tests), cargo-deny, pins.
+   The released rsh-farm binary and image are built with `all-services`.
 2. **binaries**: `x86_64-` and `aarch64-unknown-linux-gnu` on native runners;
    reproducible tarballs (`SOURCE_DATE_EPOCH` = commit time), `SHA256SUMS`,
    a Sigstore bundle per file (`cosign sign-blob`, keyless), and a GitHub
@@ -72,14 +94,18 @@ final job that creates the draft release.
 ## Verified / not verified
 
 Verified locally: `actionlint` 1.7.12 with shellcheck passes on both
-workflows; `just check-pins` passes and fails as expected on a scratch copy
-with a drifted toolchain, an unpinned image and a tag-pinned action;
-`just deny`, `just audit`, `just sbom` and `just lint-docker` pass; the image
-build was run for one binary.
+workflows; hadolint passes on the three Dockerfiles; `skips.py` fails on an
+unlisted skip and passes listed ones (sample logs); the checks that the
+`deployment checks` job runs were run with `deploy/validate.sh`
+(see [`deploy/README.md`](../../deploy/README.md#tests-and-evidence)).
 
 Not verified: neither workflow has run on GitHub yet. Assumptions to check on
 the first run: arm64 hosted runners (`ubuntu-24.04-arm`) are available to
-this repository; GHCR package creation is allowed for the organisation;
+this repository; the disk of a hosted runner holds the test build with
+`all-services`; the netns, sensor and twin jobs work on a hosted runner (their
+scripts and tests were not run as CI runs them); which tests skip there (the
+allow list was written from the test sources, so the first run may name more);
+GHCR package creation is allowed for the organisation;
 dependency review needs the dependency graph (GitHub Advanced Security on a
 private repository); keyless signing writes to the public Sigstore
 transparency log (Rekor), which records the repository and workflow identity

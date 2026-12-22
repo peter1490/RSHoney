@@ -11,6 +11,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+/// 0000-01-01T00:00:00.000Z, the first instant RFC 3339 can write.
+const FIRST_MILLIS: i64 = -62_167_219_200_000;
+/// 9999-12-31T23:59:59.999Z, the last one.
+const LAST_MILLIS: i64 = 253_402_300_799_999;
+
 /// Milliseconds since the Unix epoch. Serialised as an RFC 3339 string with milliseconds
 /// (`2026-12-14T03:12:44.218Z`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -37,26 +42,25 @@ impl Timestamp {
     }
 
     /// Parses an RFC 3339 timestamp. Returns `None` for anything else (bounded input length).
+    /// An offset can take a written date outside years 0 to 9999 in UTC; such an instant is
+    /// moved to the nearest end, so that what was read can be written again.
     pub fn parse_rfc3339(s: &str) -> Option<Self> {
         if s.len() > 64 {
             return None;
         }
         let dt = OffsetDateTime::parse(s, &Rfc3339).ok()?;
         let ms = dt.unix_timestamp_nanos() / 1_000_000;
-        i64::try_from(ms).ok().map(Self)
+        i64::try_from(ms)
+            .ok()
+            .map(|ms| Self(ms.clamp(FIRST_MILLIS, LAST_MILLIS)))
     }
 
     /// Renders as RFC 3339 in UTC with milliseconds. Out-of-range values render as the
     /// nearest representable instant.
     pub fn to_rfc3339(self) -> String {
-        let nanos = i128::from(self.0).saturating_mul(1_000_000);
-        let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(if self.0 < 0 {
-            OffsetDateTime::UNIX_EPOCH
-        } else {
-            // 9999-12-31T23:59:59Z
-            OffsetDateTime::from_unix_timestamp(253_402_300_799)
-                .unwrap_or(OffsetDateTime::UNIX_EPOCH)
-        });
+        let nanos = i128::from(self.0.clamp(FIRST_MILLIS, LAST_MILLIS)) * 1_000_000;
+        let dt =
+            OffsetDateTime::from_unix_timestamp_nanos(nanos).unwrap_or(OffsetDateTime::UNIX_EPOCH);
         let ms = dt.millisecond();
         format!(
             "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
@@ -269,8 +273,17 @@ mod tests {
         assert_eq!(t, t2);
         assert!(Timestamp::parse_rfc3339("yesterday").is_none());
         assert_eq!(Timestamp::from_system(t.to_system()), t);
-        // Extreme values render without panicking.
-        let _ = Timestamp(i64::MAX).to_rfc3339();
-        let _ = Timestamp(i64::MIN).to_rfc3339();
+        // What is out of range renders as the nearest end, and reads back.
+        for (value, written) in [
+            (i64::MIN, "0000-01-01T00:00:00.000Z"),
+            (i64::MAX, "9999-12-31T23:59:59.999Z"),
+        ] {
+            assert_eq!(Timestamp(value).to_rfc3339(), written);
+            assert!(Timestamp::parse_rfc3339(written).is_some());
+        }
+        for text in ["0000-01-01T00:00:00+10:00", "9999-12-31T23:59:59-10:00"] {
+            let t = Timestamp::parse_rfc3339(text).unwrap();
+            assert_eq!(Timestamp::parse_rfc3339(&t.to_rfc3339()), Some(t), "{text}");
+        }
     }
 }

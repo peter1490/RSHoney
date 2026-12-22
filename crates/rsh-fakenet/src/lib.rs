@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod datagram;
 pub mod dns;
 pub mod events;
 pub mod fetch;
@@ -57,9 +58,9 @@ pub use events::{
 };
 pub use fetch::cache::FetchCacheConfig;
 pub use fetch::{
-    Dialer, DirectDialer, FetchOutcome, FetchPolicy, FetchProxy, FetchRefusal, FetchRequest,
-    FetchedObject, MAX_DECOY_POLICIES, PolicyScope, Resolver, Selector, StaticResolver,
-    SystemResolver,
+    ConnectProxy, Dialer, DirectDialer, FetchOutcome, FetchPolicy, FetchProxy, FetchRefusal,
+    FetchRequest, FetchUpstream, FetchedObject, MAX_DECOY_POLICIES, PolicyScope, Resolution,
+    Resolver, Selector, StaticResolver, SystemResolver,
 };
 pub use http::{DohSettings, H2Settings};
 pub use lines::{Capture, LineCredential, LineProfile, LineRule};

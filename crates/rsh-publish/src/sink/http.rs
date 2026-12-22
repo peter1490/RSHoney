@@ -512,7 +512,10 @@ pub fn classify_status(
     }
 }
 
-fn classify(resp: &reqwest::Response, now: Timestamp) -> Result<Accepted, DeliveryError> {
+pub(crate) fn classify(
+    resp: &reqwest::Response,
+    now: Timestamp,
+) -> Result<Accepted, DeliveryError> {
     let status = resp.status().as_u16();
     let retry_after = resp
         .headers()
@@ -528,7 +531,7 @@ fn classify(resp: &reqwest::Response, now: Timestamp) -> Result<Accepted, Delive
     classify_status(status, retry_after, location_host)
 }
 
-fn classify_transport(e: &reqwest::Error) -> DeliveryError {
+pub(crate) fn classify_transport(e: &reqwest::Error) -> DeliveryError {
     // reqwest error texts can include the URL; only the class and a fixed text are kept.
     if e.is_timeout() {
         DeliveryError::transient(ResponseClass::Timeout, "request timed out")

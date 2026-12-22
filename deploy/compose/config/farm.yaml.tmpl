@@ -12,7 +12,7 @@
 # documentation addresses for the others. The farm binds all of them on every
 # interface of its container; compose.yaml publishes the ports on RSH_DECOY_BIND.
 #
-# What the farm holds: the NATS farm user (publish-only, rsh.farm.> only), its
+# What the farm holds: the NATS user of its own account (nats-accounts.conf), its
 # own object-store key (write recordings only; bootstrap/storage.sh) and its
 # node token. The desired state comes through node-gateway, the only route to
 # the control plane. Decoy egress stays deny_all (the API's default), and the
@@ -70,8 +70,23 @@ limits:
   drain_deadline_ms: 3000
 bus:
   kind: nats
-  subject_prefix: rsh.farm
+  # The node's identity on the bus (nats-accounts.conf): one farm here, `local`.
+  subject_prefix: rsh.farm.local
+  nats:
+    # RSH_NATS_URL, RSH_NATS_USER and RSH_NATS_PASSWORD (compose.yaml) set the
+    # server and credential. The inbox prefix is the farm's own, so that its
+    # credential cannot read replies sent to the platform's clients.
+    servers: ["nats://nats:4222"]
+    inbox_prefix: _INBOX_farm.local
+    jetstream_api_prefix: RSHJS.API
+# What attackers create in the decoys survives a restart (bucket provisioned by
+# the workers, config/workers.yaml).
+state:
+  kind: bus_kv
+  bucket: rsh-farm-state-local
 recorder:
+  signing_key_file: /run/rsh/farm/recorder.key
+  key_id: farm-compose
   sink:
     kind: s3
     endpoint: http://s3:9000
@@ -83,6 +98,12 @@ recorder:
     spool:
       dir: /var/lib/rsh-farm/object-spool
 safety:
+  # While the file exists the farm serves nothing; a file named after a decoy id
+  # in the directory stops that decoy (deploy/runbooks/kill-switches.md).
+  kill_file: /var/lib/rsh-farm/KILL
   decoy_kill_dir: /var/lib/rsh-farm/kill
 ops:
-  listen: 127.0.0.1:9101
+  # /metrics, /healthz, /readyz (read-only). Scraped by the `prometheus` service
+  # (profile monitoring) over the farm's network; not published.
+  listen: 0.0.0.0:9101
+  allow_non_loopback: true

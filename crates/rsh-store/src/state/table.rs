@@ -49,6 +49,9 @@ pub struct TableSpec {
     pub checks: &'static [Check],
     /// Extra (non-unique) indexes.
     pub indexes: &'static [&'static [&'static str]],
+    /// Indexes added by a migration after the one that created the table (which never
+    /// changes): [`TableSpec::later_ddl`].
+    pub later_indexes: &'static [&'static [&'static str]],
     /// Whether rows are soft-deleted (else delete removes them).
     pub soft_delete: bool,
     /// Whether every revision is kept in `<table>_history`.
@@ -132,6 +135,25 @@ impl TableSpec {
         Ok(out)
     }
 
+    /// The `CREATE INDEX` statements of [`TableSpec::later_indexes`], one a line, for the
+    /// migration that adds them.
+    pub fn later_ddl(&self) -> String {
+        self.later_indexes
+            .iter()
+            .map(|cols| self.index_ddl(cols))
+            .collect()
+    }
+
+    fn index_ddl(&self, cols: &[&str]) -> String {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {}_{}_idx ON {} ({});\n",
+            self.name,
+            cols.join("_"),
+            self.name,
+            cols.join(", ")
+        )
+    }
+
     /// `CREATE TABLE IF NOT EXISTS …` plus its indexes (and the history table), as written in
     /// the migrations. Used to write migrations and to check them (`state::migrations` tests).
     pub fn ddl(&self) -> String {
@@ -195,14 +217,7 @@ impl TableSpec {
             }
         }
         for cols in indexed {
-            let _ = writeln!(
-                s,
-                "CREATE INDEX IF NOT EXISTS {}_{}_idx ON {} ({});",
-                self.name,
-                cols.join("_"),
-                self.name,
-                cols.join(", ")
-            );
+            s.push_str(&self.index_ddl(&cols));
         }
         if self.history {
             let _ = writeln!(

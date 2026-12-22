@@ -1,8 +1,8 @@
 //! The connection engine: read loop, dispatch, and every implemented command.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
@@ -16,7 +16,7 @@ use crate::events::{
     AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, RedisEvent, RedisEventKind,
 };
 use crate::handler::{PersistMeta, PersistOutcome, RedisHandler};
-use crate::keyspace::{Data, Entry, View, glob_match, unix_ms};
+use crate::keyspace::{Slot, Stored, View, glob_match, unix_ms};
 use crate::persona::{CommandSpec, IntSpec, RedisPersona, ReplySpec, StatsKind};
 use crate::rdb::{self, RdbHeader};
 use crate::resp::{self, ProtoError, Value};
@@ -24,12 +24,24 @@ use crate::template::Template;
 use crate::{RedisSummary, SERVICE};
 
 mod acl;
+mod bits;
+mod block;
+mod core;
+mod extra;
+mod hll;
+mod list;
+mod object;
 mod repl;
+mod script;
+mod secrets;
 mod server;
+mod stream;
+mod watch;
+mod zset;
 
 /// A reply: a value encoded for the session's protocol, or exact bytes.
 #[derive(Clone, Debug)]
-enum Reply {
+pub(crate) enum Reply {
     V(Value),
     Raw(Vec<u8>),
 }
@@ -67,6 +79,95 @@ fn null() -> Reply {
 
 fn opt_bulk(b: Option<Bytes>) -> Value {
     b.map_or(Value::Null, Value::Bulk)
+}
+
+/// The least the replies take on the wire.
+fn payload_len(replies: &[Reply]) -> usize {
+    replies.iter().fold(0usize, |n, r| {
+        n.saturating_add(match r {
+            Reply::V(v) => v.payload_len(),
+            Reply::Raw(b) => b.len(),
+        })
+    })
+}
+
+/// The values of `items` until together they pass `max` bytes: enough for the output limit to
+/// refuse the reply without holding all of it.
+fn up_to<T>(items: impl Iterator<Item = T>, max: usize, len: impl Fn(&T) -> usize) -> Vec<T> {
+    let mut held = 0usize;
+    let mut out = Vec::new();
+    for item in items {
+        held = held.saturating_add(len(&item));
+        out.push(item);
+        if held > max {
+            break;
+        }
+    }
+    out
+}
+
+/// Distinct patterns of one `CONFIG GET` that are matched against the parameters.
+const MAX_CONFIG_PATTERNS: usize = 1024;
+
+/// Test builds count the elements a set or hash write looks at, so that its cost can be
+/// asserted without timing anything.
+#[cfg(test)]
+mod steps {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SEEN: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn add() {
+        SEEN.with(|s| s.set(s.get().saturating_add(1)));
+    }
+
+    pub(super) fn take() -> u64 {
+        SEEN.with(Cell::take)
+    }
+}
+
+/// One element of a set or hash was looked at.
+pub(super) fn visited() {
+    #[cfg(test)]
+    steps::add();
+}
+
+/// Finds keys in a list: by scanning it for a few look-ups, through an index for many, so that
+/// one command does not compare every argument with every element.
+struct Finder(Option<HashMap<Bytes, usize>>);
+
+impl Finder {
+    fn new<'k>(keys: impl Iterator<Item = &'k Bytes>, lookups: usize) -> Self {
+        Self((lookups > 16).then(|| {
+            keys.inspect(|_| visited())
+                .cloned()
+                .enumerate()
+                .map(|(i, k)| (k, i))
+                .collect()
+        }))
+    }
+
+    fn find<'k>(&self, mut keys: impl Iterator<Item = &'k Bytes>, key: &[u8]) -> Option<usize> {
+        match &self.0 {
+            Some(index) => {
+                visited();
+                index.get(key).copied()
+            }
+            None => keys.position(|k| {
+                visited();
+                k[..] == *key
+            }),
+        }
+    }
+
+    /// `key` was appended at `at`.
+    fn appended(&mut self, key: &Bytes, at: usize) {
+        if let Some(index) = &mut self.0 {
+            index.insert(key.clone(), at);
+        }
+    }
 }
 
 /// The result of one command.
@@ -116,13 +217,17 @@ impl Done {
 enum KErr {
     WrongType,
     NotInteger,
+    /// An increment that leaves the range of a 64-bit integer.
+    Overflow,
+    /// An expiry beyond the range.
+    Expire,
     Full,
 }
 
 enum Change {
     Keep,
     Delete,
-    Set(Entry),
+    Set(Slot),
 }
 
 type Vars = Vec<(&'static str, String)>;
@@ -272,62 +377,29 @@ fn io_reason(e: &std::io::Error) -> EndReason {
 }
 
 /// Positions (in `argv[1..]`) of arguments that carry a secret.
-/// Configuration parameters whose value is a password: withheld from events like other secrets.
-fn secret_config(param: &[u8]) -> bool {
-    param.eq_ignore_ascii_case(b"requirepass") || param.eq_ignore_ascii_case(b"masterauth")
+fn secret_positions(argv: &[Bytes]) -> Vec<usize> {
+    secrets::find(argv).into_iter().map(|s| s.at).collect()
 }
 
-fn secret_positions(argv: &[Bytes]) -> Vec<usize> {
-    let name = upper(arg(argv, 0));
-    let rest = argv.get(1..).unwrap_or(&[]);
-    let is = |i: usize, w: &str| {
-        rest.get(i)
-            .is_some_and(|a| a.eq_ignore_ascii_case(w.as_bytes()))
+/// An error may quote the argument it refuses. When that is a secret, the event keeps the
+/// error code only.
+fn redact_outcome(outcome: Outcome, argv: &[Bytes]) -> Outcome {
+    let Outcome::Error { text } = outcome else {
+        return outcome;
     };
-    match name.as_str() {
-        "AUTH" => match rest.len() {
-            1 => vec![0],
-            2 => vec![1],
-            n => (0..n).collect(),
-        },
-        "HELLO" => {
-            let mut v = Vec::new();
-            let mut i = 1;
-            while i < rest.len() {
-                if is(i, "AUTH") {
-                    v.push(i + 2);
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            }
-            v
-        }
-        "MIGRATE" => {
-            let mut v = Vec::new();
-            for i in 0..rest.len() {
-                if is(i, "AUTH") {
-                    v.push(i + 1);
-                } else if is(i, "AUTH2") {
-                    v.push(i + 2);
-                }
-            }
-            v
-        }
-        "ACL" if is(0, "SETUSER") => (2..rest.len())
-            .filter(|&i| {
-                rest.get(i)
-                    .and_then(|a| a.first())
-                    .is_some_and(|c| matches!(c, b'>' | b'<' | b'#' | b'!'))
-            })
-            .collect(),
-        "CONFIG" if is(0, "SET") => (1..rest.len())
-            .step_by(2)
-            .filter(|&i| rest.get(i).is_some_and(|p| secret_config(p)))
-            .map(|i| i + 1)
-            .collect(),
-        _ => Vec::new(),
-    }
+    let quotes = secret_positions(argv).into_iter().any(|i| {
+        argv.get(i.saturating_add(1)).is_some_and(|a| {
+            let start: String = lossy(a).chars().take(8).collect();
+            start.chars().count() > 1 && text.contains(&start)
+        })
+    });
+    let text = if quotes {
+        let code = text.split(' ').next().unwrap_or_default();
+        format!("{code} [redacted]")
+    } else {
+        text
+    };
+    Outcome::Error { text }
 }
 
 /// Commands that run immediately inside `MULTI` instead of being queued.
@@ -350,6 +422,8 @@ fn hdr_highest(v: u64, digits: u32) -> u64 {
 }
 
 pub(crate) struct Session {
+    /// Value bytes copied or scanned since this connection last let others run.
+    worked: AtomicUsize,
     io: BoxedIo,
     conn: ConnInfo,
     p: Arc<RedisPersona>,
@@ -385,8 +459,18 @@ pub(crate) struct Session {
     sync: Option<repl::Pending>,
     /// The connection is an attached replica.
     link: Option<repl::Link>,
+    /// What the command being run streams to replicas.
+    prop: server::Prop,
+    /// Keys watched for the next `EXEC`.
+    watches: watch::WatchSet,
+    /// A blocking command waiting for data.
+    blocked: Option<Box<block::Blocked>>,
+    /// The port a replica announced (`REPLCONF listening-port`).
+    replica_port: Option<u16>,
     /// Added to the next reply's pacing.
     extra_delay: Duration,
+    /// What `CLIENT TRACKING` set.
+    tracking: core::Tracking,
     st: Stats,
     /// Reads that delivered data.
     reads: u64,
@@ -426,7 +510,9 @@ impl Session {
             .saturating_add(1);
         counters.clients.fetch_add(1, Ordering::Relaxed);
         let client_id = p.dynamics.base_connections.saturating_add(n);
+        let watches = watch::WatchSet::new(Arc::clone(&h));
         Self {
+            worked: AtomicUsize::new(0),
             io,
             conn,
             h,
@@ -457,7 +543,12 @@ impl Session {
             rdb_only: false,
             sync: None,
             link: None,
+            prop: server::Prop::default(),
+            watches,
+            blocked: None,
+            replica_port: None,
             extra_delay: Duration::ZERO,
+            tracking: core::Tracking::default(),
             st: Stats::default(),
             reads: 0,
             pipe_cnt: 0,
@@ -926,6 +1017,9 @@ impl Session {
         if let Some(d) = name.strip_prefix("dyn.") {
             return self.dyn_value(d);
         }
+        if name == "replica_lines" {
+            return Some(self.replica_lines());
+        }
         let p = &self.p;
         let cm = &p.client_model;
         let secs_since = |t: Duration| self.env.monotonic().saturating_sub(t).as_secs().to_string();
@@ -1253,6 +1347,13 @@ impl Session {
                 }
                 continue;
             }
+            if self.blocked.is_some() {
+                if let Err(e) = self.wait_blocked().await {
+                    let _ = self.flush().await;
+                    return e;
+                }
+                continue;
+            }
             if self.buf.len() > self.p.limits.max_query_buffer {
                 if let Some(spec) = self.p.errors.protocol.query_buffer_exceeded.clone() {
                     let r = self.build(&spec, &[]);
@@ -1301,6 +1402,11 @@ impl Session {
                 () = h.shutdown_signal() => return Err(EndReason::ServerShutdown),
             }
         };
+        self.received(n)
+    }
+
+    /// Takes the `n` bytes just read into the query buffer.
+    fn received(&mut self, n: usize) -> Result<(), EndReason> {
         self.st.bytes_in = self
             .st
             .bytes_in
@@ -1384,14 +1490,24 @@ impl Session {
                     if let Some(end) = self.dispatch(req.args, req.inline, pipelined).await {
                         return Some(end);
                     }
-                    if self.sync.is_some() {
-                        // The payload goes first; what follows waits for it.
+                    if self.sync.is_some() || self.blocked.is_some() {
+                        // The payload, or the data waited for, goes first; what follows
+                        // waits for it.
                         return None;
                     }
                     if self.out.len() >= self.p.limits.max_output_buffer
                         && let Err(e) = self.flush().await
                     {
                         return Some(e);
+                    }
+                    // Short commands on a long value copy it each time: a pipeline of
+                    // them must not hold the thread for the whole of it.
+                    if self.worked.load(Ordering::Relaxed) >= self.p.limits.max_turn_bytes {
+                        self.worked.store(0, Ordering::Relaxed);
+                        if let Err(e) = self.flush().await {
+                            return Some(e);
+                        }
+                        tokio::task::yield_now().await;
                     }
                 }
                 Err(e) => {
@@ -1442,6 +1558,11 @@ impl Session {
     }
 
     fn push(&mut self, replies: &[Reply]) -> Result<(), EndReason> {
+        // A few bytes of request can name a large value many times: the reply is measured
+        // before any of it is built.
+        if payload_len(replies) > self.p.limits.max_output_buffer {
+            return Err(EndReason::OutputLimit);
+        }
         let mut tmp = Vec::new();
         for r in replies {
             self.encode(r, &mut tmp);
@@ -1527,7 +1648,10 @@ impl Session {
             );
         }
         self.cur_cmd = up.to_ascii_lowercase();
-        let done = if p
+        let logins = self.st.credentials;
+        let done = if let Some(d) = self.link_rule(&args) {
+            d
+        } else if p
             .protocol
             .close_commands
             .iter()
@@ -1567,6 +1691,7 @@ impl Session {
         pause(delay).await;
         let pushed = self.push(&done.replies);
         let index = self.st.commands;
+        self.report_secrets(&args, self.st.credentials > logins);
         self.emit(RedisEventKind::Command {
             index,
             name: self.rec(&name),
@@ -1576,7 +1701,7 @@ impl Session {
             pipelined,
             db: self.db,
             authenticated: self.authed,
-            outcome: done.outcome,
+            outcome: redact_outcome(done.outcome, &args),
         });
         if let Err(e) = pushed {
             return Some(e);
@@ -1600,7 +1725,18 @@ impl Session {
         let canon = spec.name.to_ascii_lowercase();
         if !arity_ok(spec.arity, args.len()) {
             self.stat_reject(&canon);
-            let r = self.err(&p.errors.wrong_arity, &canon, args);
+            // A module's command is named as the module registered it, whatever was typed:
+            // as the command table lists it.
+            let shown = p
+                .table()
+                .filter(|_| has_flag(&spec.flags, "module"))
+                .and_then(|t| {
+                    t.list
+                        .iter()
+                        .find(|(n, _)| n.eq_ignore_ascii_case(&canon))
+                        .map(|(n, _)| n.as_str())
+                });
+            let r = self.err(&p.errors.wrong_arity, shown.unwrap_or(&canon), args);
             return self.reject(r);
         }
         let mut full = canon.clone();
@@ -1677,7 +1813,18 @@ impl Session {
             let r = self.err(&p.errors.oom, &canon, args);
             return self.reject(r);
         }
-        if self.multi.is_some() && !MULTI_IMMEDIATE.contains(&canon.as_str()) {
+        if let Some(ro) = &p.data_types.readonly
+            && has_flag(flags, "write")
+            && self.replica_of().is_some()
+        {
+            self.stat_reject(&full);
+            let r = self.err(&ro.error, &canon, args);
+            return self.reject(r);
+        }
+        let immediate = MULTI_IMMEDIATE.contains(&canon.as_str())
+            // `WATCH` is refused at once inside `MULTI`, not queued.
+            || (canon == "watch" && p.data_types.watch.is_some());
+        if self.multi.is_some() && !immediate {
             let full = self
                 .multi
                 .as_ref()
@@ -1699,10 +1846,19 @@ impl Session {
             && !has_flag(flags, "skip_monitor")
             && !has_flag(flags, "admin")
             && !matches!(canon.as_str(), "monitor" | "quit" | "reset");
+        self.prop = server::Prop::AsSent;
         let mut done = self.exec(&canon, args).await;
+        if let Some(b) = self.blocked.as_mut() {
+            // Counted and streamed when it is served.
+            b.name = full;
+            b.flags = flags.clone();
+            return done;
+        }
         let failed = matches!(done.outcome, Outcome::Error { .. });
         self.stat_call(&full, failed);
         self.wrote(flags, args, failed);
+        // What this command wrote may be what others wait for.
+        self.serve_waiting();
         if feed
             && self.monitor
             && let Some(t) = &p.replies.monitor_feed
@@ -1730,7 +1886,8 @@ impl Session {
         }
     }
 
-    fn find_recorded<'p>(
+    pub(crate) fn find_recorded<'p>(
+        &self,
         p: &'p RedisPersona,
         up: &str,
         args: &[Bytes],
@@ -1741,22 +1898,35 @@ impl Session {
             .iter()
             .filter(|r| r.script_sha.is_none() && r.command.eq_ignore_ascii_case(up))
             .find(|r| match &r.args {
-                Some(want) => {
-                    want.len() == rest.len()
-                        && want
-                            .iter()
-                            .zip(rest)
-                            .all(|(w, a)| w.as_bytes().eq_ignore_ascii_case(a))
-                }
+                Some(want) => self.args_match(want, rest),
                 None => !exact_only,
             })
             .map(|r| &r.reply)
     }
 
+    /// Whether the arguments after the command fit a recording's pattern.
+    fn args_match(&self, want: &[String], rest: &[Bytes]) -> bool {
+        let (fixed, open) = match want.split_last() {
+            Some((last, head)) if last == "{rest}" => (head, true),
+            _ => (want, false),
+        };
+        if rest.len() < fixed.len() || (!open && rest.len() != fixed.len()) {
+            return false;
+        }
+        let db = self.db;
+        let exists = |key: &Bytes| self.view(|v| v.peek_slot(db, key, |e| e.is_some()));
+        fixed.iter().zip(rest).all(|(w, a)| match w.as_str() {
+            "{any}" => true,
+            "{key}" => exists(a),
+            "{nokey}" => !exists(a),
+            w => w.as_bytes().eq_ignore_ascii_case(a),
+        })
+    }
+
     fn miss(&mut self, canon: &str, args: &[Bytes]) -> Done {
         let p = Arc::clone(&self.p);
         let up = canon.to_ascii_uppercase();
-        if let Some(spec) = Self::find_recorded(&p, &up, args, false) {
+        if let Some(spec) = self.find_recorded(&p, &up, args, false) {
             return Done::recorded(self.build(spec, &[]));
         }
         self.st.misses = self.st.misses.saturating_add(1);
@@ -1764,7 +1934,18 @@ impl Session {
             command: up,
             args: self.rec_cmd_args(args),
         });
-        let r = self.err(&p.miss, canon, args);
+        let denyoom = p.miss_denyoom.as_ref().filter(|_| {
+            Self::resolve(&p, &upper(arg(args, 0))).is_some_and(|spec| {
+                spec.subcommands
+                    .iter()
+                    .find(|s| s.name.as_bytes().eq_ignore_ascii_case(arg(args, 1)))
+                    .map_or_else(
+                        || has_flag(&spec.flags, "denyoom"),
+                        |s| has_flag(&s.flags, "denyoom"),
+                    )
+            })
+        });
+        let r = self.err(denyoom.unwrap_or(&p.miss), canon, args);
         Done {
             outcome: Outcome::Miss,
             miss: true,
@@ -1777,6 +1958,17 @@ impl Session {
             "hello" => self.hello(args).await,
             "auth" => self.auth(args).await,
             "exec" => self.exec_multi(canon, args).await,
+            "wait" | "waitaof" | "migrate" => {
+                let delay = if canon == "migrate" {
+                    self.migrate_delay(args)
+                } else {
+                    self.wait_delay(canon, args)
+                };
+                if let Some(d) = delay {
+                    pause(d).await;
+                }
+                self.exec_sync(canon, args)
+            }
             _ => self.exec_sync(canon, args),
         }
     }
@@ -1788,7 +1980,13 @@ impl Session {
         if let Some(d) = self.exec_stateful(canon, args) {
             return d;
         }
-        if let Some(spec) = Self::find_recorded(&p, &up, args, true) {
+        if let Some(d) = self.core_cmd(canon, args) {
+            return d;
+        }
+        if let Some(d) = self.exec_typed(canon, args) {
+            return d;
+        }
+        if let Some(spec) = self.find_recorded(&p, &up, args, true) {
             return Done::recorded(self.build(spec, &[]));
         }
         match canon {
@@ -1854,7 +2052,10 @@ impl Session {
                     let v: Vars = vec![("master_host", h), ("master_port", port)];
                     Done::reply(self.build(spec, &v))
                 }
-                _ => Done::reply(self.build(&p.replies.role, &[])),
+                _ => Done::reply(
+                    self.role_with_replicas()
+                        .unwrap_or_else(|| self.build(&p.replies.role, &[])),
+                ),
             },
             "save" | "bgsave" => self.save_cmd(canon, &up),
             "bgrewriteaof" => self.bgrewriteaof(&up, args),
@@ -1910,19 +2111,37 @@ impl Session {
             "discard" => {
                 if self.multi.take().is_some() {
                     self.multi_dirty = false;
+                    self.unwatch_all();
                     Done::reply(self.ok())
                 } else {
                     Done::reply(self.err(&p.errors.discard_without_multi, canon, args))
                 }
             }
             "watch" | "unwatch" => Done::reply(self.ok()),
+            "wait" => match (&p.data_types.readonly, self.replica_of()) {
+                (Some(ro), Some(_)) if ro.wait.is_some() => match &ro.wait {
+                    Some(spec) => Done::reply(self.err(spec, canon, args)),
+                    None => self.miss(canon, args),
+                },
+                _ => self.miss(canon, args),
+            },
             "shutdown" => {
                 self.admin(&up, args);
-                if !args
-                    .iter()
-                    .skip(1)
-                    .any(|a| a.eq_ignore_ascii_case(b"NOSAVE"))
-                {
+                let has = |w: &str| {
+                    args.iter()
+                        .skip(1)
+                        .any(|a| a.eq_ignore_ascii_case(w.as_bytes()))
+                };
+                let known = args.iter().skip(1).all(|a| {
+                    ["SAVE", "NOSAVE", "NOW", "FORCE", "ABORT"]
+                        .iter()
+                        .any(|w| a.eq_ignore_ascii_case(w.as_bytes()))
+                });
+                let how = has("SAVE") || has("NOSAVE") || has("NOW") || has("FORCE");
+                if !known || (has("SAVE") && has("NOSAVE")) || (has("ABORT") && how) {
+                    return Done::reply(self.err(&p.errors.syntax, canon, args));
+                }
+                if !has("NOSAVE") {
                     self.persist(&up);
                     self.count_save(false);
                 }
@@ -1944,6 +2163,46 @@ impl Session {
                 self.miss(canon, args)
             }
             _ => self.miss(canon, args),
+        }
+    }
+
+    /// The commands of the persona's `data_types` blocks; `None`: as without the block.
+    fn exec_typed(&mut self, canon: &str, args: &[Bytes]) -> Option<Done> {
+        match canon {
+            "zadd" | "zincrby" | "zscore" | "zmscore" | "zcard" | "zrank" | "zrevrank"
+            | "zrange" | "zrevrange" | "zrangebyscore" | "zrevrangebyscore" | "zrangebylex"
+            | "zrevrangebylex" | "zcount" | "zlexcount" | "zrem" | "zremrangebyrank"
+            | "zremrangebyscore" | "zremrangebylex" | "zpopmin" | "zpopmax" | "zmpop" | "zscan" => {
+                self.zset_cmd(canon, args)
+            }
+            "xadd" | "xlen" | "xrange" | "xrevrange" | "xread" | "xdel" | "xtrim" => {
+                self.stream_cmd(canon, args)
+            }
+            "setbit" | "getbit" | "bitcount" | "bitpos" | "bitop" | "bitfield" | "bitfield_ro" => {
+                self.bit_cmd(canon, args)
+            }
+            "pfadd" | "pfcount" | "pfmerge" => self.hll_cmd(canon, args),
+            "linsert" | "lpos" | "lset" | "lrem" | "ltrim" | "lpushx" | "rpushx" | "rpoplpush"
+            | "lmove" | "lmpop" => self.list_cmd(canon, args),
+            "blpop" | "brpop" | "blmove" | "brpoplpush" | "blmpop" | "bzpopmin" | "bzpopmax"
+            | "bzmpop" => self.blocking_cmd(canon, args),
+            "object" | "memory" => self.object_cmd(canon, args),
+            "spop" | "srandmember" | "sinter" | "sunion" | "sdiff" | "sinterstore"
+            | "sunionstore" | "sdiffstore" | "sintercard" | "smismember" | "smove" | "setrange"
+            | "getrange" | "substr" | "copy" | "touch" | "expiretime" | "pexpiretime" | "getex"
+            | "hscan" | "sscan" | "hrandfield" | "hstrlen" => self.extra_cmd(canon, args),
+            "watch" | "unwatch" => {
+                let spec = self.p.data_types.watch.clone()?;
+                Some(if canon == "unwatch" {
+                    self.unwatch_all();
+                    Done::reply(self.ok())
+                } else if self.multi.is_some() {
+                    Done::reply(self.err(&spec.inside_multi, canon, args))
+                } else {
+                    self.watch_cmd(args)
+                })
+            }
+            _ => None,
         }
     }
 
@@ -1999,6 +2258,7 @@ impl Session {
     }
 
     fn reset(&mut self) -> Done {
+        self.unwatch_all();
         self.multi = None;
         self.multi_dirty = false;
         self.channels.clear();
@@ -2088,6 +2348,61 @@ impl Session {
                 pause(self.p.auth.failure_delay.draw(self.env.as_ref())).await;
                 false
             }
+        }
+    }
+
+    /// Reports the passwords of a command line that no login took: rules and settings the
+    /// client sends, other servers' passwords, and logins that were not carried out. Nothing
+    /// is checked, so the decision is always a refusal.
+    fn report_secrets(&mut self, argv: &[Bytes], logged_in: bool) {
+        let found = secrets::find(argv)
+            .into_iter()
+            .filter(|s| !(s.login && logged_in))
+            .flat_map(|s| {
+                let values = s.values.clone();
+                values
+                    .into_iter()
+                    .map(move |v| (s.user.clone(), s.via.clone(), v))
+            })
+            .take(self.p.limits.max_recorded_args);
+        for (user, via, value) in found {
+            let form = if user.is_some() {
+                AuthForm::UserPassword
+            } else {
+                AuthForm::PasswordOnly
+            };
+            let secret = match value {
+                secrets::Value::Sha256(value) => CapturedSecret::Hash {
+                    scheme: "sha256".into(),
+                    value,
+                },
+                secrets::Value::Password(p) => {
+                    let p = p
+                        .get(..p.len().min(self.p.limits.max_recorded_arg))
+                        .unwrap_or(&[]);
+                    match std::str::from_utf8(p) {
+                        Ok(t) => CapturedSecret::Plaintext {
+                            password: t.to_owned(),
+                        },
+                        Err(_) => CapturedSecret::PlaintextBytes {
+                            password: p.to_vec(),
+                        },
+                    }
+                }
+            };
+            self.st.credentials = self.st.credentials.saturating_add(1);
+            self.emit(RedisEventKind::Credential {
+                credential: CapturedCredential {
+                    mechanism: "password".into(),
+                    username: user.as_deref().map(lossy),
+                    domain: None,
+                    workstation: self.client_name.as_deref().map(lossy),
+                    secret,
+                },
+                form,
+                via,
+                decision: AuthDecision::Reject,
+            });
         }
     }
 
@@ -2202,9 +2517,19 @@ impl Session {
     // Keyspace
     // ----------------------------------------------------------------------------------------
 
+    /// The name of the connection's view of the keyspace.
+    fn view_name(&self) -> String {
+        self.h.principal_key(&self.conn, self.principal.as_deref())
+    }
+
     fn view<R>(&self, f: impl FnOnce(&mut View<'_>) -> R) -> R {
-        let key = self.h.principal_key(&self.conn, self.principal.as_deref());
-        self.h.store().with_view(&key, self.now_ms(), f)
+        let key = self.view_name();
+        self.h.store().with_view(&key, self.now_ms(), |v| {
+            let r = f(v);
+            self.worked.fetch_add(v.worked, Ordering::Relaxed);
+            v.worked = 0;
+            r
+        })
     }
 
     fn kerr(&mut self, e: KErr, command: &str, args: &[Bytes]) -> Reply {
@@ -2212,6 +2537,11 @@ impl Session {
         match e {
             KErr::WrongType => self.err(&p.errors.wrong_type, command, args),
             KErr::NotInteger => self.err(&p.errors.not_integer, command, args),
+            KErr::Overflow => {
+                let spec = p.data_types.core.as_ref().map(|c| &c.incr_overflow);
+                self.err(spec.unwrap_or(&p.errors.not_integer), command, args)
+            }
+            KErr::Expire => self.err(&p.errors.invalid_expire, command, args),
             KErr::Full => {
                 self.anomaly(AnomalyKind::OverlayFull, command);
                 self.err(&p.errors.oom, command, args)
@@ -2219,12 +2549,29 @@ impl Session {
         }
     }
 
-    fn read(&self, key: &[u8]) -> Option<Entry> {
+    fn read(&self, key: &[u8]) -> Option<Slot> {
+        self.peek_value(key, |e| e.cloned())
+    }
+
+    /// Runs `f` on the value of `key` without copying it: counted as a hit or a miss, and as
+    /// an access of the key.
+    fn peek_value<R>(&self, key: &[u8], f: impl FnOnce(Option<&Slot>) -> R) -> R {
         let db = self.db;
-        let e = self.view(|v| v.get(db, key));
         let c = &self.h.store().counters;
-        if e.is_some() { &c.hits } else { &c.misses }.fetch_add(1, Ordering::Relaxed);
-        e
+        self.view(|v| {
+            let mut weight = 0;
+            let (r, found) = v.peek_slot(db, key, |e| {
+                let found = e.is_some();
+                weight = e.map_or(0, |e| e.data.weight());
+                (f(e), found)
+            });
+            v.worked = v.worked.saturating_add(weight);
+            if found {
+                v.touch(db, key);
+            }
+            if found { &c.hits } else { &c.misses }.fetch_add(1, Ordering::Relaxed);
+            r
+        })
     }
 
     /// Read-modify-write of one key under the store lock.
@@ -2233,18 +2580,18 @@ impl Session {
         command: &str,
         args: &[Bytes],
         key: &[u8],
-        f: impl FnOnce(Option<Entry>, u64) -> Result<(Change, R), KErr>,
+        f: impl FnOnce(Option<Slot>, u64) -> Result<(Change, R), KErr>,
     ) -> Result<R, Reply> {
         let db = self.db;
         let r = self.view(|v| {
             let now = v.now_ms();
-            let (ch, r) = f(v.get(db, key), now)?;
+            let (ch, r) = f(v.slot(db, key), now)?;
             match ch {
                 Change::Keep => {}
                 Change::Delete => {
                     v.del(db, key).map_err(|_| KErr::Full)?;
                 }
-                Change::Set(e) => v.set(db, key, e).map_err(|_| KErr::Full)?,
+                Change::Set(e) => v.set_slot(db, key, e).map_err(|_| KErr::Full)?,
             }
             Ok(r)
         });
@@ -2349,6 +2696,11 @@ impl Session {
         let mut i = 2;
         while i < args.len() {
             let opt = upper(arg(args, i));
+            if opt == "NOVALUES"
+                && let Some(spec) = &p.data_types.hash_commands
+            {
+                return Done::reply(self.err(&spec.novalues, "scan", args));
+            }
             let Some(val) = args.get(i + 1) else {
                 return Done::reply(self.err(&p.errors.syntax, "scan", args));
             };
@@ -2407,7 +2759,7 @@ impl Session {
                 .filter(|k| pat.as_deref().is_none_or(|pt| glob_match(pt, k, false)))
                 .filter(|k| {
                     ty.as_deref()
-                        .is_none_or(|t| v.get(db, k).is_some_and(|e| e.data.type_name() == t))
+                        .is_none_or(|t| v.slot(db, k).is_some_and(|e| e.data.type_name() == t))
                 })
                 .collect()
         });
@@ -2457,16 +2809,22 @@ impl Session {
             Ok(n)
         });
         match r {
-            Ok(n) => Done::reply(count(n)),
+            Ok(n) => {
+                if n == 0 {
+                    self.prop = server::Prop::Nothing;
+                }
+                Done::reply(count(n))
+            }
             Err(crate::keyspace::Full) => Done::reply(self.kerr(KErr::Full, "del", args)),
         }
     }
 
-    fn string_of(e: Option<Entry>) -> Result<Option<Bytes>, KErr> {
+    fn string_of(e: Option<Slot>) -> Result<Option<Bytes>, KErr> {
         match e {
             None => Ok(None),
-            Some(Entry {
-                data: Data::Str(b), ..
+            Some(Slot {
+                data: Stored::Str(b),
+                ..
             }) => Ok(Some(b)),
             Some(_) => Err(KErr::WrongType),
         }
@@ -2491,8 +2849,8 @@ impl Session {
                 self.modify(canon, args, &key, |e, _| {
                     let v = Self::string_of(e)?;
                     Ok((
-                        Change::Set(Entry {
-                            data: Data::Str(new),
+                        Change::Set(Slot {
+                            data: Stored::Str(new),
                             expire_at_ms: None,
                         }),
                         v,
@@ -2504,6 +2862,23 @@ impl Session {
                 Self::string_of(e).map_err(|e| self.kerr(e, canon, args))
             }
         };
+        match &r {
+            Ok(v) if canon == "getdel" => {
+                self.prop = if v.is_some() {
+                    server::Prop::Instead(vec![vec![Bytes::from_static(b"DEL"), Bytes::from(key)]])
+                } else {
+                    server::Prop::Nothing
+                };
+            }
+            Ok(_) if canon == "getset" => {
+                self.prop = server::Prop::Instead(vec![vec![
+                    Bytes::from_static(b"SET"),
+                    Bytes::from(key),
+                    args.get(2).cloned().unwrap_or_default(),
+                ]]);
+            }
+            _ => {}
+        }
         match r {
             Err(reply) => Done::reply(reply),
             Ok(v) if canon == "strlen" => Done::reply(count(v.map_or(0, |b| b.len()))),
@@ -2514,10 +2889,14 @@ impl Session {
     /// Absolute expiry from a relative or absolute amount in seconds or milliseconds.
     fn expiry(now: u64, n: i64, millis: bool, absolute: bool) -> Option<u64> {
         let ms = if millis { n } else { n.checked_mul(1000)? };
+        let ms = u64::try_from(ms).ok()?;
         if absolute {
-            u64::try_from(ms).ok()
+            Some(ms)
         } else {
-            now.checked_add(u64::try_from(ms).ok()?)
+            // The server's clock is a signed 64-bit number of milliseconds.
+            let at = now.checked_add(ms)?;
+            i64::try_from(at).ok()?;
+            Some(at)
         }
     }
 
@@ -2552,15 +2931,21 @@ impl Session {
         }
         let key = arg(args, 1).to_vec();
         let val = Bytes::copy_from_slice(arg(args, 2));
+        let streamed = val.clone();
+        let mut expires = None;
         let r = self.modify("set", args, &key, |e, now| {
-            if get && e.as_ref().is_some_and(|e| !matches!(e.data, Data::Str(_))) {
+            if get
+                && e.as_ref()
+                    .is_some_and(|e| !matches!(e.data, Stored::Str(_)))
+            {
                 return Err(KErr::WrongType);
             }
             let exists = e.is_some();
             let old_ttl = e.as_ref().and_then(|e| e.expire_at_ms);
             let old = match e {
-                Some(Entry {
-                    data: Data::Str(b), ..
+                Some(Slot {
+                    data: Stored::Str(b),
+                    ..
                 }) => Some(b),
                 _ => None,
             };
@@ -2568,18 +2953,40 @@ impl Session {
                 return Ok((Change::Keep, (false, old)));
             }
             let expire_at_ms = match exp {
-                Some((n, ms, abs)) => Some(Self::expiry(now, n, ms, abs).ok_or(KErr::NotInteger)?),
+                Some((n, ms, abs)) => Some(Self::expiry(now, n, ms, abs).ok_or(KErr::Expire)?),
                 None if keepttl => old_ttl,
                 None => None,
             };
+            expires = expire_at_ms.filter(|_| exp.is_some());
             Ok((
-                Change::Set(Entry {
-                    data: Data::Str(val),
+                Change::Set(Slot {
+                    data: Stored::Str(val),
                     expire_at_ms,
                 }),
                 (true, old),
             ))
         });
+        if let Ok((written, _)) = &r {
+            self.prop = match (written, expires) {
+                (false, _) => server::Prop::Nothing,
+                // Replicas get the absolute expiry, and never `GET`.
+                (true, Some(at)) => server::Prop::Instead(vec![vec![
+                    Bytes::from_static(b"SET"),
+                    Bytes::from(key),
+                    streamed,
+                    Bytes::from_static(b"PXAT"),
+                    Bytes::from(at.to_string()),
+                ]]),
+                (true, None) if get => server::Prop::Instead(vec![
+                    args.iter()
+                        .enumerate()
+                        .filter(|(i, a)| *i < 3 || !a.eq_ignore_ascii_case(b"GET"))
+                        .map(|(_, a)| a.clone())
+                        .collect(),
+                ]),
+                (true, None) => server::Prop::AsSent,
+            };
+        }
         match r {
             Err(reply) => Done::reply(reply),
             Ok((_, old)) if get => Done::reply(Reply::V(opt_bulk(old))),
@@ -2598,13 +3005,16 @@ impl Session {
                     return Ok((Change::Keep, 0));
                 }
                 Ok((
-                    Change::Set(Entry {
-                        data: Data::Str(val),
+                    Change::Set(Slot {
+                        data: Stored::Str(val),
                         expire_at_ms: None,
                     }),
                     1,
                 ))
             });
+            if matches!(r, Ok(0)) {
+                self.prop = server::Prop::Nothing;
+            }
             return Done::reply(r.map_or_else(|e| e, int));
         }
         let Some(n) = parse_int(arg(args, 2)) else {
@@ -2615,19 +3025,29 @@ impl Session {
         }
         let val = Bytes::copy_from_slice(arg(args, 3));
         let millis = canon == "psetex";
+        let streamed = val.clone();
         let r = self.modify(canon, args, &key, |_, now| {
-            let at = Self::expiry(now, n, millis, false).ok_or(KErr::NotInteger)?;
+            let at = Self::expiry(now, n, millis, false).ok_or(KErr::Expire)?;
             Ok((
-                Change::Set(Entry {
-                    data: Data::Str(val),
+                Change::Set(Slot {
+                    data: Stored::Str(val),
                     expire_at_ms: Some(at),
                 }),
-                (),
+                at,
             ))
         });
         match r {
             Err(reply) => Done::reply(reply),
-            Ok(()) => Done::reply(self.ok()),
+            Ok(at) => {
+                self.prop = server::Prop::Instead(vec![vec![
+                    Bytes::from_static(b"SET"),
+                    Bytes::from(key),
+                    streamed,
+                    Bytes::from_static(b"PXAT"),
+                    Bytes::from(at.to_string()),
+                ]]);
+                Done::reply(self.ok())
+            }
         }
     }
 
@@ -2635,11 +3055,12 @@ impl Session {
         let vals = args
             .iter()
             .skip(1)
-            .map(|k| match self.read(k) {
-                Some(Entry {
-                    data: Data::Str(b), ..
-                }) => Value::Bulk(b),
-                _ => Value::Null,
+            .map(|k| {
+                // Without a copy of a value that is not a string.
+                self.peek_value(k, |slot| match slot.map(|s| &s.data) {
+                    Some(Stored::Str(b)) => Value::Bulk(b.clone()),
+                    _ => Value::Null,
+                })
             })
             .collect();
         Done::reply(Reply::V(Value::Array(vals)))
@@ -2659,11 +3080,11 @@ impl Session {
             .collect();
         let r = self.view(|v| {
             for (k, val) in pairs {
-                v.set(
+                v.set_slot(
                     db,
                     &k,
-                    Entry {
-                        data: Data::Str(val),
+                    Slot {
+                        data: Stored::Str(val),
                         expire_at_ms: None,
                     },
                 )?;
@@ -2685,7 +3106,11 @@ impl Session {
                 Some(n) if canon == "incrby" => n,
                 Some(n) => match n.checked_neg() {
                     Some(n) => n,
-                    None => return Done::reply(self.err(&p.errors.not_integer, canon, args)),
+                    None => {
+                        let spec = p.data_types.core.as_ref().map(|c| &c.decr_overflow);
+                        let spec = spec.unwrap_or(&p.errors.not_integer);
+                        return Done::reply(self.err(spec, canon, args));
+                    }
                 },
                 None => return Done::reply(self.err(&p.errors.not_integer, canon, args)),
             },
@@ -2697,10 +3122,10 @@ impl Session {
                 None => 0,
                 Some(b) => parse_int(&b).ok_or(KErr::NotInteger)?,
             };
-            let n = cur.checked_add(by).ok_or(KErr::NotInteger)?;
+            let n = cur.checked_add(by).ok_or(KErr::Overflow)?;
             Ok((
-                Change::Set(Entry {
-                    data: Data::Str(Bytes::from(n.to_string())),
+                Change::Set(Slot {
+                    data: Stored::Str(Bytes::from(n.to_string())),
                     expire_at_ms: ttl,
                 }),
                 n,
@@ -2713,7 +3138,9 @@ impl Session {
         let key = arg(args, 1).to_vec();
         let add = arg(args, 2).to_vec();
         let max = self.p.limits.max_bulk_len;
+        let mut existed = false;
         let r = self.modify("append", args, &key, |e, _| {
+            existed = e.is_some();
             let ttl = e.as_ref().and_then(|e| e.expire_at_ms);
             let mut cur = Self::string_of(e)?.map(|b| b.to_vec()).unwrap_or_default();
             if cur.len().saturating_add(add.len()) > max {
@@ -2722,13 +3149,16 @@ impl Session {
             cur.extend_from_slice(&add);
             let n = cur.len();
             Ok((
-                Change::Set(Entry {
-                    data: Data::Str(Bytes::from(cur)),
+                Change::Set(Slot {
+                    data: Stored::Str(Bytes::from(cur)),
                     expire_at_ms: ttl,
                 }),
                 n,
             ))
         });
+        if existed && r.is_ok() {
+            self.mark_raw(&key);
+        }
         Done::reply(r.map_or_else(|e| e, count))
     }
 
@@ -2748,16 +3178,24 @@ impl Session {
             }
         }
         if (nx && (xx || gt || lt)) || (gt && lt) {
-            return Done::reply(self.err(&p.errors.syntax, canon, args));
+            let spec = p.data_types.core.as_ref().map(|c| {
+                if nx && (xx || gt || lt) {
+                    &c.expire_options
+                } else {
+                    &c.gt_lt_options
+                }
+            });
+            return Done::reply(self.err(spec.unwrap_or(&p.errors.syntax), canon, args));
         }
         let millis = canon.starts_with('p');
         let absolute = canon.ends_with("at");
         let key = arg(args, 1).to_vec();
+        let mut applied = server::Prop::Nothing;
         let r = self.modify(canon, args, &key, |e, now| {
             let Some(mut e) = e else {
                 return Ok((Change::Keep, 0));
             };
-            let at = Self::expiry(now, n.max(0), millis, absolute).ok_or(KErr::NotInteger)?;
+            let at = Self::expiry(now, n.max(0), millis, absolute).ok_or(KErr::Expire)?;
             let cur = e.expire_at_ms;
             let allowed = !((nx && cur.is_some()) || (xx && cur.is_none()))
                 && !(gt && cur.is_none_or(|c| at <= c))
@@ -2766,11 +3204,21 @@ impl Session {
                 return Ok((Change::Keep, 0));
             }
             if n <= 0 || at <= now {
+                applied = server::Prop::Instead(vec![vec![
+                    Bytes::from_static(b"DEL"),
+                    Bytes::copy_from_slice(&key),
+                ]]);
                 return Ok((Change::Delete, 1));
             }
+            applied = server::Prop::Instead(vec![vec![
+                Bytes::from_static(b"PEXPIREAT"),
+                Bytes::copy_from_slice(&key),
+                Bytes::from(at.to_string()),
+            ]]);
             e.expire_at_ms = Some(at);
             Ok((Change::Set(e), 1))
         });
+        self.prop = applied;
         Done::reply(r.map_or_else(|e| e, int))
     }
 
@@ -2778,10 +3226,10 @@ impl Session {
         let now = self.now_ms();
         let n = match self.read(arg(args, 1)) {
             None => -2,
-            Some(Entry {
+            Some(Slot {
                 expire_at_ms: None, ..
             }) => -1,
-            Some(Entry {
+            Some(Slot {
                 expire_at_ms: Some(at),
                 ..
             }) => {
@@ -2805,6 +3253,9 @@ impl Session {
             }
             _ => Ok((Change::Keep, 0)),
         });
+        if matches!(r, Ok(0)) {
+            self.prop = server::Prop::Nothing;
+        }
         Done::reply(r.map_or_else(|e| e, int))
     }
 
@@ -2814,18 +3265,25 @@ impl Session {
         let db = self.db;
         let nx = canon == "renamenx";
         let r = self.view(|v| {
-            let Some(e) = v.get(db, &src) else {
+            let Some(e) = v.slot(db, &src) else {
                 return Ok(None);
             };
-            if nx && src != dst && v.get(db, &dst).is_some() {
+            if nx && src != dst && v.slot(db, &dst).is_some() {
                 return Ok(Some(0));
             }
             if src != dst {
-                v.set(db, &dst, e)?;
+                let raw = v.is_raw(db, &src);
+                v.set_slot(db, &dst, e)?;
+                if raw {
+                    v.mark_raw(db, &dst);
+                }
                 v.del(db, &src)?;
             }
             Ok(Some(1))
         });
+        if matches!(r, Ok(Some(0))) || src == dst {
+            self.prop = server::Prop::Nothing;
+        }
         match r {
             Err(crate::keyspace::Full) => Done::reply(self.kerr(KErr::Full, canon, args)),
             Ok(None) => Done::reply(self.err(&p.errors.no_such_key, canon, args)),
@@ -2836,11 +3294,11 @@ impl Session {
 
     // Hashes ----------------------------------------------------------------------------------
 
-    fn hash_of(e: Option<Entry>) -> Typed<Vec<(Bytes, Bytes)>> {
+    fn hash_of(e: Option<Slot>) -> Typed<Vec<(Bytes, Bytes)>> {
         match e {
             None => Ok(None),
-            Some(Entry {
-                data: Data::Hash(kv),
+            Some(Slot {
+                data: Stored::Hash(kv),
                 expire_at_ms,
             }) => Ok(Some((kv, expire_at_ms))),
             Some(_) => Err(KErr::WrongType),
@@ -2863,24 +3321,33 @@ impl Session {
         let r = self.modify(canon, args, &key, |e, _| {
             let (mut kv, ttl) = Self::hash_of(e)?.unwrap_or_default();
             let mut added = 0i64;
+            let mut index = Finder::new(kv.iter().map(|(k, _)| k), pairs.len());
             for (f, v) in pairs {
-                match kv.iter_mut().find(|(k, _)| *k == f) {
+                let at = index.find(kv.iter().map(|(k, _)| k), &f);
+                match at.and_then(|i| kv.get_mut(i)) {
                     Some(_) if only_new => {}
                     Some(slot) => slot.1 = v,
                     None => {
+                        index.appended(&f, kv.len());
                         kv.push((f, v));
                         added = added.saturating_add(1);
                     }
                 }
             }
-            Ok((
-                Change::Set(Entry {
-                    data: Data::Hash(kv),
+            // `HSETNX` of a field that is there writes nothing.
+            let change = if only_new && added == 0 {
+                Change::Keep
+            } else {
+                Change::Set(Slot {
+                    data: Stored::Hash(kv),
                     expire_at_ms: ttl,
-                }),
-                added,
-            ))
+                })
+            };
+            Ok((change, added))
         });
+        if only_new && matches!(r, Ok(0)) {
+            self.prop = server::Prop::Nothing;
+        }
         match r {
             Err(reply) => Done::reply(reply),
             Ok(_) if canon == "hmset" => Done::reply(self.ok()),
@@ -2894,7 +3361,11 @@ impl Session {
             Err(e) => return Done::reply(self.kerr(e, canon, args)),
             Ok(h) => h.map(|(kv, _)| kv).unwrap_or_default(),
         };
-        let field = |f: &[u8]| kv.iter().find(|(k, _)| k == f).map(|(_, v)| v.clone());
+        let index = Finder::new(kv.iter().map(|(k, _)| k), args.len().saturating_sub(2));
+        let field = |f: &[u8]| {
+            let at = index.find(kv.iter().map(|(k, _)| k), f)?;
+            kv.get(at).map(|(_, v)| v.clone())
+        };
         let r = match canon {
             "hget" => Reply::V(opt_bulk(field(arg(args, 2)))),
             "hmget" => Reply::V(Value::Array(
@@ -2919,19 +3390,22 @@ impl Session {
 
     fn hdel(&mut self, args: &[Bytes]) -> Done {
         let key = arg(args, 1).to_vec();
-        let fields: Vec<Bytes> = args.iter().skip(2).cloned().collect();
+        let fields: HashSet<Bytes> = args.iter().skip(2).cloned().collect();
         let r = self.modify("hdel", args, &key, |e, _| {
             let Some((mut kv, ttl)) = Self::hash_of(e)? else {
                 return Ok((Change::Keep, 0));
             };
             let before = kv.len();
-            kv.retain(|(k, _)| !fields.contains(k));
+            kv.retain(|(k, _)| {
+                visited();
+                !fields.contains(k)
+            });
             let n = before.saturating_sub(kv.len());
             let ch = if kv.is_empty() {
                 Change::Delete
             } else if n > 0 {
-                Change::Set(Entry {
-                    data: Data::Hash(kv),
+                Change::Set(Slot {
+                    data: Stored::Hash(kv),
                     expire_at_ms: ttl,
                 })
             } else {
@@ -2939,6 +3413,9 @@ impl Session {
             };
             Ok((ch, n))
         });
+        if matches!(r, Ok(0)) {
+            self.prop = server::Prop::Nothing;
+        }
         Done::reply(r.map_or_else(|e| e, count))
     }
 
@@ -2955,15 +3432,15 @@ impl Session {
                 Some((_, v)) => parse_int(v).ok_or(KErr::NotInteger)?,
                 None => 0,
             };
-            let n = cur.checked_add(by).ok_or(KErr::NotInteger)?;
+            let n = cur.checked_add(by).ok_or(KErr::Overflow)?;
             let nv = Bytes::from(n.to_string());
             match kv.iter_mut().find(|(k, _)| *k == field) {
                 Some(slot) => slot.1 = nv,
                 None => kv.push((field, nv)),
             }
             Ok((
-                Change::Set(Entry {
-                    data: Data::Hash(kv),
+                Change::Set(Slot {
+                    data: Stored::Hash(kv),
                     expire_at_ms: ttl,
                 }),
                 n,
@@ -2989,15 +3466,15 @@ impl Session {
         let db = self.db;
         // In place: the list is not copied for each push.
         let r = self.view(|v| {
-            v.update(db, key, grow, |slot| {
+            v.update_slot(db, key, grow, |slot| {
                 if slot.is_none() {
-                    *slot = Some(Entry {
-                        data: Data::List(std::collections::VecDeque::new()),
+                    *slot = Some(Slot {
+                        data: Stored::List(std::collections::VecDeque::new()),
                         expire_at_ms: None,
                     });
                 }
                 match slot.as_mut().map(|e| &mut e.data) {
-                    Some(Data::List(l)) => {
+                    Some(Stored::List(l)) => {
                         for x in items {
                             if left {
                                 l.push_front(x.clone());
@@ -3021,17 +3498,21 @@ impl Session {
             None => None,
             Some(c) => match parse_int(c) {
                 Some(n) if n >= 0 => Some(usize::try_from(n).unwrap_or(usize::MAX)),
-                _ => return Done::reply(self.err(&p.errors.not_integer, canon, args)),
+                _ => {
+                    let spec = p.data_types.core.as_ref().map(|c| &c.positive);
+                    let spec = spec.unwrap_or(&p.errors.not_integer);
+                    return Done::reply(self.err(spec, canon, args));
+                }
             },
         };
         let key = arg(args, 1);
         let left = canon == "lpop";
         let db = self.db;
         let r = self.view(|v| {
-            v.update(db, key, 0, |slot| {
+            v.update_slot(db, key, 0, |slot| {
                 let (res, removed, empty) = match slot.as_mut().map(|e| &mut e.data) {
                     None => (Ok(None), 0, false),
-                    Some(Data::List(l)) => {
+                    Some(Stored::List(l)) => {
                         let mut out = Vec::new();
                         let mut removed = 0usize;
                         for _ in 0..n.unwrap_or(1) {
@@ -3054,7 +3535,13 @@ impl Session {
                 (res, 0, removed)
             })
         });
-        match (r.unwrap_or(Err(KErr::Full)), n) {
+        let r = r.unwrap_or(Err(KErr::Full));
+        if r.as_ref()
+            .is_ok_and(|v| v.as_ref().is_none_or(Vec::is_empty))
+        {
+            self.prop = server::Prop::Nothing;
+        }
+        match (r, n) {
             (Err(e), _) => Done::reply(self.kerr(e, canon, args)),
             (Ok(None), None) => Done::reply(null()),
             (Ok(None), Some(_)) => Done::reply(Reply::V(Value::NullArray)),
@@ -3084,12 +3571,12 @@ impl Session {
         let key = arg(args, 1);
         // Only the elements answered are copied.
         let (r, found) = self.view(|v| {
-            v.peek(db, key, |e| {
+            v.peek_slot(db, key, |e| {
                 let found = e.is_some();
                 let l = match e {
                     None => None,
-                    Some(Entry {
-                        data: Data::List(l),
+                    Some(Slot {
+                        data: Stored::List(l),
                         ..
                     }) => Some(l),
                     Some(_) => return (Err(KErr::WrongType), found),
@@ -3128,11 +3615,11 @@ impl Session {
 
     // Sets ------------------------------------------------------------------------------------
 
-    fn set_of(e: Option<Entry>) -> Typed<Vec<Bytes>> {
+    fn set_of(e: Option<Slot>) -> Typed<Vec<Bytes>> {
         match e {
             None => Ok(None),
-            Some(Entry {
-                data: Data::Set(s),
+            Some(Slot {
+                data: Stored::Set(s),
                 expire_at_ms,
             }) => Ok(Some((s, expire_at_ms))),
             Some(_) => Err(KErr::WrongType),
@@ -3149,26 +3636,28 @@ impl Session {
                 return Ok((Change::Keep, 0));
             }
             let (mut s, ttl) = existing.unwrap_or_default();
-            let mut n = 0usize;
-            for m in members {
-                let pos = s.iter().position(|x| *x == m);
-                match (add, pos) {
-                    (true, None) => {
+            let before = s.len();
+            if add {
+                let mut index = Finder::new(s.iter(), members.len());
+                for m in members {
+                    if index.find(s.iter(), &m).is_none() {
+                        index.appended(&m, s.len());
                         s.push(m);
-                        n = n.saturating_add(1);
                     }
-                    (false, Some(i)) => {
-                        s.remove(i);
-                        n = n.saturating_add(1);
-                    }
-                    _ => {}
                 }
+            } else {
+                let gone: HashSet<Bytes> = members.into_iter().collect();
+                s.retain(|m| {
+                    visited();
+                    !gone.contains(m)
+                });
             }
+            let n = before.abs_diff(s.len());
             let ch = if s.is_empty() {
                 Change::Delete
             } else if n > 0 {
-                Change::Set(Entry {
-                    data: Data::Set(s),
+                Change::Set(Slot {
+                    data: Stored::Set(s),
                     expire_at_ms: ttl,
                 })
             } else {
@@ -3176,6 +3665,9 @@ impl Session {
             };
             Ok((ch, n))
         });
+        if matches!(r, Ok(0)) {
+            self.prop = server::Prop::Nothing;
+        }
         Done::reply(r.map_or_else(|e| e, count))
     }
 
@@ -3188,7 +3680,9 @@ impl Session {
         let r = match canon {
             "scard" => count(s.len()),
             "sismember" => int(i64::from(s.iter().any(|x| x == arg(args, 2)))),
-            _ => Reply::V(Value::Set(s.into_iter().map(Value::Bulk).collect())),
+            _ => Reply::V(Value::Set(
+                extra::set_order(s).into_iter().map(Value::Bulk).collect(),
+            )),
         };
         Done::reply(r)
     }
@@ -3248,7 +3742,12 @@ impl Session {
             let mut s = self.render(&p.info.header, &hv);
             s.push_str("\r\n");
             for l in &sec.lines {
-                s.push_str(&self.render(l, &[]));
+                let line = self.render(l, &[]);
+                // A line of placeholders that expand to nothing (no replica) is left out.
+                if line.is_empty() && !l.source().is_empty() {
+                    continue;
+                }
+                s.push_str(&line);
                 s.push_str("\r\n");
             }
             if let Some(kind) = sec.stats {
@@ -3282,13 +3781,13 @@ impl Session {
     /// Key-size distribution lines of every non-empty database.
     fn keysizes(&self, ks: &crate::persona::KeysizesSpec) -> Vec<String> {
         let dbs = self.p.server.databases;
-        let per_db: Vec<(u32, Vec<Entry>)> = self.view(|v| {
+        let per_db: Vec<(u32, Vec<Slot>)> = self.view(|v| {
             (0..dbs)
                 .map(|d| {
                     let keys = v.keys(d);
-                    (d, keys.iter().filter_map(|k| v.get(d, k)).collect())
+                    (d, keys.iter().filter_map(|k| v.slot(d, k)).collect())
                 })
-                .filter(|(_, e): &(u32, Vec<Entry>)| !e.is_empty())
+                .filter(|(_, e): &(u32, Vec<Slot>)| !e.is_empty())
                 .collect()
         });
         let label = |floor: u64| -> String {
@@ -3310,10 +3809,10 @@ impl Session {
                     std::collections::BTreeMap::new();
                 for e in &entries {
                     let size = match (&e.data, k.kind.as_str()) {
-                        (Data::Str(b), "string") => b.len(),
-                        (Data::List(l), "list") => l.len(),
-                        (Data::Set(m), "set") => m.len(),
-                        (Data::Hash(h), "hash") => h.len(),
+                        (Stored::Str(b), "string") => b.len(),
+                        (Stored::List(l), "list") => l.len(),
+                        (Stored::Set(m), "set") => m.len(),
+                        (Stored::Hash(h), "hash") => h.len(),
                         _ => continue,
                     };
                     let size = u64::try_from(size).unwrap_or(u64::MAX);
@@ -3416,17 +3915,17 @@ impl Session {
             Some("INFO") if args.len() == 2 => {
                 Done::reply(Reply::V(Value::Array(t.entries.clone())))
             }
-            Some("INFO") => Done::reply(Reply::V(Value::Array(
-                names()
-                    .map(|n| t.by_name.get(&n).cloned().unwrap_or(Value::Null))
-                    .collect(),
-            ))),
+            Some("INFO") => Done::reply(Reply::V(Value::Array(up_to(
+                names().map(|n| t.by_name.get(&n).cloned().unwrap_or(Value::Null)),
+                p.limits.max_output_buffer,
+                Value::payload_len,
+            )))),
             Some("DOCS") if args.len() == 2 => Done::reply(Reply::V(Value::Map(t.docs.clone()))),
-            Some("DOCS") => Done::reply(Reply::V(Value::Map(
-                names()
-                    .filter_map(|n| t.docs_by_name.get(&n).cloned())
-                    .collect(),
-            ))),
+            Some("DOCS") => Done::reply(Reply::V(Value::Map(up_to(
+                names().filter_map(|n| t.docs_by_name.get(&n).cloned()),
+                p.limits.max_output_buffer,
+                |(k, v)| k.payload_len().saturating_add(v.payload_len()),
+            )))),
             _ => return None,
         })
     }
@@ -3473,32 +3972,47 @@ impl Session {
         let p = Arc::clone(&self.p);
         match upper(arg(args, 1)).as_str() {
             "GET" => {
+                let wild = |a: &[u8]| a.iter().any(|b| matches!(b, b'*' | b'?' | b'['));
                 let mut pairs = Vec::new();
                 let mut seen: BTreeSet<String> = BTreeSet::new();
+                // Each parameter is looked at once for the plain names, however many there
+                // are, and once for each distinct pattern, of which only so many are used.
+                let mut plain: HashSet<Vec<u8>> = HashSet::new();
+                let mut patterns: BTreeSet<Vec<u8>> = BTreeSet::new();
+                for a in args.iter().skip(2) {
+                    let lower = a.to_ascii_lowercase();
+                    let escaped = a.contains(&b'\\');
+                    if !wild(a) && (p.config_echo_exact_name || !escaped) {
+                        plain.insert(lower);
+                    } else if patterns.len() < MAX_CONFIG_PATTERNS {
+                        patterns.insert(lower);
+                    }
+                }
                 if p.config_echo_exact_name {
                     // Exact names first, answered with the name as sent; then patterns.
-                    for a in args.iter().skip(2) {
-                        if a.iter().any(|b| matches!(b, b'*' | b'?' | b'[')) {
-                            continue;
-                        }
-                        if let Some(c) = p
-                            .config
-                            .iter()
-                            .find(|c| c.name.as_bytes().eq_ignore_ascii_case(a))
-                            && seen.insert(c.name.clone())
+                    let by_name: HashMap<Vec<u8>, &str> = p
+                        .config
+                        .iter()
+                        .map(|c| (c.name.as_bytes().to_ascii_lowercase(), c.name.as_str()))
+                        .collect();
+                    for a in args.iter().skip(2).filter(|a| !wild(a)) {
+                        if let Some(&name) = by_name.get(&a.to_ascii_lowercase())
+                            && !seen.contains(name)
                         {
-                            let v = self.config_value(&c.name).unwrap_or_default();
+                            seen.insert(name.to_owned());
+                            let v = self.config_value(name).unwrap_or_default();
                             pairs.push((bulk(a.clone()), bulk(Bytes::from(v))));
                         }
                     }
                 }
                 for c in &p.config {
+                    let named = !p.config_echo_exact_name
+                        && plain.contains(&c.name.as_bytes().to_ascii_lowercase());
                     if !seen.contains(&c.name)
-                        && args.iter().skip(2).any(|pat| {
-                            (!p.config_echo_exact_name
-                                || pat.iter().any(|b| matches!(b, b'*' | b'?' | b'[')))
-                                && glob_match(&pat.to_ascii_lowercase(), c.name.as_bytes(), true)
-                        })
+                        && (named
+                            || patterns
+                                .iter()
+                                .any(|pat| glob_match(pat, c.name.as_bytes(), true)))
                     {
                         seen.insert(c.name.clone());
                         let v = self.config_value(&c.name).unwrap_or_default();
@@ -3513,7 +4027,8 @@ impl Session {
                     return Done::reply(self.err(&p.errors.wrong_arity, "config|set", args));
                 }
                 let mut refusal = None;
-                let mut accepted = Vec::new();
+                let mut accepted: Vec<(String, String)> = Vec::new();
+                let mut named = HashSet::new();
                 for pair in rest.chunks(2) {
                     let (k, v) = (
                         pair.first().cloned().unwrap_or_default(),
@@ -3521,12 +4036,16 @@ impl Session {
                     );
                     let name = lossy(&k).to_ascii_lowercase();
                     let param = p.config.iter().find(|c| c.name.eq_ignore_ascii_case(&name));
+                    let twice = !named.insert(name.clone());
                     let verdict = match param {
                         None => Some(&p.errors.config_unknown),
+                        Some(_) if twice && p.errors.config_duplicate.is_some() => {
+                            p.errors.config_duplicate.as_ref()
+                        }
                         Some(c) if c.set_error.is_some() => c.set_error.as_ref(),
                         Some(c) if !c.settable => Some(&p.errors.config_immutable),
-                        Some(c) if Self::kind_refuses(c.kind.as_ref(), &v) => {
-                            c.kind.as_ref().map(crate::persona::ConfigKind::error)
+                        Some(c) if c.kind.as_ref().is_some_and(|k| k.refusal(&v).is_some()) => {
+                            c.kind.as_ref().and_then(|k| k.refusal(&v))
                         }
                         Some(_) if name == "dir" => p
                             .persistence
@@ -3542,7 +4061,7 @@ impl Session {
                     };
                     self.emit(RedisEventKind::ConfigSet {
                         param: self.rec(&k),
-                        value: if secret_config(&k) {
+                        value: if secrets::secret_config(&k) {
                             Arg::redacted(v.len())
                         } else {
                             self.rec(&v)
@@ -3559,7 +4078,10 @@ impl Session {
                             refusal = Some(self.build(spec, &vars));
                         }
                         Some(_) => {}
-                        None => accepted.push((name, lossy(&v))),
+                        None => {
+                            let kept = param.and_then(|c| c.kind.as_ref()).and_then(|k| k.kept(&v));
+                            accepted.push((name, kept.unwrap_or_else(|| lossy(&v))));
+                        }
                     }
                 }
                 if let Some(r) = refusal {
@@ -3697,8 +4219,10 @@ impl Session {
         let (host, port) = (arg(args, 1), arg(args, 2));
         let reset = host.eq_ignore_ascii_case(b"NO") && port.eq_ignore_ascii_case(b"ONE");
         if !reset && !parse_int(port).is_some_and(|n| (0..=65_535).contains(&n)) {
+            // With the core block: the same text for a port out of range.
+            let any = p.data_types.core.is_some();
             let spec = match (&p.errors.invalid_master_port, parse_int(port)) {
-                (Some(s), None) => s,
+                (Some(s), n) if any || n.is_none() => s,
                 _ => &p.errors.not_integer,
             };
             return Done::reply(self.err(spec, &up.to_ascii_lowercase(), args));
@@ -3709,7 +4233,14 @@ impl Session {
             port: self.rec(port),
             reset,
         });
-        self.set_replica_of((!reset).then(|| (raw_text(host), raw_text(port))));
+        let master = (!reset).then(|| (raw_text(host), raw_text(port)));
+        if let Some(c) = p.data_types.core.as_deref()
+            && master.is_some()
+            && self.replica_of() == master
+        {
+            return Done::reply(self.build(&c.already_master, &[]));
+        }
+        self.set_replica_of(master);
         let spec = if reset {
             &p.replies.replicaof_no_one
         } else {
@@ -3781,13 +4312,23 @@ impl Session {
                         .is_some_and(|x| x.eq_ignore_ascii_case(s))
                 })
                 .map(|r| &r.reply),
-            None => Self::find_recorded(&p, &up, args, false),
+            None => self.find_recorded(&p, &up, args, false),
         };
-        let noscript = canon.starts_with("evalsha")
-            && recorded.is_none()
-            && !sha
-                .as_ref()
-                .is_some_and(|s| self.scripts.iter().any(|(x, _)| x == s));
+        let cached = sha.as_ref().and_then(|s| {
+            self.scripts
+                .iter()
+                .find(|(x, _)| x == s)
+                .map(|(_, body)| body.clone())
+        });
+        let noscript = canon.starts_with("evalsha") && recorded.is_none() && cached.is_none();
+        // Without a recorded answer, the few scripts that can be run are.
+        let computed = match (&sha, recorded) {
+            (Some(s), None) if !noscript => {
+                let body = cached.unwrap_or_else(|| first.clone());
+                self.run_script(canon, args, s, &body)
+            }
+            _ => None,
+        };
         self.emit(RedisEventKind::Script {
             command: up.clone(),
             sha1: sha,
@@ -3795,10 +4336,13 @@ impl Session {
             numkeys: Some(numkeys),
             keys: self.rec_all(keys),
             args: self.rec_all(argv),
-            answered: recorded.is_some(),
+            answered: recorded.is_some() || computed.is_some(),
         });
         if noscript {
             return Done::reply(self.err(&p.errors.noscript, canon, args));
+        }
+        if let Some(done) = computed {
+            return done;
         }
         match recorded {
             Some(spec) => Done::recorded(self.build(spec, &[])),
@@ -3974,6 +4518,7 @@ impl Session {
             ]));
         }
         replies.push(count(replies.len()));
+        self.prop = server::Prop::Instead(vec![args.to_vec()]);
         Done::many(replies)
     }
 
@@ -3985,15 +4530,24 @@ impl Session {
             return Done::reply(self.err(&p.errors.exec_without_multi, canon, args));
         };
         if std::mem::take(&mut self.multi_dirty) {
+            self.unwatch_all();
             return Done::reply(self.err(&p.errors.exec_abort, canon, args));
         }
+        let broken = self.watch_broken();
+        self.unwatch_all();
+        if broken {
+            return Done::reply(Reply::V(Value::NullArray));
+        }
         let mut results = Vec::new();
+        let mut held = 0usize;
         let mut end = None;
         let queued_mem = queue
             .iter()
             .map(|c| c.iter().map(Bytes::len).sum::<usize>())
             .sum::<usize>();
         self.exec_queue = Some((queue.len(), queued_mem));
+        // In rewrite mode the transaction is streamed whole, at the end.
+        let mut streamed: Vec<(u32, Vec<Bytes>)> = Vec::new();
         for q in queue {
             // `CLIENT INFO` inside the transaction shows the queued command being run.
             self.cur_argc = q.len();
@@ -4003,6 +4557,7 @@ impl Session {
                 continue;
             };
             let c = spec.name.to_ascii_lowercase();
+            self.prop = server::Prop::AsSent;
             let d = match c.as_str() {
                 "hello" => self.hello(&q).await,
                 "auth" => self.auth(&q).await,
@@ -4012,7 +4567,18 @@ impl Session {
             if let Some(full) = Self::full_name(&p, &q) {
                 self.stat_call(&full, failed);
             }
-            self.wrote(&spec.flags, &q, failed);
+            let cmds = self.stream_of(&spec.flags, &q, failed);
+            if self.rewrites() {
+                streamed.extend(cmds);
+            } else {
+                self.stream(cmds);
+            }
+            held = held.saturating_add(payload_len(&d.replies));
+            if held > p.limits.max_output_buffer {
+                // The reply cannot be sent: nothing more is run or kept for it.
+                self.exec_queue = None;
+                return Done::many(Vec::new()).closing(EndReason::OutputLimit);
+            }
             results.extend(d.replies);
             if d.end.is_some() {
                 end = d.end;
@@ -4020,6 +4586,13 @@ impl Session {
             }
         }
         self.exec_queue = None;
+        if streamed.len() > 1 {
+            let first = streamed.first().map_or(self.db, |c| c.0);
+            let last = streamed.last().map_or(self.db, |c| c.0);
+            streamed.insert(0, (first, vec![Bytes::from_static(b"MULTI")]));
+            streamed.push((last, vec![Bytes::from_static(b"EXEC")]));
+        }
+        self.stream(streamed);
         let mut d = Done::reply(self.agg_array(results));
         d.end = end;
         d
@@ -4053,7 +4626,7 @@ impl Session {
         let dump = if p.keyspace_layout.is_some() {
             self.ordered_dump()
         } else {
-            self.view(|v| v.dump(p.server.databases))
+            self.view(|v| v.dump_slots(p.server.databases))
         };
         let meta = PersistMeta {
             trigger: trigger.to_owned(),
@@ -4066,7 +4639,8 @@ impl Session {
         let cap = p.limits.max_persist_bytes;
         let (mut sent, mut size, mut truncated) = (0usize, 0u64, false);
         let mut sha = Sha256::new();
-        let keys = rdb::write_encoded(&header, &enc, &dump, &mut |chunk| {
+        let zset = self.rdb_zset_limits();
+        let keys = rdb::write_slots(&header, &enc, zset, &dump, &mut |chunk| {
             sha.update(chunk);
             size = size.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
             let room = cap.saturating_sub(sent);
@@ -4142,5 +4716,86 @@ mod tests {
         assert_eq!(human_bytes(512), "512B");
         assert_eq!(human_bytes(2048), "2.00K");
         assert!(arity_ok(-2, 3) && !arity_ok(2, 3) && arity_ok(2, 2));
+    }
+
+    #[tokio::test]
+    async fn writes_to_large_sets_and_hashes_look_at_each_element_a_bounded_number_of_times() {
+        use std::sync::Arc;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const N: usize = 4_000;
+        let persona = crate::RedisPersona::from_yaml(include_str!(
+            "../tests/fixtures/captured-redis-8.12.2/persona.yaml"
+        ))
+        .expect("persona");
+        let env = Arc::new(rsh_base::TestEnv::new(1_767_225_600, 7));
+        let store = Arc::new(crate::keyspace::Store::empty(
+            crate::keyspace::StoreLimits::default(),
+            rsh_base::Env::now(env.as_ref()),
+        ));
+        let services = Arc::new(crate::RedisServices::new(store));
+        let (mut client, server) = tokio::io::duplex(1 << 20);
+        let task = tokio::spawn(crate::serve_connection(
+            server,
+            rsh_base::ConnInfo::for_test(),
+            Arc::new(persona),
+            services,
+            env,
+        ));
+        // Sends `command key` with `count` numbered arguments (pairs for a hash) and returns
+        // the steps the command took; the reply ends with a line of its own.
+        let mut run = async |words: &[&str], count: usize, pairs: bool| {
+            let mut args: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            for i in 0..count {
+                args.push(format!("m{i:05}"));
+                if pairs {
+                    args.push("v".into());
+                }
+            }
+            let mut wire = format!("*{}\r\n", args.len());
+            for a in &args {
+                wire.push_str(&format!("${}\r\n{a}\r\n", a.len()));
+            }
+            steps::take();
+            client.write_all(wire.as_bytes()).await.expect("write");
+            let mut reply = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = client.read(&mut chunk).await.expect("read");
+                reply.extend_from_slice(&chunk[..n]);
+                if n == 0 || reply.ends_with(b"\r\n") {
+                    break;
+                }
+            }
+            assert!(
+                !reply.starts_with(b"-"),
+                "{}",
+                String::from_utf8_lossy(&reply)
+            );
+            steps::take()
+        };
+        // At least one look per element and argument (so the counted path is the one taken),
+        // and not many more.
+        let linear = |steps: u64, what: &str| {
+            assert!(
+                (N as u64..=4 * N as u64).contains(&steps),
+                "{what}: {steps} steps for {N} elements and {N} arguments"
+            );
+        };
+        for (add, key, pairs) in [("SADD", "s", false), ("HSET", "h", true)] {
+            let first = run(&[add, key], N, pairs).await;
+            linear(first, add);
+            let again = run(&[add, key], N, pairs).await;
+            linear(again, add);
+        }
+        linear(run(&["SREM", "s"], N / 2, false).await, "SREM");
+        run(&["SADD", "s"], N / 2, false).await;
+        linear(run(&["HDEL", "h"], N / 2, false).await, "HDEL");
+        linear(
+            run(&["SPOP", "s", &(N / 2).to_string()], 0, false).await,
+            "SPOP",
+        );
+        task.abort();
     }
 }

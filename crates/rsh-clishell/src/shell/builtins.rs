@@ -8,13 +8,17 @@ use std::collections::BTreeMap;
 
 use base64::Engine as _;
 use minijinja::value::Value;
+use rsh_base::BoxFuture;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 
-use super::engine::{Outcome, ShellEngine};
-use super::fs::{FileKind, FileMeta, FsError, VPath};
+use super::engine::{Outcome, ShellEngine, ShellOpts};
+use super::fs::{Appended, FileKind, FileMeta, FsError, VPath};
 use super::interp::reads_stdin;
-use super::{awk, ls, net, printf, text};
+use super::octets;
+use super::syntax::valid_name;
+use super::vars::Saved;
+use super::{awk, ls, net, printf, text, unrun};
 use crate::engine::{Interaction, Response};
 use crate::event::{MissReason, ShellEvent, WriteCause};
 use crate::hooks::{FetchOutcome, FetchRequest};
@@ -112,14 +116,15 @@ pub fn parse_opts(
     Ok(o)
 }
 
-fn x1(k: &'static str, v: impl Into<Value>) -> BTreeMap<&'static str, Value> {
+pub(super) fn x1(k: &'static str, v: impl Into<Value>) -> BTreeMap<&'static str, Value> {
     let mut m = BTreeMap::new();
     m.insert(k, v.into());
     m
 }
 
-fn lossy(b: &[u8]) -> String {
-    String::from_utf8_lossy(b).into_owned()
+/// The value holding the bytes an expansion or a command line gave.
+fn value_of(b: &[u8]) -> String {
+    octets::decode(b)
 }
 
 /// Applies a `chmod` mode (octal or symbolic) to `cur`.
@@ -188,8 +193,14 @@ pub fn apply_mode(spec: &str, cur: u32, umask: u32, is_dir: bool) -> Option<u32>
     Some(mode)
 }
 
+/// What one `awk` step counts as in the line's work.
+const AWK_STEP_WORK: u64 = 4;
+
 impl ShellEngine {
     /// Runs built-in `imp` invoked as `name`.
+    ///
+    /// Shell scripts recurse through here, so the frame is kept small: the long table of
+    /// utilities is a function of its own.
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn builtin(
         &mut self,
@@ -201,8 +212,7 @@ impl ShellEngine {
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> Outcome {
-        let args: Vec<String> = argv.iter().skip(1).map(|a| lossy(a)).collect();
-        let argv_s: Vec<String> = argv.iter().map(|a| lossy(a)).collect();
+        let args: Vec<String> = argv.iter().skip(1).map(|a| value_of(a)).collect();
         // A filter without input of its own reads the enclosing compound's input, or the
         // terminal (`cat` echoes each line as it comes).
         let mut stdin = stdin;
@@ -225,65 +235,89 @@ impl ShellEngine {
         {
             return o;
         }
-        match imp {
-            "cd" => self.b_cd(name, &args),
-            "pwd" => Outcome::ok(format!("{}\n", self.cwd).into_bytes()),
-            "echo" => self.b_echo(argv),
-            "printf" => self.b_printf(name, argv),
-            "export" => self.b_export(name, &args),
-            "unset" => {
-                for a in &args {
-                    self.vars.shift_remove(a);
-                }
-                Outcome::default()
+        self.utility(imp, name, argv, args, stdin, tty, out, io)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn utility<'a>(
+        &'a mut self,
+        imp: &'a str,
+        name: &'a str,
+        argv: &'a [Vec<u8>],
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        tty: bool,
+        out: &'a mut Response,
+        io: &'a mut dyn Interaction,
+    ) -> BoxFuture<'a, Outcome> {
+        Box::pin(async move {
+            let argv_s: Vec<String> = argv.iter().map(|a| value_of(a)).collect();
+            match imp {
+                "cd" => self.b_cd(name, &args),
+                "pwd" => Outcome::ok(format!("{}\n", self.cwd).into_bytes()),
+                "echo" => self.b_echo(argv),
+                "printf" => self.b_printf(name, argv),
+                "export" => self.b_export(name, &args),
+                "env" => self.b_env(name, argv, stdin, tty, out, io).await,
+                "true" => Outcome::default(),
+                "false" => Outcome::status(1),
+                "exit" => self.b_exit(name, &args),
+                "history" => self.b_history(name, &args),
+                "which" => self.b_which(name, &args),
+                "type" => self.b_type(name, &args),
+                "command" => self.b_command(name, argv, stdin, tty, out, io).await,
+                "sleep" => self.b_sleep(name, &args),
+                "ls" => self.b_ls(name, &args, tty),
+                "cat" => self.b_cat(name, &args, stdin),
+                "head" | "tail" => self.b_head_tail(imp, name, &args, stdin),
+                "wc" => self.b_wc(name, &args, stdin),
+                "grep" => self.b_grep(name, &args, stdin),
+                "sort" => self.b_sort(name, &args, stdin),
+                "uniq" => self.b_uniq(name, &args, stdin),
+                "cut" => self.b_cut(name, &args, stdin),
+                "tr" => self.b_tr(name, &args, stdin),
+                "awk" => self.b_awk(name, &args, stdin),
+                "base64" => self.b_base64(name, &args, stdin),
+                "touch" => self.b_touch(name, &args),
+                "mkdir" => self.b_mkdir(name, &args),
+                "rm" => self.b_rm(name, &args),
+                "rmdir" => self.b_rmdir(name, &args),
+                "cp" => self.b_cp(name, &args),
+                "mv" => self.b_mv(name, &args),
+                "chmod" => self.b_chmod(name, &args),
+                "ln" => self.b_ln(name, &args),
+                "stat" => self.b_stat(name, &args),
+                "wget" => self.b_wget(name, &argv_s, &stdin).await,
+                "curl" => self.b_curl(name, &argv_s, tty, &stdin).await,
+                "tftp" => self.b_tftp(name, &argv_s).await,
+                "ftpget" => self.b_ftpget(name, &argv_s).await,
+                "sh" => self.b_sh(name, argv, stdin, out, io).await,
+                "source" => self.b_source(name, &args, out, io).await,
+                "busybox" => self.b_busybox(name, argv, stdin, tty, out, io).await,
+                "nohup" => self.b_nohup(name, argv, stdin, tty, out, io).await,
+                "dd" => self.b_dd(name, &args, stdin),
+                "tee" => self.b_tee(name, &args, stdin),
+                "xargs" => self.b_xargs(name, argv, stdin, out, io).await,
+                "sed" => self.b_sed(name, &args, stdin),
+                "md5sum" | "sha1sum" | "sha256sum" => self.b_digest(imp, name, &args, stdin),
+                "od" | "hexdump" => self.b_od(imp, name, &args, stdin),
+                "umask" => self.b_umask(name, &args),
+                "ulimit" => self.b_ulimit(name, &args),
+                "alias" => self.b_alias(name, &args),
+                "unalias" => self.b_unalias(name, &args),
+                "date" => self.b_date(name, &args),
+                _ => Outcome {
+                    missing: Some(MissReason::NotCaptured),
+                    ..Default::default()
+                },
             }
-            "env" => self.b_env(name, argv, stdin, tty, out, io).await,
-            "true" => Outcome::default(),
-            "false" => Outcome::status(1),
-            "exit" => self.b_exit(name, &args),
-            "history" => self.b_history(name, &args),
-            "which" => self.b_which(name, &args),
-            "type" => self.b_type(name, &args),
-            "command" => self.b_command(name, argv, stdin, tty, out, io).await,
-            "sleep" => self.b_sleep(name, &args),
-            "ls" => self.b_ls(name, &args, tty),
-            "cat" => self.b_cat(name, &args, stdin),
-            "head" | "tail" => self.b_head_tail(imp, name, &args, stdin),
-            "wc" => self.b_wc(name, &args, stdin),
-            "grep" => self.b_grep(name, &args, stdin),
-            "sort" => self.b_sort(name, &args, stdin),
-            "uniq" => self.b_uniq(name, &args, stdin),
-            "cut" => self.b_cut(name, &args, stdin),
-            "tr" => self.b_tr(name, &args, stdin),
-            "awk" => self.b_awk(name, &args, stdin),
-            "base64" => self.b_base64(name, &args, stdin),
-            "touch" => self.b_touch(name, &args),
-            "mkdir" => self.b_mkdir(name, &args),
-            "rm" => self.b_rm(name, &args),
-            "rmdir" => self.b_rmdir(name, &args),
-            "cp" => self.b_cp(name, &args),
-            "mv" => self.b_mv(name, &args),
-            "chmod" => self.b_chmod(name, &args),
-            "ln" => self.b_ln(name, &args),
-            "stat" => self.b_stat(name, &args),
-            "wget" => self.b_wget(name, &argv_s, &stdin).await,
-            "curl" => self.b_curl(name, &argv_s, tty, &stdin).await,
-            "tftp" => self.b_tftp(name, &argv_s).await,
-            "ftpget" => self.b_ftpget(name, &argv_s).await,
-            "sh" => self.b_sh(name, argv, stdin, out, io).await,
-            "source" => self.b_source(name, &args, out, io).await,
-            "busybox" => self.b_busybox(name, argv, stdin, tty, out, io).await,
-            "nohup" => self.b_nohup(name, argv, stdin, tty, out, io).await,
-            _ => Outcome {
-                missing: Some(MissReason::NotCaptured),
-                ..Default::default()
-            },
-        }
+        })
     }
 
     /// An option the emulation does not know: the dialect's text, flagged as a miss because
     /// the real command might accept it.
-    fn bad_option(&self, cmd: &str, opt: &str) -> Outcome {
+    pub(super) fn bad_option(&self, cmd: &str, opt: &str) -> Outcome {
         let mut o = Outcome::default();
         self.fail(
             &mut o,
@@ -308,9 +342,11 @@ impl ShellEngine {
             return vec![(None, stdin.clone().unwrap_or_default())];
         }
         let mut v = Vec::new();
+        // The first `-` reads standard input to its end; a second one finds nothing left.
+        let mut unread = stdin.as_ref();
         for f in files {
             if f == "-" {
-                v.push((None, stdin.clone().unwrap_or_default()));
+                v.push((None, unread.take().cloned().unwrap_or_default()));
                 continue;
             }
             match self.read_file(f) {
@@ -355,6 +391,9 @@ impl ShellEngine {
                 let Ok(entries) = self.fs.read_dir(&d) else {
                     continue;
                 };
+                if !self.pay_entries(entries.len()) {
+                    return (out, any_dir);
+                }
                 let mut subdirs = Vec::new();
                 for e in entries {
                     if budget == 0 {
@@ -439,21 +478,19 @@ impl ShellEngine {
         let mut o = Outcome::default();
         let mut print = false;
         let target = match args.first().map(String::as_str) {
-            None => self
-                .vars
-                .get("HOME")
-                .cloned()
-                .unwrap_or_else(|| self.user.home.clone()),
+            None => self.vars.get("HOME").unwrap_or(&self.user.home).to_owned(),
             Some("-") => match self.vars.get("OLDPWD") {
                 Some(v) => {
                     print = true;
-                    v.clone()
+                    v.to_owned()
                 }
                 None => {
                     self.fail(&mut o, name, "oldpwd_not_set", BTreeMap::new(), 1);
                     return o;
                 }
             },
+            // An empty operand is where the shell already is.
+            Some("") => self.cwd.to_string(),
             Some(a) => a.to_owned(),
         };
         let p = match self.path(&target) {
@@ -515,7 +552,7 @@ impl ShellEngine {
                 out.push(b' ');
             }
             if esc {
-                let (b, stop) = printf::echo_escapes(a, spec.hex_escapes);
+                let (b, stop) = printf::escapes(a, spec.hex_escapes, spec.octal_without_zero);
                 out.extend(b);
                 if stop {
                     return Outcome::ok(out);
@@ -530,21 +567,66 @@ impl ShellEngine {
         Outcome::ok(out)
     }
 
-    fn b_printf(&self, name: &str, argv: &[Vec<u8>]) -> Outcome {
-        let Some(fmt) = argv.get(1) else {
+    fn b_printf(&mut self, name: &str, argv: &[Vec<u8>]) -> Outcome {
+        let mut args = argv.get(1..).unwrap_or_default();
+        // `-v name`: into a variable instead of standard output (bash).
+        let mut into = None;
+        let assigns = self.d.option(name, "assign").and_then(Json::as_bool) == Some(true);
+        if assigns
+            && let [flag, var, rest @ ..] = args
+            && flag == b"-v"
+        {
+            into = Some(octets::decode(var));
+            args = rest;
+        }
+        if args.first().is_some_and(|a| a == b"--") {
+            args = args.get(1..).unwrap_or_default();
+        }
+        let Some((fmt, rest)) = args.split_first() else {
             let mut o = Outcome::default();
             self.fail(&mut o, name, "usage", BTreeMap::new(), 2);
             return o;
         };
-        let rest = argv.get(2..).unwrap_or_default();
-        Outcome::ok(printf::printf(fmt, rest, self.ctx.limits.max_output_bytes))
+        let hex = self
+            .d
+            .option(name, "hex_escapes")
+            .and_then(Json::as_bool)
+            .unwrap_or(true);
+        let (bytes, bad) = printf::printf_checked(fmt, rest, self.ctx.limits.max_output_bytes, hex);
+        let mut o = Outcome::ok(bytes);
+        // What could not be read as a number counts as zero, and the status says so.
+        if let Some(bad) = bad {
+            let status = self.d.status(name, "invalid_number").unwrap_or(1);
+            if let Some(t) = self.text(name, "invalid_number", x1("arg", octets::decode(&bad))) {
+                o.stderr = octets::encode(&t).into_owned();
+            }
+            o.status = status;
+        }
+        if let Some(var) = into {
+            let value = octets::decode(&std::mem::take(&mut o.stdout));
+            let element = var
+                .strip_suffix(']')
+                .and_then(|v| v.split_once('['))
+                .filter(|_| self.d.dialect.grammar.arrays);
+            match element {
+                Some((array, sub)) if valid_name(array.as_bytes()) => {
+                    if let Some(key) = self.element_key(array, sub) {
+                        self.set_element(array, &key, &value);
+                    }
+                }
+                None if valid_name(var.as_bytes()) => self.set_var(var, value),
+                _ => self.fail(&mut o, name, "invalid_identifier", x1("name", var), 2),
+            }
+        }
+        o
     }
 
     fn b_export(&mut self, name: &str, args: &[String]) -> Outcome {
         let mut o = Outcome::default();
+        let mut on = true;
         if args.is_empty() || args.iter().all(|a| a == "-p") {
             match self.text(name, "list", BTreeMap::new()) {
-                Some(t) => o.stdout = t.into_bytes(),
+                Some(t) => o.stdout = octets::encode(&t).into_owned(),
                 None => {
                     o.missing = Some(MissReason::MissingText {
                         key: format!("{name}.list"),
@@ -554,23 +636,29 @@ impl ShellEngine {
             return o;
         }
         for a in args {
+            match a.as_str() {
+                "-n" => {
+                    on = false;
+                    continue;
+                }
+                "-p" | "--" => continue,
+                _ => {}
+            }
             let (k, v) = match a.split_once('=') {
                 Some((k, v)) => (k, Some(v)),
                 None => (a.as_str(), None),
             };
-            let valid = k
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-            if !valid {
+            if !valid_name(k.as_bytes()) {
                 self.fail(&mut o, name, "invalid_identifier", x1("name", a.clone()), 1);
                 continue;
             }
-            // `export NAME` without a value only marks it; exports are not tracked.
             if let Some(v) = v {
                 self.set_var(k.to_owned(), v.to_owned());
+            } else if on && self.vars.declare(k, None, &self.ctx.limits).is_err() {
+                continue;
             }
+            // The mark stays through later assignments.
+            self.vars.set_exported(k, on);
         }
         o
     }
@@ -587,7 +675,7 @@ impl ShellEngine {
         let mut i = 1;
         let mut tmp: Vec<(String, String)> = Vec::new();
         while let Some(a) = argv.get(i) {
-            let s = lossy(a);
+            let s = value_of(a);
             if s.starts_with('-') {
                 return self.bad_option(name, &s);
             }
@@ -597,33 +685,25 @@ impl ShellEngine {
             }
             i += 1;
         }
-        let saved: Vec<(String, Option<String>)> = tmp
+        let saved: Vec<(String, Saved)> = tmp
             .iter()
-            .map(|(k, _)| (k.clone(), self.vars.get(k).cloned()))
+            .map(|(k, _)| (k.clone(), self.vars.save(k)))
             .collect();
         for (k, v) in tmp {
-            self.set_var(k, v);
+            self.set_var(k.clone(), v);
+            self.vars.set_exported(&k, true);
         }
         let o = if i >= argv.len() {
             let mut s = Vec::new();
-            for (k, v) in &self.vars {
-                s.extend_from_slice(format!("{k}={v}\n").as_bytes());
+            for (k, v) in self.vars.exported() {
+                s.extend_from_slice(&octets::encode(&format!("{k}={v}\n")));
             }
             Outcome::ok(s)
         } else {
             let rest = argv.get(i..).unwrap_or_default().to_vec();
             self.dispatch(rest, stdin, tty, out, io).await
         };
-        for (k, v) in saved {
-            match v {
-                Some(v) => {
-                    self.set_var(k, v);
-                }
-                None => {
-                    self.vars.shift_remove(&k);
-                }
-            }
-        }
+        self.restore_variables(saved);
         o
     }
 
@@ -651,7 +731,7 @@ impl ShellEngine {
             let mut x = x1("line", l);
             x.insert("n", Value::from(base.saturating_add(i as u64)));
             match self.text(name, "line", x) {
-                Some(t) => o.stdout.extend_from_slice(t.as_bytes()),
+                Some(t) => o.stdout.extend_from_slice(&octets::encode(&t)),
                 None => {
                     o.missing = Some(MissReason::MissingText {
                         key: format!("{name}.line"),
@@ -681,7 +761,7 @@ impl ShellEngine {
         if names.is_empty() {
             o.status = self.d.status(name, "usage").unwrap_or(1);
             if let Some(t) = self.text(name, "usage", BTreeMap::new()) {
-                o.stderr = t.into_bytes();
+                o.stderr = octets::encode(&t).into_owned();
             }
             return o;
         }
@@ -698,7 +778,11 @@ impl ShellEngine {
         let mut o = Outcome::default();
         let builtins = self.shell_builtins();
         for n in args {
-            if builtins.iter().any(|b| b == n) {
+            if let Some(value) = self.aliases.get(n) {
+                let mut x = x1("name", n.clone());
+                x.insert("value", Value::from(value.clone()));
+                self.say(&mut o, "type", "alias", x, 0, true, false);
+            } else if builtins.iter().any(|b| b == n) {
                 self.say(
                     &mut o,
                     name,
@@ -728,13 +812,19 @@ impl ShellEngine {
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> Outcome {
-        let first = argv.get(1).map(|a| lossy(a));
+        let first = argv.get(1).map(|a| value_of(a));
         match first.as_deref() {
             Some("-v") => {
                 let mut o = Outcome::status(0);
                 let builtins = self.shell_builtins();
-                for a in argv.iter().skip(2).map(|a| lossy(a)) {
-                    if builtins.contains(&a) {
+                for a in argv.iter().skip(2).map(|a| value_of(a)) {
+                    if let Some(value) = self.aliases.get(&a).cloned() {
+                        let mut x = x1("name", a.clone());
+                        x.insert("quoted", Value::from(value.replace('\'', r"'\''")));
+                        x.insert("value", Value::from(value));
+                        self.say(&mut o, "command", "alias", x, 0, true, false);
+                        o.status = 0;
+                    } else if builtins.contains(&a) {
                         o.stdout.extend_from_slice(format!("{a}\n").as_bytes());
                     } else if let Some(p) = self.find_in_path(&a) {
                         o.stdout.extend_from_slice(format!("{p}\n").as_bytes());
@@ -745,7 +835,7 @@ impl ShellEngine {
                 o
             }
             Some("-V") => {
-                let rest: Vec<String> = argv.iter().skip(2).map(|a| lossy(a)).collect();
+                let rest: Vec<String> = argv.iter().skip(2).map(|a| value_of(a)).collect();
                 self.b_type(name, &rest)
             }
             Some(s) if s.starts_with('-') => self.bad_option(name, s),
@@ -805,8 +895,8 @@ impl ShellEngine {
     ) {
         if show {
             match self.text(cmd, key, extra) {
-                Some(t) if to_err => o.stderr.extend_from_slice(t.as_bytes()),
-                Some(t) => o.stdout.extend_from_slice(t.as_bytes()),
+                Some(t) if to_err => o.stderr.extend_from_slice(&octets::encode(&t)),
+                Some(t) => o.stdout.extend_from_slice(&octets::encode(&t)),
                 None => {
                     if o.missing.is_none() {
                         o.missing = Some(MissReason::MissingText {
@@ -1004,6 +1094,17 @@ impl ShellEngine {
         }
     }
 
+    /// Charges the rows of one listing before they are built; false when the line must stop
+    /// or its output is full already.
+    fn pay_ls(&self, rows: usize, long: bool, o: &Outcome) -> bool {
+        // A long row is some twenty values and as many texts, a short one its name.
+        let (work, bytes) = if long { (64, 1024) } else { (8, 64) };
+        o.stdout.len() < self.ctx.limits.max_output_bytes
+            && self.pay_context()
+            && self.ctx.meter.work(16 + (rows as u64).saturating_mul(work))
+            && self.ctx.meter.build(rows.saturating_mul(bytes))
+    }
+
     fn b_ls(&mut self, name: &str, args: &[String], tty: bool) -> Outcome {
         let opts = match parse_opts(
             args,
@@ -1058,7 +1159,7 @@ impl ShellEngine {
         }
         let status_so_far = o.status;
         let mut groups = 0usize;
-        if !files.is_empty() {
+        if !files.is_empty() && self.pay_ls(files.len(), long, &o) {
             self.ls_render(name, files, &opts, false, tty, &mut o);
             groups += 1;
         }
@@ -1079,6 +1180,9 @@ impl ShellEngine {
                 self.fail_path(&mut o, name, "cannot_open_dir", op.as_str(), 2);
                 continue;
             };
+            if !self.pay_ls(list.len(), long, &o) {
+                break;
+            }
             let mut entries: Vec<(String, FileMeta)> = Vec::new();
             if opts.has('a') {
                 entries.push((".".into(), dm.clone()));
@@ -1285,7 +1389,7 @@ impl ShellEngine {
     fn b_grep(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
         let opts = match parse_opts(
             args,
-            "ivcnoqEFwsHhlerR",
+            "ivcnoqEFwsHhlerRx",
             "e",
             &[
                 ("recursive", 'r'),
@@ -1303,6 +1407,7 @@ impl ShellEngine {
                 ("no-messages", 's'),
                 ("files-with-matches", 'l'),
                 ("regexp", 'e'),
+                ("line-regexp", 'x'),
             ],
         ) {
             Ok(o) => o,
@@ -1323,13 +1428,23 @@ impl ShellEngine {
                 (*first).to_owned()
             }
         };
-        let re = match text::matcher(
-            &pattern,
-            opts.has('F'),
-            opts.has('E'),
-            opts.has('i'),
-            opts.has('w'),
-        ) {
+        // `-x`: the whole line must match.
+        let (core, fixed, extended) = if opts.has('x') {
+            let core = if opts.has('F') {
+                regex::escape(&pattern)
+            } else if opts.has('E') {
+                pattern.clone()
+            } else {
+                text::bre_to_ere(&pattern)
+            };
+            (format!("^(?:{core})$"), false, true)
+        } else {
+            (pattern.clone(), opts.has('F'), opts.has('E'))
+        };
+        if !self.ctx.meter.work(core.len() as u64 * 32 + 2048) {
+            return o;
+        }
+        let re = match text::matcher(&core, fixed, extended, opts.has('i'), opts.has('w')) {
             Ok(r) => r,
             Err(_) => {
                 self.fail(&mut o, name, "bad_regex", x1("pattern", pattern), 2);
@@ -1366,7 +1481,23 @@ impl ShellEngine {
                 None if prefix || opts.has('l') => self.stdin_name(name, &mut o),
                 None => String::new(),
             };
-            let (text_out, n) = grep_one(&data, &re, go, prefix.then_some(shown.as_bytes()));
+            // A fixed string is searched for, whatever its size.
+            let matching = if fixed {
+                0
+            } else {
+                text::match_cost(&core, data.len())
+            };
+            let work = (data.len() as u64 / 16).saturating_add(matching);
+            if !self.ctx.meter.work(work) {
+                break;
+            }
+            let room = self
+                .ctx
+                .limits
+                .max_output_bytes
+                .saturating_sub(o.stdout.len());
+            let prefix = prefix.then_some(shown.as_bytes());
+            let (text_out, n) = text::grep_bounded(&data, &re, go, prefix, room);
             selected = selected.saturating_add(n);
             if opts.has('l') && n > 0 && !opts.has('q') {
                 o.stdout.extend_from_slice(shown.as_bytes());
@@ -1399,6 +1530,10 @@ impl ShellEngine {
         };
         let mut o = Outcome::default();
         let all = self.concat(name, &opts.operands, &stdin, &mut o);
+        // Sorting keeps a list of the lines.
+        if !self.afford_lines(&all, 16) {
+            return o;
+        }
         o.stdout = text::sort(
             &all,
             text::SortOpts {
@@ -1408,6 +1543,12 @@ impl ShellEngine {
             },
         );
         o
+    }
+
+    /// Charges a list of `data`'s lines, `each` bytes a line, and a step for each.
+    fn afford_lines(&self, data: &[u8], each: usize) -> bool {
+        let n = text::line_count(data);
+        self.ctx.meter.build(n.saturating_mul(each)) && self.ctx.meter.work(n as u64)
     }
 
     fn b_uniq(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
@@ -1426,6 +1567,10 @@ impl ShellEngine {
             return self.bad_option(name, extra);
         }
         let all = self.concat(name, &opts.operands, &stdin, &mut o);
+        // The list of the lines, and the list of their runs.
+        if !self.afford_lines(&all, 40) {
+            return o;
+        }
         let fmt = self
             .d
             .option(name, "count_format")
@@ -1434,6 +1579,10 @@ impl ShellEngine {
         for (n, l) in text::uniq_runs(&all) {
             if (opts.has('d') && n < 2) || (opts.has('u') && n > 1) {
                 continue;
+            }
+            // A count before each line makes the output longer than the input.
+            if !self.ctx.meter.build(l.len().saturating_add(16)) {
+                break;
             }
             if opts.has('c') {
                 match &fmt {
@@ -1490,33 +1639,53 @@ impl ShellEngine {
     }
 
     fn b_tr(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
-        let opts = match parse_opts(args, "d", "", &[("delete", 'd')]) {
+        let opts = match parse_opts(
+            args,
+            "dscC",
+            "",
+            &[
+                ("delete", 'd'),
+                ("squeeze-repeats", 's'),
+                ("complement", 'c'),
+            ],
+        ) {
             Ok(o) => o,
             Err(opt) => return self.bad_option(name, &opt),
         };
         let mut o = Outcome::default();
         let delete = opts.has('d');
+        let squeeze = opts.has('s');
         let (set1, set2) = match (opts.operands.first(), opts.operands.get(1)) {
-            (Some(a), None) if delete => (a.clone(), None),
-            (Some(a), Some(b)) if !delete => (a.clone(), Some(b.clone())),
+            (Some(a), None) if delete != squeeze => (a.clone(), None),
+            (Some(a), Some(b)) if !delete || squeeze => (a.clone(), Some(b.clone())),
             _ => {
                 self.fail(&mut o, name, "missing_operand", BTreeMap::new(), 1);
                 return o;
             }
         };
+        let set1 = if opts.has('c') || opts.has('C') {
+            text::tr_complement(set1.as_bytes())
+        } else {
+            set1.into_bytes()
+        };
         let data = stdin.unwrap_or_default();
-        o.stdout = text::tr(
-            &data,
-            set1.as_bytes(),
-            set2.as_ref().map(|s| s.as_bytes()),
-            delete,
-        );
+        let set2 = set2.as_ref().map(String::as_bytes);
+        o.stdout = if squeeze && set2.is_none() && !delete {
+            data
+        } else {
+            text::tr(&data, &set1, set2, delete)
+        };
+        if squeeze {
+            // Runs of the last set given become one.
+            let set = text::tr_set(set2.unwrap_or(&set1));
+            o.stdout.dedup_by(|a, b| a == b && set.contains(a));
+        }
         o
     }
 
     /// `awk [-F fs] [-v var=value]... [-f progfile | 'program'] [operand...]`, interpreted
     /// by [`awk`](super::awk) under `max_awk_steps`. Programs using what the interpreter
-    /// lacks (user functions, `getline`, redirections) are misses. Error texts: `usage`,
+    /// lacks (pipes, redirections, `system`) are misses. Error texts: `usage`,
     /// `division_by_zero`, `limit` (optional: without it the output stops silently).
     fn b_awk(&mut self, name: &str, args: &[String], stdin: Option<Vec<u8>>) -> Outcome {
         let mut o = Outcome::default();
@@ -1587,16 +1756,28 @@ impl ShellEngine {
             (text, rest)
         };
         let lim = awk::AwkLimits {
-            max_steps: self.ctx.limits.max_awk_steps,
+            // Within both the run's own bound and what the line has left.
+            max_steps: self
+                .ctx
+                .limits
+                .max_awk_steps
+                .min(self.ctx.meter.work_left() / AWK_STEP_WORK),
             max_string: self.ctx.limits.max_variable_bytes.max(1024),
             max_output: self.ctx.limits.max_output_bytes,
             max_array_entries: self.ctx.limits.max_awk_entries.max(16),
             max_depth: self.ctx.limits.max_syntax_depth,
             max_memory: self.ctx.limits.max_awk_memory,
+            max_stack: self
+                .ctx
+                .limits
+                .max_stack_bytes
+                .saturating_add(self.ctx.limits.max_stack_bytes / 8),
         };
-        let program = match awk::parse(&prog_text, lim.max_depth) {
+        let program = match awk::parse_within(&prog_text, lim.max_depth, lim.max_stack) {
             Ok(p) => p,
             Err(_) => {
+                // What the program would have fetched is still evidence.
+                self.report_unrun(&unrun::literals(prog_text.as_bytes()));
                 o.missing = Some(MissReason::UnsupportedArguments);
                 return o;
             }
@@ -1651,19 +1832,30 @@ impl ShellEngine {
             argv,
             environ: self
                 .vars
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
+                .exported()
+                .map(|(k, v)| (k.to_owned(), v.to_owned()))
                 .collect(),
             assigns,
             field_sep,
             now: self.ctx.now_secs(),
         };
-        let run = awk::run(&program, sources, &env, lim);
+        // What `getline <` reads shares the bound on the operands.
+        let mut reader = |path: &str| {
+            let mut d = self.read_file(path).ok()?;
+            d.truncate(budget);
+            budget = budget.saturating_sub(d.len());
+            Some(d)
+        };
+        let run = awk::run_with_reader(&program, sources, &env, lim, &mut reader);
+        self.ctx
+            .meter
+            .work(run.steps.saturating_mul(AWK_STEP_WORK).saturating_add(1));
         o.stdout = run.stdout;
         o.status = run.status;
         match run.error {
             None => {}
             Some(awk::AwkError::Unsupported(_) | awk::AwkError::Runtime(_)) => {
+                self.report_unrun(&unrun::literals(prog_text.as_bytes()));
                 o.stdout.clear();
                 o.missing = Some(MissReason::UnsupportedArguments);
             }
@@ -1969,6 +2161,21 @@ impl ShellEngine {
         }
     }
 
+    /// Whether `cp`/`mv` of `src` to `dest` would name one file twice (hard links).
+    fn same_file(&self, src: &str, dest: &str) -> bool {
+        let found = self.path(src).and_then(|s| {
+            let d = self.dest_path(src, dest)?;
+            Ok((self.fs.lstat(&s)?, self.fs.lstat(&d)?))
+        });
+        found.is_ok_and(|(a, b)| a.inode == b.inode && a.kind != FileKind::Dir)
+    }
+
+    fn fail_same_file(&self, o: &mut Outcome, cmd: &str, src: &str, dest: &str) {
+        let mut x = x1("path", src.to_owned());
+        x.insert("dest", Value::from(dest.to_owned()));
+        self.fail(o, cmd, "same_file", x, 1);
+    }
+
     fn b_cp(&mut self, name: &str, args: &[String]) -> Outcome {
         let opts = match parse_opts(
             args,
@@ -2001,6 +2208,10 @@ impl ShellEngine {
                 } else {
                     self.fail_path(&mut o, name, "omitting_directory", s, 1);
                 }
+                continue;
+            }
+            if self.same_file(s, dest) {
+                self.fail_same_file(&mut o, name, s, dest);
                 continue;
             }
             let data = match self.read_file(s) {
@@ -2067,6 +2278,9 @@ impl ShellEngine {
                 return;
             }
             *budget -= 1;
+            if !self.pay_entries(2) {
+                return;
+            }
             let meta = match self.fs.lstat(&from) {
                 Ok(m) => m,
                 Err(e) => {
@@ -2115,6 +2329,9 @@ impl ShellEngine {
                     }
                 }
                 _ => {
+                    if !self.pay_read(&from) {
+                        return;
+                    }
                     let data = match self.fs.read(&from, self.ctx.limits.max_file_bytes) {
                         Ok(d) => d,
                         Err(e) => {
@@ -2152,6 +2369,10 @@ impl ShellEngine {
             return o;
         };
         for s in srcs {
+            if self.same_file(s, dest) {
+                self.fail_same_file(&mut o, name, s, dest);
+                continue;
+            }
             let r = self.path(s).and_then(|sp| {
                 self.fs.lstat(&sp)?;
                 let dp = self.dest_path(s, dest)?;
@@ -2165,16 +2386,10 @@ impl ShellEngine {
                     self.ctx.emit(ShellEvent::FileDeleted {
                         path: sp.to_string(),
                     });
-                    let data = self
-                        .fs
-                        .read(&dp, self.ctx.limits.max_file_bytes)
-                        .unwrap_or_default();
-                    self.ctx.emit(ShellEvent::FileWritten {
-                        path: dp.to_string(),
-                        bytes: data.len() as u64,
-                        sha256: hex::encode(Sha256::digest(&data)),
-                        cause: WriteCause::Move,
-                    });
+                    self.report_moved(&dp);
+                    if self.exhausted() {
+                        break;
+                    }
                 }
                 Err(e) => self.fail_path(&mut o, name, e.key(), s, 1),
             }
@@ -2223,6 +2438,9 @@ impl ShellEngine {
                 let Ok(entries) = self.fs.read_dir(&d) else {
                     continue;
                 };
+                if !self.pay_entries(entries.len()) {
+                    return o;
+                }
                 for e in entries {
                     if budget == 0 {
                         break;
@@ -2245,6 +2463,9 @@ impl ShellEngine {
             });
         }
         for (f, known) in &files {
+            if !self.pay_entries(2) {
+                break;
+            }
             let r = match known {
                 Some(p) => self.fs.stat(p).map(|m| (p.clone(), m)),
                 None => self.path(f).and_then(|p| self.fs.stat(&p).map(|m| (p, m))),
@@ -2367,19 +2588,17 @@ impl ShellEngine {
         })();
         match r {
             Ok((lp, m)) => {
-                let data = if m.kind == FileKind::File {
-                    self.fs
-                        .read(&lp, self.ctx.limits.max_file_bytes)
-                        .unwrap_or_default()
+                let file = if m.kind == FileKind::File {
+                    self.described(&lp)
                 } else {
-                    m.target.clone().unwrap_or_default().into_bytes()
+                    let target = m.target.clone().unwrap_or_default();
+                    Appended {
+                        size: target.len() as u64,
+                        sha256: Some(Sha256::digest(target.as_bytes()).into()),
+                    }
                 };
-                self.ctx.emit(ShellEvent::FileWritten {
-                    path: lp.to_string(),
-                    bytes: data.len() as u64,
-                    sha256: hex::encode(Sha256::digest(&data)),
-                    cause: WriteCause::Builtin,
-                });
+                self.ctx
+                    .report_write(lp.to_string(), file, WriteCause::Builtin);
             }
             Err(Fail::Dir) => self.fail_path(o, name, "hard_link_dir", target, 1),
             Err(Fail::Source(e)) => {
@@ -2434,7 +2653,7 @@ impl ShellEngine {
             return o;
         }
         let format: Option<(String, bool)> = if let Some(p) = printf_fmt {
-            Some((lossy(&printf::echo_escapes(p.as_bytes(), true).0), false))
+            Some((value_of(&printf::echo_escapes(p.as_bytes(), true).0), false))
         } else if let Some(c) = opts.value('c') {
             Some((c.to_owned(), true))
         } else if opts.has('t') {
@@ -2475,6 +2694,9 @@ impl ShellEngine {
                     Some(mut line) => {
                         if *newline {
                             line.push('\n');
+                        }
+                        if !self.ctx.meter.build(line.len()) {
+                            break;
                         }
                         o.stdout.extend_from_slice(line.as_bytes());
                     }
@@ -2589,10 +2811,24 @@ impl ShellEngine {
                 out.push(c);
                 continue;
             }
-            let Some(d) = chars.next() else {
+            // `%[flags][width]d`
+            let (mut left, mut zero) = (false, false);
+            let mut width = 0usize;
+            let mut d = chars.next();
+            while let Some(f @ ('-' | '0' | ' ' | '+' | '#')) = d {
+                left |= f == '-';
+                zero |= f == '0';
+                d = chars.next();
+            }
+            while let Some(n) = d.and_then(|c| c.to_digit(10)) {
+                width = (width * 10 + n as usize).min(4096);
+                d = chars.next();
+            }
+            let Some(d) = d else {
                 out.push('%');
                 break;
             };
+            let start = out.len();
             match d {
                 '%' => out.push('%'),
                 'n' => out.push_str(file),
@@ -2628,7 +2864,24 @@ impl ShellEngine {
                 'W' => out.push('0'),
                 _ => return None,
             }
-            if out.len() > self.ctx.limits.max_file_bytes {
+            let len = out.get(start..).map_or(0, |p| p.chars().count());
+            if width > len {
+                let fill = width - len;
+                if left {
+                    out.extend(std::iter::repeat_n(' ', fill));
+                } else {
+                    let numeric = matches!(d, 's' | 'b' | 'a' | 'h' | 'i' | 'u' | 'g' | 'X'..='Z');
+                    let c = if zero && numeric { '0' } else { ' ' };
+                    out.insert_str(start, &c.to_string().repeat(fill));
+                }
+            }
+            if out.len()
+                > self
+                    .ctx
+                    .limits
+                    .max_file_bytes
+                    .min(self.ctx.meter.memory_left())
+            {
                 return None;
             }
         }
@@ -2701,6 +2954,9 @@ impl ShellEngine {
             cwd: self.cwd.to_string(),
             body,
         };
+        if !self.may_fetch() {
+            return FetchOutcome::TimedOut;
+        }
         let mut r = self.ctx.hooks.fetch.fetch(&req).await;
         if let FetchOutcome::Fetched { body, .. } = &mut r {
             body.truncate(self.ctx.limits.max_fetch_bytes);
@@ -3241,46 +3497,107 @@ impl ShellEngine {
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> Outcome {
-        let args: Vec<String> = argv.iter().skip(1).map(|a| lossy(a)).collect();
+        let args: Vec<String> = argv.iter().skip(1).map(|a| value_of(a)).collect();
+        let mut opts = ShellOpts::default();
+        let (mut command, mut from_stdin) = (false, false);
+        // `args[i]` is `argv[i + 1]`.
         let mut i = 0;
         while let Some(a) = args.get(i) {
-            match a.as_str() {
-                "-c" => {
-                    let Some(src) = argv.get(i + 2) else {
-                        let mut o = Outcome::default();
-                        self.fail(&mut o, name, "c_requires_arg", BTreeMap::new(), 2);
-                        return o;
-                    };
-                    let src = src.clone();
-                    let pos = args.get(i + 2..).unwrap_or_default().to_vec();
-                    return self.interpret(&src, pos, out, io, false).await;
-                }
-                "-" | "-s" => break,
-                s if s.starts_with('-')
-                    && s.len() > 1
-                    && s.chars().skip(1).all(|c| "eixvlu".contains(c)) =>
-                {
-                    i += 1
-                }
-                s if s.starts_with('-') => return self.bad_option(name, s),
-                file => {
-                    let file = file.to_owned();
-                    let rest = argv.get(i + 1..).unwrap_or_default().to_vec();
-                    return self.exec_file(&file, rest, out, io, Some(name)).await;
+            if a == "--" || a == "-" {
+                i += 1;
+                break;
+            }
+            if ["--norc", "--noprofile", "--login", "--posix"].contains(&a.as_str()) {
+                i += 1;
+                continue;
+            }
+            let (on, flags) = match (a.strip_prefix('-'), a.strip_prefix('+')) {
+                (Some(f), _) if !f.is_empty() => (true, f),
+                (_, Some(f)) if !f.is_empty() => (false, f),
+                _ => break,
+            };
+            if !flags.chars().all(|c| "cefilosuvx".contains(c)) {
+                return self.bad_option(name, a);
+            }
+            for c in flags.chars() {
+                match c {
+                    'c' => command = on,
+                    's' => from_stdin = on,
+                    'e' => opts.errexit = on,
+                    'u' => opts.nounset = on,
+                    'x' => opts.xtrace = on,
+                    'f' => opts.noglob = on,
+                    'o' => {
+                        i += 1;
+                        match args.get(i).map(String::as_str) {
+                            Some("errexit") => opts.errexit = on,
+                            Some("nounset") => opts.nounset = on,
+                            Some("xtrace") => opts.xtrace = on,
+                            Some("noglob") => opts.noglob = on,
+                            Some("pipefail") => opts.pipefail = on,
+                            _ => return self.bad_option(name, a),
+                        }
+                    }
+                    _ => {}
                 }
             }
+            i += 1;
         }
-        match stdin {
-            Some(src) => {
+        if command {
+            let Some(src) = argv.get(i + 1) else {
+                let mut o = Outcome::default();
+                self.fail(&mut o, name, "c_requires_arg", BTreeMap::new(), 2);
+                return o;
+            };
+            let src = src.clone();
+            // `sh -c text name arg…`: the first operand is `$0`.
+            let arg0 = args.get(i + 1).cloned().unwrap_or_else(|| name.to_owned());
+            let pos = args.get(i + 2..).unwrap_or_default().to_vec();
+            self.child_opts = opts;
+            return self.interpret(&src, pos, Some(arg0), out, io, false).await;
+        }
+        if let Some(file) = args.get(i).filter(|_| !from_stdin) {
+            let file = file.clone();
+            self.child_opts = opts;
+            // `sh <(…)`
+            if let Some(p) = self.proc_sub(&file) {
+                let src = std::mem::take(&mut p.data);
                 self.ctx.emit(ShellEvent::ExecutionAttempt {
-                    path: "-".into(),
-                    argv: argv.iter().map(|a| lossy(a)).collect(),
+                    path: file.clone(),
+                    argv: argv.iter().map(|a| value_of(a)).collect(),
                     sha256: Some(hex::encode(Sha256::digest(&src))),
                     kind: "script".into(),
                     detail: Some(name.to_owned()),
                     outcome: "interpreted".into(),
                 });
-                self.interpret(&src, Vec::new(), out, io, false).await
+                let pos = args.get(i + 1..).unwrap_or_default().to_vec();
+                return self.interpret(&src, pos, Some(file), out, io, false).await;
+            }
+            let rest = argv.get(i + 1..).unwrap_or_default().to_vec();
+            let o = self.exec_file(&file, rest, out, io, Some(name)).await;
+            // Nothing that was not interpreted keeps them for a later shell.
+            self.child_opts = ShellOpts::default();
+            return o;
+        }
+        self.child_opts = opts;
+        match stdin {
+            Some(src) => {
+                self.ctx.emit(ShellEvent::ExecutionAttempt {
+                    path: "-".into(),
+                    argv: argv.iter().map(|a| value_of(a)).collect(),
+                    sha256: Some(hex::encode(Sha256::digest(&src))),
+                    kind: "script".into(),
+                    detail: Some(name.to_owned()),
+                    outcome: "interpreted".into(),
+                });
+                // `… | sh -s -- a b`
+                let mut pos = args.get(i..).unwrap_or_default();
+                if pos.first().is_some_and(|a| a == "--") {
+                    pos = pos.get(1..).unwrap_or_default();
+                }
+                let pos = pos.to_vec();
+                self.interpret(&src, pos, Some(name.to_owned()), out, io, false)
+                    .await
             }
             // An interactive child shell: the session simply continues.
             None => Outcome::default(),
@@ -3310,7 +3627,7 @@ impl ShellEngine {
                     outcome: "interpreted".into(),
                 });
                 let pos = args.get(1..).unwrap_or_default().to_vec();
-                self.interpret(&src, pos, out, io, true).await
+                self.interpret(&src, pos, None, out, io, true).await
             }
             Err(e) => {
                 self.fail_path(&mut o, name, e.key(), file, 1);
@@ -3329,7 +3646,7 @@ impl ShellEngine {
         io: &mut dyn Interaction,
     ) -> Outcome {
         let mut o = Outcome::default();
-        let Some(applet) = argv.get(1).map(|a| lossy(a)) else {
+        let Some(applet) = argv.get(1).map(|a| value_of(a)) else {
             self.say(&mut o, name, "usage", BTreeMap::new(), 0, true, false);
             return o;
         };
@@ -3400,15 +3717,6 @@ impl ShellEngine {
 }
 
 /// `grep` over one input (wrapper keeping the call site short).
-fn grep_one(
-    data: &[u8],
-    re: &regex::bytes::Regex,
-    o: text::GrepOpts,
-    prefix: Option<&[u8]>,
-) -> (Vec<u8>, u64) {
-    text::grep(data, re, o, prefix)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

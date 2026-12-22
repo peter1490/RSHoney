@@ -95,11 +95,14 @@ fn add_actor_revisions(detail: &mut Value, engine: &Clusterer, max: usize) {
         return;
     };
     let mut revisions = serde_json::Map::new();
-    let named = ACTOR_FIELDS.iter().filter_map(|f| o.get(*f)).flat_map(|v| match v {
-        Value::String(s) => vec![s.as_str()],
-        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
-        _ => Vec::new(),
-    });
+    let named = ACTOR_FIELDS
+        .iter()
+        .filter_map(|f| o.get(*f))
+        .flat_map(|v| match v {
+            Value::String(s) => vec![s.as_str()],
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            _ => Vec::new(),
+        });
     for name in named {
         if revisions.len() >= max {
             break;

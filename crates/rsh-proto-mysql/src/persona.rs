@@ -92,6 +92,11 @@ pub struct MariaDb {
     /// last statement prepared, unless a prepare failed since (pipelining).
     #[serde(default)]
     pub last_statement_id: bool,
+    /// Statement ids are numbered across the server's connections
+    /// (`MyHandler::statement_id`), and a failed prepare consumes one. Not tied to an
+    /// extended capability.
+    #[serde(default)]
+    pub server_statement_ids: bool,
 }
 
 /// `COM_STMT_BULK_EXECUTE`: each row is answered by the responder as one execution of the
@@ -108,11 +113,31 @@ pub struct BulkConfig {
     /// Which row's insert id the combined OK carries (affected rows are summed).
     #[serde(default)]
     pub insert_id: BulkInsertId,
-    /// The result set sent for `SEND_UNIT_RESULTS` (needs `bulk_unit_results` negotiated):
-    /// its columns, in order, each carrying one per-row value. `None`: the flag is ignored
-    /// and the combined OK is sent.
+    /// The result set sent for `SEND_UNIT_RESULTS`: its columns, in order, each carrying one
+    /// per-row value. `None`: the flag is ignored and the combined OK is sent.
     #[serde(default)]
     pub unit_results: Option<Vec<UnitColumn>>,
+    /// Error key for the command from a client that did not negotiate
+    /// `stmt_bulk_operations`. Absent: it is an unknown command.
+    #[serde(default)]
+    pub not_negotiated_error: Option<String>,
+    /// The message of the combined OK: the first entry for the statement's first word
+    /// whose `min_rows` the command reaches. None matching: the last row's message.
+    #[serde(default)]
+    pub info: Vec<BulkInfo>,
+}
+
+/// The message of a combined bulk OK for one kind of statement.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BulkInfo {
+    /// The statement's first word, without regard to case.
+    pub statement: String,
+    /// Fewest rows in the command for the message to be sent; below it there is none.
+    #[serde(default)]
+    pub min_rows: usize,
+    /// The message: `{rows}`, `{affected}` (summed), `{warnings}`.
+    pub message: Template,
 }
 
 /// Which insert id a combined bulk OK carries.
@@ -543,6 +568,12 @@ pub enum Plugin {
     /// `plugin/auth_ed25519`).
     #[serde(rename = "client_ed25519", alias = "ed25519")]
     Ed25519,
+    /// MariaDB `parsec`: the server switches to it with a 32-byte nonce, the client asks for
+    /// the account's salt with an empty packet and answers with its own nonce and an Ed25519
+    /// signature of both, the key being derived with PBKDF2-HMAC-SHA512 (needs
+    /// `auth.parsec`; captured-mariadb-11.8).
+    #[serde(rename = "parsec")]
+    Parsec,
 }
 
 impl Plugin {
@@ -555,6 +586,7 @@ impl Plugin {
             Plugin::Clear => "mysql_clear_password",
             Plugin::Reject => "reject",
             Plugin::Ed25519 => "client_ed25519",
+            Plugin::Parsec => "parsec",
         }
     }
 }
@@ -690,6 +722,21 @@ pub struct AuthConfig {
     /// factors whose `users` match a login apply to it; at most two.
     #[serde(default)]
     pub factors: Vec<AuthFactor>,
+    /// The `parsec` plugin's account parameters (needed by a rule that selects it).
+    #[serde(default)]
+    pub parsec: Option<ParsecConfig>,
+}
+
+/// What a server keeps per `parsec` account.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ParsecConfig {
+    /// PBKDF2 runs `1024 << iteration_factor` rounds; at most 6.
+    #[serde(default)]
+    pub iteration_factor: u8,
+    /// Hex; each account's salt is derived from it and the user name, so it stays the same
+    /// from one connection to the next.
+    pub salt_seed_hex: String,
 }
 
 /// One further authentication factor (`AuthNextFactor` packet: 0x02, plugin, data).
@@ -799,6 +846,15 @@ pub struct Variable {
     /// Warnings a successful `SET` of this variable reports (deprecation notes).
     #[serde(default)]
     pub set_warnings: u16,
+    /// Error key answering a `SET` whose literal value is not a key of `values` (`{name}`,
+    /// `{value}`). Absent: a value not listed is stored as written. A value that is not a
+    /// literal (`@saved`, an expression) is always stored as written.
+    #[serde(default)]
+    pub invalid_error: Option<String>,
+    /// Error key answering `SET GLOBAL` (or `PERSIST`) of a variable that has only a session
+    /// value. Absent: the statement changes the session's value.
+    #[serde(default)]
+    pub global_error: Option<String>,
 }
 
 /// Session tracking.
@@ -893,6 +949,10 @@ pub struct OptionalMetadata {
     /// still sent when they are left out.
     #[serde(default = "yes")]
     pub eof_without_metadata: bool,
+    /// Error key answering a `SET` of the variable to a value of `none` by a client that did
+    /// not ask for optional metadata. Absent: the value is accepted and changes nothing.
+    #[serde(default)]
+    pub unsupported_error: Option<String>,
 }
 
 /// Server-side cursors: the rows of a statement executed with a cursor flag stay on the
@@ -907,6 +967,13 @@ pub struct Cursors {
     /// at once.
     #[serde(default = "default_cursor_bytes")]
     pub max_bytes: usize,
+    /// Column flags the definitions of a cursor's result lose (MySQL materialises the rows
+    /// into a table without keys).
+    #[serde(default)]
+    pub clear_column_flags: u16,
+    /// The definitions of a cursor's result name the column alias as the original column.
+    #[serde(default)]
+    pub original_name_from_alias: bool,
 }
 
 fn default_max_cursors() -> usize {
@@ -922,6 +989,8 @@ impl Default for Cursors {
         Self {
             max_open: default_max_cursors(),
             max_bytes: default_cursor_bytes(),
+            clear_column_flags: 0,
+            original_name_from_alias: false,
         }
     }
 }
@@ -1159,6 +1228,10 @@ const PLACEHOLDERS: &[&str] = &[
     "using_password",
     "name",
     "command",
+    "op",
+    "rows",
+    "affected",
+    "warnings",
     "statement",
     "count",
     "expected",
@@ -1291,6 +1364,23 @@ impl MyPersona {
         if self.auth.factors.len() > 2 {
             return Err(perr("auth.factors", "at most two further factors"));
         }
+        if let Some(p) = &self.auth.parsec {
+            if p.iteration_factor > crate::auth::PARSEC_MAX_FACTOR {
+                return Err(perr("auth.parsec.iteration_factor", "at most 6"));
+            }
+            if hex::decode(&p.salt_seed_hex).map_or(true, |s| s.is_empty()) {
+                return Err(perr("auth.parsec.salt_seed_hex", "must be non-empty hex"));
+            }
+        }
+        if self.auth.parsec.is_none()
+            && (self.auth.default_plugin == Plugin::Parsec
+                || self.auth.rules.iter().any(|r| r.plugin == Plugin::Parsec))
+        {
+            return Err(perr(
+                "auth.parsec",
+                "needed by a rule that selects `parsec`",
+            ));
+        }
         for (i, f) in self.auth.factors.iter().enumerate() {
             let p = format!("auth.factors[{i}]");
             if f.plugin.is_empty() || f.plugin.bytes().any(|b| b == 0) {
@@ -1370,6 +1460,12 @@ impl MyPersona {
             }
             need("mariadb.bulk.error", &b.error)?;
             need("mariadb.bulk.result_set_error", &b.result_set_error)?;
+            if let Some(k) = &b.not_negotiated_error {
+                need("mariadb.bulk.not_negotiated_error", k)?;
+            }
+            for (i, info) in b.info.iter().enumerate() {
+                check_template(&info.message, &format!("mariadb.bulk.info[{i}].message"))?;
+            }
             for (i, c) in b.unit_results.iter().flatten().enumerate() {
                 if crate::codec::types::by_name(&c.column.type_name).is_none() {
                     return Err(perr(
@@ -1439,9 +1535,23 @@ impl MyPersona {
         // Session.
         for (i, v) in self.session.variables.iter().enumerate() {
             check_template(&v.value, &format!("session.variables[{i}]"))?;
-            for k in v.set_error.iter().chain(v.default_error.iter()) {
+            let keys = [
+                &v.set_error,
+                &v.default_error,
+                &v.invalid_error,
+                &v.global_error,
+            ];
+            for k in keys.into_iter().flatten() {
                 need(&format!("session.variables[{i}]"), k)?;
             }
+        }
+        if let Some(k) = self
+            .session
+            .optional_metadata
+            .as_ref()
+            .and_then(|m| m.unsupported_error.as_ref())
+        {
+            need("session.optional_metadata.unsupported_error", k)?;
         }
         check_template(&self.session.statistics, "session.statistics")?;
         if crate::codec::types::by_name(&self.session.param_column.type_name).is_none() {

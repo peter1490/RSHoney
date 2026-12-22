@@ -12,7 +12,7 @@ the end, with the reason.
 | Lab reference | `redis-8.12.2`, variant A (`lab/refs/redis-8.12.2/`, target `lab/refs/redis-8.12.2/a/target.yaml`) |
 | Product | Redis 8.12.2, official image, default command (no configuration file, no password) |
 | Image | `redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2` |
-| Modules loaded by the image | timeseries 81200, bf 81200, vectorset 1, search 81201, ReJSON 81200 |
+| Modules | S1 to S10: the image's (timeseries 81200, bf 81200, vectorset 1, search 81201, ReJSON 81200). The persona describes the image **without** them since S11: vectorset only |
 | Lab network | server `10.231.12.10:6379` (host name `nwt-cache01`), every client seen as the socat gateway `10.231.12.2`, published on `127.0.0.1:18170` |
 | Seed | the six keys of `lab/refs/redis-8.12.2/compose.yaml` (fictional Northwind Trading data) |
 | Host of the lab | Docker Desktop, arm64 (`os:Linux 7.0.14-linuxkit aarch64`, see "Lab artefacts" below) |
@@ -135,13 +135,7 @@ asserts the cross-checks named below and fails rather than guess.
 - **Inferred, not observed**: the RESP types of `ACL LOG` fields (the transcript is redis-cli
   text: `count`, `entry-id` and the timestamps as integers, `age-seconds` as a bulk string);
   the diskless mark (`{rand_hex:40}`, 40 characters like the IDs); the ping period
-  (`repl-ping-replica-period 10`, the 2.5 s capture saw only the first ping); a created user's
-  rules before SETUSER's (none: `ACL LIST`/`GETUSER` of a created user were not captured);
-  memory units of `maxmemory` (none accepted: only `abc`, `1` and `0` were captured).
-- **Not in this persona** (the engine supports them, nothing captured them): `REPLCONF ACK`
-  (answered like any other unlisted option), write propagation on the stream
-  (`replication.propagate`), keepalive bytes before a payload, `BGSAVE` during a save,
-  `ACL SETUSER` rule errors, `ACL DELUSER default`.
+  (`repl-ping-replica-period 10`, the 2.5 s capture saw only the first ping).
 - **`expire_cycle_cpu_milliseconds`**: rises by about 0.02 ms per second on the reference; a
   dynamic value cannot express a fraction per second, so it stays at the repetition-0 value.
 - **`reply_buffer_shrinks`**: modelled as one per connection (77 shrinks over 91 connections
@@ -155,3 +149,88 @@ These are properties of the lab machine, faithfully captured, that a deployment 
 override: `os:Linux 7.0.14-linuxkit aarch64` and `arch_bits`, `monotonic_clock:ARM CNTVCT`,
 `total_system_memory`, `executable:/data/redis-server`, the memory figures, `laddr` and client
 addresses (`10.231.12.10`, `10.231.12.2`, supplied by the caller's `ConnInfo`).
+
+## Sessions S6 to S10: data types, commands and replication (2026-12-21 and 22)
+
+Same image, lab reference and network as above, on an x86_64 host. Each script was run
+against a fresh `lab/up.sh redis-8.12.2` and the reference taken down afterwards. The
+transcripts are kept beside this file, replies escaped byte for byte.
+
+| Session | Date (UTC) | Script | Transcripts | What was recorded |
+|---|---|---|---|---|
+| S6 | 2026-12-21 | `surveys_s6.py` | `s6/` | replication (disk and diskless, `REPLCONF`, `ACK`, keepalive), ACL rules, memory units, sorted sets, streams, bitmaps, HyperLogLog, blocking commands, `OBJECT`, `MEMORY USAGE`, `WATCH`, a read-only replica |
+| S7 | 2026-12-21 | `surveys_s7.py` | `s6/rdb.json`, `propagation.json`, `errors.json`, `zmore.json` | the RDB form of sorted sets, what a replica receives, further error texts |
+| S8 | 2026-12-21 | `surveys_s8.py` | `s8/` | the last stream ID, corrupt HyperLogLogs, key patterns after `allkeys`, memory of expiring strings, encodings after modification, a blocked command whose key changes type |
+| S9 | 2026-12-21 | `surveys_s9.py` | `s9/` | ACL selectors, `BITFIELD`, set, string, key, scan and random-member commands, and what a replica receives of them |
+| S10 | 2026-12-21 | `surveys_s10.py` | `s10/` | `MEMORY USAGE` of long keys, large strings, HyperLogLogs and strings grown in place |
+
+Persona values taken from these sessions (`replication`, `acl` rule errors and new-user rules,
+`config` memory kinds, all of `data_types`, the `OBJECT HELP` and `MEMORY HELP` recordings)
+were written into `persona.yaml` after it was generated. **`make_persona.py` does not produce
+them**: it reads the S1 to S5 outputs under `lab/out/`, and running it again would drop these
+values.
+
+`data_types.object.memory` is a model fitted to the S6 and S10 figures, not a list of replies:
+
+- `key_tiers`: the key's string header (2 bytes from 32, 4 from 253, 8 from 65530 bytes of
+  key) plus 8 bytes from 128 bytes of key. S10 saw +2 at 127 and +10 at 128, 250; +12 at 254
+  to 5000; +16 at 65535. The exact starts at 253 and 65530 follow the string library's type
+  limits and were not probed one by one.
+- `size_classes`: the classes up to 16384 bytes were observed; the larger ones continue with
+  four classes per doubling (the allocator's published scheme), checked at 20480, 32768,
+  40960, 81920, 114688, 1048576 and 5242880.
+- `sparse_hll_doubles`: fitted to the figures for 1 to 200 elements.
+
+Scripts, `SORT`, `LCS`, `INCRBYFLOAT`, `XINFO` and consumer groups were probed and are not
+implemented; `tests/captured_types.rs` lists each such reply with its cause.
+
+## Sessions S11 to S14: the image without its modules (2026-12-22)
+
+The persona now describes the same image started without its modules. The official image
+loads them only through its entrypoint (`/usr/local/bin/docker-entrypoint.sh`, the
+`--loadmodule` arguments), so `--entrypoint redis-server` gives a Redis with none but the
+built-in `vectorset`. A decoy that advertises a module must answer every command of it, which
+this one cannot; a module-less server is a real and common deployment.
+
+| Session | Script | Transcripts | What was recorded |
+|---|---|---|---|
+| S11 | `surveys_s11.py` | `s11/` | HELLO, COMMAND COUNT/LIST/DOCS, CONFIG GET *, INFO modules, MODULE LIST, ACL CAT, module commands as unknown commands; admin, config, key, sorted set, script, stream and geo forms of core commands |
+| S12 | `surveys_s12.py` | `s12/` | CONFIG SET with a word, a negative and a large number on every parameter |
+| S13 | `surveys_s13.py` | `s13/` | CLIENT UNBLOCK, the vector set commands on missing keys, SET conditions, REPLICAOF, CLIENT TRACKING |
+| S14 | `record` test, `surveys_s11.py ... identity` | (in `responses.yaml`) | session group, then identity, on one server start; the survey group on a second |
+
+S14 ran on the lab network of `lab/refs/redis-8.12.2/compose.yaml`, with an override that
+sets `entrypoint: ["redis-server"]` and `user: redis` for the cache and nothing else, on an
+x86_64 host (S1 was arm64). `apply_s11.py` wrote the module-dependent persona fields from
+S14's identity capture (command table, HELLO and MODULE LIST module lists, INFO Modules
+section, ACL categories, CONFIG parameters without the 80 module ones and in S14's order),
+`apply_s12.py` the CONFIG SET checks from S12, and `apply_s14.py` the descriptor number of the
+client line (10: a server without modules holds fewer files open; checked the same day with
+and without modules on one host, 10 against 20).
+
+`apply_s14.py` also replaced, in `responses.yaml`, the replies the modules were part of
+(HELLO, COMMAND, CONFIG GET *, MODULE LIST, ACL CAT, CLIENT INFO) with S14's, and derived the
+four whole-INFO replies from S1's: S1's lines without the module sections, the Modules section
+as S14 answered, the command statistics in S14's command order. It asserts that the field
+names equal those of S14's own INFO reply. The host facts in them (arm64, kernel, memory,
+build id) stay those of S1. The live check of `captured_reference.rs` against the module-less
+server confirms every other restart-stable session probe byte for byte; it differs only where
+the host does (`INFO`), and in `tot-net-out` by the digits of the client id.
+
+**Known limit**: the memory figures of `INFO memory` are still those of S1's server, which had
+the modules loaded. On x86_64 a server without them starts with about 0.7 MB less
+(`used_memory_startup` 806792 against 1487568).
+
+## Session S15: core commands the decoy computes (2026-12-22)
+
+`surveys_s15.py PORT OUTDIR` against the module-less server, on the same x86_64 host:
+`s15/core.json` (`MIGRATE`, `ACL DRYRUN` and `GENPASS`, `CLIENT` subcommands, `SWAPDB`,
+`WAIT`, `MSETEX`, float increments, `LCS`, `SORT`, sorted-set combinations, `COMMAND
+GETKEYS`, scripts and functions, hash field and stream group commands on missing keys) and
+`s15/ranges.json` (exclusive interval bounds, `XREAD … +`, lexical ranges over different
+scores). The texts went into `data_types.core` of the persona; the fixed answers of a few
+forms (`FAILOVER`, `LATENCY`, `FUNCTION DUMP`…) are `recorded` entries whose transcripts are
+in `s11/`. `tests/captured_types.rs` (`core_commands`) replays both files; the differences it
+allows are listed there with their causes. Two of them come from the capture host: an x86_64
+server prints `INCRBYFLOAT` results from an 80-bit long double (`205.10000000000000001`), the
+persona's arm64 host has a 128-bit one and prints `205.1`.

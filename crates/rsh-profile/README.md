@@ -19,6 +19,14 @@ let bundle = Arc::new(Bundle::load_dir(path, &LoadOptions::default())?);   // or
 bundle.id(); bundle.spec(); bundle.digest(); bundle.signature(); bundle.gate_status();
 bundle.surfaces(); bundle.connection_policy(); bundle.packs(); bundle.warnings();
 
+// The fidelity gate (FORMAT.md §3): what was measured over this content, and whether that is
+// enough for the caller. A check that did not run is not measured, one that ran over part of
+// its probes is incomplete: neither is passed.
+let report: GateReport = bundle.gate_verdict(&GatePolicy::requiring([GateCheck::Bytes]));
+report.passed(); report.status; report.reasons(); report.required_in(CheckState::NotMeasured);
+bundle.content_sha256(); content_digest(&files)?;
+record_gate(bundle_dir, measurement)?;             // of the content it names, else an error -> GateRecorded { digest, content_sha256, signature_removed }
+
 // Instantiate for one decoy: persona facts, enabled vuln packs (coherence-checked).
 let deps = RuntimeDeps::new(env, store)            // Arc<dyn Env>, Arc<dyn StateStore>
     .with_auth(auth)                               // Arc<dyn rsh_base::AuthPolicy> (default RejectAll)
@@ -100,6 +108,12 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
 - Formats checked against references: IMF-fixdate against the RFC 9110 example; RFC 850,
   asctime, RFC 3339, Unix/hex, FILETIME epoch, SHA-1/SHA-256/base64 values against
   independent Python computations (`tests/runtime.rs::remaining_formats_and_filters`).
+- The gate (`tests/gate.rs`, unit tests in `src/gate.rs`) is tested on the fixture: it checks
+  what a bundle says about itself. Whether the recorded numbers are true is the word of the
+  tool that wrote them, protected by the bundle signature.
+- Request forms (FORMAT.md §4.4) are tested for what they tell apart (`src/form.rs`) and for
+  what a route with forms answers (`tests/runtime.rs`). Which forms a product treats alike is
+  not established here: a route answers the forms it lists and no other.
 - Matching, layering, flows, packs and misses are tested for the semantics in `FORMAT.md`
   only; whether those semantics are sufficient for a given product is for the compiler and the
   differential gate to establish.
@@ -110,6 +124,8 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
 15 cases); `tests/runtime.rs` (layers, tiers, misses, flows, credentials, packs, failures,
 determinism with `TestEnv`, latency, texts, every condition kind and format);
 `tests/loader.rs` (integrity, signature, gate, located validation errors, spec round trip);
+`tests/gate.rs` (recording a measurement, content binding, coverage of the digest,
+not-measured checks, strict load);
 `tests/text.rs` (text templates, extension generators); `tests/props.rs` (proptest: arbitrary
 requests through the runtime, arbitrary templates, arbitrary and mutated YAML — no panic,
 lossless JSON round trip). After editing the fixture, regenerate its manifest with
@@ -122,7 +138,7 @@ lossless JSON round trip). After editing the fixture, regenerate its manifest wi
 - **Answers before the body**: `respond_before_body` selects on the head with no credential;
   `check_head` / `respond_after_head` also see the credentials of the head. A product whose
   early answer depends on the body cannot be expressed. The farm and the lab call
-  `respond_before_body` only.
+  `check_head` / `respond_after_head`.
 - **Digest**: nonces are stateless; `nonce_count` tracking is opt-in, in memory per `Runtime`
   (not shared between nodes, lost on restart), bounded by `max_nonces` with oldest-first
   eviction (an evicted nonce is accepted again from any count). Without it a captured response
@@ -134,17 +150,19 @@ lossless JSON round trip). After editing the fixture, regenerate its manifest wi
   (`ProfileAuth` wrapping the policy, `services/http/verdict.rs`); moving it to
   `respond_with_extras` / `check_head_with_extras` and `scheme: { external: {} }` extractors is
   the farm's change. A verdict is trusted as given (its credential fields are the engine's).
-- **Interim responses** (`interim/*.yaml`): the farm (`services/http/plan.rs`) and the lab
-  (`replica.rs`) do not map `ResponsePlan::interim` / `HeadCheck::interim()` to the engine's
-  interim writes yet (the lab's `wire_bytes()` includes them, without their pauses). Both call
-  `respond_before_body`, which cannot carry `before: body` entries: those come in the final
-  plan until they call `check_head`. Interim responses are HTTP/1 only (no h2 mapping).
+- **Interim responses** (`interim/*.yaml`) are written by the farm
+  (`services/http/plan.rs`) and the lab (`replica.rs`) over HTTP/1 only (no h2 mapping). The
+  lab's compiler does not produce `interim/` files: a captured `100 Continue` becomes the
+  connection policy's.
+- **HEAD**: without `head_as_get` a `HEAD` request is answered by whatever route matches it,
+  and a route that is not written for `HEAD` (a fallback, for instance) sends its body. With
+  it, an unmatched `HEAD` is selected as `GET` and no `HEAD` answer has a body; a product that
+  answers `HEAD` otherwise for some path needs a `HEAD` route there.
 - **Token exchanges** in progress live in the `Runtime` (per process): a connection served by
   two nodes starts over. Callers should call `Runtime::end_session` when a connection closes.
-- **Handler effects** reach the runtime only through `HandlerHost::call_with_effects`; the
-  farm's adapter implements `call` only (no events, honeytokens, latency class or mutations
-  yet) and keeps its own handler state. After a flow conflict the handler is not called again:
-  its answer reflects the flows of the first attempt.
+- **Handler effects** reach the runtime through `HandlerHost::call_with_effects` (the farm's
+  adapter implements it). After a flow conflict the handler is not called again: its answer
+  reflects the flows of the first attempt.
 - **Timing**: `Annotations::timing` reports the per-chunk and last-byte split; pacing the
   chunks on the wire is the engine's job.
 - **Compare-and-swap**: the trait's default body is not atomic; `MemoryStateStore` overrides

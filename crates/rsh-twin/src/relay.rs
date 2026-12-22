@@ -699,10 +699,16 @@ pub async fn exchange<T: Io>(
         }
         Ok::<_, std::io::Error>(())
     };
-    match tokio::time::timeout(Duration::from_millis(limits.write_timeout_ms), write).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => return Err(RelayError::Send(e.to_string())),
-        Err(_) => return Err(RelayError::Send("write timed out".into())),
+    // A twin that does not read must not keep a revoked session waiting.
+    let sent = tokio::select! {
+        biased;
+        () = ctx.cancel.cancelled() => None,
+        r = tokio::time::timeout(Duration::from_millis(limits.write_timeout_ms), write) => Some(r),
+    };
+    match sent {
+        None | Some(Ok(Ok(()))) => {}
+        Some(Ok(Err(e))) => return Err(RelayError::Send(e.to_string())),
+        Some(Err(_)) => return Err(RelayError::Send("write timed out".into())),
     }
     let t_sent = ctx.env.monotonic();
     let total_deadline = Instant::now() + Duration::from_millis(limits.total_timeout_ms);

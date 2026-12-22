@@ -1,0 +1,31 @@
+interim:
+- route: http-core.get-root-minimal.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: http-core.get-root.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf

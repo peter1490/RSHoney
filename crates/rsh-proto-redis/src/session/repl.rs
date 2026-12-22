@@ -2,6 +2,7 @@
 //! resynchronisation payload serialised from the connection's view of the keyspace, then the
 //! replication stream (periodic `ping`, writes of the scope's other connections).
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,16 +13,20 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 
 use super::server::{resp_command, resp_len};
-use super::{Done, Session, Vars, arg, io_reason, lossy};
+use super::{Done, Reply, Session, Vars, arg, io_reason, lossy, parse_int};
 use crate::events::{AnomalyKind, EndReason, Outcome};
+use crate::handler::RedisHandler;
 use crate::rdb::{self, RdbHeader};
-use crate::state::FeedItem;
+use crate::resp::Value;
+use crate::state::{FeedItem, Replica};
 
 /// A full resynchronisation answered, its payload not sent yet.
 #[derive(Debug)]
 pub(super) struct Pending {
     replid: String,
     offset: u64,
+    /// The reply to `PSYNC` is still to be written.
+    announce: bool,
 }
 
 /// An attached replica's stream.
@@ -32,7 +37,33 @@ pub(super) struct Link {
     rx: Option<broadcast::Receiver<FeedItem>>,
     /// Database of the last command sent.
     db: Option<u32>,
+    /// Nothing is sent until the replica acknowledges.
+    held: bool,
+    /// Commands that arrived while `held`, and what they take: at most the output limit.
+    waiting: VecDeque<FeedItem>,
+    waiting_bytes: usize,
+    /// Lists the replica in the scope's state until the link is dropped.
+    _listed: Listed,
 }
+
+/// Entry of the scope's replica list, removed when dropped.
+struct Listed {
+    h: Arc<dyn RedisHandler>,
+    scope: String,
+    id: u64,
+}
+
+impl Drop for Listed {
+    fn drop(&mut self) {
+        let id = self.id;
+        self.h
+            .shared_state()
+            .update(&self.scope, &mut |s| s.replicas.retain(|r| r.id != id));
+    }
+}
+
+/// Replicas one scope lists.
+const MAX_LISTED: usize = 64;
 
 /// What woke a replication link up.
 enum Wake {
@@ -61,6 +92,11 @@ impl Session {
     /// the option. `None`: an option the persona does not list (recordings answer).
     pub(super) fn replconf(&mut self, args: &[Bytes]) -> Option<Done> {
         let r = self.p.replication.clone()?;
+        // Options come in pairs.
+        if args.len().is_multiple_of(2) {
+            let syntax = self.p.errors.syntax.clone();
+            return Some(Done::reply(self.err(&syntax, "replconf", args)));
+        }
         for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
             let (k, v) = (arg(pair, 0), arg(pair, 1));
             if k.eq_ignore_ascii_case(b"capa") && v.eq_ignore_ascii_case(b"eof") {
@@ -69,12 +105,32 @@ impl Session {
             if k.eq_ignore_ascii_case(b"rdb-only") {
                 self.rdb_only = v == b"1";
             }
+            if k.eq_ignore_ascii_case(b"listening-port") {
+                self.replica_port = parse_int(v).and_then(|p| u16::try_from(p).ok());
+            }
+            if k.eq_ignore_ascii_case(b"ack")
+                && let Some(offset) = parse_int(v).and_then(|n| u64::try_from(n).ok())
+            {
+                self.acknowledged(offset);
+            }
         }
         let opt = lossy(arg(args, 1));
-        let o = r
+        let listed = r
             .replconf
             .iter()
-            .find(|o| o.option.eq_ignore_ascii_case(&opt))?;
+            .find(|o| o.option.eq_ignore_ascii_case(&opt));
+        if let Some(refused) = self.replconf_refusal(args) {
+            return Some(refused);
+        }
+        let Some(o) = listed else {
+            // The options the server knows and the persona lists no answer for.
+            return self
+                .p
+                .data_types
+                .core
+                .is_some()
+                .then(|| Done::reply(self.ok()));
+        };
         Some(match &o.reply {
             Some(spec) => Done::reply(self.build(spec, &[])),
             None => Done {
@@ -84,6 +140,40 @@ impl Session {
                 miss: false,
             },
         })
+    }
+
+    /// The captured refusals of `data_types.core`: an option the server does not know, and a
+    /// port that is not a number.
+    fn replconf_refusal(&mut self, args: &[Bytes]) -> Option<Done> {
+        let p = Arc::clone(&self.p);
+        let c = p.data_types.core.as_deref()?;
+        const KNOWN: [&str; 9] = [
+            "listening-port",
+            "ip-address",
+            "capa",
+            "ack",
+            "fack",
+            "getack",
+            "rdb-only",
+            "rdb-filter-only",
+            "rdb-channel",
+        ];
+        for pair in args.get(1..).unwrap_or(&[]).chunks(2) {
+            let (k, v) = (arg(pair, 0), arg(pair, 1));
+            if !KNOWN.iter().any(|x| k.eq_ignore_ascii_case(x.as_bytes())) {
+                let vars = vec![("arg", lossy(k))];
+                let reply = self.err_with(&c.replconf_unknown, "replconf", args, vars);
+                return Some(Done::reply(reply));
+            }
+            if k.eq_ignore_ascii_case(b"listening-port") && parse_int(v).is_none() {
+                return Some(Done::reply(self.err(
+                    &p.errors.not_integer,
+                    "replconf",
+                    args,
+                )));
+            }
+        }
+        None
     }
 
     /// `PSYNC` and `SYNC`: a full resynchronisation. The payload follows once the reply is
@@ -100,6 +190,13 @@ impl Session {
                 None => self.miss(canon, args),
             });
         }
+        let diskless = if self.capa_eof {
+            r.diskless.as_ref()
+        } else {
+            None
+        };
+        // Such a payload is prepared before anything is answered.
+        let announce = canon == "psync" && diskless.is_some_and(|d| d.reply_after_delay);
         let first = r
             .new_replid
             .as_ref()
@@ -113,40 +210,153 @@ impl Session {
             (s.replid.clone().unwrap_or_default(), s.repl_offset)
         });
         self.extra_delay = r.fullresync_delay.draw(self.env.as_ref());
-        let d = if canon == "psync" {
+        let d = if canon == "psync" && !announce {
             let v: Vars = vec![("replid", replid.clone()), ("offset", offset.to_string())];
             Done::reply(self.build(&r.fullresync, &v))
         } else {
             Done::many(vec![])
         };
-        self.sync = Some(Pending { replid, offset });
+        self.sync = Some(Pending {
+            replid,
+            offset,
+            announce,
+        });
         Some(d)
+    }
+
+    /// `REPLCONF ACK` from an attached replica.
+    fn acknowledged(&mut self, offset: u64) {
+        let Some(link) = self.link.as_mut() else {
+            return;
+        };
+        link.held = false;
+        let (id, now) = (self.client_id, self.now_ms());
+        self.with_state(|s| {
+            if let Some(r) = s.replicas.iter_mut().find(|r| r.id == id) {
+                r.ack = offset;
+                r.ack_ms = now;
+            }
+        });
+    }
+
+    /// The attached replicas of the scope.
+    pub(super) fn replicas(&self) -> Vec<Replica> {
+        self.with_state(|s| s.replicas.clone())
+    }
+
+    /// The `INFO` lines of the attached replicas.
+    pub(super) fn replica_lines(&self) -> String {
+        let Some(line) = self
+            .p
+            .replication
+            .as_ref()
+            .and_then(|r| r.replica_line.as_ref())
+        else {
+            return String::new();
+        };
+        let now = self.now_ms();
+        let lines: Vec<String> = self
+            .replicas()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                let v: Vars = vec![
+                    ("index", i.to_string()),
+                    ("ip", r.ip.clone()),
+                    ("port", r.port.to_string()),
+                    ("offset", r.ack.to_string()),
+                    ("lag", (now.saturating_sub(r.ack_ms) / 1000).to_string()),
+                ];
+                self.render(line, &v)
+            })
+            .collect();
+        lines.join("\r\n")
+    }
+
+    /// `ROLE` of a master with replicas; `None`: the persona's reply as it is.
+    pub(super) fn role_with_replicas(&self) -> Option<Reply> {
+        let entry = self.p.replication.as_ref()?.replica_role.clone()?;
+        let replicas = self.replicas();
+        if replicas.is_empty() {
+            return None;
+        }
+        let Reply::V(Value::Array(mut role)) = self.build(&self.p.replies.role, &[]) else {
+            return None;
+        };
+        let entries = replicas
+            .iter()
+            .filter_map(|r| {
+                let v: Vars = vec![
+                    ("ip", r.ip.clone()),
+                    ("port", r.port.to_string()),
+                    ("offset", r.ack.to_string()),
+                ];
+                match self.build(&entry, &v) {
+                    Reply::V(v) => Some(v),
+                    Reply::Raw(_) => None,
+                }
+            })
+            .collect();
+        *role.last_mut()? = Value::Array(entries);
+        Some(Reply::V(Value::Array(role)))
+    }
+
+    /// What an attached replica's command gets: `None` to answer it as usual.
+    pub(super) fn link_rule(&self, args: &[Bytes]) -> Option<Done> {
+        self.link.as_ref()?;
+        let allowed = self.p.replication.as_ref()?.link_commands.as_ref()?;
+        let listed = allowed.iter().any(|entry| {
+            let mut words = entry.split_ascii_whitespace();
+            words
+                .by_ref()
+                .zip(args.iter())
+                .all(|(w, a)| a.eq_ignore_ascii_case(w.as_bytes()))
+                && words.next().is_none()
+                && args.len() >= entry.split_ascii_whitespace().count()
+        });
+        // `REPLCONF` runs: an acknowledgement is recorded.
+        if listed && arg(args, 0).eq_ignore_ascii_case(b"replconf") {
+            return None;
+        }
+        Some(Done {
+            replies: vec![],
+            outcome: Outcome::Silent,
+            end: (!listed).then_some(EndReason::PolicyClose),
+            miss: false,
+        })
     }
 
     /// Waits `total`, writing the keepalive bytes every period meanwhile.
     async fn wait_keepalive(
         &mut self,
         total: Duration,
-        keepalive: Option<(Vec<u8>, Duration)>,
+        keepalive: Option<(Vec<u8>, Duration, bool)>,
     ) -> Result<(), EndReason> {
         let end = Instant::now()
             .checked_add(total)
             .unwrap_or(self.deadline)
             .min(self.deadline);
+        // Bytes also written at the start and at the end of a wait.
+        let at_ends =
+            keepalive.as_ref().is_some_and(|(_, _, at_ends)| *at_ends) && !total.is_zero();
+        if at_ends && let Some((bytes, ..)) = &keepalive {
+            self.out.extend_from_slice(bytes);
+            self.flush().await?;
+        }
         loop {
             let now = Instant::now();
             if now >= end {
                 return Ok(());
             }
             let left = end - now;
-            let step = keepalive.as_ref().map_or(left, |(_, p)| (*p).min(left));
+            let step = keepalive.as_ref().map_or(left, |(_, p, _)| (*p).min(left));
             let h = Arc::clone(&self.h);
             tokio::select! {
                 () = tokio::time::sleep(step) => {}
                 () = h.shutdown_signal() => return Err(EndReason::ServerShutdown),
             }
-            if let Some((bytes, _)) = &keepalive
-                && Instant::now() < end
+            if let Some((bytes, ..)) = &keepalive
+                && (at_ends || Instant::now() < end)
             {
                 self.out.extend_from_slice(bytes);
                 self.flush().await?;
@@ -169,12 +379,24 @@ impl Session {
             Some((
                 crate::parse_hex(&k.hex).ok()?,
                 Duration::from_millis(k.period_ms.max(1)),
+                k.immediately,
             ))
         });
         let wait = delay.draw(self.env.as_ref());
         self.wait_keepalive(wait, keepalive).await?;
 
-        let vars: Vars = vec![("replid", req.replid), ("offset", req.offset.to_string())];
+        let offset = if req.announce {
+            self.with_state(|s| s.repl_offset)
+        } else {
+            req.offset
+        };
+        let vars: Vars = vec![("replid", req.replid), ("offset", offset.to_string())];
+        if req.announce {
+            let reply = self.build(&r.fullresync, &vars);
+            let mut out = std::mem::take(&mut self.out);
+            self.encode(&reply, &mut out);
+            self.out = out;
+        }
         let aux = if r.aux.is_empty() {
             &self.p.persistence.aux
         } else {
@@ -200,7 +422,8 @@ impl Session {
         let max = r.max_payload_bytes;
         let mut payload = Vec::new();
         let mut over = false;
-        let keys = rdb::write_encoded(&header, &enc, &dump, &mut |chunk| {
+        let zset = self.rdb_zset_limits();
+        let keys = rdb::write_slots(&header, &enc, zset, &dump, &mut |chunk| {
             if over || payload.len().saturating_add(chunk.len()) > max {
                 over = true;
             } else {
@@ -253,12 +476,33 @@ impl Session {
             ),
             None => (None, Duration::from_secs(1), Vec::new()),
         };
+        let listed = Listed {
+            h: Arc::clone(&self.h),
+            scope: self.scope(),
+            id: self.client_id,
+        };
+        let entry = Replica {
+            id: self.client_id,
+            ip: self.conn.peer.ip().to_string(),
+            port: self.replica_port.unwrap_or(0),
+            ack: 0,
+            ack_ms: self.now_ms(),
+        };
+        self.with_state(|s| {
+            if s.replicas.len() < MAX_LISTED {
+                s.replicas.push(entry);
+            }
+        });
         self.link = Some(Link {
             next_ping,
             period,
             ping,
             rx,
             db: None,
+            held: diskless.is_some_and(|d| d.stream_after_ack),
+            waiting: VecDeque::new(),
+            waiting_bytes: 0,
+            _listed: listed,
         });
         Ok(())
     }
@@ -274,13 +518,30 @@ impl Session {
         };
         let res = loop {
             let h = Arc::clone(&self.h);
-            let wake = tokio::select! {
-                r = tokio::time::timeout_at(until, self.io.read(&mut self.rbuf)) => Wake::Read(r),
-                () = h.shutdown_signal() => Wake::Shutdown,
-                () = ping_due(link.next_ping) => Wake::Ping,
-                m = feed(&mut link.rx) => Wake::Feed(m),
+            let next = (!link.held).then(|| link.waiting.pop_front()).flatten();
+            let wake = if let Some(item) = next {
+                Wake::Feed(Ok(item))
+            } else {
+                tokio::select! {
+                    r = tokio::time::timeout_at(until, self.io.read(&mut self.rbuf)) => {
+                        Wake::Read(r)
+                    }
+                    () = h.shutdown_signal() => Wake::Shutdown,
+                    () = ping_due(link.next_ping), if !link.held => Wake::Ping,
+                    m = feed(&mut link.rx) => Wake::Feed(m),
+                }
             };
             match wake {
+                // Taken out of the feed, which would keep it in memory for this replica alone.
+                Wake::Feed(Ok(item)) if link.held => {
+                    let len: usize = item.argv.iter().map(|a| a.len().saturating_add(32)).sum();
+                    link.waiting_bytes = link.waiting_bytes.saturating_add(len);
+                    if link.waiting_bytes > self.p.limits.max_output_buffer {
+                        break Err(EndReason::OutputLimit);
+                    }
+                    link.waiting.push_back(item);
+                    continue;
+                }
                 Wake::Read(Err(_)) => break Err(reason.clone()),
                 Wake::Read(Ok(Ok(0))) => break Err(EndReason::ClientClosed),
                 Wake::Read(Ok(Ok(n))) => break Ok(n),

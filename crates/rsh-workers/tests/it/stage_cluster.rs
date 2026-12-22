@@ -18,11 +18,13 @@ use rsh_bus::{
 };
 use rsh_cluster::SourceId;
 use rsh_core::{Dataset, Event, Severity};
+use rsh_store::actor_state::{CasActorStateStore, MemoryCasActorStateStore};
 use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
 use rsh_workers::pipeline::{Pipeline, PipelineBuilder, PipelineConfig};
 use rsh_workers::registry::StageSelection;
 use rsh_workers::sinks::{MemoryDerivedStore, MemoryEventStore, MemoryPublisher, Sinks};
 use rsh_workers::source::BusSource;
+use rsh_workers::stages::cluster::{ClusterOpsStore, OPS_NAMESPACE};
 use rsh_workers::state::MemoryStateBackend;
 use serde_json::{Value, json};
 
@@ -292,6 +294,100 @@ async fn windows_and_engine_state_survive_a_restart() {
     let recs = derived.records();
     assert!(sc::link_between(&recs, &a, &b).is_some(), "engine state");
     assert!(sc::link_between(&recs, &c, &d).is_some(), "window state");
+    h.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_analyst_operation_is_applied_and_written_back_once() {
+    let env = support::test_env(208);
+    let handle = sc::Handle::default();
+    let docs: Arc<dyn CasActorStateStore> = Arc::new(MemoryCasActorStateStore::new(env.clone()));
+    let state = MemoryStateBackend::new();
+    let harness = || {
+        sc::builder(env.clone(), sc::config(json!({})), &handle)
+            .services(sc::services(&handle).with(ClusterOpsStore(docs.clone())))
+            .state(state.clone())
+    };
+    let mut h = harness().start().await.unwrap();
+    let decoy = support::decoy_id(&env);
+    let (a, b) = (support::session_id(&env), support::session_id(&env));
+    for (n, (s, ip)) in [(&a, "192.0.2.41"), (&b, "198.51.100.42")]
+        .into_iter()
+        .enumerate()
+    {
+        let ev = sc::event(Dataset::Command, s, ip, &decoy, 0, n as u64 + 1);
+        h.send_event(&ev, FARM).await.unwrap();
+    }
+    h.settle().await.unwrap();
+    close_everything(&h, &env).await;
+    assert!(sc::wait_until(|| sc::counter(&h, "observations") >= 2).await);
+    let actor_of = |s: &str| {
+        let g = handle.lock();
+        let source = SourceId::new(format!("session:{s}")).unwrap();
+        g.as_ref().unwrap().actor_of(&source).unwrap().clone()
+    };
+    let (first, second) = (actor_of(&a), actor_of(&b));
+    assert_ne!(first, second);
+
+    // The document rsh-api writes.
+    let request = json!({
+        "id": "op-merge", "actor": first.as_str(), "expected_revision": null,
+        "action": { "action": "merge", "actors": [first.as_str(), second.as_str()] },
+        "requested_by": "analyst-1", "requested_at": "2026-12-14T05:00:00Z",
+        "status": "pending", "detail": null, "new_actors": [],
+    });
+    let bytes = serde_json::to_vec(&request).unwrap().into();
+    docs.put(OPS_NAMESPACE, "op-merge", bytes, None)
+        .await
+        .unwrap();
+    let status = async || {
+        let d = docs.get(OPS_NAMESPACE, "op-merge").await.unwrap().unwrap();
+        serde_json::from_slice::<Value>(&d).unwrap()["status"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    // One poll interval later, a tick applies it; the write-back follows the checkpoint.
+    env.advance(Duration::from_secs(6));
+    h.tick().await.unwrap();
+    for _ in 0..200 {
+        h.checkpoint().await.unwrap();
+        if status().await == "applied" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(status().await, "applied");
+    assert_eq!(actor_of(&a), actor_of(&b));
+    // What happened after the checkpoint is counted at the next tick. The checkpoint behind
+    // the tick returns once the lane has run it.
+    h.tick().await.unwrap();
+    h.checkpoint().await.unwrap();
+    assert_eq!(sc::counter(&h, "ops_applied"), 1);
+    assert_eq!(sc::counter(&h, "ops_written_back"), 1);
+    // The merge is published like any other change.
+    assert!(
+        sc::wait_until(|| sc::findings(&h.derived())
+            .iter()
+            .any(|(_, f)| f.kind == "actors_merged"))
+        .await,
+        "{:#?}",
+        sc::findings(&h.derived())
+    );
+    h.finish().await.unwrap();
+
+    // After a restart the engine comes from the checkpoint and the request stays applied.
+    let h = harness().start().await.unwrap();
+    env.advance(Duration::from_secs(6));
+    h.tick().await.unwrap();
+    h.checkpoint().await.unwrap();
+    {
+        let g = handle.lock();
+        let engine = g.as_ref().unwrap();
+        assert_eq!(engine.op_log().len(), 1);
+    }
+    assert_eq!(actor_of(&a), actor_of(&b));
+    assert_eq!(sc::counter(&h, "ops_applied"), 0);
     h.finish().await.unwrap();
 }
 

@@ -1,0 +1,268 @@
+{
+"config_values": [
+[
+[
+"CONFIG",
+"SET",
+"rdbcompression",
+"maybe"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'rdbcompression') - argument must be 'yes' or 'no'\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"save",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'save') - Invalid save parameters\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"save",
+"1"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'save') - Invalid save parameters\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"loglevel",
+"xyz"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'loglevel') - argument(s) must be one of the following: debug, verbose, notice, warning, nothing\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"timeout",
+"5000000000"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"timeout",
+"-1"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"timeout",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"maxmemory",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"maxmemory-policy",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"appendonly",
+"maybe"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'appendonly') - argument must be 'yes' or 'no'\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"slave-read-only",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'slave-read-only') - argument must be 'yes' or 'no'\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"dir",
+"/nonexistent/x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'dir') - can't set protected config\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"dbfilename",
+"a/b"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'dbfilename') - can't set protected config\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"maxclients",
+"0"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument must be between 1 and 4294967295 inclusive\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"hz",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'hz') - argument couldn't be parsed into an integer\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"stop-writes-on-bgsave-error",
+"1"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'stop-writes-on-bgsave-error') - argument must be 'yes' or 'no'\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"rdbchecksum",
+"x"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'rdbchecksum') - can't set immutable config\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"notify-keyspace-events",
+"Q"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"maxmemory",
+"100mb",
+"maxmemory",
+"1gb"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'maxmemory') - duplicate parameter\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"nosuchparam",
+"1"
+],
+"-ERR Unknown option or number of arguments for CONFIG SET - 'nosuchparam'\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"dir",
+"/tmp",
+"nosuchparam",
+"1"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'dir') - can't set protected config\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"repl-diskless-sync-delay",
+"-1"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-delay') - argument must be between 0 and 2147483647 inclusive\\r\\n"
+],
+[
+[
+"CONFIG",
+"SET",
+"slaveof",
+"1.2.3.4 6379"
+],
+"-ERR CONFIG SET failed (possibly related to argument 'slaveof') - can't set immutable config\\r\\n"
+],
+[
+[
+"SHUTDOWN",
+"x"
+],
+"-ERR syntax error\\r\\n"
+],
+[
+[
+"REPLICAOF",
+"198.51.100.7",
+"-1"
+],
+"-ERR Invalid master port\\r\\n"
+],
+[
+[
+"SLAVEOF",
+"198.51.100.7",
+"70000"
+],
+"-ERR Invalid master port\\r\\n"
+],
+[
+[
+"REPLICAOF",
+"198.51.100.7",
+"x"
+],
+"-ERR Invalid master port\\r\\n"
+],
+[
+[
+"REPLICAOF",
+"no",
+"one"
+],
+"+OK\\r\\n"
+],
+[
+[
+"BGSAVE",
+"X"
+],
+"-ERR syntax error\\r\\n"
+],
+[
+[
+"BGSAVE",
+"SCHEDULE"
+],
+"+Background saving started\\r\\n"
+]
+]
+}

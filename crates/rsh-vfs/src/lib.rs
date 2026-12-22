@@ -53,7 +53,7 @@ pub use fs::{
 };
 pub use manifest::{
     ContentSpec, Defaults, EntrySpec, EntryType, HoneytokenSpec, Manifest, ManifestError,
-    StreamSpec,
+    SecuritySpec, StreamSpec,
 };
 pub use meta::{
     Actor, Attributes, Creds, DirEntry, FileType, Metadata, Mode, SecurityDescriptor,
@@ -61,7 +61,7 @@ pub use meta::{
 };
 pub use overlay::{
     OverlaySnapshot, SNAPSHOT_VERSION, SnapBody, SnapContent, SnapEntry, SnapGenerated, SnapInode,
-    SnapStream, Usage,
+    SnapStream, Usage, Writer,
 };
 pub use path::{DirLinkCount, DotDot, Flavor, PathRules, VPath};
 pub use state::{ActorStateStore, MemoryActorState, StateError, StateLimits, get_json, put_json};

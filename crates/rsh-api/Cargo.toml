@@ -80,11 +80,16 @@ tower = { version = "0.5.3", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors", "catch-panic"] }
 # PDF reports (pure Rust, MIT OR Apache-2.0; standard fonts only, nothing embedded).
 pdf-writer = "0.16.0"
+# Zeroed secrets of the outbound queue.
+zeroize = "1.9"
 
 [dev-dependencies]
 jsonschema = { version = "0.66.1", default-features = false }
 oas3 = { version = "0.22.0", default-features = false }
 proptest = { workspace = true }
+# The local HTTPS receiver of the delivery tests.
+rcgen = { workspace = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 # The end-to-end proof (tests/it/pipeline.rs) runs the workers pipeline in-process.
 # One direction only: rsh-api dev-depends on rsh-workers, never the reverse.
 rsh-workers = { path = "../rsh-workers" }

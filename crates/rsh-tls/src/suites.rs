@@ -37,13 +37,36 @@ pub(crate) enum Bulk {
     Aes128Cbc,
     Aes256Cbc,
     TripleDesCbc,
+    /// AES-CCM with a 16-byte tag (RFC 6655).
+    Aes128Ccm,
+    Aes256Ccm,
+    /// AES-CCM with an 8-byte tag.
+    Aes128Ccm8,
+    Aes256Ccm8,
+    /// ARIA-GCM (RFC 6209).
+    Aria128Gcm,
+    Aria256Gcm,
+    /// Camellia in CBC mode (RFC 5932, RFC 6367).
+    Camellia128Cbc,
+    Camellia256Cbc,
 }
 
 impl Bulk {
     pub(crate) fn key_len(self) -> usize {
         match self {
-            Bulk::Aes128Gcm | Bulk::Aes128Cbc => 16,
-            Bulk::Aes256Gcm | Bulk::Chacha20Poly1305 | Bulk::Aes256Cbc => 32,
+            Bulk::Aes128Gcm
+            | Bulk::Aes128Cbc
+            | Bulk::Aes128Ccm
+            | Bulk::Aes128Ccm8
+            | Bulk::Aria128Gcm
+            | Bulk::Camellia128Cbc => 16,
+            Bulk::Aes256Gcm
+            | Bulk::Chacha20Poly1305
+            | Bulk::Aes256Cbc
+            | Bulk::Aes256Ccm
+            | Bulk::Aes256Ccm8
+            | Bulk::Aria256Gcm
+            | Bulk::Camellia256Cbc => 32,
             Bulk::TripleDesCbc => 24,
         }
     }
@@ -51,9 +74,20 @@ impl Bulk {
     /// Length of the implicit IV taken from the TLS 1.2 key block.
     pub(crate) fn fixed_iv_len(self, version: u16) -> usize {
         match self {
-            Bulk::Aes128Gcm | Bulk::Aes256Gcm => 4,
+            Bulk::Aes128Gcm
+            | Bulk::Aes256Gcm
+            | Bulk::Aes128Ccm
+            | Bulk::Aes256Ccm
+            | Bulk::Aes128Ccm8
+            | Bulk::Aes256Ccm8
+            | Bulk::Aria128Gcm
+            | Bulk::Aria256Gcm => 4,
             Bulk::Chacha20Poly1305 => 12,
-            Bulk::Aes128Cbc | Bulk::Aes256Cbc | Bulk::TripleDesCbc => {
+            Bulk::Aes128Cbc
+            | Bulk::Aes256Cbc
+            | Bulk::TripleDesCbc
+            | Bulk::Camellia128Cbc
+            | Bulk::Camellia256Cbc => {
                 if version <= ProtocolVersion::TLS10.0 {
                     self.block_len()
                 } else {
@@ -71,9 +105,13 @@ impl Bulk {
     }
 
     pub(crate) fn is_aead(self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Bulk::Aes128Gcm | Bulk::Aes256Gcm | Bulk::Chacha20Poly1305
+            Bulk::Aes128Cbc
+                | Bulk::Aes256Cbc
+                | Bulk::TripleDesCbc
+                | Bulk::Camellia128Cbc
+                | Bulk::Camellia256Cbc
         )
     }
 }
@@ -150,6 +188,8 @@ static SUITES: &[SuiteInfo] = &[
     suite!(0x1301, Tls13, Any, Aes128Gcm, Aead, Sha256, V13, V13),
     suite!(0x1302, Tls13, Any, Aes256Gcm, Aead, Sha384, V13, V13),
     suite!(0x1303, Tls13, Any, Chacha20Poly1305, Aead, Sha256, V13, V13),
+    suite!(0x1304, Tls13, Any, Aes128Ccm, Aead, Sha256, V13, V13),
+    suite!(0x1305, Tls13, Any, Aes128Ccm8, Aead, Sha256, V13, V13),
     // ECDHE, AEAD (TLS 1.2)
     suite!(0xc02b, Ecdhe, Ecdsa, Aes128Gcm, Aead, Sha256, V12, V12),
     suite!(0xc02c, Ecdhe, Ecdsa, Aes256Gcm, Aead, Sha384, V12, V12),
@@ -194,6 +234,60 @@ static SUITES: &[SuiteInfo] = &[
     suite!(0x003c, Rsa, Rsa, Aes128Cbc, Sha256, Sha256, V12, V12),
     suite!(0x003d, Rsa, Rsa, Aes256Cbc, Sha256, Sha256, V12, V12),
     suite!(0x000a, Rsa, Rsa, TripleDesCbc, Sha1, Sha256, V10, V12),
+    // AES-CCM (RFC 6655, RFC 7251): the PRF is SHA-256 for both key lengths.
+    suite!(0xc09c, Rsa, Rsa, Aes128Ccm, Aead, Sha256, V12, V12),
+    suite!(0xc09d, Rsa, Rsa, Aes256Ccm, Aead, Sha256, V12, V12),
+    suite!(0xc09e, Dhe, Rsa, Aes128Ccm, Aead, Sha256, V12, V12),
+    suite!(0xc09f, Dhe, Rsa, Aes256Ccm, Aead, Sha256, V12, V12),
+    suite!(0xc0a0, Rsa, Rsa, Aes128Ccm8, Aead, Sha256, V12, V12),
+    suite!(0xc0a1, Rsa, Rsa, Aes256Ccm8, Aead, Sha256, V12, V12),
+    suite!(0xc0a2, Dhe, Rsa, Aes128Ccm8, Aead, Sha256, V12, V12),
+    suite!(0xc0a3, Dhe, Rsa, Aes256Ccm8, Aead, Sha256, V12, V12),
+    suite!(0xc0ac, Ecdhe, Ecdsa, Aes128Ccm, Aead, Sha256, V12, V12),
+    suite!(0xc0ad, Ecdhe, Ecdsa, Aes256Ccm, Aead, Sha256, V12, V12),
+    suite!(0xc0ae, Ecdhe, Ecdsa, Aes128Ccm8, Aead, Sha256, V12, V12),
+    suite!(0xc0af, Ecdhe, Ecdsa, Aes256Ccm8, Aead, Sha256, V12, V12),
+    // ARIA-GCM (RFC 6209)
+    suite!(0xc050, Rsa, Rsa, Aria128Gcm, Aead, Sha256, V12, V12),
+    suite!(0xc051, Rsa, Rsa, Aria256Gcm, Aead, Sha384, V12, V12),
+    suite!(0xc052, Dhe, Rsa, Aria128Gcm, Aead, Sha256, V12, V12),
+    suite!(0xc053, Dhe, Rsa, Aria256Gcm, Aead, Sha384, V12, V12),
+    suite!(0xc05c, Ecdhe, Ecdsa, Aria128Gcm, Aead, Sha256, V12, V12),
+    suite!(0xc05d, Ecdhe, Ecdsa, Aria256Gcm, Aead, Sha384, V12, V12),
+    suite!(0xc060, Ecdhe, Rsa, Aria128Gcm, Aead, Sha256, V12, V12),
+    suite!(0xc061, Ecdhe, Rsa, Aria256Gcm, Aead, Sha384, V12, V12),
+    // Camellia-CBC with SHA-1 and SHA-256 (RFC 5932)
+    suite!(0x0041, Rsa, Rsa, Camellia128Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0084, Rsa, Rsa, Camellia256Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0045, Dhe, Rsa, Camellia128Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x0088, Dhe, Rsa, Camellia256Cbc, Sha1, Sha256, V10, V12),
+    suite!(0x00ba, Rsa, Rsa, Camellia128Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x00c0, Rsa, Rsa, Camellia256Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x00be, Dhe, Rsa, Camellia128Cbc, Sha256, Sha256, V12, V12),
+    suite!(0x00c4, Dhe, Rsa, Camellia256Cbc, Sha256, Sha256, V12, V12),
+    // Camellia-CBC with ECDHE (RFC 6367)
+    suite!(
+        0xc072,
+        Ecdhe,
+        Ecdsa,
+        Camellia128Cbc,
+        Sha256,
+        Sha256,
+        V12,
+        V12
+    ),
+    suite!(
+        0xc073,
+        Ecdhe,
+        Ecdsa,
+        Camellia256Cbc,
+        Sha384,
+        Sha384,
+        V12,
+        V12
+    ),
+    suite!(0xc076, Ecdhe, Rsa, Camellia128Cbc, Sha256, Sha256, V12, V12),
+    suite!(0xc077, Ecdhe, Rsa, Camellia256Cbc, Sha384, Sha384, V12, V12),
 ];
 
 /// The implemented suite with this code, if any.

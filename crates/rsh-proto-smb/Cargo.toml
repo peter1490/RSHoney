@@ -28,6 +28,9 @@ cmac = "0.8"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 # AES-CCM encryption for SMB 3.x (RustCrypto, pure Rust, Apache-2.0 OR MIT).
 ccm = { version = "0.6", default-features = false }
+# DES for the passwords MS-SCMR encrypts with the session key (MS-LSAD 5.1.2; RustCrypto, pure
+# Rust, MIT OR Apache-2.0).
+des = "0.9"
 # LZ4 block decompression for SMB 3.1.1 compressed messages (pure Rust, MIT; its safe decoder).
 lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode"] }
 

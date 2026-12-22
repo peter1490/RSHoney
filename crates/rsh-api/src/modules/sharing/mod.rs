@@ -15,12 +15,15 @@
 //!   internal host name leaves unless the request says so (`include_internals`) and the caller
 //!   holds `deception.manage`. Feeds have no such override: protection always wins.
 
+pub mod edit;
 pub mod guard;
+pub mod keys;
 pub mod model;
 pub mod net;
 pub mod opsec;
 pub mod ports;
 pub mod publish;
+pub mod serve;
 pub mod taxii;
 
 use std::collections::BTreeMap;
@@ -430,13 +433,17 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
         Arc::new(FleetOpsecInventory::new(decoys, sensors, personas)) as Arc<dyn OpsecInventory>
     });
     let entries = r.repository::<PublishedEntry>("feed_entry", 1_000_000);
+    let tombstones = r.repository::<ports::Tombstone>("feed_tombstone", ports::MAX_TOMBSTONES);
     let engine = r.port(|| {
-        Arc::new(MemoryPublicationEngine::with_entries(
-            allow,
-            inventory,
-            GuardPolicy::default(),
-            entries,
-        )) as Arc<dyn PublicationEngine>
+        Arc::new(
+            MemoryPublicationEngine::with_entries(
+                allow,
+                inventory,
+                GuardPolicy::default(),
+                entries,
+            )
+            .with_tombstones(tombstones),
+        ) as Arc<dyn PublicationEngine>
     });
     (feeds, engine)
 }
@@ -445,6 +452,8 @@ pub fn publication(r: &mut Registrar) -> (Arc<dyn Repository<Feed>>, Arc<dyn Pub
 pub fn register(r: &mut Registrar) {
     publication(r);
     taxii::register(r);
+    keys::register(r);
+    edit::register(r);
     for kind in [ApprovalKind::ExternalFeedPublication, ApprovalKind::Disclosure] {
         r.approval_executor(kind, Arc::new(SharingExecutor(kind)));
     }
@@ -565,7 +574,9 @@ pub fn register(r: &mut Registrar) {
             .summary("Add an allow-list entry")
             .describe(
                 "Research scanners, content-delivery networks, shared egress, the organisation's \
-                 own and partner addresses and names. Allow-listed values are never published.",
+                 own and partner addresses and names. This server never publishes an allow-listed \
+                 value. The pipeline's own publication reads the allow-list in its file, not \
+                 this one.",
             )
             .body::<NewAllowEntry>()
             .body_example(json!({"category": "partner", "kind": "network",
@@ -662,18 +673,24 @@ async fn pipeline_feeds(ctx: &Ctx) -> Result<Vec<Feed>, ApiError> {
     }
 }
 
-async fn load_feed(ctx: &Ctx, id: FeedId) -> Result<Versioned<Feed>, ApiError> {
+/// The feed `id`, among the API's feeds and the pipeline's.
+async fn find_feed(ctx: &Ctx, id: FeedId) -> Result<Option<Versioned<Feed>>, ApiError> {
     if let Some(v) = feeds(ctx)?.get(&id.to_string()).await? {
-        return Ok(v);
+        return Ok(Some(v));
     }
-    pipeline_feeds(ctx)
+    Ok(pipeline_feeds(ctx)
         .await?
         .into_iter()
         .find(|f| f.id == id)
         .map(|value| Versioned {
             revision: PIPELINE_REVISION,
             value,
-        })
+        }))
+}
+
+async fn load_feed(ctx: &Ctx, id: FeedId) -> Result<Versioned<Feed>, ApiError> {
+    find_feed(ctx, id)
+        .await?
         .ok_or_else(|| ApiError::not_found("feed"))
 }
 
@@ -1039,6 +1056,7 @@ async fn create_allow(
         note: body.note.trim().to_owned(),
         created_by: ctx.principal().id.clone(),
         created_at: ctx.now(),
+        updated_at: None,
     };
     let key = entry.id.to_string();
     ctx.audit_write(AuditEvent::object("allow_entry", &key).after(&entry))

@@ -4,7 +4,9 @@
 //!   evaluated per source over a short window (`burst`), per source over a long window
 //!   (`low_and_slow`, reported only when the short window never fired for the same thing),
 //!   and over all sources together (`distributed`, reported only when enough distinct
-//!   sources contributed and no single source already fired).
+//!   sources contributed and no single source already fired). Passwords and offered public
+//!   keys are counted in separate windows, so that a client which offers its keys before each
+//!   password does not dilute the password ratios.
 //! * **Default credentials**: pairs from a descriptor list supplied as data.
 //! * **Reuse**: the same pair on several decoys or products.
 //! * **Shared word lists**: MinHash similarity of per-source secret sets, reported by
@@ -20,7 +22,7 @@ pub(crate) mod window;
 pub(crate) mod wordlist;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -28,8 +30,8 @@ pub use defaults::{DefaultCredentialDescriptor, DefaultCredentialList};
 pub use reuse::ReuseConfig;
 pub use snapshot::{
     DETECTOR_SNAPSHOT_VERSION, DedupEntrySnapshot, DetectorRestoreReport, DetectorSnapshot,
-    FiredSnapshot, RecentSnapshot, ReusePairSnapshot, ScopeSnapshot, SourceScopeSnapshot,
-    WindowEventSnapshot, WindowSnapshot, WordlistSketchSnapshot,
+    FiredSnapshot, KeyLaneSnapshot, RecentSnapshot, ReusePairSnapshot, ScopeSnapshot,
+    SourceScopeSnapshot, WindowEventSnapshot, WindowSnapshot, WordlistSketchSnapshot,
 };
 pub use window::Thresholds;
 pub use wordlist::{SimilarityLink, WordlistConfig};
@@ -105,6 +107,33 @@ impl Default for AttemptConfig {
     }
 }
 
+/// Public keys offered for authentication. A key is the same secret at every offer, so it
+/// goes through the volume detectors like a password: many keys against one user name (brute
+/// force), one key against many user names (spraying), many (user name, key) pairs
+/// (stuffing), and reuse across decoys. Keys are counted apart from passwords; window
+/// lengths, caps, `low_and_slow` and `distributed` are those of [`DetectionConfig`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PublicKeyConfig {
+    /// Enabled.
+    pub enabled: bool,
+    /// Short-window thresholds (burst and distributed).
+    pub short: Thresholds,
+    /// Long-window thresholds (low-and-slow). A partial override takes the values it omits
+    /// from [`Thresholds::short_default`], as `DetectionConfig.long` does.
+    pub long: Thresholds,
+}
+
+impl Default for PublicKeyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            short: Thresholds::short_default(),
+            long: Thresholds::long_default(),
+        }
+    }
+}
+
 /// Configuration of all detectors.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -117,7 +146,8 @@ pub struct DetectionConfig {
     pub max_events_short: usize,
     /// Events kept per source in the long window.
     pub max_events_long: usize,
-    /// Sources tracked. When full, the source seen least recently is evicted.
+    /// Sources tracked (an IPv4 address or an IPv6 /64 each). When full, the source seen
+    /// least recently is evicted.
     pub max_scopes: usize,
     /// Events kept across all per-source windows. When exceeded, least recently seen
     /// sources are evicted until under the budget.
@@ -145,6 +175,8 @@ pub struct DetectionConfig {
     pub max_evidence: usize,
     /// Attempt-count brute force for challenge–response and hash attempts.
     pub attempts: AttemptConfig,
+    /// Public-key attempts.
+    pub public_keys: PublicKeyConfig,
 }
 
 impl Default for DetectionConfig {
@@ -167,6 +199,7 @@ impl Default for DetectionConfig {
             max_dedup_entries: 65_536,
             max_evidence: 8,
             attempts: AttemptConfig::default(),
+            public_keys: PublicKeyConfig::default(),
         }
     }
 }
@@ -226,17 +259,73 @@ struct Recent {
     decoy: String,
     product: Option<String>,
     service: String,
+    /// Fingerprint of an offered public key.
+    fingerprint: Option<String>,
+}
+
+/// The two streams of the volume detectors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stream {
+    Passwords,
+    Keys,
+}
+
+/// Volume windows of one stream and what they reported.
+#[derive(Debug)]
+struct Lane {
+    short: WindowState,
+    long: Option<WindowState>,
+    fired_short: HashMap<(FindingKind, K), u64>,
+    fired_long: HashMap<(FindingKind, K), u64>,
+}
+
+impl Lane {
+    fn new(cfg: &DetectionConfig, stream: Stream, global: bool) -> Self {
+        let (short, long) = match stream {
+            Stream::Passwords => (&cfg.short, &cfg.long),
+            Stream::Keys => (&cfg.public_keys.short, &cfg.public_keys.long),
+        };
+        let short_ms = cfg.short_window_secs.saturating_mul(1000);
+        let long_ms = cfg.long_window_secs.saturating_mul(1000);
+        let max_short = if global {
+            cfg.distributed.max_events
+        } else {
+            cfg.max_events_short
+        };
+        Self {
+            short: WindowState::new(
+                short_ms,
+                max_short,
+                short.stuffing_max_attempts_per_pair,
+                global,
+            ),
+            long: (!global && cfg.low_and_slow).then(|| {
+                WindowState::new(
+                    long_ms,
+                    cfg.max_events_long,
+                    long.stuffing_max_attempts_per_pair,
+                    false,
+                )
+            }),
+            fired_short: HashMap::new(),
+            fired_long: HashMap::new(),
+        }
+    }
+
+    fn remap(&mut self, map: &HashMap<K, K>) {
+        remap_fired(&mut self.fired_short, map);
+        remap_fired(&mut self.fired_long, map);
+    }
 }
 
 #[derive(Debug)]
 struct ScopeState {
-    short: WindowState,
-    long: Option<WindowState>,
+    passwords: Lane,
+    /// Public-key windows, created at the first key offered.
+    keys: Option<Lane>,
     /// Attempt-count window (challenge–response, hashes).
     attempts: Option<WindowState>,
     last_seen: u64,
-    fired_short: HashMap<(FindingKind, K), u64>,
-    fired_long: HashMap<(FindingKind, K), u64>,
     fired_attempts: HashMap<(FindingKind, K), u64>,
     recent: VecDeque<Recent>,
     last_real_hit: Option<u64>,
@@ -245,52 +334,20 @@ struct ScopeState {
 
 impl ScopeState {
     fn new(cfg: &DetectionConfig, global: bool) -> Self {
-        let short_ms = cfg.short_window_secs.saturating_mul(1000);
-        let long_ms = cfg.long_window_secs.saturating_mul(1000);
         let attempts_ms = cfg.attempts.window_secs.saturating_mul(1000);
-        if global {
-            return Self {
-                short: WindowState::new(
-                    short_ms,
-                    cfg.distributed.max_events,
-                    cfg.short.stuffing_max_attempts_per_pair,
-                    true,
-                ),
-                long: None,
-                attempts: cfg.attempts.enabled.then(|| {
-                    WindowState::new(attempts_ms, cfg.distributed.max_events, u32::MAX, true)
-                }),
-                last_seen: 0,
-                fired_short: HashMap::new(),
-                fired_long: HashMap::new(),
-                fired_attempts: HashMap::new(),
-                recent: VecDeque::new(),
-                last_real_hit: None,
-                last_privileged_hit: None,
-            };
-        }
+        let max_attempts = if global {
+            cfg.distributed.max_events
+        } else {
+            cfg.attempts.max_events
+        };
         Self {
-            short: WindowState::new(
-                short_ms,
-                cfg.max_events_short,
-                cfg.short.stuffing_max_attempts_per_pair,
-                false,
-            ),
-            long: cfg.low_and_slow.then(|| {
-                WindowState::new(
-                    long_ms,
-                    cfg.max_events_long,
-                    cfg.long.stuffing_max_attempts_per_pair,
-                    false,
-                )
-            }),
+            passwords: Lane::new(cfg, Stream::Passwords, global),
+            keys: None,
             attempts: cfg
                 .attempts
                 .enabled
-                .then(|| WindowState::new(attempts_ms, cfg.attempts.max_events, u32::MAX, false)),
+                .then(|| WindowState::new(attempts_ms, max_attempts, u32::MAX, global)),
             last_seen: 0,
-            fired_short: HashMap::new(),
-            fired_long: HashMap::new(),
             fired_attempts: HashMap::new(),
             recent: VecDeque::new(),
             last_real_hit: None,
@@ -299,21 +356,20 @@ impl ScopeState {
     }
 
     fn events(&self) -> usize {
-        self.short
-            .len()
-            .saturating_add(self.long.as_ref().map_or(0, WindowState::len))
-            .saturating_add(self.attempts.as_ref().map_or(0, WindowState::len))
+        self.windows().map(WindowState::len).sum()
     }
 
     fn windows_mut(&mut self) -> impl Iterator<Item = &mut WindowState> {
-        std::iter::once(&mut self.short)
-            .chain(self.long.as_mut())
+        std::iter::once(&mut self.passwords)
+            .chain(self.keys.as_mut())
+            .flat_map(|l| std::iter::once(&mut l.short).chain(l.long.as_mut()))
             .chain(self.attempts.as_mut())
     }
 
     fn windows(&self) -> impl Iterator<Item = &WindowState> {
-        std::iter::once(&self.short)
-            .chain(self.long.as_ref())
+        std::iter::once(&self.passwords)
+            .chain(self.keys.as_ref())
+            .flat_map(|l| std::iter::once(&l.short).chain(l.long.as_ref()))
             .chain(self.attempts.as_ref())
     }
 
@@ -350,6 +406,15 @@ fn remap_fired(m: &mut HashMap<(FindingKind, K), u64>, map: &HashMap<K, K>) {
     }
 }
 
+/// What counts as one source: an IPv4 address, or an IPv6 /64, which one host is commonly
+/// given whole. Without this a single host could fill every table with addresses.
+pub(crate) fn source_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
+}
+
 fn source_key(ip: IpAddr) -> K {
     let mut k = [0u8; 16];
     match ip {
@@ -375,6 +440,7 @@ fn recent_of(rec: &CredentialRecord) -> Recent {
         decoy: rec.context.decoy_id.clone(),
         product: rec.context.product.clone(),
         service: rec.context.service.clone(),
+        fingerprint: rec.secret.public_key_fingerprint.as_deref().map(clip_name),
     }
 }
 
@@ -383,7 +449,7 @@ fn note_fired(m: &mut HashMap<(FindingKind, K), u64>, key: (FindingKind, K), t: 
     if !m.contains_key(&key) && m.len() >= MAX_FIRED {
         m.retain(|_, v| t.saturating_sub(*v) < keep_ms);
         if m.len() >= MAX_FIRED
-            && let Some(oldest) = m.iter().min_by_key(|(_, v)| **v).map(|(k, _)| *k)
+            && let Some(oldest) = m.iter().min_by_key(|(k, v)| (**v, **k)).map(|(k, _)| *k)
         {
             m.remove(&oldest);
         }
@@ -424,7 +490,7 @@ fn push_unique<T: PartialEq>(v: &mut Vec<T>, x: T, cap: usize) {
 /// Counters for tests and health metrics.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct DetectorStats {
-    /// Sources with window state.
+    /// Sources with window state (an IPv4 address or an IPv6 /64 each).
     pub scopes: usize,
     /// Events held across per-source windows.
     pub total_events: usize,
@@ -442,6 +508,13 @@ pub struct DetectorStats {
     /// Events dropped by a re-keying at the end of a dual-hash period (no next-pepper keys).
     #[serde(default)]
     pub rekey_dropped: u64,
+    /// Sources whose window state was forgotten to keep within `max_scopes` or
+    /// `max_total_events`, since this process started.
+    #[serde(default)]
+    pub evicted_sources: u64,
+    /// The same for word-list sketches (`wordlist.max_sources`).
+    #[serde(default)]
+    pub evicted_wordlist_sources: u64,
 }
 
 /// What the engine knows about one record beyond the record itself.
@@ -457,6 +530,7 @@ pub(crate) struct Detectors {
     global: ScopeState,
     total_events: usize,
     burst_fired: HashMap<(FindingKind, K), u64>,
+    key_burst_fired: HashMap<(FindingKind, K), u64>,
     attempts_fired: HashMap<(FindingKind, K), u64>,
     reuse: ReuseTracker,
     wordlist: WordlistTracker,
@@ -471,6 +545,7 @@ pub(crate) struct Detectors {
     /// Pepper of the next-pepper keys held in the state.
     state_next: Option<KeyId>,
     rekey_dropped: u64,
+    evicted_sources: u64,
 }
 
 impl Detectors {
@@ -483,6 +558,7 @@ impl Detectors {
             global,
             total_events: 0,
             burst_fired: HashMap::new(),
+            key_burst_fired: HashMap::new(),
             attempts_fired: HashMap::new(),
             reuse: ReuseTracker::default(),
             wordlist,
@@ -493,6 +569,7 @@ impl Detectors {
             state_pepper: None,
             state_next: None,
             rekey_dropped: 0,
+            evicted_sources: 0,
         }
     }
 
@@ -568,17 +645,22 @@ impl Detectors {
             for w in s.windows_mut() {
                 dropped = dropped.saturating_add(w.rekey());
             }
-            remap_fired(&mut s.fired_short, &map);
-            remap_fired(&mut s.fired_long, &map);
+            s.passwords.remap(&map);
+            if let Some(keys) = s.keys.as_mut() {
+                keys.remap(&map);
+            }
             remap_fired(&mut s.fired_attempts, &map);
         }
         for w in self.global.windows_mut() {
             dropped = dropped.saturating_add(w.rekey());
         }
-        remap_fired(&mut self.global.fired_short, &map);
-        remap_fired(&mut self.global.fired_long, &map);
+        self.global.passwords.remap(&map);
+        if let Some(keys) = self.global.keys.as_mut() {
+            keys.remap(&map);
+        }
         remap_fired(&mut self.global.fired_attempts, &map);
         remap_fired(&mut self.burst_fired, &map);
+        remap_fired(&mut self.key_burst_fired, &map);
         remap_fired(&mut self.attempts_fired, &map);
         dropped = dropped.saturating_add(self.reuse.rekey());
         self.total_events = self.scopes.values().map(ScopeState::events).sum();
@@ -608,7 +690,10 @@ impl Detectors {
         DetectorStats {
             scopes: self.scopes.len(),
             total_events: self.total_events,
-            global_events: self.global.short.len(),
+            global_events: std::iter::once(&self.global.passwords)
+                .chain(self.global.keys.as_ref())
+                .map(|l| l.short.len())
+                .sum(),
             reuse_pairs: self.reuse.len(),
             wordlist_sources: self.wordlist.len(),
             dedup_entries: self.dedup.len(),
@@ -619,6 +704,8 @@ impl Detectors {
                 .map(|s| s.attempts.as_ref().map_or(0, WindowState::len))
                 .sum(),
             rekey_dropped: self.rekey_dropped,
+            evicted_sources: self.evicted_sources,
+            evicted_wordlist_sources: self.wordlist.evicted(),
         }
     }
 
@@ -646,6 +733,11 @@ impl Detectors {
             return out;
         }
 
+        let stream = match rec.secret.kind {
+            SecretKind::Plaintext => Stream::Passwords,
+            SecretKind::PublicKey if self.cfg.public_keys.enabled => Stream::Keys,
+            _ => return out,
+        };
         let (Some(user), Some(secret), Some(pair)) = (
             rec.user_hash.as_ref(),
             rec.secret.secret_hash.as_ref(),
@@ -653,10 +745,7 @@ impl Detectors {
         ) else {
             return out;
         };
-        if rec.secret.kind != SecretKind::Plaintext {
-            return out;
-        }
-        let ip = rec.context.source_ip;
+        let ip = source_of(rec.context.source_ip);
         let alt = self.next_hashes(rec);
         let next = alt.and_then(|a| {
             Some(NextKeys {
@@ -684,6 +773,13 @@ impl Detectors {
             Some(MatchClass::RealPrivileged | MatchClass::RealExecutive)
         );
         let recent = recent_of(rec);
+        let (short_th, long_th) = match stream {
+            Stream::Passwords => (self.cfg.short.clone(), self.cfg.long.clone()),
+            Stream::Keys => (
+                self.cfg.public_keys.short.clone(),
+                self.cfg.public_keys.long.clone(),
+            ),
+        };
 
         // Per-source windows.
         self.ensure_scope(ip, t);
@@ -697,26 +793,35 @@ impl Detectors {
         if let Some(scope) = self.scopes.get_mut(&ip) {
             let before = scope.events();
             scope.note(t, recent.clone(), real, privileged, max_evidence);
-            scope.short.push(ev);
-            for trig in scope.short.evaluate(&ev, &self.cfg.short, None) {
+            let (lane, burst_fired) = match stream {
+                Stream::Passwords => (&mut scope.passwords, &mut self.burst_fired),
+                Stream::Keys => (
+                    scope
+                        .keys
+                        .get_or_insert_with(|| Lane::new(&self.cfg, stream, false)),
+                    &mut self.key_burst_fired,
+                ),
+            };
+            lane.short.push(ev);
+            for trig in lane.short.evaluate(&ev, &short_th, None) {
                 let key = (trig.kind, trig.subkey);
-                if fired_within(&scope.fired_short, &key, t, realert_ms) {
+                if fired_within(&lane.fired_short, &key, t, realert_ms) {
                     continue;
                 }
-                note_fired(&mut scope.fired_short, key, t, long_ms.max(realert_ms));
-                note_fired(&mut self.burst_fired, key, t, short_ms);
+                note_fired(&mut lane.fired_short, key, t, long_ms.max(realert_ms));
+                note_fired(burst_fired, key, t, short_ms);
                 short_triggers.push(trig);
             }
-            if let Some(long) = scope.long.as_mut() {
+            if let Some(long) = lane.long.as_mut() {
                 long.push(ev);
-                for trig in long.evaluate(&ev, &self.cfg.long, None) {
+                for trig in long.evaluate(&ev, &long_th, None) {
                     let key = (trig.kind, trig.subkey);
-                    if fired_within(&scope.fired_short, &key, t, long_ms)
-                        || fired_within(&scope.fired_long, &key, t, long_ms)
+                    if fired_within(&lane.fired_short, &key, t, long_ms)
+                        || fired_within(&lane.fired_long, &key, t, long_ms)
                     {
                         continue;
                     }
-                    note_fired(&mut scope.fired_long, key, t, long_ms);
+                    note_fired(&mut lane.fired_long, key, t, long_ms);
                     long_triggers.push(trig);
                 }
             }
@@ -768,17 +873,25 @@ impl Detectors {
         if self.cfg.distributed.enabled {
             let g = &mut self.global;
             g.note(t, recent.clone(), real, privileged, max_evidence);
-            g.short.push(ev);
+            let (lane, burst_fired) = match stream {
+                Stream::Passwords => (&mut g.passwords, &self.burst_fired),
+                Stream::Keys => (
+                    g.keys
+                        .get_or_insert_with(|| Lane::new(&self.cfg, stream, true)),
+                    &self.key_burst_fired,
+                ),
+            };
+            lane.short.push(ev);
             let min_sources = self.cfg.distributed.min_sources.max(2);
             let mut triggers = Vec::new();
-            for trig in g.short.evaluate(&ev, &self.cfg.short, Some(min_sources)) {
+            for trig in lane.short.evaluate(&ev, &short_th, Some(min_sources)) {
                 let key = (trig.kind, trig.subkey);
-                if fired_within(&self.burst_fired, &key, t, short_ms)
-                    || fired_within(&g.fired_short, &key, t, realert_ms)
+                if fired_within(burst_fired, &key, t, short_ms)
+                    || fired_within(&lane.fired_short, &key, t, realert_ms)
                 {
                     continue;
                 }
-                note_fired(&mut g.fired_short, key, t, realert_ms);
+                note_fired(&mut lane.fired_short, key, t, realert_ms);
                 triggers.push(trig);
             }
             let recent_list: Vec<Recent> = g.recent.iter().cloned().collect();
@@ -811,7 +924,7 @@ impl Detectors {
                 pair: ev.pair,
                 decoy: &rec.context.decoy_id,
                 product: rec.context.product.as_deref(),
-                source: ip,
+                source: rec.context.source_ip,
                 username: &username,
                 secret_hash: secret,
                 next: alt.and_then(|a| {
@@ -859,6 +972,7 @@ impl Detectors {
                     secret_hashes: vec![hit.secret_hash],
                     decoys: hit.decoys,
                     products: hit.products,
+                    public_key_fingerprints: recent.fingerprint.iter().cloned().collect(),
                     ..Entities::default()
                 },
                 counts,
@@ -896,7 +1010,7 @@ impl Detectors {
         out: &mut Vec<Finding>,
     ) {
         let t = rec.context.observed_at.unix_millis();
-        let ip = rec.context.source_ip;
+        let ip = source_of(rec.context.source_ip);
         let next = self
             .next_hashes(rec)
             .and_then(|a| a.user_hash.as_ref())
@@ -1024,6 +1138,7 @@ impl Detectors {
         self.enforce_budget(ip);
     }
 
+    /// `ip` must be a [`source_of`] address.
     fn ensure_scope(&mut self, ip: IpAddr, t: u64) {
         if self.scopes.contains_key(&ip) {
             return;
@@ -1044,10 +1159,12 @@ impl Detectors {
             .scopes
             .iter()
             .filter(|(ip, _)| Some(**ip) != keep)
-            .min_by_key(|(_, s)| s.last_seen)
+            // The address breaks ties: the order of the map must not choose the victim.
+            .min_by_key(|(ip, s)| (s.last_seen, **ip))
             .map(|(ip, _)| *ip);
         match victim.and_then(|ip| self.scopes.remove(&ip)) {
             Some(s) => {
+                self.evicted_sources = self.evicted_sources.saturating_add(1);
                 self.total_events = self.total_events.saturating_sub(s.events());
                 true
             }
@@ -1078,7 +1195,8 @@ impl Detectors {
         let t = rec.context.observed_at.unix_millis();
         let realert = self.cfg.per_subject_realert_secs.saturating_mul(1000);
         for hit in hits {
-            let key = format!("default|{}|{}", rec.context.source_ip, hit.descriptor_id);
+            let source = source_of(rec.context.source_ip);
+            let key = format!("default|{source}|{}", hit.descriptor_id);
             if !self
                 .dedup
                 .should_emit(key, t, realert, self.cfg.max_dedup_entries)
@@ -1149,6 +1267,24 @@ impl Detectors {
                 }
             }
         }
+        let key_offer = rec.secret.kind == SecretKind::PublicKey;
+        if key_offer {
+            // Fingerprints are public: name the keys so that an analyst can look them up.
+            let own = rec.secret.public_key_fingerprint.as_deref().map(clip_name);
+            if trig.kind != FindingKind::PasswordSpraying {
+                let user = clip_name(&rec.username_display());
+                for r in recent {
+                    if trig.kind == FindingKind::BruteForce && r.username != user {
+                        continue;
+                    }
+                    if let Some(f) = &r.fingerprint {
+                        push_unique(&mut entities.public_key_fingerprints, f.clone(), max_ev);
+                    }
+                }
+            } else {
+                entities.public_key_fingerprints.extend(own);
+            }
+        }
         for r in recent {
             push_unique(&mut entities.decoys, r.decoy.clone(), max_ev);
             push_unique(&mut entities.services, r.service.clone(), max_ev);
@@ -1188,6 +1324,7 @@ impl Detectors {
                 thresholds: trig.thresholds.clone(),
                 real_accounts_targeted: real_recent,
                 privileged_targeted: priv_recent,
+                secret_kind: key_offer.then_some(SecretKind::PublicKey),
             },
         }
     }
@@ -1254,6 +1391,7 @@ pub(crate) fn single_entities(rec: &CredentialRecord) -> Entities {
         products: rec.context.product.iter().cloned().collect(),
         services: vec![rec.context.service.clone()],
         sessions: vec![rec.context.session_id.clone()],
+        public_key_fingerprints: rec.secret.public_key_fingerprint.iter().cloned().collect(),
         ..Entities::default()
     }
 }
@@ -1277,5 +1415,53 @@ pub(crate) fn internal_floor(
         sev.max(policy.internal_decoy_floor)
     } else {
         sev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn addr(n: u8) -> IpAddr {
+        IpAddr::from([203, 0, 113, n])
+    }
+
+    #[test]
+    fn sources_seen_at_the_same_time_are_evicted_lowest_address_first() {
+        // Every detector has maps with their own iteration order.
+        for _ in 0..8 {
+            let cfg = DetectionConfig {
+                max_scopes: 32,
+                ..DetectionConfig::default()
+            };
+            let mut d = Detectors::new(cfg);
+            for n in (0..32).rev() {
+                d.ensure_scope(addr(n), 5_000);
+            }
+            for n in 0..8 {
+                assert!(d.evict_lru(None));
+                assert!(!d.scopes.contains_key(&addr(n)), "{n}");
+            }
+            assert_eq!(d.scopes.len(), 24);
+        }
+    }
+
+    #[test]
+    fn firings_of_the_same_time_are_forgotten_lowest_key_first() {
+        let key = |i: usize| {
+            let mut k = K::default();
+            k[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            (FindingKind::BruteForce, k)
+        };
+        for _ in 0..4 {
+            let mut fired = HashMap::new();
+            for i in (0..MAX_FIRED).rev() {
+                note_fired(&mut fired, key(i), 10, 1_000);
+            }
+            note_fired(&mut fired, key(MAX_FIRED), 10, 1_000);
+            assert_eq!(fired.len(), MAX_FIRED);
+            assert!(!fired.contains_key(&key(0)));
+            assert!(fired.contains_key(&key(1)) && fired.contains_key(&key(MAX_FIRED)));
+        }
     }
 }

@@ -6,16 +6,16 @@
   tasks:
     - name: The layer-2 guard is loaded
       ansible.builtin.command: nft list chain bridge rsh_twin_l2 forward
-      register: v
+      register: twin_host_verify
       changed_when: false
-      failed_when: "'policy drop' not in v.stdout"
-    - name: The twin agent requires the self-test
+      failed_when: "'policy drop' not in twin_host_verify.stdout"
+    - name: The twin agent requires the self-test  # noqa: command-instead-of-module
       ansible.builtin.command: systemctl show rsh-twin-agent.service -p Requires
-      register: v
+      register: twin_host_verify
       changed_when: false
-      failed_when: "'rsh-twin-egress-selftest.service' not in v.stdout"
+      failed_when: "'rsh-twin-egress-selftest.service' not in twin_host_verify.stdout"
     - name: The self-test script is installed
       ansible.builtin.stat:
         path: /usr/local/sbin/rsh-twin-egress-selftest
-      register: v
-      failed_when: not v.stat.executable
+      register: twin_host_verify
+      failed_when: not twin_host_verify.stat.executable

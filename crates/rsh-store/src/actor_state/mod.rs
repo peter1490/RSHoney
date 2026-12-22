@@ -102,6 +102,20 @@ pub trait CasActorStateStore: ActorStateStore {
         expected: i64,
     ) -> BoxFuture<'a, StoreResult<CasOutcome>>;
 
+    /// The listing of [`ActorStateStore::keys`] with a cursor: the unexpired keys of a
+    /// namespace that sort after `after` in byte order (`None`: from the first), sorted, at
+    /// most `limit` and at most [`ActorStateLimits::max_entries`].
+    ///
+    /// To walk a namespace, pass the last key of a page to get the next one; a page shorter
+    /// than both bounds is the last. A key present for the whole walk is listed exactly once;
+    /// keys written or removed during it appear or not according to where they sort.
+    fn keys_after<'a>(
+        &'a self,
+        namespace: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>>;
+
     /// Removes up to `limit` expired entries; returns how many.
     fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>>;
 

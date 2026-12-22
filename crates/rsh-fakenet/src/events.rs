@@ -209,8 +209,12 @@ pub struct FetchHop {
     /// What the resolver answered (at most 16), recorded even when the hop was refused.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub resolved: Vec<std::net::IpAddr>,
-    /// Address actually connected to, after the forbidden-address check.
+    /// Address actually connected to, after the forbidden-address check (the address asked of
+    /// the proxy when there is one; `None` when the proxy resolves the name).
     pub connected: Option<SocketAddr>,
+    /// The `CONNECT` proxy the hop went through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<SocketAddr>,
     pub status: Option<u16>,
     pub error: Option<String>,
 }

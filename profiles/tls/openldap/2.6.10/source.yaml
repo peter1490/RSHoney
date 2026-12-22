@@ -1,0 +1,8 @@
+# Where the observation in this directory was taken.
+reference: lab/refs/openldap-2.6.10
+variant: a
+image: "rshlab/openldap:2.6.10-dfsg-1 (lab/refs/openldap-2.6.10/Dockerfile: slapd=2.6.10+dfsg-1 on debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0)"
+address: "127.0.0.1:18180"   # the lab gateway, byte for byte
+starttls: ldap
+observed_at: "2026-12-22T01:38:57Z"
+tool: "rsh-lab 0.1.0"

@@ -8,12 +8,13 @@
 //! the views that carry literals are computed eagerly; units whose literals were seen, and
 //! units without literals, are verified against the full condition.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 
 use crate::condition::{CNode, EvalCtx, ViewInterner, ViewKey, compile};
 use crate::error::RuleError;
+use crate::field::{Field, Parsed};
 use crate::library::{Library, SequenceSpec, TimingSpec};
 use crate::limits::Limits;
 use crate::observation::Observation;
@@ -80,6 +81,7 @@ pub(crate) struct Matcher {
     pub rules: Vec<Rule>,
     prefilters: Vec<ViewPrefilter>,
     always: Vec<u32>,
+    param_names: BTreeSet<Vec<u8>>,
     stats: MatcherStats,
 }
 
@@ -257,6 +259,15 @@ impl Matcher {
             literals: literal_count,
         };
         Ok(Matcher {
+            param_names: b
+                .views
+                .views
+                .iter()
+                .filter_map(|v| match &v.field {
+                    Field::HttpParam(name) => Some(name.as_bytes().to_vec()),
+                    _ => None,
+                })
+                .collect(),
             views: b.views.views,
             units: b.units,
             rules: b.rules,
@@ -266,13 +277,23 @@ impl Matcher {
         })
     }
 
+    /// The parameter names that conditions ask for.
+    pub(crate) fn param_names(&self) -> &BTreeSet<Vec<u8>> {
+        &self.param_names
+    }
+
     pub(crate) fn stats(&self) -> MatcherStats {
         self.stats.clone()
     }
 
     /// Units whose condition holds on the observation, in ascending order.
-    pub(crate) fn matched_units(&self, obs: &Observation, limits: &Limits) -> Vec<u32> {
-        let mut ctx = EvalCtx::new(obs, &self.views, limits);
+    pub(crate) fn matched_units(
+        &self,
+        obs: &Observation,
+        limits: &Limits,
+        params: Option<Parsed>,
+    ) -> Vec<u32> {
+        let mut ctx = EvalCtx::new(obs, &self.views, limits, params);
         let mut is_candidate = vec![false; self.units.len()];
         for pf in &self.prefilters {
             let mut seen = vec![false; pf.pattern_units.len()];

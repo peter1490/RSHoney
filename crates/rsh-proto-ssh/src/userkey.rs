@@ -76,6 +76,13 @@ pub struct Certificate {
     pub critical_options: Vec<(String, Vec<u8>)>,
     /// Extensions `(name, data)`.
     pub extensions: Vec<(String, Vec<u8>)>,
+    /// What the extensions permit, read over all of them and not only the ones kept.
+    #[serde(default)]
+    pub permits: CertificatePermits,
+    /// It holds more principals or critical options than are kept: it does not
+    /// authenticate (OpenSSH takes 256 principals, and no option it does not know).
+    #[serde(default)]
+    pub over_limit: bool,
     /// Type of the CA key.
     pub ca_key_type: String,
     /// SHA-256 fingerprint of the CA key.
@@ -86,6 +93,37 @@ pub struct Certificate {
     pub signature_algorithm: String,
     /// Whether the CA signature verifies.
     pub ca_signature: SignatureCheck,
+}
+
+/// The `permit-*` and `no-touch-required` extensions of a certificate (PROTOCOL.certkeys).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CertificatePermits {
+    /// `permit-agent-forwarding`.
+    pub agent_forwarding: bool,
+    /// `no-touch-required`.
+    pub no_touch_required: bool,
+    /// `permit-port-forwarding`.
+    pub port_forwarding: bool,
+    /// `permit-pty`.
+    pub pty: bool,
+    /// `permit-user-rc`.
+    pub user_rc: bool,
+    /// `permit-X11-forwarding`.
+    pub x11_forwarding: bool,
+}
+
+impl CertificatePermits {
+    fn note(&mut self, extension: &[u8]) {
+        match extension {
+            b"permit-agent-forwarding" => self.agent_forwarding = true,
+            b"no-touch-required" => self.no_touch_required = true,
+            b"permit-port-forwarding" => self.port_forwarding = true,
+            b"permit-pty" => self.pty = true,
+            b"permit-user-rc" => self.user_rc = true,
+            b"permit-X11-forwarding" => self.x11_forwarding = true,
+            _ => {}
+        }
+    }
 }
 
 /// What a security key reported with its signature.
@@ -161,20 +199,30 @@ pub fn parse_certificate(blob: &[u8]) -> Option<Certificate> {
     while !pr.is_empty() && principals.len() < MAX_CERT_LIST {
         principals.push(String::from_utf8_lossy(pr.string().ok()?).into_owned());
     }
+    let mut over_limit = !pr.is_empty();
     let valid_after = r.u64().ok()?;
     let valid_before = r.u64().ok()?;
-    let pairs = |raw: &[u8]| -> Option<Vec<(String, Vec<u8>)>> {
-        let mut out = Vec::new();
+    // The first `MAX_CERT_LIST` pairs, whether there were more, and every name to `seen`.
+    let pairs = |raw: &[u8], seen: &mut dyn FnMut(&[u8])| {
+        let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut more = false;
         let mut pr = Reader::new(raw);
-        while !pr.is_empty() && out.len() < MAX_CERT_LIST {
-            let n = String::from_utf8_lossy(pr.string().ok()?).into_owned();
-            let d = pr.string().ok()?.to_vec();
-            out.push((n, d));
+        while !pr.is_empty() {
+            let n = pr.string().ok()?;
+            let d = pr.string().ok()?;
+            seen(n);
+            if out.len() < MAX_CERT_LIST {
+                out.push((String::from_utf8_lossy(n).into_owned(), d.to_vec()));
+            } else {
+                more = true;
+            }
         }
-        Some(out)
+        Some((out, more))
     };
-    let critical_options = pairs(r.string().ok()?)?;
-    let extensions = pairs(r.string().ok()?)?;
+    let (critical_options, more_options) = pairs(r.string().ok()?, &mut |_| {})?;
+    over_limit |= more_options;
+    let mut permits = CertificatePermits::default();
+    let (extensions, _) = pairs(r.string().ok()?, &mut |name| permits.note(name))?;
     let _reserved = r.string().ok()?;
     let ca_key = r.string().ok()?.to_vec();
     let signed_len = blob.len().checked_sub(r.remaining())?;
@@ -207,6 +255,8 @@ pub fn parse_certificate(blob: &[u8]) -> Option<Certificate> {
         valid_before,
         critical_options,
         extensions,
+        permits,
+        over_limit,
         ca_fingerprint_sha256: crate::hostkey::fingerprint_sha256(&ca_key),
         ca_key_type,
         ca_key,

@@ -386,6 +386,8 @@ pub(super) async fn request(
             format!("must be between 1 and {}", cfg.max_ttl.as_secs()),
         ));
     }
+    // Before anyone is asked to approve a check nothing could run.
+    ctx.port::<dyn ValidityChecker>()?;
     let stored = ctx
         .port::<dyn CredentialStore>()?
         .get(attempt)
@@ -577,6 +579,8 @@ async fn run_check(
     approval: Option<ApprovalId>,
 ) -> Result<Response, ApiError> {
     let id = cur.value.id;
+    // Before the check is claimed: a claimed check is not run again.
+    let checker = ctx.port::<dyn ValidityChecker>()?;
     let mut claimed = cur.value.clone();
     claimed.status = ValidityStatus::Executing;
     claimed.decided_by = Some(approver.clone());
@@ -614,7 +618,7 @@ async fn run_check(
         approved_by: approver,
         reason: claim.value.reason.clone(),
     };
-    let result = ctx.port::<dyn ValidityChecker>()?.check(&order).await;
+    let result = checker.check(&order).await;
     let mut done = claim.value.clone();
     done.executed_at = Some(ctx.now());
     match result {

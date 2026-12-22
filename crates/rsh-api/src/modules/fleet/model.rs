@@ -228,6 +228,8 @@ pub fn name_ok(name: &str) -> Result<(), ApiError> {
 }
 
 impl Resource for Persona {
+    const WRITE_NOTE: &'static str = "The desired state names the persona only. Nodes read its \
+        content from their own files, so a change here does not reach a decoy that runs.";
     const KIND: &'static str = "persona";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
@@ -329,6 +331,8 @@ pub struct ProfileVersion {
 }
 
 impl Resource for ProfileVersion {
+    const WRITE_NOTE: &'static str = "A record of the version. Nodes read bundles from their \
+        own files: registering one here installs it nowhere.";
     const KIND: &'static str = "profile_version";
     fn key(&self) -> String {
         self.profile.to_string()
@@ -460,6 +464,10 @@ pub struct KillSwitch {
     pub engaged_at: Timestamp,
     /// Objects changed when it was engaged.
     pub affected: Vec<String>,
+    /// Why operators were not notified of the last change (engaged or released); absent when
+    /// the notification was queued. The switch is in force either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_failure: Option<String>,
     /// Who released it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_by: Option<String>,

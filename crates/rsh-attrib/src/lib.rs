@@ -44,6 +44,7 @@
 #![warn(missing_docs)]
 
 mod attributor;
+mod body;
 mod classify;
 mod combine;
 mod condition;

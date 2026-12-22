@@ -73,7 +73,7 @@ tool_run() {
   [[ "${1:-}" == "--" ]] && shift
   { echo "image: $image"; printf 'command:'; printf ' %q' "$@"; echo; } >> "$out/run.txt"
   set +e
-  docker run --rm --name "rshlab-tool-$tool-$$" --network "$T_NETWORK" \
+  docker run --rm --ulimit core=1:1 --name "rshlab-tool-$tool-$$" --network "$T_NETWORK" \
     --add-host "$T_HOST:$T_IP" --memory 1g --pids-limit 512 --security-opt no-new-privileges \
     -v "$out:/out" ${extra[@]+"${extra[@]}"} "$image" "$@" 2>&1 | tee "$out/console.log"
   local rc="${PIPESTATUS[0]}"

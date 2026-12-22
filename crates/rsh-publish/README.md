@@ -31,6 +31,9 @@ Two rules drive the design:
 | `escape`, `template` | Per-format escapers; a small safe template language (`{{ path \| filter }}`) |
 | `sink::{webhook, intake, syslog, chat, paging, file}` | One `Sink` trait. HTTP goes through reqwest with rustls only; syslog uses RFC 5424 with octet counting over TCP or TLS, and optional CEF |
 | `delivery` | Sans-IO `Lane` per destination (bounded queue, batching, backoff with jitter, `Retry-After`, circuit breaker, token bucket) plus the `DeliveryEngine` tokio driver: dead letters, audit log, drain. `delivery::durable`: file-backed `FileDeadLetters` (journal, replay, compaction) and `FileDeliveryLog` (rotated JSON lines) |
+| `delivery::outbox` | A durable queue for destinations created at run time: entries in an `OutboxStore` the caller provides, claims with an expiry (at least once, shared by several processes), retry, dead letters with `retry`, one entry per destination in flight, a bound on what waits for one destination, events that are sent first and given up last |
+| `egress` | `EgressPolicy` and `GuardedHttps` for user-named URLs: HTTPS only, every resolved address checked (an IPv4 address carried in an IPv6 one included), the connection pinned to them, no redirect or proxy |
+| `spellings` | Protected names and addresses however a text writes them: what the opsec filters here and in the API read with |
 | `destination`, `secret`, `opsec` | URL validation and redirect policy; secrets through `SecretResolver`, redacted everywhere; opsec filter and per-destination field allow-list |
 | `package` | Evidence and disclosure packages: deterministic ustar archive, SHA-256 manifest, custody record, optional Ed25519 signature (`manifest.sig`), verifiers |
 
@@ -80,6 +83,22 @@ let signer = PackageSigner::from_secret(&resolved_seed, "evidence-2026")?;
 builder.sign_with(signer.clone());  package::build_disclosure_signed(&input, &opts, actor, now, &signer, w)?;
 let trusted = PackageVerifier::from_keys(&[TrustedKey { key_id, public_key }])?;
 let (manifest, signature) = package::verify_signed_package(&bytes, &trusted)?;
+
+// Destinations named at run time
+let policy = EgressPolicy::default().allow(internal).deny(decoys);   // deny wins over allow
+let client = GuardedHttps::new(policy, resolver, http, env)?;       // the caller's `Transport` posts through it
+client.refuses_literal(&url);                                        // at configuration time
+let policy = OutboxPolicy { max_waiting: 500, urgent_events, ..OutboxPolicy::default() };
+let outbox = Outbox::new(store, transport, env, policy);             // store: impl OutboxStore
+
+// Protected values in free text
+for reading in spellings::Reading::all(text) {
+    let found = spellings::needle_spans(reading.text(), &needles)    // names, lower case, longest first
+        .into_iter()
+        .chain(spellings::address_spans(reading.text(), &|addr, prefix, form| holds(addr, prefix, form)));
+    spans.extend(found.filter_map(|r| reading.origin(r)));
+}
+let (clean, replaced) = spellings::redact(text, spans, "[redacted]");
 ```
 
 Every configuration type is `serde`-deserialisable with `deny_unknown_fields`. Enums are
@@ -187,11 +206,35 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
   - Secret header values are marked sensitive.
   - Error details are passed through a `Redactor`.
   - `ConfigUrl` and `DestinationUrl` print only `scheme://host:port/[redacted]`.
+- **Addresses of destinations named at run time** (`EgressPolicy`). Special-purpose blocks are
+  refused; `allow` opens one, `deny` refuses whatever `allow` says. An IPv6 address that
+  carries an IPv4 one (NAT64, 6to4, Teredo, IPv4-compatible) needs both to be permitted, and an
+  IPv4-mapped address is judged as the IPv4 one. `GuardedHttps::refuses_literal` says while a
+  destination is configured that an address written in it (or `localhost`) would be refused; a
+  name is judged only when it is resolved, at each delivery.
 - **Opsec filter** (`OpsecPolicy`). It runs in `DeliveryEngine::submit` before anything is
   queued. It removes or replaces decoy internals (`strict_default`: `rshoney.decoy/response/
   capture/sensor`, `destination.*`, `observer`, `host`, `agent`), scrubs sensor addresses and
   operator-declared sensitive strings anywhere (values and keys), applies an optional
   per-destination field allow-list, and limits depth.
+- **Spellings** (`spellings`). Names are found whatever their case, and addresses also in these
+  forms: escaped (`%2E`, `%u002E`, `\x2e`, `\u002e`, `&#46;`, `&period;`, a backslash before
+  punctuation), as UTF-16LE text whose NULs are kept or escaped, defanged (`[.]`, `(.)`, `{.}`,
+  `[dot]`, `[:]`, `hxxp[://]`), in full-width characters or with ideographic dots, with
+  characters of no width in between, as `inet_aton` reads them (octal, hexadecimal, one
+  integer, fewer parts), with `-` or `_` between the octets in either order, with commas as FTP
+  writes address and port, as `in-addr.arpa`, `ip6.arpa` or `.ipv6-literal.net` names, and
+  every spelling of an IPv6 address, with a port after it or not. An escape right before an
+  address does not hide it. A network written with its length (`/24` to `/31`, `/64` to `/127`)
+  is replaced when it holds a protected address. Escaping is undone at most
+  `MAX_DECODE_PASSES` (3) times.
+- **Wide networks.** An address with fewer than four numbers, one integer, 32 hexadecimal
+  digits and octets in reverse order are also how versions, sizes, digests and other hosts are
+  written. They count for a protected host and for a network of `/24` or longer (`/64` in
+  IPv6); with `10.0.0.0/8` protected, `Windows NT 10.0` stays as it is. Declare decoys as hosts
+  or narrow networks to have those forms replaced too.
+- Tests of both: the unit tests in `opsec`, and the property tests of the API's
+  `modules::sharing::opsec`, which spell protected values these ways at random.
 
 ## Delivery semantics
 
@@ -209,6 +252,22 @@ map only, never from the document. Filters: `default`, `truncate`, `upper`, `low
 - **Rate limit and queue.** A token bucket per destination, and a bounded queue: a full queue
   dead-letters with `QueueFull`.
 - **Audit.** Every attempt becomes a `DeliveryRecord` in the `DeliveryLog`.
+- **The outbox's bounds** (`delivery::outbox`). At most `max_waiting` entries wait for one
+  destination; beyond that the oldest become dead letters (`QueueFull`), so a receiver that is
+  down cannot take the whole queue. An entry being sent is left to its sender. Events in
+  `urgent_events` are sent first, given up only when nothing else waits for their destination,
+  and their dead letters are the last to be trimmed; entries queued with `.urgent(true)` come
+  next, before all others. Over all destinations at most `max_waiting_total` entries wait:
+  beyond that, the destinations with most waiting give up their oldest. A store that says what
+  it holds in all (`OutboxStore::capacity`) and is full gives up an entry of lower rank for an
+  urgent one. A dead letter of an urgent entry that is dropped is logged as an error.
+- **Dead letters** are stored before the log says so (`LaneEvent::DeadLettered` comes before
+  its `Attempt`), so a crash between the two loses neither the letter nor the work. A store
+  holds an item once per destination: a batch sent again after a restart and given up again
+  replaces what was there. `requeue_dead_letters` leaves alone what it cannot queue.
+- **Crashes.** `FileDeliveryLog` and `FileDeadLetters` repair an unfinished last line when they
+  open: a complete record is terminated, a partial one is cut off and logged (size only). The
+  line format is unchanged. One process writes a directory.
 - **Shutdown.** `shutdown(grace)` flushes without lingering and dead-letters what remains at
   the deadline.
 - **Determinism.** Lane timelines are deterministic under `TestEnv` (tested).
@@ -265,7 +324,15 @@ Nothing has been checked against a real product. In particular, these are **assu
 - **Packages.** Signing key management (rotation, revocation, distribution of trusted public
   keys) is the caller's; there is no trusted timestamp on signatures.
 - **Persistence.** `FileDeadLetters` and `FileDeliveryLog` write synchronously on the delivery
-  path (small appends, optional sync per record); they are not crash-tested, and a
-  database-backed store for many nodes belongs to the integration crate.
+  path (small appends, optional sync per record; without `sync`, a power loss can lose or
+  reorder the last writes). Crash behaviour is tested by leaving the files as a killed process
+  would, not by killing one. The engine's queues are in memory: queued and re-queued items do
+  not survive a crash (use `delivery::outbox` for that). A database-backed store for many nodes
+  belongs to the integration crate.
+- **The spelling reader** does not undo base64 (an NTLM message in an HTTP header or a mail
+  login carries the decoy's names that way), hexadecimal text, UTF-16BE or compressed bodies,
+  does not know a range of addresses (`10.0.0.1-20`), does not join a value split over several
+  fields or across blanks, and does not know a name's other forms (punycode, an abbreviation,
+  a part of it).
 - **Engine time.** The engine waits on tokio time while lanes read `Env::monotonic`, because
   `rsh_base::Env` has no async sleep. Under a manual `TestEnv` clock, drive `Lane` directly.

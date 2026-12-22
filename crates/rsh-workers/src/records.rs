@@ -165,6 +165,10 @@ pub enum CloseReason {
     MaxDuration,
     /// Evicted because the lane held too many open sessions.
     Capacity,
+    /// Visits only: the identifier is not a visit. A run that stopped before its checkpoint
+    /// grouped the sessions otherwise; the replay lists them in other visits. The record
+    /// lists no session, and a store applies it only to what it already holds.
+    Superseded,
 }
 
 /// What happened in a session, the furthest step reached.

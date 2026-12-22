@@ -17,6 +17,10 @@ LAB_REFS="$LAB_DIR/refs"
 LAB_OUT="$LAB_DIR/out"
 LAB_CACHE="$LAB_OUT/cache"
 LAB_CERTS="$LAB_OUT/certs"
+# The checkout these scripts belong to. Networks are labelled with it (compose.yaml), so that
+# lab/down.sh removes what this checkout started and nothing of another.
+RSHLAB_CHECKOUT="$(cd "$LAB_DIR/.." && pwd -P)"
+export RSHLAB_CHECKOUT
 
 lab_die() { echo "lab: $*" >&2; exit 1; }
 lab_log() { echo "lab: $*" >&2; }
@@ -25,6 +29,24 @@ lab_log() { echo "lab: $*" >&2; }
 lab_project() {
   local ref="$1"
   echo "rshlab-${ref//./-}" | tr '[:upper:]' '[:lower:]'
+}
+
+# lab_owned <container id> -> true when this checkout started it: compose records the
+# directory a project was started from, and `rsh-lab import-misses` labels its containers.
+lab_owned() {
+  local dir run
+  dir="$(docker inspect --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' "$1" 2>/dev/null)" || return 1
+  run="$(docker inspect --format '{{index .Config.Labels "rshlab.checkout"}}' "$1" 2>/dev/null)" || return 1
+  [[ "$run" == "$RSHLAB_CHECKOUT" ]] && return 0
+  [[ -n "$dir" ]] && dir="$(cd "$dir" 2>/dev/null && pwd -P)" && [[ "$dir" == "$RSHLAB_CHECKOUT"/lab/refs/* ]]
+}
+
+# lab_foreign <project> -> names of its containers that this checkout did not start
+lab_foreign() {
+  local id
+  for id in $(docker ps -aq --filter "label=com.docker.compose.project=$1"); do
+    lab_owned "$id" || docker inspect --format '{{.Name}}' "$id" | tr -d /
+  done
 }
 
 # lab_refs -> every reference directory name (skips _shared helpers)

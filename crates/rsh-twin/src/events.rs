@@ -82,6 +82,8 @@ pub enum RefusalReason {
     CreateFailed { detail: String },
     /// A per-actor or per-source quota refused it.
     Quota { detail: String },
+    /// The session was revoked.
+    Revoked,
 }
 
 /// What failed a health check.

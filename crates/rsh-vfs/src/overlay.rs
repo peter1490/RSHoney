@@ -49,6 +49,61 @@ pub(crate) enum FileContent {
     Owned(Vec<u8>),
 }
 
+/// Who last changed content that is still to be reported as an upload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Writer {
+    /// Actor identifier.
+    pub actor: String,
+    /// Session of the change, when the actor named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+}
+
+/// Early reports one pending upload can cause (see [`Authors::displaced`]).
+const MAX_EARLY_REPORTS: usize = 16;
+
+/// The writers of content that still owes an upload report.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Authors {
+    /// The writer of the pending change.
+    pub last: Option<Writer>,
+    /// Actors whose version was already reported because another actor changed it. Each is
+    /// reported that way once, so that alternating writers cannot have the content hashed
+    /// at every write. Not stored.
+    pub reported: Vec<String>,
+}
+
+impl Authors {
+    pub(crate) fn of(writer: Writer) -> Self {
+        Self {
+            last: Some(writer),
+            reported: Vec::new(),
+        }
+    }
+
+    /// The writer whose version must be reported before `actor` changes the content.
+    pub(crate) fn displaced(&self, actor: &str) -> Option<&Writer> {
+        if self.reported.len() >= MAX_EARLY_REPORTS {
+            return None;
+        }
+        self.last
+            .as_ref()
+            .filter(|w| w.actor != actor && !self.reported.contains(&w.actor))
+    }
+
+    /// Records a change by `writer`.
+    pub(crate) fn changed_by(&mut self, writer: Writer) {
+        let new = writer.actor.clone();
+        if let Some(old) = self.last.replace(writer)
+            && old.actor != new
+            && self.reported.len() < MAX_EARLY_REPORTS
+            && !self.reported.contains(&old.actor)
+        {
+            self.reported.push(old.actor);
+        }
+    }
+}
+
 /// One named alternate data stream owned by the overlay.
 #[derive(Clone, Debug)]
 pub(crate) struct OvStream {
@@ -57,6 +112,8 @@ pub(crate) struct OvStream {
     pub data: Vec<u8>,
     /// Modified since last reported as an upload.
     pub upload_pending: bool,
+    /// Who made the pending change.
+    pub authors: Authors,
 }
 
 /// Named streams by comparison key.
@@ -67,6 +124,8 @@ pub(crate) struct OvFile {
     pub content: FileContent,
     /// Modified since last reported as an upload.
     pub upload_pending: bool,
+    /// Who made the pending change to the main content.
+    pub authors: Authors,
     /// Created by an actor (as opposed to a modified base file).
     pub created: bool,
     /// Digest under which the current content was saved to the blob store, if it was.
@@ -80,10 +139,11 @@ pub(crate) struct OvFile {
 
 impl OvFile {
     /// A new file created by an actor.
-    pub(crate) fn created(content: Vec<u8>) -> Self {
+    pub(crate) fn created(content: Vec<u8>, writer: Writer) -> Self {
         Self {
             content: FileContent::Owned(content),
             upload_pending: true,
+            authors: Authors::of(writer),
             created: true,
             stored_as: None,
             origin: None,
@@ -96,6 +156,7 @@ impl OvFile {
         Self {
             content: FileContent::Base(content_id),
             upload_pending: false,
+            authors: Authors::default(),
             created: false,
             stored_as: None,
             origin: Some(content_id),
@@ -110,35 +171,49 @@ impl OvFile {
             u.files = 1;
             u.bytes = len64(v.len());
         }
-        if let Some(streams) = &self.streams {
-            for st in streams.values() {
-                u.nodes = u.nodes.saturating_add(1);
-                u.bytes = u.bytes.saturating_add(len64(st.data.len()));
-            }
-        }
+        u.add(streams_usage(&self.streams));
         u
     }
 
     /// Makes the named streams owned by the overlay (copying those of the origin).
     pub(crate) fn own_streams(&mut self, base: &BaseTree) -> &mut StreamMap {
-        let origin = self.origin;
-        self.streams.get_or_insert_with(|| {
-            let mut m = StreamMap::new();
-            if let Some(b) = origin.and_then(|o| base.node(o).ok()) {
-                for (k, (name, data)) in &b.streams {
-                    m.insert(
-                        k.clone(),
-                        OvStream {
-                            name: name.clone(),
-                            data: data.to_vec(),
-                            upload_pending: false,
-                        },
-                    );
-                }
-            }
-            m
-        })
+        own_streams(&mut self.streams, base, self.origin)
     }
+}
+
+/// Space named streams take.
+pub(crate) fn streams_usage(streams: &Option<StreamMap>) -> Usage {
+    let mut u = Usage::default();
+    for st in streams.iter().flat_map(|m| m.values()) {
+        u.nodes = u.nodes.saturating_add(1);
+        u.bytes = u.bytes.saturating_add(len64(st.data.len()));
+    }
+    u
+}
+
+/// Makes `streams` owned by the overlay, copying those of the base node below on first use.
+fn own_streams<'a>(
+    streams: &'a mut Option<StreamMap>,
+    base: &BaseTree,
+    origin: Option<NodeId>,
+) -> &'a mut StreamMap {
+    streams.get_or_insert_with(|| {
+        let mut m = StreamMap::new();
+        if let Some(b) = origin.and_then(|o| base.node(o).ok()) {
+            for (k, (name, data)) in &b.streams {
+                m.insert(
+                    k.clone(),
+                    OvStream {
+                        name: name.clone(),
+                        data: data.to_vec(),
+                        upload_pending: false,
+                        authors: Authors::default(),
+                    },
+                );
+            }
+        }
+        m
+    })
 }
 
 /// Content and metadata shared by several directory entries (hard links), or kept for open
@@ -181,12 +256,18 @@ pub(crate) struct OpenHandle {
     pub names: Vec<String>,
     /// Content was changed through the handle since it was last reported.
     pub written: bool,
+    /// Actor and session that opened the handle; the end of that session closes it.
+    pub owner: Option<(String, String)>,
+    /// Actor that opened the handle, with or without a session (its share of the handles).
+    pub actor: String,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct OvDir {
     pub entries: BTreeMap<String, OvEntry>,
     pub lower: Option<NodeId>,
+    /// Named streams of the directory; `None` shows those of `lower`.
+    pub streams: Option<StreamMap>,
 }
 
 #[derive(Clone, Debug)]
@@ -262,6 +343,7 @@ pub(crate) fn ov_from_base(base: &BaseTree, id: NodeId) -> Result<OvNode, VfsErr
         BaseKind::Dir { .. } => OvKind::Dir(OvDir {
             entries: BTreeMap::new(),
             lower: Some(id),
+            streams: None,
         }),
         BaseKind::Symlink(t) => OvKind::Symlink(t.clone()),
     };
@@ -280,6 +362,14 @@ pub(crate) enum FileTarget<'k> {
     Path(&'k [String]),
     /// A shared inode.
     Inode(u64),
+}
+
+/// The metadata a directory entry naming a shared inode keeps of its own: the inode's is
+/// authoritative, so the access-control data is not copied.
+pub(crate) fn link_meta(m: &Metadata) -> Metadata {
+    let mut m = m.clone();
+    m.security = None;
+    m
 }
 
 /// The shared inode of base hard-link group `g`, created with every member named.
@@ -329,7 +419,7 @@ fn copy_up(
         let id = group_inode(base, g, inodes, base_groups, next_shared)?;
         return Ok(OvNode {
             name: b.name.clone(),
-            meta: b.meta.clone(),
+            meta: link_meta(&b.meta),
             kind: OvKind::Link(id),
             charge: None,
         });
@@ -361,7 +451,7 @@ fn copy_up(
         }
         return Ok(OvNode {
             name: b.name.clone(),
-            meta: b.meta.clone(),
+            meta: link_meta(&b.meta),
             kind: OvKind::Link(id),
             charge: None,
         });
@@ -378,7 +468,10 @@ pub(crate) fn entry_usage(entry: &OvEntry) -> Usage {
         if let OvEntry::Node(n) = e {
             match &n.kind {
                 OvKind::File(f) => u.add(f.usage()),
-                OvKind::Dir(d) => stack.extend(d.entries.values()),
+                OvKind::Dir(d) => {
+                    u.add(streams_usage(&d.streams));
+                    stack.extend(d.entries.values());
+                }
                 _ => {}
             }
         }
@@ -392,8 +485,10 @@ pub(crate) fn node_charge_usage(n: &OvNode) -> Usage {
         nodes: 1,
         ..Usage::default()
     };
-    if let OvKind::File(f) = &n.kind {
-        u.add(f.usage());
+    match &n.kind {
+        OvKind::File(f) => u.add(f.usage()),
+        OvKind::Dir(d) => u.add(streams_usage(&d.streams)),
+        _ => {}
     }
     u
 }
@@ -486,9 +581,12 @@ impl OverlayState {
         i
     }
 
-    /// Adds `u` to `who`'s account only.
+    /// Adds `u` to `who`'s account only. An actor with nothing charged has no account, so
+    /// actors that only pass through cost no memory.
     pub(crate) fn actor_add(&mut self, who: Option<&str>, u: Usage) {
-        if let Some(a) = who {
+        if let Some(a) = who
+            && u != Usage::default()
+        {
             self.actor_usage.entry(a.to_owned()).or_default().add(u);
         }
     }
@@ -577,6 +675,8 @@ impl OverlayState {
             group: None,
             charge: node.charge.clone(),
         };
+        // The inode keeps the metadata; a name keeps only its short name.
+        node.meta.security = None;
         self.inodes.insert(id, inode);
         self.dirty = true;
         Ok(id)
@@ -627,6 +727,34 @@ impl OverlayState {
         self.charge_move(old_who.as_deref(), who, moved);
         self.account_content(who, before, after);
         out
+    }
+
+    /// Applies `f` to the named streams of a file or directory (copying it up first), with
+    /// the accounting of [`Self::edit_file`].
+    pub(crate) fn edit_streams<T>(
+        &mut self,
+        base: &BaseTree,
+        target: FileTarget<'_>,
+        who: Option<&str>,
+        f: impl FnOnce(&mut StreamMap, &mut Metadata) -> Result<T, VfsError>,
+    ) -> Result<T, VfsError> {
+        if let FileTarget::Path(keys) = target {
+            let n = self.node_mut(base, keys)?;
+            if let OvKind::Dir(d) = &mut n.kind {
+                let before = streams_usage(&d.streams);
+                let out = f(own_streams(&mut d.streams, base, d.lower), &mut n.meta);
+                let after = streams_usage(&d.streams);
+                let old = std::mem::replace(&mut n.charge, who.map(str::to_owned));
+                let mut moved = before;
+                moved.nodes = moved.nodes.saturating_add(1);
+                self.charge_move(old.as_deref(), who, moved);
+                self.account_content(who, before, after);
+                return out;
+            }
+        }
+        self.edit_file(base, target, who, |file, meta| {
+            f(file.own_streams(base), meta)
+        })
     }
 
     /// Drops a shared inode that no entry names and no handle holds, returning it.
@@ -788,6 +916,32 @@ impl OverlayState {
         Ok(replaced)
     }
 
+    /// Bytes of access-control data the overlay holds.
+    pub(crate) fn security_bytes(&self, by: Option<&str>) -> u64 {
+        let size = |m: &Metadata| match (&m.security, by) {
+            (Some(s), None) => len64(s.data.len()),
+            (Some(s), Some(actor)) if m.security_by.as_deref() == Some(actor) => {
+                len64(s.data.len())
+            }
+            _ => 0,
+        };
+        let mut total = 0u64;
+        let mut stack: Vec<&OvNode> = vec![&self.root];
+        while let Some(n) = stack.pop() {
+            total = total.saturating_add(size(&n.meta));
+            if let OvKind::Dir(d) = &n.kind {
+                stack.extend(d.entries.values().filter_map(|e| match e {
+                    OvEntry::Node(c) => Some(c),
+                    OvEntry::Whiteout => None,
+                }));
+            }
+        }
+        for i in self.inodes.values() {
+            total = total.saturating_add(size(&i.meta));
+        }
+        total
+    }
+
     /// Recomputes usage from scratch (invariant checks, restore).
     pub(crate) fn recompute_usage(&self) -> Usage {
         let mut u = Usage::default();
@@ -915,6 +1069,9 @@ pub enum SnapBody {
         meta: Metadata,
         /// Key path of the base directory below, `None` when opaque.
         lower: Option<Vec<String>>,
+        /// Named streams owned by the overlay (`None`: those of the directory below).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        streams: Option<Vec<SnapStream>>,
         /// Actor charged for the entry (shared mode).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         charge: Option<String>,
@@ -929,6 +1086,9 @@ pub enum SnapBody {
         content: SnapContent,
         /// An [`crate::VfsEventKind::Upload`] is still owed for this file.
         upload_pending: bool,
+        /// Who made the pending change.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        writer: Option<Writer>,
         /// The file did not exist in the base layer.
         created: bool,
         /// Key path of the base file it was copied up from.
@@ -979,6 +1139,9 @@ pub struct SnapInode {
     pub content: SnapContent,
     /// An upload is still owed.
     pub upload_pending: bool,
+    /// Who made the pending change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<Writer>,
     /// The file did not exist in the base layer.
     pub created: bool,
     /// Key path of the base file it was copied up from.
@@ -1008,6 +1171,9 @@ pub struct SnapStream {
     /// An upload is still owed for the stream.
     #[serde(default)]
     pub upload_pending: bool,
+    /// Who made the pending change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub writer: Option<Writer>,
 }
 
 /// Where a snapshot file's content is.
@@ -1072,13 +1238,14 @@ fn snap_content(base: &BaseTree, f: &OvFile) -> SnapContent {
     }
 }
 
-fn snap_streams(f: &OvFile) -> Option<Vec<SnapStream>> {
-    f.streams.as_ref().map(|m| {
+fn snap_streams(streams: &Option<StreamMap>) -> Option<Vec<SnapStream>> {
+    streams.as_ref().map(|m| {
         m.values()
             .map(|s| SnapStream {
                 name: s.name.clone(),
                 data: s.data.clone(),
                 upload_pending: s.upload_pending,
+                writer: s.authors.last.clone(),
             })
             .collect()
     })
@@ -1150,6 +1317,7 @@ pub(crate) async fn snapshot(
                             name: n.name.clone(),
                             meta: n.meta.clone(),
                             lower: od.lower.map(|l| base.key_path(l)),
+                            streams: snap_streams(&od.streams),
                             charge: n.charge.clone(),
                         }
                     }
@@ -1158,9 +1326,10 @@ pub(crate) async fn snapshot(
                         meta: n.meta.clone(),
                         content: snap_content(base, f),
                         upload_pending: f.upload_pending,
+                        writer: f.authors.last.clone(),
                         created: f.created,
                         origin: f.origin.map(|o| base.key_path(o)),
-                        streams: snap_streams(f),
+                        streams: snap_streams(&f.streams),
                         charge: n.charge.clone(),
                     },
                     OvKind::Symlink(t) => SnapBody::Symlink {
@@ -1194,9 +1363,10 @@ pub(crate) async fn snapshot(
             meta: i.meta.clone(),
             content: snap_content(base, &i.file),
             upload_pending: i.file.upload_pending,
+            writer: i.file.authors.last.clone(),
             created: i.file.created,
             origin: i.file.origin.map(|o| base.key_path(o)),
-            streams: snap_streams(&i.file),
+            streams: snap_streams(&i.file.streams),
             nlink: i.nlink,
             group: i
                 .group
@@ -1368,6 +1538,10 @@ fn restore_streams(
                         name: s.name.clone(),
                         data: s.data.clone(),
                         upload_pending: s.upload_pending,
+                        authors: Authors {
+                            last: s.writer.clone(),
+                            reported: Vec::new(),
+                        },
                     },
                 );
             }
@@ -1400,9 +1574,11 @@ async fn restore_entry(
             name,
             meta,
             lower,
+            streams,
             charge,
         } => {
             check_name(base, name, &e.key)?;
+            let (_, streams, stream_bytes) = restore_streams(base, &None, streams, &within)?;
             let lower = match lower {
                 None => None,
                 Some(keys) => {
@@ -1422,11 +1598,12 @@ async fn restore_entry(
                     kind: OvKind::Dir(OvDir {
                         entries: BTreeMap::new(),
                         lower,
+                        streams,
                     }),
                     charge: charge.clone(),
                 }),
                 true,
-                0,
+                stream_bytes,
             )
         }
         SnapBody::File {
@@ -1434,6 +1611,7 @@ async fn restore_entry(
             meta,
             content,
             upload_pending,
+            writer,
             created,
             origin,
             streams,
@@ -1452,6 +1630,10 @@ async fn restore_entry(
                     kind: OvKind::File(OvFile {
                         content,
                         upload_pending: *upload_pending,
+                        authors: Authors {
+                            last: writer.clone(),
+                            reported: Vec::new(),
+                        },
                         created: *created,
                         stored_as,
                         origin,
@@ -1492,7 +1674,7 @@ async fn restore_entry(
         } => {
             check_name(base, name, &e.key)?;
             let i = inodes.get(inode).ok_or("link to a missing inode")?;
-            let mut meta = i.meta.clone();
+            let mut meta = link_meta(&i.meta);
             meta.short_name.clone_from(short_name);
             (
                 OvEntry::Node(OvNode {
@@ -1550,6 +1732,10 @@ async fn restore_inode(
             file: OvFile {
                 content,
                 upload_pending: si.upload_pending,
+                authors: Authors {
+                    last: si.writer.clone(),
+                    reported: Vec::new(),
+                },
                 created: si.created,
                 stored_as,
                 origin,

@@ -156,17 +156,19 @@ impl Responder {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v2;
         let h = &req.msg.header;
-        let ik = Self::init_key(req.peer, V2, h.initiator_spi);
+        let ik = Self::init_key(req, V2);
         if let Some(k) = self.sas.by_init(&ik)
             && let Some(mut sa) = self.take_sa(&k)
         {
             if sa.last_request == req.ike {
                 self.duplicate(req, out, &mut sa);
-                self.restore_sa(sa);
-                return;
+            } else {
+                // The exchange has gone on since this message: a late repeat of it.
+                self.counters.drop(DropReason::Duplicate);
+                out.outcome = "duplicate:late".into();
             }
-            self.close(&sa, CloseReason::Deleted);
-            self.discard_sa(sa);
+            self.restore_sa(sa);
+            return;
         }
         if let Some(t) = critical_unknown(req.msg) {
             self.protocol_anomaly(
@@ -347,7 +349,10 @@ impl Responder {
             return;
         };
         let nr = self.random(p2.nonce_len);
-        let r_spi = self.gen_spi(req.peer, req.local, &h.initiator_spi);
+        let Some(r_spi) = self.fresh_spi(req, V2) else {
+            out.outcome = "dropped:spi_in_use".into();
+            return;
+        };
         let suite = V2Suite {
             prf: choice.prf.0,
             integ: choice.integ.map(|x| x.0),
@@ -503,7 +508,7 @@ impl Responder {
             }
         };
         if floated {
-            self.sas.repoint(&sa.key, sa.peer, req.peer);
+            self.sas.repoint(sa.peer, req.peer);
             sa.peer = req.peer;
             sa.local = req.local;
             sa.nat_t_port = req.nat_t_port;

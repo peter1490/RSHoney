@@ -96,8 +96,8 @@ nothing in it is attacker-visible except through timing.
 | `signatures.required` / `signatures.trusted_keys` | false / [] | ed25519 policy, keys in hex |
 | `signatures.bind_module_id` | false | accept only signatures that bind the module id (v2) |
 | `handler_limits` | {} | per `<module>` or `<module>/<handler>`: `fuel_per_call`, `timeout_ms`, `max_memory_bytes`, `max_output_bytes`, `max_delay_ms` (most specific wins, field by field) |
-| `cache_dir` / `cache_max_bytes` | none / 512 MiB | on-disk cache of compiled modules (wasmtime cache) |
-| `pooling` | none | `{ max_instances: 64, max_unused_warm_slots: 16 }`: pooling instance allocator |
+| `cache_dir` / `cache_max_bytes` | none / 512 MiB | on-disk cache of compiled modules (wasmtime cache). Its contents run as native code: on Unix a directory that group or others may write, that another account owns, or that another account could replace (a directory above it that others may write without the sticky bit, or that neither this account nor root owns) is refused; links are resolved once, at start; a missing one is created 0700. A directory above it that its *group* may write is not refused. Everything already in it is checked the same way: a file or directory others may write (or its group, where the group can enter), another account's, or anything that is neither file nor directory (a symbolic link) refuses the whole cache, as do more than 1,000,000 entries |
+| `pooling` | none | `{ max_instances: 64, max_unused_warm_slots: 16, max_wait_ms: 0 }`: pooling instance allocator. A call beyond `max_instances` waits up to `max_wait_ms` (blocking its thread), then fails; 0 fails at once |
 
 Handler *behaviour* (status lines, headers, bodies, thresholds) is persona or profile data the
 handler reads from `persona_json`; see [handlers/](../../handlers/README.md).
@@ -114,8 +114,9 @@ cd crates/rsh-script && cargo test
 - `tests/sandbox.rs` — hand-written WAT modules: infinite loop stopped by fuel and by the wall
   clock, unbounded memory and table growth stopped by the limiter, stack overflow, guest panic,
   oversized / out-of-bounds / malformed / wrong-version output, handler failure, delay policy,
-  every kind of import refused, missing and mistyped exports, oversized initial memory, bad
-  manifests, runaway start function, text format refused, bad `rsh_alloc`, fresh instance per
+  every kind of import refused, missing and mistyped exports, oversized initial memory (judged
+  by the module's own limit, and by every handler's), waiting for a pool instance, a cache
+  directory others can write, bad manifests, runaway start function, text format refused, bad `rsh_alloc`, fresh instance per
   call, all-or-nothing install, metrics.
 - `tests/examples.rs` — the prebuilt example handlers end to end (token recomputed
   independently; counter changes its answer after the threshold), determinism (same inputs →
@@ -146,14 +147,11 @@ to a response; the profile runtime owns response timing).
   keep its signature and stay the fallback.
 - Limits given at `upsert_with_limits` belong to that version of the module: a plain
   `upsert`, an `install` or a directory reload of the same id falls back to
-  `HostConfig::handler_limits`, which stay fixed for the host's life. The initial-memory check
-  at load uses the host's `max_memory_bytes`, not the module's limits; the description at
-  load runs under them.
+  `HostConfig::handler_limits`, which stay fixed for the host's life.
 - No streaming of request or response bodies: an invocation carries the request (body
   included, up to `max_input_bytes`) and the reply carries the whole response
   (`max_output_bytes`). Streaming would need host imports or a resumable guest, both against
   the no-import, fresh-instance-per-call design; the ABI stays at its current version.
-- The pooling allocator reserves virtual memory for every slot at start, and a call beyond
-  `pooling.max_instances` fails rather than waits.
-- The on-disk cache executes what it finds: its directory must be writable by the host's
-  account only.
+- The pooling allocator reserves virtual memory for every slot at start.
+- The cache directory, what is above it and what is in it are checked once, at start: what is
+  changed afterwards is not seen. Unix only: elsewhere the directory is taken as it is.

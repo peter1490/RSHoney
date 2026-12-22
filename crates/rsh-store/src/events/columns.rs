@@ -1,5 +1,6 @@
 //! The column registry: every column the events table has, in order, built from
-//! [`rsh_core::event::columns()`] plus three columns the store owns.
+//! [`rsh_core::event::columns()`], three columns the store owns, and the columns the store
+//! derives from the event document (the client SYN, `rshoney.connection.client_syn`).
 //!
 //! Query builders name columns by string; [`ColumnRef::by_name`] is the only way to turn a name
 //! into something that reaches SQL, so an identifier in generated SQL always comes from this
@@ -9,7 +10,8 @@ use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::OnceLock;
 
-use rsh_core::event::{ColumnType, FlatRow, FlatValue};
+use rsh_core::event::{ClientSynDetail, ColumnType, FlatRow, FlatValue};
+use serde::Deserialize;
 
 /// Where a column comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,6 +20,9 @@ pub enum ColumnOrigin {
     Event,
     /// Maintained by this crate.
     Store,
+    /// Taken by this crate from the event document. Not part of the default projection:
+    /// queries name these columns to get them.
+    Derived,
 }
 
 /// One column of the events table.
@@ -95,6 +100,127 @@ const STORE_COLUMNS: &[ColumnInfo] = &[
     },
 ];
 
+type SynValue = fn(&ClientSynDetail) -> FlatValue;
+
+const fn syn(
+    name: &'static str,
+    ty: ColumnType,
+    low_cardinality: bool,
+    description: &'static str,
+    value: SynValue,
+) -> (ColumnInfo, SynValue) {
+    let info = ColumnInfo {
+        name,
+        ty,
+        nullable: true,
+        low_cardinality,
+        origin: ColumnOrigin::Derived,
+        selectable: true,
+        description,
+    };
+    (info, value)
+}
+
+fn text(v: Option<&String>) -> FlatValue {
+    v.map_or(FlatValue::Null, |x| FlatValue::String(x.clone()))
+}
+
+fn number<T: Into<u64>>(v: Option<T>) -> FlatValue {
+    v.map_or(FlatValue::Null, |x| FlatValue::UInt(x.into()))
+}
+
+fn flag(v: Option<bool>) -> FlatValue {
+    v.map_or(FlatValue::Null, FlatValue::Bool)
+}
+
+use ColumnType as C;
+
+/// The flat column set of the client SYN. Appended after the store's own columns, so that an
+/// existing table gains them with `ADD COLUMN`. Every value is as received (hostile data).
+#[rustfmt::skip]
+const SYN_COLUMNS: &[(ColumnInfo, SynValue)] = &[
+    syn("rshoney_connection_client_syn_headers", C::String, false,
+        "Client SYN: IP and TCP headers verbatim, hexadecimal.", |s| text(s.headers.as_ref())),
+    syn("rshoney_connection_client_syn_port_state", C::String, true,
+        "Client SYN: state of the port hit.", |s| text(s.port_state.as_ref())),
+    syn("rshoney_connection_client_syn_ip_version", C::UInt16, false,
+        "Client SYN: IP version.", |s| number(s.ip.as_ref().and_then(|i| i.version))),
+    syn("rshoney_connection_client_syn_ip_ttl", C::UInt16, false,
+        "Client SYN: TTL or hop limit.", |s| number(s.ip.as_ref().and_then(|i| i.ttl))),
+    syn("rshoney_connection_client_syn_ip_tos", C::UInt16, false,
+        "Client SYN: TOS or traffic class.", |s| number(s.ip.as_ref().and_then(|i| i.tos))),
+    syn("rshoney_connection_client_syn_ip_df", C::Bool, false,
+        "Client SYN: don't-fragment bit.", |s| flag(s.ip.as_ref().and_then(|i| i.df))),
+    syn("rshoney_connection_client_syn_ip_id", C::UInt16, false,
+        "Client SYN: IP identification.", |s| number(s.ip.as_ref().and_then(|i| i.id))),
+    syn("rshoney_connection_client_syn_ip_total_length", C::UInt16, false,
+        "Client SYN: IP total length.", |s| number(s.ip.as_ref().and_then(|i| i.total_length))),
+    syn("rshoney_connection_client_syn_ip_options", C::String, false,
+        "Client SYN: IPv4 options or IPv6 extension headers, hexadecimal.",
+        |s| text(s.ip.as_ref().and_then(|i| i.options.as_ref()))),
+    syn("rshoney_connection_client_syn_ip_flow_label", C::UInt32, false,
+        "Client SYN: IPv6 flow label.", |s| number(s.ip.as_ref().and_then(|i| i.flow_label))),
+    syn("rshoney_connection_client_syn_window", C::UInt16, false,
+        "Client SYN: TCP window.", |s| number(s.window)),
+    syn("rshoney_connection_client_syn_seq", C::UInt32, false,
+        "Client SYN: sequence number.", |s| number(s.seq)),
+    syn("rshoney_connection_client_syn_ack", C::UInt32, false,
+        "Client SYN: acknowledgment number.", |s| number(s.ack)),
+    syn("rshoney_connection_client_syn_flags", C::String, true,
+        "Client SYN: TCP flags as letters.", |s| text(s.flags.as_ref())),
+    syn("rshoney_connection_client_syn_x2", C::UInt16, false,
+        "Client SYN: TCP reserved bits.", |s| number(s.x2)),
+    syn("rshoney_connection_client_syn_urgent", C::UInt16, false,
+        "Client SYN: urgent pointer.", |s| number(s.urgent)),
+    syn("rshoney_connection_client_syn_layout", C::String, false,
+        "Client SYN: TCP option layout, wire order.", |s| text(s.layout.as_ref())),
+    syn("rshoney_connection_client_syn_mss", C::UInt16, false,
+        "Client SYN: MSS offered.", |s| number(s.mss)),
+    syn("rshoney_connection_client_syn_window_scale", C::UInt16, false,
+        "Client SYN: window-scale shift offered.", |s| number(s.window_scale)),
+    syn("rshoney_connection_client_syn_sack_permitted", C::Bool, false,
+        "Client SYN: SACK permitted.", |s| flag(s.sack_permitted)),
+    syn("rshoney_connection_client_syn_timestamp_value", C::UInt32, false,
+        "Client SYN: timestamp option, TSval.", |s| number(s.timestamp.map(|t| t.0))),
+    syn("rshoney_connection_client_syn_timestamp_echo", C::UInt32, false,
+        "Client SYN: timestamp option, TSecr.", |s| number(s.timestamp.map(|t| t.1))),
+    syn("rshoney_connection_client_syn_options_malformed", C::Bool, false,
+        "Client SYN: the options area was malformed.", |s| flag(s.options_malformed)),
+    syn("rshoney_connection_client_syn_data_after_eol", C::Bool, false,
+        "Client SYN: data followed an end-of-options byte.", |s| flag(s.data_after_eol)),
+    syn("rshoney_connection_client_syn_ecn_setup", C::Bool, false,
+        "Client SYN: ECN setup (ECE and CWR).", |s| flag(s.ecn_setup)),
+    syn("rshoney_connection_client_syn_payload_len", C::UInt64, false,
+        "Client SYN: payload bytes carried.", |s| number(s.payload_len)),
+];
+
+/// The values of the derived columns, in registry order, read from an event document. All
+/// null when it has no client SYN, or one this build cannot read.
+pub(crate) fn derived_values(event_json: &str) -> Vec<FlatValue> {
+    #[derive(Deserialize)]
+    struct Doc {
+        rshoney: Option<Sections>,
+    }
+    #[derive(Deserialize)]
+    struct Sections {
+        connection: Option<Connection>,
+    }
+    #[derive(Deserialize)]
+    struct Connection {
+        client_syn: Option<ClientSynDetail>,
+    }
+    // Most events carry none: those are not parsed again.
+    let syn = event_json
+        .contains("\"client_syn\"")
+        .then(|| serde_json::from_str::<Doc>(event_json).ok())
+        .flatten()
+        .and_then(|d| d.rshoney?.connection?.client_syn);
+    SYN_COLUMNS
+        .iter()
+        .map(|(_, value)| syn.as_ref().map_or(FlatValue::Null, value))
+        .collect()
+}
+
 struct Registry {
     columns: Vec<ColumnInfo>,
     by_name: HashMap<&'static str, u16>,
@@ -117,6 +243,7 @@ fn registry() -> &'static Registry {
             .collect();
         let event_count = columns.len();
         columns.extend_from_slice(STORE_COLUMNS);
+        columns.extend(SYN_COLUMNS.iter().map(|(info, _)| *info));
         let by_name = columns
             .iter()
             .enumerate()
@@ -177,6 +304,11 @@ impl ColumnRef {
         (0..registry().event_count)
             .filter_map(|i| u16::try_from(i).ok())
             .map(ColumnRef)
+    }
+
+    /// The columns derived from the event document, in order.
+    pub fn derived_columns() -> impl Iterator<Item = ColumnRef> {
+        ColumnRef::all().filter(|c| c.info().origin == ColumnOrigin::Derived)
     }
 
     /// Number of rsh-core flat columns.
@@ -247,7 +379,14 @@ mod tests {
         let core: Vec<&str> = rsh_core::event::columns().map(|c| c.name).collect();
         let ours: Vec<&str> = ColumnRef::event_columns().map(|c| c.name()).collect();
         assert_eq!(core, ours);
-        assert_eq!(ColumnRef::all().count(), core.len() + STORE_COLUMNS.len());
+        assert_eq!(
+            ColumnRef::all().count(),
+            core.len() + STORE_COLUMNS.len() + SYN_COLUMNS.len()
+        );
+        assert_eq!(ColumnRef::derived_columns().count(), SYN_COLUMNS.len());
+        for (i, c) in ColumnRef::derived_columns().enumerate() {
+            assert_eq!(c.index(), core.len() + STORE_COLUMNS.len() + i);
+        }
         for c in ColumnRef::all() {
             assert!(
                 crate::config::is_identifier(c.name()),

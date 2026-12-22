@@ -251,7 +251,8 @@ fn register_actions(r: &mut Registrar) {
             serde_json::json!({"reason": "exploit of a known flaw", "ttl_seconds": 604800}),
         )
         .ok::<actions::SessionActionResult>(202, "Accepted.")
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
+        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict])
+        .error(crate::error::ErrorCode::NotConfigured),
         actions::run,
     );
     r.add(

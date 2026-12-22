@@ -4,7 +4,7 @@
 -- RSHoney events store: the events table (rsh-core flat projection plus store columns),
 -- roll-up tables and their materialised views. Idempotent: safe to re-apply
 -- (`just dev-migrate`). Retention (docs/06 §8) as TTL clauses with the default periods.
--- Schema version 1, checksum 7992b43041f0854596d451dda472e356f033b3d18146c768af40a54a6b27492d
+-- Schema version 1, checksum 546c4826ccbb741e1a4ee9ff1f89b0305fb08a5e58e09d8537f079f1bd209e1e
 
 -- schema_version.table
 CREATE TABLE IF NOT EXISTS `rsh_schema_version`
@@ -160,6 +160,32 @@ CREATE TABLE IF NOT EXISTS `events`
     `store_event_key` String CODEC(ZSTD(1)) COMMENT 'Deduplication key: event.id, or h: plus the SHA-256 of event_json.',
     `store_inserted_at` DateTime64(9, 'UTC') CODEC(Delta(8), ZSTD(1)) COMMENT 'When the store wrote the row (writer clock); orders the live feed.',
     `store_text` String CODEC(ZSTD(1)) COMMENT 'Full-text haystack: free-text columns, ASCII lower-cased.',
+    `rshoney_connection_client_syn_headers` Nullable(String) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP and TCP headers verbatim, hexadecimal.',
+    `rshoney_connection_client_syn_port_state` LowCardinality(Nullable(String)) COMMENT 'Client SYN: state of the port hit.',
+    `rshoney_connection_client_syn_ip_version` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP version.',
+    `rshoney_connection_client_syn_ip_ttl` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TTL or hop limit.',
+    `rshoney_connection_client_syn_ip_tos` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TOS or traffic class.',
+    `rshoney_connection_client_syn_ip_df` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: don\'t-fragment bit.',
+    `rshoney_connection_client_syn_ip_id` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP identification.',
+    `rshoney_connection_client_syn_ip_total_length` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP total length.',
+    `rshoney_connection_client_syn_ip_options` Nullable(String) CODEC(ZSTD(1)) COMMENT 'Client SYN: IPv4 options or IPv6 extension headers, hexadecimal.',
+    `rshoney_connection_client_syn_ip_flow_label` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: IPv6 flow label.',
+    `rshoney_connection_client_syn_window` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TCP window.',
+    `rshoney_connection_client_syn_seq` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: sequence number.',
+    `rshoney_connection_client_syn_ack` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: acknowledgment number.',
+    `rshoney_connection_client_syn_flags` LowCardinality(Nullable(String)) COMMENT 'Client SYN: TCP flags as letters.',
+    `rshoney_connection_client_syn_x2` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TCP reserved bits.',
+    `rshoney_connection_client_syn_urgent` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: urgent pointer.',
+    `rshoney_connection_client_syn_layout` Nullable(String) CODEC(ZSTD(1)) COMMENT 'Client SYN: TCP option layout, wire order.',
+    `rshoney_connection_client_syn_mss` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: MSS offered.',
+    `rshoney_connection_client_syn_window_scale` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: window-scale shift offered.',
+    `rshoney_connection_client_syn_sack_permitted` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: SACK permitted.',
+    `rshoney_connection_client_syn_timestamp_value` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: timestamp option, TSval.',
+    `rshoney_connection_client_syn_timestamp_echo` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: timestamp option, TSecr.',
+    `rshoney_connection_client_syn_options_malformed` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: the options area was malformed.',
+    `rshoney_connection_client_syn_data_after_eol` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: data followed an end-of-options byte.',
+    `rshoney_connection_client_syn_ecn_setup` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: ECN setup (ECE and CWR).',
+    `rshoney_connection_client_syn_payload_len` Nullable(UInt64) CODEC(ZSTD(1)) COMMENT 'Client SYN: payload bytes carried.',
     INDEX idx_key `store_event_key` TYPE bloom_filter(0.001) GRANULARITY 1,
     INDEX idx_session `rshoney_session_id` TYPE bloom_filter(0.001) GRANULARITY 1,
     INDEX idx_transaction `rshoney_transaction_id` TYPE bloom_filter(0.001) GRANULARITY 1,
@@ -611,6 +637,84 @@ ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `store_inserted_at` DateTime64(9, 
 -- events.column.store_text
 ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `store_text` String CODEC(ZSTD(1)) COMMENT 'Full-text haystack: free-text columns, ASCII lower-cased.' AFTER `store_inserted_at`;
 
+-- events.column.rshoney_connection_client_syn_headers
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_headers` Nullable(String) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP and TCP headers verbatim, hexadecimal.' AFTER `store_text`;
+
+-- events.column.rshoney_connection_client_syn_port_state
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_port_state` LowCardinality(Nullable(String)) COMMENT 'Client SYN: state of the port hit.' AFTER `rshoney_connection_client_syn_headers`;
+
+-- events.column.rshoney_connection_client_syn_ip_version
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_version` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP version.' AFTER `rshoney_connection_client_syn_port_state`;
+
+-- events.column.rshoney_connection_client_syn_ip_ttl
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_ttl` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TTL or hop limit.' AFTER `rshoney_connection_client_syn_ip_version`;
+
+-- events.column.rshoney_connection_client_syn_ip_tos
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_tos` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TOS or traffic class.' AFTER `rshoney_connection_client_syn_ip_ttl`;
+
+-- events.column.rshoney_connection_client_syn_ip_df
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_df` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: don\'t-fragment bit.' AFTER `rshoney_connection_client_syn_ip_tos`;
+
+-- events.column.rshoney_connection_client_syn_ip_id
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_id` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP identification.' AFTER `rshoney_connection_client_syn_ip_df`;
+
+-- events.column.rshoney_connection_client_syn_ip_total_length
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_total_length` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: IP total length.' AFTER `rshoney_connection_client_syn_ip_id`;
+
+-- events.column.rshoney_connection_client_syn_ip_options
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_options` Nullable(String) CODEC(ZSTD(1)) COMMENT 'Client SYN: IPv4 options or IPv6 extension headers, hexadecimal.' AFTER `rshoney_connection_client_syn_ip_total_length`;
+
+-- events.column.rshoney_connection_client_syn_ip_flow_label
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ip_flow_label` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: IPv6 flow label.' AFTER `rshoney_connection_client_syn_ip_options`;
+
+-- events.column.rshoney_connection_client_syn_window
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_window` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TCP window.' AFTER `rshoney_connection_client_syn_ip_flow_label`;
+
+-- events.column.rshoney_connection_client_syn_seq
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_seq` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: sequence number.' AFTER `rshoney_connection_client_syn_window`;
+
+-- events.column.rshoney_connection_client_syn_ack
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ack` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: acknowledgment number.' AFTER `rshoney_connection_client_syn_seq`;
+
+-- events.column.rshoney_connection_client_syn_flags
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_flags` LowCardinality(Nullable(String)) COMMENT 'Client SYN: TCP flags as letters.' AFTER `rshoney_connection_client_syn_ack`;
+
+-- events.column.rshoney_connection_client_syn_x2
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_x2` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: TCP reserved bits.' AFTER `rshoney_connection_client_syn_flags`;
+
+-- events.column.rshoney_connection_client_syn_urgent
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_urgent` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: urgent pointer.' AFTER `rshoney_connection_client_syn_x2`;
+
+-- events.column.rshoney_connection_client_syn_layout
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_layout` Nullable(String) CODEC(ZSTD(1)) COMMENT 'Client SYN: TCP option layout, wire order.' AFTER `rshoney_connection_client_syn_urgent`;
+
+-- events.column.rshoney_connection_client_syn_mss
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_mss` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: MSS offered.' AFTER `rshoney_connection_client_syn_layout`;
+
+-- events.column.rshoney_connection_client_syn_window_scale
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_window_scale` Nullable(UInt16) CODEC(ZSTD(1)) COMMENT 'Client SYN: window-scale shift offered.' AFTER `rshoney_connection_client_syn_mss`;
+
+-- events.column.rshoney_connection_client_syn_sack_permitted
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_sack_permitted` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: SACK permitted.' AFTER `rshoney_connection_client_syn_window_scale`;
+
+-- events.column.rshoney_connection_client_syn_timestamp_value
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_timestamp_value` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: timestamp option, TSval.' AFTER `rshoney_connection_client_syn_sack_permitted`;
+
+-- events.column.rshoney_connection_client_syn_timestamp_echo
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_timestamp_echo` Nullable(UInt32) CODEC(ZSTD(1)) COMMENT 'Client SYN: timestamp option, TSecr.' AFTER `rshoney_connection_client_syn_timestamp_value`;
+
+-- events.column.rshoney_connection_client_syn_options_malformed
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_options_malformed` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: the options area was malformed.' AFTER `rshoney_connection_client_syn_timestamp_echo`;
+
+-- events.column.rshoney_connection_client_syn_data_after_eol
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_data_after_eol` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: data followed an end-of-options byte.' AFTER `rshoney_connection_client_syn_options_malformed`;
+
+-- events.column.rshoney_connection_client_syn_ecn_setup
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_ecn_setup` Nullable(Bool) CODEC(ZSTD(1)) COMMENT 'Client SYN: ECN setup (ECE and CWR).' AFTER `rshoney_connection_client_syn_data_after_eol`;
+
+-- events.column.rshoney_connection_client_syn_payload_len
+ALTER TABLE `events` ADD COLUMN IF NOT EXISTS `rshoney_connection_client_syn_payload_len` Nullable(UInt64) CODEC(ZSTD(1)) COMMENT 'Client SYN: payload bytes carried.' AFTER `rshoney_connection_client_syn_ecn_setup`;
+
 -- events.index.idx_key
 ALTER TABLE `events` ADD INDEX IF NOT EXISTS idx_key `store_event_key` TYPE bloom_filter(0.001) GRANULARITY 1;
 
@@ -818,4 +922,4 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS `events_session_daily_mv` TO `events_sess
 SELECT toDate(`timestamp`) AS `bucket`, ifNull(toString(`rshoney_session_id`), '') AS `rshoney_session_id`, ifNull(toString(`rshoney_decoy_id`), '') AS `rshoney_decoy_id`, ifNull(`source_ip`, toIPv6('::')) AS `source_ip`, count() AS `events`, countIf(`event_dataset` = 'rshoney.credential') AS `credential_attempts`, countIf(`event_dataset` = 'rshoney.command') AS `commands`, countIf(`event_dataset` = 'rshoney.file') AS `files`, countIf(notEmpty(`rshoney_attribution_vuln`)) AS `exploit_events`, max(`rshoney_novelty`) AS `max_novelty`, min(`timestamp`) AS `first_seen`, max(`timestamp`) AS `last_seen` FROM `events` WHERE isNotNull(`rshoney_session_id`) GROUP BY `bucket`, `rshoney_session_id`, `rshoney_decoy_id`, `source_ip`;
 
 -- schema_version.record
-INSERT INTO `rsh_schema_version` (`component`, `version`, `checksum`) VALUES ('events', 1, '7992b43041f0854596d451dda472e356f033b3d18146c768af40a54a6b27492d');
+INSERT INTO `rsh_schema_version` (`component`, `version`, `checksum`) VALUES ('events', 1, '546c4826ccbb741e1a4ee9ff1f89b0305fb08a5e58e09d8537f079f1bd209e1e');

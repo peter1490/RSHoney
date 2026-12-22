@@ -36,6 +36,13 @@ variable "log_tls" {
   sensitive   = true
 }
 
+variable "control" {
+  description = "A sensor that pulls signed state and kill switches: its node token (POST /api/v1/sensors/{id}/credentials) and the CA of the node gateway, from the secret store. sensor_config.control then names url and trusted_keys; the file paths are set here. Null: a tunnel-only sensor, which gets no signed kill switches."
+  type        = object({ node_token = string, ca = string })
+  default     = null
+  sensitive   = true
+}
+
 variable "network" {
   description = "Static addressing (T3): interface, addresses, gateway. Null keeps the provider's DHCP (T1)."
   type        = object({ interface = string, addresses = list(string), gateway = string })
@@ -44,10 +51,23 @@ variable "network" {
 
 locals {
   key_file = var.tunnel_key == null ? "/var/lib/rsh-edge/tunnel.key" : "/etc/rsh/edge/tunnel.key"
-  config   = merge(var.sensor_config, { private_key_file = local.key_file })
+  # The paths the image's unit can read and write (role sensor).
+  control_paths = {
+    token_file = "/etc/rsh/edge/node-token"
+    ca_file    = "/etc/rsh/edge/control-ca.pem"
+    state_file = "/var/lib/rsh-edge/desired-state.json"
+  }
+  config = merge(concat(
+    [var.sensor_config, { private_key_file = local.key_file }],
+    [for _ in(var.control == null ? [] : [true]) : { control = merge(var.sensor_config.control, local.control_paths) }],
+  )...)
   files = concat(
     [{ path = "/etc/rsh/edge/sensor.yaml", owner = "root:rsh-edge", permissions = "0640", content = yamlencode(local.config) }],
     var.tunnel_key == null ? [] : [{ path = local.key_file, owner = "rsh-edge:rsh-edge", permissions = "0600", content = var.tunnel_key }],
+    var.control == null ? [] : [
+      { path = local.control_paths.token_file, owner = "root:rsh-edge", permissions = "0440", content = var.control.node_token },
+      { path = local.control_paths.ca_file, owner = "root:rsh-edge", permissions = "0440", content = var.control.ca },
+    ],
     var.log_tls == null ? [] : [
       { path = "/etc/rsh/pki/log-ca.pem", owner = "root:root", permissions = "0644", content = var.log_tls.ca },
       { path = "/etc/rsh/pki/log-client.pem", owner = "root:root", permissions = "0644", content = var.log_tls.cert },

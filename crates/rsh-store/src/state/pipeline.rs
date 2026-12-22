@@ -333,6 +333,7 @@ entity! {
         references: [],
         checks: [],
         indexes: [["raised_at"], ["status"], ["rule"], ["source_ip"], ["assignee"], ["case_id"]],
+        later_indexes: [["created_at", "id"]],
         soft_delete: false,
         history: true,
     }

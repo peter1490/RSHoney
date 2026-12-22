@@ -17,7 +17,8 @@
 //!
 //! **Partition.** `Single`: links join any two units, whatever their address, session or decoy;
 //! one engine sees everything, in the pipeline's global order, so its sequence numbers,
-//! actor identifiers and records are the same after a replay or a restart.
+//! actor identifiers and records are the same after a restart, and after a replay that brings
+//! the items in the same order.
 //!
 //! **Maintenance.** Every `maintain_every_secs` (lane time) the engine forgets old weak
 //! evidence (`maintain`) and then sources past their retention (`expire`, continued on the
@@ -54,13 +55,13 @@ use crate::stage::{
     FailurePolicy, LaneInfo, PassThrough, Stage, StageContext, StageError, StageRegistration,
     StageSpec,
 };
-use crate::stages::sessionise::activity_time;
+use crate::stages::sessionise::{activity_time, arrival_time};
 
 use self::changes::{ADDRESS_PREFIX, FINDING_TYPES, Output, SESSION_PREFIX};
 use self::clock::LaneClock;
 use self::evidence::{Bounds, EvidenceMap, Extract, Window, extract};
-use self::ops::{OpResult, OpsQueue, OpsTally};
 pub use self::ops::{ClusterOpsStore, OPS_NAMESPACE, OpStatus, OpsQueueConfig};
+use self::ops::{OpResult, OpsQueue, OpsTally};
 
 /// Stage name.
 pub const NAME: &str = "cluster";
@@ -535,7 +536,7 @@ impl ClusterStage {
         let Some(w) = self.windows.remove(key) else {
             return Vec::new();
         };
-        self.by_age.remove(&(w.last_ms, key.to_owned()));
+        self.by_age.remove(&(w.arrived_ms, key.to_owned()));
         t.items_dropped = t.items_dropped.saturating_add(w.dropped);
         let map = &self.shared.map;
         if w.is_empty(map) {
@@ -554,15 +555,16 @@ impl ClusterStage {
         engine: &mut Clusterer,
         key: &str,
         x: &Extract,
-        at_ms: u64,
+        (at_ms, arrived_ms): (u64, u64),
         t: &mut Tally,
     ) -> Vec<ChangeEvent> {
         let b = self.shared.bounds();
         let mut changes = Vec::new();
         if let Some(w) = self.windows.get_mut(key) {
-            self.by_age.remove(&(w.last_ms, key.to_owned()));
+            self.by_age.remove(&(w.arrived_ms, key.to_owned()));
             w.merge(x, at_ms, b);
-            self.by_age.insert((w.last_ms, key.to_owned()));
+            w.arrived_ms = w.arrived_ms.max(arrived_ms);
+            self.by_age.insert((w.arrived_ms, key.to_owned()));
             return changes;
         }
         while self.windows.len() >= self.cfg().max_pending {
@@ -572,8 +574,9 @@ impl ClusterStage {
             t.evicted += 1;
             changes.extend(self.flush(engine, &old, "", t));
         }
-        let w = Window::of(x, at_ms, b);
-        self.by_age.insert((w.last_ms, key.to_owned()));
+        let mut w = Window::of(x, at_ms, b);
+        w.arrived_ms = arrived_ms;
+        self.by_age.insert((w.arrived_ms, key.to_owned()));
         self.windows.insert(key.to_owned(), w);
         changes
     }
@@ -625,7 +628,9 @@ impl Stage for ClusterStage {
             let at_ms = activity_time(item)
                 .map(ms_of)
                 .unwrap_or_else(|| self.clock.now_ms());
-            self.clock.advance_to(at_ms);
+            let arrived_ms = arrival_time(item).map(ms_of).unwrap_or(at_ms);
+            let floor = item.bus_floor_ms.map(|ms| u64::try_from(ms).unwrap_or(0));
+            self.clock.advance_to(floor.unwrap_or(arrived_ms));
             let own_session = item
                 .annotations
                 .session
@@ -660,7 +665,7 @@ impl Stage for ClusterStage {
                         changes.extend(Self::ingest(engine, obs, &mut t));
                     }
                 } else {
-                    changes.extend(self.accumulate(engine, &key, &x, at_ms, &mut t));
+                    changes.extend(self.accumulate(engine, &key, &x, (at_ms, arrived_ms), &mut t));
                 }
             }
         }
@@ -694,6 +699,7 @@ impl Stage for ClusterStage {
         let mut ot = OpsTally::default();
         let polled = match self.ops.as_mut() {
             Some(q) => {
+                ot = std::mem::take(&mut q.carried);
                 q.write_back(&mut ot).await;
                 if q.poll_due(cx.now().unix_millis()) {
                     Some(q.poll(&mut ot).await)
@@ -708,8 +714,10 @@ impl Stage for ClusterStage {
         let Some(engine) = guard.as_mut() else {
             return Ok(());
         };
-        let floor = self.clock.base_ms().saturating_sub(self.tick_lag_ms());
-        self.clock.advance_to(floor);
+        // A floor before the epoch, unknown included, moves nothing.
+        let floor = u64::try_from(cx.tick_floor_ms()).unwrap_or(0);
+        self.clock
+            .advance_to(floor.saturating_sub(self.tick_lag_ms()));
         let now = self.clock.now_ms();
         let ttl = self.cfg().pending_ttl_secs.saturating_mul(1000);
         let mut t = Tally::default();
@@ -785,8 +793,9 @@ impl Stage for ClusterStage {
     async fn on_checkpoint_committed(&mut self, checkpoint: u64) {
         if let Some(q) = self.ops.as_mut() {
             q.committed(checkpoint);
-            let mut ot = OpsTally::default();
+            let mut ot = std::mem::take(&mut q.carried);
             q.write_back(&mut ot).await;
+            q.carried = ot;
         }
     }
 
@@ -799,7 +808,11 @@ impl Stage for ClusterStage {
             windows: self.windows.clone(),
             recent: self.recent.iter().cloned().collect(),
             engine,
-            ops: self.ops.as_ref().map(OpsQueue::snapshot).unwrap_or_default(),
+            ops: self
+                .ops
+                .as_ref()
+                .map(OpsQueue::snapshot)
+                .unwrap_or_default(),
             expire_backlog: self.expire_backlog,
         };
         serde_json::to_vec(&snap)
@@ -833,12 +846,17 @@ impl Stage for ClusterStage {
                 "analyst operation outcomes in the checkpoint, but no queue store: not written back"
             );
         }
-        self.by_age = snap
-            .windows
+        let mut windows = snap.windows;
+        for w in windows.values_mut() {
+            if w.arrived_ms == 0 {
+                w.arrived_ms = w.last_ms;
+            }
+        }
+        self.by_age = windows
             .iter()
-            .map(|(k, w)| (w.last_ms, k.clone()))
+            .map(|(k, w)| (w.arrived_ms, k.clone()))
             .collect();
-        self.windows = snap.windows;
+        self.windows = windows;
         self.recent.clear();
         self.recent_set.clear();
         for k in snap.recent {

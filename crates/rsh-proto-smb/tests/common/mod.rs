@@ -38,6 +38,14 @@ pub const OVERLAY: &str = include_str!("../fixtures/illustrative-caching-smb1-ov
 /// Native `lsarpc` and `samr` pipes with an account database (see the file).
 pub const DIRECTORY: &str = include_str!("../fixtures/illustrative-directory-overlay.yaml");
 
+/// Administrative shares and the `svcctl` and `winreg` pipes (see the file).
+pub const ADMIN: &str = include_str!("../fixtures/illustrative-admin-overlay.yaml");
+
+/// The base fixture with [`ADMIN`] merged over it.
+pub fn admin_persona() -> SmbPersona {
+    merged(ADMIN)
+}
+
 /// The base fixture with [`OVERLAY`] merged over it, key by key.
 pub fn overlay_persona() -> SmbPersona {
     merged(OVERLAY)

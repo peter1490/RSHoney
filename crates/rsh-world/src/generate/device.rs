@@ -1,6 +1,7 @@
-//! Network-device configuration models for firewalls and VPN gateways: interfaces, zones,
+//! Network-device configuration models. Firewalls and VPN gateways: interfaces, zones,
 //! address objects, policies derived from the world's flows, VPN users and groups, IPsec
 //! tunnels between sites, directory servers, administrators, routes and management services.
+//! Routers and switches, on request: interfaces, VLANs, routes and management services.
 //! Secrets are honeytoken slots.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,12 +10,13 @@ use std::net::Ipv4Addr;
 use crate::calendar::{DAY, HOUR};
 use crate::error::WorldError;
 use crate::model::{
-    AddressGroup, AddressObject, AdminLevel, ConfigId, DeviceAdmin, DeviceConfig, DeviceInterface,
-    DirectoryServer, FlowSource, Host, HostId, HostRole, IpsecTunnel, Person, Policy, PolicyAction,
-    Route, SlotContext, SlotId, SlotLocation, SnmpConfig, TokenKind, TokenLedger, VpnGroup,
-    VpnUser, World, Zone,
+    AddressGroup, AddressObject, AddressObject6, AdminLevel, ConfigId, DeviceAdmin, DeviceConfig,
+    DeviceInterface, DeviceVlan, DirectoryServer, FlowSource, Host, HostId, HostRole, IpsecTunnel,
+    Person, Policy, PolicyAction, Route, SlotContext, SlotId, SlotLocation, SnmpConfig, TokenKind,
+    TokenLedger, VpnGroup, VpnUser, World, Zone, next_number,
 };
-use crate::net::Ipv4Net;
+use crate::net::{Ipv4Net, Ipv6Net};
+use crate::packs::ObjectNaming;
 use crate::rng::Rng;
 use crate::text::{Slots, alnum_lower};
 
@@ -92,7 +94,468 @@ impl SlotMaker<'_> {
     }
 }
 
+/// Where the monitoring servers are: SNMP managers and syslog collectors.
+fn monitoring_addresses(w: &World) -> Vec<Ipv4Addr> {
+    w.hosts
+        .iter()
+        .filter(|h| h.role == HostRole::Monitoring)
+        .filter_map(|h| h.addresses.first().map(|a| a.ip))
+        .collect()
+}
+
+/// The address devices give as their contact: the administrators' list, else the head of IT.
+fn it_contact(w: &World) -> String {
+    w.groups
+        .iter()
+        .find(|g| g.purpose == "server_admins" || g.purpose == "network_admins")
+        .and_then(|g| g.email.clone())
+        .or_else(|| {
+            w.departments
+                .iter()
+                .find(|d| d.it)
+                .and_then(|d| d.head.as_ref())
+                .and_then(|id| person(w, id))
+                .map(|p| p.email.clone())
+        })
+        .unwrap_or_default()
+}
+
+/// Management subnets of the headquarters: where administrators connect from.
+fn management_networks(w: &World, hq: Option<&crate::model::SiteId>) -> Vec<Ipv4Net> {
+    w.address_plan
+        .subnets
+        .iter()
+        .filter(|s| s.zone == Zone::Management && Some(&s.site) == hq)
+        .map(|s| s.network)
+        .collect()
+}
+
+/// Who runs a device: its administrators, or else every network administrator.
+fn network_admins<'w>(w: &'w World, h: &Host) -> Vec<&'w Person> {
+    let here: Vec<&Person> = w
+        .admin_relations
+        .iter()
+        .filter(|r| r.host == h.id)
+        .filter_map(|r| person(w, &r.person))
+        .collect();
+    if here.is_empty() {
+        w.people
+            .iter()
+            .filter(|p| p.privileges.network_admin)
+            .collect()
+    } else {
+        here
+    }
+}
+
+/// The product's built-in account, then the people who run the device.
+fn administrators(
+    h: &Host,
+    net_admins: &[&Person],
+    trusted: &[Ipv4Net],
+    now: i64,
+    rng: &mut Rng,
+    slots: &mut SlotMaker<'_>,
+) -> Vec<DeviceAdmin> {
+    let installed = secs(h.installed);
+    let mut admins = Vec::new();
+    if let Some(local) = &h.local_admin {
+        let slot = slots.make(
+            TokenKind::PasswordHash,
+            format!("admins[{local}].password"),
+            SlotContext {
+                target_host: Some(h.id.clone()),
+                service: Some("admin".into()),
+                account: Some(local.clone()),
+                purpose: "built-in administrator password hash".into(),
+                ..SlotContext::default()
+            },
+        );
+        admins.push(DeviceAdmin {
+            name: local.clone(),
+            person: None,
+            level: AdminLevel::Full,
+            trusted_hosts: trusted.to_vec(),
+            password_slot: slot,
+            created: h.installed,
+        });
+    }
+    for (k, p) in net_admins
+        .iter()
+        .filter(|p| !p.disabled)
+        .take(4)
+        .enumerate()
+    {
+        let name = p.admin_account.clone().unwrap_or_else(|| p.account.clone());
+        if admins
+            .iter()
+            .any(|a: &DeviceAdmin| a.name.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let created = secs(p.hired).max(installed) + rng.range_i64(1, 30) * DAY;
+        if created >= now - HOUR {
+            continue;
+        }
+        let slot = slots.make(
+            TokenKind::PasswordHash,
+            format!("admins[{name}].password"),
+            SlotContext {
+                target_host: Some(h.id.clone()),
+                service: Some("admin".into()),
+                account: Some(name.clone()),
+                person: Some(p.id.clone()),
+                purpose: "administrator password hash".into(),
+                ..SlotContext::default()
+            },
+        );
+        admins.push(DeviceAdmin {
+            name,
+            person: Some(p.id.clone()),
+            level: if k == 0 {
+                AdminLevel::Full
+            } else if rng.chance(600) {
+                AdminLevel::Operator
+            } else {
+                AdminLevel::ReadOnly
+            },
+            trusted_hosts: trusted.to_vec(),
+            password_slot: slot,
+            created: ts(created),
+        });
+    }
+    admins
+}
+
+/// SNMP settings, when something is there to poll the device.
+fn snmp_config(
+    w: &World,
+    h: &Host,
+    monitoring: &[Ipv4Addr],
+    contact: &str,
+    slots: &mut SlotMaker<'_>,
+) -> Option<SnmpConfig> {
+    if monitoring.is_empty() {
+        return None;
+    }
+    let slot = slots.make(
+        TokenKind::SnmpCommunity,
+        "snmp.community".into(),
+        SlotContext {
+            target_host: Some(h.id.clone()),
+            service: Some("snmp".into()),
+            purpose: "SNMP read community".into(),
+            ..SlotContext::default()
+        },
+    );
+    Some(SnmpConfig {
+        community_slot: slot,
+        location: w
+            .sites
+            .iter()
+            .find(|s| s.id == h.site)
+            .map(|s| s.city.clone())
+            .unwrap_or_default(),
+        contact: contact.to_owned(),
+        managers: monitoring.to_vec(),
+    })
+}
+
+/// DNS (and NTP) servers of a device: the domain controllers, those of its site first.
+fn name_servers(dcs: &[&Host], h: &Host) -> Vec<Ipv4Addr> {
+    let mut dns: Vec<Ipv4Addr> = dcs
+        .iter()
+        .filter(|d| d.site == h.site)
+        .chain(dcs.iter().filter(|d| d.site != h.site))
+        .filter_map(|d| d.addresses.first().map(|a| a.ip))
+        .take(2)
+        .collect();
+    dns.dedup();
+    dns
+}
+
+/// IPv6 address objects, groups and policies of a firewall, mirroring its IPv4 ones.
+struct Mirrored {
+    addresses: Vec<AddressObject6>,
+    groups: Vec<AddressGroup>,
+    policies: Vec<Policy>,
+}
+
+/// Mirrors the IPv4 rules onto IPv6. The private prefix is unique-local, so nothing leaves
+/// from it for the Internet: the policies that stay inside or come in from outside are
+/// mirrored, those going out are not. A published server is reached at its public address.
+/// Objects without an IPv6 form (VPN pools) drop out, and with them a policy left with
+/// nothing to match.
+fn mirror_ipv6(
+    w: &World,
+    addresses: &[AddressObject],
+    groups: &[AddressGroup],
+    policies: &[Policy],
+    names: &ObjectNaming,
+) -> Mirrored {
+    let mut out = Mirrored {
+        addresses: Vec::new(),
+        groups: Vec::new(),
+        policies: Vec::new(),
+    };
+    // IPv4 object name to IPv6 object name, inside and as published.
+    let mut inside: BTreeMap<&str, String> = BTreeMap::new();
+    let mut published: BTreeMap<&str, String> = BTreeMap::new();
+    inside.insert("all", "all".to_owned());
+    for a in addresses {
+        let host = a
+            .host
+            .as_ref()
+            .and_then(|id| w.hosts.iter().find(|h| &h.id == id));
+        let (name, network) = match host {
+            Some(h) => (
+                format!(
+                    "{}{}",
+                    names.host6_prefix,
+                    a.name.trim_start_matches(names.host_prefix.as_str())
+                ),
+                h.addresses
+                    .first()
+                    .and_then(|x| x.ip6)
+                    .and_then(|ip| Ipv6Net::new(ip, 128)),
+            ),
+            None => (
+                format!(
+                    "{}{}",
+                    names.network6_prefix,
+                    a.name.trim_start_matches(names.network_prefix.as_str())
+                ),
+                a.subnet
+                    .as_ref()
+                    .and_then(|id| w.address_plan.subnets.iter().find(|s| &s.id == id))
+                    .and_then(|s| s.network6),
+            ),
+        };
+        if let Some(network) = network {
+            inside.insert(&a.name, name.clone());
+            out.addresses.push(AddressObject6 {
+                name,
+                network,
+                host: a.host.clone(),
+                subnet: a.subnet.clone(),
+                comment: a.comment.clone(),
+            });
+        }
+        let public = host
+            .and_then(|h| h.public_ip6)
+            .and_then(|ip| Ipv6Net::new(ip, 128));
+        let from_outside = policies
+            .iter()
+            .any(|p| p.src_zone == "wan" && p.dst.contains(&a.name));
+        if let Some(network) = public
+            && from_outside
+        {
+            let name = format!(
+                "{}{}{}",
+                names.host6_prefix,
+                a.name.trim_start_matches(names.host_prefix.as_str()),
+                names.published6_suffix
+            );
+            published.insert(&a.name, name.clone());
+            out.addresses.push(AddressObject6 {
+                name,
+                network,
+                host: a.host.clone(),
+                subnet: None,
+                comment: a.comment.clone(),
+            });
+        }
+    }
+    for g in groups {
+        let members: Vec<String> = g
+            .members
+            .iter()
+            .filter_map(|m| inside.get(m.as_str()).cloned())
+            .collect();
+        if members.is_empty() {
+            continue;
+        }
+        let name = format!("grp6-{}", g.name.trim_start_matches("grp-"));
+        inside.insert(&g.name, name.clone());
+        out.groups.push(AddressGroup { name, members });
+    }
+    let mut number = policies.iter().map(|p| p.number).max().unwrap_or(0);
+    for p in policies.iter().filter(|p| p.dst_zone != "wan") {
+        let src: Vec<String> = p
+            .src
+            .iter()
+            .filter_map(|n| inside.get(n.as_str()).cloned())
+            .collect();
+        let dst: Vec<String> = p
+            .dst
+            .iter()
+            .filter_map(|n| {
+                let public = (p.src_zone == "wan")
+                    .then(|| published.get(n.as_str()))
+                    .flatten();
+                public.or_else(|| inside.get(n.as_str())).cloned()
+            })
+            .collect();
+        if src.is_empty() || dst.is_empty() {
+            continue;
+        }
+        number = number.saturating_add(1);
+        out.policies.push(Policy {
+            number,
+            src,
+            dst,
+            ..p.clone()
+        });
+    }
+    out
+}
+
+/// Configurations for the routers and switches, appended to those of the firewalls.
+pub(super) fn network_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
+    let w = ctx.w()?;
+    let now = ctx.now;
+    let mut tokens = w.tokens.clone();
+    let hq = w.sites.first().map(|s| s.id.clone());
+    let dcs: Vec<&Host> = w
+        .hosts
+        .iter()
+        .filter(|h| h.role == HostRole::DomainController)
+        .collect();
+    let monitoring = monitoring_addresses(w);
+    let contact = it_contact(w);
+    let trusted = management_networks(w, hq.as_ref());
+    let mut next = next_number(w.content.device_configs.iter().map(|d| d.id.number()));
+    let mut configs = Vec::new();
+    for h in w
+        .hosts
+        .iter()
+        .filter(|h| matches!(h.role, HostRole::Router | HostRole::Switch))
+    {
+        let cfg_id = ConfigId::new(next);
+        next = next.saturating_add(1);
+        let mut rng = ctx.stream(&format!("device:{}", h.id));
+        let mut slots = SlotMaker {
+            tokens: &mut tokens,
+            cfg: cfg_id.clone(),
+            host: h.id.clone(),
+            at: (secs(h.installed) + HOUR).min(now - HOUR),
+        };
+        let mut interfaces = Vec::new();
+        for a in &h.addresses {
+            let Some(s) = w.address_plan.subnets.iter().find(|s| s.id == a.subnet) else {
+                continue;
+            };
+            let allow: &[&str] = if s.zone == Zone::Management {
+                &["https", "ssh", "ping", "snmp"]
+            } else {
+                &["ping"]
+            };
+            interfaces.push(DeviceInterface {
+                name: a.interface.clone(),
+                zone: zone_name(s.zone).to_owned(),
+                ip: a.ip,
+                prefix_len: s.network.prefix(),
+                ip6: a.ip6,
+                vlan: s.vlan,
+                subnet: s.id.clone(),
+                allow_access: allow.iter().map(|x| (*x).to_owned()).collect(),
+                description: s.description.clone(),
+            });
+        }
+        let mut zones: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for i in &interfaces {
+            zones
+                .entry(i.zone.clone())
+                .or_default()
+                .push(i.name.clone());
+        }
+
+        // A switch carries the VLANs of its site.
+        let vlans = if h.role == HostRole::Switch {
+            w.address_plan
+                .subnets
+                .iter()
+                .filter(|s| s.site == h.site && s.zone != Zone::Public)
+                .map(|s| DeviceVlan {
+                    id: s.vlan,
+                    name: s.zone.as_str().to_owned(),
+                    subnet: s.id.clone(),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        // The default route leaves through the first subnet the device has an address in; a
+        // router also knows the way to the other sites.
+        let mut routes = Vec::new();
+        if let Some(first) = interfaces.first()
+            && let Some(own) = w.address_plan.subnets.iter().find(|s| s.id == first.subnet)
+        {
+            if let Some(default) = Ipv4Net::new(Ipv4Addr::UNSPECIFIED, 0) {
+                routes.push(Route {
+                    destination: default,
+                    gateway: own.gateway,
+                    interface: first.name.clone(),
+                    distance: 10,
+                    comment: String::new(),
+                });
+            }
+            if h.role == HostRole::Router {
+                for s in w
+                    .address_plan
+                    .subnets
+                    .iter()
+                    .filter(|s| s.site != h.site && s.zone != Zone::Public)
+                {
+                    routes.push(Route {
+                        destination: s.network,
+                        gateway: own.gateway,
+                        interface: first.name.clone(),
+                        distance: 10,
+                        comment: s.description.clone(),
+                    });
+                }
+            }
+        }
+
+        let net_admins = network_admins(w, h);
+        let admins = administrators(h, &net_admins, &trusted, now, &mut rng, &mut slots);
+        let dns = name_servers(&dcs, h);
+        let snmp = snmp_config(w, h, &monitoring, &contact, &mut slots);
+        configs.push(DeviceConfig {
+            id: cfg_id,
+            host: h.id.clone(),
+            hostname: h.hostname.clone(),
+            interfaces,
+            zones,
+            addresses: Vec::new(),
+            address_groups: Vec::new(),
+            policies: Vec::new(),
+            vpn_users: Vec::new(),
+            vpn_groups: Vec::new(),
+            tunnels: Vec::new(),
+            directory_servers: Vec::new(),
+            admins,
+            routes,
+            dns_servers: dns.clone(),
+            ntp_servers: dns,
+            syslog_servers: monitoring.clone(),
+            snmp,
+            vlans,
+            addresses6: Vec::new(),
+            address_groups6: Vec::new(),
+            policies6: Vec::new(),
+        });
+    }
+    let wm = ctx.wm()?;
+    wm.content.device_configs.extend(configs);
+    wm.tokens = tokens;
+    Ok(())
+}
+
 pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
+    let object_names = ctx.packs.naming.firewall_objects.clone();
     let w = ctx.w()?;
     let now = ctx.now;
     let max_policies = usize::try_from(ctx.spec.limits.max_policies).unwrap_or(usize::MAX);
@@ -161,31 +624,13 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             psk.insert(b.id.clone(), slot);
         }
     }
-    let monitoring: Vec<Ipv4Addr> = w
-        .hosts
-        .iter()
-        .filter(|h| h.role == HostRole::Monitoring)
-        .filter_map(|h| h.addresses.first().map(|a| a.ip))
-        .collect();
+    let monitoring = monitoring_addresses(w);
     let dcs: Vec<&Host> = w
         .hosts
         .iter()
         .filter(|h| h.role == HostRole::DomainController)
         .collect();
-    let it_mail = w
-        .groups
-        .iter()
-        .find(|g| g.purpose == "server_admins" || g.purpose == "network_admins")
-        .and_then(|g| g.email.clone())
-        .or_else(|| {
-            w.departments
-                .iter()
-                .find(|d| d.it)
-                .and_then(|d| d.head.as_ref())
-                .and_then(|id| person(w, id))
-                .map(|p| p.email.clone())
-        })
-        .unwrap_or_default();
+    let it_mail = it_contact(w);
 
     let mut configs = Vec::new();
     for h in &devices {
@@ -271,7 +716,7 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                 .find(|x| x.id == s.site)
                 .map(|x| x.code.to_ascii_lowercase())
                 .unwrap_or_default();
-            let name = format!("net-{code}-{}", s.zone.as_str());
+            let name = format!("{}{code}-{}", object_names.network_prefix, s.zone.as_str());
             internal_names.push(name.clone());
             addresses.push(AddressObject {
                 name,
@@ -294,7 +739,11 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         }) {
             let (Some(a), name) = (
                 s.addresses.first(),
-                format!("h-{}", s.hostname.to_ascii_lowercase()),
+                format!(
+                    "{}{}",
+                    object_names.host_prefix,
+                    s.hostname.to_ascii_lowercase()
+                ),
             ) else {
                 continue;
             };
@@ -326,20 +775,7 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         }
 
         // Policies derived from the flows that cross this device.
-        let admins_here: Vec<&Person> = w
-            .admin_relations
-            .iter()
-            .filter(|r| r.host == h.id)
-            .filter_map(|r| person(w, &r.person))
-            .collect();
-        let net_admins: Vec<&Person> = if admins_here.is_empty() {
-            w.people
-                .iter()
-                .filter(|p| p.privileges.network_admin)
-                .collect()
-        } else {
-            admins_here.clone()
-        };
+        let net_admins = network_admins(w, h);
         let mut policies: Vec<Policy> = Vec::new();
         let mut add_policy = |rng: &mut Rng,
                               name: String,
@@ -447,7 +883,7 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
                         .unwrap_or_default();
                     (
                         zone_name(s.zone).to_owned(),
-                        format!("net-{code}-{}", s.zone.as_str()),
+                        format!("{}{code}-{}", object_names.network_prefix, s.zone.as_str()),
                     )
                 }
                 FlowSource::Host(hid) => {
@@ -478,7 +914,10 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         for ((src_zone, dst_zone, dst_name), (srcs, services)) in &grouped {
             add_policy(
                 &mut rng,
-                format!("{src_zone}-to-{}", dst_name.trim_start_matches("h-")),
+                format!(
+                    "{src_zone}-to-{}",
+                    dst_name.trim_start_matches(object_names.host_prefix.as_str())
+                ),
                 src_zone,
                 dst_zone,
                 srcs.iter().cloned().collect(),
@@ -699,79 +1138,8 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         }
 
         // Administrators: the product's built-in account, then the people who run the device.
-        let trusted: Vec<Ipv4Net> = w
-            .address_plan
-            .subnets
-            .iter()
-            .filter(|s| s.zone == Zone::Management && Some(&s.site) == hq.as_ref())
-            .map(|s| s.network)
-            .collect();
-        let mut admins = Vec::new();
-        if let Some(local) = &h.local_admin {
-            let slot = slots_out.make(
-                TokenKind::PasswordHash,
-                format!("admins[{local}].password"),
-                SlotContext {
-                    target_host: Some(h.id.clone()),
-                    service: Some("admin".into()),
-                    account: Some(local.clone()),
-                    purpose: "built-in administrator password hash".into(),
-                    ..SlotContext::default()
-                },
-            );
-            admins.push(DeviceAdmin {
-                name: local.clone(),
-                person: None,
-                level: AdminLevel::Full,
-                trusted_hosts: trusted.clone(),
-                password_slot: slot,
-                created: h.installed,
-            });
-        }
-        for (k, p) in net_admins
-            .iter()
-            .filter(|p| !p.disabled)
-            .take(4)
-            .enumerate()
-        {
-            let name = p.admin_account.clone().unwrap_or_else(|| p.account.clone());
-            if admins
-                .iter()
-                .any(|a: &DeviceAdmin| a.name.eq_ignore_ascii_case(&name))
-            {
-                continue;
-            }
-            let created = secs(p.hired).max(installed) + rng.range_i64(1, 30) * DAY;
-            if created >= now - HOUR {
-                continue;
-            }
-            let slot = slots_out.make(
-                TokenKind::PasswordHash,
-                format!("admins[{name}].password"),
-                SlotContext {
-                    target_host: Some(h.id.clone()),
-                    service: Some("admin".into()),
-                    account: Some(name.clone()),
-                    person: Some(p.id.clone()),
-                    purpose: "administrator password hash".into(),
-                    ..SlotContext::default()
-                },
-            );
-            admins.push(DeviceAdmin {
-                name,
-                person: Some(p.id.clone()),
-                level: if k == 0 {
-                    AdminLevel::Full
-                } else if rng.chance(600) {
-                    AdminLevel::Operator
-                } else {
-                    AdminLevel::ReadOnly
-                },
-                trusted_hosts: trusted.clone(),
-                password_slot: slot,
-                created: ts(created),
-            });
-        }
+        let trusted = management_networks(w, hq.as_ref());
+        let admins = administrators(h, &net_admins, &trusted, now, &mut rng, &mut slots_out);
 
         // Tunnels and routes.
         let mut tunnels = Vec::new();
@@ -832,38 +1200,16 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
         }
 
         // Management services.
-        let mut dns: Vec<Ipv4Addr> = dcs
-            .iter()
-            .filter(|d| d.site == h.site)
-            .chain(dcs.iter().filter(|d| d.site != h.site))
-            .filter_map(|d| d.addresses.first().map(|a| a.ip))
-            .take(2)
-            .collect();
-        dns.dedup();
-        let snmp = if monitoring.is_empty() {
-            None
+        let dns = name_servers(&dcs, h);
+        let snmp = snmp_config(w, h, &monitoring, &it_mail, &mut slots_out);
+        let mirrored = if ctx.spec.ipv6.as_ref().is_some_and(|v| v.device_policies) {
+            mirror_ipv6(w, &addresses, &address_groups, &policies, &object_names)
         } else {
-            let slot = slots_out.make(
-                TokenKind::SnmpCommunity,
-                "snmp.community".into(),
-                SlotContext {
-                    target_host: Some(h.id.clone()),
-                    service: Some("snmp".into()),
-                    purpose: "SNMP read community".into(),
-                    ..SlotContext::default()
-                },
-            );
-            Some(SnmpConfig {
-                community_slot: slot,
-                location: w
-                    .sites
-                    .iter()
-                    .find(|s| s.id == h.site)
-                    .map(|s| s.city.clone())
-                    .unwrap_or_default(),
-                contact: it_mail.clone(),
-                managers: monitoring.clone(),
-            })
+            Mirrored {
+                addresses: Vec::new(),
+                groups: Vec::new(),
+                policies: Vec::new(),
+            }
         };
         configs.push(DeviceConfig {
             id: cfg_id,
@@ -884,6 +1230,10 @@ pub(super) fn device_configs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
             ntp_servers: dns,
             syslog_servers: monitoring.clone(),
             snmp,
+            vlans: Vec::new(),
+            addresses6: mirrored.addresses,
+            address_groups6: mirrored.groups,
+            policies6: mirrored.policies,
         });
     }
     let wm = ctx.wm()?;

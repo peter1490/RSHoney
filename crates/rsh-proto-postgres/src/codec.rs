@@ -442,6 +442,33 @@ pub fn parse_sasl_initial(body: &[u8]) -> Result<(Vec<u8>, Option<Vec<u8>>), Cod
     Ok((mech, data))
 }
 
+/// The `auth` value of an OAUTHBEARER initial client response (RFC 7628 section 3.1): a GS2
+/// header, then `key=value` pairs, each ended by 0x01, and a final 0x01. An empty value asks
+/// for the discovery document. `None` when the message does not have that shape.
+pub fn parse_oauth_initial(data: &[u8]) -> Option<&[u8]> {
+    const SEP: u8 = 0x01;
+    let header_end = data.iter().position(|&b| b == SEP)?;
+    let header = data.get(..header_end)?;
+    // "n,," or "y,," or "p=…,,", possibly with an authorization identity before the last comma.
+    if !matches!(header.first(), Some(b'n' | b'y' | b'p'))
+        || header.last() != Some(&b',')
+        || header.iter().filter(|&&b| b == b',').count() != 2
+    {
+        return None;
+    }
+    let mut pairs = data.get(header_end + 1..)?.strip_suffix(&[SEP])?;
+    let mut auth = None;
+    while !pairs.is_empty() {
+        let end = pairs.iter().position(|&b| b == SEP)?;
+        let pair = pairs.get(..end)?;
+        if auth.is_none() {
+            auth = pair.strip_prefix(b"auth=".as_slice());
+        }
+        pairs = pairs.get(end + 1..)?;
+    }
+    auth
+}
+
 // ---------------------------------------------------------------------------------------------
 // Backend messages
 // ---------------------------------------------------------------------------------------------

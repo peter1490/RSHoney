@@ -1,0 +1,17 @@
+# Prometheus of the compose stack (profile `monitoring`): the farm's and the
+# workers' metrics and the platform's alert rules. rsh-api's /metrics is not
+# scraped: it needs an API key with admin.manage, so the RshApi* alerts stay
+# silent here; the disk alerts need node_exporter.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+rule_files:
+  - /etc/prometheus/rsh-alerts.rules.yaml
+  - /etc/prometheus/targets.rules.yaml
+scrape_configs:
+  - job_name: rsh-farm
+    static_configs:
+      - targets: ["farm:9101"]
+  - job_name: rsh-workers
+    static_configs:
+      - targets: ["workers:9102"]

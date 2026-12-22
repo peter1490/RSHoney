@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rsh_proto_ike::codec::{
-    AttrValue, Attribute, Body, Delete, IdV1, IkeVersion, Notify, Payload, pt,
+    AttrValue, Attribute, Body, Delete, FragmentV1, IdV1, IkeVersion, Notify, Payload, pt,
 };
 use rsh_proto_ike::crypto::{EncrAlg, HashAlg, cipher, ikev1};
 use rsh_proto_ike::event::{IdentitySource, ScannerBehaviour};
+use rsh_proto_ike::persona::V1Fragmentation;
 use rsh_proto_ike::{DropReason, IkeEvent};
 use support::*;
 
@@ -712,4 +713,98 @@ fn retransmission_follows_the_persona_schedule() {
     let (times, _, dropped) = run_b(20.0);
     assert_eq!(times, vec![1_000, 4_000]);
     assert_eq!(dropped, 0);
+}
+
+/// `after_rejected_phase_1` is for an initiator that holds the group key. Without it the
+/// initiator could not read an XAUTH request, and no gateway would send one.
+#[test]
+fn xauth_after_a_rejection_needs_the_group_key() {
+    for (key, answered) in [
+        ("illustrative-a-key", "xauth_request_sent"),
+        ("another-key", "reaction:auth_rejected"),
+    ] {
+        let mut p = xauth_persona("unused");
+        let v1 = p.ikev1.as_mut().unwrap();
+        v1.xauth.as_mut().unwrap().after_rejected_phase_1 = true;
+        let mut h = Harness::with(p, config(), 3, Arc::new(TestAuth::default()));
+        let mut offer = V1_AES128_SHA1_PSK_G2;
+        offer.auth = 65001;
+        let mut c = V1Client::new(3, &[offer]);
+        let second = one_send(&h.send(PEER, LOCAL, &c.am1()));
+        c.read_am2(&second);
+        let aes = EncrAlg::AesCbc { key_bits: 128 };
+        let (skeyid, _) = c.keys(HashAlg::Sha1, aes, key.as_bytes());
+        let third = message(
+            v1_header(c.i_spi, c.r_spi, 4, 0, 0),
+            vec![Payload::new(
+                pt::V1_HASH,
+                0,
+                Body::Hash {
+                    data: c.hash_i(HashAlg::Sha1, &skeyid),
+                },
+            )],
+        );
+        let request = authorizations(&h.send(PEER, LOCAL, &third)).remove(0);
+        let proof = credentials(&h.events()).last().unwrap().matches_persona_key;
+        assert_eq!(proof, Some(answered == "xauth_request_sent"), "{key}");
+        h.decide(&request, false);
+        assert_eq!(outcomes(&h.events()), [answered], "{key}");
+    }
+}
+
+/// The numbered parts of `whole` as fragment messages with the identifier `id`.
+fn in_fragments(c: &V1Client, whole: &[u8], id: u16, numbers: &[u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<&[u8]> = whole.chunks(whole.len().div_ceil(numbers.len())).collect();
+    numbers
+        .iter()
+        .zip(&parts)
+        .enumerate()
+        .map(|(i, (number, data))| {
+            let body = Body::FragV1(FragmentV1 {
+                id,
+                number: *number,
+                flags: u8::from(i + 1 == parts.len()),
+                data: data.to_vec(),
+            });
+            let header = v1_header(c.i_spi, c.r_spi, 2, 0, 0);
+            message(header, vec![Payload::new(pt::V1_FRAG, 0, body)])
+        })
+        .collect()
+}
+
+/// A message in fragments is answered as the whole one would be, in any order of arrival, and
+/// not when a fragment is numbered from 0 or the parts exceed the reassembly limit.
+#[test]
+fn fragments_are_put_together_within_their_limits() {
+    let mut p = persona("gateway-a");
+    p.ikev1.as_mut().unwrap().fragmentation = Some(V1Fragmentation {
+        client_vendor_ids: vec![],
+        max_fragments: 4,
+        fragment_responses_over: None,
+        payload_header_byte: 0,
+        first_fragment_id: None,
+    });
+    for (max_bytes, numbers, order, answered) in [
+        (65_536, [1u8, 2, 3], [0usize, 1, 2], true),
+        (65_536, [1, 2, 3], [2, 0, 1], true),
+        (65_536, [0, 1, 3], [0, 1, 2], false),
+        (65_536, [1, 2, 5], [0, 1, 2], false),
+        (100, [1, 2, 3], [0, 1, 2], false),
+    ] {
+        let mut cfg = config();
+        cfg.limits.max_reassembly_bytes = max_bytes;
+        let mut h = Harness::with(p.clone(), cfg, 5, Arc::new(TestAuth::default()));
+        let mut c = V1Client::new(5, &[V1_AES128_SHA1_PSK_G2]);
+        let mm2 = one_send(&h.send(PEER, LOCAL, &c.mm1()));
+        let mm3 = c.mm3(&mm2, None);
+        assert!(mm3.len() > 100);
+        let frags = in_fragments(&c, &mm3, 7, &numbers);
+        let mut sent = Vec::new();
+        for i in order {
+            sent.extend(sends(&h.send(PEER, LOCAL, &frags[i])));
+        }
+        assert_eq!(sent.len(), usize::from(answered), "{numbers:?} {order:?}");
+        let refused = h.r.counters().dropped(DropReason::Fragment);
+        assert_eq!(refused > 0, !answered, "{numbers:?} {max_bytes}");
+    }
 }

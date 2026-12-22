@@ -7,6 +7,7 @@
 //! when `RSH_API_SKIP_DOCKER` is set.
 
 use super::common;
+use rsh_api::modules::sharing::taxii::TaxiiMount;
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -304,7 +305,33 @@ async fn postgres_and_rustfs() {
         harness_env.clone(),
         BackendLimits::default(),
     ));
-    let h = Harness::build_on(backend.clone(), relaxed(), |x| x).await;
+    let wired = backend.clone();
+    let net = super::delivery::network().await;
+    let delivery = net.delivery(false);
+    let h = Harness::build_on(backend.clone(), relaxed(), move |x| {
+        wired
+            .install_engines(x)
+            .with_delivery(delivery)
+            .with_port::<TaxiiMount>(super::feeds::taxii_mount())
+    })
+    .await;
+    super::delivery::round_trip(&h, &net).await;
+
+    // An evidence package: the archive on S3, its job and registration on PostgreSQL, and
+    // still there for a second application on the same stores.
+    let exported = super::evidence::export_and_download(&h).await;
+    let again = backend.clone();
+    let second = Harness::build_on(backend.clone(), relaxed(), move |x| {
+        again
+            .install_engines(x)
+            .with_port::<TaxiiMount>(super::feeds::taxii_mount())
+    })
+    .await;
+    super::evidence::still_there(&second, &exported).await;
+    super::feeds::round_trip(&h, &second).await;
+    super::mod_fleet::templates_survive(&h, &second).await;
+    super::mod_detection::a_backtest_is_shared(&h, &second, backend.events().as_ref()).await;
+    drop(second);
 
     // Repositories, projections and revisions on PostgreSQL.
     let ada = h.token("ada", &["admin"]);

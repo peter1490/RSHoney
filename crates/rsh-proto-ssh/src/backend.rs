@@ -19,6 +19,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::PollSender;
 
+use crate::pipe;
+
 /// What the client asked a session channel to run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -161,6 +163,9 @@ pub struct SessionIo {
     pub stderr: ChannelWriter,
     /// Window changes, signals, breaks.
     pub signals: mpsc::Receiver<SessionSignal>,
+    /// The connection's budget for upload content held in memory: a backend that keeps what
+    /// the client pipes into a shell takes a [`crate::UploadReservation`] for it.
+    pub uploads: crate::UploadBudget,
 }
 
 impl std::fmt::Debug for SessionIo {
@@ -185,8 +190,7 @@ pub(crate) struct Consumed {
 
 /// Reader side of a session's stdin. Reading returns `Ok(0)` once the client sent EOF.
 pub struct ChannelReader {
-    rx: mpsc::UnboundedReceiver<Bytes>,
-    current: Bytes,
+    rx: pipe::Receiver,
     consumed: Arc<Consumed>,
     notify: Arc<Notify>,
 }
@@ -198,14 +202,9 @@ impl std::fmt::Debug for ChannelReader {
 }
 
 impl ChannelReader {
-    pub(crate) fn new(
-        rx: mpsc::UnboundedReceiver<Bytes>,
-        consumed: Arc<Consumed>,
-        notify: Arc<Notify>,
-    ) -> Self {
+    pub(crate) fn new(rx: pipe::Receiver, consumed: Arc<Consumed>, notify: Arc<Notify>) -> Self {
         Self {
             rx,
-            current: Bytes::new(),
             consumed,
             notify,
         }
@@ -218,23 +217,14 @@ impl AsyncRead for ChannelReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        loop {
-            if !self.current.is_empty() {
-                let n = self.current.len().min(buf.remaining());
-                let chunk = self.current.split_to(n);
-                buf.put_slice(&chunk);
-                self.consumed
-                    .bytes
-                    .fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
-                self.notify.notify_one();
-                return Poll::Ready(Ok(()));
-            }
-            match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(b)) => self.current = b,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Pending => return Poll::Pending,
-            }
+        let n = std::task::ready!(self.rx.poll_read(cx, buf));
+        if n > 0 {
+            self.consumed
+                .bytes
+                .fetch_add(u64::try_from(n).unwrap_or(0), Ordering::Relaxed);
+            self.notify.notify_one();
         }
+        Poll::Ready(Ok(()))
     }
 }
 

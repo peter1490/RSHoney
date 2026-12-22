@@ -83,8 +83,10 @@ Format `rsh-novelty/markers`, `deny_unknown_fields`, versioned. The `provenance`
 where the tables come from. Sections:
 
 - `limits` — work caps per observation: `max_field_scan` (64 KiB), `max_total_scan` (1 MiB),
-  `max_decode_layers` (4), `max_wrap_depth` (3), `max_blob_runs`, `max_blob_decode`,
-  `max_blob_budget`, `min_b64_run`, `min_hex_run`, `max_evidence`, `max_fields`.
+  `max_decode_layers` (4), `max_wrap_depth` (3), `max_blob_runs` (1024), `max_blob_decode`
+  (64 KiB), `max_blob_budget` (2 MiB), `min_b64_run`, `min_hex_run`, `max_evidence`,
+  `max_fields` (512). The three blob limits are set so that they cut nothing off before the
+  scan limits do; a field with more than `max_blob_runs` runs is reported like any other cap.
 - `traversal` — `patterns` (`id`, `label`, `regex`) and `strength` (base, per step, encoded,
   double-encoded, overlong, unicode, mixed separators, NUL).
 - `serialisation` — `{id, label, magic_hex[], text[] (regex), strength}`. Markers are also
@@ -107,6 +109,17 @@ time (the `regex` crate). **The starter descriptor is a set of generic attack-sh
 heuristics. It is not product facts and was not captured from a reference system** (rule R1).
 Replace or extend it per deployment.
 
+The `body` section says which request bodies are opened before scanning (`BodyMarkers`):
+`chunked`, then the content codings `gzip`, `deflate`, `br` and `zstd` (at most `max_codings`,
+each stage at most `max_output` = 256 KiB; a Zstandard window above `zstd_max_window` = 8 MiB
+is refused, Brotli windows stop at 16 MiB). With `split_multipart`, a `multipart/*` body is
+taken apart: every part's name, file name (`<name>.filename`), content and other headers
+(`part:<header>`) are fields of their own, `base64` and `quoted-printable` parts are decoded
+as they declare, the content of a file part is scanned like a whole body and any other like a
+form value, and preamble, epilogue and everything after `max_parts` (64) parts are scanned too
+(as raw bytes, without the parts' own decoding, so the request counts as not analysed in full).
+A multipart body with no boundary or delimiter line is scanned as one field.
+
 ## Scoring (`ScoringConfig`, version 1, docs/06 §5)
 
 The score is additive on a 0–100 scale, and every term appears in `NoveltyScore.terms` with
@@ -123,6 +136,15 @@ floor are explicit terms.
   source 10 × (1 − ln breadth / ln 50), damped by the decoy spread; follow-ups (echo 15,
   second stage 5, fixed delay +4, return 6, cap 20); hands-on operator +5; targeted +8;
   template prior 5 per step (−6..+4 steps).
+- **Not analysed in full.** When anything is over a cap (field, total or field-count scan
+  limit; body decoding output; more than 16 coding names; more than `max_parts` parts or 16
+  header lines in one part; more header lines or query pairs than the parser keeps; more
+  base64 or hex runs than are unwrapped; or `Observation::cut`, for what the caller left out),
+  `Analysis.truncated` and `Candidate.truncated` are
+  set and the trait terms are raised to `unscanned_floor` (36, the term `unscanned`). At the
+  default, which equals `features_cap`, pushing a payload past a cap never lowers its score.
+  The price is that a large but harmless request scores like one full of traits: on a
+  pre-auth miss it is queued. A lower floor trades that noise for the guarantee.
 - Discounts multiply what is left (the factor is the share kept): signature 0.15, exact or
   parametric route 0.6, validated class rule 0.7, research scanner 0.3, own tooling 0,
   commodity bot 0.6, exploit sprayer 1.0, and the analyst suppression factor.
@@ -183,6 +205,14 @@ request is kept as a *seed*, and a follow-up can promote it to a candidate.
   create a suppression (`template` or `family` scope, optionally limited to one product,
   factor 0–1). It discounts matching observations and auto-closes matching `new`
   candidates. Removing it reopens what it closed.
+- **Suppression limit**: at most `max_suppressions` (1024) are in force. Adding another, or a
+  verdict that would create one, fails with `NoveltyError::SuppressionLimit` and changes
+  nothing; replacing one is allowed, and a restored snapshot keeps all of its own.
+- **Baselines**: `Baseline::merge_delta` refuses a delta number already merged from a
+  contributor. `Baseline::merge_baseline` is idempotent: merging content already merged changes
+  nothing, and a baseline sharing a contributor or an earlier merge with this one without
+  being such a repeat is refused (its counts would be added twice). To refresh a fleet-wide
+  baseline, merge the current regional snapshots into a new, empty one.
 - **Replay**: `replay(stream, cfg, markers)` runs a labelled stream through a fresh engine.
   The resulting `Report` gives the candidates, the ranking and, per label, found/rank.
   `Report::compare` lists the labels found or lost and the rank changes.
@@ -217,10 +247,15 @@ on recorded traffic with `replay`. Assumed behaviours:
 
 ## Known gaps
 
-- Gzip, deflate and chunked bodies are decoded (bounded) and scanned, but templates and
-  lengths are still computed from the raw bytes, and evidence spans found in a decoded body
-  point into the decoded bytes, not the raw stream. Other encodings (brotli, zstd,
-  multipart) are not decoded.
+- The guarantee about padding covers what caps leave out. Share-based traits (binary content:
+  control and high-byte shares, entropy) are computed over a whole field, so filler inside the
+  same field can dilute them below their threshold without reaching any cap.
+- Decoded bodies and multipart parts are scanned, but templates and lengths are still computed
+  from the raw bytes. Evidence found in an inflated or base64-decoded body points at the
+  matching region of the compressed or encoded bytes (in proportion), not at exact ones.
+- Not opened: other content codings (`compress`, `xz`…), Zstandard dictionaries, a content
+  coding on a single multipart part, nested multipart. Parts are decoded as they declare,
+  whether or not the emulated server would.
 - Binary protocols are scanned through a strings view. Their framing is not parsed, so the
   caller supplies `operation`.
 - Candidates merge across length buckets only when their family id matches and the
@@ -228,13 +263,14 @@ on recorded traffic with `replay`. Assumed behaviours:
 - The first two or three steps of a list walk can look like a second stage. Breadth
   rescoring at `tick` corrects this once the walk continues.
 - HyperLogLog and Count-Min error bounds apply above 32 sources and after eviction.
-- State merges are not idempotent: `Baseline::merge_delta` relies on the per-contributor
-  sequence number to drop replays; `merge_baseline` of the same snapshot twice double-counts.
+- `MemoryState::merge` and `merge_snapshot` themselves are not idempotent; only `Baseline`
+  drops replays. It recognises the last `max_absorbed` (1024) merged baselines and
+  `max_contributors` (4096) contributors, and a baseline without contributors (made with
+  `from_state`) only while its content is unchanged.
 - No job here writes the shared baseline: the caller decides when to `take_state_delta` and
   where `Baseline` lives (its snapshot is serde/JSON).
 - Every repeat of a candidate emits an `observed` update. Callers that need fewer updates
   must aggregate them.
-- The number of suppressions is not capped (they are analyst-created).
 
 ## Tests
 
@@ -245,12 +281,20 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
+- `tests/padding.rs`: a payload behind other parts, pairs, header lines, query pairs or
+  filler, at sizes on both sides of each cap, never scores lower than alone (fixed cases and
+  a property).
 - `tests/population.rs`: one operator among 10,000 scanner requests ranks first. A sprayed
   probe is queued at first sight and then rescored below the operator.
 - `tests/engine_flow.rs`: grouping, clusters, dedup, states and errors, re-raise, priors
   change the ranking and revert exactly, suppressions, follow-up attach and seed promotion,
   lab request, expiry, snapshot/restore identity, determinism, the flood caps, replay
   found/lost, config round trip.
+- `tests/bodies.rs`: `br` and `zstd` bodies made with the reference `brotli` 1.1.0 and `zstd`
+  1.5.7 tools (`tests/fixtures/bodies/make_bodies.sh`), bombs, a 16 MiB window, damage,
+  multipart parts and transfer encodings, and arbitrary bytes. The multipart bodies are
+  written by the test; none was captured from a client.
+- `tests/state_merge.rs`: repeated and overlapping baseline merges, the suppression limit.
 - `tests/props.rs`: arbitrary bytes as HTTP, HTTP-shaped and other protocols. These tests
   check for no panic, that the breakdown sums to the total, that spans stay in range, that
   analysis is pure, and that engine invariants hold over sequences and snapshot round trips.

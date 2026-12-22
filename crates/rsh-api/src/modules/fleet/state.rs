@@ -435,6 +435,7 @@ pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<Versioned<KillS
         engaged_by: ctx.principal().id.clone(),
         engaged_at: ctx.now(),
         affected: Vec::new(),
+        notification_failure: None,
         released_by: None,
         released_at: None,
         release_approval: None,
@@ -460,19 +461,47 @@ pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<Versioned<KillS
             switch.affected.push(format!("farm_node:{k}"));
         }
     }
+    // Until it is queued, the record says that nobody was told: a server that stops right here
+    // must not leave a switch that looks announced.
+    switch.notification_failure = Some(NOT_TOLD_YET.to_owned());
     let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
     let stored = repo.insert(&switch.id.to_string(), switch.clone()).await?;
-    after_change(ctx, &switch).await;
-    Ok(stored)
+    Ok(after_change(ctx, stored).await)
 }
 
+/// What a kill switch says from being stored until its notification is queued.
+const NOT_TOLD_YET: &str = "the notification was not queued yet";
+
 /// Notifies and republishes after a kill switch changes (best effort: the switch itself is
-/// already recorded; failures are logged).
-async fn after_change(ctx: &Ctx, switch: &KillSwitch) {
-    if let Ok(n) = ctx.port::<dyn KillSwitchNotifier>()
-        && let Err(e) = n.notify(switch).await
-    {
-        tracing::warn!(error = %e, "kill-switch notification failed");
+/// already recorded). A notification that could not be queued is said on the switch, so that
+/// whoever engaged it knows that nobody was told.
+async fn after_change(ctx: &Ctx, stored: Versioned<KillSwitch>) -> Versioned<KillSwitch> {
+    let mut switch = stored.value.clone();
+    // What receivers are sent does not speak of itself.
+    switch.notification_failure = None;
+    switch.notification_failure = match ctx.port::<dyn KillSwitchNotifier>() {
+        Ok(n) => n.notify(&switch).await.err().map(|e| {
+            tracing::error!(error = %e, id = %switch.id, "kill-switch notification not queued");
+            "the notification could not be queued".to_owned()
+        }),
+        Err(_) => Some("no notification channel is configured for kill switches".to_owned()),
+    };
+    let mut stored = stored;
+    if switch.notification_failure != stored.value.notification_failure {
+        let kept = match ctx.port::<dyn Repository<KillSwitch>>() {
+            Ok(repo) => {
+                repo.update(&switch.id.to_string(), stored.revision, switch.clone())
+                    .await
+            }
+            Err(_) => Err(StoreError::NotFound),
+        };
+        match kept {
+            Ok(v) => stored = v,
+            Err(e) => {
+                tracing::error!(error = %e, id = %switch.id, "notification state not recorded");
+                stored.value.notification_failure = switch.notification_failure.clone();
+            }
+        }
     }
     if let Err(e) = publish_kill_switches(ctx).await {
         tracing::error!(error = %e, "kill-switch list not republished");
@@ -480,6 +509,7 @@ async fn after_change(ctx: &Ctx, switch: &KillSwitch) {
     if let Err(e) = publish(ctx).await {
         tracing::warn!(error = %e, "desired state not republished after kill switch");
     }
+    stored
 }
 
 /// Executes `killswitch.release`.
@@ -546,14 +576,19 @@ impl ApprovalExecutor for ReleaseExecutor {
                     .action("fleet.kill_switch.release"),
             )
             .await?;
-            repo.update(&req.object_id, cur.revision, next.clone())
+            next.notification_failure = Some(NOT_TOLD_YET.to_owned());
+            let stored = repo
+                .update(&req.object_id, cur.revision, next.clone())
                 .await
                 .map_err(|e| match e {
                     StoreError::Conflict { .. } => ApiError::new(ErrorCode::ApprovalStale),
                     e => e.into(),
                 })?;
-            after_change(ctx, &next).await;
-            Ok(json!({"released": next.id}))
+            let told = after_change(ctx, stored).await.value;
+            Ok(match told.notification_failure {
+                None => json!({"released": next.id}),
+                Some(why) => json!({"released": next.id, "notification_failure": why}),
+            })
         })
     }
 }

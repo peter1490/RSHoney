@@ -18,14 +18,16 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::AtomicU64;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::state::MemoryState;
+use crate::values::{Stream, ZSet};
+use crate::waiting::Waiting;
 
 /// A stored value.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,6 +71,117 @@ pub struct Entry {
     pub data: Data,
     /// Absolute expiry, Unix milliseconds.
     pub expire_at_ms: Option<u64>,
+}
+
+/// A value of any type the engine keeps: the [`Data`] types, sorted sets and streams. The
+/// last two are kept beside [`Data`], which callers match exhaustively.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Stored {
+    Str(Bytes),
+    Hash(Vec<(Bytes, Bytes)>),
+    List(VecDeque<Bytes>),
+    Set(Vec<Bytes>),
+    ZSet(ZSet),
+    Stream(Stream),
+}
+
+impl Stored {
+    /// `TYPE` name.
+    pub(crate) fn type_name(&self) -> &'static str {
+        match self {
+            Stored::Str(_) => "string",
+            Stored::Hash(_) => "hash",
+            Stored::List(_) => "list",
+            Stored::Set(_) => "set",
+            Stored::ZSet(_) => "zset",
+            Stored::Stream(_) => "stream",
+        }
+    }
+
+    /// What one look at or rewrite of the value costs, in bytes, without walking it: the
+    /// length of a string, a fixed share for each element of a collection.
+    pub(crate) fn weight(&self) -> usize {
+        const ELEMENT: usize = 32;
+        match self {
+            Stored::Str(b) => b.len(),
+            Stored::Hash(kv) => kv.len().saturating_mul(ELEMENT),
+            Stored::List(v) => v.len().saturating_mul(ELEMENT),
+            Stored::Set(v) => v.len().saturating_mul(ELEMENT),
+            Stored::ZSet(z) => z.len().saturating_mul(ELEMENT),
+            Stored::Stream(s) => s.len().saturating_mul(ELEMENT),
+        }
+    }
+
+    /// Approximate size in bytes.
+    pub(crate) fn size(&self) -> usize {
+        match self {
+            Stored::Str(b) => b.len(),
+            Stored::Hash(kv) => kv.iter().map(|(k, v)| k.len() + v.len() + 16).sum(),
+            Stored::List(v) => v.iter().map(|x| x.len() + 8).sum(),
+            Stored::Set(v) => v.iter().map(|x| x.len() + 8).sum(),
+            Stored::ZSet(z) => z.size(),
+            Stored::Stream(s) => s.size(),
+        }
+    }
+
+    fn into_data(self) -> Option<Data> {
+        Some(match self {
+            Stored::Str(b) => Data::Str(b),
+            Stored::Hash(h) => Data::Hash(h),
+            Stored::List(l) => Data::List(l),
+            Stored::Set(m) => Data::Set(m),
+            Stored::ZSet(_) | Stored::Stream(_) => return None,
+        })
+    }
+}
+
+impl From<Data> for Stored {
+    fn from(d: Data) -> Self {
+        match d {
+            Data::Str(b) => Stored::Str(b),
+            Data::Hash(h) => Stored::Hash(h),
+            Data::List(l) => Stored::List(l),
+            Data::Set(m) => Stored::Set(m),
+        }
+    }
+}
+
+/// A key's value of any type and its expiry.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Slot {
+    pub(crate) data: Stored,
+    pub(crate) expire_at_ms: Option<u64>,
+}
+
+impl Slot {
+    fn into_entry(self) -> Option<Entry> {
+        Some(Entry {
+            data: self.data.into_data()?,
+            expire_at_ms: self.expire_at_ms,
+        })
+    }
+}
+
+impl From<Entry> for Slot {
+    fn from(e: Entry) -> Self {
+        Slot {
+            data: e.data.into(),
+            expire_at_ms: e.expire_at_ms,
+        }
+    }
+}
+
+/// What `WATCH` remembers of a key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    version: u64,
+    existed: bool,
+}
+
+#[derive(Debug)]
+struct Watched {
+    refs: u32,
+    version: u64,
 }
 
 /// A seeded value.
@@ -154,13 +267,33 @@ struct SeedEntry {
 
 #[derive(Debug, Default)]
 struct Overlay {
-    entries: HashMap<(u32, Bytes), Option<Entry>>,
+    entries: HashMap<(u32, Bytes), Option<Slot>>,
     flushed: BTreeSet<u32>,
     bytes: usize,
     last_used_ms: u64,
+    /// Keys some connection watches; a change of one moves its version.
+    watched: HashMap<(u32, Bytes), Watched>,
+    /// Last access of a key (`OBJECT IDLETIME`), at most `max_keys` of them.
+    access: HashMap<(u32, Bytes), u64>,
+    /// Strings modified in place since they were written; a subset of `entries`.
+    raw: std::collections::HashSet<(u32, Bytes)>,
+    /// Commands blocked on keys of this view.
+    waiting: Waiting,
+    /// No entry expires before this: a full overlay is not searched for expired entries
+    /// again until one can have expired. `None`: no entry expires.
+    next_expiry_ms: Option<u64>,
 }
 
-fn entry_size(key: &Bytes, e: &Option<Entry>) -> usize {
+impl Overlay {
+    /// Records that an entry now expires at `at`.
+    fn expires(&mut self, at: Option<u64>) {
+        if let Some(at) = at {
+            self.next_expiry_ms = Some(self.next_expiry_ms.map_or(at, |n| n.min(at)));
+        }
+    }
+}
+
+fn entry_size(key: &Bytes, e: &Option<Slot>) -> usize {
     key.len() + 32 + e.as_ref().map_or(0, |e| e.data.size())
 }
 
@@ -253,6 +386,9 @@ pub struct Store {
     /// Server-wide state of the connections that bring no [`crate::state::SharedState`] of
     /// their own.
     state: MemoryState,
+    /// Held while commands waiting on keys are queued, served or taken out again.
+    serving: Mutex<()>,
+    next_waiter: AtomicU64,
     /// `INFO` counters.
     pub counters: Counters,
 }
@@ -332,6 +468,8 @@ impl Store {
             started_ms: unix_ms(now),
             stats: Stats::default(),
             state: MemoryState::new(limits.max_principals, FEED_CAPACITY),
+            serving: Mutex::new(()),
+            next_waiter: AtomicU64::new(0),
             counters: Counters::default(),
         })
     }
@@ -352,6 +490,8 @@ impl Store {
             started_ms: unix_ms(now),
             stats: Stats::default(),
             state: MemoryState::new(limits.max_principals, FEED_CAPACITY),
+            serving: Mutex::new(()),
+            next_waiter: AtomicU64::new(0),
             counters: Counters::default(),
         }
     }
@@ -397,8 +537,45 @@ impl Store {
             limits: self.limits,
             now_ms,
             started_ms: self.started_ms,
+            worked: 0,
         };
         f(&mut v)
+    }
+
+    /// One connection at a time queues and serves blocked commands. Taken before the view,
+    /// never while holding it.
+    pub(crate) fn serving(&self) -> MutexGuard<'_, ()> {
+        self.serving.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn waiter_id(&self) -> u64 {
+        self.next_waiter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// A key that `principal`'s blocked commands wait on was written. No use of the view.
+    pub(crate) fn has_ready(&self, principal: &str) -> bool {
+        self.overlays
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(principal)
+            .is_some_and(|o| o.waiting.has_ready())
+    }
+
+    /// Runs `f` on `principal`'s view if it still has one. No use of the view: when it was last
+    /// used, which decides who makes room for a new principal, stays as it is.
+    pub(crate) fn release(&self, principal: &str, f: impl FnOnce(&mut View<'_>)) {
+        let mut g = self.overlays.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ov) = g.get_mut(principal) {
+            let now_ms = ov.last_used_ms;
+            f(&mut View {
+                seed: &self.seed,
+                ov,
+                limits: self.limits,
+                now_ms,
+                started_ms: self.started_ms,
+                worked: 0,
+            });
+        }
     }
 
     /// Principals with an overlay.
@@ -417,10 +594,28 @@ pub struct View<'a> {
     limits: StoreLimits,
     now_ms: u64,
     started_ms: u64,
+    /// Bytes of values looked at or written through this view (see [`Stored::weight`]).
+    pub(crate) worked: usize,
 }
 
 impl View<'_> {
-    fn seed_entry(&self, db: u32, key: &[u8]) -> Option<Entry> {
+    /// Marks the string at `key` as modified in place (held `raw` by the server). The next
+    /// write of the key ends the mark.
+    pub(crate) fn mark_raw(&mut self, db: u32, key: &[u8]) {
+        let k = (db, Bytes::copy_from_slice(key));
+        if self.ov.entries.contains_key(&k) {
+            self.ov.raw.insert(k);
+        }
+    }
+
+    /// `key` was modified in place since it was last written.
+    pub(crate) fn is_raw(&self, db: u32, key: &[u8]) -> bool {
+        self.ov.raw.contains(&(db, Bytes::copy_from_slice(key)))
+    }
+}
+
+impl View<'_> {
+    fn seed_entry(&self, db: u32, key: &[u8]) -> Option<Slot> {
         if self.ov.flushed.contains(&db) {
             return None;
         }
@@ -429,35 +624,60 @@ impl View<'_> {
             let elapsed = self.now_ms.saturating_sub(self.started_ms);
             self.now_ms.saturating_add(ttl - elapsed % ttl)
         });
-        Some(Entry {
-            data: s.data.clone(),
+        Some(Slot {
+            data: s.data.clone().into(),
             expire_at_ms,
         })
     }
 
-    /// The live entry of `key`.
+    fn live(&self, e: &Slot) -> bool {
+        e.expire_at_ms.is_none_or(|t| t > self.now_ms)
+    }
+
+    /// The live entry of `key`. Sorted sets and streams are kept beside [`Data`] and are not
+    /// returned: `None`, although [`View::keys`] lists them.
     pub fn get(&self, db: u32, key: &[u8]) -> Option<Entry> {
+        self.slot(db, key).and_then(Slot::into_entry)
+    }
+
+    /// The live value of `key`, of any type.
+    pub(crate) fn slot(&self, db: u32, key: &[u8]) -> Option<Slot> {
         match self.ov.entries.get(&(db, Bytes::copy_from_slice(key))) {
-            Some(Some(e)) if e.expire_at_ms.is_none_or(|t| t > self.now_ms) => Some(e.clone()),
+            Some(Some(e)) if self.live(e) => Some(e.clone()),
             Some(_) => None,
             None => self.seed_entry(db, key),
         }
     }
 
-    /// Runs `f` on the live entry of `key` without copying an entry of the overlay.
-    pub fn peek<R>(&self, db: u32, key: &[u8], f: impl FnOnce(Option<&Entry>) -> R) -> R {
+    /// `key` is live.
+    pub(crate) fn exists(&self, db: u32, key: &[u8]) -> bool {
+        self.peek_slot(db, key, |e| e.is_some())
+    }
+
+    /// Runs `f` on the live value of `key` without copying a value of the overlay.
+    pub(crate) fn peek_slot<R>(
+        &self,
+        db: u32,
+        key: &[u8],
+        f: impl FnOnce(Option<&Slot>) -> R,
+    ) -> R {
         match self.ov.entries.get(&(db, Bytes::copy_from_slice(key))) {
-            Some(Some(e)) if e.expire_at_ms.is_none_or(|t| t > self.now_ms) => f(Some(e)),
+            Some(Some(e)) if self.live(e) => f(Some(e)),
             Some(_) => f(None),
             None => f(self.seed_entry(db, key).as_ref()),
         }
     }
 
-    /// Read-modify-write of `key` in place, without copying the value. `f` sees the live
-    /// entry (`None`: no key), may change, create or remove it (`None`), and returns its
-    /// result with the bytes it added and removed, counted as [`Data::size`] counts them.
-    /// `grow` is the most bytes the change may add: the write is refused before `f` runs when
-    /// the overlay could not hold them.
+    /// Runs `f` on the live entry of `key`, as [`View::get`] returns it.
+    pub fn peek<R>(&self, db: u32, key: &[u8], f: impl FnOnce(Option<&Entry>) -> R) -> R {
+        f(self.get(db, key).as_ref())
+    }
+
+    /// Read-modify-write of `key` in place. `f` sees the live entry (`None`: no key), may
+    /// change, create or remove it (`None`), and returns its result with the bytes it added
+    /// and removed, counted as [`Data::size`] counts them. `grow` is the most bytes the
+    /// change may add: the write is refused before `f` runs when the overlay could not hold
+    /// them. A sorted set or stream is seen as no key and is replaced only by a value.
     pub fn update<R>(
         &mut self,
         db: u32,
@@ -465,10 +685,47 @@ impl View<'_> {
         grow: usize,
         f: impl FnOnce(&mut Option<Entry>) -> (R, usize, usize),
     ) -> Result<R, Full> {
+        self.update_slot(db, key, grow, |slot| {
+            let other = slot
+                .as_ref()
+                .is_some_and(|s| matches!(s.data, Stored::ZSet(_) | Stored::Stream(_)));
+            let mut entry = if other {
+                None
+            } else {
+                slot.take().and_then(Slot::into_entry)
+            };
+            let (r, added, removed) = f(&mut entry);
+            if let Some(e) = entry {
+                *slot = Some(e.into());
+            }
+            (r, added, removed)
+        })
+    }
+
+    /// Read-modify-write of a value of any type, without copying it. `f` reports the bytes it
+    /// added and removed; a change that leaves both at zero and keeps the key counts as no
+    /// change.
+    pub(crate) fn update_slot<R>(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        grow: usize,
+        f: impl FnOnce(&mut Option<Slot>) -> (R, usize, usize),
+    ) -> Result<R, Full> {
         let k = (db, Bytes::copy_from_slice(key));
         let now = self.now_ms;
         let max_bytes = self.limits.max_bytes;
         let in_seed = self.in_seed(db, key);
+        if self.ov.entries.len() >= self.limits.max_keys
+            || self
+                .ov
+                .bytes
+                .saturating_add(grow)
+                .saturating_add(entry_size(&k.1, &None))
+                > max_bytes
+        {
+            self.drop_expired();
+        }
         let Some(slot) = self.ov.entries.get_mut(&k) else {
             // First change of the key in this overlay: from a copy of the seed entry.
             let mut cur = self.seed_entry(db, key);
@@ -479,8 +736,8 @@ impl View<'_> {
             {
                 return Err(Full);
             }
-            let (r, _, _) = f(&mut cur);
-            if had || cur.is_some() {
+            let (r, added, removed) = f(&mut cur);
+            if added != 0 || removed != 0 || had != cur.is_some() {
                 self.put(db, k.1, cur)?;
             }
             return Ok(r);
@@ -497,8 +754,14 @@ impl View<'_> {
             return Err(Full);
         }
         // A tombstone costs what a key does (`entry_size`): only the value changes.
+        let had = slot.is_some();
         let (r, added, removed) = f(slot);
+        self.worked = self
+            .worked
+            .saturating_add(slot.as_ref().map_or(0, |e| e.data.weight()));
         let emptied = slot.is_none();
+        let at = slot.as_ref().and_then(|e| e.expire_at_ms);
+        self.ov.expires(at);
         self.ov.bytes = self.ov.bytes.saturating_add(added).saturating_sub(removed);
         // A removed key that the seed does not hold needs no tombstone.
         if emptied
@@ -506,6 +769,9 @@ impl View<'_> {
             && let Some(old) = self.ov.entries.remove(&k)
         {
             self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k.1, &old));
+        }
+        if added != 0 || removed != 0 || had == emptied {
+            self.modified(&k);
         }
         Ok(r)
     }
@@ -519,42 +785,181 @@ impl View<'_> {
                 .is_some_and(|s| s.contains_key(key))
     }
 
+    /// The commands blocked on keys of this view.
+    pub(crate) fn waiting(&mut self) -> &mut Waiting {
+        &mut self.ov.waiting
+    }
+
+    /// Records a change of `k`: watchers, blocked commands, idle time.
+    fn modified(&mut self, k: &(u32, Bytes)) {
+        self.ov.waiting.written(k);
+        if let Some(w) = self.ov.watched.get_mut(k) {
+            w.version = w.version.saturating_add(1);
+        }
+        self.touch(k.0, &k.1);
+    }
+
     /// Writes `key`.
     pub fn set(&mut self, db: u32, key: &[u8], entry: Entry) -> Result<(), Full> {
-        self.put(db, Bytes::copy_from_slice(key), Some(entry))
+        self.set_slot(db, key, entry.into())
+    }
+
+    /// Writes a value of any type.
+    pub(crate) fn set_slot(&mut self, db: u32, key: &[u8], slot: Slot) -> Result<(), Full> {
+        self.put(db, Bytes::copy_from_slice(key), Some(slot))
     }
 
     /// Deletes `key`; true if it existed.
     pub fn del(&mut self, db: u32, key: &[u8]) -> Result<bool, Full> {
-        if self.get(db, key).is_none() {
+        if !self.exists(db, key) {
             return Ok(false);
         }
         let k = Bytes::copy_from_slice(key);
         let in_seed = self.seed_entry(db, key).is_some();
         if in_seed {
             self.put(db, k, None)?;
-        } else if let Some(old) = self.ov.entries.remove(&(db, k.clone())) {
-            self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k, &old));
+        } else {
+            let k = (db, k);
+            if let Some(old) = self.ov.entries.remove(&k) {
+                self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k.1, &old));
+            }
+            self.modified(&k);
+            self.ov.access.remove(&k);
+            self.ov.raw.remove(&k);
         }
         Ok(true)
     }
 
-    fn put(&mut self, db: u32, key: Bytes, e: Option<Entry>) -> Result<(), Full> {
+    fn put(&mut self, db: u32, key: Bytes, e: Option<Slot>) -> Result<(), Full> {
+        self.worked = self
+            .worked
+            .saturating_add(e.as_ref().map_or(0, |e| e.data.weight()));
         let new = entry_size(&key, &e);
-        let old = self
-            .ov
-            .entries
-            .get(&(db, key.clone()))
-            .map_or(0, |o| entry_size(&key, o));
-        let is_new = !self.ov.entries.contains_key(&(db, key.clone()));
-        if (is_new && self.ov.entries.len() >= self.limits.max_keys)
-            || self.ov.bytes.saturating_sub(old).saturating_add(new) > self.limits.max_bytes
-        {
-            return Err(Full);
+        let k = (db, key);
+        self.ov.raw.remove(&k);
+        // The overlay's size with the entry written, when it fits.
+        let fits = |v: &Self| {
+            let old = v.ov.entries.get(&k).map(|o| entry_size(&k.1, o));
+            let bytes = v.ov.bytes.saturating_sub(old.unwrap_or(0));
+            let bytes = bytes.saturating_add(new);
+            let room = old.is_some() || v.ov.entries.len() < v.limits.max_keys;
+            (room && bytes <= v.limits.max_bytes).then_some(bytes)
+        };
+        let bytes = match fits(self) {
+            Some(n) => n,
+            None => {
+                self.drop_expired();
+                fits(self).ok_or(Full)?
+            }
+        };
+        self.ov.bytes = bytes;
+        self.ov.expires(e.as_ref().and_then(|e| e.expire_at_ms));
+        let gone = e.is_none();
+        self.ov.entries.insert(k.clone(), e);
+        self.modified(&k);
+        if gone {
+            self.ov.access.remove(&k);
         }
-        self.ov.bytes = self.ov.bytes.saturating_sub(old).saturating_add(new);
-        self.ov.entries.insert((db, key), e);
         Ok(())
+    }
+
+    /// Forgets expired entries: the client no longer sees them, and they must not keep the
+    /// overlay full. A key the seed holds stays deleted.
+    fn drop_expired(&mut self) {
+        let now = self.now_ms;
+        if self.ov.next_expiry_ms.is_none_or(|t| t > now) {
+            return;
+        }
+        let mut gone: Vec<(u32, Bytes)> = Vec::new();
+        let mut next: Option<u64> = None;
+        for (k, e) in &self.ov.entries {
+            match e.as_ref().and_then(|e| e.expire_at_ms) {
+                Some(at) if at <= now => gone.push(k.clone()),
+                Some(at) => next = Some(next.map_or(at, |n| n.min(at))),
+                None => {}
+            }
+        }
+        self.ov.next_expiry_ms = next;
+        for k in gone {
+            if let Some(old) = self.ov.entries.remove(&k) {
+                self.ov.bytes = self.ov.bytes.saturating_sub(entry_size(&k.1, &old));
+            }
+            self.ov.access.remove(&k);
+            self.ov.raw.remove(&k);
+            if self.in_seed(k.0, &k.1) {
+                self.ov.bytes = self.ov.bytes.saturating_add(entry_size(&k.1, &None));
+                self.ov.entries.insert(k, None);
+            }
+        }
+    }
+
+    /// Marks `key` as just accessed.
+    pub(crate) fn touch(&mut self, db: u32, key: &[u8]) {
+        let k = (db, Bytes::copy_from_slice(key));
+        if let Some(t) = self.ov.access.get_mut(&k) {
+            *t = self.now_ms;
+        } else if self.ov.access.len() < self.limits.max_keys {
+            self.ov.access.insert(k, self.now_ms);
+        }
+    }
+
+    /// Milliseconds since the last access (since the store started for a key never accessed).
+    pub(crate) fn idle_ms(&self, db: u32, key: &[u8]) -> u64 {
+        let at = self
+            .ov
+            .access
+            .get(&(db, Bytes::copy_from_slice(key)))
+            .copied()
+            .unwrap_or(self.started_ms);
+        self.now_ms.saturating_sub(at)
+    }
+
+    /// `key` is the seed's, not written or deleted in this view.
+    pub(crate) fn is_seeded(&self, db: u32, key: &[u8]) -> bool {
+        self.in_seed(db, key)
+            && !self
+                .ov
+                .entries
+                .contains_key(&(db, Bytes::copy_from_slice(key)))
+    }
+
+    /// Starts watching `key`; `None` when `max_keys` keys are watched already.
+    pub(crate) fn watch(&mut self, db: u32, key: &[u8]) -> Option<Mark> {
+        let existed = self.exists(db, key);
+        let k = (db, Bytes::copy_from_slice(key));
+        if !self.ov.watched.contains_key(&k) && self.ov.watched.len() >= self.limits.max_keys {
+            return None;
+        }
+        let w = self.ov.watched.entry(k).or_insert(Watched {
+            refs: 0,
+            version: 0,
+        });
+        w.refs = w.refs.saturating_add(1);
+        Some(Mark {
+            version: w.version,
+            existed,
+        })
+    }
+
+    /// Ends one watch of `key`.
+    pub(crate) fn unwatch(&mut self, db: u32, key: &[u8]) {
+        let k = (db, Bytes::copy_from_slice(key));
+        if let Some(w) = self.ov.watched.get_mut(&k) {
+            w.refs = w.refs.saturating_sub(1);
+            if w.refs == 0 {
+                self.ov.watched.remove(&k);
+            }
+        }
+    }
+
+    /// `key` changed, appeared or expired since `mark`.
+    pub(crate) fn watch_broken(&self, db: u32, key: &[u8], mark: Mark) -> bool {
+        let version = self
+            .ov
+            .watched
+            .get(&(db, Bytes::copy_from_slice(key)))
+            .map(|w| w.version);
+        version != Some(mark.version) || self.exists(db, key) != mark.existed
     }
 
     /// Live keys of `db`, sorted.
@@ -570,10 +975,7 @@ impl View<'_> {
             }
         }
         for ((d, k), e) in &self.ov.entries {
-            if *d == db
-                && e.as_ref()
-                    .is_some_and(|e| e.expire_at_ms.is_none_or(|t| t > self.now_ms))
-            {
+            if *d == db && e.as_ref().is_some_and(|e| self.live(e)) {
                 out.insert(k.clone());
             }
         }
@@ -585,13 +987,26 @@ impl View<'_> {
         let keys = self.keys(db);
         let expires = keys
             .iter()
-            .filter(|k| self.get(db, k).is_some_and(|e| e.expire_at_ms.is_some()))
+            .filter(|k| self.peek_slot(db, k, |e| e.is_some_and(|e| e.expire_at_ms.is_some())))
             .count();
         (keys.len(), expires)
     }
 
     /// Empties `db` for this principal.
     pub fn flush(&mut self, db: u32) {
+        // Watchers of keys that exist see the flush.
+        let present: Vec<(u32, Bytes)> = self
+            .ov
+            .watched
+            .keys()
+            .filter(|(d, k)| *d == db && self.exists(db, k))
+            .cloned()
+            .collect();
+        for k in present {
+            self.modified(&k);
+        }
+        self.ov.access.retain(|(d, _), _| *d != db);
+        self.ov.raw.retain(|(d, _)| *d != db);
         let gone: Vec<(u32, Bytes)> = self
             .ov
             .entries
@@ -607,7 +1022,47 @@ impl View<'_> {
         self.ov.flushed.insert(db);
     }
 
-    /// Every live entry of databases `0..databases`, for persistence content.
+    /// Exchanges the contents of two databases for this principal. `Err`: the overlay cannot
+    /// hold both, and nothing changed.
+    pub(crate) fn swap(&mut self, a: u32, b: u32) -> Result<(), Full> {
+        if a == b {
+            return Ok(());
+        }
+        let take = |v: &Self, db: u32| -> Vec<(Bytes, Slot)> {
+            v.keys(db)
+                .into_iter()
+                .filter_map(|k| v.slot(db, &k).map(|s| (k, s)))
+                .collect()
+        };
+        let (of_a, of_b) = (take(self, a), take(self, b));
+        // Both databases become entries of the overlay.
+        let (mut entries, mut bytes) = (0usize, 0usize);
+        for ((d, k), e) in &self.ov.entries {
+            if *d != a && *d != b {
+                entries = entries.saturating_add(1);
+                bytes = bytes.saturating_add(entry_size(k, e));
+            }
+        }
+        for (k, s) in of_a.iter().chain(&of_b) {
+            entries = entries.saturating_add(1);
+            bytes = bytes.saturating_add(k.len() + 32 + s.data.size());
+        }
+        if entries > self.limits.max_keys || bytes > self.limits.max_bytes {
+            return Err(Full);
+        }
+        self.flush(a);
+        self.flush(b);
+        for (k, s) in of_a {
+            self.put(b, k, Some(s))?;
+        }
+        for (k, s) in of_b {
+            self.put(a, k, Some(s))?;
+        }
+        self.ov.waiting.swapped(a, b);
+        Ok(())
+    }
+
+    /// Every live entry of databases `0..databases` that [`View::get`] returns.
     pub fn dump(&self, databases: u32) -> Vec<(u32, Vec<(Bytes, Entry)>)> {
         (0..databases)
             .filter_map(|db| {
@@ -625,6 +1080,24 @@ impl View<'_> {
             .collect()
     }
 
+    /// Every live value of databases `0..databases`, for persistence content.
+    pub(crate) fn dump_slots(&self, databases: u32) -> Vec<(u32, Vec<(Bytes, Slot)>)> {
+        (0..databases)
+            .filter_map(|db| {
+                let keys = self.keys(db);
+                if keys.is_empty() {
+                    return None;
+                }
+                Some((
+                    db,
+                    keys.into_iter()
+                        .filter_map(|k| self.slot(db, &k).map(|e| (k, e)))
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
     /// Current time of the view.
     pub fn now_ms(&self) -> u64 {
         self.now_ms
@@ -634,9 +1107,25 @@ impl View<'_> {
 /// Glob matching as used by `KEYS`, `SCAN MATCH` and `CONFIG GET`: `*`, `?`, `[…]` (ranges,
 /// `^` negation) and `\` escapes. Patterns longer than 4096 bytes only match themselves.
 pub fn glob_match(pattern: &[u8], s: &[u8], nocase: bool) -> bool {
+    glob_counted(pattern, s, nocase).0
+}
+
+/// Pattern bytes a match may look at, for each byte of the text and besides. A pattern of
+/// stars or of long classes can otherwise ask for the product of both lengths, for every key
+/// of a `KEYS`; past the budget the text does not match.
+const GLOB_STEPS_PER_BYTE: usize = 64;
+const GLOB_STEPS: usize = 8192;
+
+/// [`glob_match`] with the pattern bytes it looked at.
+fn glob_counted(pattern: &[u8], s: &[u8], nocase: bool) -> (bool, usize) {
     if pattern.len() > 4096 {
-        return pattern == s;
+        return (pattern == s, 0);
     }
+    let budget = s
+        .len()
+        .saturating_mul(GLOB_STEPS_PER_BYTE)
+        .saturating_add(GLOB_STEPS);
+    let steps = std::cell::Cell::new(0usize);
     let eq = |a: u8, b: u8| {
         if nocase {
             a.eq_ignore_ascii_case(&b)
@@ -685,6 +1174,7 @@ pub fn glob_match(pattern: &[u8], s: &[u8], nocase: bool) -> bool {
                     }
                     i += 1;
                 }
+                steps.set(steps.get().saturating_add(i - p));
                 (hit != neg, (i + 1).min(pattern.len()))
             }
             Some(&x) => (eq(x, c), p + 1),
@@ -694,6 +1184,10 @@ pub fn glob_match(pattern: &[u8], s: &[u8], nocase: bool) -> bool {
     let (mut p, mut i) = (0usize, 0usize);
     let mut star: Option<(usize, usize)> = None;
     while i < s.len() {
+        steps.set(steps.get().saturating_add(1));
+        if steps.get() > budget {
+            return (false, steps.get());
+        }
         if pattern.get(p) == Some(&b'*') {
             while pattern.get(p) == Some(&b'*') {
                 p += 1;
@@ -714,18 +1208,50 @@ pub fn glob_match(pattern: &[u8], s: &[u8], nocase: bool) -> bool {
             i = si + 1;
             star = Some((sp, si + 1));
         } else {
-            return false;
+            return (false, steps.get());
         }
     }
     while pattern.get(p) == Some(&b'*') {
         p += 1;
     }
-    p >= pattern.len()
+    (p >= pattern.len(), steps.get())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_match_looks_at_a_bounded_part_of_hostile_patterns() {
+        // A long class tried at every position after a star.
+        let mut class = b"*[".to_vec();
+        class.extend(std::iter::repeat_n(b'a', 4000));
+        class.extend_from_slice(b"]b");
+        let text = vec![b'a'; 100_000];
+        let (matched, steps) = glob_counted(&class, &text, false);
+        assert!(!matched);
+        assert!(
+            steps <= 100_000 * GLOB_STEPS_PER_BYTE + GLOB_STEPS + 4096,
+            "{steps}"
+        );
+        // Many stars and a text that never ends the last one.
+        let stars = [b"*a".repeat(1000), b"b".to_vec()].concat();
+        let (matched, steps) = glob_counted(&stars, &text, false);
+        assert!(!matched);
+        assert!(
+            steps <= 100_000 * GLOB_STEPS_PER_BYTE + GLOB_STEPS + 4096,
+            "{steps}"
+        );
+        // What ordinary patterns ask is far inside the budget.
+        for (pattern, text, want) in [
+            (&b"user:*"[..], &b"user:1001"[..], true),
+            (b"*[0-9]*[0-9]", b"session:9f2c:7", true),
+            (b"h[^e]llo", b"hello", false),
+            (b"*a*b*c*", b"xxaxxbxxcxx", true),
+        ] {
+            assert_eq!(glob_match(pattern, text, false), want, "{pattern:?}");
+        }
+    }
 
     fn store() -> Store {
         let yaml = r#"

@@ -1,0 +1,8 @@
+---
+# Renders the proxy's files for deploy/tests/fetch-proxy (no host is changed).
+- name: Render the proxy configuration and firewall table
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ rsh_render_dir }}/{{ item }}"
+    mode: "0644"
+  loop: [tinyproxy.conf, rsh-fetch-proxy.nft]

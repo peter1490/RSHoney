@@ -304,6 +304,18 @@ pub fn derive_persona(world: &World, host: &HostId) -> Result<Persona, WorldErro
             mount: None,
         });
     }
+    for z in world
+        .content
+        .dns_zones
+        .iter()
+        .filter(|z| z.host.as_ref() == Some(host))
+    {
+        content_roots.push(ContentRoot {
+            name: format!("dns-{}", z.name),
+            source: source("dns_zones", z.id.as_str()),
+            mount: None,
+        });
+    }
     for s in world.content.shells.iter().filter(|s| &s.host == host) {
         content_roots.push(ContentRoot {
             name: "shell".into(),

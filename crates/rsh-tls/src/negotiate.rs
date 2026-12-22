@@ -9,7 +9,8 @@ use crate::hello::ClientHelloInfo;
 use crate::identity::{CertifiedKey, IdentityEntry, ServerIdentity};
 use crate::keys::KeyKind;
 use crate::persona::{
-    ExtensionRule, MissingSignatureAlgorithms, Preference, Reaction, TlsPersona, When,
+    ExtensionRule, MissingSignatureAlgorithms, MissingSupportedGroups, Preference, Reaction,
+    TlsPersona, UnofferedCurve, When,
 };
 use crate::suites::{self, Auth, Kx, SuiteInfo};
 use crate::{codes, kx};
@@ -185,6 +186,9 @@ pub(crate) fn common_groups(persona: &TlsPersona, ch: &ClientHelloInfo) -> Vec<u
 /// (RFC 4492 §4); the first implemented persona curve is used.
 pub(crate) fn select_group_12(persona: &TlsPersona, ch: &ClientHelloInfo) -> Option<u16> {
     if !ch.has_extension(ext::SUPPORTED_GROUPS) {
+        if persona.tls12_missing_supported_groups == MissingSupportedGroups::NoEcdhe {
+            return None;
+        }
         return persona.groups.iter().map(|g| g.0).find(|g| kx::is_ec(*g));
     }
     common_groups_with(persona, ch, kx::is_ec).first().copied()
@@ -237,7 +241,9 @@ pub(crate) fn select_sig_12(
                 .copied()
                 .find(|s| ck.key.supports_scheme(*s, version))
                 .map(Sig12::Scheme),
-            MissingSignatureAlgorithms::Refuse => None,
+            MissingSignatureAlgorithms::Refuse | MissingSignatureAlgorithms::RefuseHandshake => {
+                None
+            }
         };
     }
     let theirs: Vec<u16> = ch.signature_algorithms.iter().map(|s| s.0).collect();
@@ -281,6 +287,13 @@ pub(crate) fn select_suite_12<'i>(
         let Some(cert) = entry.key_of(suite.auth == Auth::Rsa) else {
             continue;
         };
+        if persona.tls12_unoffered_ecdsa_curve == UnofferedCurve::Skip
+            && ch.has_extension(ext::SUPPORTED_GROUPS)
+            && let Some(curve) = cert.key.curve()
+            && !ch.supported_groups.iter().any(|g| g.0 == curve)
+        {
+            continue;
+        }
         match suite.kx {
             Kx::Rsa => {
                 return Some(Choice12 {

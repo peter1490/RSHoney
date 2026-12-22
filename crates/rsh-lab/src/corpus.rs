@@ -216,6 +216,8 @@ pub struct ProbeSet {
     /// Corpus format of the set's files (1 or 2).
     pub format: u32,
     pub description: Option<String>,
+    /// The set is held out from the compiler: only the gate replays it (`held_out: true`).
+    pub held_out: bool,
     pub probes: Vec<Probe>,
     pub files: Vec<CorpusFile>,
     /// SHA-256 over the file names and bytes of the set, in load order.
@@ -300,6 +302,7 @@ struct ParsedFile {
     set: String,
     version: u32,
     format: u32,
+    held_out: bool,
     description: Option<String>,
     probes: Vec<Probe>,
 }
@@ -332,7 +335,7 @@ fn parse_file(path: &Path, text: &str, d: &mut Diags<'_>) -> Option<ParsedFile> 
     for (k, _) in map {
         let known = matches!(
             k.as_str(),
-            Some("set" | "version" | "format" | "description" | "defaults" | "probes")
+            Some("set" | "version" | "format" | "description" | "held_out" | "defaults" | "probes")
         );
         if !known {
             d.warn(None, None, format!("unknown top-level key {k:?} (ignored)"));
@@ -390,6 +393,15 @@ fn parse_file(path: &Path, text: &str, d: &mut Diags<'_>) -> Option<ParsedFile> 
         .as_ref()
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let held_out = match str_field(map, "held_out") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            // A set that meant to be held out must never reach the compiler by mistake.
+            d.err(None, None, "`held_out` must be true or false");
+            true
+        }
+    };
     let mut def_transport = TransportKind::Tcp;
     let mut def_service: Option<String> = None;
     if let Some(defs) = str_field(map, "defaults") {
@@ -446,6 +458,7 @@ fn parse_file(path: &Path, text: &str, d: &mut Diags<'_>) -> Option<ParsedFile> 
         version,
         format,
         description,
+        held_out,
         probes,
     })
 }
@@ -1207,6 +1220,7 @@ pub fn load_set_with_diagnostics(path: &Path) -> (Option<ProbeSet>, Vec<Diagnost
     let mut set_name: Option<String> = None;
     let mut version: Option<u32> = None;
     let mut format: Option<u32> = None;
+    let mut held_out: Option<bool> = None;
     let mut description = None;
     let mut probes: Vec<Probe> = Vec::new();
     let mut seen = HashSet::new();
@@ -1292,6 +1306,17 @@ pub fn load_set_with_diagnostics(path: &Path) -> (Option<ProbeSet>, Vec<Diagnost
             }
             Some(_) => {}
         }
+        match held_out {
+            None => held_out = Some(pf.held_out),
+            Some(h) if h != pf.held_out => {
+                d.err(
+                    None,
+                    None,
+                    "`held_out` differs from another file of the set",
+                );
+            }
+            Some(_) => {}
+        }
         if description.is_none() {
             description = pf.description;
         }
@@ -1310,6 +1335,7 @@ pub fn load_set_with_diagnostics(path: &Path) -> (Option<ProbeSet>, Vec<Diagnost
             version: version.unwrap_or(1),
             format: format.unwrap_or(1),
             description,
+            held_out: held_out.unwrap_or(false),
             probes,
             files: cfiles,
             sha256: sha256_hex(&hash_input),

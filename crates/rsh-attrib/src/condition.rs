@@ -11,10 +11,11 @@ use std::fmt;
 use memchr::memmem;
 use regex::bytes::{Regex, RegexBuilder};
 use regex_syntax::hir::literal::{ExtractKind, Extractor};
+use regex_syntax::hir::{Class, Hir, HirKind};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer};
 
-use crate::field::Field;
+use crate::field::{Field, Parsed};
 use crate::limits::Limits;
 use crate::observation::Observation;
 use crate::transform::{Transform, Val, apply_chain, lowercase};
@@ -781,7 +782,9 @@ fn build_regex(src: &str, limits: &Limits) -> Result<Regex, String> {
         .map_err(|e| format!("regex rejected: {}", one_line(&e.to_string())))
 }
 
-/// Prefix literals of a regex: every match starts with one of them.
+/// Literals of which every match of the regex contains one: its prefixes, or, when it has
+/// none or only shorter ones, the best literal required inside it (`.*foo`,
+/// `\d+ union \d+`).
 fn regex_anchors(pattern: &str, view: u32) -> Option<Anchors> {
     let hir = regex_syntax::ParserBuilder::new()
         .utf8(false)
@@ -789,18 +792,154 @@ fn regex_anchors(pattern: &str, view: u32) -> Option<Anchors> {
         .build()
         .parse(pattern)
         .ok()?;
+    let inner = required_literals(&hir)
+        .filter(|set| set.iter().all(|l| l.len() >= MIN_INNER_LITERAL))
+        .map(|set| set.into_iter().map(|l| (view, l)).collect::<Anchors>());
+    let shortest = |a: &Anchors| a.iter().map(|(_, l)| l.len()).min().unwrap_or(0);
+    match (prefix_anchors(&hir, view), inner) {
+        (Some(prefix), Some(inner)) if shortest(&inner) > shortest(&prefix) => Some(inner),
+        (prefix, inner) => prefix.or(inner),
+    }
+}
+
+fn prefix_anchors(hir: &Hir, view: u32) -> Option<Anchors> {
     let mut ex = Extractor::new();
     ex.kind(ExtractKind::Prefix)
         .limit_class(8)
         .limit_repeat(8)
         .limit_literal_len(32)
         .limit_total(MAX_ANCHORS);
-    let seq = ex.extract(&hir);
+    let seq = ex.extract(hir);
     let lits = seq.literals()?;
     if lits.is_empty() || lits.len() > MAX_ANCHORS || lits.iter().any(|l| l.as_bytes().is_empty()) {
         return None;
     }
     Some(lits.iter().map(|l| (view, l.as_bytes().to_vec())).collect())
+}
+
+/// Shortest literal required inside a regex that is worth indexing.
+const MIN_INNER_LITERAL: usize = 2;
+/// Longest literal kept (a longer one selects no better).
+const MAX_INNER_LITERAL: usize = 32;
+
+/// The byte a node matches when it matches exactly one, ASCII case aside: a one-byte class or
+/// a letter in both cases. `(?i)k` and `(?i)s` also match non-ASCII look-alikes, which the
+/// prefilter would miss, so they give nothing.
+fn single_byte(hir: &Hir) -> Option<u8> {
+    let mut chars = Vec::with_capacity(2);
+    match hir.kind() {
+        HirKind::Class(Class::Unicode(class)) => {
+            for range in class.ranges() {
+                if u32::from(range.end()) - u32::from(range.start()) > 1 {
+                    return None;
+                }
+                chars.extend([range.start(), range.end()]);
+                chars.dedup();
+                if chars.len() > 2 {
+                    return None;
+                }
+            }
+        }
+        HirKind::Class(Class::Bytes(class)) => {
+            for range in class.ranges() {
+                if range.end().saturating_sub(range.start()) > 1 {
+                    return None;
+                }
+                chars.extend([char::from(range.start()), char::from(range.end())]);
+                chars.dedup();
+                if chars.len() > 2 {
+                    return None;
+                }
+            }
+        }
+        _ => return None,
+    }
+    let first = *chars.first()?;
+    chars
+        .iter()
+        .all(|c| c.is_ascii() && c.eq_ignore_ascii_case(&first))
+        .then(|| u8::try_from(first.to_ascii_lowercase()).ok())
+        .flatten()
+}
+
+/// The bytes a node matches when it can only match one string (ASCII case aside).
+fn exact(hir: &Hir) -> Option<Vec<u8>> {
+    match hir.kind() {
+        HirKind::Literal(literal) => Some(literal.0.to_vec()),
+        HirKind::Class(_) => single_byte(hir).map(|b| vec![b]),
+        HirKind::Capture(capture) => exact(&capture.sub),
+        HirKind::Concat(parts) => {
+            let mut out = Vec::new();
+            for part in parts {
+                out.extend(exact(part)?);
+                if out.len() > MAX_INNER_LITERAL {
+                    return None;
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn selectivity(set: &[Vec<u8>]) -> (usize, usize) {
+    let shortest = set.iter().map(Vec::len).min().unwrap_or(0);
+    (shortest.min(16), usize::MAX - set.len())
+}
+
+/// Strings of which every match of `hir` contains one (ASCII case aside). `None` when there
+/// is no such small set.
+fn required_literals(hir: &Hir) -> Option<Vec<Vec<u8>>> {
+    match hir.kind() {
+        HirKind::Literal(_) | HirKind::Class(_) => exact(hir).map(|l| vec![l]),
+        HirKind::Capture(capture) => required_literals(&capture.sub),
+        HirKind::Repetition(repetition) if repetition.min > 0 => required_literals(&repetition.sub),
+        HirKind::Alternation(parts) => {
+            let mut out = Vec::new();
+            for part in parts {
+                out.extend(required_literals(part)?);
+                if out.len() > MAX_ANCHORS {
+                    return None;
+                }
+            }
+            (!out.is_empty()).then_some(out)
+        }
+        HirKind::Concat(parts) => {
+            let mut sets: Vec<Vec<Vec<u8>>> = Vec::new();
+            // Bytes that are adjacent in every match.
+            let mut run: Vec<u8> = Vec::new();
+            let end_run = |run: &mut Vec<u8>, sets: &mut Vec<Vec<Vec<u8>>>| {
+                if !run.is_empty() {
+                    run.truncate(MAX_INNER_LITERAL);
+                    sets.push(vec![std::mem::take(run)]);
+                }
+            };
+            for part in parts {
+                if let Some(bytes) = exact(part) {
+                    run.extend(bytes);
+                    continue;
+                }
+                match part.kind() {
+                    // Zero width: what is on both sides stays adjacent.
+                    HirKind::Look(_) | HirKind::Empty => {}
+                    // `x+`: one `x` ends the run before it, one starts the run after it.
+                    HirKind::Repetition(r) if r.min > 0 && exact(&r.sub).is_some() => {
+                        let once = exact(&r.sub).unwrap_or_default();
+                        run.extend_from_slice(&once);
+                        end_run(&mut run, &mut sets);
+                        run = once;
+                    }
+                    _ => {
+                        end_run(&mut run, &mut sets);
+                        sets.extend(required_literals(part));
+                    }
+                }
+            }
+            end_run(&mut run, &mut sets);
+            sets.into_iter().max_by_key(|set| selectivity(set))
+        }
+        _ => None,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -813,15 +952,23 @@ pub(crate) struct EvalCtx<'o, 'c> {
     views: &'c [ViewKey],
     limits: &'c Limits,
     cache: Vec<Option<Vec<Val<'o>>>>,
+    params: Option<Parsed>,
 }
 
 impl<'o, 'c> EvalCtx<'o, 'c> {
-    pub(crate) fn new(obs: &'o Observation, views: &'c [ViewKey], limits: &'c Limits) -> Self {
+    /// `params` are the request parameters when the caller has read them already.
+    pub(crate) fn new(
+        obs: &'o Observation,
+        views: &'c [ViewKey],
+        limits: &'c Limits,
+        params: Option<Parsed>,
+    ) -> Self {
         Self {
             obs,
             views,
             limits,
             cache: (0..views.len()).map(|_| None).collect(),
+            params,
         }
     }
 
@@ -829,7 +976,7 @@ impl<'o, 'c> EvalCtx<'o, 'c> {
         let idx = id as usize;
         let missing = matches!(self.cache.get(idx), Some(None));
         if missing && let Some(key) = self.views.get(idx) {
-            let raw = key.field.extract(self.obs, self.limits);
+            let raw = key.field.extract(self.obs, self.limits, &mut self.params);
             let vals = apply_chain(raw, &key.transforms, self.limits);
             if let Some(slot) = self.cache.get_mut(idx) {
                 *slot = Some(vals);
@@ -963,6 +1110,93 @@ mod tests {
         assert!(e.contains("all[1].any[0]: invalid regex"), "{e}");
     }
 
+    fn literals(pattern: &str) -> Option<Vec<String>> {
+        regex_anchors(pattern, 0).map(|a| {
+            a.into_iter()
+                .map(|(_, l)| String::from_utf8_lossy(&l).into_owned())
+                .collect()
+        })
+    }
+
+    #[test]
+    fn regexes_without_a_literal_prefix_are_indexed_by_what_they_contain() {
+        let owned = |l: &[&str]| Some(l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        assert_eq!(literals(".*cmd\\.exe"), owned(&["cmd.exe"]));
+        assert_eq!(literals("\\d+ union +select"), owned(&[" select"]));
+        assert_eq!(literals("[0-9]+(jndi|ldap):"), owned(&["jndi", "ldap"]));
+        assert_eq!(literals("\\w*(?:/etc/passwd)$"), owned(&["/etc/passwd"]));
+        assert_eq!(literals(".{0,20}ab+cd"), owned(&["bcd"]));
+        // Nothing every match must hold.
+        for none in [
+            ".*",
+            "[a-z]+\\d*",
+            "(abc)?\\d",
+            ".*(foobar|\\d)",
+            "\\d+x\\d+",
+        ] {
+            assert_eq!(literals(none), None, "{none}");
+        }
+        // In any case, but not the letters that have non-ASCII forms.
+        assert_eq!(literals("(?i).*admin"), owned(&["admin"]));
+        assert_eq!(literals("(?i)\\d+pass"), owned(&["pa"]));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(4000))]
+
+        /// Whatever a regex matches contains one of the literals it is indexed by.
+        #[test]
+        fn no_match_is_lost_to_the_index(
+            pattern in pattern_strategy(),
+            haystack in "[abkKsSxy/\u{212a}\u{17f} ]{0,14}",
+        ) {
+            let Ok(re) = build_regex(&pattern, &Limits::default()) else {
+                return Ok(());
+            };
+            if !re.is_match(haystack.as_bytes()) {
+                return Ok(());
+            }
+            if let Some(anchors) = regex_anchors(&pattern, 0) {
+                let hay = haystack.as_bytes().to_ascii_lowercase();
+                let found = anchors.iter().any(|(_, l)| {
+                    memmem::find(&hay, &l.to_ascii_lowercase()).is_some()
+                });
+                proptest::prop_assert!(found, "{pattern:?} matches {haystack:?}: {anchors:?}");
+            }
+        }
+    }
+
+    /// Small regexes over a small alphabet, so that random text often matches them.
+    fn pattern_strategy() -> impl proptest::strategy::Strategy<Value = String> {
+        use proptest::prelude::*;
+        let atom = prop_oneof![
+            "[abksxy/]{1,3}",
+            Just(".".to_owned()),
+            Just("[ab]".to_owned()),
+            Just("[kK]".to_owned()),
+            Just(".*".to_owned()),
+            Just("\\b".to_owned()),
+            Just("^".to_owned()),
+            Just("$".to_owned()),
+        ];
+        let node = atom.prop_recursive(3, 24, 4, |inner| {
+            prop_oneof![
+                proptest::collection::vec(inner.clone(), 1..4).prop_map(|v| v.concat()),
+                proptest::collection::vec(inner.clone(), 1..3)
+                    .prop_map(|v| format!("(?:{})", v.join("|"))),
+                (
+                    inner,
+                    prop_oneof![Just("?"), Just("*"), Just("+"), Just("{2}"), Just("{0,2}")]
+                )
+                    .prop_map(|(p, q)| format!("(?:{p}){q}")),
+            ]
+        });
+        (any::<bool>(), proptest::collection::vec(node, 1..4)).prop_map(|(ci, parts)| {
+            let flag = if ci { "(?i)" } else { "" };
+            format!("{flag}{}", parts.concat())
+        })
+    }
+
     #[test]
     fn case_insensitive_appends_lowercase() {
         let c = parse("{field: http.path, contains: ABC, case_insensitive: true}").unwrap();
@@ -991,7 +1225,8 @@ mod tests {
         // Case-insensitive patterns expand to case variants (or give up), never to nothing.
         assert!(regex_anchors("(?i)ab", 0).is_none_or(|a| a.len() >= 4));
         assert!(regex_anchors("abc.*def", 0).is_some());
-        assert!(regex_anchors(".*abc", 0).is_none());
+        let inner = regex_anchors(".*abc", 0).unwrap();
+        assert_eq!(inner, vec![(0, b"abc".to_vec())]);
         assert!(regex_anchors("a?", 0).is_none());
     }
 }

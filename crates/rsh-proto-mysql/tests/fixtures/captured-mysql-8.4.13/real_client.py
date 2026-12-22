@@ -6,7 +6,8 @@ each run.
 
 usage: real_client.py <reference host:port> <candidate host:port> <out.json>
 
-Hosts are as seen from a container (Docker Desktop: host.docker.internal). Outputs are
+Hosts are as seen from a container (Docker Desktop: host.docker.internal; Linux: 127.0.0.1,
+the client then shares the host's network namespace). Outputs are
 normalised where the server legitimately varies (connection id, uptime, counters) and for
 the port the client was given; the raw
 outputs go to <out.json> (scratch: client output can name the local machine, keep it out of
@@ -49,6 +50,11 @@ ACTIONS = [
     ('erp-sha256-plugin', 'mysql', ERP + ['--default-auth=sha256_password', '-e', 'SELECT 1']),
     ('erp-mysqladmin', 'mysqladmin', ERP + ['version', 'status', 'ping']),
     ('erp-table', 'mysql', ERP + ['-D', 'northwind_erp', '-e', 'SELECT COUNT(*) FROM customers']),
+    # The compressed protocol, with each algorithm.
+    ('erp-zlib', 'mysql', ERP + ['--compression-algorithms=zlib', '-e',
+                                 r'SHOW DATABASES; SHOW GRANTS; \s']),
+    ('erp-zstd', 'mysql', ERP + ['--compression-algorithms=zstd', '-e',
+                                 r'SHOW DATABASES; SHOW GRANTS; \s']),
 ]
 
 MASKS = [
@@ -62,8 +68,10 @@ MASKS = [
 
 
 def run(n, host, port, binary, args):
+    # Linux: a server on this host's loopback needs the host's network namespace.
+    net = ['--network', 'host'] if host.startswith('127.') else []
     cmd = ['docker', 'run', '--rm', '--name', f'rsh-proto-mysql-client-{n}', '--memory', '256m',
-           '--entrypoint', binary, IMAGE, '-h', host, '-P', str(port), '--connect-timeout=10'] + args
+           *net, '--entrypoint', binary, IMAGE, '-h', host, '-P', str(port), '--connect-timeout=10'] + args
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     return {'status': p.returncode, 'stdout': p.stdout, 'stderr': p.stderr}
 

@@ -13,6 +13,7 @@ module (the rest is described in the crate README).
 | `getFleetHealth` | `GET /api/v1/fleet/health` | `data.read` | Burn status per decoy (`burned`, `suspected`, `quiet`, `ok`, `not_exposed`), node status per sensor and farm node (`down`, `stale`, `lagging`, `unknown`, `ok`), worst first, at most 1000 each, totals. |
 | `listCampaignTemplates` | `GET /api/v1/fleet/templates` | `data.read` | Now a `ListSpec` page (was a bare array) over `template_fields`, default sort `name`. |
 | `applyCampaignTemplate` | `POST /api/v1/fleet/templates/{id}/apply` | `decoys.deploy_internal` | Body `ApplyTemplate` (new). 201 `AppliedCampaign` (was `Vec<String>`): campaign id, decoys, approvals to file, publication. |
+| `createCampaignTemplate` `getCampaignTemplate` `replaceCampaignTemplate` `deleteCampaignTemplate` | `/api/v1/fleet/templates[/{id}]` | write `decoys.deploy_internal`, read `data.read` | Checked before stored (profile version registered, products and addresses within bounds). ETag and `If-Match`; audited `fleet.template.*`. Writing needs no approval: applying an internet-facing template still files one `decoy.exposure` request per decoy. |
 
 Changed: `setDecoyLifecycle` also accepts `rotating` → `active` and applies the world gate on
 activation; `replaceDecoy` applies it when a deployed decoy changes persona;
@@ -38,7 +39,7 @@ activation; `replaceDecoy` applies it when a deployed decoy changes persona;
 |---|---|---|
 | `dyn FleetTelemetry` (snapshot per decoy and node) | `MemoryTelemetry` (empty) | metrics pipeline + burn monitor (`rsh-workers`), node reports from `rsh-sensor`/`rsh-farm` |
 | `HealthPolicy` (thresholds) | 24 h silent, 950 ‰ scanners over ≥ 20 sessions, node stale after 10 min | deployment configuration |
-| `dyn Repository<CampaignTemplate>` | `MemoryRepository` (empty) | templates declared with the infrastructure (`deploy/`), loaded at start |
+| `dyn Repository<CampaignTemplate>` | `MemoryRepository` (empty) | the state store |
 
 ## Assumptions
 
@@ -50,7 +51,6 @@ activation; `replaceDecoy` applies it when a deployed decoy changes persona;
 
 ## Gaps
 
-- Templates have no CRUD operations (declared with the infrastructure).
 - Template application writes decoys one by one after full validation: a store failure midway
   leaves a partial campaign (labelled, so it can be found and retired).
 - Kill-switch coverage cannot normally be hit on rotation (engaging a switch pauses the decoy,

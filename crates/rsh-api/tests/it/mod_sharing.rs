@@ -26,7 +26,7 @@ use rsh_api::modules::sharing::ports::{
 use rsh_api::modules::sharing::taxii::TaxiiMount;
 use rsh_api::store::{MemoryRepository, Repository};
 use rsh_base::TestEnv;
-use rsh_publish::taxii::{MemoryStore, TAXII_MEDIA_TYPE, TaxiiConfig, TaxiiWriteConfig};
+use rsh_publish::taxii::{TAXII_MEDIA_TYPE, TaxiiConfig, TaxiiWriteConfig};
 use serde_json::{Value, json};
 
 /// A decoy address (opsec inventory).
@@ -1223,14 +1223,7 @@ async fn taxii_is_the_apis_not_found_until_configured() {
         }],
     }))
     .unwrap();
-    let mount = TaxiiMount::new(
-        config,
-        TaxiiWriteConfig::default(),
-        Vec::new(),
-        Box::new(MemoryStore::new()),
-        1 << 20,
-    )
-    .unwrap();
+    let mount = TaxiiMount::new(config, TaxiiWriteConfig::default(), Vec::new(), 1 << 20).unwrap();
     let h = Harness::build(relaxed(), move |b| {
         b.with_port::<TaxiiMount>(Arc::new(mount))
     })

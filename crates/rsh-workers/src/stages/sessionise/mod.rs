@@ -6,10 +6,10 @@
 //! while it changes, and `closed` with a [`CloseReason`]. Records are keyed
 //! `session:<id>:<opening time ms>:v<version>`, so a re-run produces the same keys.
 //!
-//! **Lane clock.** Time is the events' own (the `@timestamp`, or the ingest time for events
-//! flagged with clock skew), so that processing is deterministic and replays close sessions
-//! where the live run did. The clock of a lane is the latest activity time it has seen; on a
-//! tick it advances to at least `now − tick_lag_secs`, so quiet lanes still close sessions.
+//! **Lane clock.** Bus time: when the messages reached the bus, whatever their events' own
+//! times. The clock of a lane is the oldest stamp still to come
+//! ([`WorkItem::bus_floor_ms`]); a tick advances it to the tick floor less `tick_lag_secs`, so
+//! quiet lanes still close sessions. First and last seen are event times.
 //!
 //! **Closing.** Every connection closed and `connection_grace_secs` passed; no event for
 //! `inactivity_secs`; `max_duration_secs` reached; or evicted when the lane holds
@@ -22,7 +22,7 @@
 
 pub mod summary;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -120,7 +120,8 @@ impl SessioniseConfig {
 /// flagged its clock as implausible.
 pub fn activity_time(item: &WorkItem) -> Option<Timestamp> {
     let ev = item.event.as_ref()?;
-    let skewed = item.annotations.has_flag("clock_future") || item.annotations.has_flag("clock_past");
+    let skewed =
+        item.annotations.has_flag("clock_future") || item.annotations.has_flag("clock_past");
     if skewed {
         Some(ev.event.ingested.unwrap_or(ev.timestamp))
     } else {
@@ -128,8 +129,33 @@ pub fn activity_time(item: &WorkItem) -> Option<Timestamp> {
     }
 }
 
+/// When an item reached the bus: the stamp its message was stored with, or, without a bus
+/// (files, tests), the time the event counts for. Sessions, visits and evidence windows stay
+/// open by this time: a farm or a worker that is behind delivers old event times, which say
+/// nothing about what is still to come. A replay sees the same stamps.
+pub fn arrival_time(item: &WorkItem) -> Option<Timestamp> {
+    item.origin
+        .as_ref()
+        .and_then(|o| o.published)
+        .and_then(Timestamp::from_system_time)
+        .or_else(|| activity_time(item))
+}
+
+/// The least version of a summary that holds a message of this arrival: the time in
+/// microseconds. A store keeps the highest version, so a summary must be newer than any that
+/// holds less, whichever run wrote it: one of a session opened again after it was forgotten,
+/// and one of a replay that emits other records than the run that crashed.
+pub(crate) fn version_base(arrival: Timestamp) -> u64 {
+    arrival
+        .to_system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+}
+
 fn secs_ms(s: u64) -> i64 {
-    i64::try_from(s).unwrap_or(i64::MAX / 1000).saturating_mul(1000)
+    i64::try_from(s)
+        .unwrap_or(i64::MAX / 1000)
+        .saturating_mul(1000)
 }
 
 fn ms_i64(ms: u64) -> i64 {
@@ -146,7 +172,11 @@ pub fn registration() -> StageRegistration {
         let cfg = Arc::new(cfg);
         let metrics = setup.metrics.clone();
         let factory = move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
-            Ok(Box::new(Sessionise::new(cfg.clone(), metrics.clone(), lane)))
+            Ok(Box::new(Sessionise::new(
+                cfg.clone(),
+                metrics.clone(),
+                lane,
+            )))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
     })
@@ -159,6 +189,9 @@ struct Open {
     epoch: i64,
     first_ms: i64,
     last_ms: i64,
+    /// Latest arrival (bus time). Absent in snapshots written before it was kept.
+    #[serde(default)]
+    arrived_ms: i64,
     last_emit_ms: Option<i64>,
     dirty: bool,
 }
@@ -253,36 +286,48 @@ impl Sessionise {
         }
     }
 
-    fn unindex(&mut self, sid: &str, last_ms: i64) {
-        self.by_activity.remove(&(last_ms, sid.to_owned()));
-        self.graceful.remove(&(last_ms, sid.to_owned()));
+    fn unindex(&mut self, sid: &str, arrived_ms: i64) {
+        self.by_activity.remove(&(arrived_ms, sid.to_owned()));
+        self.graceful.remove(&(arrived_ms, sid.to_owned()));
     }
 
     fn index(&mut self, sid: &str) {
         if let Some(o) = self.open.get(sid) {
-            self.by_activity.insert((o.last_ms, sid.to_owned()));
+            self.by_activity.insert((o.arrived_ms, sid.to_owned()));
             if o.all_connections_closed() {
-                self.graceful.insert((o.last_ms, sid.to_owned()));
+                self.graceful.insert((o.arrived_ms, sid.to_owned()));
             }
         }
     }
 
-    /// Closes `sid` with `reason`, returning the closed record.
-    fn close(&mut self, sid: &str, reason: CloseReason) -> Option<Derived> {
-        let o = self.open.remove(sid)?;
-        self.unindex(sid, o.last_ms);
+    /// Closes `sid` with `reason`: the closed record goes into `out`, and so do the changes of
+    /// a closed session it pushes out of the remembered ones that had not been emitted.
+    fn close(&mut self, sid: &str, reason: CloseReason, own: Option<&str>, out: &mut Out) {
+        let Some(o) = self.open.remove(sid) else {
+            return;
+        };
+        self.unindex(sid, o.arrived_ms);
         self.dirty.remove(sid);
         self.metrics.sessions_open.fetch_sub(1, Ordering::Relaxed);
         let mut summary = o.summary;
         summary.closed = true;
         summary.close_reason = Some(reason);
+        // Newer than every update of the same content (those enrichments gave).
+        if let Some(t) = Timestamp::from_unix_millis(o.arrived_ms.saturating_add(1)) {
+            summary.version = summary.version.max(version_base(t));
+        }
         let rec = record(&mut summary, o.epoch, SessionPhase::Closed);
         let cap = self.cfg.recent_closed_per_lane;
         if cap > 0 {
             while self.closed_order.len() >= cap {
                 if let Some(old) = self.closed_order.pop_front() {
-                    self.closed.remove(&old);
                     self.dirty.remove(&old);
+                    if let Some(mut c) = self.closed.remove(&old)
+                        && c.dirty
+                    {
+                        let last = record(&mut c.summary, c.epoch, SessionPhase::Updated);
+                        self.route(own, &old, last, out);
+                    }
                 }
             }
             self.closed_order.push_back(sid.to_owned());
@@ -296,7 +341,7 @@ impl Sessionise {
                 },
             );
         }
-        Some(rec)
+        self.route(own, sid, rec, out);
     }
 
     /// Closes every session the lane clock has expired.
@@ -304,24 +349,24 @@ impl Sessionise {
         let inactivity = secs_ms(self.cfg.inactivity_secs);
         let grace = secs_ms(self.cfg.connection_grace_secs);
         let mut due: Vec<(String, CloseReason)> = Vec::new();
+        let mut graceful: HashSet<&str> = HashSet::new();
         for (t, sid) in &self.graceful {
             if t.saturating_add(grace) > self.clock_ms {
                 break;
             }
             due.push((sid.clone(), CloseReason::ConnectionsClosed));
+            graceful.insert(sid);
         }
         for (t, sid) in &self.by_activity {
             if t.saturating_add(inactivity) > self.clock_ms {
                 break;
             }
-            if !due.iter().any(|(s, _)| s == sid) {
+            if !graceful.contains(sid.as_str()) {
                 due.push((sid.clone(), CloseReason::Inactivity));
             }
         }
         for (sid, reason) in due {
-            if let Some(rec) = self.close(&sid, reason) {
-                self.route(own, &sid, rec, out);
-            }
+            self.close(&sid, reason, own, out);
         }
     }
 
@@ -379,7 +424,9 @@ impl Sessionise {
             return out;
         };
         let at_ms = at.unix_millis();
-        self.clock_ms = self.clock_ms.max(at_ms);
+        let arrived = arrival_time(item).unwrap_or(at);
+        let arrived_ms = arrived.unix_millis();
+        self.clock_ms = self.clock_ms.max(item.bus_floor_ms.unwrap_or(arrived_ms));
         self.expire(Some(&sid), &mut out);
         let lim = self.cfg.limits();
         let mut ann = SessionAnnotation {
@@ -394,6 +441,7 @@ impl Sessionise {
             ann.out_of_order = at < c.summary.last_seen;
             summary::apply(&mut c.summary, ev, &item.annotations, at, lim);
             c.summary.counts.late_events = c.summary.counts.late_events.saturating_add(1);
+            c.summary.version = c.summary.version.max(version_base(arrived));
             c.dirty = true;
             self.dirty.insert(sid.clone());
             self.metrics.late_events.fetch_add(1, Ordering::Relaxed);
@@ -401,7 +449,7 @@ impl Sessionise {
                 out.own.push(rec);
             }
         } else if let Some(mut o) = self.open.remove(&sid) {
-            self.unindex(&sid, o.last_ms);
+            self.unindex(&sid, o.arrived_ms);
             ann.position = o.summary.counts.events;
             if at < o.summary.last_seen {
                 ann.out_of_order = true;
@@ -410,16 +458,16 @@ impl Sessionise {
             summary::apply(&mut o.summary, ev, &item.annotations, at, lim);
             o.last_ms = o.last_ms.max(at_ms);
             o.first_ms = o.first_ms.min(at_ms);
+            o.arrived_ms = o.arrived_ms.max(arrived_ms);
+            o.summary.version = o.summary.version.max(version_base(arrived));
             o.dirty = true;
             let too_long =
-                self.clock_ms.saturating_sub(o.first_ms) >= secs_ms(self.cfg.max_duration_secs);
+                o.last_ms.saturating_sub(o.first_ms) >= secs_ms(self.cfg.max_duration_secs);
             self.open.insert(sid.clone(), o);
             self.index(&sid);
             self.dirty.insert(sid.clone());
             if too_long {
-                if let Some(rec) = self.close(&sid, CloseReason::MaxDuration) {
-                    out.own.push(rec);
-                }
+                self.close(&sid, CloseReason::MaxDuration, Some(&sid), &mut out);
             } else if let Some(rec) = self.maybe_update(&sid, self.clock_ms) {
                 out.own.push(rec);
             }
@@ -429,21 +477,22 @@ impl Sessionise {
                 let Some((_, victim)) = self.by_activity.iter().next().cloned() else {
                     break;
                 };
-                if let Some(rec) = self.close(&victim, CloseReason::Capacity) {
-                    self.route(Some(&sid), &victim, rec, &mut out);
-                }
+                self.close(&victim, CloseReason::Capacity, Some(&sid), &mut out);
             }
             let mut s = summary::new_summary(&sid, at);
+            s.version = version_base(arrived);
             summary::apply(&mut s, ev, &item.annotations, at, lim);
             let mut o = Open {
                 summary: s,
                 epoch: at_ms,
                 first_ms: at_ms,
                 last_ms: at_ms,
+                arrived_ms,
                 last_emit_ms: Some(self.clock_ms),
                 dirty: false,
             };
-            out.own.push(record(&mut o.summary, o.epoch, SessionPhase::Opened));
+            out.own
+                .push(record(&mut o.summary, o.epoch, SessionPhase::Opened));
             ann.opened = true;
             self.open.insert(sid.clone(), o);
             self.index(&sid);
@@ -524,9 +573,10 @@ impl Stage for Sessionise {
 
     async fn on_tick(&mut self, cx: &mut StageContext<'_>) -> Result<(), StageError> {
         let now = cx.now().unix_millis();
-        self.clock_ms = self
-            .clock_ms
-            .max(now.saturating_sub(secs_ms(self.cfg.tick_lag_secs)));
+        self.clock_ms = self.clock_ms.max(
+            cx.tick_floor_ms()
+                .saturating_sub(secs_ms(self.cfg.tick_lag_secs)),
+        );
         let mut out = Out::default();
         self.expire(None, &mut out);
         let flush_clock = self.clock_ms.max(now);
@@ -544,8 +594,11 @@ impl Stage for Sessionise {
         if self.open.is_empty() && self.closed.is_empty() && self.clock_ms == i64::MIN {
             return Ok(None);
         }
-        let mut open: Vec<(String, Open)> =
-            self.open.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut open: Vec<(String, Open)> = self
+            .open
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         open.sort_by(|a, b| a.0.cmp(&b.0));
         let closed: Vec<(String, Closed)> = self
             .closed_order
@@ -572,7 +625,10 @@ impl Stage for Sessionise {
         self.closed_order.clear();
         self.dirty.clear();
         self.clock_ms = snap.clock_ms;
-        for (sid, o) in snap.open {
+        for (sid, mut o) in snap.open {
+            if o.arrived_ms == 0 {
+                o.arrived_ms = o.last_ms;
+            }
             let dirty = o.dirty;
             self.open.insert(sid.clone(), o);
             self.index(&sid);

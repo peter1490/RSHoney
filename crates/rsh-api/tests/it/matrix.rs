@@ -137,6 +137,8 @@ fn expected(access: Access, role: Role) -> Expect {
     match access {
         Access::Public | Access::Authenticated => Expect::Allowed,
         Access::Node => Expect::Forbidden,
+        // A person's token is not a feed key, whatever their roles (checked separately).
+        Access::FeedKey => Expect::Forbidden,
         Access::Permission(_) | Access::AnyOf(_) => {
             let modes: Vec<Mode> = access
                 .permissions()
@@ -170,6 +172,16 @@ async fn every_route_answers_every_role_as_the_matrix_says() {
             continue;
         }
         let path = concrete(op.path);
+        if op.access == Access::FeedKey {
+            // The route knows feed keys only: an identity-provider token of any role is no
+            // credential there at all.
+            for role in ROLES {
+                let a = call(&h, &op.method, &path, &tokens[&role], op.stream).await;
+                assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{} as {role}", op.id);
+                contract.check(op.id, &a.resp);
+            }
+            continue;
+        }
         for role in ROLES {
             let a = call(&h, &op.method, &path, &tokens[&role], op.stream).await;
             calls += 1;
@@ -254,6 +266,10 @@ async fn anonymous_and_node_callers() {
         assert_eq!(anon.status, StatusCode::UNAUTHORIZED, "{}", op.id);
         assert_eq!(anon.code(), "unauthenticated");
         let a = call(&h, &op.method, &path, &node, op.stream).await;
+        if op.access == Access::FeedKey {
+            assert_eq!(a.status, StatusCode::UNAUTHORIZED, "{} as node", op.id);
+            continue;
+        }
         if op.access == Access::Node {
             assert!(
                 a.status != StatusCode::FORBIDDEN && a.status != StatusCode::UNAUTHORIZED,

@@ -32,14 +32,35 @@ pub trait SmbHandler: Send + Sync + 'static {
     fn token_exchange(&self) -> &dyn TokenExchangeFactory;          // SESSION_SETUP tokens
     fn filesystem(&self, share: &str, session: &SessionPrincipal)
         -> Option<Arc<dyn SmbFilesystem>>;                          // None => bad_network_name
-    // Optional: account_exists(username, domain) (default: unknown), and
+    // Optional: account_exists(username, domain) (default: unknown),
     fn caching_scope(&self, conn: &ConnInfo) -> Option<Arc<CachingScope>>;   // default None
+    // the services and registry behind svcctl and winreg (default: a MemHost per connection),
+    fn host(&self, conn: &ConnInfo) -> Option<Arc<dyn SmbHost>>;
+    // and the start of a service: Some(status) answers it, None leaves it to the persona.
+    fn start_service<'a>(&'a self, conn: &'a ConnInfo, start: &'a ServiceStart)
+        -> BoxFuture<'a, Option<u32>>;
 }
 
 pub struct CachingScope;                       // new(), connections(); see below
 
+pub trait SmbHost: Send + Sync + Debug {       // never runs or touches anything
+    fn services(&self) -> Vec<Service>;
+    fn service(&self, name: &str) -> Option<Service>;
+    fn put_service(&self, service: Service) -> Result<(), HostFull>;
+    fn remove_service(&self, name: &str) -> bool;
+    fn key(&self, path: &str) -> Option<KeyInfo>;                   // "HKLM\\SOFTWARE\\..."
+    fn create_key(&self, path: &str, class: &str) -> Result<bool, HostFull>;   // true: existed
+    fn delete_key(&self, path: &str) -> bool;
+    fn set_value(&self, path: &str, value: RegValue) -> Result<(), HostFull>;
+    fn delete_value(&self, path: &str, name: &str) -> bool;
+    fn record_upload(&self, upload: Upload);                        // files clients wrote
+    fn uploads(&self) -> Vec<Upload>;
+}
+MemHost::new(persona.rpc.services.as_ref(), persona.rpc.registry.as_ref(), persona.rpc.host_limits)
+
 // Ready-made handler: one auth factory, one filesystem per share, events to a closure.
 BasicHandler::new(auth).with_share("Public", fs).with_sink(Arc::new(|conn, ev| { .. }));
+// .with_host(Arc::new(MemHost::new(..))): what one client creates stays for the next
 
 pub trait SmbFilesystem: Send + Sync + 'static {   // all methods return BoxFuture
     fn stat(&self, path: &SmbPath) -> Result<FileMeta, FsError>;
@@ -102,6 +123,10 @@ disposition, action, status), `FileRead` (offset, requested, returned), `FileWri
 accepted, status, first `max_event_bytes` of data), `FileModify` (delete, rename, truncate,
 set-info), `FileClose` (bytes read and written), `DirectoryList` (pattern, info class, entries),
 `QueryInfo`, `PipeOpen`, `RpcBind`, `RpcCall` (interface, opnum, operation, detail, WERROR),
+`ServiceConfig` (create or change: name, display name, type, start type, account, the whole
+command line, uploaded files it names, status), `ServiceControl` (start, stop, control, delete),
+`ServiceCredential` (the password given with a service, a `CapturedCredential`), `RegistryChange`
+(create or delete key, set or delete value, with the data), `RegistrySave` (key and target path),
 `Ioctl`, `Anomaly` (kind, command, detail, bounded raw bytes). `SmbSummary` closes the connection
 with dialect, client GUID, sessions, shares, counters and an `EndReason`.
 
@@ -199,6 +224,27 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   Membership, LsarGetUserName, LsarLookupNames3 and the netlogon-only refusal are each off
   unless `rpc.directory` has them (`membership`, `get_user_name`, `lookup_names3`,
   `netlogon_lookups`).
+* `svcctl` (MS-SCMR) from `rpc.services` and `winreg` (MS-RRP) from `rpc.registry`, over an
+  `SmbHost`. **Simulated only: nothing is started, run, saved to disk or connected to.**
+  `svcctl`: open manager and service, close, create, start, control, delete, query status (also
+  `Ex`), query and change configuration (also `QueryServiceConfig2` levels 1 and 2), enumerate
+  services and dependents, display and key names (locking the database is not served). `winreg`: the predefined
+  keys, open, create, close, flush, query information and values, enumerate keys and values, set
+  and delete values, delete keys, save a key, get the version. Every other opnum is faulted
+  (`rpc.fault_op_range` above `max_opnum`, else `fault_unimplemented`; `faults` overrides).
+  - Rights: a principal listed in `rpc.administrators` (compared without case with the
+    principal the auth policy accepted) gets the `administrator` masks, another authenticated
+    session `user`, the rest `anonymous`; a call asks for the right MS-SCMR or MS-RRP requires
+    on its handle, and an open that asks beyond the mask is refused.
+  - Passwords of `RCreateServiceW` and `RChangeServiceConfigW` are decrypted with the session's
+    application key (MS-LSAD 5.1.2); what does not decrypt is recorded as it came.
+  - A command line is linked to the files clients wrote (`uploaded`): by the share's
+    `path` (`C:\Windows\x.exe`), a UNC path, or through `path_variables` (`%systemroot%`).
+  - A start is offered to `SmbHandler::start_service` first; else the service's `start_status`,
+    else `start.foreign_status` for a service a client created or changed, else success. A
+    handler that takes longer than `start.handler_wait_ms` answers `codes.request_timeout`.
+  - What clients add is bounded by `rpc.host_limits` (services, keys, values, bytes, uploads),
+    handles per pipe by `max_handles`, buffers a client asks for at 256 KiB.
 * SMB1 names and set-information: `CREATE_DIRECTORY`, `DELETE_DIRECTORY`, `DELETE` (with a
   pattern in the last component), `RENAME`, `CHECK_DIRECTORY`, `QUERY_INFORMATION`, `FLUSH`,
   `TRANSACTION2` `SET_PATH_INFORMATION` (basic, allocation, end of file) and
@@ -239,8 +285,12 @@ the first release default to the earlier behaviour (an absent section turns a fe
 | `tree` | tree id scheme, strict server-name checking, accepted server names |
 | `shares` | name, kind, srvsvc type, remark, listed, share flags and capabilities, maximal access for anonymous/guest/authenticated (null refuses), writable, volume (label, serial, file system, sizes, sector info, object id), security descriptor, SHI1005 flags |
 | `files` | file id schemes, dot entries, oplock level (fixed, when `oplocks` is absent), `oplocks` (`max_level`, `file_lease_states`, `directory_lease_states`, `send_breaks`, `ack_timeout_ms`), `durable` (`v1`, `v2`, default and max timeout, `reconnect_status`), which create contexts are answered, default stream name, alignment, mode, named-pipe open attributes |
-| `pipes` | pipe names, service (srvsvc, wkssvc, generic, transcript, lsarpc, samr) and RPC interfaces accepted at bind |
+| `pipes` | pipe names, service (srvsvc, wkssvc, generic, transcript, lsarpc, samr, svcctl, winreg) and RPC interfaces accepted at bind |
 | `rpc` | fragment sizes, association group, secondary address, bind rejection reasons, fault codes, referent ids, WERROR codes, admin levels, `empty_read_wait_ms`, `directory` (account, primary, DNS and builtin domains with SIDs, accounts with RIDs, kinds, names, times and flags, well-known SIDs, domain password and lockout policy, anonymous and guest access, unmapped-name style, SAMR revision, highest opnums, page size, lookup and handle limits, bad-handle fault, statuses, `membership` (group attributes; the members themselves are each account's `members` RIDs or `member_sids`), `get_user_name`, `lookup_names3`, `netlogon_lookups` (a status or a fault)) |
+| `rpc.administrators` | principals with administrator rights in `svcctl` and `winreg` |
+| `rpc.services` | highest opnum and faulted ones, handle attributes, bad-handle fault, handles per pipe, `codes` (`stop_inactive: 0` answers success), `manager_access` and `service_access` per role, database names, default account, whether `pcbBytesNeeded` echoes the buffer size, whether enumeration ignores its filters, `path_variables`, `start` (foreign status, running controls, handler wait), `services` (name, display name, types, start type, error control, command line, account, state, exit code, controls, pid, group, dependencies, description, start status) |
+| `rpc.registry` | highest opnum and faulted ones, handles, bad-handle fault, version, how name lengths count (`max_subkey_length`, `max_value_name_length`), security descriptor length, `codes`, predefined keys that open, `access` per role, `save_status`, `sorted_subkeys`, `keys` (path, class, values, `user_access`) |
+| `rpc.host_limits` | bounds of what clients add (optional, has defaults) |
 | `ioctl` | validate-negotiate policy for 3.0.x and 3.1.1 (respond, status, disconnect), per-FSCTL statuses, default status |
 | `credits` | grant on negotiate, min and max grant, max outstanding |
 | `status` | NT status for every failure condition the engine can hit. Optional: `lease_not_breaking`, `pending_read_closed`, and those that also switch a check on: `sharing_violation`, `invalid_lock_range`, `empty_search_pattern`, `open_by_file_id` |
@@ -270,6 +320,47 @@ double (`tests/common/ntlm.rs`), not `rsh-proto-ntlm`.
   verified. That `smbcacls` cannot complete a split `NT_TRANSACT` against Samba's own `smbd`
   either (it reports `NT_STATUS_INTERNAL_ERROR`), so no real client has taken the answer to
   one, and more than one secondary request is covered by `tests/conformance.rs` only.
+
+### `svcctl` and `winreg`
+
+`tests/docker_admin.rs` runs the clients in `rsh-proto-smb-admin:1` with `--network none`, the
+decoy (`examples/admin_decoy.rs`, NTLM from `rsh-proto-ntlm`) inside the same container.
+
+* **Against `smbd`**: Samba's `net rpc service` (list, status, stop, start, pause, resume) and
+  `net rpc registry` (enumerate, getvalue, createkey, setvalue, deletevalue, deletekey, save),
+  as administrator and ordinary user, print the same lines from the captured persona as from
+  `smbd` 4.22.11 (`tests/docker/admin/net_rpc.sh`). The overlay the comparison adds names the
+  administrator and serves `lsarpc` natively (`net` asks it for the domain first; the captured
+  persona's transcript does not hold that request).
+* **Impacket 0.12.0 against the illustrative Windows persona** (how far each gets):
+  - `services.py`: list, status, config, create, start (answered 1053), change with a password
+    (captured in clear), stop, delete all complete; an ordinary user is refused at
+    `ROpenSCManagerW` (recorded);
+  - `reg.py`: query, query `-s`, add, delete, save complete (it reports the file as saved);
+  - `smbexec.py`: creates and starts its service (the whole command line recorded), then fails
+    to read its output file, since nothing ran;
+  - `psexec.py`: finds `ADMIN$`, uploads its binary (stored by the filesystem), creates the
+    service naming it (`uploaded` in the event), starts it, fails to open its pipe, then stops,
+    deletes and removes;
+  - `secretsdump.py`: starts `RemoteRegistry`, reads the boot key from the `Lsa` class names,
+    saves `SAM` and `SECURITY` (target paths recorded), fails to download them, stops the
+    service again. No hash is given out.
+
+The Samba values are captured (`tests/fixtures/captured-samba-4.22.11/PROVENANCE.md`); the
+Windows behaviour is from MS-SCMR and MS-RRP and **unverified**. Captures needed from a
+reference Windows before a Windows persona ships (with Impacket's scripts and `net rpc`):
+
+* the manager's and each service's granted rights for administrator, user and anonymous, and
+  the call at which each is refused;
+* the status of a start of a program that is not a service, and how long it takes (the engine
+  answers at once: Windows waits before 1053);
+* create, change and delete: statuses and their order, `STOP` of a stopped service, the
+  start of a running or disabled one;
+* enumeration into a buffer too small for all (Windows returns what fits and a resume handle;
+  the engine returns all or nothing, as Samba does);
+* the rights of the predefined keys, the name lengths of `BaseRegQueryInfoKey`, the status and
+  effect of `BaseRegSaveKey`, the security descriptor length, `BaseRegGetKeySecurity`;
+* the default service table and registry content of the product being imitated.
 
 Behaviour that `smbtorture` (written against Windows) expects and this engine does not have:
 
@@ -393,9 +484,12 @@ replaced by captures before a persona is deployed:
   named entry or from the last one).
 * `guest_fallback` applies to every rejected non-anonymous credential.
 * Idle, lifetime and pending-read timeouts use the tokio clock, not `Env`.
-* RPC: no native `svcctl` or `winreg`: unless the persona or the handler serves these pipes,
-  opening them answers `OBJECT_NAME_NOT_FOUND`, which stops Impacket's `psexec`, `smbexec`,
-  `reg` and `secretsdump` at their first step and tells the decoy from any Windows server.
+* `svcctl` and `winreg`: no `BaseRegGetKeySecurity` / `SetKeySecurity`, load, restore or
+  notify calls; `DeleteService` removes at once (Windows removes when the last handle closes);
+  `QueryServiceConfig2` levels above 2 are refused; a saved hive is never
+  written, so a client that reads it back finds no file; the pipes of the programs those tools
+  upload do not exist; nothing is kept across connections unless the handler returns a shared
+  `SmbHost`.
 * RPC: only NDR32 (NDR64 is refused at bind; negotiating it needs NDR64 marshalling of every
   native service, not done). Native `lsarpc` / `samr` cover the operations
   listed above and fault every other opnum with `fault_unimplemented` (among them
@@ -433,7 +527,12 @@ docker build -t rsh-proto-smb-torture:1 tests/docker/torture
 * `src/rpc/directory.rs` unit tests: the optional operations fault unless the persona has
   them, `LsarGetUserName` per session kind, and a property test calling every opnum with each
   kind of context handle and arbitrary stubs.
-* `tests/docker_smbclient.rs`, `tests/docker_torture.rs`: the real-client tests above. They
-  skip with a message when Docker or the image is missing. Containers are named
+* `src/rpc/admin_tests.rs`: arbitrary bytes on every `svcctl` and `winreg` opnum with each kind
+  of handle and principal. `src/host.rs` unit tests: upload linking, overlay bounds.
+* `tests/admin_pipes.rs`: over SMB2, rights by principal, and a start answered by the handler,
+  the persona or the time limit.
+* `tests/docker_smbclient.rs`, `tests/docker_torture.rs`, `tests/docker_admin.rs` (needs
+  `docker build -t rsh-proto-smb-admin:1 tests/docker/admin` and `cargo build --examples`): the
+  real-client tests above. They skip with a message when Docker or the image is missing. Containers are named
   `rsh-proto-smb-e2e-*` (128 MB) and `rsh-proto-smb-torture-*` (512 MB) and run with `--rm`.
   `smbtorture` suites also hold benchmarks: only single functional tests are run.

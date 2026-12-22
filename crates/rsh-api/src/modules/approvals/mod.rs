@@ -135,7 +135,8 @@ pub fn register(r: &mut Registrar) {
             }))
             .ok::<ApprovalView>(201, "The pending request.")
             .etag()
-            .errors(&[ErrorCode::HumanRequired, ErrorCode::NotFound, ErrorCode::PolicyViolation]),
+            .errors(&[ErrorCode::HumanRequired, ErrorCode::NotFound, ErrorCode::PolicyViolation])
+        .error(crate::error::ErrorCode::NotConfigured),
         create,
     );
     r.add(
@@ -199,7 +200,8 @@ pub fn register(r: &mut Registrar) {
                 ErrorCode::ApprovalAlreadyExecuted,
                 ErrorCode::ApprovalStale,
                 ErrorCode::PolicyViolation,
-            ]),
+            ])
+        .error(crate::error::ErrorCode::NotConfigured),
         execute,
     );
 }

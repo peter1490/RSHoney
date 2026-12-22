@@ -1,0 +1,714 @@
+//! Protected values, however they are written (docs/07 §5.4).
+//!
+//! What an attacker sent, or what an analyst pasted, holds a decoy's address defanged,
+//! percent-encoded, as a reverse DNS name or as one integer. An opsec filter reads a text
+//! through [`Reading::all`] (the text, then the text with its escaping undone), finds what
+//! must not leave in each reading, maps every finding back with [`Reading::origin`] and
+//! replaces those bytes of the original with [`redact`]. A text with nothing to replace
+//! comes back byte for byte.
+//!
+//! The unusual forms of an address ([`address_spans`]) count only when they are a protected
+//! address: a number is not redacted for looking like one. Some of them ([`Form::Loose`]) are
+//! also how versions, sizes and hashes are written, so a wide protected network does not count
+//! for those.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Range;
+
+/// Most times escaping is undone: what is escaped more deeply than this is not read.
+pub const MAX_DECODE_PASSES: usize = 3;
+
+/// Longest word looked at as one number.
+const MAX_NUMBER: usize = 128;
+/// Most places in one run of an IPv6 candidate an address is looked for.
+const MAX_STARTS: usize = 16;
+
+/// A text as it is read: the original, or the original with escaping undone, which remembers
+/// where every byte came from.
+#[derive(Clone, Debug)]
+pub struct Reading {
+    text: String,
+    /// For each byte, the bytes of the original it was read from; `None` for the original.
+    from: Option<Vec<(usize, usize)>>,
+}
+
+impl Reading {
+    /// `original`, then each further level of undone escaping that changes it, at most
+    /// [`MAX_DECODE_PASSES`] of them.
+    ///
+    /// Escaping is: `%XX`, `%uXXXX`, `\xXX`, `\uXXXX`, numeric character references and a few
+    /// named ones; a backslash before punctuation or a control letter; a dot, colon, `://` or
+    /// the word `dot` in `[]`, `()` or `{}`, with the blanks around it (defanging); full-width
+    /// characters and the ideographic full stops; characters of no width; and the NUL after
+    /// each character of UTF-16LE text. An escaped character that is not printable ASCII reads
+    /// as a blank: it ends whatever stands before it.
+    pub fn all(original: &str) -> Vec<Reading> {
+        let mut out = vec![Reading {
+            text: original.to_owned(),
+            from: None,
+        }];
+        for _ in 0..MAX_DECODE_PASSES {
+            let Some(next) = out.last().and_then(Reading::decode) else {
+                break;
+            };
+            out.push(next);
+        }
+        out
+    }
+
+    /// The text of this reading.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The bytes of the original that `range` of this reading was read from.
+    pub fn origin(&self, range: Range<usize>) -> Option<Range<usize>> {
+        if range.start >= range.end || range.end > self.text.len() {
+            return None;
+        }
+        match &self.from {
+            None => Some(range),
+            Some(from) => {
+                let start = from.get(range.start)?.0;
+                let end = from.get(range.end.checked_sub(1)?)?.1;
+                Some(start..end)
+            }
+        }
+    }
+
+    fn source(&self, i: usize) -> (usize, usize) {
+        match &self.from {
+            None => (i, i.saturating_add(1)),
+            Some(from) => from.get(i).copied().unwrap_or((i, i)),
+        }
+    }
+
+    /// One level of escaping undone, or `None` when nothing is escaped.
+    fn decode(&self) -> Option<Reading> {
+        let bytes = self.text.as_bytes();
+        let mut text = Vec::with_capacity(bytes.len());
+        let mut from = Vec::with_capacity(bytes.len());
+        let mut changed = false;
+        let mut i = 0usize;
+        while let Some(&b) = bytes.get(i) {
+            match escape(bytes.get(i..).unwrap_or_default()) {
+                Some((with, used)) => {
+                    let start = self.source(i).0;
+                    let end = self.source(i.saturating_add(used).saturating_sub(1)).1;
+                    for &c in with.iter() {
+                        text.push(c);
+                        from.push((start, end));
+                    }
+                    changed = true;
+                    i = i.saturating_add(used.max(1));
+                }
+                None => {
+                    text.push(b);
+                    from.push(self.source(i));
+                    i = i.saturating_add(1);
+                }
+            }
+        }
+        if !changed {
+            return None;
+        }
+        // Escapes are whole characters and stand for ASCII, so the result is still text.
+        String::from_utf8(text).ok().map(|text| Reading {
+            text,
+            from: Some(from),
+        })
+    }
+}
+
+const DOT: &[u8] = b".";
+const BLANK: &[u8] = b" ";
+const NOTHING: &[u8] = b"";
+
+/// Longest character reference read (`&#x10FFFF;`).
+const MAX_REFERENCE: usize = 10;
+
+fn hex(digits: &[u8]) -> Option<u32> {
+    let digits = std::str::from_utf8(digits).ok()?;
+    let all = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit());
+    all.then(|| u32::from_str_radix(digits, 16).ok()).flatten()
+}
+
+/// The code point of the escape `s` starts with, and how many bytes the escape takes.
+fn code(s: &[u8]) -> Option<(u32, usize)> {
+    match (*s.first()?, *s.get(1)?) {
+        (b'%', b'u' | b'U') | (b'\\', b'u') => Some((hex(s.get(2..6)?)?, 6)),
+        (b'%', _) => Some((hex(s.get(1..3)?)?, 3)),
+        (b'\\', b'x') => Some((hex(s.get(2..4)?)?, 4)),
+        (b'&', _) => {
+            let end = s.iter().take(MAX_REFERENCE).position(|b| *b == b';')?;
+            let value = match s.get(1..end)? {
+                [b'#', b'x' | b'X', digits @ ..] => hex(digits)?,
+                [b'#', digits @ ..] if digits.iter().all(u8::is_ascii_digit) => {
+                    std::str::from_utf8(digits).ok()?.parse().ok()?
+                }
+                b"period" => 0x2e,
+                b"colon" => 0x3a,
+                b"sol" => 0x2f,
+                b"amp" => 0x26,
+                b"hyphen" | b"dash" => 0x2d,
+                b"lowbar" => 0x5f,
+                b"nbsp" => 0xa0,
+                b"quot" => 0x22,
+                _ => return None,
+            };
+            Some((value, end.saturating_add(1)))
+        }
+        _ => None,
+    }
+}
+
+/// What the character `c` stands for when it is not itself: a character of no width is not
+/// there, a full-width one is the ASCII one, and name resolution takes the ideographic full
+/// stops for dots.
+fn folded(c: u32) -> Option<Cow<'static, [u8]>> {
+    match c {
+        0xad | 0x200b..=0x200d | 0x2060 | 0xfeff => Some(Cow::Borrowed(NOTHING)),
+        0x3002 | 0xff61 => Some(Cow::Borrowed(DOT)),
+        0xff01..=0xff5e => u8::try_from(c.checked_sub(0xfee0)?)
+            .ok()
+            .map(|b| Cow::Owned(vec![b])),
+        _ => None,
+    }
+}
+
+/// How many bytes the NUL `s` starts with takes, itself or escaped.
+fn nul(s: &[u8]) -> Option<usize> {
+    if s.first() == Some(&0) {
+        return Some(1);
+    }
+    code(s).filter(|(c, _)| *c == 0).map(|(_, used)| used)
+}
+
+/// Whether `s` goes on as UTF-16LE text does after the NUL of a character: with a printable
+/// ASCII character and its NUL.
+fn goes_on_wide(s: &[u8]) -> bool {
+    let printable = |c: u32| (0x20..0x7f).contains(&c);
+    let used = match code(s) {
+        Some((c, used)) if printable(c) => used,
+        Some(_) => return false,
+        None if s.starts_with(b"\\\\") => 2,
+        None if s.first().is_some_and(|b| printable(u32::from(*b))) => 1,
+        None => return false,
+    };
+    s.get(used..).and_then(nul).is_some()
+}
+
+/// The escaped form `s` starts with: what it stands for, and how many bytes it takes.
+fn escape(s: &[u8]) -> Option<(Cow<'static, [u8]>, usize)> {
+    let first = *s.first()?;
+    if let Some(used) = nul(s) {
+        let wide = s.get(used..).is_some_and(goes_on_wide);
+        return Some((Cow::Borrowed(if wide { NOTHING } else { BLANK }), used));
+    }
+    if let Some((c, used)) = code(s) {
+        let with = match u8::try_from(c) {
+            Ok(b @ 0x20..0x7f) => Cow::Owned(vec![b]),
+            _ => folded(c).unwrap_or(Cow::Borrowed(BLANK)),
+        };
+        return Some((with, used));
+    }
+    match first {
+        b'\\' => match *s.get(1)? {
+            b'n' | b'r' | b't' | b'f' | b'b' | b'v' | b'0' => Some((Cow::Borrowed(BLANK), 2)),
+            b if b.is_ascii_punctuation() => Some((Cow::Owned(vec![b]), 2)),
+            _ => None,
+        },
+        // One blank on each side of a defanged separator belongs to it (`10 [.] 0`).
+        b' ' | b'[' | b'(' | b'{' => {
+            let lead = usize::from(first == b' ');
+            let (with, used) = defanged(s.get(lead..)?)?;
+            let used = used.saturating_add(lead);
+            let tail = usize::from(s.get(used) == Some(&b' '));
+            Some((Cow::Borrowed(with), used.saturating_add(tail)))
+        }
+        0xc2 | 0xe2 | 0xe3 | 0xef => {
+            let used = if first == 0xc2 { 2 } else { 3 };
+            let c = std::str::from_utf8(s.get(..used)?).ok()?.chars().next()?;
+            folded(u32::from(c)).map(|with| (with, used))
+        }
+        _ => None,
+    }
+}
+
+/// The bracketed separator `s` starts with (`[.]`, `( dot )`, `{:}`, `[://]`).
+fn defanged(s: &[u8]) -> Option<(&'static [u8], usize)> {
+    let close = match *s.first()? {
+        b'[' => b']',
+        b'(' => b')',
+        b'{' => b'}',
+        _ => return None,
+    };
+    let mut i = 1usize;
+    if s.get(i) == Some(&b' ') {
+        i = 2;
+    }
+    let inner = s.get(i..)?;
+    // `://` before `:`.
+    let words: [(&[u8], &[u8]); 4] = [(b"://", b"://"), (b":", b":"), (DOT, DOT), (b"dot", DOT)];
+    let (word, with) = words.into_iter().find(|(word, _)| {
+        inner
+            .get(..word.len())
+            .is_some_and(|w| w.eq_ignore_ascii_case(word))
+    })?;
+    i = i.saturating_add(word.len());
+    if s.get(i) == Some(&b' ') {
+        i = i.saturating_add(1);
+    }
+    (s.get(i) == Some(&close)).then_some((with, i.saturating_add(1)))
+}
+
+/// Every place one of `needles` (lower case, longest first) stands in `text`, whatever its
+/// case there.
+pub fn needle_spans<N: AsRef<[u8]>>(text: &str, needles: &[N]) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    if needles.is_empty() {
+        return out;
+    }
+    // By their first two bytes, so that a place is compared with few of them.
+    let mut starting: HashMap<(u8, Option<u8>), Vec<&[u8]>> = HashMap::new();
+    for n in needles.iter().map(AsRef::as_ref) {
+        if let Some(first) = n.first() {
+            starting
+                .entry((*first, n.get(1).copied()))
+                .or_default()
+                .push(n);
+        }
+    }
+    let lower = text.to_ascii_lowercase().into_bytes();
+    let mut i = 0usize;
+    while let Some(&first) = lower.get(i) {
+        let next = lower.get(i.saturating_add(1)).copied();
+        let long = next.and_then(|n| starting.get(&(first, Some(n))));
+        let short = starting.get(&(first, None));
+        let found = long.into_iter().chain(short).flatten().find_map(|n| {
+            let end = i.checked_add(n.len())?;
+            (lower.get(i..end) == Some(*n)).then_some(end)
+        });
+        match found {
+            Some(end) => {
+                out.push(i..end);
+                i = end;
+            }
+            None => i = i.saturating_add(1),
+        }
+    }
+    out
+}
+
+/// How an address is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// As addresses are written, or in a way little else is.
+    Plain,
+    /// In a way other things are written too: fewer than four numbers (`10.0.19045` is a
+    /// version, `167772165` a size), 32 hexadecimal digits (an MD5 digest), the octets in
+    /// reverse. Every address of a wide network looks like something harmless in these forms,
+    /// so a filter asks here only about the addresses and narrow networks it protects.
+    Loose,
+}
+
+impl Form {
+    /// Whether a protected network of `prefix` bits counts for an address written this way,
+    /// `itself` when that address is the network's own (`10.0` is `10.0.0.0`).
+    pub fn counts(self, ipv4: bool, prefix: u8, itself: bool) -> bool {
+        let (narrow, host) = if ipv4 { (24, 32) } else { (64, 128) };
+        match self {
+            Form::Plain => true,
+            Form::Loose => prefix >= host || (prefix >= narrow && !itself),
+        }
+    }
+}
+
+/// Whether a network, as it is written, holds something protected.
+pub type Holds<'a> = &'a dyn Fn(IpAddr, u8, Form) -> bool;
+
+/// Every place `text` writes a protected address: dotted or as `inet_aton` reads it (octal,
+/// hexadecimal, one integer, fewer than four parts), inside a longer word with `.`, `-` or
+/// `_` between its octets in either order, as an `in-addr.arpa` or `ip6.arpa` name, and every
+/// spelling of an IPv6 address, those that carry a protected IPv4 address included.
+///
+/// `holds(address, prefix_len, form)` says whether the network holds something protected; a
+/// reverse zone and an address written with a prefix length (`/24` or longer, `/64` in IPv6)
+/// ask about a network, everything else about one address.
+pub fn address_spans(text: &str, holds: Holds<'_>) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    numbers(text, holds, &mut out);
+    octet_runs(text, holds, &mut out);
+    reverse_names(text, holds, &mut out);
+    colon_forms(text, holds, &mut out);
+    out
+}
+
+/// The maximal runs of bytes `keep` accepts (ASCII only, so the cuts are between characters),
+/// with where each starts.
+fn runs(text: &str, keep: fn(u8) -> bool) -> impl Iterator<Item = (usize, &str)> {
+    let mut at = 0usize;
+    let bytes = text.as_bytes();
+    std::iter::from_fn(move || {
+        while bytes.get(at).is_some_and(|b| !keep(*b)) {
+            at = at.saturating_add(1);
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|b| keep(*b)) {
+            at = at.saturating_add(1);
+        }
+        (at > start).then(|| (start, text.get(start..at).unwrap_or_default()))
+    })
+}
+
+/// `t` without the dots around it, and where it then starts.
+fn trim_dots(at: usize, t: &str) -> (usize, &str) {
+    let rest = t.trim_start_matches('.');
+    (
+        at.saturating_add(t.len().saturating_sub(rest.len())),
+        rest.trim_end_matches('.'),
+    )
+}
+
+/// One part of an `inet_aton` address.
+fn part(p: &str, leading_zero_is_octal: bool) -> Option<u64> {
+    let (digits, radix) = match p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+        Some(hex) => (hex, 16),
+        None if leading_zero_is_octal && p.len() > 1 && p.starts_with('0') => (p, 8),
+        None => (p, 10),
+    };
+    if digits.is_empty() || !digits.bytes().all(|b| char::from(b).is_digit(radix)) {
+        return None;
+    }
+    u64::from_str_radix(digits, radix).ok()
+}
+
+/// `t` as `inet_aton` reads it: one to four numbers, the last filling what is left.
+fn inet_aton(t: &str, leading_zero_is_octal: bool) -> Option<Ipv4Addr> {
+    let mut parts = [0u64; 4];
+    let mut n = 0usize;
+    for p in t.split('.') {
+        *parts.get_mut(n)? = part(p, leading_zero_is_octal)?;
+        n = n.checked_add(1)?;
+    }
+    let (last, leading) = parts.get(..n)?.split_last()?;
+    let mut value = 0u64;
+    for (i, p) in leading.iter().enumerate() {
+        if *p > 255 {
+            return None;
+        }
+        value |= p << 24usize.checked_sub(i.checked_mul(8)?)?;
+    }
+    let room = 32usize.checked_sub(leading.len().checked_mul(8)?)?;
+    if *last >= 1u64.checked_shl(u32::try_from(room).ok()?)? {
+        return None;
+    }
+    u32::try_from(value | last).ok().map(Ipv4Addr::from)
+}
+
+/// An IPv6 address written as one number: 32 hexadecimal digits, `0x…`, or a long decimal.
+fn wide_number(t: &str) -> Option<Ipv6Addr> {
+    let (digits, radix) = match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+        Some(hex) if hex.len() > 8 => (hex, 16),
+        Some(_) => return None,
+        None if t.len() == 32 => (t, 16),
+        None if t.len() >= 20 => (t, 10),
+        None => return None,
+    };
+    if !digits.bytes().all(|b| char::from(b).is_digit(radix)) {
+        return None;
+    }
+    u128::from_str_radix(digits, radix).ok().map(Ipv6Addr::from)
+}
+
+fn numbers(text: &str, holds: Holds<'_>, out: &mut Vec<Range<usize>>) {
+    for (at, run) in runs(text, |b| b.is_ascii_alphanumeric() || b == b'.') {
+        let (at, t) = trim_dots(at, run);
+        if t.len() > MAX_NUMBER || !t.bytes().any(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let form = if t.split('.').count() == 4 {
+            Form::Plain
+        } else {
+            Form::Loose
+        };
+        // Readers differ on a leading zero: either reading that names a decoy counts.
+        let v4 = [true, false]
+            .into_iter()
+            .filter_map(|octal| inet_aton(t, octal))
+            .any(|a| holds(IpAddr::V4(a), 32, form));
+        if v4 || wide_number(t).is_some_and(|a| holds(IpAddr::V6(a), 128, Form::Loose)) {
+            out.push(at..at.saturating_add(t.len()));
+        }
+    }
+}
+
+/// The prefix length written right after an address (`/29`), and how many bytes it takes.
+fn prefix_after(text: &str, end: usize) -> Option<(u8, usize)> {
+    let digits = text.get(end..)?.strip_prefix('/')?;
+    let n = digits
+        .bytes()
+        .take(4)
+        .take_while(u8::is_ascii_digit)
+        .count();
+    let prefix = digits.get(..n)?.parse().ok()?;
+    Some((prefix, n.saturating_add(1)))
+}
+
+/// Four octets in a row inside a longer word: `ip-198-51-100-10`, `10.100.51.198.dnsbl`; with
+/// commas between them only as FTP writes an address and a port (`198,51,100,10,4,1`).
+fn octet_runs(text: &str, holds: Holds<'_>, out: &mut Vec<Range<usize>>) {
+    let separator = |b: u8| matches!(b, b'.' | b'-' | b'_' | b',');
+    for (at, run) in runs(text, |b| {
+        b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_' | b',')
+    }) {
+        // The last four groups seen: where each starts and ends, its value, and the
+        // separator before it.
+        let mut window: Vec<(usize, usize, Option<u8>, Option<u8>)> = Vec::with_capacity(4);
+        let bytes = run.as_bytes();
+        let mut i = 0usize;
+        let mut before = None;
+        while let Some(&b) = bytes.get(i) {
+            if separator(b) {
+                before = Some(b);
+                i = i.saturating_add(1);
+                continue;
+            }
+            let start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i = i.saturating_add(1);
+            }
+            let digits = run.get(start..i).unwrap_or_default();
+            let value = (digits.len() <= 3)
+                .then(|| digits.parse::<u8>().ok())
+                .flatten();
+            if window.len() == 4 {
+                window.remove(0);
+            }
+            window.push((start, i, value, before.take()));
+            let [
+                (first, _, Some(a), _),
+                (_, _, Some(b), x),
+                (_, _, Some(c), y),
+                (_, end, Some(d), z),
+            ] = window[..]
+            else {
+                continue;
+            };
+            if x != y || y != z {
+                continue;
+            }
+            let (from, to) = (at.saturating_add(first), at.saturating_add(end));
+            let forward = IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+            if x == Some(b',') {
+                if with_a_port(run.get(end..).unwrap_or_default())
+                    && holds(forward, 32, Form::Plain)
+                {
+                    out.push(from..to);
+                }
+                continue;
+            }
+            // A public address in reverse order with more of a name after it is what name
+            // servers and block lists are asked.
+            let reversed = Ipv4Addr::new(d, c, b, a);
+            let named = text
+                .get(to..)
+                .and_then(|t| t.strip_prefix('.'))
+                .is_some_and(|t| t.starts_with(|c: char| c.is_ascii_alphabetic()));
+            let form = if named && !reversed.is_private() {
+                Form::Plain
+            } else {
+                Form::Loose
+            };
+            if holds(forward, 32, Form::Plain) || holds(IpAddr::V4(reversed), 32, form) {
+                out.push(from..to);
+            } else if x == Some(b'.')
+                && let Some((prefix @ 24..=31, used)) = prefix_after(text, to)
+                && holds(forward, prefix, Form::Plain)
+            {
+                out.push(from..to.saturating_add(used));
+            }
+        }
+    }
+}
+
+/// Whether `rest` starts with the two numbers of a port, as FTP writes them.
+fn with_a_port(rest: &str) -> bool {
+    let mut parts = rest.split(',');
+    // The last one ends where its digits do (`,4,1.`).
+    let number = |p: Option<&str>| {
+        let p = p.unwrap_or_default();
+        let digits = p.bytes().take_while(u8::is_ascii_digit).count();
+        p.get(..digits).is_some_and(|d| d.parse::<u8>().is_ok())
+    };
+    parts.next() == Some("") && number(parts.next()) && number(parts.next())
+}
+
+/// The labels of `name` before `end`, nearest first, as long as `label` reads them; with where
+/// the farthest one read starts. At most `most`.
+fn labels_before(
+    name: &str,
+    end: usize,
+    most: usize,
+    label: impl Fn(&str) -> Option<u8>,
+) -> (Vec<u8>, usize) {
+    let mut values = Vec::new();
+    let mut start = end;
+    while values.len() < most {
+        let Some(head) = name.get(..start).and_then(|h| h.strip_suffix('.')) else {
+            break;
+        };
+        let from = head
+            .rfind(|c: char| !c.is_ascii_alphanumeric())
+            .map_or(0, |i| i.saturating_add(1));
+        let Some(value) = head.get(from..).and_then(&label) else {
+            break;
+        };
+        values.push(value);
+        start = from;
+    }
+    (values, start)
+}
+
+fn reverse_names(text: &str, holds: Holds<'_>, out: &mut Vec<Range<usize>>) {
+    // Lower-casing ASCII keeps every byte where it is.
+    let lower = text.to_ascii_lowercase();
+    // Fewer labels name a network too large to say anything about one deployment.
+    for (at, suffix) in lower.match_indices("in-addr.arpa") {
+        let decimal = |l: &str| {
+            (l.len() <= 3 && l.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| l.parse::<u8>().ok())
+                .flatten()
+        };
+        let (octets, start) = labels_before(&lower, at, 4, decimal);
+        let mut address = [0u8; 4];
+        for (slot, o) in address.iter_mut().zip(&octets) {
+            *slot = *o;
+        }
+        let prefix = u8::try_from(octets.len().saturating_mul(8)).unwrap_or(32);
+        if octets.len() >= 3 && holds(IpAddr::V4(address.into()), prefix, Form::Plain) {
+            out.push(start..at.saturating_add(suffix.len()));
+        }
+    }
+    for (at, suffix) in lower.match_indices("ip6.arpa") {
+        let nibble = |l: &str| {
+            let mut chars = l.chars();
+            let digit = chars.next()?.to_digit(16)?;
+            chars.next().is_none().then(|| u8::try_from(digit).ok())?
+        };
+        let (nibbles, start) = labels_before(&lower, at, 32, nibble);
+        let mut address = 0u128;
+        for (i, n) in nibbles.iter().enumerate() {
+            if let Some(shift) = 124usize.checked_sub(i.saturating_mul(4)) {
+                address |= u128::from(*n) << shift;
+            }
+        }
+        let prefix = u8::try_from(nibbles.len().saturating_mul(4)).unwrap_or(128);
+        if nibbles.len() >= 16 && holds(IpAddr::V6(address.into()), prefix, Form::Plain) {
+            out.push(start..at.saturating_add(suffix.len()));
+        }
+    }
+    // `2001-db8--10.ipv6-literal.net`, the form Windows gives a path.
+    for (at, suffix) in lower.match_indices(".ipv6-literal.net") {
+        let head = lower.get(..at).unwrap_or_default();
+        let start = head
+            .rfind(|c: char| !(c.is_ascii_hexdigit() || matches!(c, '-' | 's')))
+            .map_or(0, |i| i.saturating_add(1));
+        let written = head.get(start..).unwrap_or_default();
+        let address = written
+            .split('s')
+            .next()
+            .unwrap_or_default()
+            .replace('-', ":");
+        if address
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|a| holds_v6(a, holds))
+        {
+            out.push(start..at.saturating_add(suffix.len()));
+        }
+    }
+}
+
+/// Whether `a`, or an IPv4 address it carries, is protected.
+fn holds_v6(a: Ipv6Addr, holds: Holds<'_>) -> bool {
+    let v4 = match IpAddr::V6(a).to_canonical() {
+        IpAddr::V4(v4) => Some(v4),
+        IpAddr::V6(_) => crate::egress::carried(IpAddr::V6(a)),
+    };
+    holds(IpAddr::V6(a), 128, Form::Plain)
+        || v4.is_some_and(|v4| holds(IpAddr::V4(v4), 32, Form::Plain))
+}
+
+/// `t` without the `.443` or `:443` it ends with.
+fn without_port(t: &str) -> Option<&str> {
+    let i = t.rfind([':', '.'])?;
+    let port = t.get(i.saturating_add(1)..)?;
+    let digits = (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| t.get(..i)).flatten()
+}
+
+fn colon_forms(text: &str, holds: Holds<'_>, out: &mut Vec<Range<usize>>) {
+    for (at, run) in runs(text, |b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.')) {
+        if run.matches(':').count() < 2 {
+            continue;
+        }
+        // The address may follow a label that ends in hexadecimal digits (`ip6:…`).
+        let starts = std::iter::once(0)
+            .chain(run.match_indices(':').map(|(i, _)| i.saturating_add(1)))
+            .take(MAX_STARTS);
+        for start in starts {
+            let mut t = run.get(start..).unwrap_or_default().trim_end_matches('.');
+            if t.ends_with(':') && !t.ends_with("::") {
+                t = t.strip_suffix(':').unwrap_or(t);
+            }
+            let from = at.saturating_add(start);
+            // With a port, as some tools write it (`2001:db8::20.443`, `2001:db8::20:443`).
+            let found = [Some(t), without_port(t)]
+                .into_iter()
+                .flatten()
+                .find(|t| t.parse::<Ipv6Addr>().is_ok_and(|a| holds_v6(a, holds)));
+            if let Some(t) = found {
+                out.push(from..from.saturating_add(t.len()));
+                break;
+            }
+            let end = from.saturating_add(t.len());
+            if let (Ok(a), Some((prefix @ 64..=127, used))) =
+                (t.parse::<Ipv6Addr>(), prefix_after(text, end))
+                && holds(IpAddr::V6(a), prefix, Form::Plain)
+            {
+                out.push(from..end.saturating_add(used));
+                break;
+            }
+        }
+    }
+}
+
+/// `text` with `spans` replaced by `with`, spans that overlap as one; and how many
+/// replacements were made.
+pub fn redact(text: &str, mut spans: Vec<Range<usize>>, with: &str) -> (String, u32) {
+    spans.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<usize>> = Vec::new();
+    for span in spans {
+        match merged.last_mut() {
+            Some(last) if span.start < last.end => last.end = last.end.max(span.end),
+            _ => merged.push(span),
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    let mut count = 0u32;
+    for span in merged {
+        let (Some(before), Some(_)) = (text.get(at..span.start), text.get(span.clone())) else {
+            // A span that does not cut between characters: nothing of the text is let out.
+            return (with.to_owned(), count.saturating_add(1));
+        };
+        out.push_str(before);
+        out.push_str(with);
+        at = span.end;
+        count = count.saturating_add(1);
+    }
+    out.push_str(text.get(at..).unwrap_or_default());
+    (out, count)
+}

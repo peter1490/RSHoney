@@ -76,6 +76,12 @@ pub struct BodyMarkers {
     pub gzip: Vec<String>,
     /// Coding tokens meaning deflate (lower case; zlib framing, raw DEFLATE accepted too).
     pub deflate: Vec<String>,
+    /// Coding tokens meaning Brotli (lower case).
+    pub brotli: Vec<String>,
+    /// Coding tokens meaning Zstandard (lower case).
+    pub zstd: Vec<String>,
+    /// Largest Zstandard window accepted, in bytes (RFC 9659 allows 8 MiB on HTTP).
+    pub zstd_max_window: u64,
     /// Inflate a body that starts with the gzip magic even without a coding header.
     pub sniff_gzip: bool,
     /// Bytes produced by each decoding stage (the rest is dropped and noted as truncated).
@@ -84,6 +90,16 @@ pub struct BodyMarkers {
     pub max_chunks: usize,
     /// Content codings undone (a chain such as `gzip, gzip` beyond this is left encoded).
     pub max_codings: usize,
+    /// Split a `multipart/*` body into its parts, each scanned as its own field.
+    pub split_multipart: bool,
+    /// Parts split; whatever follows them is scanned as one field.
+    pub max_parts: usize,
+    /// Name of the header of a part that declares its transfer encoding (lower case).
+    pub part_encoding: String,
+    /// Values of that header meaning base64 (lower case).
+    pub part_base64: Vec<String>,
+    /// Values of that header meaning quoted-printable (lower case).
+    pub part_quoted_printable: Vec<String>,
 }
 
 impl Default for BodyMarkers {
@@ -93,10 +109,18 @@ impl Default for BodyMarkers {
             content_encoding: "content-encoding".into(),
             gzip: vec!["gzip".into(), "x-gzip".into()],
             deflate: vec!["deflate".into()],
+            brotli: vec!["br".into()],
+            zstd: vec!["zstd".into()],
+            zstd_max_window: 8 * 1024 * 1024,
             sniff_gzip: true,
             max_output: 256 * 1024,
             max_chunks: 4096,
             max_codings: 2,
+            split_multipart: true,
+            max_parts: 64,
+            part_encoding: "content-transfer-encoding".into(),
+            part_base64: vec!["base64".into()],
+            part_quoted_printable: vec!["quoted-printable".into()],
         }
     }
 }
@@ -136,9 +160,10 @@ impl Default for ScanLimits {
             max_total_scan: 1024 * 1024,
             max_decode_layers: 4,
             max_wrap_depth: 3,
-            max_blob_runs: 16,
-            max_blob_decode: 4096,
-            max_blob_budget: 256 * 1024,
+            // Set so that these do not cut anything off before the scan limits above do.
+            max_blob_runs: 1024,
+            max_blob_decode: 64 * 1024,
+            max_blob_budget: 2 * 1024 * 1024,
             min_b64_run: 16,
             min_hex_run: 16,
             max_evidence: 8,

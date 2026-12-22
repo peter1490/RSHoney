@@ -621,7 +621,7 @@ impl Lexer<'_, '_> {
     }
 }
 
-fn unescape_byte(n: u8) -> u8 {
+pub(crate) fn unescape_byte(n: u8) -> u8 {
     match n {
         b'n' => b'\n',
         b't' => b'\t',

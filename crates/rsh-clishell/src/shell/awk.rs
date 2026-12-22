@@ -3,16 +3,17 @@
 //! `RSTART`, `RLENGTH`, `CONVFMT`, `OFMT`, `ENVIRON`, `ARGC`, `ARGV`), scalars and
 //! associative arrays, arithmetic, string, comparison, match and `in` operators, `if`,
 //! `while`, `do`, `for`, `for … in`, `break`, `continue`, `next`, `exit`, `delete`, `print`,
-//! `printf` and the common built-in functions.
+//! `printf`, user functions (`function`, `return`; scalars by value, arrays by reference),
+//! `getline` from the input or from a file, `close` and the common built-in functions.
 //!
-//! Not implemented (the program is refused, the caller reports a miss): user-defined
-//! functions, `getline`, output redirection and pipes, `system`, `close`, `nextfile`.
+//! Not implemented (the program is refused, the caller reports a miss): output redirection
+//! and pipes (`cmd | getline` too), `system`, `nextfile`.
 //!
 //! Everything is bounded: a step budget covers every statement, expression and record;
 //! strings, arrays, fields, output and recursion have explicit limits. Input is bytes (the
 //! `C` locale): `length`, `substr` and `index` count bytes, case mapping is ASCII.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use indexmap::IndexMap;
 use regex::bytes::{Regex, RegexBuilder};
@@ -33,6 +34,9 @@ pub struct AwkLimits {
     /// Bytes held in variables, arrays and the current record (each array element also
     /// costs a fixed overhead).
     pub max_memory: usize,
+    /// Stack the run may reach, counted from the start of the shell's execution, before
+    /// its recursion is refused. 0: not checked.
+    pub max_stack: usize,
 }
 
 /// Why a program could not be run to the end.
@@ -66,6 +70,8 @@ pub enum AwkSource {
 pub struct AwkRun {
     pub stdout: Vec<u8>,
     pub status: i32,
+    /// Steps spent, out of [`AwkLimits::max_steps`].
+    pub steps: u64,
     /// Set when the run stopped early; `stdout` holds the output until then.
     pub error: Option<AwkError>,
 }
@@ -106,6 +112,9 @@ enum Kw {
     In,
     Print,
     Printf,
+    Function,
+    Return,
+    Getline,
     Unsupported,
 }
 
@@ -154,6 +163,7 @@ enum Builtin {
     Tolower,
     Toupper,
     Fflush,
+    Close,
 }
 
 fn builtin(name: &str) -> Option<Builtin> {
@@ -178,6 +188,7 @@ fn builtin(name: &str) -> Option<Builtin> {
         "tolower" => Builtin::Tolower,
         "toupper" => Builtin::Toupper,
         "fflush" => Builtin::Fflush,
+        "close" => Builtin::Close,
         _ => return None,
     })
 }
@@ -199,9 +210,10 @@ fn keyword(name: &str) -> Option<Kw> {
         "in" => Kw::In,
         "print" => Kw::Print,
         "printf" => Kw::Printf,
-        "getline" | "function" | "func" | "return" | "nextfile" | "system" | "close" => {
-            Kw::Unsupported
-        }
+        "function" | "func" => Kw::Function,
+        "return" => Kw::Return,
+        "getline" => Kw::Getline,
+        "nextfile" | "system" => Kw::Unsupported,
         _ => return None,
     })
 }
@@ -554,6 +566,10 @@ enum Expr {
     /// `++x` / `--x` (delta, prefix).
     Incr(LValue, f64, bool),
     Call(Builtin, Vec<Expr>),
+    /// A call of a user function (index into the program's functions).
+    User(usize, Vec<Expr>),
+    /// `getline [var] [< file]`.
+    Getline(Option<LValue>, Option<Box<Expr>>),
     /// `(a, b)` outside `in` and `print`: invalid unless consumed.
     Group(Vec<Expr>),
 }
@@ -576,6 +592,7 @@ enum Stmt {
     Block(Vec<Stmt>),
     Next,
     Exit(Option<Expr>),
+    Return(Option<Expr>),
     Break,
     Continue,
     Delete(String, Option<Vec<Expr>>),
@@ -597,12 +614,23 @@ struct Rule {
     action: Option<Vec<Stmt>>,
 }
 
+#[derive(Clone, Debug)]
+struct Function {
+    params: Vec<String>,
+    body: Vec<Stmt>,
+}
+
 /// A parsed program.
 #[derive(Clone, Debug)]
 pub struct Program {
     rules: Vec<Rule>,
     regexes: Vec<Regex>,
+    functions: Vec<Function>,
 }
+
+/// Functions of one program, and parameters of one function.
+const MAX_FUNCTIONS: usize = 256;
+const MAX_PARAMS: usize = 64;
 
 /// Compiles an awk ERE (as written) for byte input.
 fn compile_regex(re: &str) -> Option<Regex> {
@@ -631,6 +659,11 @@ struct Parser {
     no_gt: bool,
     /// Inside the parenthesised head of `for`: `in` is not an operator there.
     no_in: bool,
+    /// The functions named so far, defined or only called, by index.
+    functions: Vec<(String, Option<Function>)>,
+    /// Inside the body of a function.
+    in_function: bool,
+    max_stack: usize,
 }
 
 type PResult<T> = Result<T, AwkError>;
@@ -678,7 +711,7 @@ impl Parser {
     /// Enters a recursive production.
     fn enter(&mut self) -> PResult<()> {
         self.nest = self.nest.saturating_add(1);
-        if self.nest > self.max_depth {
+        if self.nest > self.max_depth || too_deep(self.max_stack) {
             return Err(AwkError::Limit("nesting"));
         }
         self.link()
@@ -717,10 +750,83 @@ impl Parser {
         let mut rules = Vec::new();
         self.skip_terminators();
         while *self.peek() != Tok::Eof {
-            rules.push(self.rule()?);
+            if self.eat(&Tok::Kw(Kw::Function)) {
+                self.function()?;
+            } else {
+                rules.push(self.rule()?);
+            }
             self.skip_terminators();
         }
         Ok(rules)
+    }
+
+    /// The index of the function `name`, which may be defined later in the program.
+    fn function_index(&mut self, name: &str) -> PResult<usize> {
+        if let Some(i) = self.functions.iter().position(|(n, _)| n == name) {
+            return Ok(i);
+        }
+        if self.functions.len() >= MAX_FUNCTIONS {
+            return Err(AwkError::Limit("functions"));
+        }
+        self.functions.push((name.to_owned(), None));
+        Ok(self.functions.len() - 1)
+    }
+
+    /// `name(params) { body }`, after the keyword.
+    fn function(&mut self) -> PResult<()> {
+        let (Tok::Name(name) | Tok::Call(name)) = self.bump() else {
+            return unsupported("function needs a name");
+        };
+        let index = self.function_index(&name)?;
+        self.expect(&Tok::LParen)?;
+        let mut params: Vec<String> = Vec::new();
+        self.skip_newlines();
+        while !self.eat(&Tok::RParen) {
+            let Tok::Name(p) = self.bump() else {
+                return unsupported("parameter name");
+            };
+            if p == name || params.contains(&p) || params.len() >= MAX_PARAMS {
+                return unsupported("parameter list");
+            }
+            params.push(p);
+            self.skip_newlines();
+            if !self.eat(&Tok::Comma) {
+                self.expect(&Tok::RParen)?;
+                break;
+            }
+            self.skip_newlines();
+        }
+        self.skip_newlines();
+        self.in_function = true;
+        let body = self.block();
+        self.in_function = false;
+        let body = body?;
+        match self.functions.get_mut(index) {
+            Some((_, slot @ None)) => *slot = Some(Function { params, body }),
+            _ => return unsupported("function defined twice"),
+        }
+        Ok(())
+    }
+
+    /// `getline`'s target, when one follows.
+    fn getline(&mut self) -> PResult<Expr> {
+        let target = match self.peek() {
+            Tok::Name(_) | Tok::Op("$") => match self.primary()? {
+                Expr::Lv(lv) => Some(lv),
+                _ => return unsupported("getline needs a variable"),
+            },
+            _ => None,
+        };
+        let from = if self.is_op("<") {
+            self.bump();
+            self.enter()?;
+            let e = self.additive()?;
+            self.leave();
+            Some(Box::new(e))
+        } else {
+            None
+        };
+        Ok(Expr::Getline(target, from))
     }
 
     fn rule(&mut self) -> PResult<Rule> {
@@ -919,6 +1025,20 @@ impl Parser {
             Tok::Kw(Kw::Next) => {
                 self.bump();
                 Ok(Stmt::Next)
+            }
+            Tok::Kw(Kw::Return) => {
+                if !self.in_function {
+                    return unsupported("return outside a function");
+                }
+                self.bump();
+                if matches!(
+                    self.peek(),
+                    Tok::Semi | Tok::Newline | Tok::RBrace | Tok::Eof
+                ) {
+                    Ok(Stmt::Return(None))
+                } else {
+                    Ok(Stmt::Return(Some(self.expr()?)))
+                }
             }
             Tok::Kw(Kw::Break) => {
                 self.bump();
@@ -1160,6 +1280,7 @@ impl Parser {
             | Tok::Name(_)
             | Tok::Call(_)
             | Tok::Builtin(_)
+            | Tok::Kw(Kw::Getline)
             | Tok::LParen => true,
             Tok::Op(o) => matches!(*o, "$" | "!" | "++" | "--"),
             _ => false,
@@ -1330,7 +1451,17 @@ impl Parser {
                     Ok(Expr::Lv(LValue::Var(n)))
                 }
             }
-            Tok::Call(n) => unsupported(format!("user function {n}")),
+            Tok::Call(n) => {
+                let index = self.function_index(&n)?;
+                self.expect(&Tok::LParen)?;
+                let saved = (self.no_gt, self.no_in);
+                self.no_gt = false;
+                self.no_in = false;
+                let args = self.expr_list(&Tok::RParen);
+                (self.no_gt, self.no_in) = saved;
+                Ok(Expr::User(index, args?))
+            }
+            Tok::Kw(Kw::Getline) => self.getline(),
             Tok::Builtin(f) => {
                 if *self.peek() == Tok::LParen {
                     self.bump();
@@ -1377,8 +1508,21 @@ fn tree_depth(max_depth: usize) -> usize {
     max_depth.max(4).saturating_mul(4)
 }
 
+fn too_deep(max_stack: usize) -> bool {
+    max_stack > 0 && super::stack::used() > max_stack
+}
+
 /// Parses an awk program.
 pub fn parse(src: &str, max_depth: usize) -> Result<Program, AwkError> {
+    parse_within(src, max_depth, 0)
+}
+
+/// [`parse`], with the bound on the stack of [`AwkLimits::max_stack`].
+pub(super) fn parse_within(
+    src: &str,
+    max_depth: usize,
+    max_stack: usize,
+) -> Result<Program, AwkError> {
     let toks = lex(src)?;
     let mut p = Parser {
         toks,
@@ -1389,11 +1533,22 @@ pub fn parse(src: &str, max_depth: usize) -> Result<Program, AwkError> {
         regexes: Vec::new(),
         no_gt: false,
         no_in: false,
+        functions: Vec::new(),
+        in_function: false,
+        max_stack,
     };
     let rules = p.program()?;
+    let mut functions = Vec::new();
+    for (name, f) in p.functions {
+        let Some(f) = f else {
+            return unsupported(format!("function {name} not defined"));
+        };
+        functions.push(f);
+    }
     Ok(Program {
         rules,
         regexes: p.regexes,
+        functions,
     })
 }
 
@@ -1444,7 +1599,8 @@ impl Val {
 #[derive(Clone, Debug)]
 enum Cell {
     Scalar(Val),
-    Array(IndexMap<Vec<u8>, Val>),
+    /// An index into the interpreter's arrays, so that a function shares its caller's.
+    Array(usize),
 }
 
 /// Formats a number as awk converts it to text (`fmt` is `CONVFMT` or `OFMT`).
@@ -1470,7 +1626,7 @@ fn num_to_str(n: f64, fmt: &[u8]) -> Vec<u8> {
 }
 
 /// C-style exponent form of `v` with `prec` decimals (`1.500000e+02`).
-fn fmt_exp(v: f64, prec: usize, upper: bool) -> String {
+pub(super) fn fmt_exp(v: f64, prec: usize, upper: bool) -> String {
     let s = format!("{v:.prec$e}");
     let (mant, exp) = s.split_once('e').unwrap_or((&s, "0"));
     let exp: i64 = exp.parse().unwrap_or(0);
@@ -1487,7 +1643,7 @@ fn strip_zeros(s: &str) -> String {
 }
 
 /// `%g` of `v`.
-fn fmt_general(v: f64, prec: usize, alt: bool, upper: bool) -> String {
+pub(super) fn fmt_general(v: f64, prec: usize, alt: bool, upper: bool) -> String {
     let p = prec.max(1);
     if v == 0.0 {
         let s = format!("{v:.prec$}", prec = p.saturating_sub(1));
@@ -1782,6 +1938,7 @@ enum Flow {
     Exit,
     Break,
     Continue,
+    Return,
 }
 
 type RResult<T> = Result<T, AwkError>;
@@ -1792,6 +1949,21 @@ struct Interp<'p> {
     steps: u64,
     out: Vec<u8>,
     vars: HashMap<String, Cell>,
+    /// The parameters of the function running; they hide the variables of the same name.
+    locals: HashMap<String, Cell>,
+    arrays: Vec<IndexMap<Vec<u8>, Val>>,
+    /// Arrays of functions that returned, to be used again.
+    free_arrays: Vec<usize>,
+    /// `next` or `exit` met inside a function: every statement above it ends there.
+    unwind: Option<Flow>,
+    /// What `return` gave.
+    returned: Val,
+    /// Operands not read yet, and the input being read.
+    sources: VecDeque<AwkSource>,
+    input: Option<(Vec<u8>, usize)>,
+    /// Files `getline <` has open, with the position in each.
+    streams: HashMap<Vec<u8>, (Vec<u8>, usize)>,
+    reader: &'p mut FileReader<'p>,
     record: Vec<u8>,
     fields: Vec<Vec<u8>>,
     /// `$0` must be rebuilt from the fields (a field or `NF` was assigned).
@@ -1828,6 +2000,12 @@ fn fields_cost(fields: &[Vec<u8>]) -> usize {
     })
 }
 
+/// Files `getline <` may have open at once.
+const MAX_STREAMS: usize = 16;
+
+/// Reads the file `getline <` names; `None` when it cannot be read.
+pub type FileReader<'a> = dyn FnMut(&str) -> Option<Vec<u8>> + 'a;
+
 const SPECIALS: &[(&str, &[u8])] = &[
     ("FS", b" "),
     ("OFS", b" "),
@@ -1859,6 +2037,17 @@ impl<'p> Interp<'p> {
         Ok(())
     }
 
+    /// Charges a match of `re` over `subject` bytes against the step budget: a large pattern
+    /// costs in proportion to its size.
+    fn matching(&mut self, re: &Regex, subject: usize) -> RResult<()> {
+        let cost = crate::shell::text::match_cost(re.as_str(), subject) / 4;
+        self.steps = self.steps.saturating_add(cost);
+        if self.steps > self.lim.max_steps {
+            return Err(AwkError::Limit("steps"));
+        }
+        Ok(())
+    }
+
     /// Adjusts the memory held by `add - sub` bytes.
     fn charge(&mut self, add: usize, sub: usize) -> RResult<()> {
         self.held = self.held.saturating_sub(sub).saturating_add(add);
@@ -1868,8 +2057,43 @@ impl<'p> Interp<'p> {
         Ok(())
     }
 
+    /// The variable `name` as seen from where the program is.
+    fn cell(&self, name: &str) -> Option<&Cell> {
+        self.locals.get(name).or_else(|| self.vars.get(name))
+    }
+
+    fn array(&self, id: usize) -> Option<&IndexMap<Vec<u8>, Val>> {
+        self.arrays.get(id)
+    }
+
+    fn new_array(&mut self, map: IndexMap<Vec<u8>, Val>) -> RResult<usize> {
+        if let Some(id) = self.free_arrays.pop()
+            && let Some(slot) = self.arrays.get_mut(id)
+        {
+            *slot = map;
+            return Ok(id);
+        }
+        if self.arrays.len() >= self.lim.max_array_entries {
+            return Err(AwkError::Limit("variables"));
+        }
+        self.arrays.push(map);
+        Ok(self.arrays.len() - 1)
+    }
+
+    fn free_array(&mut self, id: usize) {
+        if let Some(a) = self.arrays.get_mut(id) {
+            let freed = std::mem::take(a).iter().fold(0usize, |t, (k, v)| {
+                t.saturating_add(k.len())
+                    .saturating_add(val_len(v))
+                    .saturating_add(ENTRY_COST)
+            });
+            self.held = self.held.saturating_sub(freed);
+            self.free_arrays.push(id);
+        }
+    }
+
     fn scalar(&self, name: &str) -> Val {
-        match self.vars.get(name) {
+        match self.cell(name) {
             Some(Cell::Scalar(v)) => v.clone(),
             _ => Val::Uninit,
         }
@@ -1877,7 +2101,7 @@ impl<'p> Interp<'p> {
 
     /// A special variable as text, charging the copy.
     fn str_var(&mut self, name: &str) -> RResult<Vec<u8>> {
-        let v = match self.vars.get(name) {
+        let v = match self.cell(name) {
             Some(Cell::Scalar(v)) => self.to_str(v),
             _ => Vec::new(),
         };
@@ -1888,7 +2112,7 @@ impl<'p> Interp<'p> {
     /// Text of a value (numbers through `CONVFMT`).
     fn to_str(&self, v: &Val) -> Vec<u8> {
         match v {
-            Val::Num(n) => match self.vars.get("CONVFMT") {
+            Val::Num(n) => match self.cell("CONVFMT") {
                 Some(Cell::Scalar(Val::Str(f) | Val::StrNum(f))) => num_to_str(*n, f),
                 _ => num_to_str(*n, b"%.6g"),
             },
@@ -1899,7 +2123,7 @@ impl<'p> Interp<'p> {
     /// Text of a value for output (numbers through `OFMT`).
     fn to_out_str(&self, v: &Val) -> Vec<u8> {
         match v {
-            Val::Num(n) => match self.vars.get("OFMT") {
+            Val::Num(n) => match self.cell("OFMT") {
                 Some(Cell::Scalar(Val::Str(f) | Val::StrNum(f))) => num_to_str(*n, f),
                 _ => num_to_str(*n, b"%.6g"),
             },
@@ -1919,7 +2143,11 @@ impl<'p> Interp<'p> {
             return self.set_nf(v.num());
         }
         let add = val_len(&v);
-        let old = match self.vars.get_mut(name) {
+        let cell = match self.locals.get_mut(name) {
+            Some(c) => Some(c),
+            None => self.vars.get_mut(name),
+        };
+        let old = match cell {
             Some(Cell::Array(_)) => {
                 return Err(AwkError::Runtime(format!("{name} is an array")));
             }
@@ -1940,29 +2168,31 @@ impl<'p> Interp<'p> {
     }
 
     fn array_mut(&mut self, name: &str) -> RResult<&mut IndexMap<Vec<u8>, Val>> {
-        let fresh = match self.vars.get(name) {
-            None | Some(Cell::Scalar(Val::Uninit)) => true,
-            Some(Cell::Array(_)) => false,
+        let id = match self.cell(name) {
+            Some(Cell::Array(id)) => *id,
+            None | Some(Cell::Scalar(Val::Uninit)) => {
+                if self.cell(name).is_none() {
+                    if self.vars.len() >= self.lim.max_array_entries {
+                        return Err(AwkError::Limit("variables"));
+                    }
+                    self.charge(name.len().saturating_add(ENTRY_COST), 0)?;
+                }
+                let id = self.new_array(IndexMap::new())?;
+                match self.locals.get_mut(name) {
+                    Some(c) => *c = Cell::Array(id),
+                    None => {
+                        self.vars.insert(name.to_owned(), Cell::Array(id));
+                    }
+                }
+                id
+            }
             Some(Cell::Scalar(_)) => {
                 return Err(AwkError::Runtime(format!("{name} is a scalar")));
             }
         };
-        if fresh {
-            if self.vars.len() >= self.lim.max_array_entries {
-                return Err(AwkError::Limit("variables"));
-            }
-            let replaced = self
-                .vars
-                .insert(name.to_owned(), Cell::Array(IndexMap::new()))
-                .is_some();
-            if !replaced {
-                self.charge(name.len().saturating_add(ENTRY_COST), 0)?;
-            }
-        }
-        match self.vars.get_mut(name) {
-            Some(Cell::Array(a)) => Ok(a),
-            _ => Err(AwkError::Runtime(format!("{name} is a scalar"))),
-        }
+        self.arrays
+            .get_mut(id)
+            .ok_or_else(|| AwkError::Runtime(format!("{name} is no array")))
     }
 
     // --- records and fields ------------------------------------------------------------
@@ -2024,6 +2254,7 @@ impl<'p> Interp<'p> {
                 pat = format!("(?:{pat})|\n");
             }
             let re = self.regex_for(pat.as_bytes())?;
+            self.matching(&re, s.len())?;
             let mut last = 0usize;
             for m in re.find_iter(s) {
                 if m.end() == m.start() {
@@ -2196,7 +2427,7 @@ impl<'p> Interp<'p> {
         match lv {
             LValue::Var(n) if n == "NF" => Ok(Val::Num(self.nf() as f64)),
             LValue::Var(n) => {
-                let v = match self.vars.get(n) {
+                let v = match self.cell(n) {
                     Some(Cell::Array(_)) => {
                         return Err(AwkError::Runtime(format!("{n} is an array")));
                     }
@@ -2293,7 +2524,9 @@ impl<'p> Interp<'p> {
     fn eval(&mut self, e: &Expr) -> RResult<Val> {
         self.tick()?;
         self.depth = self.depth.saturating_add(1);
-        if self.depth > tree_depth(self.lim.max_depth).saturating_add(8) {
+        if self.depth > tree_depth(self.lim.max_depth).saturating_add(8)
+            || too_deep(self.lim.max_stack)
+        {
             self.depth = self.depth.saturating_sub(1);
             return Err(AwkError::Limit("nesting"));
         }
@@ -2312,6 +2545,7 @@ impl<'p> Interp<'p> {
             Expr::Regex(_) => {
                 let re = self.regex_of(e)?;
                 let rec = self.record()?;
+                self.matching(&re, rec.len())?;
                 Ok(Val::Num(f64::from(u8::from(re.is_match(&rec)))))
             }
             Expr::Group(v) => match v.as_slice() {
@@ -2352,8 +2586,8 @@ impl<'p> Interp<'p> {
             }
             Expr::In(idx, arr) => {
                 let key = self.subscript(idx)?;
-                let r = match self.vars.get(arr) {
-                    Some(Cell::Array(a)) => a.contains_key(&key),
+                let r = match self.cell(arr) {
+                    Some(Cell::Array(a)) => self.array(*a).is_some_and(|a| a.contains_key(&key)),
                     Some(Cell::Scalar(Val::Uninit)) | None => false,
                     Some(Cell::Scalar(_)) => {
                         return Err(AwkError::Runtime(format!("{arr} is a scalar")));
@@ -2365,6 +2599,7 @@ impl<'p> Interp<'p> {
                 let lv = self.eval(l)?;
                 let s = self.to_str(&lv);
                 let re = self.regex_of(r)?;
+                self.matching(&re, s.len())?;
                 let m = re.is_match(&s) != *neg;
                 Ok(Val::Num(f64::from(u8::from(m))))
             }
@@ -2421,7 +2656,184 @@ impl<'p> Interp<'p> {
                 Ok(Val::Num(if *prefix { new } else { old }))
             }
             Expr::Call(f, args) => self.call(*f, args),
+            Expr::User(f, args) => self.call_user(*f, args),
+            Expr::Getline(target, from) => self.getline(target.as_ref(), from.as_deref()),
         }
+    }
+
+    /// Runs a user function: scalars are passed by value, arrays by reference, and a
+    /// variable not used yet becomes an array of the caller's when the function makes it one.
+    fn call_user(&mut self, index: usize, args: &[Expr]) -> RResult<Val> {
+        let prog = self.prog;
+        let Some(function) = prog.functions.get(index) else {
+            return Err(AwkError::Runtime("no such function".into()));
+        };
+        if args.len() > function.params.len() {
+            return Err(AwkError::Runtime("too many arguments".into()));
+        }
+        let mut frame = HashMap::new();
+        // Parameters that borrow an array, and variables that may receive one.
+        let mut borrowed = Vec::new();
+        let mut untyped = Vec::new();
+        for (i, p) in function.params.iter().enumerate() {
+            let cell = match args.get(i) {
+                Some(Expr::Lv(LValue::Var(n))) if n != "NF" => match self.cell(n) {
+                    Some(Cell::Array(id)) => {
+                        borrowed.push(p);
+                        Cell::Array(*id)
+                    }
+                    Some(Cell::Scalar(Val::Uninit)) | None => {
+                        untyped.push((p, n));
+                        Cell::Scalar(Val::Uninit)
+                    }
+                    Some(Cell::Scalar(v)) => {
+                        let v = v.clone();
+                        self.work(val_len(&v))?;
+                        Cell::Scalar(v)
+                    }
+                },
+                Some(e) => Cell::Scalar(self.eval(e)?),
+                None => Cell::Scalar(Val::Uninit),
+            };
+            let held = match &cell {
+                Cell::Scalar(v) => val_len(v),
+                Cell::Array(_) => 0,
+            };
+            self.charge(held.saturating_add(p.len()).saturating_add(ENTRY_COST), 0)?;
+            frame.insert(p.clone(), cell);
+        }
+        let caller = std::mem::replace(&mut self.locals, frame);
+        let flow = self.exec_block(&function.body);
+        let mut frame = std::mem::replace(&mut self.locals, caller);
+        let flow = flow?;
+        for (p, n) in untyped {
+            if let Some(Cell::Array(id)) = frame.get(p)
+                && matches!(self.cell(n), None | Some(Cell::Scalar(Val::Uninit)))
+            {
+                let id = *id;
+                match self.locals.get_mut(n) {
+                    Some(c) => *c = Cell::Array(id),
+                    None => {
+                        if !self.vars.contains_key(n) {
+                            self.charge(n.len().saturating_add(ENTRY_COST), 0)?;
+                        }
+                        self.vars.insert(n.clone(), Cell::Array(id));
+                    }
+                }
+                frame.remove(p);
+                self.held = self.held.saturating_sub(p.len().saturating_add(ENTRY_COST));
+            }
+        }
+        for (p, cell) in frame {
+            let held = match cell {
+                Cell::Scalar(v) => val_len(&v),
+                Cell::Array(id) => {
+                    if !borrowed.contains(&&p) {
+                        self.free_array(id);
+                    }
+                    0
+                }
+            };
+            self.held = self
+                .held
+                .saturating_sub(held.saturating_add(p.len()).saturating_add(ENTRY_COST));
+        }
+        match flow {
+            Flow::Next | Flow::Exit => {
+                self.unwind = Some(flow);
+                Ok(Val::Uninit)
+            }
+            Flow::Return => Ok(std::mem::replace(&mut self.returned, Val::Uninit)),
+            Flow::Normal | Flow::Break | Flow::Continue => Ok(Val::Uninit),
+        }
+    }
+
+    /// The next record of the operands, applying the assignments between them.
+    fn main_record(&mut self) -> RResult<Option<Vec<u8>>> {
+        loop {
+            self.tick()?;
+            if let Some((data, mut pos)) = self.input.take() {
+                if let Some(rec) = self.next_record(&data, &mut pos)? {
+                    self.input = Some((data, pos));
+                    return Ok(Some(rec));
+                }
+                continue;
+            }
+            match self.sources.pop_front() {
+                None => return Ok(None),
+                Some(AwkSource::Assign(k, v)) => self.set_scalar(&k, Val::input(v))?,
+                Some(AwkSource::Unreadable { name, key }) => {
+                    return Err(AwkError::Unreadable { name, key });
+                }
+                Some(AwkSource::Input { name, data }) => {
+                    self.set_scalar(
+                        "FILENAME",
+                        Val::Str(name.map(String::into_bytes).unwrap_or_default()),
+                    )?;
+                    self.set_scalar("FNR", Val::Num(0.0))?;
+                    self.input = Some((data, 0));
+                }
+            }
+        }
+    }
+
+    /// The next record of the file `name`: `Err` in the inner result when it cannot be read.
+    fn file_record(&mut self, name: Vec<u8>) -> RResult<Result<Option<Vec<u8>>, ()>> {
+        if !self.streams.contains_key(&name) {
+            if self.streams.len() >= MAX_STREAMS {
+                return Err(AwkError::Limit("open files"));
+            }
+            let Some(data) = (self.reader)(&crate::shell::octets::decode(&name)) else {
+                return Ok(Err(()));
+            };
+            self.work(data.len())?;
+            self.charge(
+                data.len()
+                    .saturating_add(name.len())
+                    .saturating_add(ENTRY_COST),
+                0,
+            )?;
+            self.streams.insert(name.clone(), (data, 0));
+        }
+        let Some((data, mut pos)) = self.streams.remove(&name) else {
+            return Ok(Err(()));
+        };
+        let rec = self.next_record(&data, &mut pos)?;
+        self.streams.insert(name, (data, pos));
+        Ok(Ok(rec))
+    }
+
+    fn getline(&mut self, target: Option<&LValue>, from: Option<&Expr>) -> RResult<Val> {
+        let rec = match from {
+            Some(e) => {
+                let v = self.eval(e)?;
+                let name = self.to_str(&v);
+                match self.file_record(name)? {
+                    Ok(rec) => rec,
+                    Err(()) => return Ok(Val::Num(-1.0)),
+                }
+            }
+            None => {
+                let rec = self.main_record()?;
+                if rec.is_some() {
+                    self.incr_var("NR")?;
+                    self.incr_var("FNR")?;
+                }
+                rec
+            }
+        };
+        let Some(rec) = rec else {
+            return Ok(Val::Num(0.0));
+        };
+        self.check_len(&rec)?;
+        match target {
+            None => self.set_record(rec)?,
+            Some(lv) => {
+                let place = self.resolve_lv(lv)?;
+                self.set_place(&place, Val::input(rec))?;
+            }
+        }
+        Ok(Val::Num(1.0))
     }
 
     fn arg_num(&mut self, args: &[Expr], i: usize) -> RResult<Option<f64>> {
@@ -2452,7 +2864,8 @@ impl<'p> Interp<'p> {
             Builtin::Length => {
                 arity(0, 1)?;
                 if let Some(Expr::Lv(LValue::Var(n))) = args.first()
-                    && let Some(Cell::Array(a)) = self.vars.get(n)
+                    && let Some(Cell::Array(a)) = self.cell(n)
+                    && let Some(a) = self.array(*a)
                 {
                     return Ok(Val::Num(a.len() as f64));
                 }
@@ -2495,6 +2908,7 @@ impl<'p> Interp<'p> {
                 let pieces = match args.get(2) {
                     Some(Expr::Regex(_)) => {
                         let re = self.regex_of(args.get(2).unwrap_or(&Expr::Num(0.0)))?;
+                        self.matching(&re, s.len())?;
                         let mut v = Vec::new();
                         if !s.is_empty() {
                             let mut last = 0usize;
@@ -2565,6 +2979,7 @@ impl<'p> Interp<'p> {
                 };
                 let global = f == Builtin::Gsub;
                 self.work(target.len())?;
+                self.matching(&re, target.len())?;
                 let (result, count) = substitute(&re, &repl, &target, global, self.lim.max_string)?;
                 self.work(result.len())?;
                 self.steps = self.steps.saturating_add(count as u64);
@@ -2580,6 +2995,7 @@ impl<'p> Interp<'p> {
                 let s = self.arg_str(args, 0)?.unwrap_or_default();
                 let re = self.regex_of(args.get(1).unwrap_or(&Expr::Num(0.0)))?;
                 self.work(s.len())?;
+                self.matching(&re, s.len())?;
                 let (start, len) = match re.find(&s) {
                     Some(m) => ((m.start() + 1) as f64, (m.end() - m.start()) as f64),
                     None => (0.0, -1.0),
@@ -2655,6 +3071,21 @@ impl<'p> Interp<'p> {
                 }
                 Ok(Val::Str(s))
             }
+            Builtin::Close => {
+                arity(1, 1)?;
+                let name = self.arg_str(args, 0)?.unwrap_or_default();
+                Ok(Val::Num(match self.streams.remove(&name) {
+                    Some((data, _)) => {
+                        let freed = data
+                            .len()
+                            .saturating_add(name.len())
+                            .saturating_add(ENTRY_COST);
+                        self.held = self.held.saturating_sub(freed);
+                        0.0
+                    }
+                    None => -1.0,
+                }))
+            }
             Builtin::Fflush => {
                 arity(0, 1)?;
                 for a in args {
@@ -2668,6 +3099,9 @@ impl<'p> Interp<'p> {
     // --- statements -------------------------------------------------------------------------
 
     fn emit(&mut self, b: &[u8]) -> RResult<()> {
+        if self.unwind.is_some() {
+            return Ok(());
+        }
         self.work(b.len())?;
         if self.out.len().saturating_add(b.len()) > self.lim.max_output {
             let room = self.lim.max_output.saturating_sub(self.out.len());
@@ -2692,13 +3126,15 @@ impl<'p> Interp<'p> {
     fn exec(&mut self, s: &Stmt) -> RResult<Flow> {
         self.tick()?;
         self.depth = self.depth.saturating_add(1);
-        if self.depth > tree_depth(self.lim.max_depth).saturating_add(8) {
+        if self.depth > tree_depth(self.lim.max_depth).saturating_add(8)
+            || too_deep(self.lim.max_stack)
+        {
             self.depth = self.depth.saturating_sub(1);
             return Err(AwkError::Limit("nesting"));
         }
         let r = self.exec_inner(s);
         self.depth = self.depth.saturating_sub(1);
-        r
+        Ok(self.unwind.unwrap_or(r?))
     }
 
     fn exec_inner(&mut self, s: &Stmt) -> RResult<Flow> {
@@ -2793,8 +3229,11 @@ impl<'p> Interp<'p> {
                 Ok(Flow::Normal)
             }
             Stmt::ForIn(var, arr, body) => {
-                let keys: Vec<Vec<u8>> = match self.vars.get(arr) {
-                    Some(Cell::Array(a)) => a.keys().cloned().collect(),
+                let keys: Vec<Vec<u8>> = match self.cell(arr) {
+                    Some(Cell::Array(a)) => self
+                        .array(*a)
+                        .map(|a| a.keys().cloned().collect())
+                        .unwrap_or_default(),
                     Some(Cell::Scalar(Val::Uninit)) | None => Vec::new(),
                     Some(Cell::Scalar(_)) => {
                         return Err(AwkError::Runtime(format!("{arr} is a scalar")));
@@ -2816,6 +3255,13 @@ impl<'p> Interp<'p> {
                     return Err(AwkError::Unsupported("next in END".into()));
                 }
                 Ok(Flow::Next)
+            }
+            Stmt::Return(e) => {
+                self.returned = match e {
+                    Some(e) => self.eval(e)?,
+                    None => Val::Uninit,
+                };
+                Ok(Flow::Return)
             }
             Stmt::Exit(e) => {
                 if let Some(e) = e {
@@ -2883,6 +3329,10 @@ impl<'p> Interp<'p> {
                 }
                 _ => false,
             };
+            // A function in the pattern may have said `next` or `exit`.
+            if let Some(flow) = self.unwind.take() {
+                return Ok(flow);
+            }
             if !selected {
                 continue;
             }
@@ -2895,10 +3345,9 @@ impl<'p> Interp<'p> {
                     Flow::Normal
                 }
             };
-            match flow {
-                Flow::Next | Flow::Exit => return Ok(flow),
-                // `break`/`continue` outside a loop end the action.
-                _ => {}
+            // `break`/`continue` outside a loop end the action.
+            if let flow @ (Flow::Next | Flow::Exit) = self.unwind.take().unwrap_or(flow) {
+                return Ok(flow);
             }
         }
         Ok(Flow::Normal)
@@ -3082,14 +3531,34 @@ pub fn is_assignment(arg: &str) -> Option<(String, Vec<u8>)> {
     Some((name.to_owned(), unescape(value.as_bytes())))
 }
 
-/// Runs `prog` over `sources`.
+/// Runs `prog` over `sources`; `getline < file` finds no file.
 pub fn run(prog: &Program, sources: Vec<AwkSource>, env: &AwkEnv, lim: AwkLimits) -> AwkRun {
+    run_with_reader(prog, sources, env, lim, &mut |_| None)
+}
+
+/// Runs `prog` over `sources`, reading the files `getline <` names through `reader`.
+pub fn run_with_reader<'p>(
+    prog: &'p Program,
+    sources: Vec<AwkSource>,
+    env: &AwkEnv,
+    lim: AwkLimits,
+    reader: &'p mut FileReader<'p>,
+) -> AwkRun {
     let mut it = Interp {
         prog,
         lim,
         steps: 0,
         out: Vec::new(),
         vars: HashMap::new(),
+        locals: HashMap::new(),
+        arrays: Vec::new(),
+        free_arrays: Vec::new(),
+        unwind: None,
+        returned: Val::Uninit,
+        sources: VecDeque::from(sources),
+        input: None,
+        streams: HashMap::new(),
+        reader,
         record: Vec::new(),
         fields: Vec::new(),
         record_stale: false,
@@ -3104,15 +3573,16 @@ pub fn run(prog: &Program, sources: Vec<AwkSource>, env: &AwkEnv, lim: AwkLimits
         held: 0,
         fields_bytes: 0,
     };
-    let error = run_inner(&mut it, sources, env).err();
+    let error = run_inner(&mut it, env).err();
     AwkRun {
         stdout: it.out,
         status: it.status,
+        steps: it.steps,
         error,
     }
 }
 
-fn run_inner(it: &mut Interp<'_>, sources: Vec<AwkSource>, env: &AwkEnv) -> RResult<()> {
+fn run_inner(it: &mut Interp<'_>, env: &AwkEnv) -> RResult<()> {
     for (k, v) in SPECIALS {
         it.vars
             .insert((*k).to_owned(), Cell::Scalar(Val::Str(v.to_vec())));
@@ -3131,6 +3601,7 @@ fn run_inner(it: &mut Interp<'_>, sources: Vec<AwkSource>, env: &AwkEnv) -> RRes
             .saturating_add(ENTRY_COST);
         environ.insert(k.clone().into_bytes(), Val::input(v.clone().into_bytes()));
     }
+    let environ = it.new_array(environ)?;
     it.vars.insert("ENVIRON".into(), Cell::Array(environ));
     let mut argv = IndexMap::new();
     for (i, a) in env.argv.iter().take(it.lim.max_array_entries).enumerate() {
@@ -3143,6 +3614,7 @@ fn run_inner(it: &mut Interp<'_>, sources: Vec<AwkSource>, env: &AwkEnv) -> RRes
     it.charge(held, 0)?;
     it.vars
         .insert("ARGC".into(), Cell::Scalar(Val::Num(argv.len() as f64)));
+    let argv = it.new_array(argv)?;
     it.vars.insert("ARGV".into(), Cell::Array(argv));
     if let Some(fs) = &env.field_sep {
         // `-Ft` means a tab (POSIX).
@@ -3166,40 +3638,18 @@ fn run_inner(it: &mut Interp<'_>, sources: Vec<AwkSource>, env: &AwkEnv) -> RRes
         .rules
         .iter()
         .any(|r| matches!(r.pattern, Pattern::End));
-    let mut exited = it.run_rules(false, false)? == Flow::Exit;
+    let exited = it.run_rules(false, false)? == Flow::Exit;
     if !exited && (has_main || has_end) {
-        'sources: for src in sources {
-            match src {
-                AwkSource::Assign(k, v) => it.set_scalar(&k, Val::input(v))?,
-                AwkSource::Unreadable { name, key } => {
-                    return Err(AwkError::Unreadable { name, key });
-                }
-                AwkSource::Input { name, data } => {
-                    it.set_scalar(
-                        "FILENAME",
-                        Val::Str(name.map(String::into_bytes).unwrap_or_default()),
-                    )?;
-                    it.set_scalar("FNR", Val::Num(0.0))?;
-                    let mut pos = 0usize;
-                    while let Some(rec) = it.next_record(&data, &mut pos)? {
-                        it.tick()?;
-                        it.check_len(&rec)?;
-                        it.incr_var("NR")?;
-                        it.incr_var("FNR")?;
-                        it.set_record(rec)?;
-                        if !has_main {
-                            continue;
-                        }
-                        if it.run_rules(true, false)? == Flow::Exit {
-                            exited = true;
-                            break 'sources;
-                        }
-                    }
-                }
+        while let Some(rec) = it.main_record()? {
+            it.check_len(&rec)?;
+            it.incr_var("NR")?;
+            it.incr_var("FNR")?;
+            it.set_record(rec)?;
+            if has_main && it.run_rules(true, false)? == Flow::Exit {
+                break;
             }
         }
     }
-    let _ = exited;
     it.in_end = true;
     it.run_rules(false, true)?;
     Ok(())

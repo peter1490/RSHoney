@@ -8,7 +8,8 @@ use bytes::Bytes;
 use futures::StreamExt;
 use rsh_bus::{
     BusError, BusMetrics, ConsumerSource, ConsumerSpec, KvBucketSpec, KvEvent, KvSource,
-    OutboundMessage, Provisioner, Publisher, StorageKind, StreamSpec, Topology, header,
+    OutboundMessage, Provisioner, Publisher, StartTimeSpec, StorageKind, StreamSpec, Topology,
+    header,
 };
 
 /// Everything the suite needs from a backend.
@@ -683,6 +684,174 @@ async fn key_value(h: &Harness, ns: &str) {
     );
 }
 
+async fn key_listing(h: &Harness, ns: &str) {
+    let bucket = format!("{ns}_KEYS");
+    h.provisioner
+        .provision(&Topology {
+            kv_buckets: vec![KvBucketSpec {
+                bucket: bucket.clone(),
+                max_age_secs: 0,
+                per_key_ttl: true,
+                max_bytes: 0,
+                max_value_bytes: 0,
+                replicas: 1,
+                storage: StorageKind::Memory,
+            }],
+            ..Default::default()
+        })
+        .await
+        .expect("provision");
+    let kv = h.kv.open_kv(&bucket).await.expect("open");
+    let list = async |prefix: &str, limit: usize| {
+        let mut l = tokio::time::timeout(WAIT, kv.keys(prefix, limit))
+            .await
+            .expect("listing in time")
+            .expect("listing");
+        l.keys.sort();
+        l
+    };
+    let l = list("", 10).await;
+    assert!(l.keys.is_empty() && !l.truncated, "{}: {l:?}", h.name);
+
+    for key in ["a.1", "a.2", "a.3", "ab", "b.1"] {
+        kv.put(key, Bytes::from("v"), None).await.expect("put");
+    }
+    // Updated, deleted and expired keys.
+    kv.put("a.1", Bytes::from("v2"), None).await.expect("put");
+    kv.delete("a.2").await.expect("delete");
+    let ttl = Duration::from_secs(1);
+    let put_at = std::time::Instant::now();
+    kv.put("a.ttl", Bytes::from("t"), Some(ttl))
+        .await
+        .expect("put ttl");
+    let listed = list("a.", 10).await.keys;
+    // The key lives for at least `ttl` from the put. A listing that a loaded machine delayed
+    // past that may rightly lack it.
+    if put_at.elapsed() < ttl || listed.len() == 3 {
+        assert_eq!(listed, ["a.1", "a.3", "a.ttl"], "{}", h.name);
+    } else {
+        assert_eq!(listed, ["a.1", "a.3"], "{}", h.name);
+    }
+    tokio::time::sleep(Duration::from_millis(2_600)).await;
+
+    let l = list("a.", 10).await;
+    assert_eq!(l.keys, ["a.1", "a.3"], "{}", h.name);
+    assert!(!l.truncated);
+    assert_eq!(list("a", 10).await.keys, ["a.1", "a.3", "ab"], "{}", h.name);
+    assert_eq!(list("", 10).await.keys, ["a.1", "a.3", "ab", "b.1"]);
+    // The limit, and whether it cut anything.
+    let l = list("", 4).await;
+    assert!(l.keys.len() == 4 && !l.truncated, "{}: {l:?}", h.name);
+    let l = list("", 3).await;
+    assert!(l.keys.len() == 3 && l.truncated, "{}: {l:?}", h.name);
+    let l = list("a.", 1).await;
+    assert!(l.keys.len() == 1 && l.truncated, "{}: {l:?}", h.name);
+    let l = list("", 0).await;
+    assert!(l.keys.is_empty() && l.truncated, "{}: {l:?}", h.name);
+    let l = list("nothing.", 0).await;
+    assert!(l.keys.is_empty() && !l.truncated, "{}: {l:?}", h.name);
+
+    // By cursor: ascending, exclusive, and every key reached however small the page.
+    let after = async |prefix: &str, after: Option<&str>, limit: usize| {
+        tokio::time::timeout(WAIT, kv.keys_after(prefix, after, limit))
+            .await
+            .expect("listing in time")
+            .expect("listing")
+    };
+    for limit in [1, 2, 3, 10] {
+        let mut all: Vec<String> = Vec::new();
+        loop {
+            let l = after("", all.last().map(String::as_str), limit).await;
+            assert!(l.keys.len() <= limit, "{}: {l:?}", h.name);
+            all.extend(l.keys);
+            assert!(all.len() <= 4, "{}: {all:?}", h.name);
+            if !l.truncated {
+                break;
+            }
+        }
+        assert_eq!(all, ["a.1", "a.3", "ab", "b.1"], "{} by {limit}", h.name);
+    }
+    let l = after("a.", Some("a.1"), 10).await;
+    assert_eq!(l.keys, ["a.3"], "{}", h.name);
+    assert!(!l.truncated);
+    // `after` need not exist, nor be below the prefix.
+    assert_eq!(after("a", Some("a.2"), 10).await.keys, ["a.3", "ab"]);
+    assert!(after("a.", Some("b"), 10).await.keys.is_empty());
+    let l = after("", Some("ab"), 0).await;
+    assert!(l.keys.is_empty() && l.truncated, "{}: {l:?}", h.name);
+    let l = after("", Some("b.1"), 0).await;
+    assert!(l.keys.is_empty() && !l.truncated, "{}: {l:?}", h.name);
+
+    // Everything deleted: an empty listing, not a hang.
+    for key in ["a.1", "a.3", "ab", "b.1"] {
+        kv.delete(key).await.expect("delete");
+    }
+    let l = list("", 10).await;
+    assert!(l.keys.is_empty() && !l.truncated, "{}: {l:?}", h.name);
+}
+
+async fn start_time(h: &Harness, ns: &str) {
+    let s = format!("{ns}_EV");
+    h.provisioner
+        .provision(&Topology {
+            streams: vec![stream(&s, &[&format!("{ns}.ev.>")])],
+            consumers: vec![consumer(&s, "all")],
+            ..Default::default()
+        })
+        .await
+        .expect("provision");
+    let put = async |kind: &str, i: u32| {
+        h.publisher
+            .publish(msg(&format!("{ns}.ev.{kind}"), i))
+            .await
+            .expect("publish");
+        // Distinct store times.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    for i in 0..3 {
+        put("http", i).await;
+    }
+    put("ssh", 3).await;
+    put("http", 4).await;
+    // The times are the ones the bus stored, not the test's clock.
+    let all = h.consumers.bind_consumer(&s, "all").await.expect("bind");
+    let got = all.fetch(10, WAIT).await.expect("fetch");
+    assert_eq!(got.len(), 5, "{}", h.name);
+    let at = got[3].published;
+    let payloads = async |spec: StartTimeSpec| {
+        let c = h.consumers.bind_from_time(&spec).await.expect("bind");
+        let mut out = Vec::new();
+        for d in c.fetch(10, Duration::from_secs(2)).await.expect("fetch") {
+            out.push(String::from_utf8_lossy(&d.payload).into_owned());
+            d.ack().await.expect("ack");
+        }
+        (c, out)
+    };
+    let (_, from) = payloads(StartTimeSpec::new(&s, at)).await;
+    assert_eq!(from, ["payload-3", "payload-4"], "{}: at or after", h.name);
+    let mut http = StartTimeSpec::new(&s, at);
+    http.filter_subjects = vec![format!("{ns}.ev.http")];
+    let (_, from) = payloads(http).await;
+    assert_eq!(from, ["payload-4"], "{}: filtered", h.name);
+    // Nothing that late yet: what arrives afterwards is delivered.
+    let later = got[4].published + Duration::from_millis(5);
+    let (c, from) = payloads(StartTimeSpec::new(&s, later)).await;
+    assert!(from.is_empty(), "{}: {from:?}", h.name);
+    put("http", 5).await;
+    let next = c.fetch(10, WAIT).await.expect("fetch");
+    assert_eq!(next.len(), 1, "{}", h.name);
+    assert_eq!(next[0].payload, Bytes::from("payload-5"));
+    // The durable consumer is not disturbed.
+    let rest = all.fetch(10, WAIT).await.expect("fetch");
+    assert_eq!(rest.len(), 1, "{}", h.name);
+    // A missing stream is an error.
+    let missing = h
+        .consumers
+        .bind_from_time(&StartTimeSpec::new(format!("{ns}_NOPE"), at))
+        .await;
+    assert!(missing.is_err(), "{}", h.name);
+}
+
 /// Runs every case, each in a fresh namespace derived from `prefix`.
 pub async fn run_all(h: &Harness, prefix: &str) {
     publish_fetch_ack_in_order(h, &format!("{prefix}a")).await;
@@ -697,4 +866,6 @@ pub async fn run_all(h: &Harness, prefix: &str) {
     durable_resume_and_independent_consumers(h, &format!("{prefix}j")).await;
     filter_subjects(h, &format!("{prefix}k")).await;
     key_value(h, &format!("{prefix}l")).await;
+    key_listing(h, &format!("{prefix}m")).await;
+    start_time(h, &format!("{prefix}n")).await;
 }

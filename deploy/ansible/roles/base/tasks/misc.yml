@@ -35,6 +35,26 @@
     group: root
     mode: "0644"
 
+- name: Create the systemd manager drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/system.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Disable core dumps for every service
+  ansible.builtin.copy:
+    dest: /etc/systemd/system.conf.d/50-rsh.conf
+    content: |
+      [Manager]
+      # 1, not 0: with 0 the kernel still pipes a dump to a core_pattern program.
+      DefaultLimitCORE=1
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload systemd
+
 - name: Disable core dumps for login sessions
   ansible.builtin.copy:
     dest: /etc/security/limits.d/50-rsh.conf

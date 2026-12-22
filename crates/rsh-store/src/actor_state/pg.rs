@@ -226,16 +226,23 @@ impl PgActorStateStore {
         Ok((outcome, current.is_some()))
     }
 
-    async fn key_list(&self, namespace: &str, limit: usize) -> StoreResult<Vec<String>> {
-        validate(&self.limits, namespace, "", None)?;
+    async fn key_list(
+        &self,
+        namespace: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> StoreResult<Vec<String>> {
+        validate(&self.limits, namespace, after.unwrap_or(""), None)?;
         let limit = i64::try_from(limit.min(self.limits.max_entries)).unwrap_or(i64::MAX);
         sqlx::query_scalar(
             "SELECT key FROM actor_state \
              WHERE namespace = $1 AND (expires_at IS NULL OR expires_at > $2) \
-             ORDER BY key COLLATE \"C\" LIMIT $3",
+             AND ($3::text IS NULL OR key COLLATE \"C\" > $3) \
+             ORDER BY key COLLATE \"C\" LIMIT $4",
         )
         .bind(namespace)
         .bind(ts(self.now()))
+        .bind(after)
         .bind(limit)
         .fetch_all(&self.pool)
         .await
@@ -298,7 +305,7 @@ impl ActorStateStore for PgActorStateStore {
     ) -> BoxFuture<'a, Result<Vec<String>, PortError>> {
         Box::pin(async move {
             Ok(self
-                .timed("actor_keys", self.key_list(namespace, limit))
+                .timed("actor_keys", self.key_list(namespace, None, limit))
                 .await?)
         })
     }
@@ -410,6 +417,15 @@ impl CasActorStateStore for PgActorStateStore {
                 .await?;
             Ok(o)
         })
+    }
+
+    fn keys_after<'a>(
+        &'a self,
+        namespace: &'a str,
+        after: Option<&'a str>,
+        limit: usize,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(self.timed("actor_keys", self.key_list(namespace, after, limit)))
     }
 
     fn purge_expired(&self, limit: usize) -> BoxFuture<'_, StoreResult<u64>> {

@@ -1,45 +1,103 @@
 ---
 # Role `farm`: rsh-farm on a Z1 node (docs/07 §2.1 Z1). Every variable is
-# documented in meta/argument_specs.yml.
+# documented in meta/argument_specs.yml. `farm_config` is rsh-farm's own
+# configuration (crates/rsh-farm, `NodeConfig`), which refuses unknown keys:
+# deploy/tests/config/run.sh renders it from these defaults and the example
+# inventory and hands it to `rsh-farm --check` (deploy/validate.sh, CI).
 
 farm_farm_artifact: "{{ playbook_dir }}/../artifacts/rsh-farm-{{ farm_version }}-linux-{{ ansible_facts['architecture'] }}"
 farm_version: "0.0.0-placeholder"
 farm_sha256: "0000000000000000000000000000000000000000000000000000000000000000"
 farm_install_binary: true
+# farm-upgrade.yml sets false: it has drained the node, and starts it once itself.
+farm_restart_on_change: true
 
 farm_user: rsh-farm
 farm_uid: 65533
 farm_config_dir: /etc/rsh/farm
 farm_state_dir: /var/lib/rsh-farm
-farm_spool_dir: /var/spool/rsh-farm
+farm_spool_dir: /var/lib/rsh-farm/spool
 farm_recordings_dir: /var/lib/rsh-farm/recordings
 
-# Tunnel hub (flows sensor-tunnel, sensor-internal-tunnel). Must match the
-# zone model service wg_hub.
+# Name of this node in the desired state (farm_nodes[].name / decoy assignment).
+farm_node_name: "{{ inventory_hostname }}"
+
+# Sensor tunnel hub (flows sensor-tunnel, sensor-internal-tunnel). The port must
+# match the zone model service wg_hub. The hub is a userspace stack: no TUN
+# device, no route, no capability.
 farm_hub_port: 51820
-farm_hub_key_ref: "farm/{{ inventory_hostname }}/hub-key"
+farm_hub_key_ref: "farm/{{ inventory_hostname }}/hub-key"  # `rsh-edge genkey`
 
-# Decoy plane: decapsulated packets arrive on TUN interfaces owned by the
-# service account; decoy addresses are local on them and replies are routed
-# back into the tunnel by policy routing. The zone ruleset drops any packet
-# sourced from a decoy address that tries to leave by another interface.
-farm_tun_name: rshtun0
-farm_decoy_prefixes: []          # e.g. ["198.51.100.128/25"] (zone z1_decoys)
-farm_decoy_route_table: 100
+# Control plane (flow farm-config-pull). The URL must be https; the token is
+# this node's (POST /api/v1/farm-nodes/{id}/token, shown once), and the keys are
+# what `rsh-api --print-signing-key` prints. Public values: put them in the
+# inventory.
+farm_control_url: "https://rsh-api-nodes.rsh.internal.example:8443"
+farm_control_ca_ref: "pki/control-ca-cert"
+farm_node_token_ref: "farm/{{ inventory_hostname }}/node-token"
+farm_trusted_keys: {}            # {key id: hex public key}; required
 
-# Event bus: credentials that can only publish (NATS permissions defined on
-# the server side, see deploy/k8s/base/data/nats-accounts.md).
+# External sensors pull the signed desired state and kill list through this
+# node (flow sensor-config-pull; docs/02 §2.9): a TCP relay to the control
+# plane's node routes, so TLS stays end to end. The certificate of that route
+# must also carry the name the sensors use for this node's public address.
+farm_sensor_relay_enabled: true
+farm_sensor_relay_port: 8443
+farm_sensor_relay_connections: 256
+farm_sensor_relay_target: >-
+  {{ farm_control_url | urlsplit('hostname') }}:{{ farm_control_url | urlsplit('port') | default(443, true) }}
+
+# Event bus. Each farm node has its own NATS account: it publishes
+# rsh.farm.<id>.> and uses its own state bucket, nothing else
+# (deploy/tools/nats-accounts.py writes the accounts, deploy/k8s/base/data/nats.md
+# describes them). <id> is farm_bus_id.
 farm_bus_url: "tls://10.66.3.10:4222"
 farm_bus_creds_ref: "farm/{{ inventory_hostname }}/nats-publish-creds"
 farm_bus_ca_ref: "pki/bus-ca-cert"
+farm_bus_id: "{{ farm_node_name | regex_replace('[^A-Za-z0-9_-]', '_') }}"
+farm_bus_inbox_prefix: "_INBOX_farm.{{ farm_bus_id }}"
+# The account imports JetStream under this prefix, not $JS.API.
+farm_bus_api_prefix: RSHJS.API
+# Attacker state (files and accounts an attacker creates) across restarts. One
+# bucket per node, so a taken node cannot read or empty another's; the same
+# source reaches the same node while the node set does not change (sensors hash
+# the source over the farm nodes). The bucket must exist before rsh-farm starts
+# (rsh-workers `bus.topology.kv_buckets`, per_key_ttl). "" keeps state in memory.
+farm_state_bucket: "rsh-farm-state-{{ farm_bus_id }}"
+farm_event_spool_max_bytes: 8589934592  # 8 GiB of the spool quota
 
-# Storage: spool and recordings on a dedicated, provider-encrypted volume with
-# XFS project quotas. Empty device: plain directories (tests).
-farm_storage_device: ""
-farm_storage_mount: /var/lib/rsh-farm
-farm_quotas:
-  - { name: spool, id: 51, path: "{{ farm_spool_dir }}", hard: "20g" }
-  - { name: recordings, id: 52, path: "{{ farm_recordings_dir }}", hard: "200g" }
+# Recordings: object storage, with a write-only key (flow data-plane-objects).
+farm_s3_endpoint: "https://objects.example.net"
+farm_s3_region: "eu-example-1"
+farm_s3_bucket: rsh-captures
+farm_s3_access_key_id_ref: "farm/{{ inventory_hostname }}/s3-access-key-id"
+farm_s3_secret_access_key_ref: "farm/{{ inventory_hostname }}/s3-secret-access-key"
+
+# Recording manifests are signed with this node's own Ed25519 seed (64 hex
+# digits, `openssl rand -hex 32`). Without it every restart makes a new key and
+# old recordings no longer verify. rsh-farm logs the public key at start: add it
+# to rsh-api's `[evidence] recorder_keys_file`.
+farm_recorder_key_ref: "farm/{{ inventory_hostname }}/recorder-key"
+farm_recorder_key_id: "farm-{{ inventory_hostname_short }}"
+
+# Catalogue (personas/, bundles/, descriptors/<kind>/, tls/, certificates/) on
+# the controller, copied to <config_dir>/catalog. Empty: the directories are
+# created empty and every decoy that needs an entry is refused. Bundles must be
+# signed by one of `farm_bundle_keys` ({key id: hex public key}).
+farm_catalog_src: ""
+farm_bundle_keys: {}
+
+# Twins on this node (rsh-farm `twins` section) and the fake internet behind
+# them (`fakenet`). Both off by default: the zone model puts twins on twin
+# hosts, whose agent does not exist yet (deploy/README.md). Docker twins also
+# need the gateway image on the Docker host, which is never pulled:
+#   crates/rsh-twin/gateway/build.sh rsh-twin-gateway:latest
+farm_twins: {}
+farm_fakenet: {}
+# The egress host's CONNECT proxy, "address:port" (a literal address). Set
+# together with farm_fakenet; without it every payload fetch is refused. The
+# zone model and the proxy's allow list must then let this node reach it.
+farm_fetch_proxy: ""
 
 # Log relay for sensors (flow sensor-log-relay): syslog over TLS on tcp/6514,
 # forwarded with this host's own logs to the intake.
@@ -49,20 +107,86 @@ farm_log_relay_cert_ref: "farm/{{ inventory_hostname }}/log-relay-cert"
 farm_log_relay_key_ref: "farm/{{ inventory_hostname }}/log-relay-key"
 farm_log_relay_client_ca_ref: "pki/sensor-ca-cert"
 
-# Non-secret settings of rsh-farm, rendered to farm.yaml (placeholder schema
-# until rsh-farm defines one; see the cross-crate requests in deploy/README.md).
-farm_config:
-  hub:
-    listen: "0.0.0.0:{{ farm_hub_port }}"
-    private_key_file: "{{ farm_config_dir }}/hub.key"
-    tun: "{{ farm_tun_name }}"
+# Storage: spool and recordings on a dedicated, provider-encrypted volume with
+# XFS project quotas. Empty device: plain directories (tests).
+farm_storage_device: ""
+farm_storage_mount: /var/lib/rsh-farm
+farm_quotas:
+  - { name: spool, id: 51, path: "{{ farm_spool_dir }}", hard: "20g" }
+  - { name: recordings, id: 52, path: "{{ farm_recordings_dir }}", hard: "200g" }
+
+farm_config_base:
+  node:
+    name: "{{ farm_node_name }}"
+    state_dir: "{{ farm_state_dir }}/state"
+  desired_state:
+    url: "{{ farm_control_url }}/api/v1/nodes/desired-state"
+    ca_file: "{{ farm_config_dir }}/control-ca.pem"
+    token_file: "{{ farm_config_dir }}/node-token"
+    trusted_keys: "{{ farm_trusted_keys }}"
+  catalog:
+    personas_dir: "{{ farm_config_dir }}/catalog/personas"
+    bundles_dir: "{{ farm_config_dir }}/catalog/bundles"
+    descriptors_dir: "{{ farm_config_dir }}/catalog/descriptors"
+    tls_personas_dir: "{{ farm_config_dir }}/catalog/tls"
+    certificates_dir: "{{ farm_config_dir }}/catalog/certificates"
+    bundle_keys: "{{ farm_bundle_keys }}"
+    require_bundle_signature: true
+  frontend:
+    kind: tunnel
+    tunnel:
+      listen: "0.0.0.0:{{ farm_hub_port }}"
+      private_key_file: "{{ farm_config_dir }}/hub.key"
+      hub:
+        # Keys an operator revoked stay revoked across restarts.
+        revocation_file: "{{ farm_state_dir }}/hub-revocations"
   bus:
-    url: "{{ farm_bus_url }}"
-    creds_file: "{{ farm_config_dir }}/bus.creds"
-    ca_file: "{{ farm_config_dir }}/bus-ca.pem"
-  storage:
-    spool_dir: "{{ farm_spool_dir }}"
-    recordings_dir: "{{ farm_recordings_dir }}"
+    kind: nats
+    subject_prefix: "rsh.farm.{{ farm_bus_id }}"
+    nats:
+      servers: ["{{ farm_bus_url }}"]
+      inbox_prefix: "{{ farm_bus_inbox_prefix }}"
+      jetstream_api_prefix: "{{ farm_bus_api_prefix }}"
+      auth: { kind: credentials_file, path: "{{ farm_config_dir }}/bus.creds" }
+      tls: { require: true, ca_file: "{{ farm_config_dir }}/bus-ca.pem" }
+    spooling:
+      producer_id: "{{ farm_bus_id }}"
+      spool:
+        dir: "{{ farm_spool_dir }}/events"
+        max_bytes: "{{ farm_event_spool_max_bytes | int }}"
+  recorder:
+    sink:
+      kind: s3
+      endpoint: "{{ farm_s3_endpoint }}"
+      region: "{{ farm_s3_region }}"
+      bucket: "{{ farm_s3_bucket }}"
+      access_key_id_file: "{{ farm_config_dir }}/s3-access-key-id"
+      secret_access_key_file: "{{ farm_config_dir }}/s3-secret-access-key"
+      spool:
+        dir: "{{ farm_recordings_dir }}"
+    signing_key_file: "{{ farm_config_dir }}/recorder.key"
+    key_id: "{{ farm_recorder_key_id }}"
+  safety:
+    # The paths deploy/ansible/playbooks/kill-switch.yml writes.
+    kill_file: "{{ farm_state_dir }}/KILL"
+    decoy_kill_dir: "{{ farm_state_dir }}/kill"
+  ops:
+    listen: "127.0.0.1:9101"
+
+farm_config_state: >-
+  {{ {'state': {'kind': 'bus_kv', 'bucket': farm_state_bucket}} if farm_state_bucket else {} }}
+farm_config_twins: >-
+  {{ {'twins': {'pool': {'state_file': farm_state_dir ~ '/twin-pool.json'}} | combine(farm_twins, recursive=True)}
+     if farm_twins else {} }}
+farm_config_fetch: >-
+  {{ {'fetch_upstream': {'mode': 'connect_proxy', 'address': farm_fetch_proxy, 'resolve': 'proxy'}}
+     if farm_fetch_proxy else {} }}
+farm_config_fakenet: >-
+  {{ {'fakenet': {'config': farm_config_fetch} | combine(farm_fakenet, recursive=True)} if farm_fakenet else {} }}
+
+farm_config: >-
+  {{ farm_config_base
+     | combine(farm_config_state, farm_config_twins, farm_config_fakenet, recursive=True) }}
 
 farm_memory_max: 8G
 farm_tasks_max: 4096

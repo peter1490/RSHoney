@@ -1,8 +1,8 @@
 {
   "schema": "rsh-lab/compile@1",
   "profile": "nginx-1.30.9",
-  "digest": "8b6117a65c25f264c1fa663fffd2c3e6626a38fe2caeb67cbc2d36bc85aeb4a0",
-  "routes": 148,
+  "digest": "5758143243f79ae676d9d4ef2a6f80a60e2dda30d1ed2fff2832e38a5d8dca0d",
+  "routes": 289,
   "probes": [
     {
       "set": "http-core",
@@ -677,8 +677,8 @@
       "probe": "keepalive-default-11",
       "tier": "exact",
       "routes": [
-        "http-core.keepalive-default-11.0",
-        "http-core.keepalive-default-11.1"
+        "http-core.get-root.0",
+        "http-core.keepalive-two.0"
       ]
     },
     {
@@ -695,9 +695,9 @@
       "probe": "pipeline-three",
       "tier": "exact",
       "routes": [
+        "http-core.get-root.0",
         "http-core.pipeline-two.0",
-        "http-core.pipeline-three.1",
-        "http-core.pipeline-three.2"
+        "http-core.pipeline-three.1"
       ]
     },
     {
@@ -723,7 +723,7 @@
       "probe": "http10-no-host",
       "tier": "exact",
       "routes": [
-        "http-core.http10-no-host.0"
+        "http-core.get-root.0"
       ]
     },
     {
@@ -731,7 +731,7 @@
       "probe": "http10-host",
       "tier": "exact",
       "routes": [
-        "http-core.http10-no-host.0"
+        "http-core.get-root.0"
       ]
     },
     {
@@ -739,7 +739,7 @@
       "probe": "http10-keepalive",
       "tier": "exact",
       "routes": [
-        "http-core.http10-no-host.0",
+        "http-core.get-root.0",
         "http-core.http10-keepalive.0"
       ]
     },
@@ -796,7 +796,7 @@
       "probe": "host-empty",
       "tier": "exact",
       "routes": [
-        "http-core.host-empty.0"
+        "http-core.http11-no-host.0"
       ]
     },
     {
@@ -804,7 +804,7 @@
       "probe": "host-addr",
       "tier": "exact",
       "routes": [
-        "http-core.keepalive-default-11.1"
+        "http-core.get-root.0"
       ]
     },
     {
@@ -1076,7 +1076,7 @@
       "probe": "post-no-length",
       "tier": "exact",
       "routes": [
-        "http-core.post-no-length.0"
+        "http-core.post-root.0"
       ]
     },
     {
@@ -1084,7 +1084,7 @@
       "probe": "post-empty",
       "tier": "exact",
       "routes": [
-        "http-core.post-empty.0"
+        "http-core.post-root.0"
       ]
     },
     {
@@ -1438,12 +1438,2902 @@
       "routes": [
         "http-core.dnt-gpc.0"
       ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-cl0-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-cl0-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.plain-body0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-cl0-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.plain-body0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-cl0-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.plain-body0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-cl0-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-cl0-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST.close-body0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-cl0-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST.close-body0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-cl0-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST.close-body0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-nolength-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-nolength-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-nolength-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-nolength-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-nolength-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-nolength-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-nolength-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-nolength-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-large-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-large-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-large-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss1.0",
+        "class.http-forms.notfound-POST.plain-body1048577"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-large-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss2.0",
+        "class.http-forms.notfound-POST.plain-body1048577"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-large-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss3.0",
+        "class.http-forms.notfound-POST.plain-body1048577"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-large-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-large-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-large-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss1.0",
+        "class.http-forms.notfound-POST.close-body1048577"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-large-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss2.0",
+        "class.http-forms.notfound-POST.close-body1048577"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-large-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss3.0",
+        "class.http-forms.notfound-POST.close-body1048577"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-huge-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-large-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-huge-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss1.0",
+        "class.http-forms.notfound-POST.plain-body1073741825"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-huge-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss2.0",
+        "class.http-forms.notfound-POST.plain-body1073741825"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-huge-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss3.0",
+        "class.http-forms.notfound-POST.plain-body1073741825"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-huge-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-large-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-huge-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss1.0",
+        "class.http-forms.notfound-POST.close-body1073741825"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-huge-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss2.0",
+        "class.http-forms.notfound-POST.close-body1073741825"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-huge-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-large-miss3.0",
+        "class.http-forms.notfound-POST.close-body1073741825"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-chunked-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-chunked-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.plain-body-chunked"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-chunked-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.plain-body-chunked"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-chunked-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.plain-body-chunked"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-chunked-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-chunked-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST.close-body-chunked"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-chunked-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST.close-body-chunked"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-chunked-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST.close-body-chunked"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-index-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-about-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-about-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-about-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-about-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-two.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-two.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-continue-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-continue-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.plain-expect-100-continue"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-continue-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.plain-expect-100-continue"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-continue-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.plain-expect-100-continue"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-continue-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-continue-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-continue-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.close-expect-100-continue"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-continue-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.close-expect-100-continue"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-continue-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.close-expect-100-continue"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-continue-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-continue-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-continue-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.plain-expect-100-continue-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-continue-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.plain-expect-100-continue-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-continue-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.plain-expect-100-continue-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-continue-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-continue-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-continue-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST.close-expect-100-continue-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-continue-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST.close-expect-100-continue-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-continue-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST.close-expect-100-continue-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-continue-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-close-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-unknown-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-unknown-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.plain-expect-x-unknown"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-unknown-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.plain-expect-x-unknown"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-unknown-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.plain-expect-x-unknown"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-expect-unknown-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-unknown-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-unknown-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.close-expect-x-unknown"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-unknown-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.close-expect-x-unknown"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-unknown-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.close-expect-x-unknown"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-expect-unknown-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-unknown-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-unknown-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.plain-expect-x-unknown-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-unknown-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.plain-expect-x-unknown-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-unknown-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.plain-expect-x-unknown-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-expect-unknown-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-unknown-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-unknown-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST.close-expect-x-unknown-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-unknown-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST.close-expect-x-unknown-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-unknown-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST.close-expect-x-unknown-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-expect-unknown-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-close-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-nohost-hit",
+      "tier": "parametric",
+      "routes": [
+        "http-core.http11-no-host.0",
+        "param.http-forms._-p-"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss1.0",
+        "class.http-forms.notfound-GET.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss2.0",
+        "class.http-forms.notfound-GET.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss3.0",
+        "class.http-forms.notfound-GET.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-nohost-dir",
+      "tier": "parametric",
+      "routes": [
+        "http-forms.get-absent-nohost-dir.0",
+        "param.http-forms._-p-"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-nohost-err",
+      "tier": "parametric",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "param.http-forms._-p-"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-nohost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.http11-no-host.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss1.0",
+        "class.http-forms.notfound-GET.close-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss2.0",
+        "class.http-forms.notfound-GET.close-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss3.0",
+        "class.http-forms.notfound-GET.close-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-nohost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-nohost-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-emptyhost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.http11-no-host.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-emptyhost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss1.0",
+        "class.http-forms.notfound-GET.plain-host-empty"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-emptyhost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss2.0",
+        "class.http-forms.notfound-GET.plain-host-empty"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-emptyhost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss3.0",
+        "class.http-forms.notfound-GET.plain-host-empty"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-emptyhost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-emptyhost-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-emptyhost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.http11-no-host.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-emptyhost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss1.0",
+        "class.http-forms.notfound-GET.close-host-empty"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-emptyhost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss2.0",
+        "class.http-forms.notfound-GET.close-host-empty"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-emptyhost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-miss3.0",
+        "class.http-forms.notfound-GET.close-host-empty"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-emptyhost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-emptyhost-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-otherhost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-otherhost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-otherhost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-otherhost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-otherhost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-otherhost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-otherhost-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-otherhost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-otherhost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-otherhost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-otherhost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-otherhost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-close-otherhost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-otherhost-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-iphost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-iphost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.plain-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-iphost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.plain-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-iphost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.plain-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-iphost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-iphost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-iphost-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-iphost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-iphost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.close-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-iphost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.close-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-iphost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.close-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-iphost-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-close-iphost-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-iphost-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-nohost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-nohost-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "class.http-forms.notfound-HEAD.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "class.http-forms.notfound-HEAD.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "class.http-forms.notfound-HEAD.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-iphost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-iphost-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-iphost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss1.0",
+        "class.http-forms.notfound-HEAD.plain-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-iphost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss2.0",
+        "class.http-forms.notfound-HEAD.plain-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-iphost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss3.0",
+        "class.http-forms.notfound-HEAD.plain-host-address"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-nohost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-nohost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.keep-alive-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.keep-alive-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.keep-alive-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-nohost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss1.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss2.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss3.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.plain-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-nohost-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-iphost-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-nohost-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss1.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-nohost-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss2.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-nohost-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss3.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive-host-absent"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-close-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-root-minimal.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss1.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss2.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-expect-continue-miss3.0",
+        "class.http-forms.notfound-GET-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-err",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-nohost-err.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-iphost-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss1.0",
+        "class.http-forms.notfound-HEAD.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss2.0",
+        "class.http-forms.notfound-HEAD.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss3.0",
+        "class.http-forms.notfound-HEAD.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-11-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss1.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss2.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss3.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-10-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-absent-10-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss1.0",
+        "class.http-forms.notfound-HEAD.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss2.0",
+        "class.http-forms.notfound-HEAD.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss3.0",
+        "class.http-forms.notfound-HEAD.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-10-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-11-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.head-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss1.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss2.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-10-nohost-miss3.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-10-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-close-10-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-iphost-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss1.0",
+        "class.http-forms.notfound-HEAD.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss2.0",
+        "class.http-forms.notfound-HEAD.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss3.0",
+        "class.http-forms.notfound-HEAD.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-11-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-iphost-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss1.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss2.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.head-absent-iphost-miss3.0",
+        "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "head-ka-10-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.plain-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.plain-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.plain-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-11-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.plain-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.plain-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.plain-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-close-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-absent-10-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST.close-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST.close-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST.close-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-close-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-11-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-root.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss1.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.close-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss2.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.close-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-close-cl0-miss3.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.close-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-close-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-close-10-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-11-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-11-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST.keep-alive-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-11-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST.keep-alive-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-11-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST.keep-alive-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-11-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-11-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-10-hit",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-cl0-hit.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-10-miss1",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss1.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.keep-alive-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-10-miss2",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss2.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.keep-alive-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-10-miss3",
+      "tier": "class",
+      "routes": [
+        "http-forms.post-absent-cl0-miss3.0",
+        "class.http-forms.notfound-POST-HTTP_1.0.keep-alive-body1"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-10-dir",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-expect-continue-dir.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "post-ka-10-err",
+      "tier": "exact",
+      "routes": [
+        "http-forms.post-absent-11-err.0"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-err2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err2.0",
+        "class.http-forms.bad-uri-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-11-err3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err3.0",
+        "class.http-forms.bad-uri-GET.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-err2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err2.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-absent-10-err3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err3.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.plain"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-err2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err2.0",
+        "class.http-forms.bad-uri-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-11-err3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err3.0",
+        "class.http-forms.bad-uri-GET.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-err2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err2.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-close-10-err3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err3.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.close"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-err2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err2.0",
+        "class.http-forms.bad-uri-GET.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-11-err3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err3.0",
+        "class.http-forms.bad-uri-GET.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-err2",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err2.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.keep-alive"
+      ]
+    },
+    {
+      "set": "http-forms",
+      "probe": "get-ka-10-err3",
+      "tier": "class",
+      "routes": [
+        "http-forms.get-absent-11-err3.0",
+        "class.http-forms.bad-uri-GET-HTTP_1.0.keep-alive"
+      ]
     }
   ],
   "proposals": [
     {
       "kind": "class",
-      "family": "absolute-uri",
+      "family": "absolute-uri@GET.close",
       "route": "",
       "members": [
         "http-core/absolute-uri-self#0",
@@ -1452,7 +4342,6 @@
         "http-core/absolute-uri-https#0",
         "http-core/absolute-uri-ftp#0",
         "http-core/absolute-uri-no-path#0",
-        "http-core/absolute-uri-host-missing#0",
         "http-core/authority-form-get#0"
       ],
       "trained": [
@@ -1464,30 +4353,10 @@
       ],
       "held_out": [
         "http-core/absolute-uri-proxy#0",
-        "http-core/absolute-uri-host-missing#0",
         "http-core/absolute-uri-self#0"
       ],
       "accepted": false,
       "reason": "http-core/absolute-uri-other-host#0 answers differently from http-core/absolute-uri-no-path#0: first differing byte 95: \"plain\\\\r\\\\nContent-Length: 95\\\\r\\\\nLast-Modified…(+192 bytes)\" vs \"html\\\\r\\\\nContent-Length: 1380\\\\r\\\\nLast-Modifie…(+1479 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/plain'\" vs \"- raw: 'Content-Type: text/html'\""
-    },
-    {
-      "kind": "class",
-      "family": "absolute-uri path /",
-      "route": "class.http-core.absolute-uri.p8a5edab2",
-      "members": [
-        "http-core/absolute-uri-proxy#0",
-        "http-core/absolute-uri-https#0",
-        "http-core/absolute-uri-host-missing#0"
-      ],
-      "trained": [
-        "http-core/absolute-uri-https#0",
-        "http-core/absolute-uri-proxy#0"
-      ],
-      "held_out": [
-        "http-core/absolute-uri-host-missing#0"
-      ],
-      "accepted": false,
-      "reason": "held-out http-core/absolute-uri-host-missing is not predicted: m0/status : bytes differ at byte 0 (expected HTTP/1.1 400 Bad Request\\r\\n, got HTTP/1.1 200 OK\\r\\n)"
     },
     {
       "kind": "class",
@@ -1528,8 +4397,6 @@
       "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
       "exceptions": [
         "http-core/get-root#0",
-        "http-core/get-root-minimal#0",
-        "http-core/get-root-curl#0",
         "http-core/get-index-html#0",
         "http-core/get-about#0",
         "http-core/get-contact#0",
@@ -1579,18 +4446,20 @@
         "http-core/if-range-wrong#0",
         "http-core/if-range-date#0",
         "http-core/connection-upper#0",
-        "http-core/connection-list#0",
         "http-core/te-trailers#0",
-        "http-core/keepalive-timeout#0",
-        "http-core/host-empty#0",
-        "http-core/host-addr#0",
-        "http-core/host-addr-port#0",
         "http-core/host-localhost#0",
         "http-core/host-unknown#0",
         "http-core/host-random#0",
         "http-core/host-port-mismatch#0",
         "http-core/host-port-empty#0",
-        "http-core/host-port-invalid#0"
+        "http-core/host-trailing-dot#0",
+        "http-core/host-upper#0",
+        "http-core/host-underscore#0",
+        "http-core/host-long#0",
+        "http-core/ae-gzip#0",
+        "http-core/ae-gzip-html#0",
+        "http-core/ae-br#0",
+        "http-core/ae-identity-refused#0"
       ]
     },
     {
@@ -1669,27 +4538,6 @@
     },
     {
       "kind": "class",
-      "family": "root@GET",
-      "route": "",
-      "members": [
-        "http-core/get-root#0",
-        "http-core/get-root-minimal#0",
-        "http-core/get-root-curl#0",
-        "http-core/get-root-query#0"
-      ],
-      "trained": [
-        "http-core/get-root-query#0",
-        "http-core/get-root#0",
-        "http-core/get-root-minimal#0"
-      ],
-      "held_out": [
-        "http-core/get-root-curl#0"
-      ],
-      "accepted": false,
-      "reason": "http-core/get-root-minimal#0 answers differently from http-core/get-root-query#0: first differing byte 69: \"1 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1510 bytes)\" vs \"4 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1505 bytes)\"; generalised forms differ: \"- raw: 'Connection: keep-alive'\" vs \"- raw: 'Connection: close'\""
-    },
-    {
-      "kind": "class",
       "family": "static",
       "route": "",
       "members": [
@@ -1730,13 +4578,1666 @@
       "reason": "http-core/get-favicon#0 answers differently from http-core/get-dir-index#0: first differing byte 90: \"image/x-icon\\\\r\\\\nContent-Length: 1150\\\\r\\\\nLast…(+1257 bytes)\" vs \"text/html\\\\r\\\\nContent-Length: 956\\\\r\\\\nLast-Mod…(+1059 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: image/x-icon'\" vs \"- raw: 'Content-Type: text/html'\""
     },
     {
+      "kind": "class",
+      "family": "bad-uri@GET@HTTP_1.0.plain",
+      "route": "class.http-forms.bad-uri-GET-HTTP_1.0.plain",
+      "members": [
+        "http-forms/get-absent-10-err#0",
+        "http-forms/get-absent-10-err2#0",
+        "http-forms/get-absent-10-err3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-10-err2#0",
+        "http-forms/get-absent-10-err3#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-10-err#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/http10-host#0",
+        "http-forms/get-absent-10-hit#0",
+        "http-forms/get-absent-10-dir#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "bad-uri@GET@HTTP_1.0.close",
+      "route": "class.http-forms.bad-uri-GET-HTTP_1.0.close",
+      "members": [
+        "http-forms/get-close-10-err#0",
+        "http-forms/get-close-10-err2#0",
+        "http-forms/get-close-10-err3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-10-err#0",
+        "http-forms/get-close-10-err3#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-10-err2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-close-10-hit#0",
+        "http-forms/get-close-10-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/get-close-10-hit#0",
+            "http-forms/get-close-10-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "bad-uri@GET@HTTP_1.0.keep-alive",
+      "route": "class.http-forms.bad-uri-GET-HTTP_1.0.keep-alive",
+      "members": [
+        "http-forms/get-ka-10-err#0",
+        "http-forms/get-ka-10-err2#0",
+        "http-forms/get-ka-10-err3#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-10-err2#0",
+        "http-forms/get-ka-10-err#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-10-err3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-ka-10-hit#0",
+        "http-forms/get-ka-10-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/get-ka-10-hit#0",
+            "http-forms/get-ka-10-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "bad-uri@GET.plain",
+      "route": "class.http-forms.bad-uri-GET.plain",
+      "members": [
+        "http-forms/get-absent-otherhost-err#0",
+        "http-forms/get-absent-11-err#0",
+        "http-forms/get-absent-11-err2#0",
+        "http-forms/get-absent-11-err3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-11-err#0",
+        "http-forms/get-absent-11-err2#0",
+        "http-forms/get-absent-otherhost-err#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-11-err3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 3 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/get-root-minimal#0",
+        "http-core/get-root-curl#0",
+        "http-forms/get-absent-index-html#0",
+        "http-forms/get-absent-about-html#0",
+        "http-forms/get-absent-contact-html#0",
+        "http-forms/get-absent-robots-txt#0",
+        "http-forms/get-absent-favicon-ico#0",
+        "http-forms/get-absent-sitemap-xml#0",
+        "http-forms/get-absent-well-known-security-txt#0",
+        "http-forms/get-absent-assets-css-site-css#0",
+        "http-forms/get-absent-assets-js-site-js#0",
+        "http-forms/get-absent-assets-img-logo-svg#0",
+        "http-forms/get-absent-downloads-price-list-2026-csv#0",
+        "http-forms/get-absent-downloads-terms-txt#0",
+        "http-forms/get-absent-docs-slash#0",
+        "http-forms/get-absent-docs-getting-started-html#0",
+        "http-forms/get-absent-downloads#0",
+        "http-forms/get-absent-downloads-slash#0",
+        "http-forms/get-absent-downloads-archive-slash#0",
+        "http-forms/get-absent-otherhost-hit#0",
+        "http-forms/get-absent-otherhost-dir#0",
+        "http-forms/get-absent-11-hit#0",
+        "http-forms/get-absent-11-dir#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "bad-uri@GET.close",
+      "route": "class.http-forms.bad-uri-GET.close",
+      "members": [
+        "http-forms/get-close-otherhost-err#0",
+        "http-forms/get-close-11-err#0",
+        "http-forms/get-close-11-err2#0",
+        "http-forms/get-close-11-err3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-11-err2#0",
+        "http-forms/get-close-11-err3#0",
+        "http-forms/get-close-otherhost-err#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-11-err#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 3 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "bad-uri@GET.keep-alive",
+      "route": "class.http-forms.bad-uri-GET.keep-alive",
+      "members": [
+        "http-forms/get-ka-11-err#0",
+        "http-forms/get-ka-11-err2#0",
+        "http-forms/get-ka-11-err3#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-11-err3#0",
+        "http-forms/get-ka-11-err2#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-11-err#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/keepalive-timeout#0",
+        "http-forms/get-ka-index-html#0",
+        "http-forms/get-ka-about-html#0",
+        "http-forms/get-ka-contact-html#0",
+        "http-forms/get-ka-robots-txt#0",
+        "http-forms/get-ka-favicon-ico#0",
+        "http-forms/get-ka-sitemap-xml#0",
+        "http-forms/get-ka-well-known-security-txt#0",
+        "http-forms/get-ka-assets-css-site-css#0",
+        "http-forms/get-ka-assets-js-site-js#0",
+        "http-forms/get-ka-assets-img-logo-svg#0",
+        "http-forms/get-ka-downloads-price-list-2026-csv#0",
+        "http-forms/get-ka-downloads-terms-txt#0",
+        "http-forms/get-ka-docs-slash#0",
+        "http-forms/get-ka-docs-getting-started-html#0",
+        "http-forms/get-ka-downloads#0",
+        "http-forms/get-ka-downloads-slash#0",
+        "http-forms/get-ka-downloads-archive-slash#0",
+        "http-forms/get-ka-11-hit#0",
+        "http-forms/get-ka-11-dir#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "dir-redirect@GET.plain",
+      "route": "class.http-forms.dir-redirect-GET.plain",
+      "members": [
+        "http-forms/get-absent-downloads#0",
+        "http-forms/get-absent-otherhost-dir#0",
+        "http-forms/get-absent-11-dir#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-11-dir#0",
+        "http-forms/get-absent-downloads#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-otherhost-dir#0"
+      ],
+      "accepted": false,
+      "reason": "held-out http-forms/get-absent-otherhost-dir is not predicted: m0/h/location/0 : bytes differ at byte 0 (expected Location: http://other.example.net/docs/\\r\\n, got Location: http://www.northwind-trading.example/docs/\\r\\n)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET@HTTP_1.0.plain-host-absent",
+      "route": "class.http-forms.notfound-GET-HTTP_1.0.plain-host-absent",
+      "members": [
+        "http-forms/get-absent-10-nohost-miss1#0",
+        "http-forms/get-absent-10-nohost-miss2#0",
+        "http-forms/get-absent-10-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-10-nohost-miss2#0",
+        "http-forms/get-absent-10-nohost-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-10-nohost-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/http10-no-host#0",
+        "http-forms/get-absent-10-nohost-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-core/http10-no-host#0",
+            "http-forms/get-absent-10-nohost-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET@HTTP_1.0.plain",
+      "route": "class.http-forms.notfound-GET-HTTP_1.0.plain",
+      "members": [
+        "http-forms/get-absent-10-miss1#0",
+        "http-forms/get-absent-10-miss2#0",
+        "http-forms/get-absent-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-10-miss3#0",
+        "http-forms/get-absent-10-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-10-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET@HTTP_1.0.close",
+      "route": "class.http-forms.notfound-GET-HTTP_1.0.close",
+      "members": [
+        "http-forms/get-close-10-miss1#0",
+        "http-forms/get-close-10-miss2#0",
+        "http-forms/get-close-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-10-miss2#0",
+        "http-forms/get-close-10-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-10-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET@HTTP_1.0.keep-alive-host-absent",
+      "route": "class.http-forms.notfound-GET-HTTP_1.0.keep-alive-host-absent",
+      "members": [
+        "http-forms/get-ka-10-nohost-miss1#0",
+        "http-forms/get-ka-10-nohost-miss2#0",
+        "http-forms/get-ka-10-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-10-nohost-miss3#0",
+        "http-forms/get-ka-10-nohost-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-10-nohost-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-ka-10-nohost-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/get-ka-10-nohost-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET@HTTP_1.0.keep-alive",
+      "route": "class.http-forms.notfound-GET-HTTP_1.0.keep-alive",
+      "members": [
+        "http-forms/get-ka-10-miss1#0",
+        "http-forms/get-ka-10-miss2#0",
+        "http-forms/get-ka-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-10-miss1#0",
+        "http-forms/get-ka-10-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-10-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.plain-host-absent",
+      "route": "class.http-forms.notfound-GET.plain-host-absent",
+      "members": [
+        "http-forms/get-absent-nohost-miss1#0",
+        "http-forms/get-absent-nohost-miss2#0",
+        "http-forms/get-absent-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-nohost-miss2#0",
+        "http-forms/get-absent-nohost-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-nohost-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.plain-host-empty",
+      "route": "class.http-forms.notfound-GET.plain-host-empty",
+      "members": [
+        "http-forms/get-absent-emptyhost-miss1#0",
+        "http-forms/get-absent-emptyhost-miss2#0",
+        "http-forms/get-absent-emptyhost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-emptyhost-miss1#0",
+        "http-forms/get-absent-emptyhost-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-emptyhost-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.plain",
+      "route": "class.http-forms.notfound-GET.plain",
+      "members": [
+        "http-forms/get-absent-otherhost-miss1#0",
+        "http-forms/get-absent-otherhost-miss2#0",
+        "http-forms/get-absent-otherhost-miss3#0",
+        "http-forms/get-absent-11-miss1#0",
+        "http-forms/get-absent-11-miss2#0",
+        "http-forms/get-absent-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-otherhost-miss1#0",
+        "http-forms/get-absent-11-miss1#0",
+        "http-forms/get-absent-otherhost-miss2#0",
+        "http-forms/get-absent-11-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-otherhost-miss3#0",
+        "http-forms/get-absent-11-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 4 member(s); 2 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.plain-expect-100-continue",
+      "route": "class.http-forms.notfound-GET.plain-expect-100-continue",
+      "members": [
+        "http-forms/get-absent-expect-continue-miss1#0",
+        "http-forms/get-absent-expect-continue-miss2#0",
+        "http-forms/get-absent-expect-continue-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-expect-continue-miss1#0",
+        "http-forms/get-absent-expect-continue-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-expect-continue-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-absent-expect-continue-hit#0",
+        "http-forms/get-absent-expect-continue-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/get-absent-expect-continue-hit#0",
+            "http-forms/get-absent-expect-continue-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.plain-expect-x-unknown",
+      "route": "class.http-forms.notfound-GET.plain-expect-x-unknown",
+      "members": [
+        "http-forms/get-absent-expect-unknown-miss1#0",
+        "http-forms/get-absent-expect-unknown-miss2#0",
+        "http-forms/get-absent-expect-unknown-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-expect-unknown-miss3#0",
+        "http-forms/get-absent-expect-unknown-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-expect-unknown-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-absent-expect-unknown-hit#0",
+        "http-forms/get-absent-expect-unknown-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/get-absent-expect-unknown-hit#0",
+            "http-forms/get-absent-expect-unknown-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.plain-host-address",
+      "route": "class.http-forms.notfound-GET.plain-host-address",
+      "members": [
+        "http-forms/get-absent-iphost-miss1#0",
+        "http-forms/get-absent-iphost-miss2#0",
+        "http-forms/get-absent-iphost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-iphost-miss3#0",
+        "http-forms/get-absent-iphost-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-iphost-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-absent-iphost-hit#0",
+        "http-forms/get-absent-iphost-dir#0",
+        "http-forms/get-absent-iphost-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.close-host-absent",
+      "route": "class.http-forms.notfound-GET.close-host-absent",
+      "members": [
+        "http-forms/get-close-nohost-miss1#0",
+        "http-forms/get-close-nohost-miss2#0",
+        "http-forms/get-close-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-nohost-miss3#0",
+        "http-forms/get-close-nohost-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-nohost-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.close-host-empty",
+      "route": "class.http-forms.notfound-GET.close-host-empty",
+      "members": [
+        "http-forms/get-close-emptyhost-miss1#0",
+        "http-forms/get-close-emptyhost-miss2#0",
+        "http-forms/get-close-emptyhost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-emptyhost-miss3#0",
+        "http-forms/get-close-emptyhost-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-emptyhost-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.close",
+      "route": "class.http-forms.notfound-GET.close",
+      "members": [
+        "http-forms/get-close-otherhost-miss1#0",
+        "http-forms/get-close-otherhost-miss2#0",
+        "http-forms/get-close-otherhost-miss3#0",
+        "http-forms/get-close-11-miss1#0",
+        "http-forms/get-close-11-miss2#0",
+        "http-forms/get-close-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-11-miss1#0",
+        "http-forms/get-close-otherhost-miss1#0",
+        "http-forms/get-close-11-miss3#0",
+        "http-forms/get-close-11-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-otherhost-miss2#0",
+        "http-forms/get-close-otherhost-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 4 member(s); 2 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.close-expect-100-continue",
+      "route": "class.http-forms.notfound-GET.close-expect-100-continue",
+      "members": [
+        "http-forms/get-close-expect-continue-miss1#0",
+        "http-forms/get-close-expect-continue-miss2#0",
+        "http-forms/get-close-expect-continue-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-expect-continue-miss2#0",
+        "http-forms/get-close-expect-continue-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-expect-continue-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-close-expect-continue-hit#0",
+        "http-forms/get-close-expect-continue-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/get-close-expect-continue-hit#0",
+            "http-forms/get-close-expect-continue-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.close-expect-x-unknown",
+      "route": "class.http-forms.notfound-GET.close-expect-x-unknown",
+      "members": [
+        "http-forms/get-close-expect-unknown-miss1#0",
+        "http-forms/get-close-expect-unknown-miss2#0",
+        "http-forms/get-close-expect-unknown-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-expect-unknown-miss1#0",
+        "http-forms/get-close-expect-unknown-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-expect-unknown-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/get-close-expect-unknown-hit#0",
+        "http-forms/get-close-expect-unknown-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/get-close-expect-unknown-hit#0",
+            "http-forms/get-close-expect-unknown-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.close-host-address",
+      "route": "class.http-forms.notfound-GET.close-host-address",
+      "members": [
+        "http-forms/get-close-iphost-miss1#0",
+        "http-forms/get-close-iphost-miss2#0",
+        "http-forms/get-close-iphost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-close-iphost-miss1#0",
+        "http-forms/get-close-iphost-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-iphost-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/host-addr#0",
+        "http-core/host-addr-port#0",
+        "http-core/host-ipv6#0",
+        "http-forms/get-close-iphost-hit#0",
+        "http-forms/get-close-iphost-dir#0",
+        "http-forms/get-close-iphost-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@GET.keep-alive",
+      "route": "class.http-forms.notfound-GET.keep-alive",
+      "members": [
+        "http-forms/get-ka-11-miss1#0",
+        "http-forms/get-ka-11-miss2#0",
+        "http-forms/get-ka-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-11-miss3#0",
+        "http-forms/get-ka-11-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-11-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD@HTTP_1.0.plain-host-absent",
+      "route": "class.http-forms.notfound-HEAD-HTTP_1.0.plain-host-absent",
+      "members": [
+        "http-forms/head-absent-10-nohost-miss1#0",
+        "http-forms/head-absent-10-nohost-miss2#0",
+        "http-forms/head-absent-10-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-10-nohost-miss1#0",
+        "http-forms/head-absent-10-nohost-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-10-nohost-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-absent-10-nohost-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/head-absent-10-nohost-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD@HTTP_1.0.plain",
+      "route": "class.http-forms.notfound-HEAD-HTTP_1.0.plain",
+      "members": [
+        "http-forms/head-absent-10-miss1#0",
+        "http-forms/head-absent-10-miss2#0",
+        "http-forms/head-absent-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-10-miss1#0",
+        "http-forms/head-absent-10-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-10-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-absent-10-hit#0",
+        "http-forms/head-absent-10-dir#0",
+        "http-forms/head-absent-10-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD@HTTP_1.0.close",
+      "route": "class.http-forms.notfound-HEAD-HTTP_1.0.close",
+      "members": [
+        "http-forms/head-close-10-miss1#0",
+        "http-forms/head-close-10-miss2#0",
+        "http-forms/head-close-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-close-10-miss3#0",
+        "http-forms/head-close-10-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/head-close-10-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-close-10-hit#0",
+        "http-forms/head-close-10-dir#0",
+        "http-forms/head-close-10-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD@HTTP_1.0.keep-alive-host-absent",
+      "route": "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive-host-absent",
+      "members": [
+        "http-forms/head-ka-10-nohost-miss1#0",
+        "http-forms/head-ka-10-nohost-miss2#0",
+        "http-forms/head-ka-10-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-ka-10-nohost-miss2#0",
+        "http-forms/head-ka-10-nohost-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/head-ka-10-nohost-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-ka-10-nohost-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/head-ka-10-nohost-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD@HTTP_1.0.keep-alive",
+      "route": "class.http-forms.notfound-HEAD-HTTP_1.0.keep-alive",
+      "members": [
+        "http-forms/head-ka-10-miss1#0",
+        "http-forms/head-ka-10-miss2#0",
+        "http-forms/head-ka-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-ka-10-miss2#0",
+        "http-forms/head-ka-10-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/head-ka-10-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-ka-10-hit#0",
+        "http-forms/head-ka-10-dir#0",
+        "http-forms/head-ka-10-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD.plain-host-absent",
+      "route": "class.http-forms.notfound-HEAD.plain-host-absent",
+      "members": [
+        "http-forms/head-absent-nohost-miss1#0",
+        "http-forms/head-absent-nohost-miss2#0",
+        "http-forms/head-absent-nohost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-nohost-miss3#0",
+        "http-forms/head-absent-nohost-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-nohost-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD.plain",
+      "route": "class.http-forms.notfound-HEAD.plain",
+      "members": [
+        "http-forms/head-absent-11-miss1#0",
+        "http-forms/head-absent-11-miss2#0",
+        "http-forms/head-absent-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-11-miss2#0",
+        "http-forms/head-absent-11-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-11-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-absent-index-html#0",
+        "http-forms/head-absent-about-html#0",
+        "http-forms/head-absent-contact-html#0",
+        "http-forms/head-absent-robots-txt#0",
+        "http-forms/head-absent-favicon-ico#0",
+        "http-forms/head-absent-sitemap-xml#0",
+        "http-forms/head-absent-well-known-security-txt#0",
+        "http-forms/head-absent-assets-css-site-css#0",
+        "http-forms/head-absent-assets-js-site-js#0",
+        "http-forms/head-absent-assets-img-logo-svg#0",
+        "http-forms/head-absent-downloads-price-list-2026-csv#0",
+        "http-forms/head-absent-downloads-terms-txt#0",
+        "http-forms/head-absent-docs-slash#0",
+        "http-forms/head-absent-docs-getting-started-html#0",
+        "http-forms/head-absent-downloads#0",
+        "http-forms/head-absent-downloads-slash#0",
+        "http-forms/head-absent-downloads-archive-slash#0",
+        "http-forms/head-absent-11-hit#0",
+        "http-forms/head-absent-11-dir#0",
+        "http-forms/head-absent-11-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD.plain-host-address",
+      "route": "class.http-forms.notfound-HEAD.plain-host-address",
+      "members": [
+        "http-forms/head-absent-iphost-miss1#0",
+        "http-forms/head-absent-iphost-miss2#0",
+        "http-forms/head-absent-iphost-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-iphost-miss3#0",
+        "http-forms/head-absent-iphost-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-iphost-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-absent-iphost-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/head-absent-iphost-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD.close",
+      "route": "class.http-forms.notfound-HEAD.close",
+      "members": [
+        "http-forms/head-close-11-miss1#0",
+        "http-forms/head-close-11-miss2#0",
+        "http-forms/head-close-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-close-11-miss3#0",
+        "http-forms/head-close-11-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/head-close-11-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/head-root#0",
+        "http-core/range-head#0",
+        "http-forms/head-close-index-html#0",
+        "http-forms/head-close-about-html#0",
+        "http-forms/head-close-contact-html#0",
+        "http-forms/head-close-robots-txt#0",
+        "http-forms/head-close-favicon-ico#0",
+        "http-forms/head-close-sitemap-xml#0",
+        "http-forms/head-close-well-known-security-txt#0",
+        "http-forms/head-close-assets-css-site-css#0",
+        "http-forms/head-close-assets-js-site-js#0",
+        "http-forms/head-close-assets-img-logo-svg#0",
+        "http-forms/head-close-downloads-price-list-2026-csv#0",
+        "http-forms/head-close-downloads-terms-txt#0",
+        "http-forms/head-close-docs-slash#0",
+        "http-forms/head-close-docs-getting-started-html#0",
+        "http-forms/head-close-downloads#0",
+        "http-forms/head-close-downloads-slash#0",
+        "http-forms/head-close-downloads-archive-slash#0",
+        "http-forms/head-close-11-hit#0",
+        "http-forms/head-close-11-dir#0",
+        "http-forms/head-close-11-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@HEAD.keep-alive",
+      "route": "class.http-forms.notfound-HEAD.keep-alive",
+      "members": [
+        "http-forms/head-ka-11-miss1#0",
+        "http-forms/head-ka-11-miss2#0",
+        "http-forms/head-ka-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/head-ka-11-miss2#0",
+        "http-forms/head-ka-11-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/head-ka-11-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/head-ka-11-hit#0",
+        "http-forms/head-ka-11-dir#0",
+        "http-forms/head-ka-11-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST@HTTP_1.0.plain-body1",
+      "route": "class.http-forms.notfound-POST-HTTP_1.0.plain-body1",
+      "members": [
+        "http-forms/post-absent-10-miss1#0",
+        "http-forms/post-absent-10-miss2#0",
+        "http-forms/post-absent-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-10-miss1#0",
+        "http-forms/post-absent-10-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-10-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-10-hit#0",
+        "http-forms/post-absent-10-dir#0",
+        "http-forms/post-absent-10-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST@HTTP_1.0.close-body1",
+      "route": "class.http-forms.notfound-POST-HTTP_1.0.close-body1",
+      "members": [
+        "http-forms/post-close-10-miss1#0",
+        "http-forms/post-close-10-miss2#0",
+        "http-forms/post-close-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-10-miss1#0",
+        "http-forms/post-close-10-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-10-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-close-10-hit#0",
+        "http-forms/post-close-10-dir#0",
+        "http-forms/post-close-10-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST@HTTP_1.0.keep-alive-body1",
+      "route": "class.http-forms.notfound-POST-HTTP_1.0.keep-alive-body1",
+      "members": [
+        "http-forms/post-ka-10-miss1#0",
+        "http-forms/post-ka-10-miss2#0",
+        "http-forms/post-ka-10-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-ka-10-miss2#0",
+        "http-forms/post-ka-10-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/post-ka-10-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-ka-10-hit#0",
+        "http-forms/post-ka-10-dir#0",
+        "http-forms/post-ka-10-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain",
+      "route": "class.http-forms.notfound-POST.plain",
+      "members": [
+        "http-forms/post-absent-nolength-miss1#0",
+        "http-forms/post-absent-nolength-miss2#0",
+        "http-forms/post-absent-nolength-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-nolength-miss1#0",
+        "http-forms/post-absent-nolength-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-nolength-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-nolength-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/post-absent-nolength-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-body0",
+      "route": "class.http-forms.notfound-POST.plain-body0",
+      "members": [
+        "http-forms/post-absent-cl0-miss1#0",
+        "http-forms/post-absent-cl0-miss2#0",
+        "http-forms/post-absent-cl0-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-cl0-miss2#0",
+        "http-forms/post-absent-cl0-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-cl0-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-cl0-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/post-absent-cl0-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-body1",
+      "route": "class.http-forms.notfound-POST.plain-body1",
+      "members": [
+        "http-forms/post-absent-11-miss1#0",
+        "http-forms/post-absent-11-miss2#0",
+        "http-forms/post-absent-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-11-miss3#0",
+        "http-forms/post-absent-11-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-11-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-11-hit#0",
+        "http-forms/post-absent-11-dir#0",
+        "http-forms/post-absent-11-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-body1048577",
+      "route": "class.http-forms.notfound-POST.plain-body1048577",
+      "members": [
+        "http-forms/post-absent-large-miss1#0",
+        "http-forms/post-absent-large-miss2#0",
+        "http-forms/post-absent-large-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-large-miss1#0",
+        "http-forms/post-absent-large-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-large-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-body1073741825",
+      "route": "class.http-forms.notfound-POST.plain-body1073741825",
+      "members": [
+        "http-forms/post-absent-huge-miss1#0",
+        "http-forms/post-absent-huge-miss2#0",
+        "http-forms/post-absent-huge-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-huge-miss2#0",
+        "http-forms/post-absent-huge-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-huge-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-body-chunked",
+      "route": "class.http-forms.notfound-POST.plain-body-chunked",
+      "members": [
+        "http-forms/post-absent-chunked-miss1#0",
+        "http-forms/post-absent-chunked-miss2#0",
+        "http-forms/post-absent-chunked-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-chunked-miss3#0",
+        "http-forms/post-absent-chunked-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-chunked-miss2#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-chunked-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-forms/post-absent-chunked-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-expect-100-continue-body1",
+      "route": "class.http-forms.notfound-POST.plain-expect-100-continue-body1",
+      "members": [
+        "http-forms/post-absent-expect-continue-miss1#0",
+        "http-forms/post-absent-expect-continue-miss2#0",
+        "http-forms/post-absent-expect-continue-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-expect-continue-miss2#0",
+        "http-forms/post-absent-expect-continue-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-expect-continue-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-expect-continue-hit#0",
+        "http-forms/post-absent-expect-continue-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/post-absent-expect-continue-hit#0",
+            "http-forms/post-absent-expect-continue-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.plain-expect-x-unknown-body1",
+      "route": "class.http-forms.notfound-POST.plain-expect-x-unknown-body1",
+      "members": [
+        "http-forms/post-absent-expect-unknown-miss1#0",
+        "http-forms/post-absent-expect-unknown-miss2#0",
+        "http-forms/post-absent-expect-unknown-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-expect-unknown-miss3#0",
+        "http-forms/post-absent-expect-unknown-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-expect-unknown-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-absent-expect-unknown-hit#0",
+        "http-forms/post-absent-expect-unknown-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/post-absent-expect-unknown-hit#0",
+            "http-forms/post-absent-expect-unknown-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close",
+      "route": "class.http-forms.notfound-POST.close",
+      "members": [
+        "http-forms/post-close-nolength-miss1#0",
+        "http-forms/post-close-nolength-miss2#0",
+        "http-forms/post-close-nolength-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-nolength-miss1#0",
+        "http-forms/post-close-nolength-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-nolength-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/post-no-length#0",
+        "http-forms/post-close-nolength-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-core/post-no-length#0",
+            "http-forms/post-close-nolength-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-body0",
+      "route": "class.http-forms.notfound-POST.close-body0",
+      "members": [
+        "http-forms/post-close-cl0-miss1#0",
+        "http-forms/post-close-cl0-miss2#0",
+        "http-forms/post-close-cl0-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-cl0-miss1#0",
+        "http-forms/post-close-cl0-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-cl0-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/post-empty#0",
+        "http-forms/post-close-cl0-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-core/post-empty#0",
+            "http-forms/post-close-cl0-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-body1",
+      "route": "class.http-forms.notfound-POST.close-body1",
+      "members": [
+        "http-forms/post-close-11-miss1#0",
+        "http-forms/post-close-11-miss2#0",
+        "http-forms/post-close-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-11-miss3#0",
+        "http-forms/post-close-11-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-11-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/post-root#0",
+        "http-core/post-static#0",
+        "http-forms/post-close-11-hit#0",
+        "http-forms/post-close-11-dir#0",
+        "http-forms/post-close-11-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-body1048577",
+      "route": "class.http-forms.notfound-POST.close-body1048577",
+      "members": [
+        "http-forms/post-close-large-miss1#0",
+        "http-forms/post-close-large-miss2#0",
+        "http-forms/post-close-large-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-large-miss3#0",
+        "http-forms/post-close-large-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-large-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-body1073741825",
+      "route": "class.http-forms.notfound-POST.close-body1073741825",
+      "members": [
+        "http-forms/post-close-huge-miss1#0",
+        "http-forms/post-close-huge-miss2#0",
+        "http-forms/post-close-huge-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-huge-miss3#0",
+        "http-forms/post-close-huge-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-huge-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-body-chunked",
+      "route": "class.http-forms.notfound-POST.close-body-chunked",
+      "members": [
+        "http-forms/post-close-chunked-miss1#0",
+        "http-forms/post-close-chunked-miss2#0",
+        "http-forms/post-close-chunked-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-chunked-miss2#0",
+        "http-forms/post-close-chunked-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-chunked-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/post-chunked#0",
+        "http-forms/post-close-chunked-hit#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\"",
+          "covers": [
+            "http-core/post-chunked#0",
+            "http-forms/post-close-chunked-hit#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-expect-100-continue-body1",
+      "route": "class.http-forms.notfound-POST.close-expect-100-continue-body1",
+      "members": [
+        "http-forms/post-close-expect-continue-miss1#0",
+        "http-forms/post-close-expect-continue-miss2#0",
+        "http-forms/post-close-expect-continue-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-expect-continue-miss1#0",
+        "http-forms/post-close-expect-continue-miss2#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-expect-continue-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-core/post-expect-100#0",
+        "http-forms/post-close-expect-continue-hit#0",
+        "http-forms/post-close-expect-continue-dir#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.close-expect-x-unknown-body1",
+      "route": "class.http-forms.notfound-POST.close-expect-x-unknown-body1",
+      "members": [
+        "http-forms/post-close-expect-unknown-miss1#0",
+        "http-forms/post-close-expect-unknown-miss2#0",
+        "http-forms/post-close-expect-unknown-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-close-expect-unknown-miss2#0",
+        "http-forms/post-close-expect-unknown-miss1#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-expect-unknown-miss3#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-close-expect-unknown-hit#0",
+        "http-forms/post-close-expect-unknown-dir#0"
+      ],
+      "exclusions": [
+        {
+          "condition": "path one of \"/\", \"/docs\"",
+          "covers": [
+            "http-forms/post-close-expect-unknown-hit#0",
+            "http-forms/post-close-expect-unknown-dir#0"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "notfound@POST.keep-alive-body1",
+      "route": "class.http-forms.notfound-POST.keep-alive-body1",
+      "members": [
+        "http-forms/post-ka-11-miss1#0",
+        "http-forms/post-ka-11-miss2#0",
+        "http-forms/post-ka-11-miss3#0"
+      ],
+      "trained": [
+        "http-forms/post-ka-11-miss2#0",
+        "http-forms/post-ka-11-miss3#0"
+      ],
+      "held_out": [
+        "http-forms/post-ka-11-miss1#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
+      "exceptions": [
+        "http-forms/post-ka-11-hit#0",
+        "http-forms/post-ka-11-dir#0",
+        "http-forms/post-ka-11-err#0"
+      ]
+    },
+    {
+      "kind": "class",
+      "family": "static@GET.plain",
+      "route": "",
+      "members": [
+        "http-forms/get-absent-index-html#0",
+        "http-forms/get-absent-about-html#0",
+        "http-forms/get-absent-contact-html#0",
+        "http-forms/get-absent-robots-txt#0",
+        "http-forms/get-absent-favicon-ico#0",
+        "http-forms/get-absent-sitemap-xml#0",
+        "http-forms/get-absent-well-known-security-txt#0",
+        "http-forms/get-absent-assets-css-site-css#0",
+        "http-forms/get-absent-assets-js-site-js#0",
+        "http-forms/get-absent-assets-img-logo-svg#0",
+        "http-forms/get-absent-downloads-price-list-2026-csv#0",
+        "http-forms/get-absent-downloads-terms-txt#0",
+        "http-forms/get-absent-docs-slash#0",
+        "http-forms/get-absent-docs-getting-started-html#0",
+        "http-forms/get-absent-downloads-slash#0",
+        "http-forms/get-absent-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-assets-js-site-js#0",
+        "http-forms/get-absent-downloads-terms-txt#0",
+        "http-forms/get-absent-contact-html#0",
+        "http-forms/get-absent-downloads-price-list-2026-csv#0",
+        "http-forms/get-absent-assets-img-logo-svg#0",
+        "http-forms/get-absent-favicon-ico#0",
+        "http-forms/get-absent-downloads-slash#0",
+        "http-forms/get-absent-index-html#0",
+        "http-forms/get-absent-downloads-archive-slash#0",
+        "http-forms/get-absent-well-known-security-txt#0",
+        "http-forms/get-absent-docs-slash#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-robots-txt#0",
+        "http-forms/get-absent-assets-css-site-css#0",
+        "http-forms/get-absent-about-html#0",
+        "http-forms/get-absent-docs-getting-started-html#0",
+        "http-forms/get-absent-sitemap-xml#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-absent-downloads-terms-txt#0 answers differently from http-forms/get-absent-assets-js-site-js#0: first differing byte 68: \"45 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nConten…(+200 bytes)\" vs \"39 GMT\\\\r\\\\nContent-Type: application/javasc…(+262 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/plain'\" vs \"- raw: 'Content-Type: application/javascript'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@GET.keep-alive",
+      "route": "",
+      "members": [
+        "http-forms/get-ka-index-html#0",
+        "http-forms/get-ka-about-html#0",
+        "http-forms/get-ka-contact-html#0",
+        "http-forms/get-ka-robots-txt#0",
+        "http-forms/get-ka-favicon-ico#0",
+        "http-forms/get-ka-sitemap-xml#0",
+        "http-forms/get-ka-well-known-security-txt#0",
+        "http-forms/get-ka-assets-css-site-css#0",
+        "http-forms/get-ka-assets-js-site-js#0",
+        "http-forms/get-ka-assets-img-logo-svg#0",
+        "http-forms/get-ka-downloads-price-list-2026-csv#0",
+        "http-forms/get-ka-downloads-terms-txt#0",
+        "http-forms/get-ka-docs-slash#0",
+        "http-forms/get-ka-docs-getting-started-html#0",
+        "http-forms/get-ka-downloads-slash#0",
+        "http-forms/get-ka-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-downloads-slash#0",
+        "http-forms/get-ka-sitemap-xml#0",
+        "http-forms/get-ka-about-html#0",
+        "http-forms/get-ka-downloads-price-list-2026-csv#0",
+        "http-forms/get-ka-assets-img-logo-svg#0",
+        "http-forms/get-ka-contact-html#0",
+        "http-forms/get-ka-index-html#0",
+        "http-forms/get-ka-docs-slash#0",
+        "http-forms/get-ka-assets-js-site-js#0",
+        "http-forms/get-ka-downloads-archive-slash#0",
+        "http-forms/get-ka-robots-txt#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-well-known-security-txt#0",
+        "http-forms/get-ka-docs-getting-started-html#0",
+        "http-forms/get-ka-favicon-ico#0",
+        "http-forms/get-ka-assets-css-site-css#0",
+        "http-forms/get-ka-downloads-terms-txt#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-ka-sitemap-xml#0 answers differently from http-forms/get-ka-downloads-slash#0: first differing byte 68: \"34 GMT\\\\r\\\\nContent-Type: text/xml\\\\r\\\\nContent-…(+510 bytes)\" vs \"52 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nTransfe…(+565 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/xml'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@HEAD.plain",
+      "route": "",
+      "members": [
+        "http-forms/head-absent-index-html#0",
+        "http-forms/head-absent-about-html#0",
+        "http-forms/head-absent-contact-html#0",
+        "http-forms/head-absent-robots-txt#0",
+        "http-forms/head-absent-favicon-ico#0",
+        "http-forms/head-absent-sitemap-xml#0",
+        "http-forms/head-absent-well-known-security-txt#0",
+        "http-forms/head-absent-assets-css-site-css#0",
+        "http-forms/head-absent-assets-js-site-js#0",
+        "http-forms/head-absent-assets-img-logo-svg#0",
+        "http-forms/head-absent-downloads-price-list-2026-csv#0",
+        "http-forms/head-absent-downloads-terms-txt#0",
+        "http-forms/head-absent-docs-slash#0",
+        "http-forms/head-absent-docs-getting-started-html#0",
+        "http-forms/head-absent-downloads-slash#0",
+        "http-forms/head-absent-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-downloads-archive-slash#0",
+        "http-forms/head-absent-contact-html#0",
+        "http-forms/head-absent-index-html#0",
+        "http-forms/head-absent-favicon-ico#0",
+        "http-forms/head-absent-assets-js-site-js#0",
+        "http-forms/head-absent-assets-img-logo-svg#0",
+        "http-forms/head-absent-robots-txt#0",
+        "http-forms/head-absent-docs-slash#0",
+        "http-forms/head-absent-sitemap-xml#0",
+        "http-forms/head-absent-well-known-security-txt#0",
+        "http-forms/head-absent-assets-css-site-css#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-downloads-slash#0",
+        "http-forms/head-absent-about-html#0",
+        "http-forms/head-absent-docs-getting-started-html#0",
+        "http-forms/head-absent-downloads-terms-txt#0",
+        "http-forms/head-absent-downloads-price-list-2026-csv#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-absent-contact-html#0 answers differently from http-forms/head-absent-downloads-archive-slash#0: first differing byte 68: \"29 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent…(+131 bytes)\" vs \"55 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nConnect…(+19 bytes)\"; generalised forms differ: \"- raw: 'Content-Length: 1101'\" vs \"- raw: 'Connection: keep-alive'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@HEAD.close",
+      "route": "",
+      "members": [
+        "http-forms/head-close-index-html#0",
+        "http-forms/head-close-about-html#0",
+        "http-forms/head-close-contact-html#0",
+        "http-forms/head-close-robots-txt#0",
+        "http-forms/head-close-favicon-ico#0",
+        "http-forms/head-close-sitemap-xml#0",
+        "http-forms/head-close-well-known-security-txt#0",
+        "http-forms/head-close-assets-css-site-css#0",
+        "http-forms/head-close-assets-js-site-js#0",
+        "http-forms/head-close-assets-img-logo-svg#0",
+        "http-forms/head-close-downloads-price-list-2026-csv#0",
+        "http-forms/head-close-downloads-terms-txt#0",
+        "http-forms/head-close-docs-slash#0",
+        "http-forms/head-close-docs-getting-started-html#0",
+        "http-forms/head-close-downloads-slash#0",
+        "http-forms/head-close-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-forms/head-close-assets-js-site-js#0",
+        "http-forms/head-close-downloads-price-list-2026-csv#0",
+        "http-forms/head-close-downloads-archive-slash#0",
+        "http-forms/head-close-contact-html#0",
+        "http-forms/head-close-assets-css-site-css#0",
+        "http-forms/head-close-assets-img-logo-svg#0",
+        "http-forms/head-close-downloads-terms-txt#0",
+        "http-forms/head-close-favicon-ico#0",
+        "http-forms/head-close-well-known-security-txt#0",
+        "http-forms/head-close-docs-getting-started-html#0",
+        "http-forms/head-close-index-html#0"
+      ],
+      "held_out": [
+        "http-forms/head-close-downloads-slash#0",
+        "http-forms/head-close-docs-slash#0",
+        "http-forms/head-close-sitemap-xml#0",
+        "http-forms/head-close-about-html#0",
+        "http-forms/head-close-robots-txt#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-close-downloads-price-list-2026-csv#0 answers differently from http-forms/head-close-assets-js-site-js#0: first differing byte 69: \"5 GMT\\\\r\\\\nContent-Type: application/octet-s…(+138 bytes)\" vs \"1 GMT\\\\r\\\\nContent-Type: application/javascr…(+136 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: application/octet-stream'\" vs \"- raw: 'Content-Type: application/javascript'\""
+    },
+    {
       "kind": "parametric",
       "family": "/{p}",
       "route": "",
       "members": [
         "http-core/get-root#0",
-        "http-core/get-root-minimal#0",
-        "http-core/get-root-curl#0",
         "http-core/get-index-html#0",
         "http-core/get-about#0",
         "http-core/get-contact#0",
@@ -1775,43 +6276,24 @@
         "http-core/range-on-404#0",
         "http-core/if-range-wrong#0",
         "http-core/if-range-date#0",
-        "http-core/http11-no-host#0",
         "http-core/connection-upper#0",
-        "http-core/connection-list#0",
         "http-core/te-trailers#0",
-        "http-core/keepalive-timeout#0",
-        "http-core/host-empty#0",
-        "http-core/host-addr#0",
-        "http-core/host-addr-port#0",
         "http-core/host-localhost#0",
         "http-core/host-unknown#0",
         "http-core/host-random#0",
         "http-core/host-port-mismatch#0",
         "http-core/host-port-empty#0",
-        "http-core/host-port-invalid#0",
         "http-core/host-trailing-dot#0",
         "http-core/host-upper#0",
-        "http-core/host-userinfo#0",
-        "http-core/host-ipv6#0",
-        "http-core/host-ipv6-unbracketed#0",
-        "http-core/host-space#0",
         "http-core/host-underscore#0",
-        "http-core/host-slash#0",
-        "http-core/host-dotdot#0",
         "http-core/host-long#0",
-        "http-core/host-duplicate#0",
-        "http-core/host-duplicate-same#0",
         "http-core/absolute-uri-other-host#0",
         "http-core/absolute-uri-proxy#0",
-        "http-core/get-with-body#0",
         "http-core/ae-gzip-html#0",
         "http-core/accept-language-fr#0",
         "http-core/accept-json-404#0",
         "http-core/accept-none#0",
         "http-core/accept-bogus#0",
-        "http-core/upgrade-websocket#0",
-        "http-core/upgrade-h2c#0",
-        "http-core/upgrade-tls#0",
         "http-core/cache-control-no-cache#0",
         "http-core/forwarded-headers#0",
         "http-core/cookie-sent#0",
@@ -1820,70 +6302,53 @@
       ],
       "trained": [
         "http-core/host-port-mismatch#0",
-        "http-core/host-ipv6-unbracketed#0",
         "http-core/range-invalid#0",
         "http-core/im-on-404#0",
         "http-core/ims-past#0",
         "http-core/inm-list#0",
         "http-core/host-upper#0",
         "http-core/get-favicon#0",
-        "http-core/host-addr-port#0",
         "http-core/te-trailers#0",
         "http-core/connection-upper#0",
         "http-core/get-dir-no-slash#0",
         "http-core/range-unsatisfiable#0",
         "http-core/range-many#0",
-        "http-core/upgrade-h2c#0",
         "http-core/range-first#0",
         "http-core/ius-past#0",
         "http-core/ims-rfc850#0",
         "http-core/referer#0",
         "http-core/im-star#0",
-        "http-core/host-empty#0",
         "http-core/host-trailing-dot#0",
         "http-core/host-unknown#0",
-        "http-core/upgrade-tls#0",
         "http-core/host-long#0",
         "http-core/if-range-date#0",
         "http-core/forwarded-headers#0",
-        "http-core/upgrade-websocket#0",
         "http-core/ims-invalid#0",
         "http-core/ims-persona-a#0",
         "http-core/absolute-uri-other-host#0",
         "http-core/host-port-empty#0",
-        "http-core/host-duplicate-same#0",
         "http-core/im-wrong#0",
         "http-core/ims-asctime#0",
         "http-core/ims-epoch#0",
-        "http-core/host-ipv6#0",
         "http-core/range-reversed#0",
         "http-core/get-robots#0",
         "http-core/inm-unquoted#0",
         "http-core/get-index-html#0",
-        "http-core/host-userinfo#0",
         "http-core/if-range-wrong#0",
         "http-core/get-root#0",
-        "http-core/http11-no-host#0",
         "http-core/absolute-uri-proxy#0",
         "http-core/cookie-sent#0",
-        "http-core/keepalive-timeout#0",
-        "http-core/get-root-minimal#0",
         "http-core/ius-future#0",
         "http-core/get-autoindex-no-slash#0",
-        "http-core/get-root-curl#0",
-        "http-core/host-dotdot#0",
         "http-core/cache-control-no-cache#0",
         "http-core/accept-json-404#0"
       ],
       "held_out": [
         "http-core/range-unit#0",
-        "http-core/connection-list#0",
         "http-core/accept-none#0",
         "http-core/host-random#0",
         "http-core/accept-language-fr#0",
         "http-core/get-about#0",
-        "http-core/host-port-invalid#0",
-        "http-core/host-space#0",
         "http-core/host-localhost#0",
         "http-core/host-underscore#0",
         "http-core/inm-weak#0",
@@ -1897,16 +6362,12 @@
         "http-core/range-on-404#0",
         "http-core/inm-wrong#0",
         "http-core/get-sitemap#0",
-        "http-core/host-addr#0",
-        "http-core/host-slash#0",
-        "http-core/get-with-body#0",
         "http-core/ims-future#0",
         "http-core/inm-star#0",
-        "http-core/ims-persona-b#0",
-        "http-core/host-duplicate#0"
+        "http-core/ims-persona-b#0"
       ],
       "accepted": false,
-      "reason": "http-core/host-ipv6-unbracketed#0 answers differently from http-core/host-port-mismatch#0: first differing byte 9: \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+260 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1565 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 200 OK\""
+      "reason": "http-core/range-invalid#0 answers differently from http-core/host-port-mismatch#0: first differing byte 9: \"416 Requested Range Not Satisfiable\\\\r\\\\nSer…(+347 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1565 bytes)\"; generalised forms differ: \"status: HTTP/1.1 416 Requested Range Not Satisfiable\" vs \"status: HTTP/1.1 200 OK\""
     },
     {
       "kind": "parametric",
@@ -1915,13 +6376,11 @@
       "members": [
         "http-core/head-root#0",
         "http-core/head-404#0",
-        "http-core/range-head#0",
-        "http-core/head-with-body#0"
+        "http-core/range-head#0"
       ],
       "trained": [
         "http-core/head-404#0",
-        "http-core/head-root#0",
-        "http-core/head-with-body#0"
+        "http-core/head-root#0"
       ],
       "held_out": [
         "http-core/range-head#0"
@@ -1936,36 +6395,477 @@
       "members": [
         "http-core/post-root#0",
         "http-core/post-static#0",
-        "http-core/post-404#0",
-        "http-core/post-no-length#0",
-        "http-core/post-empty#0",
-        "http-core/post-chunked#0",
-        "http-core/post-expect-100#0"
+        "http-core/post-404#0"
       ],
       "trained": [
         "http-core/post-static#0",
-        "http-core/post-expect-100#0",
-        "http-core/post-empty#0",
-        "http-core/post-404#0",
-        "http-core/post-root#0"
+        "http-core/post-404#0"
       ],
       "held_out": [
-        "http-core/post-no-length#0",
-        "http-core/post-chunked#0"
+        "http-core/post-root#0"
       ],
       "accepted": false,
-      "reason": "http-core/post-static#0 and http-core/post-expect-100#0 differ in when they are answered (before or after the body)"
+      "reason": "http-core/post-404#0 answers differently from http-core/post-static#0: first differing byte 11: \"4 Not Found\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate:…(+252 bytes)\" vs \"5 Not Allowed\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\"; generalised forms differ: \"status: HTTP/1.1 404 Not Found\" vs \"status: HTTP/1.1 405 Not Allowed\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-forms._-p-",
+      "members": [
+        "http-forms/get-absent-nohost-hit#0",
+        "http-forms/get-absent-nohost-dir#0",
+        "http-forms/get-absent-nohost-err#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-nohost-hit#0",
+        "http-forms/get-absent-nohost-dir#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-nohost-err#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/get-absent-iphost-hit#0",
+        "http-forms/get-absent-iphost-dir#0",
+        "http-forms/get-absent-iphost-err#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-iphost-hit#0",
+        "http-forms/get-absent-iphost-dir#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-iphost-err#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-absent-iphost-dir#0 answers differently from http-forms/get-absent-iphost-hit#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+318 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1570 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-forms._-p-",
+      "members": [
+        "http-forms/get-absent-emptyhost-hit#0",
+        "http-forms/get-absent-emptyhost-dir#0",
+        "http-forms/get-absent-emptyhost-err#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-emptyhost-hit#0",
+        "http-forms/get-absent-emptyhost-dir#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-emptyhost-err#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[289].id: duplicate route id `param.http-forms._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/get-absent-index-html#0",
+        "http-forms/get-absent-about-html#0",
+        "http-forms/get-absent-contact-html#0",
+        "http-forms/get-absent-robots-txt#0",
+        "http-forms/get-absent-favicon-ico#0",
+        "http-forms/get-absent-sitemap-xml#0",
+        "http-forms/get-absent-downloads#0",
+        "http-forms/get-absent-otherhost-hit#0",
+        "http-forms/get-absent-otherhost-dir#0",
+        "http-forms/get-absent-11-hit#0",
+        "http-forms/get-absent-11-dir#0"
+      ],
+      "trained": [
+        "http-forms/get-absent-contact-html#0",
+        "http-forms/get-absent-otherhost-hit#0",
+        "http-forms/get-absent-11-dir#0",
+        "http-forms/get-absent-favicon-ico#0",
+        "http-forms/get-absent-downloads#0",
+        "http-forms/get-absent-index-html#0",
+        "http-forms/get-absent-otherhost-dir#0"
+      ],
+      "held_out": [
+        "http-forms/get-absent-11-hit#0",
+        "http-forms/get-absent-robots-txt#0",
+        "http-forms/get-absent-about-html#0",
+        "http-forms/get-absent-sitemap-xml#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-absent-otherhost-hit#0 answers differently from http-forms/get-absent-contact-html#0: first differing byte 66: \"2:08 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nConte…(+1513 bytes)\" vs \"1:28 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nConte…(+1234 bytes)\"; generalised forms differ: \"- raw: 'ETag: \\\"${v3}-564\\\"'\" vs \"- raw: 'ETag: \\\"${v3}-44d\\\"'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-forms._-p-",
+      "members": [
+        "http-forms/get-close-nohost-hit#0",
+        "http-forms/get-close-nohost-dir#0",
+        "http-forms/get-close-nohost-err#0"
+      ],
+      "trained": [
+        "http-forms/get-close-nohost-err#0",
+        "http-forms/get-close-nohost-hit#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-nohost-dir#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[289].id: duplicate route id `param.http-forms._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/get-close-iphost-hit#0",
+        "http-forms/get-close-iphost-dir#0",
+        "http-forms/get-close-iphost-err#0"
+      ],
+      "trained": [
+        "http-forms/get-close-iphost-err#0",
+        "http-forms/get-close-iphost-hit#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-iphost-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-close-iphost-hit#0 answers differently from http-forms/get-close-iphost-err#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1565 bytes)\" vs \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+260 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-forms._-p-",
+      "members": [
+        "http-forms/get-close-emptyhost-hit#0",
+        "http-forms/get-close-emptyhost-dir#0",
+        "http-forms/get-close-emptyhost-err#0"
+      ],
+      "trained": [
+        "http-forms/get-close-emptyhost-err#0",
+        "http-forms/get-close-emptyhost-hit#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-emptyhost-dir#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[289].id: duplicate route id `param.http-forms._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/get-close-otherhost-hit#0",
+        "http-forms/get-close-otherhost-dir#0",
+        "http-forms/get-close-11-hit#0",
+        "http-forms/get-close-11-dir#0"
+      ],
+      "trained": [
+        "http-forms/get-close-11-hit#0",
+        "http-forms/get-close-11-dir#0",
+        "http-forms/get-close-otherhost-hit#0"
+      ],
+      "held_out": [
+        "http-forms/get-close-otherhost-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-close-11-dir#0 answers differently from http-forms/get-close-11-hit#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+332 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1565 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/get-ka-index-html#0",
+        "http-forms/get-ka-about-html#0",
+        "http-forms/get-ka-contact-html#0",
+        "http-forms/get-ka-robots-txt#0",
+        "http-forms/get-ka-favicon-ico#0",
+        "http-forms/get-ka-sitemap-xml#0",
+        "http-forms/get-ka-downloads#0",
+        "http-forms/get-ka-11-hit#0",
+        "http-forms/get-ka-11-dir#0"
+      ],
+      "trained": [
+        "http-forms/get-ka-sitemap-xml#0",
+        "http-forms/get-ka-about-html#0",
+        "http-forms/get-ka-contact-html#0",
+        "http-forms/get-ka-index-html#0",
+        "http-forms/get-ka-robots-txt#0",
+        "http-forms/get-ka-favicon-ico#0"
+      ],
+      "held_out": [
+        "http-forms/get-ka-11-dir#0",
+        "http-forms/get-ka-downloads#0",
+        "http-forms/get-ka-11-hit#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/get-ka-about-html#0 answers differently from http-forms/get-ka-sitemap-xml#0: first differing byte 68: \"27 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent…(+1110 bytes)\" vs \"34 GMT\\\\r\\\\nContent-Type: text/xml\\\\r\\\\nContent-…(+510 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/html'\" vs \"- raw: 'Content-Type: text/xml'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/head-absent-10-hit#0",
+        "http-forms/head-absent-10-dir#0",
+        "http-forms/head-absent-10-err#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-10-err#0",
+        "http-forms/head-absent-10-dir#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-10-hit#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-absent-10-dir#0 answers differently from http-forms/head-absent-10-err#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+163 bytes)\" vs \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+103 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/head-close-10-hit#0",
+        "http-forms/head-close-10-dir#0",
+        "http-forms/head-close-10-err#0"
+      ],
+      "trained": [
+        "http-forms/head-close-10-err#0",
+        "http-forms/head-close-10-dir#0"
+      ],
+      "held_out": [
+        "http-forms/head-close-10-hit#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-close-10-dir#0 answers differently from http-forms/head-close-10-err#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+163 bytes)\" vs \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+103 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/head-ka-10-hit#0",
+        "http-forms/head-ka-10-dir#0",
+        "http-forms/head-ka-10-err#0"
+      ],
+      "trained": [
+        "http-forms/head-ka-10-hit#0",
+        "http-forms/head-ka-10-err#0"
+      ],
+      "held_out": [
+        "http-forms/head-ka-10-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-ka-10-err#0 answers differently from http-forms/head-ka-10-hit#0: first differing byte 9: \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+103 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+190 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/head-absent-index-html#0",
+        "http-forms/head-absent-about-html#0",
+        "http-forms/head-absent-contact-html#0",
+        "http-forms/head-absent-robots-txt#0",
+        "http-forms/head-absent-favicon-ico#0",
+        "http-forms/head-absent-sitemap-xml#0",
+        "http-forms/head-absent-downloads#0",
+        "http-forms/head-absent-11-hit#0",
+        "http-forms/head-absent-11-dir#0",
+        "http-forms/head-absent-11-err#0"
+      ],
+      "trained": [
+        "http-forms/head-absent-contact-html#0",
+        "http-forms/head-absent-downloads#0",
+        "http-forms/head-absent-index-html#0",
+        "http-forms/head-absent-favicon-ico#0",
+        "http-forms/head-absent-11-dir#0",
+        "http-forms/head-absent-11-hit#0",
+        "http-forms/head-absent-11-err#0"
+      ],
+      "held_out": [
+        "http-forms/head-absent-robots-txt#0",
+        "http-forms/head-absent-sitemap-xml#0",
+        "http-forms/head-absent-about-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-absent-downloads#0 answers differently from http-forms/head-absent-contact-html#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+173 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+190 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/head-close-index-html#0",
+        "http-forms/head-close-about-html#0",
+        "http-forms/head-close-contact-html#0",
+        "http-forms/head-close-robots-txt#0",
+        "http-forms/head-close-favicon-ico#0",
+        "http-forms/head-close-sitemap-xml#0",
+        "http-forms/head-close-downloads#0",
+        "http-forms/head-close-11-hit#0",
+        "http-forms/head-close-11-dir#0",
+        "http-forms/head-close-11-err#0"
+      ],
+      "trained": [
+        "http-forms/head-close-11-dir#0",
+        "http-forms/head-close-contact-html#0",
+        "http-forms/head-close-11-hit#0",
+        "http-forms/head-close-favicon-ico#0",
+        "http-forms/head-close-11-err#0",
+        "http-forms/head-close-index-html#0",
+        "http-forms/head-close-sitemap-xml#0"
+      ],
+      "held_out": [
+        "http-forms/head-close-downloads#0",
+        "http-forms/head-close-about-html#0",
+        "http-forms/head-close-robots-txt#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-close-contact-html#0 answers differently from http-forms/head-close-11-dir#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+185 bytes)\" vs \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+163 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 301 Moved Permanently\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/head-ka-11-hit#0",
+        "http-forms/head-ka-11-dir#0",
+        "http-forms/head-ka-11-err#0"
+      ],
+      "trained": [
+        "http-forms/head-ka-11-err#0",
+        "http-forms/head-ka-11-hit#0"
+      ],
+      "held_out": [
+        "http-forms/head-ka-11-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/head-ka-11-hit#0 answers differently from http-forms/head-ka-11-err#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+190 bytes)\" vs \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+103 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/post-absent-10-hit#0",
+        "http-forms/post-absent-10-dir#0",
+        "http-forms/post-absent-10-err#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-10-err#0",
+        "http-forms/post-absent-10-hit#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-10-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/post-absent-10-hit#0 answers differently from http-forms/post-absent-10-err#0: first differing byte 11: \"5 Not Allowed\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\" vs \"0 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\"; generalised forms differ: \"status: HTTP/1.1 405 Not Allowed\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/post-close-10-hit#0",
+        "http-forms/post-close-10-dir#0",
+        "http-forms/post-close-10-err#0"
+      ],
+      "trained": [
+        "http-forms/post-close-10-hit#0",
+        "http-forms/post-close-10-err#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-10-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/post-close-10-err#0 answers differently from http-forms/post-close-10-hit#0: first differing byte 11: \"0 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\" vs \"5 Not Allowed\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 405 Not Allowed\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/post-ka-10-hit#0",
+        "http-forms/post-ka-10-dir#0",
+        "http-forms/post-ka-10-err#0"
+      ],
+      "trained": [
+        "http-forms/post-ka-10-err#0",
+        "http-forms/post-ka-10-hit#0"
+      ],
+      "held_out": [
+        "http-forms/post-ka-10-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/post-ka-10-hit#0 answers differently from http-forms/post-ka-10-err#0: first differing byte 11: \"5 Not Allowed\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+263 bytes)\" vs \"0 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\"; generalised forms differ: \"status: HTTP/1.1 405 Not Allowed\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/post-absent-11-hit#0",
+        "http-forms/post-absent-11-dir#0",
+        "http-forms/post-absent-11-err#0"
+      ],
+      "trained": [
+        "http-forms/post-absent-11-dir#0",
+        "http-forms/post-absent-11-err#0"
+      ],
+      "held_out": [
+        "http-forms/post-absent-11-hit#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/post-absent-11-err#0 answers differently from http-forms/post-absent-11-dir#0: first differing byte 9: \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+260 bytes)\" vs \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+337 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 301 Moved Permanently\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/post-close-11-hit#0",
+        "http-forms/post-close-11-dir#0",
+        "http-forms/post-close-11-err#0"
+      ],
+      "trained": [
+        "http-forms/post-close-11-err#0",
+        "http-forms/post-close-11-hit#0"
+      ],
+      "held_out": [
+        "http-forms/post-close-11-dir#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/post-close-11-hit#0 answers differently from http-forms/post-close-11-err#0: first differing byte 11: \"5 Not Allowed\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\" vs \"0 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDat…(+258 bytes)\"; generalised forms differ: \"status: HTTP/1.1 405 Not Allowed\" vs \"status: HTTP/1.1 400 Bad Request\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-forms/post-ka-11-hit#0",
+        "http-forms/post-ka-11-dir#0",
+        "http-forms/post-ka-11-err#0"
+      ],
+      "trained": [
+        "http-forms/post-ka-11-dir#0",
+        "http-forms/post-ka-11-err#0"
+      ],
+      "held_out": [
+        "http-forms/post-ka-11-hit#0"
+      ],
+      "accepted": false,
+      "reason": "http-forms/post-ka-11-err#0 answers differently from http-forms/post-ka-11-dir#0: first differing byte 9: \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+260 bytes)\" vs \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+337 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 301 Moved Permanently\""
     }
   ],
   "flows": [
-    {
-      "kind": "history",
-      "detail": "route http-core.pipeline-three.2 answers only in state after-http-core-pipeline-three-1"
-    },
-    {
-      "kind": "history",
-      "detail": "route http-core.keepalive-default-11.1 answers only in state start or after-http-core-keepalive-default-11-0"
-    },
     {
       "kind": "history",
       "detail": "route http-core.keepalive-two.1 answers only in state after-http-core-keepalive-two-0"
@@ -1975,8 +6875,60 @@
       "detail": "route http-core.pipeline-two.1 answers only in state after-http-core-pipeline-two-0"
     },
     {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_request_line: no refusal observed (largest accepted 77 bytes); engine default 16384"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_header_line: no refusal observed (largest accepted 270 bytes); engine default 16384"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_head: no refusal observed (largest accepted 438 bytes); engine default 65536"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "limits.max_headers: no refusal observed (largest accepted 11 header lines); engine default 200"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "non_http.request_line_rules: no request answered before its head ended"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "parse.version: no non-canonical version token captured"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "timeouts.initial_idle: no connection without a request was closed by the reference"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "timeouts.header: no incomplete head was closed by the reference"
+    },
+    {
       "kind": "connection-policy",
-      "detail": "keep-alive idle timeout 65008 ms (shortest gap from the last response byte to the server's FIN in http-core/keepalive-timeout)"
+      "detail": "linger: when unread, FIN first, then read and discard for at most 1 ms: the reference sent FIN within 1 ms of its answer while client bytes were unread (http-core/h2-prior-knowledge); how long it would keep reading a client that goes on sending is not observable through the lab gateway"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "max_requests: not reached (at most 120 answers on one connection)"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "half_close: no request followed by a client half close was captured"
+    },
+    {
+      "kind": "connection-policy-unknown",
+      "detail": "eof.incomplete_head: no incomplete head followed by a client half close was captured"
+    },
+    {
+      "kind": "connection-policy",
+      "detail": "keep-alive idle timeout 65035 ms (shortest gap from the last response byte to the server's FIN in http-core/keepalive-timeout)"
+    },
+    {
+      "kind": "interim",
+      "detail": "100 Continue is sent by 2 routes and not by the others: the reference does not send it to every request that asks"
     }
   ],
   "unproven": [],
@@ -2031,12 +6983,23 @@
     }
   ],
   "warnings": [
-    "latency class host-addr merged into keepalive-default-11: the same answer, and no request feature tells http-core/host-addr#0 from http-core/keepalive-default-11#1",
+    "latency class host-addr merged into root: the same answer, and no request feature tells http-core/host-addr#0 from http-core/get-root#0",
     "latency class host-duplicate-same merged into host-duplicate: the same answer, and no request feature tells http-core/host-duplicate-same#0 from http-core/host-duplicate#0",
+    "latency class host-empty merged into root: the same answer, and no request feature tells http-core/host-empty#0 from http-forms/get-absent-nohost-hit#0",
     "latency class host-long merged into host-random: the same answer, and no request feature tells http-core/host-long#0 from http-core/host-random#0",
+    "latency class version merged into root: the same answer, and no request feature tells http-core/http11-no-host#0 from http-forms/get-absent-nohost-hit#0",
+    "latency class keepalive-default-11 merged into pipeline-three: the same answer, and no request feature tells http-core/keepalive-default-11#1 from http-core/pipeline-three#2",
+    "latency class pipeline-three merged into root: the same answer, and no request feature tells http-core/pipeline-three#2 from http-core/get-root#0",
+    "latency class version merged into root: the same answer, and no request feature tells http-core/http10-no-host#0 from http-core/get-root#0",
     "latency class static merged into pipeline-head-get: the same answer, and no request feature tells http-core/get-robots#0 from http-core/pipeline-head-get#1",
+    "latency class keepalive-default-11 merged into static: the same answer, and no request feature tells http-core/keepalive-default-11#0 from http-forms/get-absent-robots-txt#0",
     "latency class timeout merged into keepalive-two: the same answer, and no request feature tells http-core/keepalive-timeout#0 from http-core/keepalive-two#0",
-    "latency class pipeline-three merged into pipeline-two: the same answer, and no request feature tells http-core/pipeline-three#0 from http-core/pipeline-two#0"
+    "latency class keepalive-two merged into static: the same answer, and no request feature tells http-core/keepalive-two#0 from http-forms/get-absent-robots-txt#0",
+    "latency class pipeline-three merged into pipeline-two: the same answer, and no request feature tells http-core/pipeline-three#0 from http-core/pipeline-two#0",
+    "latency class post-empty merged into root: the same answer, and no request feature tells http-core/post-empty#0 from http-forms/post-close-cl0-hit#0",
+    "latency class post-no-length merged into root: the same answer, and no request feature tells http-core/post-no-length#0 from http-forms/post-close-cl0-hit#0",
+    "latency class post-root merged into root: the same answer, and no request feature tells http-core/post-root#0 from http-forms/post-close-cl0-hit#0",
+    "head-as-get: not set: http-forms/head-absent-downloads-slash and http-forms/get-absent-downloads-slash are answered differently (header names or order)"
   ],
   "errors": []
 }

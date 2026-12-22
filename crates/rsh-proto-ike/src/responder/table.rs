@@ -68,12 +68,16 @@ pub(crate) struct SaKey {
     pub r_spi: [u8; 8],
 }
 
-/// Lookup key for a retransmitted first message.
+/// Lookup key for a retransmitted first message: where it came from, and the message itself.
+/// Another first message with the same SPI from the same address is another exchange and
+/// leaves this one alone (RFC 7296 §2.1): anyone who has seen an initiator SPI can send one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct InitKey {
     pub peer: SocketAddr,
     pub version: IkeVersion,
     pub i_spi: [u8; 8],
+    /// SHA-256 of the message.
+    pub message: [u8; 32],
 }
 
 /// Where an exchange stands.
@@ -139,6 +143,8 @@ pub(crate) struct V1State {
     pub next_frag_id: Option<u16>,
     /// XAUTH and mode-config after phase 1.
     pub xauth: Option<XauthState>,
+    /// The initiator's phase-1 proof was checked and is right.
+    pub proved: bool,
 }
 
 /// Reassembly of IKEv1 fragments of one message.
@@ -206,6 +212,8 @@ pub(crate) struct Reassembly {
 /// A half-open exchange.
 pub(crate) struct Sa {
     pub key: SaKey,
+    /// How its first message is recognised when it is sent again.
+    pub init: InitKey,
     pub peer: SocketAddr,
     pub local: SocketAddr,
     pub nat_t_port: bool,
@@ -315,27 +323,25 @@ impl SaTable {
     /// The oldest exchange, if the table is at `cap`.
     pub(crate) fn oldest_if_full(&self, cap: usize) -> Option<SaKey> {
         if self.map.len() >= cap {
-            self.age.values().next().copied()
+            self.age
+                .values()
+                .find(|key| self.map.contains_key(key))
+                .copied()
         } else {
             None
         }
     }
 
-    /// Inserts a new exchange (the caller made room).
+    /// Inserts a new exchange (the caller made room). One with the same key is removed first:
+    /// a persona's responder SPI may be a function of the peer and its SPI alone.
     pub(crate) fn insert(&mut self, sa: Sa) {
         let key = sa.key;
+        self.remove(&key);
         self.seq = self.seq.wrapping_add(1);
         let stamp = (sa.created, self.seq);
         self.age.insert(stamp, key);
         self.created_seq.insert(key, stamp);
-        self.by_init.insert(
-            InitKey {
-                peer: sa.peer,
-                version: key.version,
-                i_spi: key.i_spi,
-            },
-            key,
-        );
+        self.by_init.insert(sa.init, key);
         let c = self.per_source.entry(sa.peer.ip()).or_insert(0);
         *c = c.saturating_add(1);
         if key.version == IkeVersion::V2 {
@@ -361,17 +367,8 @@ impl SaTable {
         if let Some(stamp) = self.created_seq.remove(key) {
             self.age.remove(&stamp);
         }
-        let ik = InitKey {
-            peer: sa.peer,
-            version: key.version,
-            i_spi: key.i_spi,
-        };
-        if self.by_init.get(&ik) == Some(key) {
-            self.by_init.remove(&ik);
-        }
-        // The peer may have floated; drop any index that still names this key.
-        if self.by_init.len() > self.map.len() {
-            self.by_init.retain(|_, v| v != key);
+        if self.by_init.get(&sa.init) == Some(key) {
+            self.by_init.remove(&sa.init);
         }
         if let Some(t) = sa.ticket {
             self.tickets.remove(&t);
@@ -388,8 +385,9 @@ impl SaTable {
         Some(sa)
     }
 
-    /// Records that an exchange's peer address changed (NAT-traversal port float).
-    pub(crate) fn repoint(&mut self, key: &SaKey, old: SocketAddr, new: SocketAddr) {
+    /// Records that an exchange's peer address changed (NAT-traversal port float). The first
+    /// message stays known by the address it came from: that is where it is repeated from.
+    pub(crate) fn repoint(&mut self, old: SocketAddr, new: SocketAddr) {
         if old.ip() != new.ip() {
             if let Some(c) = self.per_source.get_mut(&old.ip()) {
                 *c = c.saturating_sub(1);
@@ -399,22 +397,6 @@ impl SaTable {
             }
             let c = self.per_source.entry(new.ip()).or_insert(0);
             *c = c.saturating_add(1);
-        }
-        let ik = InitKey {
-            peer: old,
-            version: key.version,
-            i_spi: key.i_spi,
-        };
-        if self.by_init.get(&ik) == Some(key) {
-            self.by_init.remove(&ik);
-            self.by_init.insert(
-                InitKey {
-                    peer: new,
-                    version: key.version,
-                    i_spi: key.i_spi,
-                },
-                *key,
-            );
         }
     }
 }

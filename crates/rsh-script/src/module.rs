@@ -147,8 +147,13 @@ fn func_type_matches(ty: &FuncType, params: &[ValType], results: &[ValType]) -> 
 }
 
 /// Checks a compiled module against the ABI: no import at all, the four exports with their
-/// exact types, a non-shared 32-bit memory whose initial size fits the memory bound.
-pub(crate) fn validate_shape(id: &str, module: &Module, cfg: &HostConfig) -> Result<(), LoadError> {
+/// exact types, a non-shared 32-bit memory whose initial size fits `max_memory` bytes (the
+/// limit the module is described under). Returns that initial size.
+pub(crate) fn validate_shape(
+    id: &str,
+    module: &Module,
+    max_memory: usize,
+) -> Result<u64, LoadError> {
     if let Some(import) = module.imports().next() {
         return Err(LoadError::ForbiddenImport {
             module: id.to_owned(),
@@ -161,19 +166,21 @@ pub(crate) fn validate_shape(id: &str, module: &Module, cfg: &HostConfig) -> Res
         expected: expected.to_owned(),
     };
 
-    match module.get_export(abi::EXPORT_MEMORY) {
+    let initial_memory = match module.get_export(abi::EXPORT_MEMORY) {
         Some(ExternType::Memory(mem)) if !mem.is_shared() && !mem.is_64() => {
             let declared = mem.minimum().saturating_mul(mem.page_size());
-            if declared > cfg.max_memory_bytes {
+            let max = u64::try_from(max_memory).unwrap_or(u64::MAX);
+            if declared > max {
                 return Err(LoadError::MemoryTooLarge {
                     module: id.to_owned(),
                     declared,
-                    max: cfg.max_memory_bytes,
+                    max,
                 });
             }
+            declared
         }
         _ => return Err(missing(abi::EXPORT_MEMORY, "unshared 32-bit memory")),
-    }
+    };
 
     let funcs: [(&str, &[ValType], &[ValType], &str); 3] = [
         (
@@ -196,7 +203,7 @@ pub(crate) fn validate_shape(id: &str, module: &Module, cfg: &HostConfig) -> Res
             _ => return Err(missing(name, expected)),
         }
     }
-    Ok(())
+    Ok(initial_memory)
 }
 
 /// Validates a decoded manifest against host limits.

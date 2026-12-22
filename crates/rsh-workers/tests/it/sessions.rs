@@ -3,11 +3,11 @@
 use crate::support;
 
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rsh_core::Dataset;
 use rsh_core::event::{ConnectionDetail, ConnectionPhase};
-use rsh_workers::harness::Harness;
+use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
 use rsh_workers::records::{CloseReason, DerivedRecord, SessionSummary, VisitSummary};
 
 fn sessions(h: &Harness, sid: &str) -> Vec<(SessionSummary, String)> {
@@ -409,5 +409,114 @@ async fn producer_sequence_gaps_and_redelivered_sequences() {
     let m = h.metrics().unwrap();
     assert_eq!(m.producer_gaps.get(&["farm-9"]), 1);
     assert_eq!(m.producer_gaps_filled.get(&["farm-9"]), 1);
+    h.finish().await.unwrap();
+}
+
+/// A farm that kept events for more than ingest's `clock_past_secs` during an outage: the bus
+/// stamps them now, and the pipeline runs on that same clock. They are flagged, count from
+/// their ingest time, and their sessions still close, both by inactivity and when the client
+/// closed its connections. A session with events on both sides of the bound closes too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sessions_of_events_buffered_for_over_a_week_still_close() {
+    const DAY: u64 = 86_400;
+    // The farm's events are from around the test start; "now" is 8 days later.
+    let env = support::test_env(48);
+    env.advance(Duration::from_secs(8 * DAY));
+    let mut h = Harness::builder().env(env.clone()).start().await.unwrap();
+    let decoy = support::decoy_id(&env);
+    let (idle, closed, straddling) = (
+        support::session_id(&env),
+        support::session_id(&env),
+        support::session_id(&env),
+    );
+    let http = |sid: &str, secs: i64, n: u64| {
+        support::readdress(
+            support::sample(Dataset::Http),
+            sid,
+            "192.0.2.9",
+            &decoy,
+            secs,
+            n,
+        )
+    };
+    for ev in [
+        http(&idle, 0, 1),
+        http(&idle, 5, 2),
+        conn(&closed, "192.0.2.10", &decoy, 0, 3, ConnectionPhase::Open),
+        conn(&closed, "192.0.2.10", &decoy, 4, 4, ConnectionPhase::Close),
+        // 7 days and 1 hour old, then 6 days and 23 hours old.
+        http(&straddling, i64::try_from(DAY).unwrap() - 3600, 5),
+        http(&straddling, i64::try_from(DAY).unwrap() + 3600, 6),
+    ] {
+        h.send_event(&ev, "farm-1").await.unwrap();
+    }
+    h.settle().await.unwrap();
+    let flagged = |n: u64| {
+        h.stored_events()
+            .iter()
+            .find(|(_, e)| e.event.id.as_deref() == Some(&format!("{n:032x}")))
+            .map(|(_, e)| e.rshoney.extra["pipeline"]["flags"].to_string())
+            .unwrap()
+            .contains("clock_past")
+    };
+    assert!(flagged(1) && flagged(3) && flagged(5), "over the bound");
+    assert!(!flagged(6), "inside the bound");
+
+    // Twenty minutes of silence.
+    env.advance(Duration::from_secs(1200));
+    h.tick().await.unwrap();
+    h.checkpoint().await.unwrap();
+    for (sid, events) in [(&idle, 2), (&closed, 2), (&straddling, 2)] {
+        let (last, _) = sessions(&h, sid).pop().unwrap();
+        assert!(last.closed, "{sid}: {last:?}");
+        assert_eq!(last.counts.events, events, "{sid}");
+    }
+    let reason = |sid: &str| sessions(&h, sid).pop().unwrap().0.close_reason;
+    assert_eq!(reason(&idle), Some(CloseReason::Inactivity));
+    assert_eq!(reason(&closed), Some(CloseReason::ConnectionsClosed));
+    h.finish().await.unwrap();
+}
+
+/// A late event of a session whose visit closed stays with that visit, although another visit
+/// of the same source is open and near it in event time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_event_keeps_the_visit_that_closed() {
+    let env = support::test_env(58);
+    let mut h = Harness::builder().env(env.clone()).start().await.unwrap();
+    let decoy = support::decoy_id(&env);
+    let [a, b] = [(); 2].map(|()| support::session_id(&env));
+    let at = |secs: u64| UNIX_EPOCH + Duration::from_secs(TEST_START_UNIX_SECS + secs);
+    let ip = "198.51.100.201";
+    let http = |sid: &str, secs: i64, n: u64| {
+        support::readdress(support::sample(Dataset::Http), sid, ip, &decoy, secs, n)
+    };
+    // A; then B, old in event time but 2000 s later on the bus: A's visit closes, B opens
+    // another; then more of A.
+    for (sid, event_secs, bus_secs, n) in [(&a, 0, 0, 1), (&b, 100, 2000, 2), (&a, 50, 2010, 3)] {
+        h.send_event_at(&http(sid, event_secs, n), "farm-1", at(bus_secs))
+            .await
+            .unwrap();
+        h.settle().await.unwrap();
+    }
+    let all = visits(&h);
+    let of = |sid: &str| -> std::collections::BTreeSet<String> {
+        all.iter()
+            .filter(|v| v.sessions.iter().any(|s| s == sid))
+            .map(|v| v.visit_id.clone())
+            .collect()
+    };
+    assert_eq!((of(&a).len(), of(&b).len()), (1, 1), "{all:#?}");
+    assert!(of(&a).is_disjoint(&of(&b)), "{all:#?}");
+    for (_, e) in h.stored_events() {
+        let sid = e
+            .rshoney
+            .session
+            .as_ref()
+            .and_then(|s| s.id.clone())
+            .unwrap();
+        let visit = e.rshoney.extra["pipeline"]["visit_id"].as_str().unwrap();
+        assert!(of(&sid).contains(visit), "{sid}: {visit}");
+    }
+    assert_eq!(h.stored_events().len(), 3);
     h.finish().await.unwrap();
 }

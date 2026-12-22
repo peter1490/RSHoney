@@ -11,11 +11,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use rsh_base::Env;
+use rsh_profile::spec::MeasuredReference;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::{AnalyzeOptions, analyze, model::Analysis};
 use crate::capture::view::Captures;
 use crate::compiler::Source;
+use crate::compiler::build::add_references;
 use crate::differ::{Check, DiffOptions, diff};
 
 /// Schema of the drift report.
@@ -66,10 +69,42 @@ pub struct ProbeDrift {
     pub class: Option<DriftClass>,
 }
 
+/// The profile the captures were compared with.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriftProfile {
+    pub id: String,
+    pub vendor: String,
+    pub product: String,
+    pub version: String,
+    pub build: String,
+    /// `Bundle::content_sha256`: which build of the profile.
+    pub content_sha256: String,
+}
+
 /// The drift report.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DriftReport {
     pub schema: String,
+    /// Tool and version that wrote the report. Empty until [`DriftReport::identify`].
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tool: String,
+    /// RFC 3339, UTC.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub generated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<DriftProfile>,
+    /// The reference as it is now: what the fresh captures were taken from.
+    #[serde(default)]
+    pub reference: Vec<MeasuredReference>,
+    /// The reference as the profile knows it: what it was compiled from.
+    #[serde(default)]
+    pub baseline: Vec<MeasuredReference>,
+    /// Whether response times were compared. `false`: nothing is said about them.
+    #[serde(default)]
+    pub timing_compared: bool,
+    /// `true` when any probe differs.
+    #[serde(default)]
+    pub drifted: bool,
     pub compared: usize,
     pub unchanged: usize,
     pub by_class: BTreeMap<String, usize>,
@@ -85,9 +120,47 @@ impl DriftReport {
         self.items.is_empty()
     }
 
+    /// Says what was compared with what, so that the report can be read on its own.
+    pub fn identify(
+        &mut self,
+        profile: DriftProfile,
+        baseline: &[&Captures],
+        fresh: &[&Captures],
+        timing_compared: bool,
+        env: &dyn Env,
+    ) {
+        self.schema = DRIFT_SCHEMA.into();
+        self.tool = format!("rsh-lab {}", env!("CARGO_PKG_VERSION"));
+        self.generated_at = crate::capture::rfc3339(env);
+        self.profile = Some(profile);
+        self.baseline.clear();
+        self.reference.clear();
+        for c in baseline {
+            add_references(&mut self.baseline, c);
+        }
+        for c in fresh {
+            add_references(&mut self.reference, c);
+        }
+        self.timing_compared = timing_compared;
+        self.drifted = !self.items.is_empty();
+        let versions = |r: &[MeasuredReference]| -> BTreeSet<String> {
+            r.iter().filter_map(|x| x.version.clone()).collect()
+        };
+        let (old, new) = (versions(&self.baseline), versions(&self.reference));
+        if !old.is_empty() && !new.is_empty() && old != new {
+            let list = |v: BTreeSet<String>| v.into_iter().collect::<Vec<_>>().join(", ");
+            self.notes.push(format!(
+                "the reference is version {} now; the profile was compiled from {}",
+                list(new),
+                list(old)
+            ));
+        }
+    }
+
     /// Merges another report (one per corpus set).
     pub fn merge(&mut self, o: DriftReport) {
         self.schema = DRIFT_SCHEMA.into();
+        self.drifted |= o.drifted || !o.items.is_empty();
         self.compared += o.compared;
         self.unchanged += o.unchanged;
         for (k, v) in o.by_class {
@@ -233,6 +306,30 @@ pub fn drift(old: &Source, fresh: &Captures, opts: &DiffOptions) -> DriftReport 
 /// Markdown rendering.
 pub fn markdown(r: &DriftReport) -> String {
     let mut s = String::from("# Drift\n\n");
+    if let Some(p) = &r.profile {
+        s.push_str(&format!(
+            "Profile {} ({} {} {}), content {}.\n",
+            p.id, p.vendor, p.product, p.version, p.content_sha256
+        ));
+        for (what, list) in [
+            ("Compiled from", &r.baseline),
+            ("Compared with", &r.reference),
+        ] {
+            for x in list {
+                s.push_str(&format!(
+                    "{what} {} version {}, image {}, captured {}.\n",
+                    x.id,
+                    x.version.as_deref().unwrap_or("unknown"),
+                    x.image.as_deref().unwrap_or("unknown"),
+                    x.captured.as_deref().unwrap_or("unknown")
+                ));
+            }
+        }
+        if !r.timing_compared {
+            s.push_str("Response times were not compared.\n");
+        }
+        s.push('\n');
+    }
     s.push_str(&format!(
         "{} probe(s) compared, {} unchanged; {}.\n\n",
         r.compared,

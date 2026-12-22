@@ -2,9 +2,12 @@
 //! HMAC (MAC-then-encrypt), and TLS 1.3 AEAD.
 
 use aes::cipher::array::Array;
+use aes::cipher::typenum::{U8, U12, U16, Unsigned};
 use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
 use aes_gcm::aead::AeadInOut;
-use aes_gcm::{Aes128Gcm, Aes256Gcm};
+use aes_gcm::{Aes128Gcm, Aes256Gcm, AesGcm};
+use aria::{Aria128, Aria256};
+use ccm::Ccm;
 use chacha20poly1305::ChaCha20Poly1305;
 
 use crate::codes::content;
@@ -14,7 +17,6 @@ use crate::suites::Bulk;
 
 /// Largest plaintext fragment (RFC 8446 §5.1, RFC 5246 §6.2.1).
 pub(crate) const MAX_PLAINTEXT: usize = 16_384;
-const TAG_LEN: usize = 16;
 
 /// Failure to protect or unprotect a record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,61 +31,91 @@ pub(crate) enum RecordError {
     Internal,
 }
 
+/// The operations on a keyed AEAD with a 12-byte nonce, whatever its cipher and tag length.
+trait Protect: Send + Sync {
+    fn tag_len(&self) -> usize;
+    /// Encrypts `data` in place and returns the tag.
+    fn seal_detached(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Option<Vec<u8>>;
+    /// Verifies `tag` and decrypts `data` in place.
+    fn open_detached(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8]) -> bool;
+}
+
+impl<T> Protect for T
+where
+    T: AeadInOut<NonceSize = U12> + Send + Sync,
+{
+    fn tag_len(&self) -> usize {
+        <T::TagSize as Unsigned>::USIZE
+    }
+
+    fn seal_detached(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8]) -> Option<Vec<u8>> {
+        self.encrypt_inout_detached(&Array::from(nonce), aad, data.into())
+            .ok()
+            .map(|t| t.to_vec())
+    }
+
+    fn open_detached(&self, nonce: [u8; 12], aad: &[u8], data: &mut [u8], tag: &[u8]) -> bool {
+        let Ok(tag) = <&Array<u8, T::TagSize>>::try_from(tag) else {
+            return false;
+        };
+        self.decrypt_inout_detached(&Array::from(nonce), aad, data.into(), tag)
+            .is_ok()
+    }
+}
+
 /// An AEAD key.
-pub(crate) enum AeadKey {
-    Aes128Gcm(Box<Aes128Gcm>),
-    Aes256Gcm(Box<Aes256Gcm>),
-    Chacha(Box<ChaCha20Poly1305>),
+pub(crate) struct AeadKey(Box<dyn Protect>);
+
+fn keyed<T: KeyInit + Protect + 'static>(key: &[u8]) -> Result<AeadKey, RecordError> {
+    T::new_from_slice(key)
+        .map(|k| AeadKey(Box::new(k)))
+        .map_err(|_| RecordError::Internal)
 }
 
 impl AeadKey {
     pub(crate) fn new(bulk: Bulk, key: &[u8]) -> Result<Self, RecordError> {
         match bulk {
-            Bulk::Aes128Gcm => Aes128Gcm::new_from_slice(key)
-                .map(|k| AeadKey::Aes128Gcm(Box::new(k)))
-                .map_err(|_| RecordError::Internal),
-            Bulk::Aes256Gcm => Aes256Gcm::new_from_slice(key)
-                .map(|k| AeadKey::Aes256Gcm(Box::new(k)))
-                .map_err(|_| RecordError::Internal),
-            Bulk::Chacha20Poly1305 => ChaCha20Poly1305::new_from_slice(key)
-                .map(|k| AeadKey::Chacha(Box::new(k)))
-                .map_err(|_| RecordError::Internal),
-            _ => Err(RecordError::Internal),
+            Bulk::Aes128Gcm => keyed::<Aes128Gcm>(key),
+            Bulk::Aes256Gcm => keyed::<Aes256Gcm>(key),
+            Bulk::Chacha20Poly1305 => keyed::<ChaCha20Poly1305>(key),
+            Bulk::Aes128Ccm => keyed::<Ccm<aes::Aes128, U16, U12>>(key),
+            Bulk::Aes256Ccm => keyed::<Ccm<aes::Aes256, U16, U12>>(key),
+            Bulk::Aes128Ccm8 => keyed::<Ccm<aes::Aes128, U8, U12>>(key),
+            Bulk::Aes256Ccm8 => keyed::<Ccm<aes::Aes256, U8, U12>>(key),
+            Bulk::Aria128Gcm => keyed::<AesGcm<Aria128, U12>>(key),
+            Bulk::Aria256Gcm => keyed::<AesGcm<Aria256, U12>>(key),
+            Bulk::Aes128Cbc
+            | Bulk::Aes256Cbc
+            | Bulk::TripleDesCbc
+            | Bulk::Camellia128Cbc
+            | Bulk::Camellia256Cbc => Err(RecordError::Internal),
         }
+    }
+
+    fn tag_len(&self) -> usize {
+        self.0.tag_len()
     }
 
     /// Encrypts `data` in place and appends the tag.
     fn seal(&self, nonce: [u8; 12], aad: &[u8], data: &mut Vec<u8>) -> Result<(), RecordError> {
-        let nonce = Array::from(nonce);
-        let tag = match self {
-            AeadKey::Aes128Gcm(k) => k
-                .encrypt_inout_detached(&nonce, aad, data.as_mut_slice().into())
-                .map(|t| t.to_vec()),
-            AeadKey::Aes256Gcm(k) => k
-                .encrypt_inout_detached(&nonce, aad, data.as_mut_slice().into())
-                .map(|t| t.to_vec()),
-            AeadKey::Chacha(k) => k
-                .encrypt_inout_detached(&nonce, aad, data.as_mut_slice().into())
-                .map(|t| t.to_vec()),
-        }
-        .map_err(|_| RecordError::Internal)?;
+        let tag = self
+            .0
+            .seal_detached(nonce, aad, data.as_mut_slice())
+            .ok_or(RecordError::Internal)?;
         data.extend_from_slice(&tag);
         Ok(())
     }
 
     /// Verifies and decrypts `data` (ciphertext ‖ tag) in place, removing the tag.
     fn open(&self, nonce: [u8; 12], aad: &[u8], data: &mut Vec<u8>) -> Result<(), RecordError> {
-        let split = data.len().checked_sub(TAG_LEN).ok_or(RecordError::BadMac)?;
-        let nonce = Array::from(nonce);
+        let split = data
+            .len()
+            .checked_sub(self.tag_len())
+            .ok_or(RecordError::BadMac)?;
         let (ct, tag) = data.split_at_mut(split);
-        let tag: [u8; TAG_LEN] = (&*tag).try_into().map_err(|_| RecordError::BadMac)?;
-        let tag = Array::from(tag);
-        let ok = match self {
-            AeadKey::Aes128Gcm(k) => k.decrypt_inout_detached(&nonce, aad, ct.into(), &tag),
-            AeadKey::Aes256Gcm(k) => k.decrypt_inout_detached(&nonce, aad, ct.into(), &tag),
-            AeadKey::Chacha(k) => k.decrypt_inout_detached(&nonce, aad, ct.into(), &tag),
-        };
-        ok.map_err(|_| RecordError::BadMac)?;
+        if !self.0.open_detached(nonce, aad, ct, tag) {
+            return Err(RecordError::BadMac);
+        }
         data.truncate(split);
         Ok(())
     }
@@ -94,6 +126,20 @@ pub(crate) enum BlockKey {
     Aes128(Box<aes::Aes128>),
     Aes256(Box<aes::Aes256>),
     Tdes(Box<des::TdesEde3>),
+    Camellia128(Box<camellia::Camellia128>),
+    Camellia256(Box<camellia::Camellia256>),
+}
+
+fn encrypt_one<C: BlockCipherEncrypt>(cipher: &C, block: &mut [u8]) {
+    if let Ok(b) = <&mut Array<u8, C::BlockSize>>::try_from(block) {
+        cipher.encrypt_block(b);
+    }
+}
+
+fn decrypt_one<C: BlockCipherDecrypt>(cipher: &C, block: &mut [u8]) {
+    if let Ok(b) = <&mut Array<u8, C::BlockSize>>::try_from(block) {
+        cipher.decrypt_block(b);
+    }
 }
 
 impl BlockKey {
@@ -108,6 +154,12 @@ impl BlockKey {
             Bulk::TripleDesCbc => des::TdesEde3::new_from_slice(key)
                 .map(|k| BlockKey::Tdes(Box::new(k)))
                 .map_err(|_| RecordError::Internal),
+            Bulk::Camellia128Cbc => camellia::Camellia128::new_from_slice(key)
+                .map(|k| BlockKey::Camellia128(Box::new(k)))
+                .map_err(|_| RecordError::Internal),
+            Bulk::Camellia256Cbc => camellia::Camellia256::new_from_slice(key)
+                .map(|k| BlockKey::Camellia256(Box::new(k)))
+                .map_err(|_| RecordError::Internal),
             _ => Err(RecordError::Internal),
         }
     }
@@ -121,41 +173,21 @@ impl BlockKey {
 
     fn encrypt_block(&self, block: &mut [u8]) {
         match self {
-            BlockKey::Aes128(c) => {
-                if let Ok(b) = <&mut Array<u8, _>>::try_from(block) {
-                    c.encrypt_block(b);
-                }
-            }
-            BlockKey::Aes256(c) => {
-                if let Ok(b) = <&mut Array<u8, _>>::try_from(block) {
-                    c.encrypt_block(b);
-                }
-            }
-            BlockKey::Tdes(c) => {
-                if let Ok(b) = <&mut Array<u8, _>>::try_from(block) {
-                    c.encrypt_block(b);
-                }
-            }
+            BlockKey::Aes128(c) => encrypt_one(c.as_ref(), block),
+            BlockKey::Aes256(c) => encrypt_one(c.as_ref(), block),
+            BlockKey::Tdes(c) => encrypt_one(c.as_ref(), block),
+            BlockKey::Camellia128(c) => encrypt_one(c.as_ref(), block),
+            BlockKey::Camellia256(c) => encrypt_one(c.as_ref(), block),
         }
     }
 
     fn decrypt_block(&self, block: &mut [u8]) {
         match self {
-            BlockKey::Aes128(c) => {
-                if let Ok(b) = <&mut Array<u8, _>>::try_from(block) {
-                    c.decrypt_block(b);
-                }
-            }
-            BlockKey::Aes256(c) => {
-                if let Ok(b) = <&mut Array<u8, _>>::try_from(block) {
-                    c.decrypt_block(b);
-                }
-            }
-            BlockKey::Tdes(c) => {
-                if let Ok(b) = <&mut Array<u8, _>>::try_from(block) {
-                    c.decrypt_block(b);
-                }
-            }
+            BlockKey::Aes128(c) => decrypt_one(c.as_ref(), block),
+            BlockKey::Aes256(c) => decrypt_one(c.as_ref(), block),
+            BlockKey::Tdes(c) => decrypt_one(c.as_ref(), block),
+            BlockKey::Camellia128(c) => decrypt_one(c.as_ref(), block),
+            BlockKey::Camellia256(c) => decrypt_one(c.as_ref(), block),
         }
     }
 
@@ -362,7 +394,7 @@ impl DirState {
             Cipher::Aead13 { key, iv } => {
                 let mut data = plaintext.to_vec();
                 data.push(ctype);
-                let len = data.len().saturating_add(TAG_LEN);
+                let len = data.len().saturating_add(key.tag_len());
                 let hdr = header(content::APPLICATION_DATA, 0x0303, len)?;
                 key.seal(nonce_xor(iv, seq), &hdr, &mut data)?;
                 (content::APPLICATION_DATA, data)
@@ -389,7 +421,10 @@ impl DirState {
                 if fixed_iv.len() == 4 {
                     let exp = body.get(..8).ok_or(RecordError::BadMac)?;
                     let mut data = body.get(8..).unwrap_or(&[]).to_vec();
-                    let plain_len = data.len().checked_sub(TAG_LEN).ok_or(RecordError::BadMac)?;
+                    let plain_len = data
+                        .len()
+                        .checked_sub(key.tag_len())
+                        .ok_or(RecordError::BadMac)?;
                     let aad = aad12(seq, ctype, version, plain_len);
                     let mut nonce = [0u8; 12];
                     for (d, s) in nonce.iter_mut().zip(fixed_iv.iter().chain(exp.iter())) {
@@ -399,7 +434,10 @@ impl DirState {
                     (ctype, data)
                 } else {
                     let mut data = body.to_vec();
-                    let plain_len = data.len().checked_sub(TAG_LEN).ok_or(RecordError::BadMac)?;
+                    let plain_len = data
+                        .len()
+                        .checked_sub(key.tag_len())
+                        .ok_or(RecordError::BadMac)?;
                     let aad = aad12(seq, ctype, version, plain_len);
                     key.open(nonce_xor(fixed_iv, seq), &aad, &mut data)?;
                     (ctype, data)
@@ -499,6 +537,8 @@ mod tests {
             (Bulk::Aes128Cbc, 16),
             (Bulk::Aes256Cbc, 32),
             (Bulk::TripleDesCbc, 24),
+            (Bulk::Camellia128Cbc, 16),
+            (Bulk::Camellia256Cbc, 32),
         ] {
             for chained in [true, false] {
                 let bl = bulk.block_len();
@@ -533,6 +573,120 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn hexed(s: &str) -> Vec<u8> {
+        hex::decode(s).expect("hex")
+    }
+
+    /// Every AEAD seals what it can open, at the tag length of its suite, and refuses a
+    /// record with one bit changed or cut short.
+    #[test]
+    fn aead_round_trip_and_tag_length() {
+        for (bulk, tag) in [
+            (Bulk::Aes128Gcm, 16),
+            (Bulk::Aes256Gcm, 16),
+            (Bulk::Chacha20Poly1305, 16),
+            (Bulk::Aes128Ccm, 16),
+            (Bulk::Aes256Ccm, 16),
+            (Bulk::Aes128Ccm8, 8),
+            (Bulk::Aes256Ccm8, 8),
+            (Bulk::Aria128Gcm, 16),
+            (Bulk::Aria256Gcm, 16),
+        ] {
+            assert!(bulk.is_aead(), "{bulk:?}");
+            let key = vec![5u8; bulk.key_len()];
+            let iv_len = bulk.fixed_iv_len(0x0303);
+            let tls12 = || DirState {
+                cipher: Cipher::Aead12 {
+                    key: AeadKey::new(bulk, &key).expect("key"),
+                    fixed_iv: vec![3u8; iv_len],
+                    explicit: ExplicitNonce::Sequence,
+                },
+                seq: 0,
+            };
+            let tls13 = || DirState {
+                cipher: Cipher::Aead13 {
+                    key: AeadKey::new(bulk, &key).expect("key"),
+                    iv: [2u8; 12],
+                },
+                seq: 0,
+            };
+            let explicit = if iv_len == 4 { 8 } else { 0 };
+            for len in [0usize, 1, 16, 300, MAX_PLAINTEXT] {
+                let msg = vec![0x42u8; len];
+                for (mut tx, mut rx, overhead) in [
+                    (tls12(), tls12(), explicit + tag),
+                    (tls13(), tls13(), 1 + tag),
+                ] {
+                    let rec = tx.seal_record(23, 0x0303, &msg, &mut no_rng).expect("seal");
+                    assert_eq!(rec.len(), 5 + len + overhead, "{bulk:?}");
+                    let body = rec.get(5..).unwrap_or(&[]);
+                    let mut bad = body.to_vec();
+                    if let Some(b) = bad.last_mut() {
+                        *b ^= 1;
+                    }
+                    for hostile in [&bad[..], body.get(..body.len() - 1).unwrap_or(&[]), &[]] {
+                        assert_eq!(
+                            rx.open_record(23, 0x0303, hostile),
+                            Err(RecordError::BadMac),
+                            "{bulk:?}"
+                        );
+                    }
+                    let (t, p) = rx.open_record(23, 0x0303, body).expect("open");
+                    assert_eq!((t, p), (23, msg.clone()), "{bulk:?}");
+                }
+            }
+        }
+    }
+
+    /// NIST SP 800-38C, example 3: a 12-byte nonce and an 8-byte tag, the shape of the TLS
+    /// `_CCM_8` suites.
+    #[test]
+    fn ccm_matches_the_nist_example() {
+        let key = AeadKey::new(Bulk::Aes128Ccm8, &hexed("404142434445464748494a4b4c4d4e4f"))
+            .expect("key");
+        let nonce: [u8; 12] = hexed("101112131415161718191a1b").try_into().expect("12");
+        let aad = hexed("000102030405060708090a0b0c0d0e0f10111213");
+        let mut data = hexed("202122232425262728292a2b2c2d2e2f3031323334353637");
+        key.seal(nonce, &aad, &mut data).expect("seal");
+        assert_eq!(
+            hex::encode(&data),
+            "e3b201a9f5b71a7a9b1ceaeccd97e70b6176aad9a4428aa5484392fbc1b09951"
+        );
+    }
+
+    /// RFC 3713 §A (Camellia) and RFC 5794 §A (ARIA), the ciphers under the suites of
+    /// RFC 5932, RFC 6367 and RFC 6209.
+    #[test]
+    fn camellia_and_aria_match_the_rfc_vectors() {
+        let camellia_key =
+            hexed("0123456789abcdeffedcba987654321000112233445566778899aabbccddeeff");
+        for (bulk, len, want) in [
+            (Bulk::Camellia128Cbc, 16, "67673138549669730857065648eabe43"),
+            (Bulk::Camellia256Cbc, 32, "9acc237dff16d76c20ef7c919e3a7509"),
+        ] {
+            let key = BlockKey::new(bulk, camellia_key.get(..len).expect("len")).expect("key");
+            let mut block = hexed("0123456789abcdeffedcba9876543210");
+            key.encrypt_block(&mut block);
+            assert_eq!(hex::encode(&block), want, "{bulk:?}");
+            key.decrypt_block(&mut block);
+            assert_eq!(hex::encode(&block), "0123456789abcdeffedcba9876543210");
+        }
+        let aria_key = hexed("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+        let plain = hexed("00112233445566778899aabbccddeeff");
+        let mut block = plain.clone();
+        encrypt_one(
+            &Aria128::new_from_slice(&aria_key[..16]).expect("key"),
+            &mut block,
+        );
+        assert_eq!(hex::encode(&block), "d718fbd6ab644c739da95f3be6451778");
+        let mut block = plain;
+        encrypt_one(
+            &Aria256::new_from_slice(&aria_key).expect("key"),
+            &mut block,
+        );
+        assert_eq!(hex::encode(&block), "f92bd7c79fb72e2f2b8f80c1972d24fc");
     }
 
     #[test]

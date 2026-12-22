@@ -3,11 +3,12 @@
 //! It carries counters, queue depth, tunnel state and the sensor clock — nothing else (no
 //! configuration, no addresses of other nodes, no host details). It is JSON inside a control
 //! envelope; the hub parses it with a size bound and `deny_unknown_fields` (a sensor is
-//! untrusted: its heartbeat is data, never instructions).
+//! untrusted: its heartbeat is data, never instructions). Only the list of problems is open:
+//! a hub reads one it does not know as [`SensorProblem::Unknown`].
 
 use serde::{Deserialize, Serialize};
 
-use crate::event::DropCounters;
+use crate::event::{DropCounters, SensorProblem};
 use crate::tunnel::TunnelState;
 
 /// Largest heartbeat body accepted by the hub.
@@ -40,6 +41,9 @@ pub struct Heartbeat {
     pub drops: DropCounters,
     /// Packets waiting in pending queues (all nodes).
     pub queue_depth: u32,
+    /// What is wrong with the sensor now.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<SensorProblem>,
 }
 
 impl Heartbeat {
@@ -61,7 +65,18 @@ impl Heartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::event::DropReason;
+    use crate::event::{DropReason, SensorProblem};
+
+    /// A sensor newer than the hub: refused, its heartbeats would go unacknowledged and every
+    /// change it applies would be rolled back.
+    #[test]
+    fn a_problem_this_hub_does_not_know_is_no_reason_to_refuse() {
+        let body = br#"{"v":1,"seq":2,"clock_unix_ms":3,"uptime_ms":4,"tunnel":"up","captured":0,
+            "forwarded":0,"injected":0,"drops":{},"queue_depth":0,
+            "problems":["dark","of_the_future"]}"#;
+        let hb = Heartbeat::decode(body).expect("decodes");
+        assert_eq!(hb.problems, [SensorProblem::Dark, SensorProblem::Unknown]);
+    }
 
     #[test]
     fn round_trip_and_bounds() {
@@ -80,6 +95,15 @@ mod tests {
             injected: u64::MAX,
             drops,
             queue_depth: u32::MAX,
+            problems: vec![
+                SensorProblem::Dark,
+                SensorProblem::Killed,
+                SensorProblem::KillList,
+                SensorProblem::KillListTooLarge,
+                SensorProblem::ConfigRolledBack,
+                SensorProblem::StateNotSaved,
+                SensorProblem::KillStateNotSaved,
+            ],
         };
         let body = hb.encode();
         // Even with every counter at its maximum the heartbeat fits in one small packet.

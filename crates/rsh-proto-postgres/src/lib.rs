@@ -37,10 +37,12 @@ pub mod matcher;
 mod persona;
 pub mod responder;
 pub mod scram;
+mod secrets;
 mod session;
 pub mod sqltok;
 pub mod template;
 pub mod types;
+mod types_more;
 mod upload;
 
 use std::sync::Arc;
@@ -58,13 +60,14 @@ pub use handler::{
     PgServices, default_classifier,
 };
 pub use io::PrefixedIo;
+pub use persona::OauthConfig;
 pub use persona::{
     AuthConfig, AuthRule, BackendKeyRule, Clock, ConnType, CursorConfig, EarlyData, ErrorSpec,
     GssAuthConfig, GssEncAnswer, GssEncConfig, KeywordError, KeywordSlot, KeywordValue,
     LimitAction, Limits, MAX_SCRAM_ITERATIONS, Method, OPTIONAL_ERRORS, Pacing, PersonaError,
     PgPersona, ProtocolConfig, REQUIRED_ERRORS, ReplicationConfig, ResumedPortalTag, RoleConfig,
-    ScramConfig, Setting, StartupConfig, StatusEntry, Timeout, Timeouts, TlsAnswer, TlsConfig,
-    UnverifiableBinding,
+    RoleSwitching, ScramConfig, Setting, StartupConfig, StatusEntry, Timeout, Timeouts, TlsAnswer,
+    TlsConfig, UnverifiableBinding,
 };
 pub use responder::{
     Answer, BoundParams, ConnectionKind, CursorInfo, DescriptorError, Exchanges, FallbackResponder,

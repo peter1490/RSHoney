@@ -8,6 +8,11 @@ use std::collections::HashSet;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use uuid::Uuid;
 
+pub use crate::host::{
+    AccessMasks, HostLimits, NameLength, RegKeyPersona, RegValuePersona, RegistryCodes,
+    RegistryPersona, Service, ServiceCodes, ServiceControlPersona, ServiceStartPersona,
+};
+
 /// Opaque bytes carried in the persona as a hexadecimal string (whitespace ignored).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HexBytes(pub Vec<u8>);
@@ -823,6 +828,10 @@ pub enum PipeService {
     /// Security account manager (`samr`): domains, users, groups and aliases, from
     /// `rpc.directory`.
     Samr,
+    /// Service control manager (`svcctl`), from `rpc.services`.
+    Svcctl,
+    /// Remote registry (`winreg`), from `rpc.registry`.
+    Winreg,
 }
 
 /// A named pipe on `IPC$`.
@@ -959,6 +968,20 @@ pub struct RpcPersona {
     /// with `fault_unimplemented`.
     #[serde(default)]
     pub directory: Option<DirectoryPersona>,
+    /// Accounts with administrator rights on `svcctl` and `winreg`, as `AuthPolicy` names the
+    /// principals it accepts.
+    #[serde(default)]
+    pub administrators: Vec<String>,
+    /// Services answered by `svcctl` pipes. Absent: their calls fault with
+    /// `fault_unimplemented`.
+    #[serde(default)]
+    pub services: Option<ServiceControlPersona>,
+    /// Keys answered by `winreg` pipes. Absent: as for `services`.
+    #[serde(default)]
+    pub registry: Option<RegistryPersona>,
+    /// Bounds of what clients may add to the overlay of services and keys.
+    #[serde(default)]
+    pub host_limits: HostLimits,
 }
 
 /// A security identifier, written `S-1-5-21-…` in a persona.

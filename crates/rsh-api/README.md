@@ -3,10 +3,12 @@
 The HTTP API behind the console, the command line, automation and the nodes' desired-state
 pull (docs/05). Nothing is console-only. Authorization, audit and input handling are the core.
 
-Status: all 19 modules are implemented (245 operations, no contract-only operation). The
+Status: all 19 modules are implemented (284 operations, no contract-only operation). The
 service runs on real storage through `rsh-store`: PostgreSQL (state and the hash-chained audit
-log), ClickHouse (events and sessions) and S3 (objects). Every suite runs on both the in-memory
-ports and the `rsh-store` adapters. See [`MODULES.md`](MODULES.md) for how a module is built.
+log), ClickHouse (events and sessions) and S3 (objects). Every module suite runs on both the
+in-memory ports and the `rsh-store` adapters. What the shipped binary has no adapter for answers
+`not_configured`, never a success (below). See [`MODULES.md`](MODULES.md) for how a module is
+built.
 
 ## Layout
 
@@ -22,6 +24,9 @@ ports and the `rsh-store` adapters. See [`MODULES.md`](MODULES.md) for how a mod
 | `src/store.rs` | `Repository<V>` port and `MemoryRepository` |
 | `src/backend/` | The `rsh-store` adapters (below) |
 | `src/deploy.rs`, `src/main.rs` | Deployment configuration and the binary |
+| `src/inventory.rs` | What stands behind each port, and what a server without an adapter answers |
+| `src/secrets.rs` | The key-file `SecretBox` |
+| `src/outbound/` | Webhooks and notifications over `rsh-publish`'s delivery engine |
 | `src/ids.rs` | Identifier kinds the API owns (`apv_`, `vck_`, `ash_`, `djb_`, `nvd_`, `aop_`…) |
 | `src/modules/<name>/` | One directory per module |
 | `schemas/openapi.json` (repo root) | Generated contract; `RSH_UPDATE_SCHEMAS=1 cargo test --test it contract::` regenerates it |
@@ -53,7 +58,9 @@ ports and the `rsh-store` adapters. See [`MODULES.md`](MODULES.md) for how a mod
 | `ReadinessProbe` | every store's `health()` | `/readyz` lists `state_store`, `events_store`, `objects_*`. |
 
 `backend.install_engines(builder)` (the binary calls it after `install`; the test suites do not)
-adds the library engines over the same stores: `rsh-malware`'s archive writer
+adds the library engines over the same stores: the queued back-tests
+(`modules::detection::backtest`), the evidence packager of cases
+(`modules::cases::archive::StoreEvidencePackager`), `rsh-malware`'s archive writer
 (`modules::artifacts::malware::MalwareArchiveBuilder`, AES-256 by default, samples from the
 artifacts bucket through `BucketSampleVault`), `rsh-publish`'s disclosure packager
 (`modules::sharing::publish::PublishDisclosurePackager`: tar archive with manifest and custody in
@@ -119,7 +126,8 @@ keys refused), then the environment, then flags. Variables: `RSH_API_LISTEN` (de
 `RSH_OIDC_GROUPS_CLAIM`, `RSH_OIDC_ROLE_MAP`, `RSH_API_DEV_MEMORY_STORES`, and the store
 variables of `deploy/dev/README.md` (`RSH_DATABASE_URL`, `RSH_CLICKHOUSE_URL`,
 `RSH_CLICKHOUSE_DATABASE`, `RSH_CLICKHOUSE_USER`, `RSH_CLICKHOUSE_PASSWORD`, `RSH_S3_ENDPOINT`,
-`RSH_S3_REGION`, `RSH_S3_ACCESS_KEY_ID`, `RSH_S3_SECRET_ACCESS_KEY`). The three secrets can be
+`RSH_S3_REGION`, `RSH_S3_ACCESS_KEY_ID`, `RSH_S3_SECRET_ACCESS_KEY`), plus the key and file
+variables named below and `RSH_API_RULE_EXPORT_DIR`. The three secrets can be
 read from files (`RSH_DATABASE_URL_FILE`, `RSH_CLICKHOUSE_PASSWORD_FILE`,
 `RSH_S3_SECRET_ACCESS_KEY_FILE`, or `[secrets]`); empty files are refused; secrets print as
 `[redacted]` and never appear in `Debug`.
@@ -143,7 +151,8 @@ collections; `[taxii.write]`: its `TaxiiWriteConfig`, defaults of 10 000 objects
 `write` (default none) permissions; TAXII 2.1 is then served under `/taxii2/` behind the API's
 own authentication, and every write is audited; its answers, errors included, are TAXII's
 media type and error form. Without `[taxii.server]` every `/taxii2/` route answers the API's
-own `404 not_found` problem document).
+own `404 not_found` problem document), `[sealing]` and `[delivery]` (above) and
+`[detection] rule_export_dir` (where exported rules are written; see the detection module).
 
 `rsh-api --print-openapi` prints the contract of the build (`schemas/openapi.json` is that
 output). The document does not depend on what else is compiled: every object is in key order
@@ -191,6 +200,114 @@ stay valid until they expire or are revoked.
   scanner reads, so the pipeline recognises what the API mints; each token is registered with
   `placement = "minter:<n>"`. Without them the development minter's values are recognised by
   nothing (a warning says so at start-up).
+
+## Nothing succeeds on a stand-in
+
+Every port has an in-memory default for tests and development. `inventory::classify` says what
+each is worth: built in, required, a capability, or a reviewed stand-in that cannot report a
+success that did not happen. `tests/it/inventory.rs` fails on an unclassified one. The binary
+builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or `[dev]`:
+
+- a capability without an adapter answers `501` with `code: not_configured` and `capability`
+  (`backups`, `case_sync`, `session_control`, `lab_replay`, `fidelity_lab`, `retention`,
+  `single_sign_on`, `audit_forwarding`, `webhooks`, `notifications`,
+  `kill_switch_notification`, `rule_export`, `honeytoken_minting`, `world_content`,
+  `exposure_correlation`, `cti_sharing`, `credential_validity`, `report_schedules`,
+  `report_delivery`, `live_alert_config`);
+- outside development it does not start without a required adapter (the stores, the sealing
+  and signing keys).
+
+`getRetention` says `enforced: false` while nothing applies the settings.
+
+**Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
+alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no
+adapter here applies the console's to it yet, so the shipped binary has none. Then:
+
+- creating or replacing a route, a maintenance window or a suppression answers `501
+  not_configured`. Reading and deleting what is stored keeps working;
+- alert rules are stored (drafts and back-tests need them), and every rule answered by create,
+  replace, get and list carries `enforced: false`. A CSV export has no such column (its columns
+  are the filterable fields).
+
+An adapter has to prove what the engine runs, not what was published to it:
+`LoadedAlertConfig` is the time the engine loaded its configuration and the revision of each
+rule it loaded, and a rule is `enforced` only if that revision is the stored one and the load is
+not older than the write. It must apply all four kinds, and with several engine instances report
+only what all of them run.
+
+**Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
+for somebody else to read, with the file that reads it or none yet; a test fails on a store that
+is in neither that list nor the list of the API's own, and on a reader that no longer reads it.
+
+## Stored secrets
+
+`[sealing] key_file` (`RSH_API_SEALING_KEY_FILE`): lines `<key id> <64 hex digits>`, the first
+key seals (ChaCha20-Poly1305, bound to the secret's name), every listed key opens; the file must
+not be writable by the group or readable by others (mode `0600` or `0640`). To rotate, add a new
+first line, restart, call `resealSecrets` (`POST /api/v1/admin/secrets/reseal`, `admin.manage`,
+audited; it reports what it could not open), then remove the old line.
+
+The context a value is sealed with names its record, so a sealed value copied into another
+record does not open there:
+
+| Sealed value | Context |
+|---|---|
+| webhook signing secret | `rshoney.webhook.secret/{webhook id}` |
+| honeytoken value | `rshoney.honeytoken.value/{token id}` (its lookup hash is keyed with `rshoney.honeytoken.value`) |
+| integration secret | `rshoney.admin.integration.{integration id}.{field}` |
+| the probe of `resealSecrets` (an empty value) | `rshoney.admin.reseal` |
+| captured credential secrets sealed by `rsh-core` producers | `rshoney.credential.secret`: **the same for every record**, so one moved to another attempt opens there. The pipeline's own seals (`rsh-credintel`) are bound to their record |
+
+API keys, node credentials and feed keys are not sealed: only their hashes are stored. There are
+no TOTP or recovery secrets.
+
+## Webhooks and notifications
+
+Events are queued on the state store, so they survive a restart, and delivered over
+`rsh-publish`'s guarded HTTPS client with
+retries, an HMAC-SHA256 signature of `"{timestamp}.{body}"` (`RSH-Signature`, `RSH-Timestamp`)
+made when sent, and dead letters (`listDeliveries`, `retryDelivery`, `discardDelivery`).
+`[delivery]`: `enabled`, `allow_networks`, `deny_networks`, `user_agent` (default
+`webhook-delivery`), `ca_file`, `poll_seconds`, `miss_surge`, `notification_url` and
+`notification_secret_file` (live pins, kill switches, report recipients). Payload schemas are in
+the contract's `webhooks`.
+
+**Where deliveries go.** HTTPS only; redirects and proxies are not followed. Private, loopback,
+link-local and other special-purpose addresses are refused unless `allow_networks` lists them
+(a network wider than `/8`, or `/7` for IPv6, is refused at start), `deny_networks` wins over
+it, and both apply to the IPv4 address a NAT64, 6to4, Teredo or IPv4-compatible address
+carries. The address checked is the one connected to. A webhook URL that is such an address
+written out (or `localhost`) is refused when it is created or changed, and so is a
+`notification_url` at start; a name is judged at each delivery.
+
+**Bounds.** At most 500 deliveries wait per destination and 8 000 in all, shared evenly between
+the destinations that are down; beyond, the oldest become dead letters. Kill-switch
+notifications are sent first and given up last, critical alerts come next, and both take the
+place of something else when the queue is full. When a kill-switch notification cannot be
+queued, or no notification target is configured, the switch engages all the same and the answer
+carries `notification_failure`; so does a switch whose process stopped before it had queued the
+notification.
+
+**Receivers and duplicates.** `RSH-Delivery-Id` is **not signed**. It is stable across the
+attempts of one delivery, but a receiver that drops duplicates by it trusts a header: whoever
+holds a captured delivery can send it again under a fresh id (within the timestamp window the
+receiver accepts), and whoever can rewrite headers on the way can give a genuine delivery an id
+already seen, so that it is dropped. Neither can change the body without the secret: reject old
+timestamps and drop duplicates by signed content, the object's id in the body together with
+`event` (`alert.id`, `trip.id`, `artifact.sha256`), or a hash of the body, which does not change
+between attempts.
+
+**Events found by reading the stores** (`outbound/watch.rs`): new alerts, trips, artifacts and
+miss surges. They are ordered by the time their row was written, not by the event's own time,
+so an alert delivered days late by a sensor that was cut off, or dated ahead, is announced
+once, with its own times in the body. A new subscriber gets no history, except that one created
+within 10 minutes of the last subscription going takes over where that one stopped. The first
+subscriber counts from the first look after it was created (`poll_seconds`), so what is written
+in between is not announced. Each look goes back 10 minutes before the newest write time seen:
+a row that becomes visible more than that after a row written later than it (a transaction held
+so long, or writers whose clocks disagree by that much) is not announced. The machines that
+write to the store therefore need synchronised clocks (NTP). A row dated ahead does not move
+the mark past the rows of the present, and a row that cannot be read is logged and passed over.
 
 ## Public API
 
@@ -243,13 +360,16 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
 One binary: `cargo test --test it` (one file: `cargo test --test it mod_actors::`; the store
 copy: `cargo test --test it store::`). Every suite runs twice, on the in-memory ports and under
 `store::` on the `rsh-store` adapters over `rsh-store`'s in-memory doubles, with the audit
-chain verified by `verify_audit` after each test. `store::adapters` holds the adapter-only
+chain verified by `verify_audit` after each test (a few suites about the binary, delivery and
+feeds run once). `store::adapters` holds the adapter-only
 tests (search equals the in-memory evaluator, hostile fields, values and cursors, transactional
 audit, secrets at rest, the download rule on buckets, readiness). `store::docker` runs against
 real PostgreSQL and RustFS (local images by digest, ephemeral ports, containers removed; skipped
 without Docker, without the image, or with `RSH_API_SKIP_DOCKER`); the ClickHouse test is
 opt-in (`RSH_API_DOCKER_CLICKHOUSE=1`, about 1 GB). Docker tests hold one lock: one stack at
-a time.
+a time. `rules_lint` gives the exported detection rules to Suricata and YARA, each in a
+container without network, under the same skip rules (what it shows: the detection module's
+README).
 
 **The end-to-end proof** (`pipeline::`): a farm stream (a brute force with a honeytoken
 presented as a password and a hostile user name, a second source reusing a password, an
@@ -284,19 +404,41 @@ cluster descriptor (fixtures written from memory) in the proof.
 ## Known gaps
 
 - Exploits: titles and affected version ranges come from the vulnerability packs of the profile
-  registry, which is in memory and empty unless something fills it; detection rules and
-  campaigns of a vulnerability stay empty (the attribution findings do not carry them).
+  registry, which is in memory and empty unless something fills it. Detection rules of a
+  vulnerability come from rule drafts only, not from a deployed rule repository.
 - Novelty: verdicts are written for the engine to the `novelty_verdicts` actor-state namespace
-  in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers do not read it yet.
+  in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers' novelty stage reads it.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
+- Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
+  exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
+  telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
+  and every capability listed above without a setting.
+- The console's alert rules, routes, windows and suppressions do not reach the alert engine
+  (see "Nothing succeeds on a stand-in").
+- A kill switch says whether its notification was queued, not whether it arrived: a receiver
+  that never accepts it shows as a dead letter in `/api/v1/deliveries`.
+- A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.
+- `include_internals` is authorised when the report, schedule or disclosure is asked for, and
+  not again: a schedule keeps running with it after its author lost `deception.manage`, and
+  whoever may read the result reads the internals in it.
+- The opsec filter reads defanged, escaped (three levels), UTF-16LE, reverse-DNS and numeric
+  spellings; it does not decode base64 (NTLM messages in HTTP headers carry a decoy's names
+  that way), hexadecimal text or other encodings, and it does not join a value split over two
+  fields. With a protected network wider than `/24`, an address of it written as one number or
+  with fewer than four stays (rsh-publish README, "Wide networks").
+- STIX patterns for client fingerprints use the object type `x-rshoney-client-fingerprint`, and
+  MISP events are titled `RSHoney feed` unless configured: partners see both. The problem types
+  `urn:rshoney:…` are absent from the feed routes only; other routes, `/healthz` and the public
+  `openapi.json` still say what answers.
+- Back-tests: see the detection module (the alert stage's derived view is not rebuilt).
 - Sessions: lab reference responses and replay results are read through the `LabEvidence` port,
   whose default is in memory: nothing writes them until `rsh-lab`'s replay runner does. Custody
   records verify seals only against the keys of `[evidence] recorder_keys_file`.
 - Actor merge, split and pins are queued for the clustering engine (`cluster_ops`, `202` and
   `getClusterOperation`) only on a deployment with the PostgreSQL stores; the in-memory store
   backend still refuses them. The expected cluster revision is sent only when the actor row
-  carries a `cluster_revision:<n>` tag (the workers write none today, so it is `null`). The
-  engine's operation id (`engine_operation`) and the undo of a queued request depend on the
+  carries a `cluster_revision:<n>` tag (written by the workers' store sink; `null` until then).
+  The engine's operation id (`engine_operation`) and the undo of a queued request depend on the
   workers reporting the applied operation in the request's `detail`.
 - Artifacts: names and channels are read from `rshoney.file` events in a ± 1 day window around
   the sightings (at most 500 events for a page, 20 000 for a list); the honeytoken row has no
@@ -308,12 +450,12 @@ cluster descriptor (fixtures written from memory) in the proof.
 - Reports: the content is gathered when the report is requested (the overview's computation,
   the clustering engine, the exploit statistics and exposure correlation, the trip store, the
   feeds) and laid out as HTML, Markdown, JSON or PDF (`pdf-writer`, standard Helvetica,
-  WinAnsi: other characters print as `?`; at most 500 pages). Nothing runs schedules yet. The
+  WinAnsi: other characters print as `?`; at most 500 pages). The
   stored output is classified `recording` by the object catalogue (it lives in the captures
   bucket), not `package`; the in-memory renderer keeps its output out of the object store.
-- TAXII: the store behind `/taxii2/` is `rsh-publish`'s in-memory store (lost on restart);
-  the pipeline's and the API's feeds are not compiled into TAXII collections; the API starts no
-  `DeliveryEngine` (so no `FileDeadLetters`/`FileDeliveryLog` to attach).
+- TAXII: the pipeline's feeds (`origin: pipeline`) are not compiled into TAXII collections;
+  only the API's STIX feeds are. No TLP marking definitions are served.
+- Delivery was tested against local receivers only: no chat, mail or ticketing product.
 - `/metrics` needs `admin.manage` (the binary has a single listener); it serves the API's
   counters, and the bus section appears only when a `rsh_bus::BusMetrics` is injected.
 - Hunt queries (`buildHuntQuery`) give KQL and Lucene over ECS fields for a session, an artifact

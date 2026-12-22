@@ -13,6 +13,7 @@ use crate::SshHandler;
 use crate::files::{
     FileAttributes, FileContext, FileEvent, FileSink, FsError, SshFileSystem, UploadedFile, mode,
 };
+use crate::{UploadBudget, UploadReservation};
 use crate::persona::LongnameFormat;
 
 /// The caller's file system, sink and telemetry for one channel.
@@ -24,6 +25,8 @@ pub(crate) struct FileService {
     pub env: Arc<dyn Env>,
     /// Bound on every file-system call.
     pub timeout: Duration,
+    /// What the connection may hold of its uploads.
+    pub uploads: UploadBudget,
 }
 
 impl FileService {
@@ -44,7 +47,7 @@ impl FileService {
         let home = tokio::time::timeout(self.timeout, self.fs.home(&self.ctx))
             .await
             .unwrap_or_else(|_| "/".to_owned());
-        crate::files::resolve_path("/", &home, max_path).unwrap_or_else(|| "/".to_owned())
+        crate::files::resolve_named("/", &home, max_path).unwrap_or_else(|| "/".to_owned())
     }
 
     /// Hands an upload to the sink and reports it.
@@ -92,16 +95,31 @@ impl FileService {
     }
 }
 
+/// Ranges kept per upload; the last ones are joined beyond it.
+const MAX_RANGES: usize = 4096;
+
 /// An upload being received: bytes at their offsets, up to a capture limit.
 pub(crate) struct Capture {
     pub path: String,
     data: Vec<u8>,
+    /// The parts of `data` the client wrote, ascending and apart from each other.
+    written: Vec<(usize, usize)>,
+    /// Bytes of the content the file had when it was opened that it still has.
+    kept: u64,
+    /// Whether the client changed the file's size on the open handle.
+    resized: bool,
+    /// Offsets count from the end of what was there.
+    append: bool,
     limit: usize,
+    /// This upload's share of the connection's budget.
+    share: Option<UploadReservation>,
     pub size: u64,
     bytes_written: u64,
     truncated: bool,
     pub mode: Option<u32>,
     pub mtime: Option<u32>,
+    /// Permission bits set while the file is open.
+    pub chmod: Option<u32>,
 }
 
 impl Capture {
@@ -109,40 +127,139 @@ impl Capture {
         Self {
             path,
             data: Vec::new(),
+            written: Vec::new(),
+            kept: 0,
+            resized: false,
+            append: false,
             limit,
+            share: None,
             size: 0,
             bytes_written: 0,
             truncated: false,
             mode,
             mtime: None,
+            chmod: None,
         }
+    }
+
+    /// The same, holding no more than the connection's `budget` leaves it.
+    pub(crate) fn within(mut self, budget: &UploadBudget) -> Self {
+        self.share = Some(budget.reservation());
+        self
+    }
+
+    /// The same for a file that already holds `kept` bytes and keeps them.
+    pub(crate) fn onto(mut self, kept: u64, append: bool) -> Self {
+        self.kept = kept;
+        self.append = append;
+        self
+    }
+
+    /// Length of the file as the client sees it now.
+    pub(crate) fn length(&self) -> u64 {
+        if self.append {
+            self.kept.saturating_add(self.size)
+        } else {
+            self.kept.max(self.size)
+        }
+    }
+
+    /// How much of the original content is still part of the file.
+    pub(crate) fn kept(&self) -> u64 {
+        self.kept
+    }
+
+    /// The client set the file's size. Not modelled for a file opened to append.
+    pub(crate) fn set_size(&mut self, size: u64) {
+        if self.append {
+            return;
+        }
+        self.resized = true;
+        self.kept = self.kept.min(size);
+        self.size = size;
+        let held = usize::try_from(size).unwrap_or(usize::MAX);
+        if held < self.data.len() {
+            self.data.truncate(held);
+            self.data.shrink_to_fit();
+            if let Some(share) = self.share.as_mut() {
+                share.shrink_to(held);
+            }
+        }
+        self.written.retain(|(start, _)| *start < held);
+        if let Some((_, stop)) = self.written.last_mut() {
+            *stop = (*stop).min(held);
+        }
+    }
+
+    /// Notes that `[start, stop)` was written.
+    fn mark(&mut self, start: usize, stop: usize) {
+        // Every range that touches the new one becomes part of it.
+        let from = self.written.partition_point(|(_, end)| *end < start);
+        let to = self.written.partition_point(|(begin, _)| *begin <= stop);
+        let touched = self.written.get(from..to).unwrap_or(&[]);
+        let begin = touched.first().map_or(start, |r| r.0.min(start));
+        let end = touched.last().map_or(stop, |r| r.1.max(stop));
+        self.written.splice(from..to.max(from), [(begin, end)]);
+        if self.written.len() > MAX_RANGES
+            && let Some((_, end)) = self.written.pop()
+            && let Some(last) = self.written.last_mut()
+        {
+            last.1 = end;
+        }
+    }
+
+    /// Bytes this capture holds in memory.
+    pub(crate) fn held(&self) -> usize {
+        self.data.len()
     }
 
     /// Records `bytes` written at `offset`.
     pub(crate) fn write_at(&mut self, offset: u64, bytes: &[u8]) {
+        self.write_within(offset, bytes, self.limit);
+    }
+
+    /// The same, holding no more than `ceiling` bytes.
+    pub(crate) fn write_within(&mut self, offset: u64, bytes: &[u8], ceiling: usize) {
+        if bytes.is_empty() {
+            // Writing nothing does not extend a file.
+            return;
+        }
+        let cap = self.limit.min(ceiling.max(self.data.len()));
         let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
         let end = offset.saturating_add(len);
         self.size = self.size.max(end);
         self.bytes_written = self.bytes_written.saturating_add(len);
-        let limit = u64::try_from(self.limit).unwrap_or(u64::MAX);
+        let limit = u64::try_from(cap).unwrap_or(u64::MAX);
         if end > limit {
             self.truncated = true;
         }
         let Ok(start) = usize::try_from(offset) else {
             return;
         };
-        if start >= self.limit {
+        if start >= cap {
             return;
         }
-        let room = self.limit.saturating_sub(start);
-        let take = bytes.len().min(room);
-        let stop = start.saturating_add(take);
+        let room = cap.saturating_sub(start);
+        let mut take = bytes.len().min(room);
+        let mut stop = start.saturating_add(take);
         if self.data.len() < stop {
+            if let Some(share) = self.share.as_mut() {
+                let granted = share.grow_to(stop).max(self.data.len());
+                if granted < stop {
+                    self.truncated = true;
+                    if granted <= start {
+                        return;
+                    }
+                    stop = granted;
+                    take = stop.saturating_sub(start);
+                }
+            }
             self.data.resize(stop, 0);
         }
         if let (Some(dst), Some(src)) = (self.data.get_mut(start..stop), bytes.get(..take)) {
             dst.copy_from_slice(src);
         }
+        self.mark(start, stop);
     }
 
     /// Appends at the current end.
@@ -151,14 +268,39 @@ impl Capture {
         self.write_at(at, bytes);
     }
 
-    /// Bytes captured in `[offset, offset + len)`.
-    pub(crate) fn read_at(&self, offset: u64, len: u32) -> Bytes {
-        let Ok(start) = usize::try_from(offset) else {
-            return Bytes::new();
+    /// What the file holds in `[offset, offset + len)`, `old` being the original content from
+    /// `offset` on. Bytes that were written but not captured read as zeros.
+    pub(crate) fn read_at(&self, offset: u64, len: u32, old: &[u8]) -> Bytes {
+        let left = self.length().saturating_sub(offset).min(u64::from(len));
+        let mut out = vec![0u8; usize::try_from(left).unwrap_or(0)];
+        let old_left = usize::try_from(self.kept.saturating_sub(offset)).unwrap_or(usize::MAX);
+        for (dst, src) in out.iter_mut().zip(old.iter().take(old_left)) {
+            *dst = *src;
+        }
+        // Where the captured bytes begin in the file.
+        let base = if self.append { self.kept } else { 0 };
+        let place = |at: usize| {
+            let at = base.saturating_add(u64::try_from(at).unwrap_or(u64::MAX));
+            usize::try_from(at.saturating_sub(offset))
+                .unwrap_or(usize::MAX)
+                .min(out.len())
         };
-        let len = usize::try_from(len).unwrap_or(0);
-        let stop = start.saturating_add(len).min(self.data.len());
-        Bytes::copy_from_slice(self.data.get(start..stop).unwrap_or(&[]))
+        let skipped = usize::try_from(offset.saturating_sub(base)).unwrap_or(usize::MAX);
+        let parts: Vec<(usize, usize, usize)> = self
+            .written
+            .iter()
+            .map(|(start, stop)| ((*start).max(skipped), *stop))
+            .filter(|(start, stop)| start < stop)
+            .map(|(start, stop)| (start, place(start), place(stop)))
+            .collect();
+        for (start, from, to) in parts {
+            let n = to.saturating_sub(from);
+            let src = self.data.get(start..start.saturating_add(n));
+            if let (Some(dst), Some(src)) = (out.get_mut(from..to), src) {
+                dst.copy_from_slice(src);
+            }
+        }
+        Bytes::from(out)
     }
 
     pub(crate) fn finish(
@@ -167,7 +309,14 @@ impl Capture {
         complete: bool,
     ) -> UploadedFile {
         let sha256 = hex(&Sha256::digest(&self.data));
+        let wide = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
         UploadedFile {
+            written: self
+                .written
+                .iter()
+                .map(|(start, stop)| (wide(*start), wide(*stop)))
+                .collect(),
+            kept: self.resized.then_some(self.kept),
             path: self.path,
             protocol,
             data: Bytes::from(self.data),
@@ -178,6 +327,7 @@ impl Capture {
             mode: self.mode,
             mtime: self.mtime,
             complete,
+            unlinked: false,
         }
     }
 }

@@ -26,6 +26,7 @@ terminal:
     "\e[B": history_next
     "\x03": interrupt
     "\x1a": eof
+    "\t": complete
   texts:
     erase: "\b \b"
     left: "\b"
@@ -38,6 +39,7 @@ banner: "Illustrative Command Shell [Version 0.0.illustrative]\n(i) Illustrative
 newline: "\r\n"
 drives:
   C: /c
+pathext: ".COM;.EXE;.BAT;.CMD"
 env:
   COMPUTERNAME: "{{ facts.hostname | upper }}"
   USERNAME: "{{ user }}"
@@ -78,26 +80,54 @@ commands:
   cmd: {kind: builtin}
   setlocal: {kind: builtin}
   endlocal: {kind: builtin}
-  powershell: {kind: miss}
-  certutil: {kind: miss}
+  call: {kind: builtin}
+  goto: {kind: builtin}
+  shift: {kind: builtin}
+  start: {kind: builtin}
+  pushd: {kind: builtin}
+  popd: {kind: builtin}
+  ren: {kind: builtin}
+  rename: {kind: builtin, impl: ren}
+  move: {kind: builtin}
+  rmdir: {kind: builtin}
+  rd: {kind: builtin, impl: rmdir}
+  attrib: {kind: builtin}
+  xcopy: {kind: builtin}
+  powershell: {kind: builtin}
+  find: {kind: builtin}
+  sort: {kind: builtin}
+  reg: {kind: builtin}
+  sc: {kind: builtin}
+  schtasks: {kind: builtin}
+  wmic: {kind: builtin}
+  certutil: {kind: builtin}
+  bitsadmin: {kind: builtin}
   ping:
     kind: template
     variants:
+      - args_regex: "127\\.0\\.0\\.1"
+        template: ping_local
+        timing: {ms: 4000}
       - template: ping_unreachable
         status: 1
 templates:
+  ping_local: "\nPinging 127.0.0.1 (illustrative)\n"
   ping_unreachable: "\nPing request could not find host {{ args | last }}. (illustrative)\n"
 options:
   date_format: "%a %m/%d/%Y"
   time_format: "%H:%M:%S.00"
   dir.dot_entries: true
   dir.digit_group_separator: ","
+  sort.ignore_case: true
 statuses:
   not_recognized: 9009
+  exhausted: 1
+  program.invalid: 216
   set.no_input: 1
   findstr.bad_command_line: 2
 texts:
   # Generic messages (looked up after `<command>.<key>`).
+  exhausted: "Not enough memory resources are available (illustrative).\n"
   not_recognized: "'{{ name }}' is not recognized as a command here (illustrative).\n"
   unexpected_token: "{{ token }} was unexpected at this time.\n"
   unbalanced_parenthesis: "Unbalanced parenthesis (illustrative).\n"
@@ -127,9 +157,29 @@ texts:
   copy.copied: "{{ count | string | rjust(9) }} file(s) copied.\n"
   copy.same_file: "The file cannot be copied onto itself.\n"
   copy.file_not_found: "The system cannot find the file specified.\n"
+  copy.source: "{{ path }}\n"
   # del
   del.could_not_find: "Could Not Find {{ path }}\n"
   del.confirm: "{{ path }}\\*, Are you sure (Y/N)? "
+  del.deleted: "Deleted file - {{ path }}\n"
+  # find
+  find.header: "\n---------- {{ path | upper }}\n"
+  find.line: "{% if number %}[{{ number }}]{% endif %}{{ line }}\n"
+  find.count: "{{ count }}\n"
+  find.count_header: "\n---------- {{ path | upper }}: {{ count }}\n"
+  find.bad_format: "FIND: Parameter format not correct\n"
+  find.file_not_found: "File not found - {{ path | upper }}\n"
+  # administration tools
+  reg.usage: "ERROR: Invalid syntax (illustrative).\n"
+  reg.add: "The operation completed successfully (illustrative).\n"
+  reg.delete: "The operation completed successfully (illustrative).\n"
+  reg.query: "\n{{ target }}\n{% for v in facts.registry[target] | default([]) %}    {{ v.name }}    {{ v.type }}    {{ v.data }}\n{% endfor %}\n"
+  sc.create: "[SC] CreateService SUCCESS (illustrative)\n"
+  sc.query: "SERVICE_NAME: {{ target }}\n        STATE : 4 RUNNING (illustrative)\n"
+  schtasks.usage: "ERROR: Invalid syntax (illustrative).\n"
+  schtasks.create: "SUCCESS: The scheduled task \"{{ target }}\" was created (illustrative).\n"
+  wmic.os_get: "Caption\n{{ facts.os_name }}\n"
+  wmic.process_call_create: "Executing (illustrative)\nMethod execution successful.\n"
   # findstr
   findstr.match: "{% if show_file %}{{ file }}:{% endif %}{% if show_number %}{{ number }}:{% endif %}{{ line }}\n"
   findstr.file_match: "{{ file }}\n"
@@ -146,6 +196,43 @@ texts:
   set.divide_by_zero: "Divide by zero error.\n"
   set.invalid_number: "Invalid number.\n"
   set.unbalanced_parenthesis: "Unbalanced parenthesis.\n"
+  in_use: "The process cannot access the file because it is being used by another process.\n"
+  # moving and describing files
+  pushd.entry: "{{ path }}\n"
+  ren.duplicate: "A duplicate file name exists, or the file cannot be found.\n"
+  move.moved: "{{ count | string | rjust(9) }} {{ 'dir(s)' if is_dir else 'file(s)' }} moved.\n"
+  move.overwrite: "Overwrite {{ path }}? (Yes/No/All): "
+  copy.overwrite: "Overwrite {{ path }}? (Yes/No/All): "
+  rmdir.confirm: "{{ path }}, Are you sure (Y/N)? "
+  attrib.entry: "{{ 'A' if archive else ' ' }}  {{ 'S' if system else ' ' }}{{ 'H' if hidden else ' ' }}{{ 'R' if readonly else ' ' }}     {{ path }}\n"
+  attrib.not_found: "File not found - {{ path }}\n"
+  attrib.not_resetting_system: "Not resetting system file - {{ path }}\n"
+  attrib.not_resetting_hidden: "Not resetting hidden file - {{ path }}\n"
+  xcopy.file: "{{ path }}\n"
+  xcopy.copied: "{{ count }} File(s) copied\n"
+  xcopy.file_or_dir: "Does {{ path }} specify a file name or directory name (F = file, D = directory)? "
+  xcopy.same_file: "Cannot perform a cyclic copy\n"
+  # downloads and encodings
+  certutil.online: "****  Online  ****\n"
+  certutil.ok: "CertUtil: command completed (illustrative).\n"
+  certutil.failed: "CertUtil: download failed: {{ outcome }} {{ status | default('') }}\n"
+  certutil.decoded: "Input Length = {{ input_length }}\nOutput Length = {{ output_length }}\n"
+  certutil.encoded: "Input Length = {{ input_length }}\nOutput Length = {{ output_length }}\n"
+  certutil.encode_header: "-----BEGIN ILLUSTRATIVE-----\r\n"
+  certutil.encode_footer: "-----END ILLUSTRATIVE-----\r\n"
+  certutil.exists: "CertUtil: {{ path }} exists (illustrative).\n"
+  certutil.bad_data: "CertUtil: the input is not valid (illustrative).\n"
+  certutil.hash: "SHA256 hash of {{ path }}:\n{{ hash }}\n"
+  bitsadmin.complete: "Transfer complete.\n"
+  bitsadmin.failed: "Unable to complete transfer: {{ outcome }}\n"
+  powershell.download_failed: "Exception downloading {{ url }}: {{ outcome }} (illustrative).\n"
+  # batch files and programs
+  batch.echo_line: "\n{{ prompt }}{{ line }}\n"
+  goto.label_not_found: "The system cannot find the batch label specified - {{ label }}\n"
+  call.outside_batch: "Invalid attempt to call batch label outside of batch script.\n"
+  program.run: ""
+  program.invalid: "This program cannot run here (illustrative).\n"
+  program.open: ""
   # for /f
   for.cannot_find_file: "The system cannot find the file {{ path }}.\n"
   # identity and inventory

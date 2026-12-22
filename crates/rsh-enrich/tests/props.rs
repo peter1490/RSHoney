@@ -4,7 +4,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use proptest::prelude::*;
-use rsh_enrich::listfmt::{ListFormat, ParseLimits, aggregate, parse_list};
+use rsh_enrich::listfmt::{CsvFormat, ListFormat, ParseLimits, aggregate, parse_list};
 use rsh_enrich::mmdb::FieldPath;
 use rsh_enrich::prefix::PrefixTable;
 #[cfg(feature = "http-provider")]
@@ -213,6 +213,56 @@ proptest! {
     ) {
         let text: String = parts.concat();
         let _ = parse_list(&text, ListFormat::Asn, &ParseLimits::default());
+    }
+
+    #[test]
+    fn csv_fragments_never_panic_and_stay_within_limits(
+        parts in prop::collection::vec(prop_oneof![
+            Just("\"".to_string()), Just(",".to_string()), Just("\n".to_string()),
+            Just("\r".to_string()), Just(" ".to_string()), Just("#".to_string()),
+            "[0-9a-f.:/é]{0,12}".prop_map(|s| s),
+        ], 0..200),
+        column in 0usize..4,
+        header in any::<bool>(),
+        max_line_len in 1usize..80,
+    ) {
+        let text: String = parts.concat();
+        let limits = ParseLimits { max_entries: 20, max_issues: 5, max_line_len, max_prefixes_per_range: 16 };
+        let format = ListFormat::Csv(CsvFormat { column, header, ..CsvFormat::default() });
+        let r = parse_list(&text, format, &limits);
+        prop_assert!(r.prefixes.len() + r.asns.len() <= 20);
+        prop_assert!(r.issues.len() <= 5);
+        prop_assert!(r.lines <= text.lines().count());
+        prop_assert!(r.truncated || r.lines == text.lines().count());
+    }
+
+    /// Well-formed CSV with any text in a quoted field gives back exactly its entries,
+    /// whether that field comes before or after the entry column.
+    #[test]
+    fn csv_entries_survive_any_quoted_neighbour(
+        rows in prop::collection::vec((any::<u32>(), "[ -~é\n]{0,80}", any::<bool>()), 0..20),
+        note_first in any::<bool>(),
+        crlf in any::<bool>(),
+    ) {
+        let end = if crlf { "\r\n" } else { "\n" };
+        let mut text = String::new();
+        let mut expected = Vec::new();
+        for (addr, note, quote_addr) in &rows {
+            let ip = IpAddr::V4((*addr).into());
+            expected.push(IpNet::from(ip));
+            let ip = if *quote_addr { format!("\"{ip}\"") } else { ip.to_string() };
+            let note = format!("\"{}\"", note.replace('"', "\"\""));
+            if note_first {
+                text.push_str(&format!("{note},{ip}{end}"));
+            } else {
+                text.push_str(&format!("{ip},{note}{end}"));
+            }
+        }
+        let column = if note_first { 2 } else { 1 };
+        let format = ListFormat::Csv(CsvFormat { column, ..CsvFormat::default() });
+        let r = parse_list(&text, format, &ParseLimits::default());
+        prop_assert_eq!(&r.prefixes, &expected, "{:?}", r.issues);
+        prop_assert_eq!(r.issue_count, 0);
     }
 
     #[test]

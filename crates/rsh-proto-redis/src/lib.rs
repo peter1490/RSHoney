@@ -23,6 +23,7 @@
 //! ```
 #![forbid(unsafe_code)]
 
+mod data_types;
 mod events;
 mod handler;
 pub mod keyspace;
@@ -32,6 +33,8 @@ pub mod resp;
 mod session;
 pub mod state;
 mod template;
+mod values;
+mod waiting;
 mod yaml;
 
 use std::sync::Arc;
@@ -39,6 +42,11 @@ use std::sync::Arc;
 use rsh_base::{ConnInfo, Env, Io};
 use serde::{Deserialize, Serialize};
 
+pub use data_types::{
+    BitfieldSpec, BitmapSpec, BlockingSpec, DataTypes, EncodingNames, HashCommandSpec, HllSpec,
+    KeyCommandSpec, ListSpec, MemoryModel, ObjectSpec, ReadonlySpec, SetSpec, SortedSetSpec,
+    StreamSpec, WatchSpec,
+};
 pub use events::{
     AnomalyKind, Arg, AuthForm, ClientInfoSource, EndReason, Outcome, REDACTED, RedisEvent,
     RedisEventKind,

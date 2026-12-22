@@ -47,6 +47,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::WorkerError;
+use crate::idempotency::sha256;
 use crate::item::{ItemKind, WorkItem, caps as capability};
 use crate::partition::{Partition, PartitionHints};
 use crate::records::{
@@ -60,8 +61,8 @@ use crate::stages::sessionise::activity_time;
 
 use self::caps::{Capped, Caps, Pending};
 use self::clock::{LaneEnv, UNSET};
-use self::persist::{Persist, PersistTally, Warm};
 pub use self::persist::{AlertStateStore, StatePersistConfig};
+use self::persist::{Persist, PersistTally, Warm};
 
 /// Stage name.
 pub const NAME: &str = "alert";
@@ -242,7 +243,7 @@ pub struct AlertStageConfig {
     pub inputs: InputConfig,
     /// Record text bounds.
     pub text: TextLimits,
-    /// On a tick the lane clock advances to at least `now` minus this.
+    /// On a tick the lane clock advances to at least the tick floor minus this.
     pub tick_lag_secs: u64,
     /// Digest records.
     pub digests: DigestConfig,
@@ -447,6 +448,7 @@ pub fn registration() -> StageRegistration {
                 warm_waited: false,
                 staged: Vec::new(),
                 last_digest_flush_ms: None,
+                dropped: (0, 0),
             }))
         };
         Ok(Arc::new(factory) as Arc<dyn crate::stage::LaneFactory>)
@@ -490,6 +492,8 @@ struct AlertStage {
     staged: Vec<(u64, StateWrite)>,
     /// Lane time of the last forced digest release.
     last_digest_flush_ms: Option<i64>,
+    /// State writes the store refused or that were too large, for the next tick's counters.
+    dropped: (u64, u64),
 }
 
 fn severity_of(s: rsh_alert::Severity) -> Severity {
@@ -525,13 +529,41 @@ fn ts(ms: i64) -> String {
     rsh_alert::Timestamp(ms).to_rfc3339()
 }
 
+/// The identifier an alert is published under. One raised by a session's own record, under a
+/// rule that keeps one alert per session, is named after the rule and the session: the engine
+/// draws identifiers from the item at hand, and after a crash another item can be the one that
+/// closes the session again, which would publish a second alert. Others keep the engine's.
+fn public_id(alert: &Alert) -> String {
+    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+    let session = alert
+        .evidence
+        .first()
+        .filter(|r| r.dataset.as_deref() == Some(view::DS_SESSION))
+        .and_then(|r| r.session.as_deref());
+    match session {
+        Some(sid) if alert.dedup_values.iter().any(|v| v == sid) => {
+            // The key holds the rule and the values it keeps one alert for.
+            let digest = sha256(format!("session-alert\0{}", alert.dedup_key).as_bytes());
+            let id: String = digest
+                .iter()
+                .take(26)
+                .filter_map(|b| ALPHABET.get(usize::from(b & 31)))
+                .map(|c| char::from(*c))
+                .collect();
+            format!("alr_{id}")
+        }
+        _ => alert.id.clone(),
+    }
+}
+
 /// The record of an engine action on `alert`.
 fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
     let e = &alert.entities;
     let join =
         |set: &std::collections::BTreeSet<String>| listed(set.iter(), t.max_listed).join(", ");
+    let id = public_id(alert);
     let mut reasons = vec![
-        format!("alert_id: {}", alert.id),
+        format!("alert_id: {id}"),
         format!("action: {action}"),
         format!(
             "rule: {} v{} ({})",
@@ -561,7 +593,10 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
             reasons.push(format!("{label}: {}", join(set)));
         }
     }
-    if let Some(p) = &alert.previous_alert {
+    // An alert named after its session is its own predecessor.
+    if let Some(p) = &alert.previous_alert
+        && id == alert.id
+    {
         reasons.push(format!("previous_alert: {p}"));
     }
     let refs: Vec<String> = alert
@@ -585,7 +620,7 @@ fn record_of(alert: &Alert, action: &str, t: &TextLimits) -> AlertRecord {
             .iter()
             .map(|r| clean(r, t.max_reason_chars))
             .collect(),
-        alert_id: Some(clean(&alert.id, 64)),
+        alert_id: Some(clean(&id, 64)),
         action: RecordAction::parse(action).unwrap_or_default(),
         status: if action == "closed" {
             AlertState::Closed
@@ -638,7 +673,9 @@ fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
         let held: u64 = item.reasons.values().copied().fold(0, u64::saturating_add);
         reasons.push(format!(
             "alert: {} {} ({:?}) x{held}",
-            a.id, a.rule_id, a.severity
+            public_id(a),
+            a.rule_id,
+            a.severity
         ));
     }
     reasons.truncate(t.max_reasons);
@@ -670,7 +707,9 @@ fn digest_record(d: &Digest, rule: &str, t: &TextLimits) -> AlertRecord {
         summary: Some(clean(
             &format!(
                 "{} alert(s), {} notification(s) withheld from {destination}",
-                d.items.len().saturating_add(usize::try_from(d.omitted).unwrap_or(usize::MAX)),
+                d.items
+                    .len()
+                    .saturating_add(usize::try_from(d.omitted).unwrap_or(usize::MAX)),
                 d.total
             ),
             t.max_reason_chars,
@@ -776,31 +815,19 @@ impl AlertStage {
                 ));
                 continue;
             }
-            let (alert, action, key) = match &a {
-                AlertAction::Opened { alert, .. } if emit.opened => {
-                    (alert, "opened", format!("alert:{}:opened", alert.id))
-                }
+            let (alert, action, number) = match &a {
+                AlertAction::Opened { alert, .. } if emit.opened => (alert, "opened", None),
                 AlertAction::Updated {
                     alert,
                     renotified: true,
                     ..
-                } if emit.renotified => (
-                    alert,
-                    "renotified",
-                    format!("alert:{}:renotified:{}", alert.id, alert.notifications),
-                ),
+                } if emit.renotified => (alert, "renotified", Some(u64::from(alert.notifications))),
                 AlertAction::Updated {
                     alert,
                     renotified: false,
                     ..
-                } if emit.updated => (
-                    alert,
-                    "updated",
-                    format!("alert:{}:updated:{}", alert.id, alert.count),
-                ),
-                AlertAction::Closed { alert, .. } if emit.closed => {
-                    (alert, "closed", format!("alert:{}:closed", alert.id))
-                }
+                } if emit.updated => (alert, "updated", Some(alert.count)),
+                AlertAction::Closed { alert, .. } if emit.closed => (alert, "closed", None),
                 AlertAction::Suppressed { .. } => {
                     suppressed = suppressed.saturating_add(1);
                     continue;
@@ -810,6 +837,11 @@ impl AlertStage {
             if action == "opened" {
                 cx.count("alerts_opened", 1);
             }
+            let id = public_id(alert);
+            let key = match number {
+                Some(n) => format!("alert:{id}:{action}:{n}"),
+                None => format!("alert:{id}:{action}"),
+            };
             let rec = record_of(alert, action, &text);
             let severity = rec.severity;
             new.push((
@@ -951,7 +983,11 @@ impl AlertStage {
         }
         if loaded > 0 {
             cx.count("state_reloaded", loaded);
-            tracing::info!(stage = NAME, entries = loaded, "alert first-seen memory reloaded");
+            tracing::info!(
+                stage = NAME,
+                entries = loaded,
+                "alert first-seen memory reloaded"
+            );
         }
     }
 
@@ -992,15 +1028,20 @@ impl Stage for AlertStage {
     }
 
     async fn on_tick(&mut self, cx: &mut StageContext<'_>) -> Result<(), StageError> {
-        let floor = self.clock.base_ms().saturating_sub(self.tick_lag_ms());
-        self.clock.advance_to(floor);
+        self.clock
+            .advance_to(cx.tick_floor_ms().saturating_sub(self.tick_lag_ms()));
         self.ticks = self.ticks.saturating_add(1);
         self.clock.begin_tick(NAME, self.ticks);
         if self.warm.is_some() {
             self.apply_warm(false, cx).await;
         }
         let now_ms = self.clock.clock_ms();
-        let now = clock::from_ms(now_ms);
+        // No event yet, and no floor: the pipeline's clock stands in, the lane's stays unset.
+        let now = clock::from_ms(if now_ms == UNSET {
+            self.clock.base_ms()
+        } else {
+            now_ms
+        });
         let mut actions = self.engine.tick(now);
         let every = i64::try_from(self.cfg().digests.flush_every_secs)
             .unwrap_or(i64::MAX / 1000)
@@ -1017,6 +1058,15 @@ impl Stage for AlertStage {
         }
         self.clock.end_item();
         if self.persist.is_some() {
+            let (rejected, too_large) = std::mem::take(&mut self.dropped);
+            for (name, n) in [
+                ("state_writes_rejected", rejected),
+                ("state_writes_too_large", too_large),
+            ] {
+                if n > 0 {
+                    cx.count(name, n);
+                }
+            }
             cx.gauge(
                 "state_writes_pending",
                 (self.engine.pending_state_writes() + self.staged.len()) as f64,
@@ -1035,7 +1085,13 @@ impl Stage for AlertStage {
             return;
         }
         // Everything written so far: the snapshot holds it until the store does.
-        let room = self.shared.cfg.state.cache.max_pending.saturating_sub(self.staged.len());
+        let room = self
+            .shared
+            .cfg
+            .state
+            .cache
+            .max_pending
+            .saturating_sub(self.staged.len());
         let writes = self.engine.take_state_writes(room);
         self.staged
             .extend(writes.into_iter().map(|w| (checkpoint, w)));
@@ -1062,6 +1118,8 @@ impl Stage for AlertStage {
         if !failed.is_empty() {
             self.engine.requeue_state_writes(failed);
         }
+        self.dropped.0 = self.dropped.0.saturating_add(t.rejected);
+        self.dropped.1 = self.dropped.1.saturating_add(t.too_large);
         if t.written > 0 || t.too_large > 0 || t.failed > 0 {
             tracing::debug!(
                 stage = NAME,

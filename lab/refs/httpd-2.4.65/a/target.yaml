@@ -8,6 +8,8 @@ description: "Apache httpd 2.4.65, persona northwind (www.northwind-trading.exam
 product:
   name: apache-httpd
   version: "2.4.65"
+  # Where the image itself says its version (checked against what runs).
+  version_env: HTTPD_VERSION
   server_header: "Apache/2.4.65 (Unix) OpenSSL/3.5.4"
   image: httpd:2.4.65-alpine@sha256:07b2fabb7029a0b8aeb2e0fd02651c28fe22c21c5b5a59d6ff5b022791fcd89e
   os: "Alpine Linux 3.22.2, container"

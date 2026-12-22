@@ -55,10 +55,22 @@ vfs.unlink / rmdir / remove_all(&actor, &cwd, path).await?;
 vfs.rename(&actor, &cwd, from, to, RenameOptions { replace }).await?;
 vfs.chmod(.., Mode) / chown(.., Ownership, follow) / set_times(.., SetTimes, follow)
    / set_attributes(.., u32)
+vfs.security(&actor, &cwd, path, follow).await?;           // -> Option<SecurityDescriptor>
+vfs.set_security(&actor, &cwd, path, sd, follow).await?;
 vfs.resolve_path(&actor, &cwd, path, follow).await?;       // -> VPath; vfs.display(&p)
+vfs.link(&actor, &cwd, existing, new).await?;              // hard link
+vfs.list_streams(&actor, &cwd, path).await?;               // -> Vec<StreamInfo>
+
+// Open handles: they keep reaching the file after it is renamed or removed.
+let (h, stat) = vfs.open(&actor, &cwd, path, OpenOptions { read, write, append, create,
+    exclusive, truncate, mode }).await?;                   // -> (FileHandle, Stat)
+vfs.read_at(&actor, &h, offset, len).await?;               // -> Bytes
+vfs.write_at(&actor, &h, offset /* None: end */, data).await?;
+vfs.set_len(&actor, &h, size).await?;  vfs.stat_handle(&actor, &h).await?;
+vfs.close(&actor, &h).await?;                              // reports what was written
 
 // Lifecycle.
-vfs.end_session(&actor).await?;   // reports pending uploads, persists
+vfs.end_session(&actor).await?;   // closes the session's handles, reports uploads, persists
 vfs.flush_uploads(&actor).await?; vfs.persist(&actor).await?; vfs.persist_all().await;
 vfs.evict(&actor).await?;         // persist and drop from memory
 vfs.sweep_expired().await;        // -> number of overlays discarded (resident and stored)
@@ -122,7 +134,20 @@ entries:
     content: { generated: { provider: wp-config, params: { db: wordpress } } }
     honeytoken: { id: ht-wpconfig, kind: db_password }
   - { path: /bin/sh, type: symlink, target: bash }
+  - { path: /usr/bin/vi, type: hardlink, target: /usr/bin/vim }   # after its target
   - { path: /tmp, type: dir, mode: "1777" }
+```
+
+A Windows manifest (`alternate_streams: true` in the rules) can also give files and
+directories named streams and a security descriptor:
+
+```yaml
+  - path: 'C:\Users\Public\tool.exe'
+    type: file
+    content: { inline: "MZ" }
+    streams:
+      - { name: Zone.Identifier, content: { inline: "[ZoneTransfer]\r\nZoneId=3\r\n" } }
+    security: { format: windows_self_relative, data_base64: "<self-relative descriptor>" }
 ```
 
 - `content` is exactly one of `inline` (UTF-8), `inline_base64`, `blob` (digest and size,
@@ -130,8 +155,11 @@ entries:
   or `generated` (a named provider, called once per world, with the result cached and
   persisted).
 - Entries can also set `uid`, `gid`, `owner`, `group`, `attributes`, `atime`, `ctime`,
-  `btime`, `inode`, `short_name` (Windows) and `size` (directories). Missing parent
-  directories are created with the directory defaults.
+  `btime`, `inode`, `short_name` (Windows), `size` (directories) and `security`
+  (`format`: `windows_self_relative` or `posix_acl_xattr`; `data_base64`; header checked,
+  at most 64 KiB). Missing parent directories are created with the directory defaults.
+- A `hardlink` entry names an earlier file entry and takes its content, metadata, streams,
+  descriptor and honeytoken flag from it.
 - Loading rejects paths that are duplicates or collide by case (on case-insensitive
   filesystems), entries under a file, invalid names and reserved names.
 
@@ -146,7 +174,9 @@ entries:
 | `ttl` | `idle_secs` and `max_age_secs` (optional). An expired overlay is discarded on next access or by `sweep_expired`, and `OverlayExpired` is emitted. |
 | `persist` | `write_through` (save after mutations, rate-limited by `min_interval_secs`) and `externalise_over` (files above this size go to the blob store, referenced by digest). |
 | `new_entries` | `umask`, default modes, owner and group for actors without credentials, attributes of new entries, and `modify_attributes` (for example the archive bit set on write). |
-| `limits` | Host protection: `max_input_path_bytes`, `max_read_len`, `max_generated_size`, `max_generated_cache_bytes`, `blob_cache_bytes`, `max_resident_worlds` (LRU eviction with persistence), `max_symlink_target_len`. |
+| `limits` | Host protection: `max_input_path_bytes`, `max_read_len`, `max_generated_size`, `max_generated_cache_bytes`, `blob_cache_bytes`, `max_resident_worlds` (LRU eviction with persistence), `max_symlink_target_len`, `max_security_len` (one descriptor), `max_security_bytes` (all descriptors one overlay holds, default 1 MiB), `max_security_bytes_per_actor` (shared mode, default a quarter), `max_open_handles`, `max_open_handles_per_actor` (shared mode, default a quarter), `max_streams_per_file`. |
+| `atime` | When reads update the access time: `never` (default), `relatime`, `strict`. |
+| `actor_quota` | Shared mode: what each actor may add, on top of `quota`. |
 
 There are no built-in defaults for fingerprintable values: the persona or the decoy
 descriptor supplies them all (rule R1).
@@ -157,7 +187,8 @@ descriptor supplies them all (rule R1).
   only where the base has the entry. If a directory is deleted and then recreated, the new
   one is opaque and no longer shows the base directory's contents. A renamed base directory
   keeps showing its base contents. Metadata changes copy up only the node. Unchanged base
-  content is never duplicated, in memory or in snapshots.
+  content is never duplicated, in memory or in snapshots. A write of no bytes changes no
+  content and does not extend a file up to its offset; a file or stream it creates is empty.
 - **Resolution.** A relative path resolves against `cwd`. `..` follows `rules.dotdot`.
   Climbing above the root or a drive root is clamped there (as the kernel does) and reported
   as `TraversalAboveRoot`. Absolute symlink targets are re-rooted at the virtual root, and
@@ -165,8 +196,9 @@ descriptor supplies them all (rule R1).
 - **Windows parsing.**
   - Accepted: `\` and `/` separators, drive letters, drive-relative paths (`C:foo`), and the
     `\\?\`, `\\.\` and `\??\` prefixes when followed by a drive.
-  - Refused with `InvalidName`: UNC paths, alternate streams (`name:stream`), and the
-    forbidden characters `<>:"|?*` plus control characters.
+  - Refused with `InvalidName`: UNC paths, alternate streams (`name:stream`) unless the
+    rules set `alternate_streams`, and the forbidden characters `<>:"|?*` plus control
+    characters.
   - Normalised: `::$DATA` is stripped, trailing dots and spaces are removed, reserved device
     names are refused with `ReservedName`, and 8.3 short names are accepted for lookup and
     reported as an anomaly.
@@ -185,7 +217,37 @@ descriptor supplies them all (rule R1).
     an owner may change the group to one of their own.
   - Windows: the `READONLY` attribute blocks writes and deletes.
 - **Quotas.** A write that would exceed a quota is rejected whole, with no partial write.
-  Deletions always succeed, even on a full overlay.
+  Deletions always succeed, even on a full overlay, and so does truncating content the
+  overlay already holds (truncating an untouched base file makes a changed file, which
+  counts). With `actor_quota`, an actor is charged for the entries it created and for the
+  content it last wrote; only growth is refused, and copy-ups and deletion markers are
+  charged to nobody. An actor whose share cannot take what another's file holds after a
+  truncation or a stream deletion still does it: the rest stays charged where it was.
+- **Uploads in a shared world.** Each pending upload remembers who wrote it, also in the
+  stored overlay, and is reported under that actor and session whoever causes the report.
+  `end_session` reports only what that session wrote (and what its actor wrote outside any
+  session); the rest waits for its writer, or for eviction and expiry, which report
+  everything. When an actor changes content another still owes a report for, that version
+  is reported first, once per actor and file while it stays pending (so writers taking
+  turns cannot have a file hashed at every write; their later versions are reported as the
+  last writer's). Writing no bytes, or setting the length a file already has, does not make
+  its content the caller's.
+- **Hard links.** The names share content, metadata, streams and descriptor, and the content
+  is charged once. The file lives until its last name is removed and its last handle
+  closed. `link` follows a symbolic link in the source (Windows `CreateHardLink`, Linux
+  `AT_SYMLINK_FOLLOW`); linking a directory is refused.
+- **Open handles.** Permissions are checked at `open`. Closing a handle that wrote reports
+  the upload under the path it was opened with. `end_session` closes the handles opened with
+  the same actor and session identifier. At most `max_open_handles` per world, and in a
+  shared world at most `max_open_handles_per_actor` of them for one actor (default: a
+  quarter).
+- **Streams.** Files and directories of a flavour with `alternate_streams` have named
+  streams, read, written and removed as `name:stream[:$DATA]`. A stream is described as a
+  file of its own by `stat`; `list` does not show streams, `list_streams` does. A
+  directory's read-only attribute does not protect its streams. Removing a directory drops
+  them.
+- **Blob reads.** `read` and `read_at` release the world before fetching a blob, and readers
+  of one blob share the fetch.
 - **Uploads.** One `Upload { path, sha256, size, created }` event is emitted per finished
   write: on `finish_write`, `write_file` or `end_session`, before an overwrite or delete, and
   at eviction or expiry. A file the actor never changed is not reported.
@@ -233,35 +295,22 @@ captures (the fidelity loop in `docs/03-fidelity-engine.md`).
 
 ## Known gaps
 
-This round added hard links (`Vfs::link`, `type: hardlink` manifest entries sharing an
-inode with an earlier file), open handles (`Vfs::open` → `FileHandle`, `read_at`,
-`write_at`, `set_len`, `stat_handle`, `close`; content survives rename and delete while a
-handle is open), named alternate data streams (`PathRules::alternate_streams`, Windows only:
-`name:stream[:$DATA]`, `Vfs::list_streams`, manifest `streams:`), and per-actor quotas in
-shared mode (`VfsConfig::actor_quota`). None of these has dedicated tests yet; existing
-tests were only adapted to compile. Remaining gaps:
-
-- Handles do not survive eviction or idle/max-age expiry (the world is reloaded with a new
-  epoch and old handles get `InvalidArgument`); worlds with open handles are never evicted
-  automatically. Handles are not persisted in snapshots.
+- Handles are not persisted and do not survive eviction or idle/max-age expiry: the world is
+  reloaded and old handles get `InvalidArgument`. A world with open handles is never chosen
+  by the resident-world eviction, so a caller must close them or end their session (a handle
+  of an actor without a session identifier is closed only by `close`).
+- Handles cannot be opened on a directory's streams (`IsADirectory`); use the path.
 - A read-only open of an overlay-owned file promotes it to a shared inode (cheap, but it
-  shows in snapshots as a link entry). A base-file handle's link count is not updated when
-  the file disappears inside a removed directory.
-- Per-actor quotas charge content, nodes and streams to the creator, and content moves to
-  the last writer; copy-ups of base files and whiteouts are not charged to anyone.
-- Streams on directories are not supported (writes `InvalidName`, reads `NotFound`); stream
-  names are not listed by `list`, only by `list_streams`; `::$DATA` remains the unnamed
-  stream.
-- `Vfs::link` follows a symbolic link in the source (Windows `CreateHardLink`, Linux
-  `link(2)` with `AT_SYMLINK_FOLLOW`); linking a directory is refused.
-- ACLs and security descriptors are stored opaquely (`Metadata::security`,
-  `Vfs::security`/`set_security`, header checks only): permission checks still use `mode`
-  and the read-only attribute, and base-tree manifests cannot seed them.
-- `atime` updates on read follow `VfsConfig::atime` (`never` by default, `relatime`,
-  `strict`); listings and `stat` do not update it, and the update is skipped when the node
-  quota refuses the copy-up.
-- Blob reads happen while holding the world's lock (correct, but serialises one world's
-  readers during a blob-store fetch).
+  shows in snapshots as a link entry). Reads through a handle on an unchanged base file do
+  not update its access time.
+- Descriptors are opaque: permission checks use `mode` and the read-only attribute, nothing
+  is inherited, and entries actors create have none.
+- Writes that copy a blob-backed file up, and overlay restore and save, still fetch or store
+  blobs while holding the world.
+- Symbolic-link targets are bounded per link (`max_symlink_target_len`) and by `max_nodes`,
+  not by the byte quota.
+- `atime` updates on read follow `VfsConfig::atime`; listings and `stat` do not update it,
+  and the update is skipped when the node quota refuses the copy-up.
 - Restore is all-or-nothing unless `persist.partial_restore` is set; then entries that fail
   validation (and everything below a dropped directory) are left out and reported in
   `OverlayPartiallyRestored`. A snapshot of another version, filesystem or world is always
@@ -273,6 +322,8 @@ tests were only adapted to compile. Remaining gaps:
 - `remove_all` checks permissions only on the parent of the root it removes.
 - Every public async method returns a `Send` future; `fs.rs` holds a compile-time guard
   (`_assert_send_futures`) so `cargo check` catches a regression.
+- How Windows treats streams on directories, access times through handles and the errors of
+  hard-link operations are from documentation knowledge, not from a reference system.
 
 ## Tests
 
@@ -289,3 +340,8 @@ cd crates/rsh-vfs && cargo test && cargo clippy --all-targets -- -D warnings && 
 | `tests/persistence.rs` | Identical state after restart, write-through and minimum interval, blob externalisation, corrupt snapshot falls back to base, deep trees, an unreachable store never overwrites saved state, flat serialisable snapshot |
 | `tests/honeytoken.rs` | Read notifications with byte ranges, renamed vs modified tokens, per-actor minting stable across restarts, shared world mints once, `::$DATA` reads, missing provider, blob verification |
 | `tests/model.rs` | Model-based proptests (private and shared) with restarts |
+| `tests/links_handles.rs` | Hard links (base and new, counts, rename, persistence, uploads, honeytokens) and open handles (rename and removal, modes and errors, bounds, session end, read-only mode) |
+| `tests/streams.rs` | Named streams of files and directories: manifest, write, delete, rename, restart, limits, handles |
+| `tests/shared_quota.rs` | Per-actor quotas, partial restore, and proptests: random operations of two actors with handles, links, streams and restarts keep the accounting exact; damaged snapshots restore consistently or not at all |
+| `tests/blob_reads.rs` | A blob fetch does not hold the world, is shared, is taken over when abandoned and retried after a failure |
+| `tests/security.rs` | Descriptors seeded from manifests, one per linked file, bounded in all; arbitrary manifest text |

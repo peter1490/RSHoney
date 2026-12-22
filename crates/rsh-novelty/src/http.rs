@@ -183,6 +183,8 @@ pub struct HttpView {
     pub body: Span,
     /// True when the header block was closed by an empty line.
     pub headers_terminated: bool,
+    /// Header lines or query pairs beyond the caps were left out of this view.
+    pub cut: bool,
     /// Grammar anomalies (capped).
     pub anomalies: Vec<ParseAnomaly>,
 }
@@ -320,6 +322,7 @@ impl Parser<'_> {
                     self.header_line(line);
                 } else if kept_all {
                     kept_all = false;
+                    self.view.cut = true;
                     self.anomaly(AnomalyKind::HeadersTruncated, line);
                 }
                 pos = next;
@@ -512,6 +515,7 @@ impl Parser<'_> {
                         self.view.query_pairs.push(QueryPair { key, value, pair });
                     } else if !truncated {
                         truncated = true;
+                        self.view.cut = true;
                         self.anomaly(AnomalyKind::QueryTruncated, pair);
                     }
                 }

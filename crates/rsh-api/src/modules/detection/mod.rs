@@ -4,8 +4,12 @@
 //! detection-content factory (Sigma, Suricata and YARA drafts, tested, then exported).
 
 pub mod alerts;
+pub mod backtest;
+pub mod deliveries;
 pub mod drafts;
+pub mod export;
 pub mod jobs;
+pub mod live;
 pub mod render;
 pub mod routing;
 pub mod rules;
@@ -16,16 +20,17 @@ use std::sync::Arc;
 use rsh_core::AlertId;
 use rsh_core::ports::SecretBox;
 use rsh_core::ports::memory::MemorySecretBox;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::app::Registrar;
 use crate::authz::{Access, Permission};
 use crate::contract::openapi::WebhookSpec as HookDoc;
 use crate::contract::{ModuleInfo, ModuleStatus, Op, schema_of};
 use crate::error::ErrorCode;
-use crate::ids::{DetectionJobId, RuleDraftId, WebhookId};
+use crate::ids::{DeliveryId, DetectionJobId, RuleDraftId, WebhookId};
 use crate::list::{ListSpec, NoParams};
-use crate::modules::shared::crud;
+use crate::modules::shared::{crud, crud_served};
+use crate::outbound::feed::{ChangeFeed, MemoryChangeFeed};
 use alerts::{Alert, AlertView, Assign, Close, LinkCase, Suppression, alert_fields};
 use webhooks::{
     AlertEventPayload, MemorySender, WebhookRecord, WebhookSender, WebhookView, WebhookWithSecret,
@@ -52,7 +57,14 @@ pub fn register(r: &mut Registrar) {
     let env = r.env();
     r.repository::<Alert>("alert", 1_000_000);
     r.repository::<WebhookRecord>("webhook_record", 1_000);
+    r.repository::<rsh_publish::delivery::outbox::OutboxEntry>(
+        "outbox",
+        crate::outbound::MAX_QUEUED,
+    );
+    r.repository::<crate::outbound::WatchCursor>("event_cursor", 16);
     r.port(|| Arc::new(MemorySender::default()) as Arc<dyn WebhookSender>);
+    r.port(|| Arc::new(MemoryChangeFeed::default()) as Arc<dyn ChangeFeed>);
+    r.port(|| Arc::new(live::MemoryLiveAlertConfig::default()) as Arc<dyn live::LiveAlertConfig>);
     r.port(|| {
         Arc::new(MemorySecretBox::new(
             rsh_base::random_array(env.as_ref()),
@@ -163,7 +175,8 @@ pub fn register(r: &mut Registrar) {
             .body::<webhooks::WebhookSpec>()
             .body_example(json!({"name": "SOAR", "url": "https://soar.example.test/hooks/rshoney", "events": ["alert.raised"], "min_severity": "medium"}))
             .ok::<WebhookWithSecret>(201, "The subscription and its secret.")
-            .etag(),
+            .etag()
+        .error(crate::error::ErrorCode::NotConfigured),
         webhooks::create,
     );
     r.add(
@@ -181,7 +194,8 @@ pub fn register(r: &mut Registrar) {
             .if_match()
             .body::<webhooks::WebhookSpec>()
             .ok::<WebhookView>(200, "The subscription.")
-            .etag(),
+            .etag()
+            .error(crate::error::ErrorCode::NotConfigured),
         webhooks::replace,
     );
     r.add(
@@ -209,8 +223,44 @@ pub fn register(r: &mut Registrar) {
         Op::post("/api/v1/webhooks/{id}/test", "testWebhook", ADMIN)
             .summary("Queue a signed `ping` delivery")
             .path_param::<WebhookId>("id", wid)
-            .ok::<webhooks::Queued>(202, "The queued delivery."),
+            .ok::<webhooks::Queued>(202, "The queued delivery.")
+            .errors(&[ErrorCode::Conflict, ErrorCode::NotConfigured]),
         webhooks::test,
+    );
+    r.add(
+        Op::get("/api/v1/deliveries", "listDeliveries", ADMIN)
+            .summary("The outbound queue and its dead letters")
+            .describe(
+                "What waits to be sent (webhooks and notifications) and what was given up \
+                 (`dead` set). Bodies are not served.",
+            )
+            .list::<deliveries::DeliveryView, NoParams>(ListSpec {
+                fields: deliveries::delivery_fields,
+                default_sort: "-created_at",
+            }),
+        deliveries::list,
+    );
+    let did = "Delivery identifier.";
+    r.add(
+        Op::post("/api/v1/deliveries/{id}/retry", "retryDelivery", ADMIN)
+            .summary("Send a dead letter again")
+            .describe(
+                "Queues it with its attempts counted afresh and the same identifier; it is \
+                 signed again when sent.",
+            )
+            .path_param::<DeliveryId>("id", did)
+            .ok::<deliveries::DeliveryView>(202, "The queued delivery.")
+            .errors(&[ErrorCode::Conflict])
+            .error(ErrorCode::NotConfigured),
+        deliveries::retry,
+    );
+    r.add(
+        Op::delete("/api/v1/deliveries/{id}", "discardDelivery", ADMIN)
+            .summary("Drop a dead letter")
+            .path_param::<DeliveryId>("id", did)
+            .no_content("Dropped.")
+            .errors(&[ErrorCode::Conflict]),
+        deliveries::discard,
     );
     r.webhook(HookDoc {
         name: "alert.raised",
@@ -230,21 +280,21 @@ pub fn register(r: &mut Registrar) {
         name: "honeytoken.tripped",
         summary: "A honeytoken was used",
         description: "A trip on a decoy or in production.",
-        schema: schema_of::<Value>,
+        schema: schema_of::<crate::outbound::watch::TripEventPayload>,
         example: None,
     });
     r.webhook(HookDoc {
         name: "artifact.captured",
         summary: "A new artifact was captured",
         description: "A file dropped or fetched during a session.",
-        schema: schema_of::<Value>,
+        schema: schema_of::<crate::outbound::watch::ArtifactEventPayload>,
         example: None,
     });
     r.webhook(HookDoc {
         name: "fidelity.event",
         summary: "A fidelity event",
-        description: "A surge of misses, or drift from the reference.",
-        schema: schema_of::<Value>,
+        description: "A surge of unanswered request shapes (drift is not reported).",
+        schema: schema_of::<crate::outbound::watch::FidelityEventPayload>,
         example: None,
     });
 
@@ -261,13 +311,14 @@ fn register_content(r: &mut Registrar) {
     r.port(|| Arc::new(jobs::MemoryRuleTester::new(sessions)) as Arc<dyn jobs::RuleTester>);
     r.port(|| Arc::new(jobs::MemoryRuleRepository::default()) as Arc<dyn jobs::RuleRepository>);
     r.repository::<jobs::DetectionJob>("detection_job", 100_000);
+    r.repository::<backtest::BacktestRun>("backtest_run", 1_000);
     r.repository::<drafts::DraftRecord>("draft_record", 100_000);
     r.resource_repository::<rules::AlertRule>(10_000);
     r.resource_repository::<routing::NotificationRoute>(1_000);
     r.resource_repository::<routing::MaintenanceWindow>(10_000);
     r.resource_repository::<routing::KnownScanner>(10_000);
 
-    crud::<rules::AlertRule, rules::AlertRule>(
+    crud_served::<rules::AlertRule, rules::AlertRule, rules::AlertRuleView>(
         r,
         "/api/v1/detection/rules",
         "/api/v1/detection/rules/{id}",
@@ -451,7 +502,8 @@ fn register_content(r: &mut Registrar) {
         .path_param::<RuleDraftId>("id", did)
         .if_match()
         .ok::<jobs::JobView>(202, "The export job.")
-        .error(ErrorCode::Conflict),
+        .error(ErrorCode::Conflict)
+        .error(crate::error::ErrorCode::NotConfigured),
         drafts::export,
     );
     r.add(

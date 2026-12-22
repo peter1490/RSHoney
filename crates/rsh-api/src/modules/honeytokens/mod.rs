@@ -41,7 +41,7 @@ pub use model::{
     DevMinter, Honeytoken, KeyStanding, MemoryTripStore, MintError, MintRequest, Minted,
     ObservedOn, Placement, PlacementMethod, StoredHoneytoken, TOKEN_VALUE_CONTEXT, TokenClass,
     TokenDescriptor, TokenMinter, TokenState, TokenTrip, TripMethod, TripSource, TripStore,
-    placement_fields, token_fields, trip_fields,
+    placement_fields, token_fields, token_value_context, trip_fields,
 };
 
 /// Module description.
@@ -110,7 +110,8 @@ pub fn register(r: &mut Registrar) {
             }))
             .ok::<HoneytokenCreated>(201, "The token, with its value shown once.")
             .etag()
-            .error(ErrorCode::PolicyViolation),
+            .error(ErrorCode::PolicyViolation)
+        .error(crate::error::ErrorCode::NotConfigured),
         create,
     );
     r.add(
@@ -132,7 +133,8 @@ pub fn register(r: &mut Registrar) {
             read,
         )
         .summary("Descriptors the token minter can mint from")
-        .ok::<Vec<TokenDescriptor>>(200, "Descriptors."),
+        .ok::<Vec<TokenDescriptor>>(200, "Descriptors.")
+        .error(crate::error::ErrorCode::NotConfigured),
         descriptors,
     );
     r.add(
@@ -611,7 +613,7 @@ async fn create(ctx: Ctx, ApiJson(body): ApiJson<NewHoneytoken>) -> Result<Respo
         .map_err(mint_error)?;
     let sbox = ctx.port::<dyn SecretBox>()?;
     let sealed = sbox
-        .seal(TOKEN_VALUE_CONTEXT, minted.value.as_bytes())
+        .seal(&token_value_context(id), minted.value.as_bytes())
         .await
         .map_err(|_| secret_unavailable())?;
     let value_hash = sbox
@@ -774,12 +776,9 @@ async fn reveal(
     .await?;
     let bytes = ctx
         .port::<dyn SecretBox>()?
-        .open(TOKEN_VALUE_CONTEXT, &v.value.sealed_value)
+        .open(&token_value_context(id), &v.value.sealed_value)
         .await
-        .map_err(|e| {
-            tracing::error!(error = %e, token = %id, "secret box refused to open a token value");
-            secret_unavailable()
-        })?;
+        .map_err(|e| crate::secrets::open_problem(&e))?;
     let value = String::from_utf8(bytes).map_err(|_| {
         tracing::error!(token = %id, "opened token value is not UTF-8");
         ApiError::internal()

@@ -45,6 +45,9 @@ pub enum HelloAnomaly {
     },
     /// An ALPN protocol name that is not valid UTF-8 (kept lossily in `alpn`).
     NonUtf8Alpn,
+    /// The hello came in the SSL 2.0-compatible framing (RFC 5246 Appendix E.2). Cipher specs
+    /// that only SSL 2.0 defines are not in `cipher_suites`.
+    Sslv2Framing,
     /// The record carrying the hello declared an unusual version.
     UnusualRecordVersion {
         /// The declared record version.
@@ -99,6 +102,9 @@ pub struct ClientHelloInfo {
     /// ALPN protocol names as raw bytes (not serialised: in `extensions`).
     #[serde(skip)]
     pub(crate) alpn_raw: Vec<Vec<u8>>,
+    /// The hello had an extensions block, possibly an empty one.
+    #[serde(skip)]
+    pub(crate) has_extension_block: bool,
 }
 
 /// Why a ClientHello was rejected as malformed.
@@ -148,6 +154,69 @@ impl ClientHelloInfo {
         self.has_extension(ext::SUPPORTED_VERSIONS)
     }
 
+    /// Parses an SSL 2.0-compatible ClientHello (RFC 5246 Appendix E.2): `message` is what
+    /// follows the two-byte record header, from the message type through the challenge.
+    pub(crate) fn parse_sslv2(message: &[u8]) -> Result<Self, HelloError> {
+        let short = || HelloError::Truncated;
+        let mut r = Reader::new(message);
+        if r.u8().ok_or_else(short)? != 1 {
+            return Err(short());
+        }
+        let version = r.u16().ok_or_else(short)?;
+        let specs_len = usize::from(r.u16().ok_or_else(short)?);
+        let session_len = usize::from(r.u16().ok_or_else(short)?);
+        let challenge_len = usize::from(r.u16().ok_or_else(short)?);
+        let specs = r.take(specs_len).ok_or_else(short)?;
+        let session_id = r.take(session_len).ok_or_else(short)?;
+        let challenge = r.take(challenge_len).ok_or_else(short)?;
+        if !r.is_empty() || specs.len() % 3 != 0 || session_id.len() > 32 {
+            return Err(short());
+        }
+        if specs.is_empty() {
+            return Err(HelloError::EmptyList);
+        }
+        // A TLS suite is a three-byte spec that begins with zero.
+        let cipher_suites = specs
+            .chunks_exact(3)
+            .filter_map(|spec| match spec {
+                [0, a, b] => Some(CipherSuite(u16::from_be_bytes([*a, *b]))),
+                _ => None,
+            })
+            .collect();
+        // The challenge is the random, right-justified; a longer one is cut, as OpenSSL does.
+        let mut random = vec![0u8; 32];
+        let used = challenge.len().min(32);
+        for (to, from) in random
+            .iter_mut()
+            .skip(32usize.saturating_sub(used))
+            .zip(challenge.iter().take(used))
+        {
+            *to = *from;
+        }
+        Ok(ClientHelloInfo {
+            record_version: ProtocolVersion(version),
+            legacy_version: ProtocolVersion(version),
+            random,
+            session_id: session_id.to_vec(),
+            cipher_suites,
+            compression_methods: vec![0],
+            extensions: Vec::new(),
+            supported_versions: Vec::new(),
+            supported_groups: Vec::new(),
+            ec_point_formats: Vec::new(),
+            signature_algorithms: Vec::new(),
+            signature_algorithms_cert: Vec::new(),
+            sni: None,
+            alpn: Vec::new(),
+            key_shares: Vec::new(),
+            psk_key_exchange_modes: Vec::new(),
+            max_fragment_length: None,
+            anomalies: vec![HelloAnomaly::Sslv2Framing],
+            alpn_raw: Vec::new(),
+            has_extension_block: false,
+        })
+    }
+
     /// Parses a ClientHello body (the handshake message without its four-byte header).
     pub fn parse(body: &[u8], record_version: u16) -> Result<Self, HelloError> {
         let mut r = Reader::new(body);
@@ -187,6 +256,7 @@ impl ClientHelloInfo {
             max_fragment_length: None,
             anomalies: Vec::new(),
             alpn_raw: Vec::new(),
+            has_extension_block: false,
         };
         if !(0x0300..=0x0304).contains(&record_version) {
             hello.anomalies.push(HelloAnomaly::UnusualRecordVersion {
@@ -197,6 +267,7 @@ impl ClientHelloInfo {
             return Ok(hello);
         }
         let exts = r.vec16().ok_or(HelloError::Truncated)?;
+        hello.has_extension_block = true;
         if !r.is_empty() {
             hello.anomalies.push(HelloAnomaly::TrailingBytes {
                 count: r.remaining(),

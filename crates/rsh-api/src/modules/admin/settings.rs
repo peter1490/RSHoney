@@ -248,8 +248,11 @@ pub struct RetentionRecord {
 /// Retention settings as served.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RetentionView {
-    /// Settings in force (the defaults until first changed).
+    /// Settings recorded here (the defaults until first changed).
     pub settings: RetentionSettings,
+    /// Whether this server applies them to the stores. When it does not, the stores keep what
+    /// their own configuration says, and changes answer `not_configured`.
+    pub enforced: bool,
     /// Floors below which a change takes two people.
     pub floors: RetentionFloors,
     /// Last change.
@@ -303,10 +306,12 @@ pub async fn current_retention(ctx: &Ctx) -> Result<Option<Versioned<RetentionRe
     Ok(retention_repo(ctx)?.get(CURRENT).await?)
 }
 
-fn retention_view(v: Option<Versioned<RetentionRecord>>) -> RetentionView {
+fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> RetentionView {
+    let enforced = ctx.state.port::<dyn RetentionApplier>().is_some();
     match v {
         Some(v) => RetentionView {
             settings: v.value.settings,
+            enforced,
             floors: RetentionFloors::default(),
             updated_at: Some(v.value.updated_at),
             updated_by: Some(v.value.updated_by),
@@ -316,6 +321,7 @@ fn retention_view(v: Option<Versioned<RetentionRecord>>) -> RetentionView {
         },
         None => RetentionView {
             settings: RetentionSettings::default(),
+            enforced,
             floors: RetentionFloors::default(),
             updated_at: None,
             updated_by: None,
@@ -341,12 +347,13 @@ pub async fn write_retention(
         approval,
     };
     let repo = retention_repo(ctx)?;
+    let applier = ctx.port::<dyn RetentionApplier>()?;
     let v = if base == 0 {
         repo.insert(CURRENT, rec).await?
     } else {
         repo.update(CURRENT, base, rec).await?
     };
-    ctx.port::<dyn RetentionApplier>()?
+    applier
         .apply(&v.value.settings)
         .await
         .map_err(|e| {
@@ -357,7 +364,7 @@ pub async fn write_retention(
 }
 
 pub(super) async fn get_retention(ctx: Ctx) -> Result<Response, ApiError> {
-    let view = retention_view(current_retention(&ctx).await?);
+    let view = retention_view(&ctx, current_retention(&ctx).await?);
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
@@ -378,7 +385,8 @@ pub(super) async fn replace_retention(
             low.join(", ")
         )));
     }
-    let before = retention_view(cur.clone());
+    ctx.port::<dyn RetentionApplier>()?;
+    let before = retention_view(&ctx, cur.clone());
     ctx.audit_write(
         AuditEvent::object(RETENTION_KIND, CURRENT)
             .before(&before.settings)
@@ -387,7 +395,7 @@ pub(super) async fn replace_retention(
     )
     .await?;
     let v = write_retention(&ctx, base, settings, None).await?;
-    let view = retention_view(Some(v));
+    let view = retention_view(&ctx, Some(v));
     Ok(tagged(StatusCode::OK, &view.etag.clone(), &view))
 }
 
@@ -637,12 +645,13 @@ pub async fn write_sso(
         approval,
     };
     let repo = sso_repo(ctx)?;
+    let applier = ctx.port::<dyn SsoApplier>()?;
     let v = if base == 0 {
         repo.insert(CURRENT, rec).await?
     } else {
         repo.update(CURRENT, base, rec).await?
     };
-    ctx.port::<dyn SsoApplier>()?
+    applier
         .apply(&v.value.settings)
         .await
         .map_err(|e| {

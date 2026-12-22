@@ -6,7 +6,8 @@
 //! no queue sits on the packet path (the per-node pending queue holds packets only while a
 //! tunnel connects).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::os::fd::OwnedFd;
@@ -16,6 +17,7 @@ use std::time::Duration;
 
 use tokio::net::UdpSocket;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 use super::nft::{Nft, NftError};
@@ -23,8 +25,10 @@ use super::privileges::{self, PrivError};
 use super::sys::{self, ETH_P_ALL, ETH_P_ARP, ETH_P_IP, ETH_P_IPV6, PacketType, RecvMeta};
 use crate::claim::{ClaimFrame, Claims};
 use crate::config::{ClaimConfig, SensorConfig};
-use crate::event::{ConfigSource, EdgeEvent, EdgeObserver, TracingObserver};
+use crate::control::{Change, ControlError, Controller, Initial};
+use crate::event::{ConfigSource, EdgeEvent, EdgeObserver, SensorProblem, TracingObserver};
 use crate::keys::{KeyError, PrivateKey, load_private_key};
+use crate::kill::{Identity, KillStatus, KillSwitches};
 use crate::packet::{IpVersion, PacketInfo};
 use crate::path::DfMode;
 use crate::sensor::{CaptureOutcome, IoFailure, SensorCore, SensorIo};
@@ -38,6 +42,10 @@ const CAPTURE_BATCH: usize = 64;
 /// Bounded next-hop table (learned from captured frames).
 const MAC_TABLE: usize = 65_536;
 const TICK: Duration = Duration::from_millis(100);
+/// Between tries to write state that could not be written.
+const SAVE_RETRY: Duration = Duration::from_secs(5);
+/// Longest wait for the control plane's address.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Why the sensor could not start or stopped abnormally.
 #[derive(Debug, thiserror::Error)]
@@ -352,27 +360,126 @@ struct Sensor {
     socket_filter: bool,
     /// A decoy set whose filter the event loop must attach to the capture socket.
     pending_filter: Option<Vec<ipnet::IpNet>>,
+    /// Verifies control-plane documents, when `control` is configured.
+    controller: Option<Controller>,
+    /// The kill switches, when `control` is configured.
+    kill: Option<KillSwitches>,
+    /// The document last applied, and the one rolled back that is to be tried again.
+    last_document: Option<Vec<u8>>,
+    held_document: Option<Vec<u8>>,
+    /// The warning that no current kill list arrives has been logged.
+    kill_overdue: bool,
+    /// Generation and status of the kill list, for the pull to report.
+    report: tokio::sync::watch::Sender<(u64, KillStatus)>,
+    /// Who the applied desired state says this sensor and its decoys are.
+    identity: Identity,
+    /// The identity before the change on trial.
+    identity_before: Identity,
+    /// The control plane's addresses, as last resolved.
+    control_plane: Vec<IpAddr>,
+    next_save: Duration,
+    apply_grace_secs: u32,
+    /// Every decoy address owned since the start (the kernel drop set).
+    owned: std::collections::BTreeSet<ipnet::IpNet>,
 }
 
-/// Attaches the capture filter for `decoys`. On failure the socket keeps its previous filter
-/// (or none) and the user-space checks still apply.
-fn attach_capture_filter(fd: &impl std::os::fd::AsRawFd, decoys: &[ipnet::IpNet]) -> bool {
-    match crate::bpf::capture_filter(decoys) {
-        Ok(prog) => match sys::attach_filter(fd, &prog) {
-            Ok(()) => {
-                debug!(instructions = prog.len(), "capture socket filter attached");
-                true
+/// The addresses of this host's network that no document may capture.
+fn host_addresses(control_plane: &[IpAddr]) -> BTreeSet<IpAddr> {
+    let mut out: BTreeSet<IpAddr> = control_plane.iter().copied().collect();
+    match nix::ifaddrs::getifaddrs() {
+        Ok(interfaces) => {
+            for address in interfaces.filter_map(|i| i.address) {
+                if let Some(v4) = address.as_sockaddr_in() {
+                    out.insert(IpAddr::from(v4.ip()));
+                } else if let Some(v6) = address.as_sockaddr_in6() {
+                    out.insert(IpAddr::from(v6.ip()));
+                }
             }
-            Err(e) => {
-                warn!(error = %e, "capture socket filter refused; capturing unfiltered");
-                false
-            }
-        },
-        Err(e) => {
-            warn!(error = %e, "capture socket filter not built; capturing unfiltered");
-            false
+        }
+        Err(e) => warn!(error = %e, "cannot list the host's addresses"),
+    }
+    let read = |path: &str| std::fs::read_to_string(path);
+    // Absent under a unit with `ProcSubset=pid`: say so, the gateways are then unprotected.
+    let route4 = read("/proc/net/route").unwrap_or_else(|e| {
+        warn!(error = %e, "no route table: a document could make the gateway a decoy");
+        String::new()
+    });
+    out.extend(crate::host::route4_gateways(&route4));
+    // Absent without IPv6, and without systemd-resolved (whose resolv.conf names the stub).
+    let optional = |path: &str| read(path).unwrap_or_default();
+    out.extend(crate::host::route6_gateways(&optional(
+        "/proc/net/ipv6_route",
+    )));
+    for path in ["/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"] {
+        out.extend(crate::host::resolvers(&optional(path)));
+    }
+    out
+}
+
+/// The addresses the control plane's URLs lead to (empty when they cannot be resolved).
+async fn control_plane_addresses(urls: &[String]) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for url in urls {
+        let Some((host, port)) = crate::host::https_endpoint(url) else {
+            continue;
+        };
+        let lookup = tokio::net::lookup_host((host, port));
+        if let Ok(Ok(found)) = tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
+            out.extend(found.map(|a| a.ip()));
         }
     }
+    out
+}
+
+/// What the loop turns to next.
+enum Wake<C> {
+    Stop,
+    Kill(Result<Vec<u8>, ControlError>),
+    Desired(Result<Vec<u8>, ControlError>, Vec<IpAddr>),
+    Tick,
+    Tunnel(bool, io::Result<(usize, SocketAddr)>),
+    Capture(C),
+}
+
+/// The first of the sources that is ready, in this order: control, the clock, the tunnel,
+/// capture. A flood of captured frames keeps capture ready all the time; it must not delay a
+/// withdrawal or a kill.
+async fn first_of<T>(
+    control: impl Future<Output = T>,
+    clock: impl Future<Output = T>,
+    tunnel: impl Future<Output = T>,
+    capture: impl Future<Output = T>,
+) -> T {
+    tokio::select! {
+        biased;
+        x = control => x,
+        x = clock => x,
+        x = tunnel => x,
+        x = capture => x,
+    }
+}
+
+/// Attaches the capture socket's filter: the one for `decoys`, or the guard alone when
+/// `decoys` is `None`. A decoy filter that cannot be built or is refused is replaced by the
+/// guard, so no decoy is hidden by the filter of an earlier decoy set; the user-space checks
+/// still apply. Fails only when even the guard is refused.
+fn attach_capture_filter(
+    fd: &impl std::os::fd::AsRawFd,
+    decoys: Option<&[ipnet::IpNet]>,
+) -> io::Result<()> {
+    if let Some(decoys) = decoys {
+        match crate::bpf::capture_filter(decoys) {
+            Ok(prog) => match sys::attach_filter(fd, &prog) {
+                Ok(()) => {
+                    debug!(instructions = prog.len(), "capture socket filter attached");
+                    return Ok(());
+                }
+                Err(e) => warn!(error = %e, "capture socket filter refused; not filtering"),
+            },
+            Err(e) => warn!(error = %e, "capture socket filter not built; not filtering"),
+        }
+    }
+    sys::attach_filter(fd, &crate::bpf::guard_filter())
 }
 
 impl Sensor {
@@ -478,28 +585,80 @@ impl Sensor {
         self.claim_cfg = cfg;
     }
 
+    /// The capture filter follows `decoys`. The kernel keeps dropping every address this
+    /// sensor has owned since it started: one that is withdrawn goes silent, it is not handed
+    /// to the sensor's own network stack.
     fn set_kernel_decoys(&mut self, decoys: &[ipnet::IpNet]) -> Result<(), String> {
-        if self.socket_filter {
-            self.pending_filter = Some(decoys.to_vec());
-        }
         let Some(nft) = self.nft.as_mut() else {
             return Ok(());
         };
-        match privileges::with_net_admin(|| nft.replace(decoys)) {
+        let mut dropped = self.owned.clone();
+        dropped.extend(decoys.iter().copied());
+        let dropped: Vec<ipnet::IpNet> = dropped.into_iter().collect();
+        match privileges::with_net_admin(|| nft.replace(&dropped)) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(e.to_string()),
             Err(e) => Err(e.to_string()),
         }
     }
 
-    /// Mirrors a configuration now in force in the kernel and the runtime tables.
+    /// Mirrors what is now in force in the runtime tables, the claims and the capture filter.
     async fn mirror(&mut self) {
         let cfg = self.core.config().clone();
         if let Err(e) = ensure_tunnel_sockets(&mut self.links, &cfg).await {
             error!(error = %e, "tunnel socket for the new configuration");
         }
         self.links.set_nodes(&self.core);
-        self.set_claims(cfg.claim.clone());
+        let capturing = self.core.capturing();
+        let claim = cfg.claim.clone().and_then(|mut claim| {
+            claim
+                .addresses
+                .retain(|a| capturing.iter().any(|d| d.contains(a)));
+            (!claim.addresses.is_empty()).then_some(claim)
+        });
+        self.set_claims(claim);
+        if self.socket_filter {
+            self.pending_filter = Some(capturing);
+        }
+    }
+
+    /// Puts the kill switches into force and brings the health report up to date.
+    async fn enforce(&mut self) {
+        let monotonic = self.env.monotonic();
+        let Some(kill) = &mut self.kill else {
+            return;
+        };
+        if monotonic >= self.next_save {
+            self.next_save = monotonic.saturating_add(SAVE_RETRY);
+            if let Err(e) = kill.save_due(monotonic) {
+                error!(error = %e, "the kill list could not be written");
+            }
+            if let Some(c) = &self.controller
+                && let Err(e) = c.retry_save()
+            {
+                error!(error = %e, "the applied document could not be written");
+            }
+        }
+        let withheld = kill.withheld(&self.identity, monotonic);
+        let state_unsaved = self.controller.as_ref().is_some_and(Controller::unsaved);
+        let mut problems = kill.problems(&withheld, state_unsaved, monotonic);
+        if self.core.rolled_back().is_some() {
+            problems.push(SensorProblem::ConfigRolledBack);
+        }
+        if let Some(reason) = &withheld.dark
+            && self.core.withheld().dark.is_none()
+        {
+            warn!(reason, "capturing nothing");
+        }
+        let overdue = kill.overdue(monotonic) && withheld.dark.is_none();
+        if overdue && !self.kill_overdue {
+            warn!("no current kill list: capture goes on under the last one until it is too old");
+        }
+        self.kill_overdue = overdue;
+        if self.core.withhold(withheld) {
+            self.mirror().await;
+        }
+        self.core.set_problems(problems);
     }
 
     async fn on_tick(&mut self) {
@@ -507,8 +666,12 @@ impl Sensor {
             if let Err(e) = self.set_kernel_decoys(&rb.restored.decoys) {
                 error!(error = %e, "rollback: nftables rules could not be restored");
             }
+            self.identity.merge(&self.identity_before);
             self.mirror().await;
+            self.held_document = self.last_document.take();
         }
+        self.retry_held().await;
+        self.enforce().await;
         let now = self.env.monotonic();
         if let Some(c) = self.claims.as_mut() {
             c.tick(now, &mut self.frames, &mut self.events);
@@ -516,63 +679,153 @@ impl Sensor {
         self.emit_claim_output();
     }
 
-    #[cfg_attr(not(feature = "control-pull"), allow(dead_code))]
-    async fn on_document(
+    /// Tries the rolled-back document again when its wait is over, without waiting for the
+    /// next pull, which may not get through.
+    async fn retry_held(&mut self) {
+        let Some(version) = self.core.rolled_back() else {
+            self.held_document = None;
+            return;
+        };
+        if !self.core.holds_back(version)
+            && let Some(document) = self.held_document.take()
+        {
+            self.on_document(&document).await;
+        }
+    }
+
+    /// What the desired-state pull brought.
+    async fn on_desired(
         &mut self,
-        bytes: &[u8],
-        key: &ed25519_dalek::VerifyingKey,
-        max: usize,
-        grace: u32,
+        pulled: Result<Vec<u8>, ControlError>,
+        control_plane: Vec<IpAddr>,
     ) {
-        let state = match crate::control::verify_document(
+        if !control_plane.is_empty() {
+            self.control_plane = control_plane;
+        }
+        match pulled {
+            Ok(bytes) => self.on_document(&bytes).await,
+            Err(e) => {
+                warn!(error = %e, "control-plane fetch failed; keeping the running configuration");
+            }
+        }
+        self.enforce().await;
+    }
+
+    /// What the kill-list pull brought.
+    async fn on_kill_list(&mut self, pulled: Result<Vec<u8>, ControlError>) {
+        let (now, monotonic) = (self.env.now(), self.env.monotonic());
+        let Some(kill) = &mut self.kill else {
+            return;
+        };
+        match pulled {
+            Ok(bytes) => match kill.accept(&bytes, now, monotonic) {
+                Err(e @ ControlError::TooLarge(_)) => {
+                    error!(error = %e, "the kill list cannot be read: no kill in it is applied");
+                }
+                Err(e) => warn!(error = %e, "kill list not taken as current"),
+                Ok(()) => {}
+            },
+            Err(e) => {
+                kill.fetch_failed(&e);
+                if matches!(e, ControlError::TooLarge(_)) {
+                    error!(error = %e, "the kill list cannot be read: no kill in it is applied");
+                } else {
+                    warn!(error = %e, "kill-list fetch failed");
+                }
+            }
+        }
+        self.enforce().await;
+    }
+
+    /// A pulled document: refused, already applied, or a change to make.
+    async fn on_document(&mut self, bytes: &[u8]) {
+        let host = host_addresses(&self.control_plane);
+        let Some(controller) = &mut self.controller else {
+            return;
+        };
+        controller.set_host_addresses(host);
+        let change = match controller.accept(
             bytes,
-            key,
-            max,
-            &self.cfg_file.sensor_id,
+            self.core.config(),
             self.core.config_version(),
             self.env.now(),
         ) {
-            Ok(s) => s,
-            Err(crate::control::ControlError::Stale { .. }) => return,
+            Ok(Some(c)) => c,
+            Ok(None) => return,
             Err(e) => {
-                self.observer.on_event(&EdgeEvent::ConfigRejected {
-                    version: 0,
-                    source: ConfigSource::ControlPlane,
-                    reasons: vec![e.to_string()],
-                });
+                self.rejected(0, vec![e.to_string()]);
                 return;
             }
         };
-        let candidate = state.apply_to(&self.cfg_file);
-        if let Err(reasons) = self.core.check(&candidate) {
-            self.observer.on_event(&EdgeEvent::ConfigRejected {
-                version: state.version,
-                source: ConfigSource::ControlPlane,
-                reasons,
-            });
+        let generation = change.generation;
+        // It was rolled back a short while ago. It only adds: what it withdraws stayed
+        // withdrawn through the rollback.
+        if change.widens && self.core.holds_back(generation) {
+            self.held_document = Some(bytes.to_vec());
             return;
+        }
+        if !self.apply_change(change).await {
+            return;
+        }
+        self.last_document = Some(bytes.to_vec());
+        if let Some(controller) = &mut self.controller
+            && let Err(e) = controller.applied(generation, bytes)
+        {
+            error!(error = %e, "the applied document could not be kept for the next start");
+        }
+    }
+
+    fn rejected(&self, version: u64, reasons: Vec<String>) {
+        self.observer.on_event(&EdgeEvent::ConfigRejected {
+            version,
+            source: ConfigSource::ControlPlane,
+            reasons,
+        });
+    }
+
+    /// Puts a control-plane change into force; false when it was refused.
+    async fn apply_change(&mut self, change: Change) -> bool {
+        let Change {
+            candidate,
+            generation,
+            widens,
+            notes,
+            identity,
+        } = change;
+        for note in notes {
+            warn!(generation, note, "control document");
+        }
+        if let Err(reasons) = self.core.check_change(&candidate) {
+            self.rejected(generation, reasons);
+            return false;
         }
         let previous = self.core.config().decoys.clone();
         if let Err(e) = self.set_kernel_decoys(&candidate.decoys) {
-            self.observer.on_event(&EdgeEvent::ConfigRejected {
-                version: state.version,
-                source: ConfigSource::ControlPlane,
-                reasons: vec![format!("nftables: {e}")],
-            });
-            return;
+            if widens {
+                self.rejected(generation, vec![format!("nftables: {e}")]);
+                return false;
+            }
+            // The rules in place still drop all of it: a withdrawal does not wait for them.
+            error!(error = %e, generation, "nftables rules not renewed for a withdrawal");
         }
-        let grace = Some(Duration::from_secs(u64::from(grace)));
+        let grace = widens.then(|| Duration::from_secs(u64::from(self.apply_grace_secs)));
+        let decoys = candidate.decoys.clone();
         if self
             .core
-            .apply(candidate, state.version, ConfigSource::ControlPlane, grace)
+            .apply_change(candidate, generation, grace)
             .is_err()
         {
             if let Err(e) = self.set_kernel_decoys(&previous) {
                 error!(error = %e, "nftables rules could not be reverted after a refused apply");
             }
-            return;
+            return false;
         }
+        self.owned.extend(decoys);
+        self.identity_before = std::mem::replace(&mut self.identity, identity);
+        // Kill switches apply to the new decoys before anything is read or claimed.
+        self.enforce().await;
         self.mirror().await;
+        true
     }
 
     fn stop(&mut self) -> bool {
@@ -630,17 +883,27 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
         );
     }
     privileges::check_startup()?;
+    let controller = match &cfg.control {
+        Some(c) => Some(
+            Controller::new(c, cfg.clone(), key.public_key())
+                .map_err(|e| RuntimeError::Config(format!("control: {e}")))?,
+        ),
+        None => None,
+    };
 
     // Privileged set-up: packet sockets (CAP_NET_RAW) and nftables (CAP_NET_ADMIN).
-    let capture_fd = sys::packet_socket(ETH_P_ALL).map_err(io_err("capture socket"))?;
+    // Protocol 0: the socket receives nothing until it is bound, filtered, to the interface.
+    let capture_fd = sys::packet_socket(0).map_err(io_err("capture socket"))?;
     if cfg.capture.recv_buffer_bytes > 0 {
         sys::set_recv_buffer(&capture_fd, cfg.capture.recv_buffer_bytes)
             .map_err(io_err("capture buffer"))?;
     }
-    if cfg.capture.socket_filter {
-        // Before the bind, so that no unfiltered frame is queued.
-        attach_capture_filter(&capture_fd, &cfg.decoys);
-    }
+    // Before the bind, so that no unfiltered frame is queued.
+    attach_capture_filter(
+        &capture_fd,
+        cfg.capture.socket_filter.then_some(cfg.decoys.as_slice()),
+    )
+    .map_err(io_err("capture filter"))?;
     sys::bind_packet(&capture_fd, iface.index, ETH_P_ALL).map_err(io_err("capture bind"))?;
     let inject_fd = sys::packet_socket(0).map_err(io_err("injection socket"))?;
     sys::set_qdisc_bypass(&inject_fd).map_err(io_err("PACKET_QDISC_BYPASS"))?;
@@ -688,6 +951,19 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
     ensure_tunnel_sockets(&mut links, &cfg).await?;
     let capture = sys::async_fd(capture_fd).map_err(io_err("capture registration"))?;
 
+    let kill = match &cfg.control {
+        Some(c) => {
+            Some(KillSwitches::new(c).map_err(|e| RuntimeError::Config(format!("control: {e}")))?)
+        }
+        None => None,
+    };
+    let urls: Vec<String> = cfg
+        .control
+        .iter()
+        .flat_map(|c| [c.url.clone(), c.kill_url()])
+        .collect();
+    let control_plane = control_plane_addresses(&urls).await;
+
     let mut sensor = Sensor {
         cfg_file: cfg.clone(),
         core,
@@ -702,21 +978,82 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
         events: Vec::new(),
         socket_filter: cfg.capture.socket_filter,
         pending_filter: None,
+        controller,
+        kill,
+        kill_overdue: false,
+        last_document: None,
+        held_document: None,
+        report: tokio::sync::watch::Sender::new((0, KillStatus::Missing)),
+        identity: Identity {
+            local_id: cfg.sensor_id.clone(),
+            ..Identity::default()
+        },
+        identity_before: Identity::default(),
+        control_plane,
+        next_save: Duration::ZERO,
+        apply_grace_secs: cfg.control.as_ref().map_or(0, |c| c.apply_grace_secs),
+        owned: cfg.decoys.iter().copied().collect(),
     };
     sensor.links.set_nodes(&sensor.core);
     sensor.set_claims(cfg.claim.clone());
     sensor.core.start(&mut sensor.links);
+    // Before the first frame is read: the stored kill list, then what was last accepted,
+    // never the local file alone.
+    let (now, monotonic) = (sensor.env.now(), sensor.env.monotonic());
+    if let Some(kill) = &mut sensor.kill
+        && let Err(e) = kill.restore(now, monotonic)
+    {
+        error!(error = %e, "the stored kill list cannot be used");
+    }
+    sensor.enforce().await;
+    let host = host_addresses(&sensor.control_plane);
+    let initial = sensor.controller.as_mut().map(|c| {
+        c.set_host_addresses(host);
+        c.initial(now)
+    });
+    let applied = match initial {
+        None => true,
+        Some(Initial::Waiting(change)) => sensor.apply_change(*change).await,
+        Some(Initial::Restored(change, document)) => {
+            let applied = sensor.apply_change(*change).await;
+            sensor.last_document = applied.then_some(document);
+            applied
+        }
+        Some(Initial::Withdrawn(change, error)) => {
+            sensor.rejected(
+                0,
+                vec![format!(
+                    "{error}: capturing nothing until a document arrives"
+                )],
+            );
+            sensor.apply_change(*change).await
+        }
+    };
+    if !applied {
+        // Never the local decoys instead: nothing, until a document can be applied.
+        let mut nothing = sensor.core.config().clone();
+        nothing.decoys.clear();
+        nothing.claim = None;
+        if let Err(reasons) = sensor.core.apply_change(nothing, 0, None) {
+            return Err(RuntimeError::Refused(reasons.join("; ")));
+        }
+        sensor.mirror().await;
+    }
 
     #[cfg(feature = "control-pull")]
-    let (mut docs, control) = control_task(&cfg)?;
+    let (mut docs, mut kills) = control_tasks(&cfg, &sensor)?;
     #[cfg(not(feature = "control-pull"))]
-    let (mut docs, control) = {
+    let (mut docs, mut kills) = {
         if cfg.control.is_some() {
             warn!("control-plane pull configured but this build lacks the control-pull feature");
         }
-        let (_tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
-        (rx, None::<ControlParams>)
+        (
+            mpsc::channel::<(Result<Vec<u8>, ControlError>, Vec<IpAddr>)>(1).1,
+            mpsc::channel::<Result<Vec<u8>, ControlError>>(1).1,
+        )
     };
+    // What the kill-list pull tells the control plane.
+    let report = sensor.report.clone();
 
     let mut sigterm = signal(SignalKind::terminate()).map_err(io_err("SIGTERM handler"))?;
     let mut sigint = signal(SignalKind::interrupt()).map_err(io_err("SIGINT handler"))?;
@@ -726,14 +1063,50 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
     let mut buf4 = vec![0u8; 65_536];
     let mut buf6 = vec![0u8; 65_536];
     let result: Result<(), RuntimeError> = loop {
-        tokio::select! {
-            biased;
-            _ = sigterm.recv() => break Ok(()),
-            _ = sigint.recv() => break Ok(()),
-            g = capture.readable() => {
+        let wake = first_of(
+            async {
+                tokio::select! {
+                    _ = sigterm.recv() => Wake::Stop,
+                    _ = sigint.recv() => Wake::Stop,
+                    Some(list) = kills.recv() => Wake::Kill(list),
+                    Some((doc, control_plane)) = docs.recv() => {
+                        Wake::Desired(doc, control_plane)
+                    }
+                }
+            },
+            async {
+                tick.tick().await;
+                Wake::Tick
+            },
+            async {
+                tokio::select! {
+                    r = recv_opt(sensor.links.tun4.as_ref(), &mut buf4) => Wake::Tunnel(false, r),
+                    r = recv_opt(sensor.links.tun6.as_ref(), &mut buf6) => Wake::Tunnel(true, r),
+                }
+            },
+            async { Wake::Capture(capture.readable().await) },
+        )
+        .await;
+        match wake {
+            Wake::Stop => break Ok(()),
+            Wake::Kill(list) => sensor.on_kill_list(list).await,
+            Wake::Desired(doc, control_plane) => sensor.on_desired(doc, control_plane).await,
+            Wake::Tick => sensor.on_tick().await,
+            Wake::Tunnel(v6, r) => {
+                if let Ok((n, from)) = r {
+                    let buf = if v6 { &buf6 } else { &buf4 };
+                    sensor.on_tunnel(from, buf.get(..n).unwrap_or_default());
+                }
+            }
+            Wake::Capture(g) => {
                 let mut guard = match g {
                     Ok(g) => g,
-                    Err(e) => break Err(RuntimeError::Io { what: "capture", source: e }),
+                    Err(e) => {
+                        break Err(RuntimeError::Io {
+                            what: "capture",
+                            source: e,
+                        });
+                    }
                 };
                 for _ in 0..CAPTURE_BATCH {
                     match sys::recv_packet(guard.get_inner(), &mut cap_buf) {
@@ -753,29 +1126,21 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
                         }
                     }
                 }
-            }
-            r = recv_opt(sensor.links.tun4.as_ref(), &mut buf4) => {
-                if let Ok((n, from)) = r {
-                    sensor.on_tunnel(from, buf4.get(..n).unwrap_or_default());
-                }
-            }
-            r = recv_opt(sensor.links.tun6.as_ref(), &mut buf6) => {
-                if let Ok((n, from)) = r {
-                    sensor.on_tunnel(from, buf6.get(..n).unwrap_or_default());
-                }
-            }
-            _ = tick.tick() => sensor.on_tick().await,
-            Some(doc) = docs.recv() => {
-                if let Some(p) = &control {
-                    #[cfg(feature = "control-pull")]
-                    sensor.on_document(&doc, &p.key, p.max, p.grace).await;
-                    #[cfg(not(feature = "control-pull"))]
-                    let _ = (p, doc);
-                }
+                drop(guard);
+                // `AsyncFd::readable` has no part in tokio's cooperative budget: under a flood
+                // this loop would never return to the runtime, and the pulls, the timers and
+                // the signals would wait for its end.
+                tokio::task::yield_now().await;
             }
         }
-        if let Some(decoys) = sensor.pending_filter.take() {
-            attach_capture_filter(capture.get_ref(), &decoys);
+        if let Some(kill) = &sensor.kill {
+            let now = (kill.generation(), kill.status(sensor.env.monotonic()));
+            report.send_if_modified(|r| std::mem::replace(r, now) != now);
+        }
+        if let Some(decoys) = sensor.pending_filter.take()
+            && let Err(e) = attach_capture_filter(capture.get_ref(), Some(&decoys))
+        {
+            warn!(error = %e, "capture socket filter refused; keeping the previous one");
         }
     };
     let clean = sensor.stop();
@@ -788,51 +1153,64 @@ pub async fn run(cfg: SensorConfig, key: PrivateKey) -> Result<(), RuntimeError>
     result
 }
 
-#[cfg_attr(not(feature = "control-pull"), allow(dead_code))]
-struct ControlParams {
-    key: ed25519_dalek::VerifyingKey,
-    max: usize,
-    grace: u32,
-}
-
-/// Starts the periodic pull (never pushed: the sensor initiates every fetch).
+/// Starts the two periodic pulls (never pushed: the sensor initiates every fetch), each on
+/// its own loop: the kill list arrives when the desired state cannot.
 #[cfg(feature = "control-pull")]
-fn control_task(
+#[allow(clippy::type_complexity)]
+fn control_tasks(
     cfg: &SensorConfig,
-) -> Result<(tokio::sync::mpsc::Receiver<Vec<u8>>, Option<ControlParams>), RuntimeError> {
-    let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+    sensor: &Sensor,
+) -> Result<
+    (
+        mpsc::Receiver<(Result<Vec<u8>, ControlError>, Vec<IpAddr>)>,
+        mpsc::Receiver<Result<Vec<u8>, ControlError>>,
+    ),
+    RuntimeError,
+> {
+    use crate::control::fetch::Fetcher;
+    use crate::kill::{GENERATION_HEADER, STATUS_HEADER};
+
+    let (doc_tx, docs) = mpsc::channel(1);
+    let (kill_tx, kills) = mpsc::channel(1);
     let Some(c) = cfg.control.clone() else {
-        return Ok((rx, None));
+        return Ok((docs, kills));
     };
-    let key = crate::control::parse_verifying_key(&c.signing_key)
-        .map_err(|e| RuntimeError::Config(format!("control.signing_key: {e}")))?;
-    let fetcher = crate::control::fetch::Fetcher::new(&c)
-        .map_err(|e| RuntimeError::Config(format!("control: {e}")))?;
+    let config = |e: ControlError| RuntimeError::Config(format!("control: {e}"));
+    let desired = Fetcher::new(&c).map_err(config)?;
+    let kill_list = Fetcher::kill_list(&c).map_err(config)?;
     let interval = Duration::from_secs(u64::from(c.interval_secs.max(1)));
+    let urls = [c.url.clone(), c.kill_url()];
     tokio::spawn(async move {
         let mut t = tokio::time::interval(interval);
         loop {
             t.tick().await;
-            match fetcher.fetch().await {
-                Ok(doc) => {
-                    if tx.send(doc).await.is_err() {
-                        return;
-                    }
-                }
-                Err(e) => {
-                    warn!(error = %e, "control-plane fetch failed; keeping the running configuration")
-                }
+            let control_plane = control_plane_addresses(&urls).await;
+            let doc = desired.fetch().await;
+            if doc_tx.send((doc, control_plane)).await.is_err() {
+                return;
             }
         }
     });
-    Ok((
-        rx,
-        Some(ControlParams {
-            key,
-            max: usize::try_from(c.max_document_bytes).unwrap_or(usize::MAX),
-            grace: c.apply_grace_secs,
-        }),
-    ))
+    let interval = Duration::from_secs(u64::from(c.kill_interval_secs.max(1)));
+    let report = sensor.report.subscribe();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(interval);
+        t.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            t.tick().await;
+            let (generation, status) = *report.borrow();
+            let list = kill_list
+                .fetch_with(&[
+                    (GENERATION_HEADER, generation.to_string()),
+                    (STATUS_HEADER, status.as_str().to_owned()),
+                ])
+                .await;
+            if kill_tx.send(list).await.is_err() {
+                return;
+            }
+        }
+    });
+    Ok((docs, kills))
 }
 
 #[cfg(test)]
@@ -858,6 +1236,27 @@ mod tests {
         assert!(!valid_ifname(".."));
         assert!(!valid_ifname("a-very-long-interface-name"));
         assert!(!valid_ifname(""));
+    }
+
+    #[tokio::test]
+    async fn control_is_served_before_a_capture_that_is_always_ready() {
+        use std::future::{pending, ready};
+        // A flood keeps capture ready: whatever else is ready still goes first.
+        for _ in 0..1000 {
+            let first = first_of(
+                ready("control"),
+                ready("clock"),
+                ready("tunnel"),
+                ready("capture"),
+            );
+            assert_eq!(first.await, "control");
+            let next = first_of(pending(), ready("clock"), ready("tunnel"), ready("capture"));
+            assert_eq!(next.await, "clock");
+            let next = first_of(pending(), pending(), ready("tunnel"), ready("capture"));
+            assert_eq!(next.await, "tunnel");
+            let last = first_of(pending(), pending(), pending(), ready("capture"));
+            assert_eq!(last.await, "capture");
+        }
     }
 
     #[test]

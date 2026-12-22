@@ -45,6 +45,39 @@ impl Default for GeneraliseConfig {
     }
 }
 
+/// Request forms (`routes[].forms` of the bundle).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FormsConfig {
+    /// A route answers only the request forms (version, `Connection`, `Host`, `Expect`, body
+    /// framing and size) it was captured with; anything else is a miss. Turning it off lets a
+    /// route answer requests nobody captured, with the status and connection handling of the
+    /// ones that were.
+    pub enabled: bool,
+    /// Upper bounds of the body size classes of a form, ascending: declared lengths in one
+    /// class are one form.
+    pub body_classes: Vec<u64>,
+}
+
+impl Default for FormsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            body_classes: vec![0, 1024, 65_536, 1_048_576, 16_777_216, 1_073_741_824],
+        }
+    }
+}
+
+/// What the product answers to a miss: the persona's rule, chosen by whoever configures it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissConfig {
+    /// `<set>/<probe>`: the route compiled from that probe's first request answers a miss
+    /// (`miss.fallback` of the profile; a `HEAD` gets the head alone). Absent: a miss is not
+    /// answered.
+    pub answer: Option<String>,
+}
+
 /// Gate thresholds written to `profile.yaml` (`fidelity_gate`); defaults are docs/03 §10.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -55,6 +88,8 @@ pub struct GateThresholds {
     pub consistency_contradictions: u32,
     pub fingerprints_equal: bool,
     pub timing_test: bool,
+    /// Share of the held-out probes the profile must answer like the reference; 0: not asked.
+    pub held_out_parity: f64,
 }
 
 impl Default for GateThresholds {
@@ -66,6 +101,7 @@ impl Default for GateThresholds {
             consistency_contradictions: 0,
             fingerprints_equal: true,
             timing_test: true,
+            held_out_parity: 1.0,
         }
     }
 }
@@ -84,6 +120,8 @@ pub struct CompilerConfig {
     /// Constant bodies up to this size are written inline; larger ones become blobs.
     pub inline_body_max: usize,
     pub gate: GateThresholds,
+    pub forms: FormsConfig,
+    pub miss: MissConfig,
     /// Minimum length of a persona fact value searched by the leftover-literal check.
     pub leftover_min_len: usize,
     /// A server close that comes later than this after the last response (in every run) is
@@ -100,6 +138,8 @@ impl Default for CompilerConfig {
             partial: false,
             inline_body_max: 256,
             gate: GateThresholds::default(),
+            forms: FormsConfig::default(),
+            miss: MissConfig::default(),
             leftover_min_len: 4,
             idle_close_ms: 1000,
         }
@@ -121,6 +161,26 @@ impl CompilerConfig {
             return Err(LabError::Invalid(format!(
                 "generalise.holdout must be strictly between 0 and 1, got {h}"
             )));
+        }
+        if !self.forms.body_classes.windows(2).all(|w| w[0] < w[1]) {
+            return Err(LabError::Invalid(
+                "forms.body_classes must be ascending, without repetition".into(),
+            ));
+        }
+        if self.forms.body_classes.len() > 64 {
+            return Err(LabError::Invalid(
+                "forms.body_classes lists at most 64 bounds".into(),
+            ));
+        }
+        if self
+            .miss
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.split_once('/').is_none())
+        {
+            return Err(LabError::Invalid(
+                "miss.answer names a probe as <set>/<probe>".into(),
+            ));
         }
         if self.generalise.min_members < 2 {
             return Err(LabError::Invalid(

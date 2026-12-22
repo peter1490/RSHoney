@@ -42,7 +42,10 @@ use crate::state::{
 
 mod erasure;
 
-pub use erasure::{ERASED, in_network, names_network, redact_addresses, redact_json};
+pub use erasure::{
+    ERASED, PassPosition, Resume, RowPosition, in_network, names_network, redact_addresses,
+    redact_json,
+};
 
 /// Most records one job run lists from a table (bounds memory and run time; a later run
 /// continues).
@@ -212,6 +215,9 @@ pub struct ErasureReport {
     pub history_rewritten: u64,
     /// The per-run limit stopped one of the table passes; run the request again.
     pub more: bool,
+    /// Where the passes that examine rows go on, when `more`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume: Option<Resume>,
 }
 
 /// Report of [`Jobs::set_case_legal_hold`].
@@ -319,6 +325,7 @@ impl Jobs<'_> {
                 &|_| false,
                 &|_| None,
                 &mut ignored,
+                (&mut erasure::RowPosition::default(), MAX_RECORDS_PER_RUN),
             )
             .await?;
         let report = CredentialExpiryReport {
@@ -570,6 +577,16 @@ impl Jobs<'_> {
         &self,
         request: Id<kind::ErasureRequest>,
     ) -> StoreResult<ErasureReport> {
+        self.erase_source_bounded(request, MAX_RECORDS_PER_RUN)
+            .await
+    }
+
+    /// [`Jobs::erase_source`] examining at most about `bound` rows in each pass.
+    async fn erase_source_bounded(
+        &self,
+        request: Id<kind::ErasureRequest>,
+        bound: usize,
+    ) -> StoreResult<ErasureReport> {
         let req = self
             .state
             .get::<ErasureRequest>(request)
@@ -578,7 +595,15 @@ impl Jobs<'_> {
                 kind: "erasure request",
                 id: request.to_string(),
             })?;
-        let subject: IpNet = req.record.subject.trunc();
+        // Events carry IPv4-mapped addresses as IPv4: so must the subject.
+        let subject: IpNet = erasure::canonical_network(req.record.subject);
+        // Where an earlier run of this request stopped.
+        let mut resume: Resume = req
+            .record
+            .report
+            .get("resume")
+            .and_then(|v| serde::Deserialize::deserialize(v).ok())
+            .unwrap_or_default();
         let request_id = request.to_string();
         let now = self.state.now();
         let held = self.held().await?;
@@ -760,6 +785,7 @@ impl Jobs<'_> {
                 &|s: &SessionRow| held.sessions.contains(&s.id.to_string()),
                 &|s: &SessionRow| s.source_ip,
                 &mut known,
+                (&mut resume.sessions, bound),
             )
             .await?;
         (report.sessions_deleted, report.sessions_held) = (r.deleted, r.kept);
@@ -771,6 +797,7 @@ impl Jobs<'_> {
                 &|v: &VisitRow| v.sessions.iter().any(|s| held.sessions.contains(s)),
                 &|v: &VisitRow| v.source_ip,
                 &mut known,
+                (&mut resume.visits, bound),
             )
             .await?;
         (report.visits_deleted, report.visits_held) = (r.deleted, r.kept);
@@ -782,6 +809,7 @@ impl Jobs<'_> {
                 &|f: &FindingRow| session_held(f.session_id.as_deref()),
                 &|f: &FindingRow| f.source_ip,
                 &mut known,
+                (&mut resume.findings, bound),
             )
             .await?;
         (report.findings_deleted, report.findings_held) = (r.deleted, r.kept);
@@ -793,6 +821,7 @@ impl Jobs<'_> {
                 &|c: &CredentialRow| session_held(c.session_id.as_deref()),
                 &|c: &CredentialRow| c.source_ip,
                 &mut known,
+                (&mut resume.credential_records, bound),
             )
             .await?;
         (
@@ -807,29 +836,43 @@ impl Jobs<'_> {
                 &|_| false,
                 &|e: &EnrichmentRow| e.source_ip,
                 &mut known,
+                (&mut resume.enrichment_updates, bound),
             )
             .await?;
         report.enrichment_updates_deleted = r.deleted;
         report.more |= r.more;
         let r = self
-            .erase_source_links(&subject, &known, &request_id)
+            .erase_source_links(
+                &subject,
+                &known,
+                &request_id,
+                (&mut resume.source_links, bound),
+            )
             .await?;
         report.source_links_deleted = r.deleted;
         report.more |= r.more;
         let r = self
-            .erase_actor_links(&subject, &known, &request_id)
+            .erase_actor_links(
+                &subject,
+                &known,
+                &request_id,
+                (&mut resume.actor_links, bound),
+            )
             .await?;
         report.actor_links_deleted = r.deleted;
         report.more |= r.more;
 
         // Alerts: counted, then rewritten with their history.
         report.alerts_referencing = self.state.count_rows(Alert::TABLE, &within, false).await?;
-        let (alerts, alert_details) = self.rewrite_alerts(&subject, &known, &request_id).await?;
+        let (alerts, alert_details) = self
+            .rewrite_alerts(&subject, &known, &request_id, &mut resume, bound)
+            .await?;
         report.alerts_rewritten = alerts.rows;
         report.alert_details_rewritten = alert_details.rows;
         report.history_rewritten = alerts.history.saturating_add(alert_details.history);
         report.more |= alerts.more || alert_details.more;
         report.addresses_truncated |= known.truncated;
+        report.resume = report.more.then_some(resume);
 
         let mut done = req.record.clone();
         done.report = details(&report);

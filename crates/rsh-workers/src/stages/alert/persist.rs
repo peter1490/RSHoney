@@ -10,6 +10,10 @@
 //! ([`rsh_alert::Engine::warm_state`]) in a background task started with the lane; the first
 //! item waits for it up to `warm_wait_ms`.
 //!
+//! A write the store does not answer is retried, with everything behind it. A write it will
+//! never take (a namespace at its entry limit, a value over its size limit) is counted and
+//! left to the checkpoint, so that it holds up no other.
+//!
 //! Layout: namespace `rsh-workers/alert-state/<name>/<32 hex: SHA-256 of the engine
 //! namespace>`, key the hex SHA-256 of the engine key, value `{"ns", "k", "v"}` (the engine's
 //! namespace, key and value). Nothing a document holds chooses where it is written.
@@ -21,7 +25,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures::StreamExt;
 use rsh_alert::StateWrite;
-use rsh_core::ports::ActorStateStore;
+use rsh_core::ports::{ActorStateStore, PortError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
@@ -140,6 +144,35 @@ pub(super) struct PersistTally {
     pub too_large: u64,
     pub failed: u64,
     pub requeued: u64,
+    /// Writes the store will never take.
+    pub rejected: u64,
+}
+
+/// Why a write did not happen.
+enum Unwritten {
+    /// The store could not take it now (no answer, a failover, a schema or a grant in
+    /// repair): tried again.
+    Retry(String),
+    /// The store will never take it.
+    Refused(String),
+}
+
+impl Unwritten {
+    fn no_answer() -> Self {
+        Unwritten::Retry("timed out".to_owned())
+    }
+}
+
+impl From<PortError> for Unwritten {
+    fn from(e: PortError) -> Self {
+        match e {
+            // The write itself: over a limit, or not acceptable as it is.
+            PortError::LimitExceeded { .. } | PortError::Invalid(_) => {
+                Unwritten::Refused(e.to_string())
+            }
+            PortError::Unavailable(_) | PortError::Integrity(_) => Unwritten::Retry(e.to_string()),
+        }
+    }
 }
 
 /// Reloaded entries, by engine namespace.
@@ -170,7 +203,8 @@ impl Persist {
     }
 
     fn ttl(&self) -> Option<Duration> {
-        (self.cfg.ttl_days > 0).then(|| Duration::from_secs(self.cfg.ttl_days.saturating_mul(86_400)))
+        (self.cfg.ttl_days > 0)
+            .then(|| Duration::from_secs(self.cfg.ttl_days.saturating_mul(86_400)))
     }
 
     /// Most writes per commit.
@@ -184,7 +218,7 @@ impl Persist {
     }
 
     /// Writes one engine write. `Ok(false)`: skipped (too large).
-    async fn write(&self, w: &StateWrite) -> Result<bool, String> {
+    async fn write(&self, w: &StateWrite) -> Result<bool, Unwritten> {
         let t = self.timeout();
         match w {
             StateWrite::Put {
@@ -197,7 +231,7 @@ impl Persist {
                     k: key.clone(),
                     v: value.clone(),
                 })
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| Unwritten::Refused(e.to_string()))?;
                 if doc.len() > self.cfg.max_value_bytes {
                     return Ok(false);
                 }
@@ -205,16 +239,16 @@ impl Persist {
                 let k = hex_digest(key, 32);
                 tokio::time::timeout(t, self.store.put(&ns, &k, Bytes::from(doc), self.ttl()))
                     .await
-                    .map_err(|_| "timed out".to_owned())
-                    .and_then(|r| r.map_err(|e| e.to_string()))?;
+                    .map_err(|_| Unwritten::no_answer())
+                    .and_then(|r| r.map_err(Unwritten::from))?;
             }
             StateWrite::Remove { namespace, key } => {
                 let ns = self.namespace(namespace);
                 let k = hex_digest(key, 32);
                 tokio::time::timeout(t, self.store.delete(&ns, &k))
                     .await
-                    .map_err(|_| "timed out".to_owned())
-                    .and_then(|r| r.map_err(|e| e.to_string()))?;
+                    .map_err(|_| Unwritten::no_answer())
+                    .and_then(|r| r.map_err(Unwritten::from))?;
             }
             StateWrite::ClearNamespace { namespace } => {
                 let ns = self.namespace(namespace);
@@ -222,46 +256,57 @@ impl Persist {
                 for _ in 0..64 {
                     let keys = tokio::time::timeout(t, self.store.keys(&ns, 1000))
                         .await
-                        .map_err(|_| "timed out".to_owned())
-                        .and_then(|r| r.map_err(|e| e.to_string()))?;
+                        .map_err(|_| Unwritten::no_answer())
+                        .and_then(|r| r.map_err(Unwritten::from))?;
                     if keys.is_empty() {
                         return Ok(true);
                     }
                     for k in keys {
                         tokio::time::timeout(t, self.store.delete(&ns, &k))
                             .await
-                            .map_err(|_| "timed out".to_owned())
-                            .and_then(|r| r.map_err(|e| e.to_string()))?;
+                            .map_err(|_| Unwritten::no_answer())
+                            .and_then(|r| r.map_err(Unwritten::from))?;
                     }
                 }
-                return Err("namespace not cleared yet".to_owned());
+                return Err(Unwritten::Retry("namespace not cleared yet".to_owned()));
             }
         }
         Ok(true)
     }
 
-    /// Writes `writes` in order; returns those not written (from the first failure on).
+    /// Writes `writes` in order; returns those to try again (from the first one the store did
+    /// not answer).
     pub(super) async fn write_all(
         &self,
         writes: Vec<StateWrite>,
         t: &mut PersistTally,
     ) -> Vec<StateWrite> {
         let mut it = writes.into_iter();
+        let mut rest = Vec::new();
+        let mut refusal = None;
         while let Some(w) = it.next() {
             match self.write(&w).await {
                 Ok(true) => t.written += 1,
                 Ok(false) => t.too_large += 1,
-                Err(e) => {
+                Err(Unwritten::Refused(e)) => {
+                    t.rejected += 1;
+                    refusal = Some(e);
+                }
+                Err(Unwritten::Retry(e)) => {
                     t.failed += 1;
                     tracing::warn!(stage = super::NAME, error = %e, "alert state: store write failed (retried at the next checkpoint)");
-                    let mut rest = vec![w];
+                    rest.push(w);
                     rest.extend(it);
                     t.requeued = t.requeued.saturating_add(rest.len() as u64);
-                    return rest;
+                    break;
                 }
             }
         }
-        Vec::new()
+        // Once a round, not once a write: a full namespace refuses every new entry.
+        if let Some(e) = refusal {
+            tracing::warn!(stage = super::NAME, error = %e, writes = t.rejected, "alert state: the store refuses writes; kept in the checkpoints only");
+        }
+        rest
     }
 
     /// Reads back the memory of `namespaces` (bounded per namespace).
@@ -289,6 +334,7 @@ impl Persist {
             let timeout = self.timeout();
             let ns_ref = &ns;
             let mut entries: BTreeMap<String, String> = BTreeMap::new();
+            let mut unread = 0u64;
             let mut reads = futures::stream::iter(keys)
                 .map(|k| {
                     let store = store.clone();
@@ -297,11 +343,14 @@ impl Persist {
                             .await
                             .ok()
                             .and_then(Result::ok)
-                            .flatten()
                     }
                 })
                 .buffer_unordered(self.cfg.warm_concurrency);
             while let Some(doc) = reads.next().await {
+                let Some(doc) = doc else {
+                    unread += 1;
+                    continue;
+                };
                 let Some(doc) = doc else { continue };
                 let Ok(e) = serde_json::from_slice::<StoredEntry>(&doc) else {
                     continue;
@@ -310,8 +359,18 @@ impl Persist {
                     entries.insert(e.k, e.v);
                 }
             }
+            if unread > 0 {
+                tracing::warn!(
+                    stage = super::NAME,
+                    unread,
+                    "alert state: entries could not be reloaded"
+                );
+            }
             out.push((engine_ns, entries.into_iter().collect()));
         }
         out
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -68,6 +68,15 @@ pub struct Counters {
     /// Sources forgotten by `expire`.
     #[serde(default)]
     pub sources_expired: u64,
+    /// Campaign values refused by `campaign.max_entries` or `max_participant_entries`.
+    #[serde(default)]
+    pub campaign_facts_dropped: u64,
+    /// Participants turned away by `campaign.max_participants`.
+    #[serde(default)]
+    pub campaign_participants_dropped: u64,
+    /// Campaigns forgotten for room (`campaign.max_campaigns`).
+    #[serde(default)]
+    pub campaigns_evicted: u64,
 }
 
 /// What one observation did.
@@ -447,6 +456,23 @@ enum Victim {
     Sketch(usize),
 }
 
+/// Whether a tool is rare enough to tie activity together.
+fn identifying_tool(cfg: &ClusterConfig, index: &Index, tool: &str) -> bool {
+    if cfg
+        .campaign
+        .common_tools
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(tool))
+    {
+        return false;
+    }
+    let key = IndexKey::new(
+        EvidenceKind::ToolIdentity,
+        value_digest(EvidenceKind::ToolIdentity, tool.as_bytes()),
+    );
+    index.df(&key) <= cfg.campaign.max_tool_sources
+}
+
 /// The value to forget when a source is full: the least recently seen weak value
 /// (infrastructure, fingerprint or behaviour, sketches included), else the least recently
 /// seen value no other source shares. Ties break on the value's key. `None` when every value
@@ -706,26 +732,16 @@ impl Clusterer {
             let index = &self.st.index;
             let cfg = &self.cfg;
             let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
-            let identifying = |tool: &str| -> bool {
-                if cfg
-                    .campaign
-                    .common_tools
-                    .iter()
-                    .any(|c| c.eq_ignore_ascii_case(tool))
-                {
-                    return false;
-                }
-                let key = IndexKey::new(
-                    EvidenceKind::ToolIdentity,
-                    value_digest(EvidenceKind::ToolIdentity, tool.as_bytes()),
-                );
-                index.df(&key) <= cfg.campaign.max_tool_sources
-            };
+            let identifying = |tool: &str| identifying_tool(cfg, index, tool);
             let prefix = cfg.output.campaign_prefix.clone();
-            let (ch, joined) =
-                self.st
-                    .campaigns
-                    .process(&input, &cfg.campaign, &actor_of, &identifying, &prefix);
+            let (ch, joined) = self.st.campaigns.process(
+                &input,
+                &cfg.campaign,
+                &actor_of,
+                &identifying,
+                &self.cx.campaigns_apart,
+                &prefix,
+            );
             changes.extend(ch);
             if joined.len() > 1 {
                 // One activity in several campaigns: they may be one operation.
@@ -734,6 +750,7 @@ impl Clusterer {
                     &cfg.campaign,
                     &actor_of,
                     &identifying,
+                    &self.cx.campaigns_apart,
                 ));
             }
         }
@@ -1543,33 +1560,270 @@ impl Clusterer {
     }
 
     fn tick_at(&mut self, at: Timestamp) -> Vec<ChangeEvent> {
+        let mut split = self.unmerge_campaigns(&Cause::Settle);
         let actors = &self.st.actors;
         let index = &self.st.index;
         let cfg = &self.cfg;
         let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
-        let identifying = |tool: &str| -> bool {
-            if cfg
-                .campaign
-                .common_tools
-                .iter()
-                .any(|c| c.eq_ignore_ascii_case(tool))
-            {
-                return false;
-            }
-            let key = IndexKey::new(
-                EvidenceKind::ToolIdentity,
-                value_digest(EvidenceKind::ToolIdentity, tool.as_bytes()),
-            );
-            index.df(&key) <= cfg.campaign.max_tool_sources
-        };
+        let identifying = |tool: &str| identifying_tool(cfg, index, tool);
         // Merges first (actor merges since the last tick may reveal one operation), then
         // quiet campaigns end.
-        let mut ch = self
+        let mut ch = self.st.campaigns.merge_pass(
+            None,
+            &cfg.campaign,
+            &actor_of,
+            &identifying,
+            &self.cx.campaigns_apart,
+        );
+        ch.extend(self.st.campaigns.tick(at, &self.cfg.campaign));
+        split.append(&mut ch);
+        self.emit(split)
+    }
+
+    /// Takes apart merged campaigns that the evidence no longer ties together.
+    fn unmerge_campaigns(&mut self, cause: &Cause) -> Vec<Change> {
+        let actors = &self.st.actors;
+        let index = &self.st.index;
+        let sources = &self.st.sources;
+        let cfg = &self.cfg;
+        let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
+        let identifying = |tool: &str| identifying_tool(cfg, index, tool);
+        let known = |s: &SourceId| sources.contains_key(s) && actors.of_source.contains_key(s);
+        self.st.campaigns.unmerge_unsupported(
+            &cfg.campaign,
+            &actor_of,
+            &identifying,
+            &known,
+            &self.cx.campaigns_pinned,
+            cause,
+        )
+    }
+
+    /// Checks a campaign merge and describes it.
+    fn plan_campaign_merge(&self, campaigns: &[CampaignId]) -> Result<Effect, OpError> {
+        let all = &self.st.campaigns;
+        let mut ids: Vec<CampaignId> = Vec::new();
+        for c in campaigns {
+            let id = all
+                .resolve(c)
+                .ok_or_else(|| OpError::UnknownCampaign(c.clone()))?;
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let records: Vec<_> = ids.iter().filter_map(|id| all.records.get(id)).collect();
+        for (i, a) in records.iter().enumerate() {
+            for b in records.iter().skip(i.saturating_add(1)) {
+                if let Some(op) = a.kept_apart(b, &self.cx.campaigns_apart) {
+                    return Err(OpError::Conflict(op));
+                }
+            }
+        }
+        let strands = |id: &CampaignId| -> Vec<CampaignId> {
+            let mut out: Vec<CampaignId> = match all.records.get(id) {
+                Some(r) if !r.strands.is_empty() => r.strands.keys().cloned().collect(),
+                _ => vec![id.clone()],
+            };
+            // With its own and earlier identifiers that have no sources left: a split that is
+            // undone later puts sources back into them.
+            for name in std::iter::once(id.clone()).chain(all.aliases_of(id)) {
+                if !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            out
+        };
+        match ids.split_first() {
+            Some((survivor, others)) if !others.is_empty() => Ok(Effect::CampaignMerge {
+                survivor: survivor.clone(),
+                strands: strands(survivor),
+                parts: others.iter().map(|o| (o.clone(), strands(o))).collect(),
+            }),
+            _ => Err(OpError::Invalid(
+                "merge needs two or more distinct campaigns".into(),
+            )),
+        }
+    }
+
+    /// Checks a campaign split and describes it, naming the new campaign.
+    fn plan_campaign_split(
+        &mut self,
+        campaign: &CampaignId,
+        sources: &[SourceId],
+    ) -> Result<Effect, OpError> {
+        let id = self
             .st
             .campaigns
-            .merge_pass(None, &cfg.campaign, &actor_of, &identifying);
-        ch.extend(self.st.campaigns.tick(at, &self.cfg.campaign));
-        self.emit(ch)
+            .resolve(campaign)
+            .ok_or_else(|| OpError::UnknownCampaign(campaign.clone()))?;
+        let rec = self
+            .st
+            .campaigns
+            .records
+            .get(&id)
+            .ok_or_else(|| OpError::UnknownCampaign(campaign.clone()))?;
+        let moved: BTreeSet<SourceId> = sources.iter().cloned().collect();
+        if moved.is_empty()
+            || moved.len() >= rec.participants.len()
+            || !moved.iter().all(|s| rec.participants.contains_key(s))
+        {
+            return Err(OpError::Invalid(
+                "split needs a non-empty proper subset of the campaign's sources".into(),
+            ));
+        }
+        let stayed: Vec<SourceId> = rec
+            .participants
+            .keys()
+            .filter(|s| !moved.contains(*s))
+            .cloned()
+            .collect();
+        self.st.campaigns.next = self.st.campaigns.next.saturating_add(1);
+        let new_campaign = CampaignId::new(format!(
+            "{}{:06}",
+            self.cfg.output.campaign_prefix, self.st.campaigns.next
+        ))
+        .map_err(|e| OpError::Invalid(format!("campaign identifier: {e}")))?;
+        Ok(Effect::CampaignSplit {
+            campaign: id,
+            new_campaign,
+            moved: moved.into_iter().collect(),
+            stayed,
+            origins: Vec::new(),
+        })
+    }
+
+    /// Carries out the campaign side of an operation just logged.
+    fn perform_campaign_effect(&mut self, effect: &Effect, op: &OpId) -> Vec<Change> {
+        let actors = &self.st.actors;
+        let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
+        let rule = &self.cfg.campaign;
+        let mut changes = Vec::new();
+        match effect {
+            Effect::CampaignMerge {
+                survivor, parts, ..
+            } => {
+                for (id, _) in parts {
+                    changes.extend(self.st.campaigns.absorb(survivor, id, rule, &actor_of));
+                }
+            }
+            Effect::CampaignSplit {
+                campaign,
+                new_campaign,
+                moved,
+                ..
+            } => {
+                let got =
+                    self.st
+                        .campaigns
+                        .split_off(campaign, new_campaign, moved, rule, &actor_of);
+                if let Some(OpRecord {
+                    effect: Effect::CampaignSplit { origins, .. },
+                    ..
+                }) = self.st.ops.last_mut()
+                {
+                    *origins = got;
+                }
+                changes.push(Change::CampaignSplit {
+                    campaign: campaign.clone(),
+                    split_off: vec![new_campaign.clone()],
+                    cause: Cause::Analyst { op: op.clone() },
+                });
+            }
+            _ => {}
+        }
+        changes
+    }
+
+    /// Reverses the campaign side of an operation.
+    fn undo_campaign_effect(&mut self, effect: &Effect, op: &OpId) -> Vec<Change> {
+        let actors = &self.st.actors;
+        let actor_of = |s: &SourceId| actors.of_source.get(s).cloned();
+        let rule = &self.cfg.campaign;
+        let mut changes = Vec::new();
+        match effect {
+            Effect::CampaignMerge { parts, .. } => {
+                for (id, strands) in parts.iter().rev() {
+                    let Some(holder) = self.st.campaigns.holder_of(id) else {
+                        continue;
+                    };
+                    if self
+                        .st
+                        .campaigns
+                        .detach(&holder, id, strands, rule, &actor_of)
+                    {
+                        changes.push(Change::CampaignSplit {
+                            campaign: holder,
+                            split_off: vec![id.clone()],
+                            cause: Cause::Undo { op: op.clone() },
+                        });
+                    }
+                }
+            }
+            Effect::CampaignSplit {
+                campaign,
+                new_campaign,
+                moved,
+                origins,
+                ..
+            } => {
+                // A later split of these sources recorded the campaign that now goes away as
+                // where they came from: they came, before that, from where this split found
+                // them. Without this, undoing oldest first would leave them together.
+                for later in self.st.ops.iter_mut().filter(|o| o.is_active()) {
+                    let Effect::CampaignSplit {
+                        origins: theirs, ..
+                    } = &mut later.effect
+                    else {
+                        continue;
+                    };
+                    for (source, strand) in theirs.iter_mut() {
+                        if strand == new_campaign
+                            && let Some((_, mine)) = origins.iter().find(|(s, _)| s == source)
+                        {
+                            strand.clone_from(mine);
+                        }
+                    }
+                }
+                let all = &mut self.st.campaigns;
+                let (Some(from), Some(to)) = (all.resolve(new_campaign), all.resolve(campaign))
+                else {
+                    return changes;
+                };
+                // Also when the two have been merged again (`from == to`): the sources still
+                // go back into the strands they came from.
+                let mut taken = all.extract(&from, moved, rule, &actor_of);
+                for (source, strand, _) in &mut taken {
+                    if let Some((_, origin)) = origins.iter().find(|(s, _)| s == source) {
+                        strand.clone_from(origin);
+                    }
+                }
+                // A strand that has left the campaign since (its merge was undone) gets its
+                // sources back where it is now.
+                let mut by_home: BTreeMap<CampaignId, Vec<_>> = BTreeMap::new();
+                for mut item in taken {
+                    let home = match all.holder_of(&item.1) {
+                        Some(home) if home != from => home,
+                        // The strand is the dissolved campaign itself, or nowhere.
+                        Some(_) if from != to => {
+                            if item.1 == from {
+                                item.1.clone_from(&to);
+                            }
+                            to.clone()
+                        }
+                        _ => to.clone(),
+                    };
+                    by_home.entry(home).or_default().push(item);
+                }
+                for (home, items) in by_home {
+                    all.insert(&home, items, rule, &actor_of);
+                }
+                if from != to {
+                    changes.extend(all.retire_if_empty(&from, &to));
+                }
+            }
+            _ => {}
+        }
+        changes
     }
 
     /// Forgets sources not seen for `limits.source_ttl_secs` (time from the environment):
@@ -1597,7 +1851,14 @@ impl Clusterer {
                     out.insert(pair.b.clone());
                 }
                 Effect::ReviewLimit { sources, .. } => out.extend(sources.iter().cloned()),
-                Effect::Name { .. } | Effect::Annotate { .. } | Effect::None => {}
+                Effect::CampaignSplit { moved, stayed, .. } => {
+                    out.extend(moved.iter().cloned());
+                    out.extend(stayed.iter().cloned());
+                }
+                Effect::Name { .. }
+                | Effect::Annotate { .. }
+                | Effect::CampaignMerge { .. }
+                | Effect::None => {}
             }
         }
         out
@@ -2001,6 +2262,10 @@ impl Clusterer {
                     previous_flag: rec.review_required,
                 }
             }
+            AnalystAction::MergeCampaigns { campaigns } => self.plan_campaign_merge(campaigns)?,
+            AnalystAction::SplitCampaign { campaign, sources } => {
+                self.plan_campaign_split(campaign, sources)?
+            }
             AnalystAction::Undo { .. } => {
                 return Err(OpError::Invalid("use Clusterer::undo".into()));
             }
@@ -2044,7 +2309,16 @@ impl Clusterer {
             | AnalystAction::ConfirmLink { a, .. }
             | AnalystAction::RejectLink { a, .. } => self.st.actors.of_source.get(a).cloned(),
             AnalystAction::Undo { .. } => None,
+            AnalystAction::MergeCampaigns { campaigns } => {
+                campaigns.first().and_then(|c| self.campaign_actor(c))
+            }
+            AnalystAction::SplitCampaign { campaign, .. } => self.campaign_actor(campaign),
         };
+        let campaign_effect = matches!(
+            effect,
+            Effect::CampaignMerge { .. } | Effect::CampaignSplit { .. }
+        )
+        .then(|| effect.clone());
         self.st.ops.push(OpRecord {
             id: id.clone(),
             at,
@@ -2086,6 +2360,11 @@ impl Clusterer {
             };
             changes.extend(self.recluster_region(&region, &cache, &cause, &hint));
         }
+        match &campaign_effect {
+            Some(effect) => changes.extend(self.perform_campaign_effect(effect, &id)),
+            // Actors changed: a campaign merge may have lost what justified it.
+            None => changes.extend(self.unmerge_campaigns(&Cause::Analyst { op: id.clone() })),
+        }
         // A split: the actor that received the moved sources, named as asked.
         let mut new_actor = None;
         if let AnalystAction::Split {
@@ -2113,6 +2392,15 @@ impl Clusterer {
         }
         let changes = self.emit(changes);
         Ok(OpOutcome { op: id, changes })
+    }
+
+    /// The first actor taking part in a campaign.
+    fn campaign_actor(&self, campaign: &CampaignId) -> Option<ActorId> {
+        let id = self.st.campaigns.resolve(campaign)?;
+        let rec = self.st.campaigns.records.get(&id)?;
+        rec.participants
+            .keys()
+            .find_map(|s| self.st.actors.of_source.get(s).cloned())
     }
 
     /// Applies an analyst operation only if `actor` is still at `revision` (the revision the
@@ -2241,7 +2529,7 @@ impl Clusterer {
                 }
                 seeds.extend([pair.a.clone(), pair.b.clone()]);
             }
-            Effect::None => {}
+            Effect::CampaignMerge { .. } | Effect::CampaignSplit { .. } | Effect::None => {}
         }
         seeds.extend(rec.prior.iter().map(|(s, _)| s.clone()));
         // Sources forgotten since (expiry) cannot be re-clustered.
@@ -2266,6 +2554,12 @@ impl Clusterer {
                 preferred: None,
             };
             changes.extend(self.recluster_region(&region, &cache, &cause, &hint));
+        }
+        match &rec.effect {
+            effect @ (Effect::CampaignMerge { .. } | Effect::CampaignSplit { .. }) => {
+                changes.extend(self.undo_campaign_effect(effect, &id));
+            }
+            _ => changes.extend(self.unmerge_campaigns(&Cause::Undo { op: id.clone() })),
         }
         let mut touched = actors_in(&changes, rec.actors.first());
         for a in &rec.actors {
@@ -2556,7 +2850,12 @@ impl Clusterer {
             ops: self.st.ops.len(),
             dirty_sources: self.st.dirty_sources.len(),
             dirty_values: self.st.dirty_values.len(),
-            counters: self.st.counters.clone(),
+            counters: Counters {
+                campaign_facts_dropped: self.st.campaigns.drops.values,
+                campaign_participants_dropped: self.st.campaigns.drops.participants,
+                campaigns_evicted: self.st.campaigns.drops.campaigns,
+                ..self.st.counters.clone()
+            },
         }
     }
 }
