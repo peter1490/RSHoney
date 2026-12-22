@@ -693,13 +693,13 @@ pub struct Published {
     pub issued_by: String,
     /// Signing key.
     pub key_id: String,
-    /// Documents by audience: `farm` (complete state), `group:<sensor group>` (sensors),
-    /// `sensor:<id>` (a sensor that must stop).
+    /// Documents by audience: `farm` (complete state), `farm:<node>` (the state one farm
+    /// node gets), `group:<sensor group>` (sensors), `sensor:<id>` (a sensor that must stop).
     pub documents: BTreeMap<String, SignedDocument>,
-    /// The node catalogue of the same generation: what the desired state refers to
-    /// (`rshoney.node-catalogue.v1`), for farm nodes.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalogue: Option<SignedDocument>,
+    /// The node catalogue of each farm node, by name: what the decoys of its `farm:<node>`
+    /// document refer to (`rshoney.node-catalogue.v1`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalogues: BTreeMap<String, SignedDocument>,
     /// When the documents were signed last, by the clock of the instance that did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_at: Option<Timestamp>,

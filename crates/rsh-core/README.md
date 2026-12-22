@@ -387,12 +387,18 @@ keys as the desired state (`fleet::catalogue`):
   generation that made it. A node also checks that the world inside has that id. Left out
   when empty.
 
+Each farm node has its own documents. Its desired state and its catalogue hold only the
+decoys that no `rsh.farm-node` label gives to another node (`on_farm_node`), and what those
+refer to: a node's token reads nothing of the others'. Decoys without the label go to every
+node. The documents have the same kinds and keys as before, and every node's carry the
+generation of the publication they come from, so a node needs no change to read them.
+
 Node endpoints, beside the desired-state URL, with the farm node's token:
 
 | Request | Answer |
 |---|---|
-| `GET …/nodes/catalogue` | The signed catalogue. 404: none published. |
-| `GET …/nodes/objects/{sha256}` | The bytes of one object the current catalogue names, or of a file of a release it names. Anything else: 404. |
+| `GET …/nodes/catalogue` | The node's signed catalogue. 404: none published. |
+| `GET …/nodes/objects/{sha256}` | The bytes of one object the node's current catalogue names, or of a file of a release it names. Anything else: 404. |
 | `POST …/nodes/report` | A `NodeReport`: the generations held, the release each decoy runs, and failures. |
 
 Refusal rules of a node:
@@ -404,10 +410,11 @@ Refusal rules of a node:
    "unchanged".
 3. A refused, missing or unreachable catalogue changes nothing. The node keeps what it
    accepted last, also across a restart, where it verifies it again from disk.
-4. An object is used only when its size and SHA-256 are the ones named. A bundle is checked
-   as a whole before anything is written: the manifest named by the catalogue, the signature
-   under a pinned `catalog.bundle_keys` key, every file, then the checks a local bundle
-   passes.
+4. An object is used only when its size and SHA-256 are the ones named. A bundle is used
+   only once it is whole: the manifest named by the catalogue, the signature under a pinned
+   `catalog.bundle_keys` key, every file, then the checks a local bundle passes. Objects whose
+   hash matches may be kept before that, so that a large bundle is completed over several
+   polls.
 5. Objects are stored by hash only, in the state directory, readable by the node alone,
    written under a temporary name and renamed. No path of a document is used as a file path.
 6. A named entry that cannot be fetched or verified keeps the last version of that entry

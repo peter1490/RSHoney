@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ipnet::IpNet;
 use rsh_base::BoxFuture;
-use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue};
+use rsh_core::fleet::catalogue::{CATALOGUE_KIND, NodeCatalogue, on_farm_node};
 use rsh_core::fleet::kill::{KillEntry, KillList, KillScope};
 use rsh_core::fleet::signing::{DESIRED_STATE_KIND, SignedDocument};
 use rsh_core::fleet::{
@@ -348,6 +348,61 @@ pub fn for_group(state: &DesiredState, group: &str) -> DesiredState {
     }
 }
 
+/// The desired state farm node `node` gets: without the decoys that are another node's.
+pub fn for_farm_node(state: &DesiredState, node: &str) -> DesiredState {
+    let mut view = state.clone();
+    view.decoys.retain(|d| on_farm_node(d, node));
+    view
+}
+
+/// Signs what farm node `node` gets of `state`: its desired state and its node catalogue.
+async fn sign_for_farm_node(
+    ctx: &Ctx,
+    state: &DesiredState,
+    node: &str,
+) -> Result<(SignedDocument, SignedDocument), ApiError> {
+    let view = for_farm_node(state, node);
+    let desired = sign(ctx, DESIRED_STATE_KIND, &view).await?;
+    let catalogue = delivery::catalogue(ctx, &view).await?;
+    Ok((desired, sign(ctx, CATALOGUE_KIND, &catalogue).await?))
+}
+
+/// The audience of farm node `node`'s desired state.
+pub fn farm_audience(node: &str) -> String {
+    format!("farm:{node}")
+}
+
+/// Signs the documents of a farm node the last publication does not know (it was registered
+/// after it), from what was published then.
+pub async fn documents_for_new_node(ctx: &Ctx, node: &str) -> Result<(), ApiError> {
+    if has_document(ctx, &farm_audience(node)).await? {
+        return Ok(());
+    }
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.desired_state.lock().await;
+    let repo = published_repo(ctx)?;
+    let Some(current) = repo.get(DESIRED_KEY).await? else {
+        return Ok(());
+    };
+    let mut next = current.value;
+    if next.documents.contains_key(&farm_audience(node)) {
+        return Ok(());
+    }
+    let state: DesiredState = next
+        .documents
+        .get("farm")
+        .and_then(|d| serde_json::from_str(&d.payload).ok())
+        .ok_or_else(ApiError::internal)?;
+    let (desired, catalogue) = sign_for_farm_node(ctx, &state, node).await?;
+    next.documents.insert(farm_audience(node), desired);
+    next.catalogues.insert(node.to_owned(), catalogue);
+    match repo.update(DESIRED_KEY, current.revision, next).await {
+        // Published meanwhile: that publication has the node.
+        Ok(_) | Err(StoreError::Conflict { .. }) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// What a sensor that must stop is told: itself `down` (not listed at all once deleted) and no
 /// decoys.
 fn stopped_view(state: &DesiredState, sensor: Option<&Sensor>) -> DesiredState {
@@ -532,14 +587,19 @@ async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
         let doc = sign(ctx, DESIRED_STATE_KIND, &view).await?;
         documents.insert(format!("sensor:{id}"), doc);
     }
-    let catalogue = sign(ctx, CATALOGUE_KIND, &delivery::catalogue(ctx, &state).await?).await?;
+    let mut catalogues = BTreeMap::new();
+    for node in &state.farm_nodes {
+        let (desired, catalogue) = sign_for_farm_node(ctx, &state, &node.name).await?;
+        documents.insert(farm_audience(&node.name), desired);
+        catalogues.insert(node.name.clone(), catalogue);
+    }
     let published = Published {
         generation: state.generation,
         issued_at: dated,
         issued_by: ctx.principal().id.clone(),
         key_id: ctx.port::<dyn Signer>()?.key_id(),
         documents,
-        catalogue: Some(catalogue),
+        catalogues,
         signed_at: Some(now),
         dated_at: None,
         left_out,
@@ -592,8 +652,8 @@ async fn sign_again(ctx: &Ctx) -> Result<Published, ApiError> {
     for doc in next.documents.values_mut() {
         *doc = redated(ctx, DESIRED_STATE_KIND, doc, dated).await?;
     }
-    if let Some(doc) = &next.catalogue {
-        next.catalogue = Some(redated(ctx, CATALOGUE_KIND, doc, dated).await?);
+    for doc in next.catalogues.values_mut() {
+        *doc = redated(ctx, CATALOGUE_KIND, doc, dated).await?;
     }
     next.signed_at = Some(now);
     next.dated_at = Some(dated);
@@ -619,20 +679,24 @@ async fn redated(
     sign(ctx, kind, &payload).await
 }
 
-/// The published catalogue, as this server signed it.
-pub async fn published_catalogue(ctx: &Ctx) -> Result<Option<NodeCatalogue>, ApiError> {
-    let Some(current) = published_repo(ctx)?.get(DESIRED_KEY).await? else {
+/// The published catalogue of farm node `node`, as this server signed it.
+pub async fn published_catalogue(
+    ctx: &Ctx,
+    node: &str,
+) -> Result<Option<NodeCatalogue>, ApiError> {
+    let Some(mut current) = published_repo(ctx)?.get(DESIRED_KEY).await? else {
         return Ok(None);
     };
     current
         .value
-        .catalogue
+        .catalogues
+        .remove(node)
         .map(|d| serde_json::from_str(&d.payload).map_err(|_| ApiError::internal()))
         .transpose()
 }
 
-/// The catalogue a farm node pulls, signed again when it is old, as the desired state is.
-pub async fn catalogue_document(ctx: &Ctx) -> Result<SignedDocument, ApiError> {
+/// The catalogue farm node `node` pulls, signed again when it is old, as the desired state is.
+pub async fn catalogue_document(ctx: &Ctx, node: &str) -> Result<SignedDocument, ApiError> {
     let current = published_repo(ctx)?
         .get(DESIRED_KEY)
         .await?
@@ -646,7 +710,9 @@ pub async fn catalogue_document(ctx: &Ctx) -> Result<SignedDocument, ApiError> {
         })
     };
     published
-        .catalogue
+        .catalogues
+        .get(node)
+        .cloned()
         .ok_or_else(|| ApiError::not_found("published document"))
 }
 
@@ -777,7 +843,7 @@ async fn publish_kill_list(
             issued_by: ctx.principal().id.clone(),
             key_id: doc.key_id.clone(),
             documents: [("all".to_owned(), doc)].into_iter().collect(),
-            catalogue: None,
+            catalogues: BTreeMap::new(),
             signed_at: Some(now),
             dated_at: None,
             left_out: Vec::new(),

@@ -187,6 +187,11 @@ async fn upload(fx: &Fx, files: &BTreeMap<String, Bytes>) -> Resp {
 
 /// Creates the decoy and puts it in service.
 async fn deploy(fx: &Fx) -> String {
+    deploy_with(fx, json!({})).await
+}
+
+/// [`deploy`], with these decoy labels.
+async fn deploy_with(fx: &Fx, labels: Value) -> String {
     let ids = TestEnv::new(common::START, 778);
     let id = rsh_core::DecoyId::generate(&ids).to_string();
     created(
@@ -197,7 +202,7 @@ async fn deploy(fx: &Fx) -> String {
                "profiles": [{"profile": PROFILE,
                              "surfaces": [{"port": 8080, "protocol": "http"}]}],
                "addresses": [ADDRESS], "sensor_group": "eu", "exposure": "internal",
-               "lifecycle": "draft"}),
+               "labels": labels, "lifecycle": "draft"}),
     )
     .await;
     let path = format!("/api/v1/decoys/{id}");
@@ -303,6 +308,66 @@ async fn a_node_pulls_what_its_decoys_refer_to() {
     assert_eq!(again.generation, c.generation);
     assert!(again.issued_at > c.issued_at);
     assert_eq!(again.personas, c.personas);
+}
+
+async fn register_farm_node(fx: &Fx, name: &str) -> String {
+    created(
+        &fx.h,
+        "/api/v1/farm-nodes",
+        &fx.dee,
+        json!({"name": name, "max_sessions": 8, "state": "active"}),
+    )
+    .await;
+    let path = format!("/api/v1/farm-nodes/{name}/credentials");
+    let r = created(&fx.h, &path, &fx.dee, json!({})).await;
+    r.json["token"].as_str().expect("token").to_owned()
+}
+
+/// The decoys of the desired state `token` pulls.
+async fn pulled_decoys(fx: &Fx, token: &str) -> Vec<String> {
+    let r = fx.h.get("/api/v1/nodes/desired-state", token).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let doc: SignedDocument = serde_json::from_value(r.json.clone()).expect("signed document");
+    let state: Value = serde_json::from_str(&doc.payload).expect("state");
+    state["decoys"]
+        .as_array()
+        .expect("decoys")
+        .iter()
+        .map(|d| d["id"].as_str().expect("id").to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_node_gets_nothing_of_another_node_s_decoys() {
+    let mut fx = setup().await;
+    let other = register_farm_node(&fx, "farm-2").await;
+    upload(&fx, &fx.files).await;
+    let decoy = deploy_with(&fx, json!({"rsh.farm-node": "farm-1"})).await;
+
+    let mine = catalogue(&fx).await;
+    let persona = mine.personas[0].sha256;
+    let release = mine.releases[0].manifest.sha256;
+    let file = Sha256Digest::of(&fx.files["profile.yaml"]);
+    assert_eq!(pulled_decoys(&fx, &fx.node).await, vec![decoy]);
+    for sha in [persona, release, file] {
+        assert_eq!(object(&fx, &fx.node, &sha).await.status, StatusCode::OK);
+    }
+
+    // A node that was there for the publication, and one registered after it.
+    let later = register_farm_node(&fx, "farm-3").await;
+    for token in [other, later] {
+        assert_eq!(pulled_decoys(&fx, &token).await, Vec::<String>::new());
+        let first = std::mem::replace(&mut fx.node, token.clone());
+        let theirs = catalogue(&fx).await;
+        fx.node = first;
+        assert_eq!(theirs.generation, mine.generation);
+        assert_eq!(theirs.personas, vec![]);
+        assert_eq!(theirs.releases, vec![]);
+        for sha in [persona, release, file] {
+            let r = object(&fx, &token, &sha).await;
+            assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.text());
+        }
+    }
 }
 
 #[tokio::test]

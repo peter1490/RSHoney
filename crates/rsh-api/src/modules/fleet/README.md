@@ -29,14 +29,17 @@ publishes too.
 
 | Operation | Route | Who | Notes |
 |---|---|---|---|
-| `pullNodeCatalogue` | `GET /api/v1/nodes/catalogue` | farm node token | The signed node catalogue of the last publication (`rshoney.node-catalogue.v1`); `404` when none. |
-| `pullNodeObject` | `GET /api/v1/nodes/objects/{sha256}` | farm node token | One object the published catalogue names, or a file of one of its releases. A persona is served only if the record still hashes to it. `no-store`. |
+| `pullNodeCatalogue` | `GET /api/v1/nodes/catalogue` | farm node token | The node's signed catalogue of the last publication (`rshoney.node-catalogue.v1`); `404` when none. |
+| `pullNodeObject` | `GET /api/v1/nodes/objects/{sha256}` | farm node token | One object the node's published catalogue names, or a file of one of its releases. A persona is served only if the record still hashes to it. `no-store`. |
 | `reportNodeContent` | `POST /api/v1/nodes/report` | farm node token | Which release each decoy runs, what could not be taken, which decoys are not built. `204`. Audited `nodes.content.report`. Shown as `content` in `getFleetHealth`; problems make the node `lagging`. |
 | `uploadProfileBundle` | `PUT /api/v1/profile-versions/{id}/bundle` | `deception.manage` | Body `{files: {path: base64}}`. The manifest must be the registered `bundle_sha256`; the bundle is loaded as a node loads it, and must be the version it is uploaded to. Limits: 32 MiB body, 24 MiB of files, 16 MiB a file, 2000 files. Files go to the profiles bucket. |
 
-- A publication signs the catalogue with the desired state (same key, same generation): the
-  personas of the deployed decoys, and the releases they bind that have been uploaded. A
-  version not uploaded is not in it: nodes read their own files for it.
+- A publication signs, for each registered farm node, its desired state (`farm:<node>`) and
+  its catalogue (same key, same generation): the decoys that no `rsh.farm-node` label gives to
+  another node, their personas, and the releases they bind that have been uploaded. A version
+  not uploaded is not in it: nodes read their own files for it. A node registered after a
+  publication gets its documents, derived from it, at its first pull. The complete `farm`
+  document is no longer served to nodes.
 - Replacing a persona that a deployed decoy uses publishes. A publication failure after the
   write is logged only; the next publication carries the change. Until then a node that does
   not hold the old version cannot get it (the record no longer hashes to what is named).

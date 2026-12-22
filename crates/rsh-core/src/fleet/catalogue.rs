@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use super::Decoy;
 use super::signing::{
     DEFAULT_MAX_PAYLOAD, SignedDocument, SigningError, SigningKey, TrustedKeys, sign,
 };
@@ -37,6 +38,19 @@ pub const MAX_WORLD_BYTES: u64 = 64 << 20;
 pub const MAX_WORLD_ID_BYTES: usize = 128;
 /// Most entries of one list in a [`NodeReport`].
 pub const MAX_REPORT_ENTRIES: usize = 4096;
+
+/// The decoy label that pins a decoy to one farm node.
+pub const FARM_NODE_LABEL: &str = "rsh.farm-node";
+
+/// Whether farm node `node` may be given `decoy`: any decoy that no [`FARM_NODE_LABEL`]
+/// label gives to another node. The control plane sends a node only these, with their
+/// content.
+pub fn on_farm_node(decoy: &Decoy, node: &str) -> bool {
+    decoy
+        .labels
+        .get(FARM_NODE_LABEL)
+        .is_none_or(|label| label == node)
+}
 
 /// Why a catalogue or a report is refused.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]

@@ -1591,8 +1591,10 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
     let doc = match &ctx.principal().node {
         Some(NodeRef::Sensor { sensor_id }) => sensor_document(&ctx, *sensor_id).await?,
         Some(NodeRef::FarmNode { .. }) => {
-            delivery::farm_node(&ctx).await?;
-            state::desired_document(&ctx, &["farm".to_owned()]).await?.1
+            let node = delivery::farm_node(&ctx).await?;
+            state::documents_for_new_node(&ctx, &node).await?;
+            let audiences = [state::farm_audience(&node)];
+            state::desired_document(&ctx, &audiences).await?.1
         }
         None => return Err(ApiError::new(ErrorCode::Forbidden)),
     };

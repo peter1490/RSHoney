@@ -212,10 +212,14 @@ pub async fn catalogue(ctx: &Ctx, state: &DesiredState) -> Result<NodeCatalogue,
     Ok(out)
 }
 
-/// The object `sha` if the published catalogue names it, directly or as a file of one of its
-/// releases.
-async fn object_of_catalogue(ctx: &Ctx, sha: Sha256Digest) -> Result<Option<Bytes>, ApiError> {
-    let Some(catalogue) = state::published_catalogue(ctx).await? else {
+/// The object `sha` if the published catalogue of farm node `node` names it, directly or as a
+/// file of one of its releases.
+async fn object_of_catalogue(
+    ctx: &Ctx,
+    node: &str,
+    sha: Sha256Digest,
+) -> Result<Option<Bytes>, ApiError> {
+    let Some(catalogue) = state::published_catalogue(ctx, node).await? else {
         return Ok(None);
     };
     if let Some(p) = catalogue.personas.iter().find(|p| p.sha256 == sha) {
@@ -270,16 +274,17 @@ pub async fn farm_node(ctx: &Ctx) -> Result<String, ApiError> {
 
 /// `GET /api/v1/nodes/catalogue`.
 pub async fn pull_catalogue(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
-    farm_node(&ctx).await?;
-    let doc: SignedDocument = state::catalogue_document(&ctx).await?;
+    let node = farm_node(&ctx).await?;
+    state::documents_for_new_node(&ctx, &node).await?;
+    let doc: SignedDocument = state::catalogue_document(&ctx, &node).await?;
     Ok(doc_response(&headers, &doc))
 }
 
 /// `GET /api/v1/nodes/objects/{sha256}`.
 pub async fn pull_object(ctx: Ctx, ApiPath(sha): ApiPath<String>) -> Result<Response, ApiError> {
-    farm_node(&ctx).await?;
+    let node = farm_node(&ctx).await?;
     let sha = Sha256Digest::parse(&sha).map_err(|_| ApiError::not_found("object"))?;
-    let bytes = object_of_catalogue(&ctx, sha)
+    let bytes = object_of_catalogue(&ctx, &node, sha)
         .await?
         .ok_or_else(|| ApiError::not_found("object"))?;
     Ok((

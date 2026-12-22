@@ -93,7 +93,7 @@ pub enum Assignment {
 }
 
 /// The label that pins a decoy to a farm node.
-pub const FARM_NODE_LABEL: &str = "rsh.farm-node";
+pub use rsh_core::fleet::catalogue::FARM_NODE_LABEL;
 
 /// Where the desired state comes from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
