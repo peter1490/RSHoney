@@ -2070,6 +2070,28 @@ impl World {
         self.doubles().events.stall_deletes(on);
     }
 
+    /// The events each audited pass says it deleted, the passes that deleted none left out.
+    async fn audited_events(&self) -> Vec<u64> {
+        let state = self.backend.shared().state().clone();
+        state
+            .audit_records(0, 1000)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|a| a.action == "retention.downsample")
+            .filter_map(|a| {
+                let details: Value = serde_json::from_str(&a.details).unwrap();
+                details["events_expired"].as_u64()
+            })
+            .filter(|n| *n > 0)
+            .collect()
+    }
+
+    async fn last_pass(&self) -> PassRecord {
+        let passes = self.h.app.port::<dyn Repository<PassRecord>>().unwrap();
+        passes.get("last").await.unwrap().unwrap().value
+    }
+
     fn lose_references(&self) {
         self.doubles().events.lose_references();
     }
@@ -2421,6 +2443,64 @@ async fn a_pass_stops_when_the_settings_change_under_it() {
         (1, 1),
         "{record:?}"
     );
+    assert_eq!(w.audited_events().await, [1]);
+}
+
+/// What a pass had deleted is recorded and audited when another process takes it over.
+#[tokio::test]
+async fn a_pass_taken_over_records_and_audits_what_it_deleted() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    w.event(398, "one").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.stall(true);
+    let pass = w.spawn_pass();
+    w.until_pending().await;
+    // Its lease runs out, and another process takes it.
+    w.env.advance(Duration::from_secs(901));
+    let other = w.lease();
+    let now = Timestamp::now(w.env.as_ref() as &dyn Env);
+    assert!(other.hold(now, Duration::from_secs(900)).await.unwrap());
+    w.stall(false);
+    assert!(pass.await.unwrap().is_none());
+    assert_eq!(w.events().await, 0);
+    let record = w.last_pass().await;
+    assert_eq!(record.events_deleted, 1, "{record:?}");
+    assert!(record.more, "{record:?}");
+    assert_eq!(w.audited_events().await, [1]);
+}
+
+/// So it is when a step fails: another process holds the rules and does not give them back.
+#[tokio::test]
+async fn a_pass_that_fails_records_and_audits_what_it_deleted() {
+    let w = world().await;
+    w.retention.set_limits(quick());
+    w.event(398, "one").await;
+    let lease = w.lease();
+    w.counted(&lease).await;
+    w.retention.set_limits(RetentionLimits {
+        prepare: 200 * MS,
+        ..quick()
+    });
+    w.stall(true);
+    let (pass_lease, retention) = (w.lease(), w.retention.clone());
+    let settings = w.h.app.port::<dyn Repository<RetentionRecord>>().unwrap();
+    let pass = tokio::spawn(async move { retention.pass(settings.as_ref(), &pass_lease).await });
+    w.until_pending().await;
+    w.env.advance(Duration::from_secs(901));
+    let leases = w.h.app.port::<dyn Repository<LeaseRecord>>().unwrap();
+    let dead = Lease::new(leases, "retention_rules", w.env.as_ref());
+    let now = Timestamp::now(w.env.as_ref() as &dyn Env);
+    assert!(dead.hold(now, Duration::from_secs(600)).await.unwrap());
+    w.stall(false);
+    let failed = pass.await.unwrap().unwrap_err();
+    assert_eq!(w.events().await, 0);
+    let record = w.last_pass().await;
+    assert_eq!(record.events_deleted, 1, "{record:?}");
+    assert!(record.problems.contains(&failed), "{failed}: {record:?}");
+    assert!(record.more, "{record:?}");
+    assert_eq!(w.audited_events().await, [1]);
 }
 
 /// Finding 6: any number of references.

@@ -262,6 +262,11 @@ because it deletes data; turn it on in one deployment only.
   settings changed since the pass began, the pass stops and the next one starts over. If the
   set of references the delete was sent with is no longer whole when it runs, it takes nothing:
   the pass stops it, says so among its problems, and the next pass writes the set again.
+- **What a pass deleted** is in its record and in the audit log however it ends: finished,
+  stopped by a change of the settings, taken over by another process, or failed. Where a delete
+  cannot be counted afterwards, what it was sent for is recorded and the problems say so. One
+  case is not covered: the process ending in the middle of a pass leaves no summary of it
+  (captures and credential rows are audited one by one as they go, events are not).
 - **Protection before the answer.** Attaching an item, opening a case from a session, linking an
   alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
   that deletes by itself, wait for or stop every delete of events under way whoever sent it (a

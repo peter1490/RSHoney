@@ -40,8 +40,8 @@ use rsh_core::ids::Id;
 use rsh_core::{AlertId, CaseId, Timestamp};
 use rsh_store::events::EventStore;
 use rsh_store::jobs::{
-    Buckets as JobBuckets, CredentialWalk, DownsampleReport, EventClass, ExpiryPreview, Jobs,
-    StepGate,
+    Buckets as JobBuckets, CaptureWalk, CredentialExpiryReport, CredentialWalk, DownsampleReport,
+    EventClass, ExpiryPreview, Jobs, StepGate,
 };
 use rsh_store::objects::{ObjectKind, ObjectStoreExt};
 use rsh_store::retention::{RetentionPolicy, Transition};
@@ -145,6 +145,26 @@ pub struct PassRecord {
     /// The periods it worked under: a shorter one in a later pass is counted first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub periods: Option<Periods>,
+}
+
+impl PassRecord {
+    /// How many things it deleted.
+    fn deleted(&self) -> u64 {
+        self.events_deleted
+            .saturating_add(self.records_deleted)
+            .saturating_add(self.captures_deleted)
+    }
+
+    /// This record with what `other` deleted and could not do added to it.
+    fn with(mut self, other: &Self) -> Self {
+        self.events_deleted = self.events_deleted.saturating_add(other.events_deleted);
+        self.records_deleted = self.records_deleted.saturating_add(other.records_deleted);
+        self.captures_deleted = self.captures_deleted.saturating_add(other.captures_deleted);
+        self.more = true;
+        self.problems.extend(other.problems.iter().cloned());
+        self.problems.truncate(MAX_REASONS);
+        self
+    }
 }
 
 /// The periods by which a pass deletes.
@@ -386,6 +406,15 @@ enum Waited {
     GaveWay,
     /// Stopped because it would never run: the references it was sent with are not whole.
     Refused(String),
+}
+
+/// What a pass has deleted so far. It is kept apart from the steps, so that it is recorded and
+/// audited however they end.
+struct Tally {
+    events: DownsampleReport,
+    credentials: CredentialExpiryReport,
+    rows: CredentialWalk,
+    captures: CaptureWalk,
 }
 
 /// Asked before each delete of a page of captures.
@@ -849,7 +878,10 @@ impl StoreRetention {
         }
         // Without the evidence rows nothing may be deleted.
         self.token_trip_rows(None).await?;
+        let seen = self.passes.get(LAST).await.map_err(|e| e.to_string())?;
+        let seen = seen.map(|v| v.revision);
         let previous = self.previous().await?;
+        let (mut lost, mut failed) = (false, None);
         let mut record = PassRecord {
             settings: String::new(),
             finished_at: self.now(),
@@ -914,23 +946,45 @@ impl StoreRetention {
         } else {
             match self
                 .delete(settings, lease, &policy, &mut record, &mut problems)
-                .await?
+                .await
             {
-                PassEnd::Done => {}
-                PassEnd::Changed => {
+                Ok(PassEnd::Done) => {}
+                Ok(PassEnd::Changed) => {
                     record.more = true;
                     self.wake.notify_one();
                 }
-                PassEnd::Lost => return Ok(None),
+                Ok(PassEnd::Lost) => {
+                    record.more = true;
+                    lost = true;
+                    problems.push("another process took the pass over".to_owned());
+                }
+                Err(e) => {
+                    record.more = true;
+                    problems.push(e.clone());
+                    failed = Some(e);
+                }
             }
         }
         record.finished_at = self.now();
         record.problems = problems.into_iter().take(MAX_REASONS).map(reason).collect();
+        if lost {
+            // The other process writes what it does; this one adds what it deleted itself.
+            if record.deleted() > 0 {
+                self.add_to_last(&record, seen)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            return Ok(None);
+        }
         self.remember(&record).await.map_err(|e| e.to_string())?;
-        Ok(Some(record))
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(Some(record)),
+        }
     }
 
-    /// The deleting part of a pass, step by step.
+    /// The deleting part of a pass. Whatever it deletes is counted in `record` and written to
+    /// the audit log, however it ends.
     async fn delete(
         &self,
         settings: &dyn Repository<RetentionRecord>,
@@ -939,30 +993,69 @@ impl StoreRetention {
         record: &mut PassRecord,
         problems: &mut Vec<String>,
     ) -> Result<PassEnd, String> {
-        let text = |e: rsh_store::StoreError| e.to_string();
         let jobs = self.jobs(policy);
         let cutoff = |days: u32| {
             self.now()
                 .checked_sub(Duration::from_secs(u64::from(days) * 86_400))
                 .unwrap_or(Timestamp::UNIX_EPOCH)
         };
-        let mut events = DownsampleReport {
-            rebuilt: None,
-            events_expired: 0,
-            internal_events_expired: 0,
-            rollups_pruned: Vec::new(),
+        let mut tally = Tally {
+            events: DownsampleReport {
+                rebuilt: None,
+                events_expired: 0,
+                internal_events_expired: 0,
+                rollups_pruned: Vec::new(),
+            },
+            credentials: CredentialExpiryReport {
+                cutoff: cutoff(policy.credentials_days),
+                events_deleted: 0,
+                records_deleted: 0,
+                more: false,
+            },
+            rows: CredentialWalk::default(),
+            captures: jobs.capture_walk(),
         };
+        let end = self
+            .steps(settings, lease, &jobs, record, problems, &mut tally)
+            .await;
+        // The one way out of a pass that may have deleted.
+        let Tally {
+            events,
+            mut credentials,
+            rows,
+            captures,
+        } = tally;
+        record.records_deleted = rows.deleted;
+        record.captures_deleted = captures.report.deleted;
+        record.more |= rows.more || captures.report.more;
+        credentials.records_deleted = rows.deleted;
+        credentials.more = rows.more;
+        let written = [
+            jobs.record_credential_expiry(&credentials).await,
+            jobs.record_downsample(&events).await,
+            jobs.record_capture_expiry(&captures.report).await,
+        ];
+        for e in written.into_iter().filter_map(Result::err) {
+            problems.push(format!("not written to the audit log: {e}"));
+        }
+        end
+    }
+
+    /// The steps of a pass.
+    async fn steps(
+        &self,
+        settings: &dyn Repository<RetentionRecord>,
+        lease: &Lease,
+        jobs: &Jobs<'_>,
+        record: &mut PassRecord,
+        problems: &mut Vec<String>,
+        tally: &mut Tally,
+    ) -> Result<PassEnd, String> {
         // Roll-ups hold aggregates: no case refers to a row of one, so no step is needed.
         match jobs.rebuild_settled_rollups(self.rebuild_days).await {
-            Ok(range) => events.rebuilt = range,
+            Ok(range) => tally.events.rebuilt = range,
             Err(e) => problems.push(format!("roll-ups not rebuilt: {e}")),
         }
-        let mut credentials = rsh_store::jobs::CredentialExpiryReport {
-            cutoff: cutoff(policy.credentials_days),
-            events_deleted: 0,
-            records_deleted: 0,
-            more: false,
-        };
         for class in EventClass::ALL {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
@@ -992,9 +1085,9 @@ impl StoreRetention {
                     )
                     .await;
                 let count = match class {
-                    EventClass::Credentials => &mut credentials.events_deleted,
-                    EventClass::Everything => &mut events.events_expired,
-                    EventClass::Internal => &mut events.internal_events_expired,
+                    EventClass::Credentials => &mut tally.credentials.events_deleted,
+                    EventClass::Everything => &mut tally.events.events_expired,
+                    EventClass::Internal => &mut tally.events.internal_events_expired,
                 };
                 *count = count.saturating_add(deleted);
                 record.events_deleted = record.events_deleted.saturating_add(deleted);
@@ -1012,8 +1105,7 @@ impl StoreRetention {
         if let Err(e) = jobs.prune_credential_rollup().await {
             problems.push(format!("credential roll-up not pruned: {e}"));
         }
-        let mut rows = CredentialWalk::default();
-        while !rows.done() {
+        while !tally.rows.done() {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
@@ -1021,17 +1113,16 @@ impl StoreRetention {
                 return Ok(PassEnd::Changed);
             };
             lock.renew().await?;
-            if let Err(e) = self.jobs(&policy).expire_credential_rows(&mut rows).await {
+            if let Err(e) = self
+                .jobs(&policy)
+                .expire_credential_rows(&mut tally.rows)
+                .await
+            {
                 problems.push(format!("expired credential rows not deleted: {e}"));
                 break;
             }
         }
-        record.records_deleted = rows.deleted;
-        record.more |= rows.more;
-        credentials.records_deleted = rows.deleted;
-        credentials.more = rows.more;
-        let mut captures = jobs.capture_walk();
-        while !captures.done() {
+        while !tally.captures.done() {
             if !self.keep(lease).await? {
                 return Ok(PassEnd::Lost);
             }
@@ -1045,26 +1136,17 @@ impl StoreRetention {
             };
             let done = self
                 .jobs(&policy)
-                .expire_captures_step(&mut captures, false, Some(&gate))
+                .expire_captures_step(&mut tally.captures, false, Some(&gate))
                 .await;
             if let Err(e) = done {
                 problems.push(format!("expired captures not deleted: {e}"));
                 break;
             }
         }
-        record.captures_deleted = captures.report.deleted;
-        record.more |= captures.report.more;
         match jobs.prune_rollups().await {
-            Ok(pruned) => events.rollups_pruned = pruned,
+            Ok(pruned) => tally.events.rollups_pruned = pruned,
             Err(e) => problems.push(format!("roll-ups not pruned: {e}")),
         }
-        jobs.record_credential_expiry(&credentials)
-            .await
-            .map_err(text)?;
-        jobs.record_downsample(&events).await.map_err(text)?;
-        jobs.record_capture_expiry(&captures.report)
-            .await
-            .map_err(text)?;
         Ok(PassEnd::Done)
     }
 
@@ -1102,7 +1184,15 @@ impl StoreRetention {
             let sent = jobs.send_day_delete(&planned).await;
             // Whatever the client was told, the store may be deleting.
             let waited = self.wait_delete().await;
-            let gone = jobs.gone_of(&planned).await.map_err(|e| e.to_string())?;
+            // Without a count, what the delete was sent for is what may have gone.
+            let gone = jobs.gone_of(&planned).await.unwrap_or_else(|e| {
+                problems.push(format!(
+                    "up to {} of {} went and could not be counted: {e}",
+                    planned.taken,
+                    class.name()
+                ));
+                planned.taken
+            });
             *deleted = deleted.saturating_add(gone);
             drop(lock);
             match waited {
@@ -1189,6 +1279,31 @@ impl StoreRetention {
             tokio::time::sleep(pause).await;
             pause = (pause * 2).min(Duration::from_secs(5));
         }
+    }
+
+    /// Records what a pass that was taken over had deleted: as the last pass, or added to the
+    /// record another one wrote since this one began.
+    async fn add_to_last(&self, ours: &PassRecord, seen: Option<u64>) -> Result<(), StoreError> {
+        for _ in 0..3 {
+            let done = match self.passes.get(LAST).await? {
+                None => self.passes.insert(LAST, ours.clone()).await.map(drop),
+                Some(v) => {
+                    let record = if Some(v.revision) == seen {
+                        ours.clone()
+                    } else {
+                        v.value.with(ours)
+                    };
+                    self.passes.update(LAST, v.revision, record).await.map(drop)
+                }
+            };
+            match done {
+                Err(StoreError::AlreadyExists | StoreError::Conflict { .. }) => {}
+                other => return other,
+            }
+        }
+        Err(StoreError::Unavailable(
+            "what a pass deleted could not be recorded".into(),
+        ))
     }
 
     async fn remember(&self, record: &PassRecord) -> Result<(), StoreError> {
