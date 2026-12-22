@@ -588,8 +588,8 @@ cluster descriptor (fixtures written from memory) in the proof.
   report schedule is checked at every run, against what its author's token last showed on a
   reports route (no directory of people exists; reports module README).
 - The opsec filter reads defanged, escaped (three levels), UTF-16LE, reverse-DNS and numeric
-  spellings; it does not decode base64 (NTLM messages in HTTP headers carry a decoy's names
-  that way), hexadecimal text or other encodings, and it does not join a value split over two
+  spellings, base64 and hexadecimal text (once); it does not read line-broken or URL-alphabet
+  base64, double encodings or compressed bodies, and it does not join a value split over two
   fields. With a protected network wider than `/24`, an address of it written as one number or
   with fewer than four stays (rsh-publish README, "Wide networks").
 - STIX patterns for client fingerprints use the object type `x-rshoney-client-fingerprint`, and

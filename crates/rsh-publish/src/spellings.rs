@@ -7,18 +7,39 @@
 //! replaces those bytes of the original with [`redact`]. A text with nothing to replace
 //! comes back byte for byte.
 //!
+//! What a text carries encoded is read too: base64 (the NTLM messages and Basic credentials of
+//! HTTP headers and mail logins hold names that way) and hexadecimal text. A finding there
+//! replaces the whole encoded run.
+//!
 //! The unusual forms of an address ([`address_spans`]) count only when they are a protected
 //! address: a number is not redacted for looking like one. Some of them ([`Form::Loose`]) are
 //! also how versions, sizes and hashes are written, so a wide protected network does not count
 //! for those.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ops::Range;
 
+use base64::Engine as _;
+use base64::engine::DecodePaddingMode;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+
 /// Most times escaping is undone: what is escaped more deeply than this is not read.
 pub const MAX_DECODE_PASSES: usize = 3;
+
+/// Shortest run read as base64, and as hexadecimal text (in digits).
+const MIN_BASE64: usize = 8;
+const MIN_HEX: usize = 6;
+/// What an NTLM message (`NTLMSSP\0`) starts with in base64, wherever it stands.
+const NTLM_BASE64: &str = "TlRMTVNTUAA";
+/// Base64 as headers and logins write it: with its padding or without.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &base64::alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
 
 /// Longest word looked at as one number.
 const MAX_NUMBER: usize = 128;
@@ -44,11 +65,24 @@ impl Reading {
     /// characters and the ideographic full stops; characters of no width; and the NUL after
     /// each character of UTF-16LE text. An escaped character that is not printable ASCII reads
     /// as a blank: it ends whatever stands before it.
+    ///
+    /// Then, when any of these holds base64 or hexadecimal text, what it decodes to, read the
+    /// same way. Decoded text is not decoded again.
     pub fn all(original: &str) -> Vec<Reading> {
-        let mut out = vec![Reading {
+        let mut out = Reading {
             text: original.to_owned(),
             from: None,
-        }];
+        }
+        .escapes_undone();
+        if let Some(decoded) = encoded(&out) {
+            out.extend(decoded.escapes_undone());
+        }
+        out
+    }
+
+    /// This reading and each further level of undone escaping.
+    fn escapes_undone(self) -> Vec<Reading> {
+        let mut out = vec![self];
         for _ in 0..MAX_DECODE_PASSES {
             let Some(next) = out.last().and_then(Reading::decode) else {
                 break;
@@ -120,6 +154,155 @@ impl Reading {
             from: Some(from),
         })
     }
+}
+
+/// The runs of base64 in `text`, and those an NTLM message starts inside one.
+fn base64_runs(text: &str) -> Vec<Range<usize>> {
+    let alphabet = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/');
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let len = bytes
+            .get(i..)
+            .map_or(0, |rest| rest.iter().take_while(|b| alphabet(b)).count());
+        if len == 0 {
+            i = i.saturating_add(1);
+            continue;
+        }
+        let end = i.saturating_add(len);
+        // Its padding is replaced with it.
+        let padded = end.saturating_add(bytes.get(end..).map_or(0, |rest| {
+            rest.iter().take(2).take_while(|b| **b == b'=').count()
+        }));
+        if len >= MIN_BASE64 {
+            out.push(i..padded);
+        }
+        // `/` is of the alphabet: a message after one in a path would be read out of step.
+        if let Some(run) = text.get(i..end) {
+            out.extend(
+                run.match_indices(NTLM_BASE64)
+                    .filter(|(at, _)| *at > 0)
+                    .map(|(at, _)| i.saturating_add(at)..padded),
+            );
+        }
+        i = end;
+    }
+    out
+}
+
+/// The runs of hexadecimal text in `text`: digits together, or bytes a blank or a colon apart.
+fn hex_runs(text: &str) -> Vec<(Range<usize>, Vec<u8>)> {
+    let bytes = text.as_bytes();
+    let digit = |i: usize| bytes.get(i).and_then(|b| char::from(*b).to_digit(16));
+    let pair = |i: usize| {
+        let high = digit(i)?;
+        let low = digit(i.checked_add(1)?)?;
+        u8::try_from(high.checked_mul(16)?.checked_add(low)?).ok()
+    };
+    let mut out = Vec::new();
+    // Digits together, read from the first and from the second: a letter before may be one.
+    for first in [0usize, 1] {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if digit(i).is_none() {
+                i = i.saturating_add(1);
+                continue;
+            }
+            let start = i.saturating_add(first);
+            let mut at = start;
+            let mut decoded = Vec::new();
+            while let Some(b) = pair(at) {
+                decoded.push(b);
+                at = at.saturating_add(2);
+            }
+            if decoded.len().saturating_mul(2) >= MIN_HEX {
+                out.push((start..at, decoded));
+            }
+            while digit(i).is_some() {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    // `65 64 67 65`, `65:64:67:65`.
+    for separator in *b" :" {
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let mut at = i;
+            let mut decoded = Vec::new();
+            while let Some(b) = pair(at) {
+                decoded.push(b);
+                at = at.saturating_add(2);
+                if bytes.get(at) != Some(&separator) || pair(at.saturating_add(1)).is_none() {
+                    break;
+                }
+                at = at.saturating_add(1);
+            }
+            if decoded.len() >= MIN_HEX / 2 {
+                out.push((i..at, decoded));
+                i = at;
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    out
+}
+
+/// Decoded bytes as text, one byte for one: what cannot be read is a blank. NULs stay, for
+/// UTF-16LE.
+fn readable(decoded: &[u8]) -> Vec<u8> {
+    let utf8 = std::str::from_utf8(decoded).is_ok();
+    decoded
+        .iter()
+        .map(|&b| match b {
+            0 | 0x20..=0x7e => b,
+            0x80.. if utf8 => b,
+            _ => b' ',
+        })
+        .collect()
+}
+
+/// What the readings hold encoded, decoded and one run a line; `None` when nothing is.
+fn encoded(readings: &[Reading]) -> Option<Reading> {
+    let mut text = Vec::new();
+    let mut from: Vec<(usize, usize)> = Vec::new();
+    let mut seen = HashSet::new();
+    for reading in readings {
+        let base64 = base64_runs(&reading.text).into_iter().filter_map(|range| {
+            let run = reading.text.get(range.clone())?.trim_end_matches('=');
+            // One character over a whole number of bytes says nothing.
+            let whole = run.len().checked_sub(usize::from(run.len() % 4 == 1))?;
+            let decoded = BASE64.decode(run.get(..whole)?).ok()?;
+            Some((range, decoded))
+        });
+        for (range, decoded) in base64.chain(hex_runs(&reading.text)) {
+            let Some(origin) = reading.origin(range) else {
+                continue;
+            };
+            let decoded = readable(&decoded);
+            // Nothing to find in what is all blanks, and each place is decoded once.
+            if decoded.iter().all(|b| matches!(b, b' ' | 0))
+                || !seen.insert((origin.start, origin.end, decoded.clone()))
+            {
+                continue;
+            }
+            from.extend(std::iter::repeat_n(
+                (origin.start, origin.end),
+                decoded.len(),
+            ));
+            text.extend(decoded);
+            text.push(b'\n');
+            from.push((origin.end, origin.end));
+        }
+    }
+    if text.is_empty() {
+        return None;
+    }
+    String::from_utf8(text).ok().map(|text| Reading {
+        text,
+        from: Some(from),
+    })
 }
 
 const DOT: &[u8] = b".";

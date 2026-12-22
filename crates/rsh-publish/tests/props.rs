@@ -733,3 +733,38 @@ proptest! {
         prop_assert!(!out.contains("zq9-decoy"), "{}", out);
     }
 }
+
+proptest! {
+    /// Anything that looks encoded is read without trouble, and a protected name survives
+    /// neither base64 nor hexadecimal, whatever stands around it.
+    #[test]
+    fn a_name_does_not_leave_encoded(
+        before in "[ -~]{0,40}",
+        after in "[ -~]{0,40}",
+        noise in "[0-9a-fA-F:= +/]{0,80}",
+        wide in any::<bool>(),
+        as_hex in any::<bool>(),
+    ) {
+        use base64::Engine as _;
+        let filter = OpsecPolicy {
+            sensitive_strings: vec!["edge-fw-01".into()],
+            ..OpsecPolicy::none()
+        }
+        .compile();
+        let _ = filter.scrub(&noise);
+        let name: Vec<u8> = if wide {
+            "edge-fw-01".encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            b"edge-fw-01".to_vec()
+        };
+        let encoded = if as_hex {
+            name.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(&name)
+        };
+        let out = filter.scrub(&format!("{before} {encoded} {after}"));
+        prop_assert!(!out.contains(&encoded), "{out}");
+        let crowded = filter.scrub(&format!("{} {} {}", noise, encoded, noise));
+        prop_assert!(!crowded.contains(&encoded), "{}", crowded);
+    }
+}
