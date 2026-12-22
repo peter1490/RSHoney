@@ -482,6 +482,7 @@ mod tests {
                 "createApiKey",
                 "createFeedKey",
                 "createHoneytoken",
+                "createLabWorker",
                 "createWebhook",
                 "issueFarmNodeCredential",
                 "issueSensorCredential",

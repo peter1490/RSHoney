@@ -126,6 +126,7 @@ fn state(env: &TestEnv) -> DesiredState {
         }],
         twins_disabled: false,
         internal_ranges: vec![],
+        audience: None,
     }
 }
 
@@ -502,4 +503,17 @@ fn tampering_and_wrong_keys_are_rejected() {
         doc.verify::<DesiredState>(DESIRED_STATE_KIND, &trusted, 10),
         Err(SigningError::TooLarge { .. })
     ));
+}
+
+#[test]
+fn a_document_says_which_node_it_is_for_only_when_it_is_for_one() {
+    let mut s = state(&TestEnv::new(1_767_225_600, 1));
+    let json = serde_json::to_string(&s).unwrap();
+    // A sensor's document, and one of an older control plane, read as before.
+    assert!(!json.contains("audience"), "{json}");
+    assert_eq!(serde_json::from_str::<DesiredState>(&json).unwrap(), s);
+    s.audience = Some("farm-1".into());
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains("\"audience\":\"farm-1\""), "{json}");
+    assert_eq!(serde_json::from_str::<DesiredState>(&json).unwrap(), s);
 }

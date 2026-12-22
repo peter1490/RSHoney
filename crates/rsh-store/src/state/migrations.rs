@@ -62,6 +62,11 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "new_rows_by_time",
         sql: include_str!("sql/0005_new_rows_by_time.sql"),
     },
+    Migration {
+        version: 6,
+        name: "alert_session_totals",
+        sql: include_str!("sql/0006_alert_session_totals.sql"),
+    },
 ];
 
 /// The schema version this build expects: the last migration, with a checksum over all of
@@ -217,6 +222,31 @@ mod tests {
             let index = format!("ON {table} (created_at, id);");
             assert!(sql.contains(&index), "{table}");
         }
+    }
+
+    #[test]
+    fn migration_six_matches_the_later_columns() {
+        use super::super::{model, pipeline};
+        let sql = MIGRATIONS[5].sql;
+        let tables = model::tables()
+            .into_iter()
+            .chain(pipeline::tables())
+            .chain(pipeline::intake_tables());
+        let generated: std::collections::BTreeSet<String> = tables
+            .flat_map(|t| {
+                t.later_columns_ddl()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let written: std::collections::BTreeSet<String> = sql
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with("--"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(written, generated);
+        assert!(!written.is_empty());
     }
 
     /// Drafts the pipeline-table DDL: `cargo test --lib draft_pipeline_ddl -- --ignored

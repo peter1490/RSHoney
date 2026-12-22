@@ -16,8 +16,9 @@ never accepts pushed configuration: it pulls a signed document and verifies it.
 | Module | Role |
 |---|---|
 | `config` | `NodeConfig`: one YAML file plus `RSH_*` overrides; `validate()` |
-| `desired` | `DesiredStateManager`: file or control-plane URL (reqwest + rustls/ring, `Authorization: Bearer` node token), Ed25519 verification against pinned keys, rollback protection, last good state on disk |
-| `catalog` | Local documents by name: personas, profile bundles (manifest hash, optional digest pin, signature slot), TLS personas, certificates (generated once, cached under the state dir), HTTP/2 and NTLM personas, service descriptors; `ReadScope` records the documents a build read |
+| `desired` | `DesiredStateManager`: file or control-plane URL (reqwest + rustls/ring, `Authorization: Bearer` node token), Ed25519 verification against pinned keys, rollback protection, last good state on disk. The only module that speaks HTTP to the control plane |
+| `catalog` | Documents by name: personas, profile bundles (manifest hash, optional digest pin, signature slot), TLS personas, certificates (generated once, cached under the state dir), HTTP/2 and NTLM personas, service descriptors; personas and releases the control plane delivers come before the local files; `ReadScope` records the documents a build read |
+| `catalog::delivery` | `Delivery`: fetches the signed node catalogue and what this node's decoys refer to, verifies and stores it, reports what runs (below) |
 | `decoy` | `BuiltDecoy`: one immutable decoy version (routes, session token, kill state, documents read); `input_fingerprint` |
 | `reconcile` | `Reconciler`: per-decoy build, atomic routing-table swap, rollback to the previous version on failure, report; `stale()` lists decoys whose inputs changed on disk |
 | `frontend` | `Frontend` trait (streams; datagrams on a channel of their own; decoy resolved from the local address); `socket` (kernel sockets, `bind_map`, ephemeral ports for tests), `channel` (in-memory), `data` (data listeners), `tunnel` (below) |
@@ -101,6 +102,14 @@ JSON `CheckReport` and exits 0 only when usable. JSON logs on stderr (`RUST_LOG`
 SIGINT drains; SIGUSR1 engages the node kill switch; SIGHUP rebuilds the decoys whose
 catalogue documents changed.
 
+A decoy version that fails to build is not built again while what it failed with stays as it
+was: its desired-state entry, its persona, its releases and the catalogue documents the build
+read or looked for. A new desired-state generation or SIGHUP builds it again. The running
+version, if any, keeps serving.
+
+`--check` also fetches and verifies what the control plane delivers, as the node would, and
+writes and removes nothing.
+
 `--check` also reads what the start reads and fails where the start would: an empty, malformed or
 missing recorder or honeytoken key, a corrupt manifest chain checkpoint, a state, spool or
 recording directory that is a file or that the user running the check cannot write in, spool and
@@ -132,12 +141,16 @@ Names are `rsh_farm_` plus the name below; no labels.
 ## Configuration reference
 
 Top-level sections (all `deny_unknown_fields`): `node` (name, state_dir, assignment
-`all`/`labelled` on label `rsh.farm-node`), `desired_state` (file | url + ca_file +
+`all`/`labelled` on label `rsh.farm-node`; a decoy labelled for another node is never served
+or fetched here, whatever the assignment), `desired_state` (file | url + ca_file +
 token_file, poll_interval_ms, timeout_ms, max_document_bytes, trusted_keys `key_id → hex`),
 `catalog`
 (personas, bundles `name@version → path | {path, sha256}`, bundle_keys,
 require_bundle_signature, tls_personas, certificates, h2_personas, h2_by_profile,
-ntlm_personas, ntlm_by_profile, descriptors, plus `*_dir` variants), `frontend` (kind
+ntlm_personas, ntlm_by_profile, descriptors, plus `*_dir` variants, `delivery` {enabled true,
+max_file_bytes 16 MiB, max_release_bytes 64 MiB, max_files 2000, max_world_bytes 64 MiB,
+max_store_bytes 512 MiB}),
+`frontend` (kind
 `socket`/`tunnel`, bind_map, ephemeral_ports, accept_queue, datagram_queue 1024,
 max_datagram_bytes, `data_listeners` (see `SERVICES.md`), `tunnel` (below)),
 `limits` (max_sessions, max_sessions_per_source 64, max_sessions_per_decoy 512,
@@ -218,6 +231,25 @@ control plane refused this node's token (HTTP 401)`; `--check` reports it, or a 
 malformed file, as an error even when a last good copy exists; the running node keeps its
 current state and counts it (`desired_state_refused`). A pull that delivers nothing is counted
 as `desired_state_unreachable` instead.
+
+**Documents for this node.** The control plane names the farm node inside what it signs
+(`audience`), and `node.name` must be that name. A desired state or a node catalogue that
+names another node is refused. One that names no node is taken until the node has verified one
+that names it, and refused from then on, also after a restart. This holds for a
+`desired_state.file` used beside the URL too. A removed node is told to go `down`: it drains,
+and its kill switches still reach it until it has said so.
+
+**What a node says it applies.** Only what a restart would still know. The applied desired
+state is written to `state_dir` (synced, then renamed); while that fails the node reports the
+generation that is on disk, names the failure (`not_stored`) in its report and in `/readyz`,
+and writes again at every poll. The kill list likewise: its generation is that of the list on
+disk, and its status `unsaved` instead of `applied`. A node without `state_dir` keeps nothing:
+it reports what it applied and serves nothing after a restart until it is given a document.
+
+**A node that refuses is seen refusing.** A refused desired state goes in the next report with
+a code (`wrong_node`, `unnamed`, `bad_signature`, `unreadable`, `outdated`, `too_large`), and
+fleet health says what to do. A node with a control plane and no catalogue delivery reports
+too (`local_content`). A refused kill list is the status `refused` of its next pull.
 
 **Tunnel frontend (`frontend.kind: tunnel`).** Thin sensors (rsh-edge) capture the packets
 sent to decoy addresses on their segment and forward them through WireGuard to the node,
@@ -305,6 +337,47 @@ engine in this build can be served by the relay alone (route `twin-relay`). Refu
 (no qualification, pool exhausted, decoy cap, gate closed, a twin kind with a default route
 for a decoy whose egress is `deny_all`, unknown service) go to the engine or are closed.
 See `SERVICES.md`.
+
+## Delivered personas and releases
+
+With `desired_state.url`, `node.state_dir` and `catalog.delivery.enabled` (the default), the
+node also pulls the signed node catalogue from the routes beside the desired state
+(`…/catalogue`, `…/objects/{sha256}`, `…/report`), at each poll. The wire format and the
+refusal rules are in `rsh-core`'s README ("Node catalogue"). The node takes only what the
+decoys it serves refer to: their personas, profile releases and the generated worlds those
+personas take content from (`Catalog::world`).
+
+Which wins:
+
+- A persona or release the catalogue names is the delivered one. A local file of the same
+  name is not used, even when the delivered one cannot be taken: the decoy is not started and
+  the node says why.
+- A name the catalogue does not list is read from the local files (`catalog.personas`,
+  `catalog.bundles`).
+- The node's own policy applies to delivered releases too: `bundle_keys`,
+  `require_bundle_signature` (default true: an unsigned upload is refused), `require_gate_pass`,
+  and a digest pinned in `catalog.bundles`.
+- Handler modules (`handlers/*.wasm`) run only from releases whose signature verified under
+  `bundle_keys`. A decoy with any other release, delivered or local, is served without the
+  WebAssembly host (possible only with `require_bundle_signature` off).
+- TLS, HTTP/2 and NTLM personas, certificates and service descriptors stay local files.
+- A release the catalogue no longer names (a withdrawn one) keeps running until the node
+  restarts or the decoy changes. The control plane's health view says so.
+
+Content is stored by hash under `state_dir/delivery`, readable by the node only, written to a
+temporary file and renamed. Each object of a release is stored once its hash matches, so that
+a release of more objects than the control plane answers in one round is completed over the
+next ones; those of a release refused for good are removed. A release is used only once it is
+whole and passes the node's policy, and one that could not fit in `max_store_bytes` is not
+fetched. A version refused for what it is (signature, format, the node's policy and limits) is
+not fetched again until the catalogue names another one, or the node restarts. A new version that cannot be taken (unreachable, missing, wrong hash, unsigned or wrongly signed,
+over a limit, a full disk, an older or forged catalogue) changes nothing: the version held
+keeps being served, across restarts too, where it is verified again. A changed persona or
+release rebuilds the decoys that use it and no other.
+
+The node tells the control plane which release each decoy runs and where it came from, what
+it could not get (closed codes) and which decoys are not built as published. It sends this
+when it changes, and every 10 minutes.
 
 ## Persona and descriptor inputs (rule R1)
 
@@ -449,7 +522,7 @@ starts from the current time in microseconds. Two nodes must not share a produce
   synced) and applied at start before anything is served. A stored file that is there and
   cannot be used (empty, damaged, signed with a key that is no longer trusted) stops
   everything until a current list is accepted. A list that cannot be stored is applied,
-  stored again at every poll and reported until it is. After a restore of the control plane
+  stored again at every poll and reported as `unsaved` until it is. After a restore of the control plane
   from a backup the older list only adds switches, until the control plane publishes past the
   node's generation (`deploy/runbooks/kill-switches.md`).
 - The local files fail closed: a file or directory that cannot be read keeps the last known
@@ -508,7 +581,10 @@ events, manifests verify, state across requests and sessions, honey login, degra
 vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
 and recorder failures), `bus` (outage, spool, recovery without loss or duplicates),
 `reconcile` (add/change/remove, rollback, signature refusal, last good state across restart,
-desired-state drain), `kill_switches` (every scope of the signed list and its release;
+desired-state drain), `core_delivery` (delivered content served and reported, restart without
+a control plane, only the affected decoys rebuilt, every refusal of a newer release or
+catalogue, no local fallback, a damaged store, a full disk, rate-limit answers),
+`kill_switches` (every scope of the signed list and its release;
 unreachable, wrongly signed and unreadable lists; sessions of replaced decoy versions; a kill
 during a rebuild, while a connection waits for a session slot and during twin acquisition; the
 desired state's twin switch; unapproved egress; the time to effect on a manual clock;
@@ -571,6 +647,10 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
+- Delivery: a delivered world is checked and held (`Catalog::world(id)`), but no service takes
+  content from it yet. A world generated again is published at a node's next pull. A node without `node.state_dir` does not
+  pull the node catalogue. The HTTPS routes are exercised end to end by
+  `rsh-api`'s tests, not against a deployed control plane.
 - Kill switches: the list names sensors and groups, not addresses; a node resolves them with
   the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
   sensors), so a sensor or group it has never heard of stops nothing until it does. A switch

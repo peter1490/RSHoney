@@ -165,10 +165,9 @@ impl TaxiiMount {
         for root in &config.api_roots {
             let ok = !root.name.is_empty()
                 && root.name.len() <= 64
-                && root
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+                && root.name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
             if !ok {
                 return fail(format!(
                     "taxii.server: API root name {:?} must be 1-64 characters of [a-z0-9_-]",
@@ -468,7 +467,11 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 
 /// `(root, collection)` of a write path (`/{root}/collections/{id}/objects/`).
 fn write_target(path: &str) -> Option<(&str, Uuid)> {
-    let segs: Vec<&str> = path.strip_prefix('/')?.strip_suffix('/')?.split('/').collect();
+    let segs: Vec<&str> = path
+        .strip_prefix('/')?
+        .strip_suffix('/')?
+        .split('/')
+        .collect();
     match segs.as_slice() {
         [root, "collections", id, "objects"] => Some((root, Uuid::parse_str(id).ok()?)),
         _ => None,
@@ -697,7 +700,10 @@ async fn keep(ctx: &Ctx, recorded: Recording, max_statuses: usize) -> Result<(),
             .filter(|(k, _)| k.starts_with(&prefix))
             .collect();
         held.sort_by_key(|(_, v)| v.value.status.request_timestamp);
-        let excess = held.len().saturating_add(1).saturating_sub(max_statuses.max(1));
+        let excess = held
+            .len()
+            .saturating_add(1)
+            .saturating_sub(max_statuses.max(1));
         for (k, v) in held.into_iter().take(excess) {
             match statuses.delete(&k, v.revision).await {
                 Ok(()) | Err(StoreError::NotFound) => {}
@@ -781,7 +787,10 @@ async fn serve_taxii(
     match (feed, target) {
         (Some(feed), Some((root, _))) => {
             // Only a caller who may read it has the feed rendered for it.
-            if auth.held.contains(&mount.read_permission(root, &feed.id.uuid())) {
+            if auth
+                .held
+                .contains(&mount.read_permission(root, &feed.id.uuid()))
+            {
                 fill_from_feed(ctx, &mut recording.store, root, feed, &config.title).await?;
             }
         }
@@ -828,6 +837,11 @@ async fn serve_get(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap) -> Re
     serve(ctx, method, uri, headers, Bytes::new()).await
 }
 
-async fn serve_post(ctx: Ctx, uri: Uri, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+async fn serve_post(
+    ctx: Ctx,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     Ok(serve(ctx, Method::POST, uri, headers, body).await)
 }

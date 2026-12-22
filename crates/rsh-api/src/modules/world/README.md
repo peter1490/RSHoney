@@ -37,6 +37,10 @@ content and `unknown_world` for a persona claiming an unregistered world, refuse
 `applyCampaignTemplate` (`activate`) and `publishDesiredState`. Builder findings do not lock
 the definition, so it stays fixable.
 
+Generated content that farm nodes use is kept in the profiles bucket, with its size in the
+record, and published at a node's next pull. A frozen world with an error-level finding is
+never listed in a node catalogue.
+
 ## Ports (in-memory default → crate that should implement it)
 
 | Port | Default | Production |

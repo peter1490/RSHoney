@@ -71,6 +71,9 @@ pub struct ApiConfig {
     pub api_key_max_lifetime: Duration,
     /// Longest named-grant lifetime.
     pub grant_max_lifetime: Duration,
+    /// How old the record of what a person holds may be for a scheduled report to keep the
+    /// internals they asked for.
+    pub report_standing_max_age: Duration,
     /// Default lifetime of an approval request.
     pub approval_ttl: Duration,
     /// Longest lifetime of an approval request.
@@ -108,6 +111,7 @@ impl Default for ApiConfig {
             stream: StreamLimits::default(),
             api_key_max_lifetime: Duration::from_secs(365 * DAY),
             grant_max_lifetime: Duration::from_secs(30 * DAY),
+            report_standing_max_age: Duration::from_secs(30 * DAY),
             approval_ttl: Duration::from_secs(DAY),
             approval_max_ttl: Duration::from_secs(7 * DAY),
             node_credential_max_lifetime: Duration::from_secs(400 * DAY),

@@ -147,8 +147,22 @@ fn md_escape(s: &str) -> String {
         if www
             || matches!(
                 c,
-                '\\' | '`' | '*' | '_' | '~' | '<' | '>' | '&' | '(' | ')' | '|' | '!' | ':' | '@'
-                    | '#' | '{' | '}'
+                '\\' | '`'
+                    | '*'
+                    | '_'
+                    | '~'
+                    | '<'
+                    | '>'
+                    | '&'
+                    | '('
+                    | ')'
+                    | '|'
+                    | '!'
+                    | ':'
+                    | '@'
+                    | '#'
+                    | '{'
+                    | '}'
             )
         {
             out.push('\\');
@@ -235,7 +249,11 @@ fn markdown(title: &str, header: &[(String, String)], c: &ReportContent) -> Stri
     for sec in &c.sections {
         s.push_str(&format!("\n## {}\n\n", md_escape(&sec.title)));
         for f in &sec.facts {
-            s.push_str(&format!("- **{}:** {}\n", md_escape(&f.label), md_escape(&f.value)));
+            s.push_str(&format!(
+                "- **{}:** {}\n",
+                md_escape(&f.label),
+                md_escape(&f.value)
+            ));
         }
         if !sec.facts.is_empty() {
             s.push('\n');
@@ -285,7 +303,9 @@ fn html(title: &str, header: &[(String, String)], c: &ReportContent) -> String {
         ));
     }
     if c.truncated {
-        s.push_str("<p class=\"note\">Some counts are lower bounds: a scan stopped at its cap.</p>");
+        s.push_str(
+            "<p class=\"note\">Some counts are lower bounds: a scan stopped at its cap.</p>",
+        );
     }
     for sec in &c.sections {
         s.push_str(&format!("<h2>{}</h2>", e(&sec.title)));
@@ -300,7 +320,10 @@ fn html(title: &str, header: &[(String, String)], c: &ReportContent) -> String {
             s.push_str(&format!("<p class=\"note\">{}</p>", e(n)));
         }
         for t in &sec.tables {
-            s.push_str(&format!("<table><caption>{}</caption><thead><tr>", e(&t.caption)));
+            s.push_str(&format!(
+                "<table><caption>{}</caption><thead><tr>",
+                e(&t.caption)
+            ));
             for col in &t.columns {
                 s.push_str(&format!("<th>{}</th>", e(col)));
             }
@@ -314,7 +337,10 @@ fn html(title: &str, header: &[(String, String)], c: &ReportContent) -> String {
             }
             s.push_str("</tbody></table>");
             if t.omitted > 0 {
-                s.push_str(&format!("<p class=\"note\">{} more rows not shown.</p>", t.omitted));
+                s.push_str(&format!(
+                    "<p class=\"note\">{} more rows not shown.</p>",
+                    t.omitted
+                ));
             }
         }
     }
@@ -550,17 +576,25 @@ pub const MAX_OUTPUT_BYTES: usize = 64 << 20;
 pub struct StoredReportRenderer {
     objects: std::sync::Arc<dyn rsh_core::ports::ObjectStore>,
     jobs: std::sync::Arc<dyn crate::store::Repository<JobStatus>>,
+    restricted: std::sync::Arc<dyn crate::store::Repository<super::access::RestrictedObject>>,
     env: std::sync::Arc<dyn rsh_base::Env>,
 }
 
 impl StoredReportRenderer {
-    /// A renderer writing to `objects`, keeping job states in `jobs`.
+    /// A renderer writing to `objects`, keeping job states in `jobs`, and recording in
+    /// `restricted` the files that keep internals.
     pub fn new(
         objects: std::sync::Arc<dyn rsh_core::ports::ObjectStore>,
         jobs: std::sync::Arc<dyn crate::store::Repository<JobStatus>>,
+        restricted: std::sync::Arc<dyn crate::store::Repository<super::access::RestrictedObject>>,
         env: std::sync::Arc<dyn rsh_base::Env>,
     ) -> Self {
-        Self { objects, jobs, env }
+        Self {
+            objects,
+            jobs,
+            restricted,
+            env,
+        }
     }
 
     async fn finish(
@@ -613,6 +647,9 @@ impl ReportRenderer for StoredReportRenderer {
             }
             let objects = self.objects.clone();
             let jobs = self.jobs.clone();
+            let restricted = self.restricted.clone();
+            // A job without the filter's inventory keeps internals.
+            let internals = spec.opsec.is_none().then_some(spec.report_id);
             let env = self.env.clone();
             let key = job_ref.clone();
             tokio::spawn(async move {
@@ -622,7 +659,9 @@ impl ReportRenderer for StoredReportRenderer {
                     .unwrap_or_else(|_| Err("the renderer stopped".to_owned()))
                     .and_then(|(media, bytes)| {
                         if bytes.len() > MAX_OUTPUT_BYTES {
-                            Err(format!("the report is larger than {MAX_OUTPUT_BYTES} bytes"))
+                            Err(format!(
+                                "the report is larger than {MAX_OUTPUT_BYTES} bytes"
+                            ))
                         } else {
                             Ok((media, bytes))
                         }
@@ -644,6 +683,22 @@ impl ReportRenderer for StoredReportRenderer {
                             })
                     }
                     Err(e) => Err(e),
+                };
+                let outcome = match (outcome, internals) {
+                    (Ok(out), Some(report_id)) => {
+                        // Who may download it is recorded before anybody can learn its address.
+                        match restricted
+                            .insert(&out.sha256, super::access::RestrictedObject { report_id })
+                            .await
+                        {
+                            Ok(_) | Err(crate::store::StoreError::AlreadyExists) => Ok(out),
+                            Err(e) => {
+                                tracing::error!(error = %e, job = %key, "report output not restricted");
+                                Err("the report could not be stored".to_owned())
+                            }
+                        }
+                    }
+                    (outcome, _) => outcome,
                 };
                 let now = Timestamp::now(env.as_ref());
                 Self::finish(jobs.as_ref(), &key, |s| {

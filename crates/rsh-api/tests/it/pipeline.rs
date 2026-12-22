@@ -1102,10 +1102,13 @@ async fn run(r: Run<'_>, seed: u64) {
         .post(
             "/api/v1/honeytokens",
             &h.token("dee", &["deception"]),
-            json!({"name": "api e2e bait", "kind": "api_key", "descriptor": "test-api-key"}),
+            json!({"name": "api e2e bait", "kind": "api_key", "descriptor": "test-api-key",
+                   "placements": [{"location": "/srv/app/.env"}]}),
         )
         .await;
     assert_eq!(created.status, StatusCode::CREATED, "{}", created.text());
+    let planted_as = created.json["placements"][0]["id"].clone();
+    assert!(planted_as.is_string(), "{}", created.json);
     let token = ApiToken {
         minter,
         id: created.json["id"].as_str().unwrap().parse().unwrap(),
@@ -1767,6 +1770,9 @@ async fn run(r: Run<'_>, seed: u64) {
     assert_eq!(trip["decoy_id"], sc.d_ssh.as_str(), "{trip}");
     assert_eq!(trip["source_ip"], SRC_BRUTE, "{trip}");
     assert_eq!(trip["trip_source"], "credential", "{trip}");
+    // The trip writer read the token's placement, so the trip names it (and with it the
+    // decoy and the file the value was planted in).
+    assert_eq!(trip["placement_id"], planted_as, "{trip}");
     let token = get_ok(
         &h,
         &seen,

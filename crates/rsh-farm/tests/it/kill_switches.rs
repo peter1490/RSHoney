@@ -530,7 +530,17 @@ async fn a_kill_that_could_not_be_stored_is_written_later_and_survives_a_restart
         return;
     }
     let decoy = farm.fleet.decoy.to_string();
-    apply_list(&farm, &feed, vec![entry(KillScope::Decoy, Some(&decoy))]).await;
+    let stored = farm.node().kill_report().expect("a report").generation;
+    let killed = feed.publish(&farm.fleet, vec![entry(KillScope::Decoy, Some(&decoy))]);
+    farm.node().poll_kills_now().await;
+    // It applies and is not confirmed: a restart would not know it.
+    assert_eq!(
+        farm.node().kill_report(),
+        Some(KillReport {
+            generation: stored,
+            status: KillStatus::Unsaved,
+        })
+    );
     assert!(no_answer(farm.http_addr()).await, "the kill itself applies");
     for _ in 0..3 {
         farm.node().poll_kills_now().await;
@@ -545,6 +555,13 @@ async fn a_kill_that_could_not_be_stored_is_written_later_and_survives_a_restart
     set_mode(&state, 0o700);
     farm.node().poll_kills_now().await;
     assert_eq!(farm.node().readiness(), Ok(()));
+    assert_eq!(
+        farm.node().kill_report(),
+        Some(KillReport {
+            generation: killed,
+            status: KillStatus::Applied,
+        })
+    );
     farm.stop().await;
     feed.down.store(true, Ordering::SeqCst);
     let node = again(&farm, feed, |_| {}).await;

@@ -84,6 +84,9 @@ enum Cmd {
     Drift(DriftArgs),
     /// Print the corpus coverage report of a compiled bundle.
     Coverage(CoverageArgs),
+    /// Take the control plane's lab jobs (replays, scores, drift checks) and do them here.
+    /// Outbound only; the lab worker token is read from RSH_LAB_TOKEN or --token-file.
+    Serve(ServeArgs),
     /// Corpus commands.
     Corpus {
         #[command(subcommand)]
@@ -452,6 +455,45 @@ struct ImportMissesArgs {
     /// Write the probes and the report; send nothing.
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Args)]
+struct ServeArgs {
+    /// Control plane (`https://…`, or `http://` to this machine).
+    #[arg(long)]
+    server: String,
+    /// File holding the lab worker token (`rshl_…`); without it, RSH_LAB_TOKEN.
+    #[arg(long)]
+    token_file: Option<PathBuf>,
+    /// The RSHoney checkout whose references and profiles the jobs are about.
+    #[arg(long, default_value = ".")]
+    root: PathBuf,
+    /// Only these jobs (miss-replay, session-replay, score, drift).
+    #[arg(long = "kind")]
+    kinds: Vec<rsh_lab::runner::wire::JobKind>,
+    /// What a job's `patched` or `unpatched` means: `patched=<reference>`, or
+    /// `<profile>:patched=<reference>` for one profile.
+    #[arg(long = "label")]
+    labels: Vec<String>,
+    /// Lease asked for (s), renewed while a job runs.
+    #[arg(long, default_value_t = 600)]
+    lease_seconds: u64,
+    /// Wait between two claims when there is nothing to do (s).
+    #[arg(long, default_value_t = 10)]
+    poll_seconds: u64,
+    /// Longest one job runs (s).
+    #[arg(long, default_value_t = 3600)]
+    job_timeout_seconds: u64,
+    /// Repetitions of each replayed request.
+    #[arg(long, default_value_t = 3)]
+    reps: u32,
+    /// Repetitions of each probe of a score or drift check (default: as the bundle's captures
+    /// were taken; 2 at least).
+    #[arg(long)]
+    measure_reps: Option<u32>,
+    /// Do at most one job and exit (3 if it failed).
+    #[arg(long)]
+    once: bool,
 }
 
 #[derive(Args)]
@@ -910,6 +952,83 @@ async fn import_misses(a: ImportMissesArgs) -> Result<u8> {
     Ok(0)
 }
 
+async fn serve(a: ServeArgs) -> Result<u8> {
+    use rsh_lab::runner::client::Token;
+    use rsh_lab::runner::{Options, Worker};
+    // Never a command-line value: every process of this machine could read it.
+    let token = match &a.token_file {
+        Some(path) => {
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?
+        }
+        None => std::env::var("RSH_LAB_TOKEN")
+            .context("give the lab worker token in RSH_LAB_TOKEN or --token-file")?,
+    };
+    let mut options = Options::new(a.server, Token::new(&token)?, a.root);
+    options.kinds = a.kinds;
+    for label in &a.labels {
+        let (name, reference) = label
+            .split_once('=')
+            .filter(|(n, r)| !n.is_empty() && !r.is_empty())
+            .with_context(|| format!("--label {label:?}: expected <name>=<reference>"))?;
+        // A reference named by a job is used as it is: only these two words are mapped.
+        let word = name.rsplit_once(':').map_or(name, |(_, word)| word);
+        anyhow::ensure!(
+            matches!(word, "patched" | "unpatched"),
+            "--label {label:?}: the name is `patched` or `unpatched`, or `<profile>:` then one"
+        );
+        options.labels.insert(name.to_owned(), reference.to_owned());
+    }
+    options.lease_seconds = a.lease_seconds;
+    options.poll = std::time::Duration::from_secs(a.poll_seconds);
+    options.job_timeout = std::time::Duration::from_secs(a.job_timeout_seconds);
+    options.reps = a.reps;
+    options.measure_reps = a.measure_reps;
+    let worker = Worker::new(options, Arc::new(SystemEnv::new()))?;
+    if a.once {
+        return Ok(match worker.run_once().await? {
+            None => {
+                println!("no job");
+                0
+            }
+            Some(done) => {
+                println!("{} {}: {}", done.kind.as_str(), done.job, done.state);
+                match done.failure {
+                    None => 0,
+                    Some(why) => {
+                        eprintln!("rsh-lab: {why}");
+                        FAILED
+                    }
+                }
+            }
+        });
+    }
+    let (stop, stopping) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        let terminated = async {
+            #[cfg(unix)]
+            if let Ok(mut term) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                term.recv().await;
+                return;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            r = tokio::signal::ctrl_c() => {
+                if r.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            () = terminated => {}
+        }
+        // The job being done is given back, and what it started is removed.
+        let _ = stop.send(true);
+    });
+    worker.serve(stopping).await?;
+    Ok(0)
+}
+
 async fn tls_profile(a: TlsArgs) -> Result<u8> {
     use rsh_lab::tlsref::{ObserveOptions, compile, observe};
     let mut opts = ObserveOptions::new(a.sni);
@@ -1238,6 +1357,7 @@ async fn main_inner(cli: Cli) -> Result<u8> {
         Cmd::Verdict(a) => bundle_verdict(&a.bundle, &a.require, true),
         Cmd::Tls(a) => tls_profile(a).await,
         Cmd::ImportMisses(a) => import_misses(a).await,
+        Cmd::Serve(a) => serve(a).await,
         Cmd::TlsCompare(a) => {
             use rsh_lab::tlsref::{OBSERVATION_SCHEMA, ObserveOptions, TlsObservation};
             let reference: TlsObservation = read_json(&a.reference, OBSERVATION_SCHEMA)?;

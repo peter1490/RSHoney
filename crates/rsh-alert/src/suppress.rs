@@ -97,6 +97,33 @@ pub struct MuteSpec {
     /// Most severe firing hidden (default: all).
     #[serde(default)]
     pub max_severity: Option<Severity>,
+    /// A silent mute hides nothing: the firing raises and updates its alert, which is marked
+    /// [`crate::Alert::silenced`] and notifies no destination.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
+}
+
+/// Whether the mute `s` covers a firing of `rule_id` now.
+fn mute_covers(
+    s: &MuteSpec,
+    cond: Option<&Condition>,
+    rule_id: &str,
+    severity: Severity,
+    doc: &Value,
+    ctx: &EvalCtx,
+    now: Timestamp,
+) -> bool {
+    if now >= s.expires_at || s.starts_at.is_some_and(|st| now < st) {
+        return false;
+    }
+    if s.max_severity.is_some_and(|m| severity > m) {
+        return false;
+    }
+    let in_scope = match &s.scope {
+        MuteScope::Global => true,
+        MuteScope::Rules(r) => r.iter().any(|x| x == rule_id),
+    };
+    in_scope && cond.is_none_or(|c| c.eval(doc, ctx))
 }
 
 /// A maintenance window over decoys, sensors or sensor groups.
@@ -577,17 +604,7 @@ impl Suppressor {
             }
         }
         for (s, cond) in &self.mutes {
-            if now >= s.expires_at || s.starts_at.is_some_and(|st| now < st) {
-                continue;
-            }
-            if s.max_severity.is_some_and(|m| severity > m) {
-                continue;
-            }
-            let in_scope = match &s.scope {
-                MuteScope::Global => true,
-                MuteScope::Rules(r) => r.iter().any(|x| x == rule_id),
-            };
-            if in_scope && cond.as_ref().is_none_or(|c| c.eval(doc, ctx)) {
+            if !s.silent && mute_covers(s, cond.as_ref(), rule_id, severity, doc, ctx, now) {
                 out.push(SuppressionRef {
                     kind: "mute".into(),
                     id: s.id.clone(),
@@ -595,6 +612,20 @@ impl Suppressor {
             }
         }
         out
+    }
+
+    /// Whether a silent mute covers the firing: it is raised and notifies nobody.
+    pub fn silences(
+        &self,
+        rule_id: &str,
+        severity: Severity,
+        doc: &Value,
+        ctx: &EvalCtx,
+        now: Timestamp,
+    ) -> bool {
+        self.mutes.iter().any(|(s, cond)| {
+            s.silent && mute_covers(s, cond.as_ref(), rule_id, severity, doc, ctx, now)
+        })
     }
 
     /// Records a hidden firing under every suppression that matched. Returns how many

@@ -11,11 +11,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use parking_lot::{Mutex, RwLock};
+use rsh_core::fleet::catalogue::{
+    DecoyFailure, DecoyFailureCode, MAX_REPORT_ENTRIES, ReleaseInUse,
+};
 use rsh_core::fleet::{Decoy, DesiredState, FleetIssue, FleetIssueCode, NodeState};
+use rsh_core::ids::DecoyId;
+use rsh_profile::SignatureStatus;
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, DocRef, ReadScope, ReleasesRead, releases_read};
 use crate::config::{Assignment, FARM_NODE_LABEL};
 use crate::decoy::{BuildInputs, BuiltDecoy, Route, build, input_fingerprint};
 use crate::error::FarmError;
@@ -137,9 +142,13 @@ pub fn select<'a>(
     let mut skipped = Vec::new();
     for (i, d) in state.decoys.iter().enumerate() {
         let id = d.id.to_string();
-        if assignment == Assignment::Labelled
-            && d.labels.get(FARM_NODE_LABEL).map(String::as_str) != Some(node)
-        {
+        // A label naming another node wins over the assignment: that decoy is not this
+        // node's, and nothing of it is fetched.
+        let ours = match d.labels.get(FARM_NODE_LABEL) {
+            Some(label) => label == node,
+            None => assignment == Assignment::All,
+        };
+        if !ours {
             continue;
         }
         if !d.lifecycle.is_exposed() {
@@ -155,6 +164,52 @@ pub fn select<'a>(
     (served, skipped)
 }
 
+/// What the report says of one decoy of the last reconcile.
+#[derive(Clone, Debug)]
+struct Outcome {
+    decoy: DecoyId,
+    /// The releases of the version that is running (none when nothing runs).
+    releases: ReleasesRead,
+    /// Why the published version is not the one running.
+    failure: Option<DecoyFailureCode>,
+    /// The running version was built without the handler host ([`unverified`]).
+    unverified: bool,
+    /// The version that was refused, so that it is not built again for nothing.
+    refused: Option<Arc<Refused>>,
+}
+
+/// A version that failed to build. It is not built again for the same desired state while
+/// its inputs are the ones it failed with.
+#[derive(Debug)]
+struct Refused {
+    generation: u64,
+    decoy: Decoy,
+    /// The catalogue documents the failed build read or looked for.
+    documents: Vec<DocRef>,
+    /// Digest of the inputs, or why they could not be read.
+    inputs: String,
+    reason: String,
+}
+
+/// A build with what it read, and why it failed.
+struct Built {
+    decoy: Result<BuiltDecoy, FarmError>,
+    releases: ReleasesRead,
+    documents: Vec<DocRef>,
+    unverified: bool,
+    failure: Option<DecoyFailureCode>,
+}
+
+/// Whether `decoy` uses a release whose signature this node did not verify. Its handler
+/// modules are WebAssembly: such a decoy gets no handler host, so none of it runs.
+fn unverified(catalog: &Catalog, decoy: &Decoy) -> bool {
+    decoy.profiles.iter().any(|b| {
+        catalog
+            .bundle(&b.profile)
+            .is_ok_and(|bundle| !matches!(bundle.signature(), SignatureStatus::Verified { .. }))
+    })
+}
+
 /// Owns the running decoy versions and the routing table.
 pub struct Reconciler {
     node: String,
@@ -168,6 +223,7 @@ pub struct Reconciler {
     running: tokio::sync::Mutex<BTreeMap<String, Arc<BuiltDecoy>>>,
     table: RwLock<Arc<RoutingTable>>,
     last: Mutex<Option<ReconcileReport>>,
+    outcomes: Mutex<BTreeMap<String, Outcome>>,
 }
 
 impl std::fmt::Debug for Reconciler {
@@ -203,6 +259,7 @@ impl Reconciler {
             running: tokio::sync::Mutex::new(BTreeMap::new()),
             table: RwLock::new(Arc::new(RoutingTable::default())),
             last: Mutex::new(None),
+            outcomes: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -238,34 +295,78 @@ impl Reconciler {
             select(state, issues, &self.node, self.assignment)
         };
         report.skipped = skipped;
+        let previous = self.outcomes.lock().clone();
+        let mut outcomes: BTreeMap<String, Outcome> = BTreeMap::new();
         let mut next: BTreeMap<String, Arc<BuiltDecoy>> = BTreeMap::new();
         for decoy in wanted {
             let id = decoy.id.to_string();
             let old = running.get(&id).cloned();
+            let built_unverified = previous.get(&id).is_some_and(|o| o.unverified);
+            // A signature added or taken away leaves the release's digest as it was.
             let same = old.as_ref().is_some_and(|o| {
                 input_fingerprint(decoy, &self.catalog, &o.documents)
                     .is_ok_and(|fp| o.fingerprint == fp)
-            });
+            }) && built_unverified == unverified(&self.catalog, decoy);
+            let kept = previous.get(&id).map(|o| o.releases.clone());
+            let mut outcome = Outcome {
+                decoy: decoy.id,
+                releases: kept.unwrap_or_default(),
+                failure: None,
+                unverified: built_unverified,
+                refused: None,
+            };
             if same {
                 if let Some(o) = old {
                     report.unchanged.push(id.clone());
+                    outcomes.insert(id.clone(), outcome);
                     next.insert(id, o);
                 }
                 continue;
             }
-            match self.build_off_thread(decoy).await {
-                Ok(mut built) => {
+            // The same version with the same inputs fails the same way.
+            if let Some(before) = previous.get(&id)
+                && let Some(refused) = &before.refused
+                && refused.generation == state.generation
+                && refused.decoy == *decoy
+                && self.still(refused)
+            {
+                outcomes.insert(id.clone(), before.clone());
+                report.failed.push((id.clone(), refused.reason.clone()));
+                if let Some(o) = old {
+                    report.rolled_back.push(id.clone());
+                    next.insert(id, o);
+                }
+                continue;
+            }
+            let built = self.build_off_thread(decoy).await;
+            match built.decoy {
+                Ok(mut built_decoy) => {
+                    outcome.releases = built.releases;
+                    outcome.unverified = built.unverified;
                     if let Some(o) = &old {
-                        built.succeed(o);
+                        built_decoy.succeed(o);
                     }
                     if old.is_some() {
                         report.changed.push(id.clone());
                     } else {
                         report.added.push(id.clone());
                     }
-                    next.insert(id, Arc::new(built));
+                    outcomes.insert(id.clone(), outcome);
+                    next.insert(id, Arc::new(built_decoy));
                 }
                 Err(e) => {
+                    outcome.failure = built.failure;
+                    if old.is_none() {
+                        outcome.releases.clear();
+                    }
+                    outcome.refused = Some(Arc::new(Refused {
+                        generation: state.generation,
+                        decoy: decoy.clone(),
+                        inputs: self.inputs(decoy, &built.documents),
+                        documents: built.documents,
+                        reason: e.to_string(),
+                    }));
+                    outcomes.insert(id.clone(), outcome);
                     Metrics::inc(&self.metrics.reconcile_failures);
                     tracing::warn!(decoy = %id, error = %e, "decoy version refused");
                     report.failed.push((id.clone(), e.to_string()));
@@ -298,8 +399,13 @@ impl Reconciler {
         }
         for (id, reason) in refused {
             next.remove(&id);
+            if let Some(o) = outcomes.get_mut(&id) {
+                o.releases.clear();
+                o.failure = Some(DecoyFailureCode::BuildFailed);
+            }
             report.failed.push((id, reason));
         }
+        *self.outcomes.lock() = outcomes;
         // Stop what is gone, with every session its versions opened.
         for (id, old) in running.iter() {
             if !next.contains_key(id) {
@@ -343,38 +449,140 @@ impl Reconciler {
 
     /// Builds a decoy on a blocking thread: a slow build holds up neither the sessions nor
     /// the kill switches.
-    async fn build_off_thread(&self, decoy: &Decoy) -> Result<BuiltDecoy, FarmError> {
+    async fn build_off_thread(&self, decoy: &Decoy) -> Built {
         let decoy = decoy.clone();
         let id = decoy.id.to_string();
         let catalog = self.catalog.clone();
         let registry = self.registry.clone();
-        let shared = self.shared.clone();
+        let mut shared = self.shared.clone();
         let parent = self.parent.clone();
         tokio::task::spawn_blocking(move || {
-            build(
-                &decoy,
-                &BuildInputs {
-                    catalog: &catalog,
-                    registry: &registry,
-                    shared: &shared,
-                    parent: &parent,
-                },
-            )
+            let unverified = unverified(&catalog, &decoy);
+            if unverified {
+                shared.handlers = None;
+            }
+            let reads = ReadScope::begin();
+            let (built, releases) = releases_read(|| {
+                build(
+                    &decoy,
+                    &BuildInputs {
+                        catalog: &catalog,
+                        registry: &registry,
+                        shared: &shared,
+                        parent: &parent,
+                    },
+                )
+            });
+            let documents = reads.finish().into_keys().collect();
+            let failure = built.is_err().then(|| {
+                let missing = catalog.persona(&decoy.persona).is_err()
+                    || decoy
+                        .profiles
+                        .iter()
+                        .any(|b| catalog.bundle(&b.profile).is_err());
+                if missing {
+                    DecoyFailureCode::ContentUnavailable
+                } else {
+                    DecoyFailureCode::BuildFailed
+                }
+            });
+            Built {
+                decoy: built,
+                releases,
+                documents,
+                unverified,
+                failure,
+            }
         })
         .await
-        .unwrap_or_else(|e| Err(FarmError::build(&id, format!("build did not finish: {e}"))))
+        .unwrap_or_else(|e| Built {
+            decoy: Err(FarmError::build(&id, format!("build did not finish: {e}"))),
+            releases: ReleasesRead::new(),
+            documents: Vec::new(),
+            unverified: true,
+            failure: Some(DecoyFailureCode::BuildFailed),
+        })
+    }
+
+    /// What a build of `decoy` would be made of now.
+    fn inputs(&self, decoy: &Decoy, documents: &[DocRef]) -> String {
+        input_fingerprint(decoy, &self.catalog, documents)
+            .unwrap_or_else(|e| format!("unavailable: {e}"))
+    }
+
+    /// Whether what a refused version was built from is as it was.
+    fn still(&self, refused: &Refused) -> bool {
+        self.inputs(&refused.decoy, &refused.documents) == refused.inputs
+    }
+
+    /// Builds every refused version again at the next reconcile (the operator asked).
+    pub fn retry_refused(&self) {
+        for outcome in self.outcomes.lock().values_mut() {
+            outcome.refused = None;
+        }
+    }
+
+    /// The releases the running decoys use, and the decoys that use each.
+    pub fn releases_in_use(&self) -> Vec<ReleaseInUse> {
+        let mut grouped = BTreeMap::new();
+        for outcome in self.outcomes.lock().values() {
+            for (profile, (digest, source)) in &outcome.releases {
+                grouped
+                    .entry((profile.clone(), *digest, *source))
+                    .or_insert_with(Vec::new)
+                    .push(outcome.decoy);
+            }
+        }
+        grouped
+            .into_iter()
+            .take(MAX_REPORT_ENTRIES)
+            .map(|((profile, bundle_sha256, source), mut decoys)| {
+                decoys.truncate(MAX_REPORT_ENTRIES);
+                ReleaseInUse {
+                    profile,
+                    bundle_sha256,
+                    source,
+                    decoys,
+                }
+            })
+            .collect()
+    }
+
+    /// The decoys whose published version is not the one running.
+    pub fn build_failures(&self) -> Vec<DecoyFailure> {
+        self.outcomes
+            .lock()
+            .values()
+            .filter_map(|o| {
+                o.failure.map(|code| DecoyFailure {
+                    decoy: o.decoy,
+                    code,
+                })
+            })
+            .take(MAX_REPORT_ENTRIES)
+            .collect()
     }
 
     /// Running decoys whose inputs changed since they were built: persona, bundles or a
     /// catalogue document their services read (re-digested from disk; cheap). A reconcile of
-    /// the same desired state rebuilds exactly these.
+    /// the same desired state rebuilds exactly these. A decoy whose new inputs were already
+    /// refused is not one of them until they change again.
     pub async fn stale(&self) -> Vec<String> {
         let running = self.running.lock().await;
+        let outcomes = self.outcomes.lock().clone();
         running
             .iter()
-            .filter(|(_, d)| {
-                !input_fingerprint(&d.decoy, &self.catalog, &d.documents)
+            .filter(|(id, d)| {
+                let changed = !input_fingerprint(&d.decoy, &self.catalog, &d.documents)
                     .is_ok_and(|fp| fp == d.fingerprint)
+                    || outcomes
+                        .get(*id)
+                        .is_some_and(|o| o.unverified != unverified(&self.catalog, &d.decoy));
+                changed
+                    && !outcomes
+                        .get(*id)
+                        .and_then(|o| o.refused.as_ref())
+                        .is_some_and(|r| self.still(r))
             })
             .map(|(id, _)| id.clone())
             .collect()
@@ -387,6 +595,7 @@ impl Reconciler {
             d.stop();
         }
         running.clear();
+        self.outcomes.lock().clear();
         *self.table.write() = Arc::new(RoutingTable::default());
     }
 }

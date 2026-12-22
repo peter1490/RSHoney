@@ -8,12 +8,14 @@ use std::sync::Arc;
 use rsh_base::Env;
 use rsh_bus::jetstream::{NatsAuth, NatsConfig};
 use rsh_core::Timestamp;
+use rsh_core::fleet::{DesiredState, FleetIssue};
 use rsh_profile::MemoryStateStore;
 use rsh_recorder::{CheckpointStore, FileCheckpointStore};
 use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::Catalog;
+use crate::catalog::delivery::Wanted;
 use crate::config::{BusKind, NodeConfig, RecorderSink};
 use crate::decoy::{BuildInputs, build};
 use crate::desired::{DesiredStateManager, read_node_token};
@@ -62,6 +64,34 @@ pub struct CheckReport {
     pub tunnel: Option<crate::frontend::tunnel::check::TunnelCheck>,
 }
 
+/// Takes what the control plane delivers, as the node would, writing nothing: what the decoys
+/// below are built from.
+async fn delivered(
+    config: &NodeConfig,
+    env: &Arc<dyn Env>,
+    catalog: &Arc<Catalog>,
+    state: &DesiredState,
+    issues: &[FleetIssue],
+    report: &mut CheckReport,
+) {
+    let delivery = match crate::node::node_catalogue(config, None, catalog, env) {
+        Ok(Some(delivery)) => delivery.read_only(),
+        Ok(None) => return,
+        Err(e) => {
+            report.errors.push(e.to_string());
+            return;
+        }
+    };
+    delivery.load_stored().await;
+    let (served, _) = select(state, issues, &config.node.name, config.node.assignment);
+    delivery.sync(&Wanted::of(served)).await;
+    for p in delivery.status().await.problems {
+        report
+            .warnings
+            .push(format!("node catalogue: {} {}: {}", p.kind, p.name, p.code));
+    }
+}
+
 /// Runs the check.
 pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
     let mut report = CheckReport::default();
@@ -82,7 +112,7 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         config.node.state_dir.as_deref(),
         env.clone(),
     ) {
-        Ok(m) => m,
+        Ok(m) => m.for_node(&config.node.name),
         Err(e) => {
             report.errors.push(e.to_string());
             return report;
@@ -125,12 +155,13 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         config.node.state_dir.clone(),
         env.clone(),
     ) {
-        Ok(c) => c,
+        Ok(c) => Arc::new(c),
         Err(e) => {
             report.errors.push(e.to_string());
             return report;
         }
     };
+    delivered(config, &env, &catalog, state, &issues, &mut report).await;
     // Fixed values and the platform minter's files (read, not written: a check never creates
     // key or placement files).
     let honeytokens = {

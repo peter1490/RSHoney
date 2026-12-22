@@ -118,6 +118,41 @@ async fn alerts_are_published_with_their_severity_and_deduplicated() {
     h.finish().await.unwrap();
 }
 
+/// rsh-store finds the sessions a cut alert does not list by computing the engine's grouping
+/// digest from the values the alert does list: both must render it alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_store_recognises_the_grouping_the_engine_wrote() {
+    let env = support::test_env(103);
+    let mut h = sa::builder(env.clone(), sa::config(json!({})))
+        .start()
+        .await
+        .unwrap();
+    let decoy = support::decoy_id(&env);
+    let sources = ["192.0.2.10", "2001:db8::7"];
+    for (n, ip) in (0i64..).zip(sources) {
+        let sid = support::session_id(&env);
+        let seq = n.unsigned_abs() + 1;
+        let ev = sa::internal(sa::event(Dataset::Http, &sid, ip, &decoy, n, seq));
+        h.send_event(&ev, FARM).await.unwrap();
+    }
+    h.settle().await.unwrap();
+
+    let published = h.published();
+    let raised = sa::of_rule(&published, "crit.internal-decoy");
+    let digests: BTreeSet<String> = raised
+        .iter()
+        .filter_map(|(_, a)| a.dedup_key.rsplit_once('/'))
+        .map(|(_, digest)| digest.to_owned())
+        .collect();
+    // The pack groups this rule by decoy, then source.
+    let expected: BTreeSet<String> = sources
+        .iter()
+        .map(|ip| rsh_store::jobs::alert_key_digest(&[&decoy, ip]))
+        .collect();
+    assert_eq!(digests, expected, "{raised:#?}");
+    h.finish().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipeline_conclusions_reach_the_rules() {
     let env = support::test_env(102);
@@ -1496,6 +1531,55 @@ async fn held_notifications_are_released_as_digests_once_across_restarts() {
     tick(&h).await;
     assert_eq!(digests(), both);
     assert_eq!(sa::counter(&h, "digests_released"), 0);
+    h.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alert_muted_at_opening_is_raised_once_the_mute_is_over() {
+    let env = support::test_env(120);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("muted-engine.yaml");
+    let base = std::fs::read_to_string(sa::fixture("illustrative-engine.yaml")).unwrap();
+    // Silent for the first ten minutes of the test clock.
+    std::fs::write(
+        &engine,
+        format!(
+            "{base}mutes:\n  - id: quiet\n    reason: test\n    scope: global\n    \
+             silent: true\n    expires_at: \"2026-12-14T03:25:00Z\"\n"
+        ),
+    )
+    .unwrap();
+    // Even with re-notifications left out, the alert's first notification is raised.
+    let cfg = sa::config(json!({ "engine_file": engine, "emit": { "renotified": false } }));
+    let mut h = sa::builder(env.clone(), cfg).start().await.unwrap();
+    let decoy = support::decoy_id(&env);
+    let touch = |secs: i64, n: u64| {
+        let sid = support::session_id(&env);
+        sa::internal(sa::event(
+            Dataset::Http,
+            &sid,
+            "192.0.2.10",
+            &decoy,
+            secs,
+            n,
+        ))
+    };
+    let muted = |h: &Harness| -> Vec<(String, bool)> {
+        sa::of_rule(&h.derived(), "crit.internal-decoy")
+            .into_iter()
+            .map(|(k, a)| (k.rsplit(':').next().unwrap().to_owned(), a.muted))
+            .collect()
+    };
+    h.send_event(&touch(1, 1), FARM).await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(muted(&h), [("opened".to_owned(), true)]);
+    env.advance(Duration::from_secs(700));
+    h.send_event(&touch(700, 2), FARM).await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(
+        muted(&h),
+        [("opened".to_owned(), true), ("1".to_owned(), false)]
+    );
     h.finish().await.unwrap();
 }
 

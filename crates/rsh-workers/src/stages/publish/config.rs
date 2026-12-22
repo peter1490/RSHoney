@@ -97,6 +97,19 @@ impl SinkConfig {
         }
     }
 
+    /// The kind of channel, for sinks that can notify of an alert (files export, they do not
+    /// notify).
+    pub fn channel(&self) -> Option<&'static str> {
+        match self {
+            SinkConfig::Webhook(_) => Some("webhook"),
+            SinkConfig::Intake(_) => Some("intake"),
+            SinkConfig::Syslog(_) => Some("syslog"),
+            SinkConfig::File(_) => None,
+            SinkConfig::Chat(_) => Some("chat"),
+            SinkConfig::Paging(_) => Some("paging"),
+        }
+    }
+
     /// Builds the sink (validates URLs, templates, directories; opens no connection).
     pub(super) fn build(
         &self,

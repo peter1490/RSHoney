@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use super::rows::{Col, RowMap, id_codec, page};
 use super::store_error;
-use crate::ids::TokenTripId;
+use crate::ids::{PlacementId, TokenTripId};
 use crate::list::{ListQuery, PageOut};
 use crate::modules::credentials::rows::select_rows;
 use crate::modules::honeytokens::model::{
@@ -56,6 +56,19 @@ fn text(v: &Value, k: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|x| !x.is_empty())
         .map(str::to_owned)
+}
+
+/// The placement the trip writer named (`placed`, from the token's placements): only when
+/// the token was planted in exactly one place.
+fn placement_of(detail: &Value) -> Option<PlacementId> {
+    let placed = detail.get("placed")?;
+    if placed.get("truncated").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    match placed.get("placements")?.as_array()?.as_slice() {
+        [one] => text(one, "placement_id")?.parse().ok(),
+        _ => None,
+    }
 }
 
 /// The API's view of a trip row (`None`: not a trip the API can describe).
@@ -94,7 +107,7 @@ pub(crate) fn trip_of(r: &TripRow) -> Option<TokenTrip> {
             .and_then(|x| x.parse().ok())
             .unwrap_or(TripMethod::Mac),
         key_standing: text(d, "key_standing").and_then(|x| x.parse::<KeyStanding>().ok()),
-        placement_id: None,
+        placement_id: placement_of(d),
         session_id: text(&observed, "session_id").and_then(|x| x.parse::<SessionId>().ok()),
         decoy_id,
         source_ip,

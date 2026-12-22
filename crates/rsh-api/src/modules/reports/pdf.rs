@@ -46,10 +46,7 @@ const HELVETICA: [u16; 95] = [
 /// Width of one WinAnsi byte at 1 pt, regular or bold (bold measured generously).
 fn glyph_w(b: u8, bold: bool) -> f32 {
     let w = match b {
-        32..=126 => HELVETICA
-            .get(usize::from(b - 32))
-            .copied()
-            .unwrap_or(556),
+        32..=126 => HELVETICA.get(usize::from(b - 32)).copied().unwrap_or(556),
         0x85 | 0x97 => 1000,
         0x95 => 350,
         0x91 | 0x92 => 222,
@@ -112,7 +109,11 @@ fn wrap(s: &str, max: f32, size: f32, bold: bool) -> Vec<Vec<u8>> {
     for word in encode(s).split(|b| *b == b' ').filter(|w| !w.is_empty()) {
         let mut word = word.to_vec();
         loop {
-            let sep = if line.is_empty() { 0.0 } else { glyph_w(b' ', bold) * size };
+            let sep = if line.is_empty() {
+                0.0
+            } else {
+                glyph_w(b' ', bold) * size
+            };
             if text_w(&line, size, bold) + sep + text_w(&word, size, bold) <= max {
                 if !line.is_empty() {
                     line.push(b' ');
@@ -272,7 +273,10 @@ fn columns(t: &Table, size: f32) -> Vec<f32> {
     }
     let scale = WIDTH / total;
     let floor = (WIDTH / n as f32).min(36.0);
-    let mut w: Vec<f32> = natural.iter().map(|x| (x * scale).max(floor.min(*x))).collect();
+    let mut w: Vec<f32> = natural
+        .iter()
+        .map(|x| (x * scale).max(floor.min(*x)))
+        .collect();
     let sum: f32 = w.iter().sum();
     if sum > WIDTH {
         let k = WIDTH / sum;
@@ -290,13 +294,25 @@ fn table(l: &mut Layout, t: &Table) {
         return;
     }
     l.y -= 14.0;
-    l.run(LEFT, 9.5, true, 0.0, fit(&encode(&t.caption), WIDTH, 9.5, true));
+    l.run(
+        LEFT,
+        9.5,
+        true,
+        0.0,
+        fit(&encode(&t.caption), WIDTH, 9.5, true),
+    );
     let widths = columns(t, SIZE);
     let header = |l: &mut Layout| {
         l.y -= ROW;
         let mut x = LEFT;
         for (c, w) in t.columns.iter().zip(&widths) {
-            l.run(x, SIZE, true, 0.25, fit(&encode(c), w - CELL_PAD, SIZE, true));
+            l.run(
+                x,
+                SIZE,
+                true,
+                0.25,
+                fit(&encode(c), w - CELL_PAD, SIZE, true),
+            );
             x += w;
         }
         let y = l.y - 3.0;
@@ -314,7 +330,13 @@ fn table(l: &mut Layout, t: &Table) {
         l.y -= ROW;
         let mut x = LEFT;
         for (c, w) in row.iter().zip(&widths) {
-            l.run(x, SIZE, false, 0.0, fit(&encode(c), w - CELL_PAD, SIZE, false));
+            l.run(
+                x,
+                SIZE,
+                false,
+                0.0,
+                fit(&encode(c), w - CELL_PAD, SIZE, false),
+            );
             x += w;
         }
     }
@@ -347,7 +369,13 @@ pub fn render(
         }
         l.y -= 12.0;
         l.run(LEFT, 9.0, true, 0.3, fit(&encode(k), 110.0, 9.0, true));
-        l.run(LEFT + 115.0, 9.0, false, 0.0, fit(&encode(v), WIDTH - 115.0, 9.0, false));
+        l.run(
+            LEFT + 115.0,
+            9.0,
+            false,
+            0.0,
+            fit(&encode(v), WIDTH - 115.0, 9.0, false),
+        );
     }
     if !content.unavailable.is_empty() {
         l.gap(4.0);
@@ -378,7 +406,13 @@ pub fn render(
             break;
         }
         l.y -= 26.0;
-        l.run(LEFT, 13.0, true, 0.0, fit(&encode(&s.title), WIDTH, 13.0, true));
+        l.run(
+            LEFT,
+            13.0,
+            true,
+            0.0,
+            fit(&encode(&s.title), WIDTH, 13.0, true),
+        );
         let y = l.y - 4.0;
         l.rule(LEFT, RIGHT, y);
         l.y -= 6.0;

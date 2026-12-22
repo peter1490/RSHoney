@@ -55,6 +55,7 @@ built.
 | `StoreActivity`, `StoreSignals` (`overview.rs`) | `sessions`, `honeytoken_trips`, `alerts` | The overview's figures, each one `aggregate_rows` query (count, distinct, top 1000); no row is read into the API. Decoy health and fidelity answer "unknown". |
 | `LiveTail` (`live.rs`) | `EventStore::tail` | Follows the events store (session column only, bounded batch and window) and publishes each touched session to the `LiveHub` and the live pins. The server runs `LiveTail::run`. |
 | `BucketObjects`, `ObjectIndex`, `StoreObjectCatalog` (`objects.rs`) | S3 buckets (captures, artifacts, samples, profiles) and the `objects` table | The download rule (catalogued captures and samples never leave as files) holds on S3. |
+| `StoreLab` (`lab.rs`) | documents (`lab_job` open jobs, `lab_done`, `lab_slot`, `lab_worker`, `lab_session`, `lab_score`, `lab_diff`), `misses`, the objects bucket | `FidelityLab`, `LabReplayQueue` and `LabEvidence`: the lab's job queue, worked by `rsh-lab serve`. |
 | `ReadinessProbe` | every store's `health()` | `/readyz` lists `state_store`, `events_store`, `objects_*`. |
 
 `backend.install_engines(builder)` (the binary calls it after `install`; the test suites do not)
@@ -77,6 +78,7 @@ thread, one job at a time, at most 64 waiting; jobs and outputs as documents).
 |---|---|---|
 | sessions: `searchSessions`, `getSession`, export | `sessions` rows; events (`EventStore`) for transactions | workers derived sink (`Session` → `sessions`); events sink |
 | overview: `getOverview` | `sessions`, `honeytoken_trips`, `alerts` (aggregates) | derived sink (`Session`, `TokenTrip`, `Alert`) |
+| fleet: `getFleetHealth` | hourly roll-up of the events; node kill-list reports (API documents) | events sink; nodes, when they pull the kill list |
 | live: `streamSessions`, pins | events (`tail`) → `sessions` rows | events sink; derived sink |
 | detection: `listAlerts`, `getAlert` (+ ack, assign, case, close) | `alerts`, `alert_details` | alert stage → derived sink (`Alert`); the API writes the console's fields only |
 | actors: `listActors`, `getActor`, `listCampaigns`, `getCampaign` | `actors`, `actor_links`, `campaigns`, `sessions` | cluster stage → derived sink (`Finding` cluster) |
@@ -132,7 +134,7 @@ read from files (`RSH_DATABASE_URL_FILE`, `RSH_CLICKHOUSE_PASSWORD_FILE`,
 `RSH_S3_SECRET_ACCESS_KEY_FILE`, or `[secrets]`); empty files are refused; secrets print as
 `[redacted]` and never appear in `Debug`.
 
-Sections: `[api]`, `[oidc]` (`issuer` https, or http to a loopback host; `audience`,
+Sections: `[retention]` (`apply`, `interval_secs`, `rebuild_days`; above), `[api]`, `[oidc]` (`issuer` https, or http to a loopback host; `audience`,
 `groups_claim`, `role_map`), `[stores]` (`rsh-store`'s `StoreConfig`), `[secrets]`, `[limits]`
 (adapter bounds), `[dev]`, `[[sharing.destinations]]` (established partners: `id`, `name`,
 `kind`, `approved_by`, `approved_at`, `reference`, `allows_samples`, `max_tlp`; none by
@@ -219,21 +221,323 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
 
 `getRetention` says `enforced: false` while nothing applies the settings.
 
-**Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
-alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no
-adapter here applies the console's to it yet, so the shipped binary has none. Then:
+**Capability list** (`listCapabilities`, `GET /api/v1/capabilities`, any signed-in role), so that a
+console can disable an action before the first try. One entry per capability: `id` (the
+`capability` member of the `501`), `configured`, `detail` (the text of the `501`) and
+`operations`, each with its `operation_id` and, when only some requests of it are concerned, a
+`variant` (`field`, `value`; `non_empty` stands for a list with something in it). It holds names
+and fixed texts only. It is read from the ports of the running application and from
+`inventory::REFUSALS`; a new refusal goes there. `tests/it/capabilities.rs` asks for every listed
+entry on a server without the adapter and compares the answer, and checks that the operations
+declaring `501` and the listed ones are the same. That test cannot find a new request variant of
+an operation that already declares `501`. `configured: true` means an adapter is there, not that
+its far side answers.
 
-- creating or replacing a route, a maintenance window or a suppression answers `501
-  not_configured`. Reading and deleting what is stored keeps working;
-- alert rules are stored (drafts and back-tests need them), and every rule answered by create,
-  replace, get and list carries `enforced: false`. A CSV export has no such column (its columns
-  are the filterable fields).
+No adapter is provided, on purpose, for:
 
-An adapter has to prove what the engine runs, not what was published to it:
-`LoadedAlertConfig` is the time the engine loaded its configuration and the revision of each
-rule it loaded, and a rule is `enforced` only if that revision is the stored one and the load is
-not older than the write. It must apply all four kinds, and with several engine instances report
-only what all of them run.
+- `backups`: the stores are backed up by the deployment with the database's and object store's
+  own tools (`deploy/README.md` runbooks); the API has no channel to them;
+- `credential_validity`: decision D7 keeps checking attempted passwords off until Legal and the
+  DPO approve;
+- `single_sign_on`: who can sign in is set in the server's configuration file and the identity
+  broker; nothing here can prove a change was applied and left an administrator able to sign in;
+- `session_control`: no channel to the farm exists for handing a running session to a twin.
+  `end_session` works without one (a session kill switch).
+
+**Retention** (`backend::retention::StoreRetention`). One rule for deletion, written in
+`rsh_store::jobs`: no store deletes by itself; one pass deletes, in small steps, and a step
+deletes only what is older than the period of its class and what no case that is open, on legal
+hold or inside its legal period refers to, by any link. `[retention] apply` is off by default
+because it deletes data; turn it on in one deployment only.
+
+- **With `apply = true`** the settings of `getRetention` become the tier move of the events table
+  and the lifecycle rules of the four buckets (staging, aborted uploads, old versions,
+  transition: no rule expires data by age). Every `interval_secs` (default 3600, 60 to 86 400),
+  and after a change, one API process, holder of a lease, runs a pass: events one class and one
+  day partition at a time, credential rows in batches, captures and pcaps a page at a time, the
+  roll-ups past their periods, after rebuilding the settled ones.
+- **A step** holds the rules lock, reads the settings and the cases, sends one delete, waits
+  until ClickHouse has nothing under way, and releases. It stops the delete (`KILL MUTATION`)
+  after 10 minutes, or 2 seconds after a protection asks for the lock, and then still waits for
+  the work the delete had started: a killed delete goes on for a moment and commits. If the
+  settings changed since the pass began, the pass stops and the next one starts over. If the
+  set of references the delete was sent with is no longer whole when it runs, it takes nothing:
+  the pass stops it, says so among its problems, and the next pass writes the set again.
+- **What a pass deleted** is in its record and in the audit log however it ends: finished,
+  stopped by a change of the settings, taken over by another process, or failed. Where a delete
+  cannot be counted afterwards, what it was sent for is recorded and the problems say so. One
+  case is not covered: the process ending in the middle of a pass leaves no summary of it
+  (captures and credential rows are audited one by one as they go, events are not).
+- **Protection before the answer.** Attaching an item, opening a case from a session, linking an
+  alert, reopening (by hand or by the case tool) and holding take the rules lock, remove any rule
+  that deletes by itself, wait for or stop every delete of events under way whoever sent it (a
+  client that gave up, a dead process, the other replica), stopped ones whose work still runs
+  included, and only then store. All of it within
+  20 seconds, else 503 and nothing is stored. A call that stored its change but could not then
+  mark the stored objects answers 503 too, naming the store that failed; `holdCase` marks them
+  again. An erasure's delete of
+  events is stopped like any other: ClickHouse answers it with an error, the request says
+  `failed` and why, and has to be run again. No product code runs erasure requests today: no
+  route, job or command calls `erase_source`.
+- **The lock** is a lease of 60 seconds, renewed while held, so a process that dies blocks
+  holds for about a minute. A delete is sent only just after a renewal. One case is left: a
+  process suspended longer than the lease between that renewal and the send. Its delete of
+  events still spares what was protected meanwhile (the references are read when it runs); a
+  delete of one capture or credential row by key is not covered.
+- **Hosts must have synchronised clocks** (NTP). A lease is dated by the clock of the host that
+  takes it, so a replica whose clock is ahead by more than what is left of a lease takes it
+  while the holder still counts on it: 90 seconds ahead takes a rules lock that was just
+  renewed. Evidence is then kept by the same rule as above: a delete is sent only just after a
+  renewal, which now fails, and a delete sent before is found and stopped by whoever took the
+  lock. What is left is the same case as above, between a renewal and the send.
+- **Counting.** The first pass, and every pass under a period shorter than the last pass had
+  (setting, configuration, or a class that had none), only counts: `retention_pass`, served as
+  `last_pass` of `getRetention`. Deletion starts one interval later.
+  `previewRetention` (`GET /api/v1/admin/retention/preview`, the periods as query parameters)
+  counts what a pass under other periods would delete, and stores nothing.
+- **A change** of the settings is stored and then wakes a pass: no call deletes. When a store
+  cannot be told to keep the evidence, the answer is 503 and nothing is stored.
+- **Start-up and `--migrate`** first remove the delete rules an older version set (ClickHouse
+  TTL, the bucket's capture expiry rule), in both modes, and wait until no merge can still delete
+  by one (at most 2 minutes). Until that succeeds no pass runs; `retention does not start` is
+  logged, `getRetention` says `enforced: false`, and it is tried again every minute or interval.
+  A delete rule found later (set by hand) makes `enforced` false and the next pass removes it.
+  **Stop every process of an older version before `--migrate`**: one still running puts its
+  delete rule back after the migration has removed it.
+- **With `apply = false`** nothing is deleted by age. Start-up does the removal above and stops
+  any delete left under way. Settings cannot be changed (`not_configured`). Legal holds work:
+  they are recorded and enforced.
+- **What a case keeps.** The events, credential rows and stored files its items refer to, and the
+  sessions of every alert linked to it (from the case or from the alert page).
+- **An alert with more sessions than its list.** `sessions_total` and `sessions_cut` say so on
+  the alert, `sessions_total` on the case item, and `evidence_sessions` in the answers of
+  `linkAlertToCase` and `addCaseItem` says how many the case keeps and whether that is all of
+  them. It is all of them when the alert is grouped by source address, decoy or both (they are
+  read from the events); otherwise only the listed ones are kept: attach the others as items.
+  A row from before the cut was recorded, with 32 sessions or more, is taken for cut.
+- **An alert of a kept case stays with it.** `linkAlertToCase` answers 409 when the alert's case
+  is on legal hold, or closed and inside its legal period, and the request names another one. An
+  alert of an open case that is not held can be moved (that is how a wrong link is corrected);
+  the move is audited and the alert stops being that case's evidence. So one person can still
+  reopen a closed case, move an alert out and close it again: three audited calls.
+- **The legal period.** Closing a case sets `retain_until` = `closed_at` + `case_legal_days`
+  (a retention setting; default and floor 395 days, an assumption: the plan names none). Closing
+  releases nothing at once. A closed case without a date (closed before this) is kept the legal
+  period from its closure. A file linked to any case, however old, is still kept.
+- A legal hold is set by one administrator (`holdCase`, which also puts object-lock holds on the
+  stored objects when the bucket has object lock) and lifted by two (an admin change of kind
+  `legal_hold_release`; a release that fails leaves the case held). An erasure request is stopped
+  by a legal hold, not by a case being open.
+
+A period below its floor takes two people. Floors, days: events 90 hot and 395 in all, events of
+internal decoys 395 ("as events"), attempted credentials 90, captures 30, the legal period of
+cases 395 (docs/06 §8). The plan gives no period for the per-source roll-ups (395), the
+aggregates (1825) and the staging objects (1): their floor is the default in force when nothing
+is set.
+
+- `enforced: true` only when no store has a rule that deletes by itself, the tier move and the
+  bucket rules read back as these settings, and the last pass ran with them, deleted (not only
+  counted), found no problem, left nothing over and is not older than two intervals plus an hour.
+  Otherwise the reasons are logged (not in the answer: the contract has no field for them).
+- Settings in force before the first change are those of `[stores.retention]`.
+- **Grants of the ClickHouse user** (on its database `<db>`): `SELECT, INSERT, ALTER, CREATE
+  TABLE, CREATE VIEW ON <db>.*`, `SELECT ON system.mutations`, `SELECT ON system.merges`.
+  `ALTER` covers the deletes, the TTL changes and `KILL MUTATION`. `SYSTEM TTL MERGES` is not
+  used any more.
+- `--migrate` also removes the delete rules of existing tables and of the captures bucket.
+  After an upgrade it records the new schema checksum: until then readiness says the schema
+  differs.
+- Not expired: sessions, visits, findings, source links and alerts (no period is declared for
+  them), and the audit log (never deleted).
+
+**Audit forwarding** (on whenever `[delivery]` is; `backend::audit_forward`). An integration with
+`forward_audit` gets the hash-chained log: over `https://` as `application/x-ndjson` (one record a
+line, `x-audit-first-seq`, `x-audit-last-seq`; the secret `authorization` is the `Authorization`
+header, else the secret `token` as `Bearer`), or over `tls://host:port` (`siem`) as RFC 5424 with
+`seq`, `hash` and `prev_hash` as structured data and the record as the message (plain settings
+`facility`, default 13, `hostname`, `app_name`, `sd_id`). At least once: a cursor per
+integration (`audit_cursor`) moves after the destination took the records (HTTPS 2xx; syslog has
+no acknowledgement, a completed write counts), so a failure sends them again after a pause of up
+to five minutes. A new destination gets the whole log, unless its setting `start` is `now`.
+Before each batch the record sent last must still be in the log with the hash it had, and each
+new record must follow the one before. A restored, cut or rewritten log stops the destination
+until an administrator calls `resetAuditForwarding`, which sends the log again from its first
+record (also for a `start = "now"` destination; receivers tell records apart by `seq` and
+`hash`). Where the stored log itself does not continue (`broken_at` on the integration), the
+reset takes `accept_break_at`: that record and what follows are sent, the record carrying
+`chain_break` (expected `seq` and `prev_hash`, who accepted it, when and why). One
+administrator, with a reason, audited; at most 100 breaks; a record changed again stops again. `audit_forwarding` on the integration shows the last record taken, the failures, what
+went wrong ("stuck at record N: …", so a destination that refuses a batch with a 4xx is seen)
+and whether it is stopped. A record over 60 KiB goes without its `detail` (`detail_omitted`).
+Only addresses outbound delivery may reach are used (`allow_networks`, `deny_networks`,
+`ca_file`); one process forwards at a time (lease). Creating or enabling a forwarding
+integration without an endpoint is refused.
+
+Verified against local TLS receivers (HTTPS and syslog) in tests, not against a SIEM product.
+
+**Exposure correlation** (`[inventory]`; `connectors::inventory`, `backend::estate`). The server
+imports an export of the organisation's assets from a file (`path`) or an HTTPS endpoint (`url`,
+`token_file`, `ca_file`; no redirect, no proxy, `max_bytes`), now and every `interval_secs`
+(3600). An EASM, asset database or scanner export is mapped to this document by the operator:
+
+```json
+{"generated_at": "2026-05-01T06:00:00Z",
+ "assets": [{"id": "a1", "source": "attack_surface|inventory|scanner", "hostname": "…",
+             "addresses": ["10.0.0.5"], "owner": "…", "business_unit": "…",
+             "internet_facing": true, "last_seen": "…", "decoy": false,
+             "software": [{"name": "…", "vendor": "…", "version": "…"}]}],
+ "findings": [{"asset_id": "a1", "vuln": "CVE-…"}]}
+```
+
+`mapping_file` (required) says which names of the export are which products of the profile
+catalogue: `products: [{name, vendor?, product, as_vendor?}]`, compared without case. No product
+name is guessed: unmapped software never matches (the log counts it). Unknown members, control
+characters, oversized values, a finding on an unlisted asset and a future `generated_at` refuse
+the whole export. Leave `findings` out when there is no scanner.
+
+- Ageing: an asset whose `last_seen` is older than `max_age_days` (14) is dropped; an export
+  older than that no longer counts. A failed or refused import keeps the previous one until then.
+  With nothing current the exposure report lists no asset and **no source as available**.
+- A source is available when the export has entries from it (`scanner`: also when `findings`
+  is present). Assets tagged `decoy` are never reported.
+- Severity input (PostgreSQL stores only): after each import, the actor-state namespace
+  `estate_exposure` holds per vulnerability `{product_run, exposed_assets,
+  internet_facing_assets, as_of}`, expiring with the export. `exposed_assets` counts affected
+  and scanner-confirmed assets, not unknown versions. A vulnerability whose products are neither
+  present nor all mapped has no document (unknown, not absent). The alert stage does not read it
+  yet.
+
+Verified with invented exports, from a file and a local TLS server; not against a real EASM,
+asset database or scanner, whose export the operator has to map.
+
+**CTI sharing** (`[cti]`; `connectors::cti`). `shareArtifact` sends to the partner of
+`[[sharing.destinations]]` that has a `[[cti.connectors]]` entry: kind `taxii` (STIX 2.1 objects
+added to `…/collections/{id}/objects/`; `token_file` as Bearer or `basic_file`) or `misp` (an
+event added with `/events/add`; `token_file` is the API key). `ca_file`, https only, no redirect.
+A partner without an entry answers `not_configured`; `[cti] producer_name` names this side.
+
+- Marked with the share's TLP, never above the partner's `max_tlp`. TAXII uses the four TLP
+  marking definitions of STIX 2.1; TLP:AMBER+STRICT needs `amber_strict_marking` or is refused.
+- Sent: the sample's digests, size and type, and its names, family, addresses, domains, URLs and
+  decoded-payload digests that pass the sharing module's guard (decoys, sensors, internal and
+  reserved ranges and names, the allow-list). What does not pass is left out and counted. The
+  STIX objects and the MISP event never say who shared, why or for which case, nor give source
+  addresses or strings that are not known to be file digests, addresses or names (password
+  hashes, e-mail addresses, paths, keys). A sample sent with them does say more (below).
+- Samples go only when the partner `allows_samples` **and** the connector sets `send_samples`:
+  the platform's encrypted archive. **Its custody record gives the partner the requester
+  (`user:<subject>`), the reason typed for the share and the case**, as they are: the guard does
+  not run on them. Without it a share with `include_sample` is refused.
+- A share is recorded only when the server took it (TAXII status without failures, MISP answers
+  with the event); `remote_reference` is `taxii:<status>` (` (pending)` while the server is still
+  processing: it is not polled) or `misp:<uuid>`.
+
+Verified against `rsh-publish`'s own TAXII server and a MISP stand-in over TLS; not against a
+third-party TAXII server or a MISP instance.
+
+**Case sync** (`[case_tool]`; `connectors::case_tool`, `modules::cases::sync`). `syncCase` and a
+poller exchange cases with the organisation's tool over HTTPS. **The case's title, description
+and notes reach the tool as they were written: the opsec filter does not run on them**, so
+decoy addresses, sensor names and internal names in them are sent too. No product is assumed: the
+operator writes `template_file`.
+
+```yaml
+system: tracker                      # the name shown on linked cases
+find:                                # by our identifier, before creating
+  path: "/api/cases?external={{case_id}}"
+  key: "/0/id"                       # JSON pointer to the key; absent: not found
+create:
+  method: POST                       # POST, PUT or PATCH
+  path: "/api/cases"
+  body: { title: "{{title}}", external: "{{case_id}}", state: "{{status}}" }
+  key: "/id"
+update:
+  method: PATCH
+  path: "/api/cases/{{key}}"
+  body: { title: "{{title}}", state: "{{status}}", owner: "{{assignee}}" }
+comment:                             # optional: without it, notes stay here
+  method: POST
+  path: "/api/cases/{{key}}/comments"
+  body: { message: "{{comment}}", ref: "{{comment_id}}" }
+get:
+  path: "/api/cases/{{key}}"
+  status: "/state"
+  assignee: "/owner"                 # optional
+  updated_at: "/updated"             # optional: RFC 3339, or epoch (ms or s)
+link: "https://tracker.example/cases/{{key}}"    # optional
+status: { open: New, investigating: InProgress, closed: Resolved }
+also: { Duplicate: closed }          # more of their states
+assignee_prefix: "user:"             # theirs `ann` is our `user:ann`
+```
+
+A body member that is one placeholder alone takes its type and is left out without a value.
+Bodies may use `case_id`, `key`, `title`, `description`, `status`, `severity`, `assignee`,
+`tags`, `resolution`; comments also `comment`, `comment_id`; paths and `link` only `case_id` and
+`key` (percent-encoded).
+
+- Settings: `url`, `template_file`, `token_file` (`Authorization: <auth_scheme> <token>`,
+  default `Bearer`), `ca_file`, `poll_secs` (300; 60 to 86 400; 0: on request only). https only,
+  no redirect, no proxy.
+- Once: a case is looked up with `find` before it is created, so a lost answer does not make a
+  second one. Every write carries `idempotency-key`. A note is added once. What both sides last
+  agreed on is the `case_sync_state` document.
+- Status and assignee go both ways: a field changed on one side goes to the other; changed on
+  both, the later `updated_at` wins. Title and description are ours. Comments written in the
+  tool are not read. A state of theirs that the template does not map is not overwritten.
+- The poller touches only cases linked by `syncCase` (closed ones for 30 days), writes only
+  where a side moved, is audited as `system` (`cases.sync`), runs in one process (lease) and
+  stops a pass after five failures in a row.
+
+Verified against a local stand-in over TLS; not against a real case tool.
+
+
+**Alert configuration** (`modules::detection::live::LiveAlertConfig`). `rsh-workers` on the same
+state store reads the console's rules, routes, maintenance windows, suppressions, known scanners
+and allow-list, and reports what each engine instance runs (`rsh-workers` README, "The console's
+configuration and lists"). `backend::alert_config::ReportedAlertConfig` reads those reports. It
+is registered when the server has the actor-state documents it shares with the workers;
+without them, creating or replacing a route, a window or a suppression answers `501
+not_configured` (`live_alert_config`) and every rule carries `enforced: false`. Reading and
+deleting what is stored keeps working.
+
+- `enforced` is true only when **every** live instance runs the stored revision of the rule,
+  loaded no earlier than it was written. An unreadable report counts as an instance that runs
+  nothing. No report: `false`.
+- A route is refused (`422`) when an enabled route names a destination that not every live
+  instance delivers alerts to, when the destination's kind cannot carry its `channel` (`siem`:
+  intake or syslog; `syslog`, `chat`, `paging`, `webhook`: the same kind), when `channel` is
+  `email` (no sink sends mail), when it sets `integration` (the workers use their own
+  destination configuration), or when another route has the name. A disabled route is not
+  checked against the destinations. An enabled route cannot be written while no worker runs.
+- A disabled route is not an absent one: its destination gets **nothing** until the route is
+  enabled or deleted. When a create or replace leaves every alert destination of the running
+  workers with a disabled route, the answer (accepted) carries `warning`, for the console to
+  show. It is not stored or served again, and nothing is said while no worker reports.
+- A suppression or mute takes only the filters known when a rule fires: `rule`, `severity`,
+  `source.ip`, `decoy`, `session`, `actor`. Another field or free text is refused.
+- Stored suppressions and windows are accepted whether or not an instance is running: they are
+  not applied until one reads them.
+- The engines take the console's alert records as a set: one record they cannot take holds back
+  every change. Rules, suppressions, routes, windows and known scanners then carry `refused`,
+  the engine's reason naming the record at fault (from any instance, at most 4096 characters).
+  It is absent when the engines take the set, and when no worker reports. A refused set does not
+  hold the allow-list back.
+- Known scanners and allow-list networks and names are read by the functions the workers read
+  them with (`rsh_alert::console::values`): a value is stored in its one form
+  (`192.0.2.0/24 ` as `192.0.2.0/24`, a bare address as a host network, names, digests and
+  hexadecimal fingerprints in lower case) or refused (`422`), so an `xn--` label that does not
+  decode, a numeric last label, an IPv4-mapped network with a prefix under 96 and a network at
+  `::` with a prefix of 1 to 95 are not taken. Each list takes at most 10,000
+  entries (`422 policy_violation`).
+- A record stored before those checks may be one the workers cannot read. They then hold back
+  what it might allow (`rsh-workers` README) and allow-list entries and feeds carry `refused`,
+  naming what is held back and the record. It concerns what the workers deliver: this server
+  goes on serving what was published through it.
+- This server's own guards read a stored record as the workers do, whatever form it was stored
+  in. A record that cannot be read refuses what it might allow: a new feed entry
+  (`allow_listed`) and a block (`block_source`). A record that does not decode at all fails the
+  request. Entries already in a feed stay served: they are left out for the records that can be
+  read, not for one that cannot.
 
 **Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
 for somebody else to read, with the file that reads it or none yet; a test fails on a store that
@@ -342,18 +646,26 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
   the operation's name (`createDisclosure`, `createFeed`, `checkCredentialValidity`…), the module's
   own object its named action (`sharing.disclosure.request`, `sharing.feed.request_external`,
   `credentials.validity_check.request`, `profiles.version.override_request`), both naming the
-  approval.
+  approval. On a route that lets any of several permissions in (the approval routes, the
+  kill switch), the records of a two-person step name the permission, mode and grant that
+  `Approvals::authorise` accepted, not those of the first permission the caller holds. A
+  refusal names no mode when it is about another permission than the route's decision.
 - **Profiles.** A version is registered in `development`; `canary` and `fleet` are reached
   only through `promoteProfileVersion` (fidelity gate, two-person override); replacement
   changes the channel only to `withdrawn`.
 - **Approvals.** The approval routes admit every permission an approval kind needs
-  (`x-rsh-access` lists them); `Approvals::authorise` then requires the kind's own.
+  (`x-rsh-access` lists them); `Approvals::authorise` then requires the kind's own. The
+  contract's `x-rsh-approval-permissions` maps each kind to it, from `ApprovalKind::permission`,
+  which is what `authorise` reads. An approved request executed after its adapter was removed
+  answers `501` and ends as `failed`; `approveValidityCheck` refuses before deciding, so the
+  check stays pending.
 - **Assistant.** The `assist` operations are audited per call (`sensitive_read`), cover at
   most 90 days (without `from`, the 90 days before `to` or now), answer JSON pages only (no
   `format=csv|jsonl`), and answer an empty activity for an unknown subject (no `not_found`).
 - **Sessions.** `open_case` stores the case in the cases module (session attached);
   `block_source` publishes to the oldest active internal blocking feed through the sharing
-  engine (`no_feed` without one); the guard reads the sharing allow-list and known scanners.
+  engine (`no_feed` without one); the guard reads the sharing allow-list (`network` entries,
+  and `domain` entries that hold an address) and the known scanners.
 
 ## Tests
 
@@ -409,21 +721,54 @@ cluster descriptor (fixtures written from memory) in the proof.
 - Novelty: verdicts are written for the engine to the `novelty_verdicts` actor-state namespace
   in `rsh_novelty::Verdict` form (PostgreSQL stores only); the workers' novelty stage reads it.
   Example bytes are rebuilt from the highest-scoring report's event (bounded to 64 KiB).
+- Exposure correlation: versions are compared as dotted numbers and letters, so a vendor's
+  own build notation may sort wrongly. The alert stage does not read `estate_exposure` yet.
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
-  exposure correlation, the profile registry, the lab job queue, the miss queue, fleet
-  telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
-  and every capability listed above without a setting.
-- The console's alert rules, routes, windows and suppressions do not reach the alert engine
-  (see "Nothing succeeds on a stand-in").
+  exposure correlation without `[inventory]`, the profile registry, fleet telemetry without the stores,
+  honeytoken intake from production, and every capability listed above without a setting.
+- Fleet health on the stores (`backend::fleet_telemetry`): the counts of a decoy are those of
+  the hourly roll-up over the last 24 hours, to the hour, our own tooling left out;
+  `degraded_answers_24h` counts events answered by a class rule; the last session is looked for
+  over 90 days. A sensor shows its last kill-list report as an error unless it is `applied`;
+  what a farm node said of its kill list is shown while it is less than 20 minutes old.
+  Nothing says whether a decoy is publicly tagged as a honeypot, which desired-state generation
+  a sensor applied (no sensor is judged `lagging` for it; a farm node says so in its content
+  report) or its sessions in progress. Tested on the in-memory doubles of the stores, not on
+  ClickHouse.
+- Retention: the bucket rules, the delete statements, the references table and the removal of
+  old TTL rules are tested in `rsh-store` against RustFS 1.0.7 and ClickHouse 26.8.
+  `captures_days` deletes nothing in a deployment yet: no component writes an `objects` row
+  for a recording (see `rsh-store`). The API's
+  adapter is tested on the in-memory doubles, and two tests on ClickHouse 26.8
+  (`RSH_API_DOCKER_CLICKHOUSE=1`): an upgrade with rules and a delete under way lose nothing
+  held, a paused server makes a hold answer 503, and a shorter period is counted first. Not
+  tried: AWS S3, a replicated ClickHouse (`system.mutations` and `system.merges` are read on one
+  server). A pass gives up on a delete it cannot stop only when ClickHouse has not answered for a
+  whole lease; the next protection stops it before it answers. The answer of `getRetention` does
+  not say why it is not enforced (add `not_enforced` to the contract when the console and CLI
+  copies are regenerated). The events a shorter period deletes go with the second pass after the
+  change.
+- Farm nodes get personas and uploaded profile releases (`canary` and `fleet` versions)
+  through the signed node catalogue (`fleet` module), with the generated worlds those personas
+  take content from, which no farm service reads yet. TLS personas, certificates and service descriptors stay the nodes' own
+  files. A release must be signed by a key the node
+  pins unless the node is configured not to require it.
+- A deleted or retired farm node is told to stop before its credential is revoked, and the
+  signed documents of a farm node name it: **upgrade farm nodes before the control plane**,
+  set each node's `node.name` to its name here, then look at fleet health for nodes that
+  refuse their documents (`fleet` module README).
+- An alert rule list filter on `exclusive` does not match the object form of the field.
+- `enforced` exists for alert rules only: routes, windows, suppressions and known scanners do
+  not say whether the engines run them, only why the set is refused (`refused`).
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
   that never accepts it shows as a dead letter in `/api/v1/deliveries`.
 - A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.
-- `include_internals` is authorised when the report, schedule or disclosure is asked for, and
-  not again: a schedule keeps running with it after its author lost `deception.manage`, and
-  whoever may read the result reads the internals in it.
+- `include_internals` of a disclosure is authorised when it is asked for, and not again. A
+  report schedule is checked at every run, against what its author's token last showed on a
+  reports route (no directory of people exists; reports module README).
 - The opsec filter reads defanged, escaped (three levels), UTF-16LE, reverse-DNS and numeric
-  spellings; it does not decode base64 (NTLM messages in HTTP headers carry a decoy's names
-  that way), hexadecimal text or other encodings, and it does not join a value split over two
+  spellings, base64 and hexadecimal text (once); it does not read line-broken or URL-alphabet
+  base64, double encodings or compressed bodies, and it does not join a value split over two
   fields. With a protected network wider than `/24`, an address of it written as one number or
   with fewer than four stays (rsh-publish README, "Wide networks").
 - STIX patterns for client fingerprints use the object type `x-rshoney-client-fingerprint`, and
@@ -431,9 +776,11 @@ cluster descriptor (fixtures written from memory) in the proof.
   `urn:rshoney:…` are absent from the feed routes only; other routes, `/healthz` and the public
   `openapi.json` still say what answers.
 - Back-tests: see the detection module (the alert stage's derived view is not rebuilt).
-- Sessions: lab reference responses and replay results are read through the `LabEvidence` port,
-  whose default is in memory: nothing writes them until `rsh-lab`'s replay runner does. Custody
-  records verify seals only against the keys of `[evidence] recorder_keys_file`.
+- Lab: the store adapters hold the job queue and results (`backend/lab.rs`, module
+  `profiles::lab`); they need `rsh-lab serve` with a lab worker key. The server sweeps the
+  queue every 30 s. Nothing turns farm misses into `Miss` records yet (`rsh-workers`).
+- Sessions: custody records verify seals only against the keys of `[evidence]
+  recorder_keys_file`.
 - Actor merge, split and pins are queued for the clustering engine (`cluster_ops`, `202` and
   `getClusterOperation`) only on a deployment with the PostgreSQL stores; the in-memory store
   backend still refuses them. The expected cluster revision is sent only when the actor row

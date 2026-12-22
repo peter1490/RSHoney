@@ -17,7 +17,7 @@ use crate::modules::actors::store::ClusterPort;
 use crate::modules::admin::backups::BackupRunner;
 use crate::modules::admin::integrations::AuditForwarder;
 use crate::modules::admin::pipeline::PipelineMaintenance;
-use crate::modules::admin::settings::{RetentionApplier, SsoApplier};
+use crate::modules::admin::settings::{RetentionApplier, RetentionGuard, SsoApplier};
 use crate::modules::artifacts::model::{
     ArchiveBuilder, ArtifactCatalog, CtiSink, SampleVault, ShareSettings,
 };
@@ -35,6 +35,7 @@ use crate::modules::detection::webhooks::WebhookSender;
 use crate::modules::exploits::exposure::ExposureCorrelator;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
+use crate::modules::fleet::delivery::{BundleLimits, BundleObjects};
 use crate::modules::fleet::health::{FleetTelemetry, HealthPolicy};
 use crate::modules::fleet::model::{KillSwitchNotifier, Signer};
 use crate::modules::fleet::state::FleetLocks;
@@ -136,40 +137,84 @@ pub const HANDOFFS: &[Handoff] = &[
         "rsh-workers/src/sinks/store/derived.rs",
         "get::<AlertDetails>",
     ),
-    // Not taken up yet.
-    unread("alert_rule", "rules for the alert engine"),
-    unread("suppression", "suppressions for the alert engine"),
-    unread("table:SuppressionRule", "suppressions, typed"),
-    unread("notification_route", "routes for the alert engine"),
-    unread("maintenance_window", "windows for the alert engine"),
-    unread(
+    read(
+        "persona",
+        "personas for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "repo_of::<Persona>",
+    ),
+    read(
+        "profile_version",
+        "profile releases for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "repo_of::<ProfileVersion>",
+    ),
+    read(
+        "placement",
+        "where honeytokens are planted, which the pipeline writes into their trips",
+        "rsh-workers/src/sinks/store/derived.rs",
+        "PLACEMENT_INDEX",
+    ),
+    read(
+        "generated_world",
+        "generated worlds for the farm nodes (the signed node catalogue)",
+        "rsh-api/src/modules/fleet/delivery.rs",
+        "Repository<GeneratedWorld>",
+    ),
+    read(
+        "alert_rule",
+        "rules for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"alert_rule\")",
+    ),
+    read(
+        "suppression",
+        "suppressions for the alert engine, through their typed table",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "table:SuppressionRule",
+        "suppressions, typed",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "notification_route",
+        "routes for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "up_to(\"notification_route\"",
+    ),
+    read(
+        "maintenance_window",
+        "windows for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"maintenance_window\")",
+    ),
+    read(
         "known_scanner",
-        "scanners; this API's response guard reads them, the pipeline reads its own files",
+        "scanners, for this API's response guard and the pipeline's stages",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"known_scanner\")",
     ),
-    unread(
+    read(
         "allow_entry",
-        "the allow-list; this API applies it to what it serves, the pipeline's publisher \
-         reads its own file",
+        "the allow-list, for what this API serves and what the pipeline publishes",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"allow_entry\")",
     ),
-    unread("persona", "personas for the nodes"),
     unread("table:PersonaRow", "personas, typed"),
-    unread("profile_version", "profile releases for the nodes"),
     unread("table:ProfileRow", "profile releases, typed"),
     unread("table:DecoyRow", "decoys, typed"),
     unread("table:SensorRow", "sensors, typed"),
     unread("table:DesiredStateDoc", "published states, typed"),
     unread("table:IntegrationRow", "integrations, typed"),
     unread("integration_record", "settings of the tools to connect to"),
-    unread("corpus_set", "traffic for the fidelity lab"),
     unread(
-        "gate_override",
-        "fidelity gate overrides for the release pipeline",
+        "estate_exposure",
+        "whether we run what a vulnerability affects and how many assets are exposed, for \
+         the alert stage's `rshoney.estate` fields",
     ),
-    unread(
-        "placement",
-        "where honeytokens are planted, for the pipeline",
-    ),
-    unread("generated_world", "world content for the nodes"),
     unread("table:ApiKey", "API keys, typed"),
     unread("table:Approval", "approvals, typed"),
     unread("table:NamedGrant", "grants, typed"),
@@ -223,14 +268,17 @@ capabilities! {
         "no fidelity lab is configured on this server; nothing was queued or scored";
     RETENTION = "retention":
         "this server cannot apply retention settings to the stores; nothing was changed";
+    EVIDENCE_HOLDS = "evidence_holds":
+        "this server has no store in which evidence could be held or counted; nothing was \
+         changed";
     SINGLE_SIGN_ON = "single_sign_on":
         "single sign-on is set in the server's own configuration file and cannot be changed \
          here; nothing was changed";
     AUDIT_FORWARDING = "audit_forwarding":
         "no audit forwarder is configured on this server; the audit log would not be sent";
     LIVE_ALERT_CONFIG = "live_alert_config":
-        "nothing on this server applies the console's alert configuration to the alert engine, \
-         which reads its own files; nothing was stored";
+        "this server has no documents shared with the workers, so nothing says the alert engine \
+         would apply this; nothing was stored";
     WEBHOOKS = "webhooks":
         "webhook delivery is not configured on this server; nothing would be sent";
     NOTIFICATIONS = "notifications":
@@ -256,6 +304,157 @@ capabilities! {
         "no notification channel is configured on this server; the recipients of a report would \
          not be told";
 }
+
+/// An operation that answers `not_configured` without a capability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refusal {
+    /// Operation id.
+    pub operation: &'static str,
+    /// Only the requests whose first member (a field or parameter) is the second are refused;
+    /// `non_empty` stands for a list with something in it.
+    pub variant: Option<(&'static str, &'static str)>,
+}
+
+const fn all(operation: &'static str) -> Refusal {
+    Refusal {
+        operation,
+        variant: None,
+    }
+}
+
+const fn only(operation: &'static str, field: &'static str, value: &'static str) -> Refusal {
+    Refusal {
+        operation,
+        variant: Some((field, value)),
+    }
+}
+
+/// Which operations answer `not_configured` without each capability (`listCapabilities`; the
+/// contract declares the code on each, and the tests ask for every entry).
+pub const REFUSALS: &[(Capability, &[Refusal])] = &[
+    (BACKUPS, &[all("startBackup")]),
+    (CASE_SYNC, &[all("syncCase")]),
+    (
+        SESSION_CONTROL,
+        &[only("runSessionAction", "action", "hand_over_to_twin")],
+    ),
+    (
+        LAB_REPLAY,
+        &[only("runSessionAction", "action", "replay_in_lab")],
+    ),
+    (
+        FIDELITY_LAB,
+        &[
+            all("getFidelityScorecard"),
+            all("getProfileDiff"),
+            all("replayMiss"),
+            // Also refused, like a replay, while no lab worker is registered.
+            all("createProfileLabJob"),
+        ],
+    ),
+    (
+        RETENTION,
+        &[
+            all("replaceRetention"),
+            only("requestAdminChange", "change.kind", "retention"),
+            only("executeAdminChange", "change.kind", "retention"),
+            only("createApproval", "kind", "admin.retention_below_floor"),
+            only("executeApproval", "kind", "admin.retention_below_floor"),
+        ],
+    ),
+    (
+        EVIDENCE_HOLDS,
+        &[
+            all("holdCase"),
+            all("previewRetention"),
+            only("requestAdminChange", "change.kind", "legal_hold_release"),
+            only("executeAdminChange", "change.kind", "legal_hold_release"),
+            only("createApproval", "kind", "admin.legal_hold_release"),
+            only("executeApproval", "kind", "admin.legal_hold_release"),
+        ],
+    ),
+    (
+        SINGLE_SIGN_ON,
+        &[
+            only("requestAdminChange", "change.kind", "sso_settings"),
+            only("executeAdminChange", "change.kind", "sso_settings"),
+            only("createApproval", "kind", "admin.sso_change"),
+            only("executeApproval", "kind", "admin.sso_change"),
+        ],
+    ),
+    (
+        AUDIT_FORWARDING,
+        &[
+            only("createIntegration", "forward_audit", "true"),
+            only("replaceIntegration", "forward_audit", "true"),
+            all("resetAuditForwarding"),
+        ],
+    ),
+    (
+        LIVE_ALERT_CONFIG,
+        &[
+            all("createNotificationRoute"),
+            all("replaceNotificationRoute"),
+            all("createMaintenanceWindow"),
+            all("replaceMaintenanceWindow"),
+            all("createSuppression"),
+            all("replaceSuppression"),
+        ],
+    ),
+    (
+        WEBHOOKS,
+        &[
+            all("createWebhook"),
+            all("replaceWebhook"),
+            all("testWebhook"),
+            all("retryDelivery"),
+        ],
+    ),
+    (
+        NOTIFICATIONS,
+        &[
+            only("runSessionAction", "action", "watch"),
+            all("pinForNotification"),
+            all("replacePin"),
+        ],
+    ),
+    // Engaging a switch is never refused for it: the switch records that nobody was told.
+    (KILL_SWITCH_NOTIFICATION, &[]),
+    (RULE_EXPORT, &[all("exportRuleDraft")]),
+    (
+        HONEYTOKEN_MINTING,
+        &[all("listTokenDescriptors"), all("createHoneytoken")],
+    ),
+    (WORLD_CONTENT, &[all("generateWorldContent")]),
+    (EXPOSURE_CORRELATION, &[all("getExposure")]),
+    (
+        CTI_SHARING,
+        &[
+            all("shareArtifact"),
+            only("createApproval", "kind", "artifact.sharing"),
+            only("executeApproval", "kind", "artifact.sharing"),
+        ],
+    ),
+    (
+        CREDENTIAL_VALIDITY,
+        &[
+            all("checkCredentialValidity"),
+            all("approveValidityCheck"),
+            only("executeApproval", "kind", "credentials.validity_check"),
+        ],
+    ),
+    (
+        REPORT_SCHEDULES,
+        &[all("createReportSchedule"), all("replaceReportSchedule")],
+    ),
+    (
+        REPORT_DELIVERY,
+        &[
+            only("createReportSchedule", "recipients", "non_empty"),
+            only("replaceReportSchedule", "recipients", "non_empty"),
+        ],
+    ),
+];
 
 /// What the default of a port is worth.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -325,6 +524,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
     table! { id:
         // Computed from the state repositories, or plain configuration with safe defaults.
         Builtin => [
+            BundleLimits,
             dyn OpsecInventory,
             dyn PublicationEngine,
             dyn AllowList,
@@ -345,6 +545,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         ],
         // Nothing useful, or nothing safe, happens without an adapter.
         Required => [
+            BundleObjects,
             dyn AuditLog,
             dyn SessionStore,
             dyn ObjectStore,
@@ -374,6 +575,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
         Missing(LAB_REPLAY) => [dyn LabReplayQueue],
         Missing(FIDELITY_LAB) => [dyn FidelityLab],
         Missing(RETENTION) => [dyn RetentionApplier],
+        Missing(EVIDENCE_HOLDS) => [dyn RetentionGuard],
         Missing(SINGLE_SIGN_ON) => [dyn SsoApplier],
         Missing(AUDIT_FORWARDING) => [dyn AuditForwarder],
         Missing(LIVE_ALERT_CONFIG) => [dyn LiveAlertConfig],
