@@ -67,28 +67,27 @@ export function gateCheck(
   const soft: string[] = [];
   const signature = summary?.signature ?? score?.signature?.status ?? null;
   const gate = summary?.gate ?? score?.gate?.status ?? null;
+  const reasons = score?.gate?.reasons ?? [];
+  const why = reasons.length > 0 ? `: ${reasons.join('; ')}` : '.';
   if (signature === 'rejected')
     hard.push('The bundle signature does not verify: the bundle is refused everywhere.');
   if (summary?.digest_matches === false)
     hard.push('The registry’s bundle digest differs from the registered one.');
-  if (signature === null && gate === null) {
-    soft.push('The profile registry does not know this bundle: gate and signature are unknown.');
+  // The registry gives a signature status for every bundle it knows, `absent` when there is
+  // none: nothing at all is a bundle it says nothing of, which is not the same as unsigned.
+  if (signature === null) {
+    soft.push(`The gate and the signature of this bundle are not known${why}`);
     return { hard, soft };
   }
-  if (gate !== 'passed') {
-    const reasons = score?.gate?.reasons ?? [];
+  if (gate !== 'passed')
     soft.push(
       gate === 'failed'
-        ? `The fidelity gate failed${reasons.length ? `: ${reasons.join('; ')}` : '.'}`
-        : 'The fidelity gate has not been measured.',
+        ? `The fidelity gate failed${why}`
+        : `The fidelity gate has not been measured${why}`,
     );
-  }
-  if (signature !== 'verified' && signature !== 'rejected')
-    soft.push(
-      signature === 'unverified'
-        ? 'The bundle is signed, but no verifier is configured for its key.'
-        : 'The bundle is not signed.',
-    );
+  if (signature === 'unverified')
+    soft.push('The bundle is signed, but no verifier is configured for its key.');
+  if (signature === 'absent') soft.push('The bundle is not signed.');
   return { hard, soft };
 }
 

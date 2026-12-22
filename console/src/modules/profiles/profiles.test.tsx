@@ -225,6 +225,32 @@ describe('Profile page', () => {
     expect(p.versions.find((v) => v.profile === 'cisco-asa@9.16.4+lab1')?.channel).toBe('canary');
   });
 
+  it('calls a bundle the registry does not know unknown, never unsigned', async () => {
+    const user = userEvent.setup();
+    const rt = runtimeFor();
+    const card = await rt.transport.call('getFidelityScorecard', {
+      path: { name: 'microsoft-iis' },
+    });
+    const unknown = card.body.versions.find((v) => v.profile === 'microsoft-iis@10.0+new');
+    // What the server sends for it: not measured, with why, and no signature at all.
+    expect(unknown?.gate).toEqual({
+      status: 'not_measured',
+      reasons: ['the profile registry does not know this bundle'],
+    });
+    expect(unknown?.signature ?? null).toBeNull();
+    renderApp({ path: '/profiles/microsoft-iis?tab=release', runtime: rt });
+    const row = await screen.findByRole('listitem', { name: 'microsoft-iis@10.0+new' });
+    await within(row).findByText('Signature unknown');
+    await user.click(
+      within(row).getByRole('button', { name: 'Promote microsoft-iis@10.0+new to canary' }),
+    );
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(
+      'The gate and the signature of this bundle are not known: the profile registry does not know this bundle',
+    );
+    expect(dialog).not.toHaveTextContent('The bundle is not signed');
+  });
+
   it('explains a final refusal and offers no control to bypass it', async () => {
     const user = userEvent.setup();
     renderApp({ path: '/profiles/ivanti-ics?tab=release', runtime: runtimeFor(['admin']) });

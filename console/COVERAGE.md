@@ -131,58 +131,58 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## detection
 
-| Operation                  | Request                                             | Page                                          |
-| -------------------------- | --------------------------------------------------- | --------------------------------------------- |
-| `acknowledgeAlert`         | `POST /api/v1/alerts/{id}/ack`                      | `/alerting`, `/alerting/alerts/:id`           |
-| `addKnownScanner`          | `POST /api/v1/detection/known-scanners`             | `/alerting/routing`                           |
-| `assignAlert`              | `POST /api/v1/alerts/{id}/assign`                   | `/alerting`, `/alerting/alerts/:id`           |
-| `backtestAlertRule`        | `POST /api/v1/detection/rules/{id}/backtest`        | `/alerting/rules`, `/alerting/rules/:id`      |
-| `closeAlert`               | `POST /api/v1/alerts/{id}/close`                    | `/alerting`, `/alerting/alerts/:id`           |
-| `createAlertRule`          | `POST /api/v1/detection/rules`                      | `/alerting/rules`, `/alerting/rules/:id`      |
-| `createMaintenanceWindow`  | `POST /api/v1/detection/maintenance-windows`        | `/alerting/routing`                           |
-| `createNotificationRoute`  | `POST /api/v1/detection/routes`                     | `/alerting/routing`                           |
-| `createSuppression`        | `POST /api/v1/suppressions`                         | `/alerting/routing`                           |
-| `createWebhook`            | `POST /api/v1/webhooks`                             | `/alerting/routing`                           |
-| `deleteAlertRule`          | `DELETE /api/v1/detection/rules/{id}`               | `/alerting/rules`, `/alerting/rules/:id`      |
-| `deleteKnownScanner`       | `DELETE /api/v1/detection/known-scanners/{id}`      | `/alerting/routing`                           |
-| `deleteMaintenanceWindow`  | `DELETE /api/v1/detection/maintenance-windows/{id}` | `/alerting/routing`                           |
-| `deleteNotificationRoute`  | `DELETE /api/v1/detection/routes/{id}`              | `/alerting/routing`                           |
-| `deleteRuleDraft`          | `DELETE /api/v1/detection/drafts/{id}`              | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `deleteSuppression`        | `DELETE /api/v1/suppressions/{id}`                  | `/alerting/routing`                           |
-| `deleteWebhook`            | `DELETE /api/v1/webhooks/{id}`                      | `/alerting/routing`                           |
-| `discardDelivery`          | `DELETE /api/v1/deliveries/{id}`                    | `/alerting/deliveries`                        |
-| `draftRule`                | `POST /api/v1/detection/drafts`                     | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `exportRuleDraft`          | `POST /api/v1/detection/drafts/{id}/export`         | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `getAlert`                 | `GET /api/v1/alerts/{id}`                           | `/alerting/alerts/:id`                        |
-| `getAlertRule`             | `GET /api/v1/detection/rules/{id}`                  | `/alerting/rules/:id`                         |
-| `getDetectionJob`          | `GET /api/v1/detection/jobs/{id}`                   | `/alerting/drafts/:id`, `/alerting/rules/:id` |
-| `getKnownScanner`          | `GET /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                           |
-| `getMaintenanceWindow`     | `GET /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                           |
-| `getNotificationRoute`     | `GET /api/v1/detection/routes/{id}`                 | `/alerting/routing`                           |
-| `getRuleDraft`             | `GET /api/v1/detection/drafts/{id}`                 | `/alerting/drafts/:id`                        |
-| `getSuppression`           | `GET /api/v1/suppressions/{id}`                     | `/alerting/routing`                           |
-| `getWebhook`               | `GET /api/v1/webhooks/{id}`                         | `/alerting/routing`                           |
-| `linkAlertToCase`          | `POST /api/v1/alerts/{id}/case`                     | `/alerting`, `/alerting/alerts/:id`           |
-| `listAlertRules`           | `GET /api/v1/detection/rules`                       | `/alerting/rules`                             |
-| `listAlerts`               | `GET /api/v1/alerts`                                | `/alerting`                                   |
-| `listDeliveries`           | `GET /api/v1/deliveries`                            | `/alerting/deliveries`                        |
-| `listKnownScanners`        | `GET /api/v1/detection/known-scanners`              | `/alerting/routing`                           |
-| `listMaintenanceWindows`   | `GET /api/v1/detection/maintenance-windows`         | `/alerting/routing`                           |
-| `listNotificationRoutes`   | `GET /api/v1/detection/routes`                      | `/alerting/routing`                           |
-| `listRuleDrafts`           | `GET /api/v1/detection/drafts`                      | `/alerting/drafts`                            |
-| `listSuppressions`         | `GET /api/v1/suppressions`                          | `/alerting/routing`                           |
-| `listWebhooks`             | `GET /api/v1/webhooks`                              | `/alerting/routing`                           |
-| `replaceAlertRule`         | `PUT /api/v1/detection/rules/{id}`                  | `/alerting/rules`, `/alerting/rules/:id`      |
-| `replaceKnownScanner`      | `PUT /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                           |
-| `replaceMaintenanceWindow` | `PUT /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                           |
-| `replaceNotificationRoute` | `PUT /api/v1/detection/routes/{id}`                 | `/alerting/routing`                           |
-| `replaceRuleDraft`         | `PUT /api/v1/detection/drafts/{id}`                 | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `replaceSuppression`       | `PUT /api/v1/suppressions/{id}`                     | `/alerting/routing`                           |
-| `replaceWebhook`           | `PUT /api/v1/webhooks/{id}`                         | `/alerting/routing`                           |
-| `retryDelivery`            | `POST /api/v1/deliveries/{id}/retry`                | `/alerting/deliveries`                        |
-| `rotateWebhookSecret`      | `POST /api/v1/webhooks/{id}/rotate-secret`          | `/alerting/routing`                           |
-| `testRuleDraft`            | `POST /api/v1/detection/drafts/{id}/test`           | `/alerting/drafts`, `/alerting/drafts/:id`    |
-| `testWebhook`              | `POST /api/v1/webhooks/{id}/test`                   | `/alerting/routing`                           |
+| Operation                  | Request                                             | Page                                                          |
+| -------------------------- | --------------------------------------------------- | ------------------------------------------------------------- |
+| `acknowledgeAlert`         | `POST /api/v1/alerts/{id}/ack`                      | `/alerting`, `/alerting/alerts/:id`                           |
+| `addKnownScanner`          | `POST /api/v1/detection/known-scanners`             | `/alerting/routing`                                           |
+| `assignAlert`              | `POST /api/v1/alerts/{id}/assign`                   | `/alerting`, `/alerting/alerts/:id`                           |
+| `backtestAlertRule`        | `POST /api/v1/detection/rules/{id}/backtest`        | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `closeAlert`               | `POST /api/v1/alerts/{id}/close`                    | `/alerting`, `/alerting/alerts/:id`                           |
+| `createAlertRule`          | `POST /api/v1/detection/rules`                      | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `createMaintenanceWindow`  | `POST /api/v1/detection/maintenance-windows`        | `/alerting/routing`                                           |
+| `createNotificationRoute`  | `POST /api/v1/detection/routes`                     | `/alerting/routing`                                           |
+| `createSuppression`        | `POST /api/v1/suppressions`                         | `/alerting/routing`                                           |
+| `createWebhook`            | `POST /api/v1/webhooks`                             | `/alerting/routing`                                           |
+| `deleteAlertRule`          | `DELETE /api/v1/detection/rules/{id}`               | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `deleteKnownScanner`       | `DELETE /api/v1/detection/known-scanners/{id}`      | `/alerting/routing`                                           |
+| `deleteMaintenanceWindow`  | `DELETE /api/v1/detection/maintenance-windows/{id}` | `/alerting/routing`                                           |
+| `deleteNotificationRoute`  | `DELETE /api/v1/detection/routes/{id}`              | `/alerting/routing`                                           |
+| `deleteRuleDraft`          | `DELETE /api/v1/detection/drafts/{id}`              | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `deleteSuppression`        | `DELETE /api/v1/suppressions/{id}`                  | `/alerting/routing`                                           |
+| `deleteWebhook`            | `DELETE /api/v1/webhooks/{id}`                      | `/alerting/routing`                                           |
+| `discardDelivery`          | `DELETE /api/v1/deliveries/{id}`                    | `/alerting/deliveries`                                        |
+| `draftRule`                | `POST /api/v1/detection/drafts`                     | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `exportRuleDraft`          | `POST /api/v1/detection/drafts/{id}/export`         | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `getAlert`                 | `GET /api/v1/alerts/{id}`                           | `/alerting/alerts/:id`                                        |
+| `getAlertRule`             | `GET /api/v1/detection/rules/{id}`                  | `/alerting/rules/:id`                                         |
+| `getDetectionJob`          | `GET /api/v1/detection/jobs/{id}`                   | `/alerting/drafts/:id`, `/alerting/rules/:id`                 |
+| `getKnownScanner`          | `GET /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                                           |
+| `getMaintenanceWindow`     | `GET /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                                           |
+| `getNotificationRoute`     | `GET /api/v1/detection/routes/{id}`                 | `/alerting/routing`                                           |
+| `getRuleDraft`             | `GET /api/v1/detection/drafts/{id}`                 | `/alerting/drafts/:id`                                        |
+| `getSuppression`           | `GET /api/v1/suppressions/{id}`                     | `/alerting/routing`                                           |
+| `getWebhook`               | `GET /api/v1/webhooks/{id}`                         | `/alerting/routing`                                           |
+| `linkAlertToCase`          | `POST /api/v1/alerts/{id}/case`                     | `/alerting`, `/alerting/alerts/:id`                           |
+| `listAlertRules`           | `GET /api/v1/detection/rules`                       | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listAlerts`               | `GET /api/v1/alerts`                                | `/alerting`                                                   |
+| `listDeliveries`           | `GET /api/v1/deliveries`                            | `/alerting/deliveries`                                        |
+| `listKnownScanners`        | `GET /api/v1/detection/known-scanners`              | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listMaintenanceWindows`   | `GET /api/v1/detection/maintenance-windows`         | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listNotificationRoutes`   | `GET /api/v1/detection/routes`                      | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listRuleDrafts`           | `GET /api/v1/detection/drafts`                      | `/alerting/drafts`                                            |
+| `listSuppressions`         | `GET /api/v1/suppressions`                          | `/alerting/routing`, `/alerting/rules`, `/alerting/rules/:id` |
+| `listWebhooks`             | `GET /api/v1/webhooks`                              | `/alerting/routing`                                           |
+| `replaceAlertRule`         | `PUT /api/v1/detection/rules/{id}`                  | `/alerting/rules`, `/alerting/rules/:id`                      |
+| `replaceKnownScanner`      | `PUT /api/v1/detection/known-scanners/{id}`         | `/alerting/routing`                                           |
+| `replaceMaintenanceWindow` | `PUT /api/v1/detection/maintenance-windows/{id}`    | `/alerting/routing`                                           |
+| `replaceNotificationRoute` | `PUT /api/v1/detection/routes/{id}`                 | `/alerting/routing`                                           |
+| `replaceRuleDraft`         | `PUT /api/v1/detection/drafts/{id}`                 | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `replaceSuppression`       | `PUT /api/v1/suppressions/{id}`                     | `/alerting/routing`                                           |
+| `replaceWebhook`           | `PUT /api/v1/webhooks/{id}`                         | `/alerting/routing`                                           |
+| `retryDelivery`            | `POST /api/v1/deliveries/{id}/retry`                | `/alerting/deliveries`                                        |
+| `rotateWebhookSecret`      | `POST /api/v1/webhooks/{id}/rotate-secret`          | `/alerting/routing`                                           |
+| `testRuleDraft`            | `POST /api/v1/detection/drafts/{id}/test`           | `/alerting/drafts`, `/alerting/drafts/:id`                    |
+| `testWebhook`              | `POST /api/v1/webhooks/{id}/test`                   | `/alerting/routing`                                           |
 
 ## exploits
 
@@ -232,7 +232,7 @@ A call inside a shared hook counts for every page that uses the hook.
 | `listCampaignTemplates`    | `GET /api/v1/fleet/templates`                 | `/fleet/templates`                                                                                                     |
 | `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 10 more                                            |
 | `listFarmNodes`            | `GET /api/v1/farm-nodes`                      | `/fleet/desired-state`, `/fleet/farm-nodes`                                                                            |
-| `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id`, `/fleet/sensors/:id`                          |
+| `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id` and 1 more            |
 | `listNodeCredentials`      | `GET /api/v1/node-credentials`                | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
 | `listPersonas`             | `GET /api/v1/personas`                        | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/personas`, `/fleet/templates/:id`                                    |
 | `listProfileVersions`      | `GET /api/v1/profile-versions`                | `/fleet/decoys/new`, `/fleet/farm-nodes/:id`, `/fleet/profile-versions`, `/fleet/templates` and 1 more                 |

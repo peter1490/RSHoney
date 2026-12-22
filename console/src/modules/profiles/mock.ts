@@ -406,7 +406,10 @@ export default defineMock((ctx) => {
               profile: v.key,
               channel: v.channel,
               // A version the registry does not know is never a pass (`unknown_gate`).
-              gate: v.registry?.gate ?? { status: 'not_measured' as const },
+              gate: v.registry?.gate ?? {
+                status: 'not_measured' as const,
+                reasons: ['the profile registry does not know this bundle'],
+              },
               signature: v.registry?.signature ?? null,
               scorecard: scorecardOf(v, ctx.now),
               drift: state.drift.get(v.key) ?? null,
