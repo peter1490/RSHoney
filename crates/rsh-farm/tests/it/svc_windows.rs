@@ -663,6 +663,12 @@ async fn a_named_stream_is_written_listed_and_captured() {
         str_at(files[0], "/file/hash/sha256"),
         hex::encode(Sha256::digest(payload))
     );
+    // The name is parsed by every call that takes it: it is reported once, not once a call.
+    let odd: Vec<_> = of_dataset(&v, "rshoney.anomaly")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/anomaly/code") == "vfs_path")
+        .collect();
+    assert_eq!(odd.len(), 1, "{odd:?}");
     assert_events_valid(&v);
     farm.stop().await;
 }

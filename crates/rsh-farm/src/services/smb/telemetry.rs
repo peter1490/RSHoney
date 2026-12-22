@@ -944,6 +944,16 @@ impl Telemetry {
     }
 
     async fn path_anomaly(&mut self, a: PathAnomaly) {
+        // Every call on a name parses it again: one anomaly per name and what is odd in it.
+        let key = format!(
+            "vfs|{}|{}|{}",
+            a.fs_id,
+            capped_str(&a.path),
+            a.kinds.join(",")
+        );
+        if !self.first(key) {
+            return;
+        }
         let detail = format!("{} ({})", capped_str(&a.path), a.kinds.join(", "));
         let mut extra = Map::new();
         extra.insert("kinds".into(), json!(a.kinds));
