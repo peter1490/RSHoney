@@ -325,6 +325,8 @@ Which wins:
 - The node's own policy applies to delivered releases too: `bundle_keys`,
   `require_bundle_signature` (default true: an unsigned upload is refused), `require_gate_pass`,
   and a digest pinned in `catalog.bundles`.
+- A release with handler modules (`handlers/*.wasm`), delivered or local, is refused unless
+  its signature verifies under `bundle_keys`, also when `require_bundle_signature` is off.
 - TLS, HTTP/2 and NTLM personas, certificates and service descriptors stay local files.
 
 Content is stored by hash under `state_dir/delivery`, readable by the node only, written to a
