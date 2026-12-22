@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
@@ -87,6 +88,10 @@ pub enum StorageError {
     Io(#[from] std::io::Error),
     #[error("storage backend error: {0}")]
     Backend(String),
+    /// The sink declines this object under its own limits; nothing is broken. For a body or
+    /// a file the recorder records a limit hit, not a storage failure.
+    #[error("storage refused: {0}")]
+    Refused(String),
 }
 
 /// Result of committing an upload.
@@ -104,6 +109,19 @@ pub trait ObjectSink: Send + Sync + 'static {
         &'a self,
         media_type: &'a str,
     ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>>;
+
+    /// Starts an object holding bytes a client sent (a body or a file), `from` its address.
+    /// A sink that budgets these, so that one client cannot use the room of everybody's
+    /// captures and manifests, answers [`StorageError::Refused`] past its budget. A sink
+    /// that wraps another forwards this.
+    fn begin_body<'a>(
+        &'a self,
+        media_type: &'a str,
+        from: IpAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        let _ = from;
+        self.begin(media_type)
+    }
 }
 
 /// One object being written.
@@ -460,14 +478,27 @@ impl ObjectWriter {
         media_type: &str,
         limit: u64,
     ) -> Result<Self, StorageError> {
-        let upload = sink.begin(media_type).await?;
-        Ok(Self {
+        Ok(Self::over(sink.begin(media_type).await?, limit))
+    }
+
+    /// Begins an object of bytes a client sent ([`ObjectSink::begin_body`]).
+    pub async fn begin_body(
+        sink: &dyn ObjectSink,
+        media_type: &str,
+        from: IpAddr,
+        limit: u64,
+    ) -> Result<Self, StorageError> {
+        Ok(Self::over(sink.begin_body(media_type, from).await?, limit))
+    }
+
+    fn over(upload: Box<dyn ObjectUpload>, limit: u64) -> Self {
+        Self {
             upload: Some(upload),
             hasher: Sha256::new(),
             size: 0,
             offered: 0,
             limit,
-        })
+        }
     }
 
     /// Appends bytes; past the limit they are only counted.
