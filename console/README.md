@@ -61,6 +61,7 @@ transport.call(id, { path, query, body, ifMatch, signal }) → { status, body, e
 useAuth(): { status, identity: WhoAmI, signIn, signOut, restore, canRestore, decide, decideOperation }
 usePermission(p): { allowed, mode, reason, needsGrant }; useOperationAccess(id); useCan(p)
 useTimeRange(); useToast(); useSearchParamState(); useSetSearchParams(); useTableUrlState()
+useClock(); useNowTicking(); useEvery(ms, read)    // @/app/time: the time of day
 
 // Components
 <DataTable label rows columns rowKey manualSort exportMenu selectable onRowActivate … />
@@ -78,6 +79,10 @@ useOperation(onStale).run(fn, success | (result) => success)  // e.g. "queued" f
 // Links (src/app/paths.ts)
 paths.*; entityPath(kind, id); consolePathOf(apiHref)
 ```
+
+The time range holds no "now". What is shown as an age, a lease or an expiry reads
+`useNowTicking()`, which moves while the page stays open; what stamps a request reads
+`useClock()` when it is sent. Lint forbids the clock context outside `src/app`.
 
 ## Configuration (Vite environment variables)
 

@@ -39,12 +39,21 @@ Not called by a page:
   (`nodeReport.ts`, `NodeContent.tsx`).
 - A deleted or retired node whose machine may still run stays in fleet health and in the kill
   switches' node lists as "Leaving", with what is awaited. Revoking its credential does not stop
-  it: it stops everything a day after its last kill list.
+  it: it stops everything a day after its last kill list. The server also drops the row of a node
+  it can no longer tell anything and has not heard for a day, so a row that went is not a machine
+  that stopped. A removal that was not recorded carries one advice, the server's. When health
+  cannot be read, a deleted node's page says it is not known whether it still runs.
+- A farm node that refuses the kill list, holds none, holds a stale one or could not store it has
+  a banner on its page: a content report says nothing of the kill list. A report's age is counted
+  from when it was made, so it goes on counting on an open page.
+- "Nodes leaving" is counted from the listed rows: above 1,000 the page says there may be more.
 - A change that is stored but not published says so: `publication_error`, kept (stale)
   catalogues, and "published with a problem" are told apart. A deleted sensor the nodes were not
   told about says that it is deleted and not published.
 - Uploading a bundle checks size and the manifest digest before sending; signatures are checked
-  by the nodes, not by the upload.
+  by the nodes, not by the upload, and an unsigned release is refused by farm nodes unless they
+  are configured otherwise. Before the upload, the card says what it will do: it is published at
+  once when a deployed decoy uses the version, and stored only otherwise.
 
 ## Kill switches
 

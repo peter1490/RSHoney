@@ -33,7 +33,8 @@ tag a promotion sends) and `listDecoys` (decoys bound to the profile, with their
 
 The gate result (gate status and reasons, signature, digest) is shown before anything is filed.
 A rejected signature or a digest mismatch is final: the dialog explains it and offers no
-control. A gate that has not passed (or an unverified/absent signature, or a bundle the registry
+control. A bundle the registry does not know has no signature status: both are unknown, never
+"not signed". A gate that has not passed (or an unverified/absent signature, or a bundle the registry
 does not know) can only go through the API's two-person gate override: the first person files a
 reason (202, a `GateOverride` with a share link), a second person opens the link and executes it
 (`override.request`). The API's refusals (`self_approval_forbidden`, `approval_stale`,
@@ -49,8 +50,13 @@ admin approvals module applies (the contract's `ApprovalKind` has no profile kin
   shows its words and offers the action again after a key is created here.
 - The lab measures bytes only, so a lab score fails or is incomplete. It moves no channel: the
   promotion gate is the registry's.
+- A finished job reads **Reported**, not done: the server ends it when a worker reports, and a
+  replay of which nothing could be sent ends there too, marked failed on the miss or session.
+- A comparison is green only when probes were compared, none was left out and all matched.
 - A drift check says how many compared probes differ, what the lab left out of its report, and
   links its alert.
+- A worker key whose creation was cut off may exist: the table is read again, and the page says
+  to revoke a key whose token was never shown.
 - A version card shows the latest gate override: waiting, expired, failed or used (who asked,
   why, who approved, what it bypassed). The second person reads the reason before approving.
 - The session's Lab tab (sessions module) names the worker and what a replay was measured

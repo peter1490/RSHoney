@@ -35,9 +35,15 @@ running" (state) and "Revision not running" (engine) in the list and on its page
 revision may still run. `report.ready` is one of the webhook events.
 
 When the engines refuse the console's configuration (`refused`, the same on every record), one
-banner says why on the rules and routing pages, and no row reads as active: "Enabled (stored)".
-A route the server says it cannot use shows its refusal; a saved route that silences every
-destination shows the server's warning.
+banner says why on the rules and routing pages, whatever the query shows: they keep the last
+configuration they took, so what was added or enabled since may not run, and what was disabled or
+deleted since may still act. A write accepted meanwhile says it is not in force. A row reads
+"Enabled (stored)" or "Disabled (stored)", except a rule whose revision the engine reports it runs.
+
+An enabled route names a destination the workers deliver to, of a kind that carries it; anything
+else is refused, as is a name another route has. A disabled route reads "Disabled: destination
+silenced". A saved route that silences every destination shows the server's warning until it is
+closed.
 
 Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppressions, scanners,
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot
