@@ -194,7 +194,6 @@ fn with_its_keys_it_serves_and_names_every_stand_in() {
         "lab_replay",
         "retention",
         "single_sign_on",
-        "audit_forwarding",
     ] {
         assert!(
             log.lines().any(|l| l.contains("answers not_configured")
@@ -202,6 +201,8 @@ fn with_its_keys_it_serves_and_names_every_stand_in() {
             "{capability} is not announced:\n{log}"
         );
     }
+    // The audit forwarder comes with `[delivery]`, which is on unless it is turned off.
+    assert!(!log.contains("audit_forwarding"), "{log}");
     assert!(log.contains("reviewed stand-in"), "{log}");
     assert!(!log.contains("what it holds is lost on exit"), "{log}");
     assert!(
