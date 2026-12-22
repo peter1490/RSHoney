@@ -157,20 +157,25 @@ impl Reported {
         secret_bytes(secret).is_some_and(|b| self.reports(b))
     }
 
-    /// The credential event that reported `secret` was dropped.
-    pub(crate) fn withdraw(&self, secret: &CapturedSecret) {
+    /// The credential event that reported `secret` was dropped. `true` when nothing reports
+    /// it any more.
+    pub(crate) fn withdraw(&self, secret: &CapturedSecret) -> bool {
         let Some(bytes) = secret_bytes(secret) else {
-            return;
+            return false;
         };
         let mut all = self.0.lock();
-        if let Some(i) = all.iter().position(|e| e.secret.as_ref() == bytes)
-            && let Some(entry) = all.get_mut(i)
-        {
-            entry.events = entry.events.saturating_sub(1);
-            if entry.events == 0 && entry.queued == 0 {
-                all.remove(i);
-            }
+        let Some(i) = all.iter().position(|e| e.secret.as_ref() == bytes) else {
+            return true;
+        };
+        let Some(entry) = all.get_mut(i) else {
+            return true;
+        };
+        entry.events = entry.events.saturating_sub(1);
+        if entry.events == 0 && entry.queued == 0 {
+            all.remove(i);
+            return true;
         }
+        false
     }
 }
 

@@ -422,8 +422,13 @@ PostgreSQL, MySQL and Redis engines wait for room, at most `credential_wait_ms` 
 default, `bridge` or `capture` section of the service descriptor), before they take the next
 command: a flood is slowed instead of losing evidence. A credential event that still finds no
 room, or that the sink refuses, is dropped and counted, reports nothing, and its password is
-cut from no other event. Residual: a sink that refuses an event after the queue took it loses
-a password the engine has already cut from its own record.
+cut from no other event. A sink that refuses a credential event after the queue took it is
+another matter: events built meanwhile may already have the password cut, and they are not
+rewritten. As soon as the sink takes an event again (or when the session ends) a
+`rshoney.anomaly` event with code `credentials_refused` says how many credential events were
+lost that way (`credentials`); the passwords are then only in the session's recording. A sink
+that still refuses at the end of the session takes that report with it: the metric
+`events_rejected` counts both.
 
 Apart from that rule, the `Emitter` redacts every event: any honey password of the decoy's
 persona accounts (enabled or not) is replaced by `[redacted]` wherever it occurs as a
