@@ -38,6 +38,7 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::redact::{SQL_TOKENS, Written, mark_left_in};
 use crate::shared::text::bounded_json;
 
@@ -96,7 +97,7 @@ impl UploadSink for RecorderSink {
                 origin_label(&meta.origin),
                 meta.label.as_deref().unwrap_or("")
             );
-            let body = BodyCapture::open(&self.ctx, &name).await;
+            let body = BodyCapture::open(&self.ctx, &access::escaped(&name)).await;
             Ok(Box::new(RecorderWriter {
                 body,
                 index: meta.index,

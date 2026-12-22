@@ -139,6 +139,13 @@ impl ShareWorld {
                 "share {name}: a share manifest has no drive letters (paths start at the share root)"
             ));
         }
+        if manifest.rules.max_depth > MAX_FOLLOWED_DEPTH {
+            return Err(format!(
+                "share {name}: manifest rules.max_depth {} is above {MAX_FOLLOWED_DEPTH}: a \
+                 deeper tree could not be freed without overflowing a worker's stack",
+                manifest.rules.max_depth
+            ));
+        }
         let mut tokens = HashMap::new();
         for e in &manifest.entries {
             if let Some(h) = &e.honeytoken {
@@ -1107,6 +1114,27 @@ mod tests {
     /// The reference Samba's limits let a path of 2,049 names through: the manifest's 64
     /// levels give way to them, up to what a tree can be freed at. Walked, saved, restored
     /// and freed on a small stack.
+    #[test]
+    fn a_manifest_too_deep_to_free_is_refused_at_build() {
+        let d: SmbDescriptor = parse_descriptor(&fixture("illustrative-smb-service.yaml"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (name, spec) = d.shares.iter().next().unwrap_or_else(|| panic!("a share"));
+        let manifest =
+            fixture("illustrative-share-public.yaml").replace("max_depth: 64", "max_depth: 2049");
+        let built = ShareWorld::build(
+            name,
+            spec,
+            &manifest,
+            d.errors,
+            Arc::new(TestEnv::default()),
+            Arc::new(Router::default()),
+            None,
+            None,
+        );
+        let why = built.err().unwrap_or_default();
+        assert!(why.contains("max_depth 2049 is above 512"), "{why}");
+    }
+
     #[test]
     fn a_share_takes_the_depth_the_personas_server_takes() {
         const DEEPEST: usize = MAX_FOLLOWED_DEPTH;

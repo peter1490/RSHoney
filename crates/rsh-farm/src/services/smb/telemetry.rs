@@ -29,6 +29,7 @@ use tokio::sync::mpsc;
 use super::descriptor::ServiceLimits;
 use super::shares::{OpenFiles, PathAnomaly, ShareFs, ShareWorld, TokenHits};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::boxed::{self, boxed};
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
@@ -1075,7 +1076,7 @@ impl Telemetry {
             store_object(
                 &self.ctx,
                 BodyRole::Upload,
-                &names[0],
+                &access::escaped(&names[0]),
                 "application/octet-stream",
                 &rb.data,
             )

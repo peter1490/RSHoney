@@ -18,14 +18,21 @@ pub const CREDENTIAL_MARK: &str = "access=credential";
 /// Most characters of a label.
 const MAX_LABEL: usize = 256;
 
+/// `name` without the mark: what an attacker names (a file, a table) cannot pass for it.
+/// Every label made of such a name goes through here or through [`label`].
+pub fn escaped(name: &str) -> String {
+    name.replace(CREDENTIAL_MARK, "access%3Dcredential")
+}
+
 /// `name` as an artifact label of at most 256 characters, with the mark when the artifact
-/// holds a credential. The mark is never cut off.
+/// holds a credential. The mark is never cut off, and `name` cannot forge it.
 pub fn label(name: &str, holds_credential: bool) -> String {
+    let name = escaped(name);
     if !holds_credential {
-        return cap(name, MAX_LABEL);
+        return cap(&name, MAX_LABEL);
     }
     let room = MAX_LABEL.saturating_sub(CREDENTIAL_MARK.len().saturating_add(1));
-    format!("{};{CREDENTIAL_MARK}", cap(name, room))
+    format!("{};{CREDENTIAL_MARK}", cap(&name, room))
 }
 
 #[cfg(test)]
@@ -44,5 +51,14 @@ mod tests {
         let marked = label(&long, true);
         assert_eq!(marked.chars().count(), MAX_LABEL);
         assert!(marked.ends_with(CREDENTIAL_MARK));
+    }
+
+    #[test]
+    fn a_name_cannot_forge_the_mark() {
+        for name in ["x;access=credential", "access=credential"] {
+            assert!(!label(name, false).contains(CREDENTIAL_MARK));
+            assert!(!escaped(name).contains(CREDENTIAL_MARK));
+            assert_eq!(label(name, true).matches(CREDENTIAL_MARK).count(), 1);
+        }
     }
 }

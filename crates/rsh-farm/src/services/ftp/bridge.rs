@@ -27,6 +27,7 @@ use super::descriptor::{CaptureSpec, DataSpec};
 use crate::frontend::data::{DataListenRequest, DataListener, DataListeners};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::redact::{Held, is_auth_verb};
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
@@ -507,7 +508,7 @@ impl UploadSink for RecorderSink {
     ) -> BoxFuture<'a, Result<Box<dyn UploadWriter>, SinkError>> {
         Box::pin(async move {
             let mut meta = BodyMeta::new(BodyRole::Upload);
-            meta.label = Some(capped(&info.path));
+            meta.label = Some(access::escaped(&capped(&info.path)));
             meta.stream = self.ctx.wire.as_ref().map(|w| w.id());
             let writer = self
                 .ctx

@@ -99,7 +99,7 @@ impl UploadSink for RecorderSink {
                 label(&meta.origin, "origin"),
                 meta.label.as_deref().unwrap_or("")
             );
-            let body = BodyCapture::open(&self.ctx, &name).await;
+            let body = BodyCapture::open(&self.ctx, &access::escaped(&name)).await;
             Ok(Box::new(RecorderWriter {
                 body,
                 index: meta.index,
