@@ -768,7 +768,7 @@ impl StoreRetention {
                 return Ok(Vec::new());
             }
             self.events.apply_retention(policy).await?;
-            Ok(self.events.retention_drift(policy).await?.into_all())
+            self.events.retention_drift(policy).await
         };
         match done.await {
             Ok(drift) => drift,
@@ -1290,13 +1290,7 @@ impl RetentionApplier for StoreRetention {
                 .map(|why| format!("retention has not started: {why}"))
                 .into_iter()
                 .collect();
-            out.extend(
-                self.events
-                    .retention_drift(&policy)
-                    .await
-                    .map_err(text)?
-                    .into_all(),
-            );
+            out.extend(self.events.retention_drift(&policy).await.map_err(text)?);
             for (_, bucket) in self.named_buckets() {
                 out.extend(bucket.retention_drift(&policy).await.map_err(text)?);
             }

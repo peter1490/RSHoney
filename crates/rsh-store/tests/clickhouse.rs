@@ -812,7 +812,7 @@ async fn retention_read_back(c: &Container) -> R<()> {
         .retention_drift(&cold)
         .await
         .map_err(err("drift cold"))?;
-    if !drift.rules.iter().any(|d| d.contains("has no rule to")) {
+    if !drift.iter().any(|d| d.contains("has no rule to")) {
         return Err(format!("{drift:?}"));
     }
 
@@ -830,7 +830,6 @@ async fn retention_read_back(c: &Container) -> R<()> {
         .await
         .map_err(err("drift tampered"))?;
     let told: Vec<&String> = drift
-        .rules
         .iter()
         .filter(|d| d.contains("deletes rows by itself"))
         .collect();

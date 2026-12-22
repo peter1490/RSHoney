@@ -406,10 +406,7 @@ async fn holds_no_delete_rule(w: &World) -> bool {
         .retention_drift(&RetentionPolicy::default())
         .await
         .unwrap();
-    !drift
-        .rules
-        .iter()
-        .any(|d| d.contains("deletes rows by itself"))
+    !drift.iter().any(|d| d.contains("deletes rows by itself"))
 }
 
 /// Whether the events store holds the rules (the tier moves) of `policy`.

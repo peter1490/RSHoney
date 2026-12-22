@@ -34,7 +34,7 @@ use crate::events::schema::{
 use crate::events::sql::{self, Builder, Sql, ident};
 use crate::events::{
     DeleteRequest, EventBatch, EventStore, EventStream, InsertReport, PreparedEvent,
-    RetentionDrift, require_whole_days,
+    require_whole_days,
 };
 use crate::health::{HealthReport, SchemaVersion};
 use crate::http::{bounded_text, transport_error};
@@ -556,10 +556,10 @@ impl ClickHouseEventStore {
             .await
     }
 
-    async fn ttl_drift(&self, policy: &RetentionPolicy) -> StoreResult<RetentionDrift> {
+    async fn ttl_drift(&self, policy: &RetentionPolicy) -> StoreResult<Vec<String>> {
         let tables = self.tables();
         let found = self.table_ttls(&tables).await?;
-        let mut out = RetentionDrift::default();
+        let mut out = Vec::new();
         for (i, (table, found)) in tables.iter().zip(found).enumerate() {
             let expected = if i == 0 {
                 schema::events_ttl_rules(policy)
@@ -567,10 +567,8 @@ impl ClickHouseEventStore {
                 Vec::new()
             };
             match found {
-                Ok(held) => out
-                    .rules
-                    .extend(schema::ttl_differences(table, &expected, &held)),
-                Err(e) => out.rules.push(format!("{table}: {e}")),
+                Ok(held) => out.extend(schema::ttl_differences(table, &expected, &held)),
+                Err(e) => out.push(format!("{table}: {e}")),
             }
         }
         Ok(out)
@@ -1251,7 +1249,7 @@ impl EventStore for ClickHouseEventStore {
     fn retention_drift<'a>(
         &'a self,
         policy: &'a RetentionPolicy,
-    ) -> BoxFuture<'a, StoreResult<RetentionDrift>> {
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
         Box::pin(self.ttl_drift(policy))
     }
 
