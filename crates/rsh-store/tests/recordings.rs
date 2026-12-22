@@ -6,16 +6,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use rsh_base::{Env, TestEnv};
 use rsh_core::digest::Sha256Digest;
 use rsh_core::ids::Id;
 use rsh_core::ports::ObjectStore;
 use rsh_core::{Severity, Timestamp};
+use rsh_store::StoreResult;
 use rsh_store::config::QueryLimits;
 use rsh_store::events::MemoryEventStore;
 use rsh_store::jobs::{
-    Buckets, Jobs, Manifest, ManifestReader, NewRecording, RecordingExpiryReport, UnnamedWalk,
-    recordings_since, register_recording,
+    Buckets, Jobs, Manifest, ManifestReader, NewRecording, RecordingExpiryReport, StepGate,
+    UnnamedWalk, recordings_since, register_recording,
 };
 use rsh_store::objects::{MemoryObjects, ObjectKind, ObjectStoreExt};
 use rsh_store::retention::RetentionPolicy;
@@ -524,6 +526,44 @@ async fn an_object_offered_again_lately_stays_until_its_session_is_known() {
     let report = w.expire().await;
     assert_eq!(report.deleted, 1, "A goes: {report:?}");
     assert!(w.has(again).await, "B names it");
+}
+
+/// Offers the bytes again while the job waits to delete them, as a farm node may at any time.
+struct OffersMeanwhile<'a>(&'a MemoryObjects, Vec<String>);
+
+impl StepGate for OffersMeanwhile<'_> {
+    fn before_delete(&self, _: Duration) -> BoxFuture<'_, StoreResult<bool>> {
+        Box::pin(async move {
+            for bytes in &self.1 {
+                self.0
+                    .put(Bytes::from(bytes.clone()))
+                    .await
+                    .expect("offered again");
+            }
+            Ok(true)
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_object_offered_while_its_delete_waits_stays() {
+    let w = World::new().await;
+    let a = w.record(&["payload"], "203.0.113.1").await;
+    w.advance(40);
+    w.list().await;
+    // Both objects, so that whichever the job reaches first is offered after its first look.
+    let manifest = World::manifest_bytes(&a.session, &a.objects);
+    let gate = OffersMeanwhile(&w.captures, vec!["payload".into(), manifest]);
+    let jobs = w.jobs();
+    let mut walk = jobs.recording_walk();
+    while !walk.done() {
+        jobs.expire_recordings_step(&mut walk, false, &BTreeSet::new(), Some(&gate))
+            .await
+            .unwrap();
+    }
+    assert!(w.has(a.objects[0]).await, "{:?}", walk.report);
+    assert!(w.has(a.manifest).await, "{:?}", walk.report);
+    assert_eq!(walk.report.deferred, 1, "{:?}", walk.report);
 }
 
 #[tokio::test]

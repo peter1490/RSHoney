@@ -354,8 +354,10 @@ These are the interpretations, and they are assumptions:
     (`ObjectStoreExt::seen_again`; in S3 a `<object key>.seen` key, so that the farm's
     `sha256/*` right covers it, and no listing reads it as an object). Farm nodes must be
     built with this crate for the mark to exist. On a versioned or object-locked bucket each
-    re-offer adds a version of the mark, and no rule here removes old ones. A delete that lands between an uploader's mark and its second look is the window
-    left: the uploader then writes the object again.
+    re-offer adds a version of the mark, and no rule here removes old ones. The mark is looked at again right before the
+    delete. An upload of the same bytes that marks and looks between that look and the delete
+    believes them stored: that window, one request long, is left. So is a session that stays
+    open, or whose events wait in the workers, more than 7 days after it uploaded.
   - `set_case_legal_hold` lists and locks the recordings of a case's sessions and reports how
     many are not listed. `erase_source` removes the source's recordings, those of held cases
     apart. `count_unnamed_step` counts objects that no row names; they are never deleted.

@@ -1162,10 +1162,16 @@ impl Jobs<'_> {
                 return Ok(Removed::Yield);
             }
             let delete = async {
+                // Looked at once more, the gate may have waited: what is left unguarded is an
+                // offer between this look and the delete.
+                let again = store.seen_again(&digest).await?;
+                if again.is_some_and(|a| a > recent_from) {
+                    return Ok::<_, StoreError>(None);
+                }
                 if removal.purge {
-                    store.purge_versions(&digest).await.map(|n| n > 0)
+                    store.purge_versions(&digest).await.map(|n| Some(n > 0))
                 } else {
-                    store.delete(&digest).await
+                    store.delete(&digest).await.map(Some)
                 }
             };
             match tokio::time::timeout(DELETE_TIMEOUT, delete).await {
@@ -1174,7 +1180,8 @@ impl Jobs<'_> {
                     counted.failure = Some("the delete did not finish in time".into());
                     return Ok(Removed::Later);
                 }
-                Ok(Ok(deleted)) => {
+                Ok(Ok(None)) => later = true,
+                Ok(Ok(Some(deleted))) => {
                     if deleted {
                         counted.objects += 1;
                         counted.bytes = counted.bytes.saturating_add(info.size);
