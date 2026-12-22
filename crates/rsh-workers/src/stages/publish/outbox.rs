@@ -146,6 +146,11 @@ impl OutboxState {
                 self.withdrawn.insert(e.id.clone());
             }
         }
+        // What is taken back here no longer waits to be: its id comes back when the value is
+        // published again.
+        for e in &out {
+            self.withdrawn.remove(&e.id);
+        }
         self.free_cursors(&out);
         out
     }
@@ -204,9 +209,11 @@ impl OutboxState {
         all.sort_by_key(|e| e.seq);
         for mut e in all {
             if self.delivered.contains(&e.id) {
+                self.withdrawn.remove(&e.id);
                 continue;
             }
             if delivered_elsewhere.contains(&e.id) {
+                self.withdrawn.remove(&e.id);
                 self.delivered.insert(e.id.clone(), ());
                 continue;
             }
@@ -643,5 +650,45 @@ impl Delivery {
             let _ = engine.shutdown(grace).await;
         }
         let _ = self.pump(st, true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rsh_publish::indicator::IndicatorValue;
+    use serde_json::json;
+
+    /// An indicator publication staged and committed.
+    fn committed(state: &mut OutboxState, id: &str) {
+        let item = DeliveryItem {
+            id: id.to_owned(),
+            kind: ItemKind::Feed,
+            severity: None,
+            body: json!({}),
+        };
+        let indicator = Indicator {
+            value: IndicatorValue::Address {
+                value: "192.0.2.1".parse().expect("address"),
+            },
+            cursor: "feed|address:192.0.2.1".to_owned(),
+        };
+        state.stage(id.to_owned(), "feed".to_owned(), item, Some(indicator));
+        let entry = state.staged.pop_front().expect("staged");
+        state.committed.push_back(entry);
+    }
+
+    #[test]
+    fn what_is_taken_back_is_not_taken_back_again() {
+        let mut state = OutboxState::new(&StateLimits::default());
+        committed(&mut state, "pub-1");
+        // The lists forbade it as it was about to be sent, and changed before the next pump.
+        state.withdrawn.insert("pub-1".to_owned());
+        assert_eq!(state.withdraw(|_| true).len(), 1);
+        assert!(state.withdrawn.is_empty(), "{:?}", state.withdrawn);
+        // Once nothing forbids it, it is published again: under the same id.
+        committed(&mut state, "pub-1");
+        assert!(state.release_withdrawn().is_empty());
+        assert_eq!(state.committed.len(), 1);
     }
 }
