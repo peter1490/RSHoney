@@ -1,8 +1,8 @@
 import { BellOff, Check, FolderPlus, Link2, UserPlus } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router';
-import { isApiError, useApiQuery } from '@/api';
-import type { AlertView, CloseReason } from '@/api/schemas';
+import { isApiError, mayHaveBeenDone, useApiQuery } from '@/api';
+import type { AlertSessionCoverage, AlertView, CloseReason } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useAuth } from '@/auth';
@@ -11,6 +11,7 @@ import {
   Button,
   Card,
   ConfirmDialog,
+  CUT_ALERT_RULE,
   cx,
   Dialog,
   ErrorState,
@@ -18,6 +19,7 @@ import {
   Page,
   PageHeader,
   Select,
+  SessionCoverageNote,
   SeverityBadge,
   SkeletonText,
   Textarea,
@@ -203,10 +205,15 @@ function LinkCaseDialog({
   alert,
   onClose,
   onStale,
+  onUnsure,
+  onLinked,
 }: {
   alert: AlertView;
   onClose: () => void;
   onStale: () => void;
+  /** The link may have been stored although the answer was a failure: read the alert again. */
+  onUnsure: () => void;
+  onLinked: (coverage: AlertSessionCoverage | null) => void;
 }) {
   const actions = useAlertActions();
   const toast = useToast();
@@ -215,12 +222,15 @@ function LinkCaseDialog({
   const open = (cases.data?.items ?? []).filter((c) => c.status !== 'closed');
   const submit = async () => {
     if (!value.trim()) return;
+    onLinked(null);
     try {
-      await actions.linkCase(alert, value.trim());
+      const r = await actions.linkCase(alert, value.trim());
+      onLinked(r.body.evidence_sessions ?? null);
       toast.show({ title: 'Alert linked to the case', tone: 'success' });
       onClose();
     } catch (err) {
       if (isApiError(err) && err.isPreconditionFailed) onStale();
+      else if (mayHaveBeenDone(err)) onUnsure();
     }
   };
   const err = actions.link.error;
@@ -353,6 +363,7 @@ export function AlertPage() {
   const actions = useAlertActions();
   const [dialog, setDialog] = useState<Dialogs>(null);
   const [stale, setStale] = useState(false);
+  const [coverage, setCoverage] = useState<AlertSessionCoverage | null>(null);
   const back = withGlobalParams(paths.alerting, location.search);
 
   if (res.isPending)
@@ -449,6 +460,7 @@ export function AlertPage() {
             This alert changed since it was opened. It was reloaded: check it and try again.
           </p>
         )}
+        {coverage && <SessionCoverageNote coverage={coverage} />}
         {a.decoy_id && <InternalDecoyCallout decoyId={a.decoy_id} />}
         {firstSession && <ExposureCallout sessionId={firstSession} />}
         <section className={styles.callout} aria-label="Severity meaning">
@@ -540,6 +552,15 @@ export function AlertPage() {
         </div>
         <Card title="Evidence">
           <div className={styles.stack}>
+            {a.sessions_cut && (
+              <p style={{ margin: 0 }}>
+                {formatInt((a.sessions ?? []).length)} sessions are listed of{' '}
+                {typeof a.sessions_total === 'number'
+                  ? `at least ${formatInt(a.sessions_total)}`
+                  : 'more'}
+                . {CUT_ALERT_RULE}
+              </p>
+            )}
             <ul className={styles.list} aria-label="Sessions of this alert">
               {(a.sessions ?? []).map((s) => (
                 <li key={s}>
@@ -575,7 +596,13 @@ export function AlertPage() {
         <AssignDialog alert={a} onClose={() => setDialog(null)} onStale={onStale} />
       )}
       {dialog === 'case' && (
-        <LinkCaseDialog alert={a} onClose={() => setDialog(null)} onStale={onStale} />
+        <LinkCaseDialog
+          alert={a}
+          onClose={() => setDialog(null)}
+          onStale={onStale}
+          onUnsure={() => void res.refetch()}
+          onLinked={setCoverage}
+        />
       )}
       {dialog === 'close' && (
         <CloseDialog alert={a} onClose={() => setDialog(null)} onStale={onStale} />

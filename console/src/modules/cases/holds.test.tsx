@@ -6,8 +6,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import type { CaseRow, CaseView } from '@/api/schemas';
 import { paths } from '@/app/paths';
-import { renderApp, TEST_NOW, testRuntime, type TestRuntime } from '@/test/utils';
+import { renderApp, TEST_NOW, TEST_SEED, testRuntime, type TestRuntime } from '@/test/utils';
 import { keptSentence } from './case/HoldPanel';
+import { artifactName } from './mock';
 
 async function pickCase(runtime: TestRuntime, test: (c: CaseRow) => boolean): Promise<CaseRow> {
   const r = await runtime.transport.call('listCases', { query: { limit: 200 } });
@@ -265,5 +266,48 @@ describe('How long a case keeps its evidence', () => {
       /^The legal period ended 2026-02-01.*may expire\. Files attached to it are still kept\.$/,
     );
     expect(keptSentence(base, now)).toMatch(/^Closed before a date was written on it/);
+  });
+});
+
+describe('Alerts and artifacts as case items', () => {
+  it('says how much of a cut alert the case keeps, after attaching it and on its row', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const alerts = (await runtime.transport.call('listAlerts', { query: { limit: 500 } })).body;
+    const alert = alerts.items.find((a) => a.sessions_total === 210);
+    if (!alert) throw new Error('no cut alert');
+    const c = await openCase(runtime);
+    renderApp({ path: paths.case(c.id), runtime });
+    const form = await screen.findByRole('form', { name: 'Attach an item' });
+    await user.selectOptions(within(form).getByRole('combobox', { name: 'Kind' }), 'alert');
+    await user.type(within(form).getByRole('textbox', { name: 'Identifier' }), alert.id);
+    await user.click(within(form).getByRole('button', { name: 'Attach' }));
+    const kept = await screen.findByRole('alert', { name: 'Sessions kept as evidence' });
+    expect(kept).toHaveTextContent('keeps 32 of at least 210 sessions');
+    const table = screen.getByRole('table', { name: 'Attached objects' });
+    expect(await within(table).findByText(/At least 210 sessions/)).toHaveTextContent(
+      'the alert lists only some of them. A case keeps them all only when the alert is grouped',
+    );
+  });
+
+  it('accepts an art_ identifier a stored event names, and shows why another is refused', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const c = await openCase(runtime);
+    renderApp({ path: paths.case(c.id), runtime });
+    const form = await screen.findByRole('form', { name: 'Attach an item' });
+    await user.selectOptions(within(form).getByRole('combobox', { name: 'Kind' }), 'artifact');
+    const id = within(form).getByRole('textbox', { name: 'Identifier' });
+    expect(id).toHaveAccessibleDescription('art_… or a SHA-256');
+    await user.type(id, 'art_00000000000000000000000000');
+    await user.click(within(form).getByRole('button', { name: 'Attach' }));
+    expect(await within(form).findByText(/no stored event names a file/)).toHaveTextContent(
+      "paste the file's SHA-256",
+    );
+    await user.clear(id);
+    await user.type(id, artifactName(TEST_SEED, 0));
+    await user.click(within(form).getByRole('button', { name: 'Attach' }));
+    const notifications = screen.getByRole('region', { name: 'Notifications' });
+    expect(await within(notifications).findByText('Artifact attached')).toBeVisible();
   });
 });

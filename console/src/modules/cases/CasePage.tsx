@@ -2,7 +2,7 @@ import { FileArchive, Pencil, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { isApiError } from '@/api';
-import type { CaseView } from '@/api/schemas';
+import type { AlertSessionCoverage, CaseView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -39,7 +39,15 @@ import { paths, parseAttach, type AttachTarget } from '@/app/paths';
 
 type CaseTab = 'items' | 'timeline' | 'evidence';
 
-function AttachBanner({ c, target }: { c: CaseView; target: AttachTarget }) {
+function AttachBanner({
+  c,
+  target,
+  onAttached,
+}: {
+  c: CaseView;
+  target: AttachTarget;
+  onAttached: (coverage: AlertSessionCoverage | null) => void;
+}) {
   const add = useAddCaseItem();
   const toast = useToast();
   const setParams = useSetSearchParams();
@@ -48,8 +56,10 @@ function AttachBanner({ c, target }: { c: CaseView; target: AttachTarget }) {
   const already = (c.items ?? []).some((i) => i.kind === target.kind && i.ref_id === target.ref);
   const label = ITEM_KIND_LABEL[target.kind].toLowerCase();
   const attach = async () => {
+    onAttached(null);
     try {
-      await add.add(c.id, { kind: target.kind, ref_id: target.ref });
+      const r = await add.add(c.id, { kind: target.kind, ref_id: target.ref });
+      onAttached(r.body.evidence_sessions ?? null);
       toast.show({ title: `${ITEM_KIND_LABEL[target.kind]} attached`, tone: 'success' });
       setParams({ attach: null });
     } catch (err) {
@@ -171,6 +181,8 @@ export function CasePage() {
   const [attachParam] = useSearchParamState('attach', '');
   const setParams = useSetSearchParams();
   const [dialog, setDialog] = useState<'edit' | 'sync' | 'export' | null>(null);
+  // `evidence_sessions` of the alert attached last: kept here, past the banner that attached it.
+  const [coverage, setCoverage] = useState<AlertSessionCoverage | null>(null);
   const canEdit = useOperationAccess('updateCase');
   const canSync = useOperationAccess('syncCase');
   const canExport = useOperationAccess('exportCaseEvidence');
@@ -255,12 +267,12 @@ export function CasePage() {
         }
       />
       <NotConfiguredNotice operation="syncCase" consequence="This case is not synchronised." />
-      {attach && <AttachBanner c={c} target={attach} />}
+      {attach && <AttachBanner c={c} target={attach} onAttached={setCoverage} />}
       <div className={styles.split}>
         <div>
           <Tabs label="Case views" idPrefix="case" tabs={tabs} value={tab} onChange={setTab} />
           <TabPanel idPrefix="case" tabId={tab}>
-            {tab === 'items' && <ItemsPanel c={c} />}
+            {tab === 'items' && <ItemsPanel c={c} coverage={coverage} onAttached={setCoverage} />}
             {tab === 'timeline' && <TimelinePanel c={c} />}
             {tab === 'evidence' && (
               <EvidencePanel

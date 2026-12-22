@@ -49,6 +49,17 @@ Access: reads need `data.read`; triage needs `cases.write`; rules, routes, suppr
 windows and drafts need `detection.write`; webhooks need `admin.manage`. A control the caller cannot
 use is disabled with the reason. None of these is a two-person change, so no approval is filed.
 
+## Alerts as evidence of a case
+
+- An alert with `sessions_cut` says how many sessions are listed of `sessions_total` (a lower
+  bound), and that a case keeps them all only when the alert is grouped by source address or
+  decoy.
+- After linking, `evidence_sessions` says how many the case keeps, and warns when that is not
+  all of them.
+- Moving an alert out of a case that is on hold, or closed inside its legal period, answers
+  409: the server's text is shown. A link that failed although it may have been stored reads
+  the alert again.
+
 ## Operations used
 
 All 50 of `detection`: `listAlerts`, `getAlert`, `acknowledgeAlert`, `assignAlert`,

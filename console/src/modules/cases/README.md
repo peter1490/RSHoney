@@ -29,6 +29,13 @@ release of a hold is filed as an admin change (`requestAdminChange`, kind
 - A change that may have been made although it failed (`updateCase`, `addCaseItem`) reads the
   cases again.
 
+## Items
+
+- An alert item with `sessions_total` says that the alert lists only some of its sessions; after
+  attaching an alert, `evidence_sessions` says how many the case keeps and whether that is all.
+- An artifact is named by its SHA-256 or an `art_…` identifier; one that no stored event names is
+  refused with the server's text.
+
 ## Links in and out
 
 Links (`src/app/paths.ts`): `paths.cases`, `case(id, tab?)`, `caseEvidenceExport(id, exportId)`,
