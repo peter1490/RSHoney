@@ -12,18 +12,19 @@ Two rules drive every decision (the full plan is in [`docs/`](docs/README.md)):
 
 ## Status
 
-Development build, not deployed anywhere. Everything binds to loopback in development.
+Development build. Everything binds to loopback in development; read [Safety](#safety) before exposing a decoy.
 
 | Area | State |
 |---|---|
 | Protocol engines | 17 services attached to the farm: HTTP (1.x and 2, with TLS), SSH, Telnet, FTP, SMTP, IMAP, POP3, SMB, RDP, LDAP, Kerberos, MySQL, PostgreSQL, TDS, Redis, IKE, SNMP. Each is tested with unit, integration and property tests on hostile input |
-| Verified against a real system | **nginx 1.30.9 and 1.28.3**: byte-exact on the 157 plain-TCP probes of the core HTTP set, with a statistical timing gate ([results](profiles/README.md)). **vsftpd 3.0.5**: byte-exact on 73 lab probes, 57 scripted conversations, curl and Python `ftplib`. **MySQL 8.4.13**: 48 of 50 lab probes byte-exact (the per-installation key differs by nature), Oracle's client 18 of 19 actions. **Redis 8.12.2**: 75 of 85 lab probes byte-exact, every difference explained (no replication emulation yet). For these three, timing is not yet comparable and each crate's README lists what is still assumed. In progress: Apache httpd, WordPress, OpenSSH, Postfix, PostgreSQL, OpenLDAP, Samba, and TLS for all of them |
-| Not verified | Every other persona in the tree is marked `illustrative-*` and `UNVERIFIED`. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have yet |
+| Verified against a real system | HTTP profiles compiled from captures and gated on bytes and timing ([results](profiles/README.md)): **nginx 1.30.9 and 1.28.3** (157 plain-TCP probes of the core set), **Apache httpd 2.4.72** (core set and 233 class probes), **WordPress 7.2.0** (the 13 plain-HTTP probes only). Engines with a persona captured from the real server and an offline byte-for-byte replay test: **vsftpd 3.0.5** (73 lab probes, 57 conversations, curl, Python `ftplib`), **PostgreSQL 18.7** (161 scenarios; 58 of 60 lab probes, the two differences are random SCRAM values), **MySQL 8.4.13** (48 of 50 lab probes; Oracle's client 18 of 19 actions), **Redis 8.12.2** (75 of 85 lab probes, no replication emulation yet). Captured personas for **OpenSSH 10.0p1, Postfix 3.10.13, OpenLDAP 2.6.10 and Samba 4.22.11** are in the tree; their comparison on the current code is in progress. Each crate's README lists what is still assumed |
+| Not verified | **TLS**: no TLS persona is captured from a real server yet, so probes over TLS are neither compiled nor gated (229 of the 242 WordPress probes, 19 of the core HTTP set). **Timing** of the stream engines, and scanner-tool and fingerprint parity for most services. Every persona named `illustrative-*` is written from memory and marked `UNVERIFIED`. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have |
 | Farm | Desired state from the API, listeners, session pipeline, replica and twin hand-over, kill switches, tunnel front end for edge sensors, default-deny egress |
 | Data pipeline | Farm → NATS JetStream → workers → ClickHouse, PostgreSQL and S3 → API. Proven end to end on real back ends by an integration test |
 | Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server |
 | End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services, a scripted attack and 26 checks through the API ([how to run](deploy/dev/README.md)) |
-| Deployment | Development stack in `deploy/dev`. Container images, Kubernetes, OpenTofu and Ansible material in `deploy/` is written and linted, not yet run against real infrastructure |
+| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained ([limits](deploy/compose/README.md)); tested on Docker Desktop (arm64) only. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
+| CI | GitHub Actions on every push: rustfmt, clippy, tests on x86_64 and aarch64, console, dependency audit and licences, SBOM, images |
 
 ## Layout
 
