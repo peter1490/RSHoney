@@ -63,6 +63,69 @@ describe('Uploading a release bundle', () => {
     expect(result).toHaveTextContent('nothing was published');
   });
 
+  it('says beforehand that an upload nothing uses is only stored', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    await register(runtime);
+    const { card } = await openVersion(runtime);
+    await waitFor(() =>
+      expect(within(card).getByRole('note', { name: 'What an upload does' })).toHaveTextContent(
+        'No deployed decoy uses this version: this upload is stored and nothing is published.',
+      ),
+    );
+  });
+
+  it('says beforehand that a fleet version in use is published at once', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    const decoys = (await runtime.transport.call('listDecoys', { query: { limit: 200 } })).body
+      .items;
+    const versions = (
+      await runtime.transport.call('listProfileVersions', { query: { limit: 200 } })
+    ).body.items;
+    const used = versions.find(
+      (v) =>
+        v.spec.channel === 'fleet' &&
+        decoys.some(
+          (d) =>
+            d.spec.lifecycle === 'active' &&
+            d.spec.profiles.some((b) => b.profile === v.spec.profile),
+        ),
+    );
+    if (!used) throw new Error('no fleet version in use');
+    renderApp({ path: paths.profileVersion(used.spec.profile), runtime });
+    const card = await screen.findByRole('region', { name: 'Release bundle' });
+    await waitFor(() =>
+      expect(within(card).getByRole('alert', { name: 'What an upload does' })).toHaveTextContent(
+        /this upload is published at once and reaches its farm nodes without a promotion/,
+      ),
+    );
+    expect(card).not.toHaveTextContent('reaches no node');
+  });
+
+  it('says beforehand which nodes a development version in use goes to, and it is so', async () => {
+    const runtime = testRuntime({ roles: ['deception'] });
+    const v = await register(runtime);
+    const decoys = (await runtime.transport.call('listDecoys', { query: { limit: 200 } })).body
+      .items;
+    const live = decoys.find((d) => d.spec.lifecycle === 'active' && d.spec.profiles.length === 1);
+    const binding = live?.spec.profiles[0];
+    if (!live || !binding) throw new Error('no live decoy');
+    await runtime.transport.call('replaceDecoy', {
+      path: { id: live.id },
+      body: { ...live.spec, profiles: [{ ...binding, profile: v.spec.profile }] },
+      ifMatch: live.meta.etag,
+    });
+    const { user, card, input } = await openVersion(runtime);
+    await waitFor(() =>
+      expect(within(card).getByRole('alert', { name: 'What an upload does' })).toHaveTextContent(
+        'A deployed decoy uses this version: this upload is published at once. Of the farm nodes, only those labelled rsh.development-releases get it.',
+      ),
+    );
+    await user.upload(input, file('manifest.yaml', MANIFEST));
+    await user.click(within(card).getByRole('button', { name: 'Upload bundle' }));
+    const result = await within(card).findByRole('status', { name: 'Upload result' });
+    expect(result).toHaveTextContent('no farm node gets it until it is promoted');
+  });
+
   it('shows the server refusal of another manifest, after warning', async () => {
     const runtime = testRuntime({ roles: ['deception'] });
     await register(runtime);

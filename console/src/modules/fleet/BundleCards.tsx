@@ -1,12 +1,18 @@
 /**
  * The release of a registered version: its bundle's upload, and which farm nodes say they run
- * it. An upload stores files; promotion decides what nodes get, and only a node's report says
- * what it runs.
+ * it. The channel decides which nodes may get a version; where a deployed decoy already uses
+ * it, an upload is published at once. Only a node's report says what it runs.
  */
 
 import { useState } from 'react';
 import { Link, useLocation } from 'react-router';
-import type { BundleUploaded, NodeHealth, ProfileVersion, ReleaseInUse } from '@/api/schemas';
+import type {
+  BundleUploaded,
+  NodeHealth,
+  ProfileVersion,
+  ReleaseChannel,
+  ReleaseInUse,
+} from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useOperationAccess } from '@/auth';
@@ -27,6 +33,26 @@ interface Picked {
   files: BundleFile[];
   /** SHA-256 of `manifest.yaml`, `null` when there is none. */
   manifest: string | null;
+}
+
+/**
+ * What an upload does as things stand, as the server's handler decides it. `deployed` counts the
+ * deployed decoys that use the version; `null`: not known.
+ */
+function uploadEffect(channel: ReleaseChannel, deployed: number | null): string {
+  if (channel === 'withdrawn') return 'This version is withdrawn: the server refuses an upload.';
+  const development = channel === 'development';
+  if (deployed === null)
+    return `Whether a deployed decoy uses this version is not known here. If one does, this upload is published at once${development ? ', and of the farm nodes only those labelled rsh.development-releases get it' : ' and reaches its farm nodes without a promotion'}.`;
+  if (deployed === 0)
+    return 'No deployed decoy uses this version: this upload is stored and nothing is published.';
+  const who =
+    deployed === 1
+      ? 'A deployed decoy uses this version'
+      : `${formatInt(deployed)} deployed decoys use this version`;
+  return development
+    ? `${who}: this upload is published at once. Of the farm nodes, only those labelled rsh.development-releases get it.`
+    : `${who}: this upload is published at once and reaches its farm nodes without a promotion.`;
 }
 
 function Uploaded({ result }: { result: BundleUploaded }) {
@@ -62,7 +88,14 @@ function Uploaded({ result }: { result: BundleUploaded }) {
   );
 }
 
-export function BundleUploadCard({ version }: { version: ProfileVersion }) {
+export function BundleUploadCard({
+  version,
+  deployed,
+}: {
+  version: ProfileVersion;
+  /** Deployed decoys that use the version; `null` while that is not known. */
+  deployed: number | null;
+}) {
   const access = useOperationAccess('uploadProfileBundle');
   const upload = useUploadProfileBundle();
   const [picked, setPicked] = useState<Picked | null>(null);
@@ -108,9 +141,12 @@ export function BundleUploadCard({ version }: { version: ProfileVersion }) {
     <Card title="Release bundle" subtitle="The files nodes run for this version">
       <div className={styles.stack}>
         <p className={styles.small} style={{ margin: 0 }}>
-          Upload the signed bundle of this version: its manifest must be the registered one. An
-          upload alone reaches no node; promotion does. {CHANNEL_RULE}
+          Upload the signed bundle of this version: its manifest must be the registered one.{' '}
+          {CHANNEL_RULE}
         </p>
+        <Banner tone={deployed === 0 || withdrawn ? 'info' : 'warning'} label="What an upload does">
+          {uploadEffect(version.channel, deployed)}
+        </Banner>
         <Field label="Bundle folder" hint="At most 2,000 files, 24 MiB in all, 16 MiB a file.">
           <input
             type="file"
