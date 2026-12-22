@@ -355,6 +355,20 @@ one object for a request, and nothing can compose two. Not kept this way: pipeli
 discarded after a closing answer and a body drained after an early answer (both are in the
 recording), and the requests a decoy pushes itself.
 
+**Publication behind the answer.** No HTTP answer waits for the recording's sink. A request's
+event, and the TLS handshake's, go to a queue of the connection: one task stores their objects
+and publishes them in order, so an event leaves once the sink has taken what it names. The
+queue holds `limits.publish_queue` events (16) and `limits.publish_queue_bytes` (1 MiB) of
+the connection policy; past either, the next request is not handled until there is room,
+which a client sees as a busy server, and nothing is dropped. The other events of a request
+(credential, honeytoken, anomaly) do not wait. A session that ends empties its queue before
+its summary (20 s at most). A cancelled one has 1 s: the events left then go out with
+`request_not_kept` or `request_body_not_kept` set to `stopped`. A request that was being
+handled or was waiting for room is recorded too (`rshoney.response.cause: cancelled`,
+`answered: false`). Lost at a hard stop (the process killed, or a session task that does not
+end within the node's two seconds): the queued events and their objects; the recording's
+raw streams are lost with them.
+
 **Access mark.** The recorder's manifest has no field that says who may read an artifact, so
 an object that holds, or may hold, a credential has `access=credential` at the end of its
 label, and its event says `rshoney.capture.request_access: credential`. That is a request

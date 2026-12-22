@@ -202,8 +202,7 @@ impl H2Front {
         let raw = view::h2_to_h1_bytes(&v);
         let mut ex = ExchangeIn::new(key, &v, raw, true);
         ex.cut = v.body_length > u64::try_from(v.body.len()).unwrap_or(u64::MAX);
-        ex.streamed_body = (!streamed.in_kept).then_some(streamed.body_ref);
-        ex.body_not_kept = streamed.not_kept;
+        ex.streamed_body = (!streamed.in_kept).then(|| Mutex::new(streamed.body));
         let reply = self.session.exchange(ex).await;
         self.plan_of(reply)
     }
@@ -219,7 +218,7 @@ impl H2Front {
         let raw = view::h2_to_h1_bytes(&v);
         let mut ex = ExchangeIn::new(key, &v, raw, true);
         // Nothing is read before the answer: the tunnel's bytes are recorded below.
-        ex.streamed_body = Some(None);
+        ex.streamed_body = Some(Mutex::default());
         let reply = self.session.exchange(ex).await;
         let plan = self.plan_of(reply);
         let r = match plan {
@@ -241,8 +240,9 @@ impl H2Front {
             .session
             .stream_body(&mut body, 0, "http2-connect-tunnel", None)
             .await;
-        self.session.tunnel_closed(key, &authority, &streamed);
-        if streamed.complete {
+        let complete = streamed.complete;
+        self.session.tunnel_closed(key, &authority, streamed).await;
+        if complete {
             // The client closed its side: close ours.
             let _ = writer.data(Bytes::new(), true).await;
         }

@@ -67,6 +67,12 @@ pub struct Limits {
     pub stored_request_bytes: usize,
     /// Most requests of a connection kept that way.
     pub stored_requests: u32,
+    /// For a caller that stores and publishes a request's record behind its answer (the
+    /// farm): most records of a connection waiting before the next request waits too. The
+    /// engine only carries the value.
+    pub publish_queue: usize,
+    /// The same, for the bytes those records hold.
+    pub publish_queue_bytes: usize,
     /// Whether `max_request_line` and `max_header_line` count the line terminator (CRLF or
     /// LF). When false they bound the line content only.
     pub count_terminator: bool,
@@ -94,6 +100,8 @@ impl Default for Limits {
             close_grace_bytes: 256 * 1024,
             stored_request_bytes: 64 * 1024,
             stored_requests: 1024,
+            publish_queue: 16,
+            publish_queue_bytes: 1024 * 1024,
             count_terminator: true,
             line_cutoff: LineCutoff::Exceeded,
             max_leading_empty_lines: None,
@@ -556,6 +564,8 @@ pub enum PolicyError {
         "limits.stored_request_bytes must be at most 16 MiB and stored_requests at most 65,536"
     )]
     StoredRequestsTooLarge,
+    #[error("limits.publish_queue must be 1 to 1,024 and publish_queue_bytes 1 to 64 MiB")]
+    PublishQueue,
     #[error("timeouts.{0} must be greater than zero")]
     ZeroTimeout(&'static str),
     #[error("max_requests must be greater than zero")]
@@ -583,6 +593,11 @@ impl ConnPolicy {
         }
         if l.stored_request_bytes > 16 << 20 || l.stored_requests > 1 << 16 {
             return Err(PolicyError::StoredRequestsTooLarge);
+        }
+        if !(1..=1024).contains(&l.publish_queue)
+            || !(1..=64 << 20).contains(&l.publish_queue_bytes)
+        {
+            return Err(PolicyError::PublishQueue);
         }
         if l.read_chunk > 1024 * 1024 {
             return Err(PolicyError::ReadChunkTooLarge);

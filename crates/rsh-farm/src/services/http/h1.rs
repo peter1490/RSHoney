@@ -95,8 +95,8 @@ impl HttpHandler for H1Front {
                 h2: false,
                 head_request,
                 streamed_body: None,
-                body_not_kept: None,
                 cut,
+                done: Default::default(),
             })
             .await;
         match reply {
@@ -128,8 +128,8 @@ impl HttpHandler for H1Front {
                 h2: false,
                 head_request: head.method.as_slice().eq_ignore_ascii_case(b"HEAD"),
                 streamed_body: None,
-                body_not_kept: None,
                 cut: false,
+                done: Default::default(),
             })
             .await;
         match early {
@@ -163,9 +163,14 @@ impl HttpHandler for H1Front {
                         view: view::from_h1(request),
                         raw: raw_request(request),
                         head_raw: Some(request.head.raw.bytes().clone()),
+                        h2: false,
                         cut: !request.body.complete,
                         cause,
+                        answered: false,
+                        counted: false,
+                        judged: false,
                         credentials: Vec::new(),
+                        body: None,
                     });
                 }
             }
@@ -176,9 +181,14 @@ impl HttpHandler for H1Front {
                         view: view::from_unparseable(input),
                         raw: input.raw.bytes().clone(),
                         head_raw: None,
+                        h2: false,
                         cut: input.cause == UnparseableCause::Limit,
                         cause,
+                        answered: false,
+                        counted: false,
+                        judged: false,
                         credentials: Vec::new(),
+                        body: None,
                     });
                 }
             }

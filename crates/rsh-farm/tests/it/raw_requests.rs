@@ -7,10 +7,12 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use rsh_base::BoxFuture;
-use rsh_recorder::{MemorySink, ObjectSink, ObjectUpload, StorageError};
+use rsh_recorder::sink::CommitOutcome;
+use rsh_recorder::{MemorySink, ObjectSink, ObjectUpload, Sha256Digest, StorageError};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::watch;
 
 use crate::common;
 
@@ -314,4 +316,202 @@ async fn the_same_request_again_is_one_object() {
     let manifest = artifact_labels(&farm, &events);
     assert_eq!(manifest.len(), 1, "{manifest:?}");
     farm.stop().await;
+}
+
+/// A recording sink whose store is slow: what a client sent is committed only once `open`
+/// says so.
+struct HeldStore {
+    inner: Arc<MemorySink>,
+    open: watch::Receiver<bool>,
+}
+
+struct HeldUpload(Box<dyn ObjectUpload>, watch::Receiver<bool>);
+
+impl ObjectUpload for HeldUpload {
+    fn write<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.0.write(chunk)
+    }
+
+    fn commit(
+        self: Box<Self>,
+        digest: Sha256Digest,
+        size: u64,
+    ) -> BoxFuture<'static, Result<CommitOutcome, StorageError>> {
+        let HeldUpload(inner, mut open) = *self;
+        Box::pin(async move {
+            let _ = open.wait_for(|o| *o).await;
+            inner.commit(digest, size).await
+        })
+    }
+
+    fn abort(self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.0.abort()
+    }
+}
+
+impl ObjectSink for HeldStore {
+    fn begin<'a>(
+        &'a self,
+        media_type: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        self.inner.begin(media_type)
+    }
+
+    fn begin_body<'a>(
+        &'a self,
+        media_type: &'a str,
+        _from: IpAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        Box::pin(async move {
+            let upload = self.inner.begin(media_type).await?;
+            Ok(Box::new(HeldUpload(upload, self.open.clone())) as Box<dyn ObjectUpload>)
+        })
+    }
+}
+
+/// A farm whose store holds what clients send until the sender says `true`.
+async fn farm_with_a_held_store() -> (Farm, watch::Sender<bool>) {
+    let objects = Arc::new(MemorySink::new());
+    let (open, held) = watch::channel(false);
+    let mut farm = Farm::start(FarmOpts {
+        object_sink: Some(Arc::new(HeldStore {
+            inner: objects.clone(),
+            open: held,
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    farm.sink = objects;
+    (farm, open)
+}
+
+/// Reads until `count` answers have arrived, or for ten seconds.
+async fn read_answers(s: &mut (impl AsyncReadExt + Unpin), count: usize, within: u64) -> usize {
+    let mut got = Vec::new();
+    let answers = |got: &[u8]| got.windows(9).filter(|w| w == b"HTTP/1.1 ").count();
+    let mut buf = [0u8; 4096];
+    let until = tokio::time::Instant::now() + Duration::from_secs(within);
+    while answers(&got) < count {
+        match tokio::time::timeout_at(until, s.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => break,
+        }
+    }
+    answers(&got)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_answer_waits_for_the_object_store() {
+    let (mut farm, open) = farm_with_a_held_store().await;
+    let login = post_form("/api/login", "username=admin&password=correct-horse");
+    let plain = get_request("/favicon.ico");
+    // Over TLS too: the client hello is one more object.
+    let mut tls = tls_connect(farm.https_addr(), &[b"http/1.1"]).await;
+    let mut clear = TcpStream::connect(farm.http_addr())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    for request in [&login, &plain] {
+        clear
+            .write_all(request)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_answers(&mut clear, 1, 10).await, 1);
+        tls.write_all(request)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read_answers(&mut tls, 1, 10).await, 1);
+    }
+    // Not one event of a request has left: each names what is stored.
+    assert!(of_dataset(&farm.event_values(), "rshoney.http").is_empty());
+    drop(clear);
+    drop(tls);
+    let _ = open.send(true);
+
+    let events = farm.wait_summaries(2).await;
+    assert_events_valid(&events);
+    let http = of_dataset(&events, "rshoney.http");
+    assert_eq!(http.len(), 4, "{http:?}");
+    for e in &http {
+        assert!(!stored(&farm, e).is_empty());
+    }
+    let hello = of_dataset(&events, "rshoney.tls");
+    let sha = str_at(hello[0], "/rshoney/tls/client_hello/sha256").unwrap_or_default();
+    assert!(farm.object(sha).is_some(), "{}", hello[0]);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_queue_holds_the_next_request_and_drops_nothing() {
+    let (mut farm, open) = farm_with_a_held_store().await;
+    let mut s = TcpStream::connect(farm.http_addr())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let requests: Vec<u8> = (0..40)
+        .flat_map(|i| get_request(&format!("/n/{i}")))
+        .collect();
+    s.write_all(&requests)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Sixteen wait to be published: that is the bound, and the client sees a busy server.
+    let early = read_answers(&mut s, 40, 2).await;
+    assert!((16..=17).contains(&early), "{early}");
+    let _ = open.send(true);
+    assert_eq!(early + read_answers(&mut s, 40 - early, 10).await, 40);
+    drop(s);
+
+    let events = farm.wait_summaries(1).await;
+    let http = of_dataset(&events, "rshoney.http");
+    assert_eq!(http.len(), 40);
+    for (i, e) in http.iter().enumerate() {
+        assert_eq!(
+            str_at(e, "/url/path"),
+            Some(format!("/n/{i}").as_str()),
+            "{e}"
+        );
+        assert!(capture(e, "request_sha256").is_some(), "{e}");
+    }
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_session_stopped_while_the_store_is_slow_still_publishes_its_requests() {
+    let (mut farm, _open) = farm_with_a_held_store().await;
+    let mut s = TcpStream::connect(farm.http_addr())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let mut requests = post_form("/api/login", "username=admin&password=correct-horse");
+    requests.extend((1..20).flat_map(|i| get_request(&format!("/n/{i}"))));
+    s.write_all(&requests)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let answered = read_answers(&mut s, 20, 2).await;
+    assert!((16..=17).contains(&answered), "{answered}");
+    // The store never answers, and the node stops with the connection open and a request
+    // waiting for room.
+    farm.stop().await;
+
+    let events = farm.event_values();
+    let http = of_dataset(&events, "rshoney.http");
+    assert_eq!(http.len(), answered + 1, "{events:?}");
+    let login = http[0];
+    for key in ["request_not_kept", "request_body_not_kept"] {
+        assert_eq!(
+            capture(login, key).and_then(Value::as_str),
+            Some("stopped"),
+            "{login}"
+        );
+    }
+    // The one that was waiting was not answered, and says so.
+    let last = http[answered];
+    assert_eq!(
+        str_at(last, "/rshoney/response/cause"),
+        Some("cancelled"),
+        "{last}"
+    );
+    assert_eq!(
+        last.pointer("/rshoney/response/answered"),
+        Some(&Value::Bool(false)),
+        "{last}"
+    );
+    assert_eq!(of_dataset(&events, "rshoney.credential").len(), 1);
 }

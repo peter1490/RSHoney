@@ -19,6 +19,7 @@
 //! * misses are answered degraded or handed to a twin ([`session`], [`relay`]).
 
 pub mod plan;
+mod publish;
 pub mod relay;
 pub mod session;
 pub mod verdict;
@@ -34,7 +35,6 @@ use rsh_http::ConnPolicy;
 use rsh_http2::H2Persona;
 use rsh_profile::spec::FieldSourceSpec;
 use rsh_profile::{Bundle, DecoyConfig, Runtime, RuntimeDeps, StateTtls};
-use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
 use serde_json::Value;
 
@@ -346,6 +346,7 @@ impl HttpInstance {
         tls: &TlsSetup,
         io: BoxedIo,
         ctx: &SessionCtx,
+        session: &session::HttpSession,
     ) -> Result<(BoxedIo, Option<String>), SessionEnd> {
         let capture = HandshakeCapture::new();
         let upgrader =
@@ -364,27 +365,10 @@ impl HttpInstance {
                     client_hello_raw, ..
                 } => client_hello_raw.clone(),
             };
-            let reference = match raw {
-                Some(raw) if !raw.is_empty() => {
-                    let mut meta = BodyMeta::new(BodyRole::Other);
-                    meta.label = Some("tls-client-hello".into());
-                    meta.media_type = Some("application/octet-stream".into());
-                    match ctx.recorder.store_body(meta, &raw).await {
-                        Ok(entry) => Some(rsh_core::event::ObjectRef {
-                            sha256: Some(entry.sha256.to_hex()),
-                            size: Some(entry.size),
-                            ..Default::default()
-                        }),
-                        Err(e) => {
-                            tracing::debug!(error = %e, "client hello not stored");
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            };
-            let event = ctx.emitter.event(tls_payload(&captured, reference));
-            ctx.emitter.emit(event).await;
+            let event = ctx.emitter.event(tls_payload(&captured, None));
+            // The hello is stored and the event published behind the handshake: the
+            // client's first request does not wait for the recording.
+            session.hello(event, raw.unwrap_or_default());
         }
         match result {
             None => Err(SessionEnd::reason("cancelled")),
@@ -404,17 +388,20 @@ impl HttpInstance {
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
         let mut tls_upgraded = false;
+        let session = Arc::new(session::HttpSession::new(self.clone(), ctx.clone()));
         let (io, alpn) = match &self.tls {
             None => (io, None),
-            Some(tls) => match self.handshake(tls, io, &ctx).await {
+            Some(tls) => match self.handshake(tls, io, &ctx, &session).await {
                 Ok(v) => {
                     tls_upgraded = true;
                     v
                 }
-                Err(end) => return end,
+                Err(end) => {
+                    session.finish().await;
+                    return end;
+                }
             },
         };
-        let session = Arc::new(session::HttpSession::new(self.clone(), ctx.clone()));
         let conn = ctx.emitter.conn();
         let mut end = match (alpn.as_deref(), &self.h2) {
             (Some("h2"), Some(persona)) => {
