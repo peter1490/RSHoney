@@ -65,6 +65,7 @@ MemoryAppendSink::new(budget) / NullAppendSink;   EventLog::new(cap) (observer f
 | Kind | Content |
 |---|---|
 | `SessionStart` | the session opened |
+| `Unanswered` | why what follows is not answered (see [A client that leaves](#a-client-that-leaves)) |
 | `Command` | tag, verb and raw bytes (capped, with secrets replaced by `***`), plus the final status and code |
 | `Credential` | a `CapturedCredential`, the SASL authzid and the decision |
 | `AuthAborted` | the client cancelled an authentication |
@@ -98,6 +99,31 @@ too (decision `reject` when the policy was not asked):
 
 CRAM-MD5, SCRAM and APOP are accepted only if the policy accepts them *and* the digest or
 proof verifies against `AuthPolicy::known_password`.
+
+### A client that leaves
+
+Attack tools write every command at once and close. A failed write or read loses the client,
+not what it sent: the engine writes nothing more and keeps reading what had arrived, for at
+most `session.close_grace_ms` (default 2000) and `session.close_grace_bytes` (default
+262144). Zero reads nothing more.
+
+When the server itself ends the session (too many failures, the BAD limit, a timer, LOGOUT),
+only what is already buffered is read, and of it only the passwords, the APPEND messages and
+the unfinished line are recorded. The other commands are counted in one `UnrecordedCommands`
+anomaly, so that a flood behind the error limit stays a few events.
+
+What is read from a lost client follows an `Unanswered` event and is recorded, never served:
+
+- every command, with no status; no command changes the store;
+- every password of USER/PASS, APOP, LOGIN, and of the SASL mechanisms whose client speaks
+  first (PLAIN, LOGIN, XOAUTH2, OAUTHBEARER). The policy is not asked: the decision says
+  `reject`;
+- the messages of APPEND, which reach the `AppendSink` and are reported as not stored;
+- the piece left at the end (`UnterminatedLine`). A password in it is a credential and is cut
+  from the excerpt.
+
+The end reason is the failure that lost the client. Commands that were answered before the
+failure showed are served as usual: a server processes the input it has buffered.
 
 ## Persona reference
 
@@ -135,7 +161,7 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `acl` | required with ACL: `rights` (every right, in the order listed), `virtual_rights` (RFC 2086 `c` and `d` with what they stand for), `owner_rights`, `owner_always`, `others_always`, `listrights_optional` (tied groups), `keep_empty_entries`; replies `getacl_ok`, `setacl_ok`, `deleteacl_ok`, `listrights_ok`, `myrights_ok`, `bad_rights`, `bad_identifier`, `denied`, `refused` |
 | `metadata` | required with METADATA or METADATA-SERVER: `server_entries`, `server_writable`, `read_only`, `private`, `absent_as_nil`, `max_value`, `max_entries`; replies `get_ok`, `get_longentries`, `set_ok`, `bad_entry`, `denied`, `too_big`, `too_many`, `no_private`, `refused` |
 | `notify` | required with NOTIFY: `events` (those offered), `poll_secs`, `ok`, `bad_event` (`{arg}`: the events), `bad_arguments`, `too_complex` |
-| `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `sort_messages_max` (default 10000), `sort_header_bytes_max` (default 32768), `acl_entries_max` (default 64), `acl_identifier_max` (default 128), `metadata_entry_max` (default 256), `notify_mailboxes_max` (default 256), `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs}` |
+| `limits` | `line_max`, `command_max`, `literal_max`, `literals_per_command`, `append_max`, `sequence_ranges_max`, `search_keys_max`, `nesting_max`, `fetch_items_max`, `id_fields_max`, `flags_max`, `mime_depth_max`, `mime_parts_max`, `search_scan_bytes_max`, `sort_messages_max` (default 10000), `sort_header_bytes_max` (default 32768), `acl_entries_max` (default 64), `acl_identifier_max` (default 128), `metadata_entry_max` (default 256), `notify_mailboxes_max` (default 256), `list_results_max`, `auth_line_max`, `auth_legs_max`, `session {max_input_bytes, max_secs, write_timeout_secs, close_grace_ms, close_grace_bytes}` |
 | `timeouts` | `not_authenticated_secs`, `authenticated_secs`, `idle_secs`, `literal_secs`, `auth_secs`, `tls_handshake_secs`, `autologout` |
 | `commands` | verbs allowed per state: `not_authenticated`, `authenticated`, `selected` |
 | `errors` | `unknown_command`, `syntax_error`, `missing_tag`, `empty_line`, `needs_auth`, `needs_selected`, `already_authenticated`, `no_such_mailbox`, `read_only`, `invalid_sequence`, `server_failure`, `over_long_line {reply, tagged}`, `command_too_large`, `bad_limit`, `bad_limit_reply`, `shutdown` |
@@ -237,6 +263,12 @@ What the suites cover:
 
 ## Known gaps
 
+- **A client that leaves:** bytes still on their way when a connection is reset never reach
+  the server's memory. CRAM-MD5, SCRAM and token exchanges are not run for a client that
+  cannot be answered: their later lines answer a challenge it never got, and are recorded as
+  commands if they come anyway. Input that a persona throws away (`early_talker` discard or
+  reject, `stls.pipelined_input: discard`) is in the transport recording only, apart from the
+  excerpt of its anomaly.
 - **Missing IMAP extensions:** CATENATE, URLAUTH, ESORT and the
   other contexts of RFC 5267, the `-PLUS` SCRAM variants (no channel
   binding: `rsh_base::TlsSummary` carries none), DIGEST-MD5.
