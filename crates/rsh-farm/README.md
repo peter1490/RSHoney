@@ -7,7 +7,8 @@ thin sensors that forward packets over WireGuard to a userspace TCP/IP stack), s
 runtime, and the shell, mail and datagram services listed in `SERVICES.md`), hands
 unanswerable sessions (HTTP misses, or whole streams listed in `twins.stream`) to a twin when
 policy allows, and enforces the kill
-switches and the fail-closed twin gate. A farm node holds only a write-only bus credential and
+switches (the control plane's signed kill list, the desired state's and local ones) and the
+fail-closed twin gate. A farm node holds only a write-only bus credential and
 never accepts pushed configuration: it pulls a signed document and verifies it.
 
 ## Layout
@@ -33,7 +34,8 @@ never accepts pushed configuration: it pulls a signed document and verifies it.
 | `services` | `Service`/`ServiceInstance` traits, `registry`, `http/` (see `SERVICES.md`) |
 | `shared` | Helpers every service family uses, built whatever features are on: `auth::HoneyAuth` (AuthPolicy from persona accounts; native CRAM-MD5, APOP and NTLM verification, `ProofVerifier` registry; substring redaction of honey passwords), `credentials` (credential events, `SecretGuard`, NTLM factories), `facts` (fact sources, placeholders, `persona_with_facts`), `descriptor`, `text` (event caps, labels), `pump` (event queues, stored objects), `tls` (TLS resolution, handshake capture, StartTLS), `overlay` (rsh-vfs overlays in the state store), `window` and `datagram` (datagram aggregation), `env`, `state` (per-actor store: memory or bus KV), `handlers` (WASM host via rsh-script), `honeytokens`, and the family modules `sqlcommon`, `dbcommon`, `mail`, `windows`; see `SERVICES.md` |
 | `twin` | `TwinManager` over rsh-twin (pool, qualification, probes), `TwinGate` (fail-closed), recorder and fake-internet probes |
-| `safety` | Node and per-decoy kill switches (manual, desired state, kill file, kill directory, SIGUSR1) |
+| `safety` | Every kill switch in force (signed list, desired state, manual, kill file, kill directory, SIGUSR1), the live sessions they end, the addresses they block |
+| `kill_list` | `KillListManager`: polls the signed kill list (`KillListSource`: control-plane URL or file), verifies it, keeps it on disk, reports what is applied |
 | `refusals`, `metrics` | see above; counters for every refusal, drop and guard decision |
 | `metrics`, `ops` | Counters and gauges; `/metrics`, `/healthz`, `/readyz` on a separate loopback listener |
 | `check` | `--check`: validates config, signature, catalogue and every decoy build without binding anything |
@@ -43,8 +45,10 @@ never accepts pushed configuration: it pulls a signed document and verifies it.
 
 ```rust
 let handle: NodeHandle = Node::start(config: NodeConfig, options: NodeOptions).await?;
-// NodeOptions { env, publisher, kv, object_sink, object_uploader, frontend, sources, services,
-//               twin_probes, manifest_signer, ops, signals } — NodeOptions::new(env)
+// NodeOptions { env, publisher, kv, object_sink, object_source, object_uploader, frontend,
+//               sources, kill_source, services, twin_probes, twin_driver, manifest_signer, ops,
+//               signals } — NodeOptions::new(env)
+handle.poll_kills_now().await -> bool;  handle.kill_report() -> Option<KillReport>;
 handle.poll_now().await -> Result<Option<ReconcileReport>, FarmError>;  // also reloads changed documents
 handle.reload().await -> Option<ReconcileReport>;                       // same as SIGHUP
 handle.report() / generation() / bound(&Endpoint) / readiness() / metrics_text();
@@ -97,6 +101,34 @@ JSON `CheckReport` and exits 0 only when usable. JSON logs on stderr (`RUST_LOG`
 SIGINT drains; SIGUSR1 engages the node kill switch; SIGHUP rebuilds the decoys whose
 catalogue documents changed.
 
+`--check` also reads what the start reads and fails where the start would: an empty, malformed or
+missing recorder or honeytoken key, a corrupt manifest chain checkpoint, a state, spool or
+recording directory that is a file or that the user running the check cannot write in, spool and
+twin settings, the kill list's CA file, and the NATS credential and TLS files. Run it as the
+service's user. It listens to nothing and connects only to the control plane. It does not see a
+port that is taken, a bus or object store that cannot be reached, or a damaged honeytoken
+registry. It writes the certificates it generates for the decoys to `state_dir`, as the start
+would.
+
+## Monitoring
+
+Names are `rsh_farm_` plus the name below; no labels.
+
+| Gauge | Meaning |
+|---|---|
+| `kill_list_age_seconds` | since the applied list was signed; `inf` with none |
+| `kill_list_last_pull_timestamp_seconds` | a list with a good signature last received; 0: never since the start |
+| `desired_state_last_pull_timestamp_seconds` | the first source (the URL, where set) last delivered a verified document; 0: never since the start |
+| `kill_switches_engaged` | switches of the signed lists in force on this node |
+| `kill_switches_unacknowledged` | of those, not told to the control plane: not in a list whose generation a later fetch carried there (absent with a file source). Switches added from an older or future list stay here |
+| `kill_list_stops_everything` | 1: the node stops everything (no recent list, unusable stored list, too many switches) |
+| `kill_list_ok`, `kill_list_generation`, `kill_list_errors` | applied and fresh; generation applied; polls that failed or were refused |
+
+| Counter | Counts |
+|---|---|
+| `desired_state_unreachable`, `kill_list_unreachable` | pulls that delivered nothing: no answer, timeout, any HTTP error but 401 and 403, broken or cut body |
+| `desired_state_refused`, `kill_list_refused` | what arrived and was rejected (signature, format, rollback, a list dated ahead), and a node token refused or unusable |
+
 ## Configuration reference
 
 Top-level sections (all `deny_unknown_fields`): `node` (name, state_dir, assignment
@@ -122,7 +154,10 @@ outside `[A-Za-z0-9_-]` replaced by `_`), subject_prefix, redact_secrets), `reco
 max_entries, bucket, actor_key `source_address`/`source_prefix`/`none`), `twins` (driver
 `memory`/`docker`, pool, kind_by_pool, node_rules, watchlist, exchange, replay limits,
 maintain_interval_ms, auto_rearm, `stream` (below)), `fakenet`, `safety` (kill_file, decoy_kill_dir,
-check_interval_ms), `ops` (listen, default 127.0.0.1:9101; non-loopback refused unless
+check_interval_ms, `kill_list` {url (https, default: `kill-switches` beside `desired_state.url`)
+| file, poll_interval_ms 5000 (100..=30000), timeout_ms 10000 (100..=20000), max_age_ms (300000
+for a URL, none for a file), dark_after_ms 86400000 (1000..=86400000, in force with
+max_age_ms), max_clock_skew_ms 3600000}; a URL uses `desired_state.ca_file` and `token_file`), `ops` (listen, default 127.0.0.1:9101; non-loopback refused unless
 allow_non_loopback), `http` (default_conn_policy, store_bodies_from, handlers,
 ntlm_verdict_mechanisms (profile extractor mechanisms that take the NTLM exchange's verdict;
 empty: off), `handler_state` {enabled (true), max_vars 64, max_key_bytes 128,
@@ -168,7 +203,8 @@ visible ASCII, at most 4 KiB) is sent as `Authorization: Bearer <token>` on ever
 re-read at each pull (rotation in place). HTTP 401/403 is reported as `node token: the
 control plane refused this node's token (HTTP 401)`; `--check` reports it, or a missing or
 malformed file, as an error even when a last good copy exists; the running node keeps its
-current state and counts it (`desired_state_refused`).
+current state and counts it (`desired_state_refused`). A pull that delivers nothing is counted
+as `desired_state_unreachable` instead.
 
 **Tunnel frontend (`frontend.kind: tunnel`).** Thin sensors (rsh-edge) capture the packets
 sent to decoy addresses on their segment and forward them through WireGuard to the node,
@@ -307,9 +343,58 @@ starts from the current time in microseconds. Two nodes must not share a produce
 
 ## Safety
 
-- Kill switches: node (manual, desired-state `FarmNode.state` draining/down/retired, kill file,
-  SIGUSR1) and per decoy (manual, file in `decoy_kill_dir`). Engaging one cancels the decoy's
-  sessions and resets new connections; a node kill also trips the twin gate.
+- Kill switches (docs/07 §2.4, FR-51). All sources add up: the signed kill list (scopes
+  `session`, `decoy`, `sensor`, `sensor_group`, `twin_farm`, `global`), the desired state (a
+  draining, down or retired farm node; a paused or retired decoy; `sensors[].killed`;
+  `twins_disabled`) and local ones (manual, `safety.kill_file`, a file named by decoy id in
+  `safety.decoy_kill_dir`, SIGUSR1).
+  - A stopped decoy (itself, its sensor, its group or the node) loses the sessions of every
+    version of it and refuses new connections and datagrams. A session is registered before
+    anything of it is recorded or answered, so one that starts meanwhile is never served. A
+    session switch ends that session and destroys its twin.
+  - A sensor or group switch also takes the sensor's tunnel key away (`frontend.kind:
+    tunnel`); a sensor that is only `down` (unreachable) keeps it.
+  - A twin-farm switch closes the twin gate and revokes the twins; replica traffic
+    continues, and releasing it thaws the pool without an operator re-arm.
+  - A cancelled session's service has 2 s to end before it is aborted.
+  - A kill takes the session, or the node's twins, out of the fetch proxy's policy: no new
+    fetch starts for it. A download already running is abandoned by `rsh-fakenet` when its
+    policy no longer allows it.
+- Time to effect: the list has its own loop, and no decoy build, pool resizing or tunnel
+  update holds a stop back. Poll interval (at most 30 s) + fetch timeout (at most 20 s) + 2 s,
+  while the control plane answers: within FR-51's 60 s; 17 s at the defaults. Checked on a
+  manual clock with a build that hangs (`tests/it/kill_switches.rs`).
+- The list is complete, so it releases too: only a **current** one (signed within
+  `max_age_ms` by the node's clock) of the applied generation or a newer one replaces what is
+  applied (table in `kill_list`). Every other verified list only adds its switches: an older
+  generation (a restored control plane, a replay), a list signed too long ago, one signed
+  further ahead than `max_clock_skew_ms`. Keep farm nodes on NTP: a node more than
+  `max_age_ms` ahead releases nothing and says so. A switch of a scope the node does not know
+  stops everything, and so do more added switches than it keeps (20 000); two switches with
+  one id are both kept. Unreachable, unverifiable, stale or rolled-back lists keep the
+  switches applied, fail `/readyz` with the reason and show in
+  the metrics (Monitoring above).
+- **A node nobody controls stops everything.** During a control-plane outage it runs on with
+  what it has and warns once the newest list is older than `max_age_ms` (300 s). Once the
+  newest list it heard was signed more than `dark_after_ms` (24 h) ago, less the tolerated
+  clock error, and before it has heard any list, it stops everything
+  (`control-plane-silent`) until a list is heard. Old lists played back do not move that
+  date. It grows by the monotonic clock and is written to
+  `<state_dir>/kill-switches.heard.json` at least every 60 s, so restarts and a clock set back
+  do not reset it (a run shorter than 60 s on a frozen clock is not counted). Without
+  `state_dir`, every start needs the control plane. Deploy the control plane before the farm:
+  one that serves no kill list leaves a new node stopped.
+- The applied list is kept in `<state_dir>/kill-switches.last.json` (file and directory
+  synced) and applied at start before anything is served. A stored file that is there and
+  cannot be used (empty, damaged, signed with a key that is no longer trusted) stops
+  everything until a current list is accepted. A list that cannot be stored is applied,
+  stored again at every poll and reported until it is. After a restore of the control plane
+  from a backup the older list only adds switches, until the control plane publishes past the
+  node's generation (`deploy/runbooks/kill-switches.md`).
+- The local files fail closed: a file or directory that cannot be read keeps the last known
+  state and is reported (`/readyz`, `rsh_farm_kill_scan_failing`, `..._errors`). At the first
+  look nothing is known yet: there, a read that fails for any reason but the file not being
+  there engages the node switch. A kill directory with more than 4096 entries stops the node.
 - Fail closed: a recorder storage failure (session sink error or recorder probe) or a
   failed containment probe closes the twin gate and freezes the pool; replica traffic
   continues (recorded best effort). The gate re-opens only by operator action
@@ -362,7 +447,13 @@ events, manifests verify, state across requests and sessions, honey login, degra
 vuln annotations, honeytokens), `twin` (miss to a twin with both sides recorded, containment
 and recorder failures), `bus` (outage, spool, recovery without loss or duplicates),
 `reconcile` (add/change/remove, rollback, signature refusal, last good state across restart,
-desired-state drain), `safety` (kill switches, budgets and caps, panic isolation, drain,
+desired-state drain), `kill_switches` (every scope of the signed list and its release;
+unreachable, wrongly signed and unreadable lists; sessions of replaced decoy versions; a kill
+during a rebuild, while a connection waits for a session slot and during twin acquisition; the
+desired state's twin switch; unapproved egress; the time to effect on a manual clock;
+datagrams and timer sends stopped and released by decoy, sensor, group and global kills; a
+restart with an unusable stored list or an unreadable kill directory),
+`safety` (kill switches, budgets and caps, panic isolation, drain,
 no outbound, `--check` library and binary), `proptests` (arbitrary bytes to HTTP, HTTPS and a
 datagram service), `core_datagram` (timer sends only to recent peers within the ratio, window
 expiry, shutdown hooks on replacement and stop; flood on one surface leaves the others
@@ -374,10 +465,14 @@ in-memory double, credentials from files or environment and never shown), `core_
 (dropped-event reports, budget-refusal events per source and window), `core_reload` (editing
 a document a service read rebuilds its decoy; other edits do not; a missing document rolls
 back), `core_node_token` (bearer token on a local HTTPS control plane, refused and missing
-tokens in `--check`), `core_tunnel` (TCP and UDP through a real sensor core and hub over
+tokens in `--check`), `core_pull` (a local HTTPS control plane that refuses connections,
+answers HTTP errors, cuts the body, stays silent or serves what does not verify, and what is
+counted; the alert gauges; one prefix per metric name), `core_check` (broken keys, checkpoint,
+directories, spool, twin and bus files fail `--check`, and all but the bus files fail the start),
+`core_tunnel` (TCP and UDP through a real sensor core and hub over
 loopback with the attacker's true address; unknown and mis-keyed sensors; a sensor removed
 from the desired state cut at the next reconcile, and served again on the running hub once
-authorised again; a flood stays inside the bounds and replies
+authorised again; a killed sensor cut and its sessions ended, an unreachable one not; a flood stays inside the bounds and replies
 go only to senders; replies beyond the amplification budget refused; data listeners on
 tunnel addresses; key-material canaries in logs, events, metrics, `Debug` and `--check`;
 arbitrary outer and inner bytes; address conflicts; a blind handshake on a predictable-ISN
@@ -403,6 +498,12 @@ test uses (`illustrative-alpha`, unverified); the uptime of each address is draw
 
 ## Known gaps
 
+- Kill switches: the list names sensors and groups, not addresses; a node resolves them with
+  the sensors and decoys of the last desired state it verified (and `frontend.tunnel`'s static
+  sensors), so a sensor or group it has never heard of stops nothing until it does. A switch
+  on a decoy the node does not serve is kept and applies if the decoy arrives. Nothing here was run against a
+  deployed control plane: the list's signature, kind and wire form are shared code
+  (`rsh_core::fleet::kill`), the HTTPS pull is the desired state's client.
 - HTTP/HTTPS, SSH, Telnet, SMTP, IMAP, POP3, SNMP and IKE are attached; see `SERVICES.md`
   for the rest and what each engine needs.
 - The S3 sink is tested against rsh-store's in-memory double only, not a real S3 or RustFS.

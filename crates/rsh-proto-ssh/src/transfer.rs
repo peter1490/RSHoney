@@ -13,8 +13,8 @@ use crate::SshHandler;
 use crate::files::{
     FileAttributes, FileContext, FileEvent, FileSink, FsError, SshFileSystem, UploadedFile, mode,
 };
-use crate::{UploadBudget, UploadReservation};
 use crate::persona::LongnameFormat;
+use crate::{UploadBudget, UploadReservation};
 
 /// The caller's file system, sink and telemetry for one channel.
 pub(crate) struct FileService {

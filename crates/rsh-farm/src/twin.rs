@@ -17,7 +17,7 @@
 //! [`TwinManager::acquire_for`], which hands the pool the session's actor key and source
 //! address.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,7 +26,9 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
 use rsh_core::AttackStage;
-use rsh_core::fleet::{Decoy, DesiredState, EgressMode, FetchProxyPolicy, TwinPoolSpec};
+use rsh_core::fleet::{
+    ApprovalScope, Decoy, DesiredState, EgressMode, FetchProxyPolicy, TwinPoolSpec,
+};
 use rsh_recorder::{ObjectSink, ObjectWriter, RecorderEvent, RecorderObserver};
 use rsh_twin::{
     Condition, ContainmentProbe, Decision, DestroyReason, ExploitStage, MemoryDriver, PoolMetrics,
@@ -41,12 +43,15 @@ use crate::error::FarmError;
 use crate::metrics::Metrics;
 use rsh_fakenet::{FetchPolicy, FetchProxy, Selector, SessionDirectory, SessionTag};
 
-/// The node's twin gate.
+/// The node's twin gate: closed when it has [tripped](Self::trip) (an operator re-arms it) or
+/// while a kill switch [disables](Self::set_disabled) the twins.
 #[derive(Debug, Default)]
 pub struct TwinGate {
     closed: AtomicBool,
     recorder_failed: AtomicBool,
     reason: Mutex<Option<String>>,
+    switched_off: AtomicBool,
+    switch: Mutex<Option<String>>,
     changed: Notify,
 }
 
@@ -58,12 +63,37 @@ impl TwinGate {
 
     /// Whether new twin sessions may start.
     pub fn is_open(&self) -> bool {
-        !self.closed.load(Ordering::Acquire)
+        !self.tripped() && !self.switched_off.load(Ordering::Acquire)
+    }
+
+    /// Whether the gate waits for an operator to re-arm it.
+    pub fn tripped(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Why the gate is closed.
     pub fn reason(&self) -> Option<String> {
-        self.reason.lock().clone()
+        self.reason
+            .lock()
+            .clone()
+            .or_else(|| self.switch.lock().clone())
+    }
+
+    /// Closes the gate for as long as a kill switch lasts (`Some`), or ends that (`None`).
+    /// A gate that also tripped stays closed.
+    pub fn set_disabled(&self, reason: Option<String>) {
+        let mut switch = self.switch.lock();
+        if *switch == reason {
+            return;
+        }
+        match &reason {
+            Some(r) => tracing::warn!(reason = %r, "twins switched off"),
+            None => tracing::info!("twins switched on again"),
+        }
+        self.switched_off.store(reason.is_some(), Ordering::Release);
+        *switch = reason;
+        drop(switch);
+        self.changed.notify_waiters();
     }
 
     /// Closes the gate.
@@ -229,7 +259,7 @@ pub fn exploit_stage(s: AttackStage) -> ExploitStage {
 }
 
 /// The hand-over settings of one decoy.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct DecoyTwin {
     /// Decoy id.
     pub decoy_id: String,
@@ -266,6 +296,8 @@ pub enum Refusal {
     Egress(String),
     /// The desired state's pool size (`twin_pools[].max_size`) is reached.
     PoolSize(String),
+    /// A kill switch stopped the session.
+    Killed,
 }
 
 impl std::fmt::Display for Refusal {
@@ -276,6 +308,7 @@ impl std::fmt::Display for Refusal {
             Refusal::Pool(r) => write!(f, "{r}"),
             Refusal::Egress(r) => write!(f, "egress policy: {r}"),
             Refusal::PoolSize(p) => write!(f, "twin pool {p} is at its desired maximum size"),
+            Refusal::Killed => write!(f, "a kill switch stopped the session"),
         }
     }
 }
@@ -357,6 +390,34 @@ pub struct TwinManager {
     fetch: Option<(Arc<FetchProxy>, FetchPolicy)>,
     /// Desired-state fetch grants and the sessions they cover.
     fetch_state: Mutex<FetchState>,
+    /// Sessions a kill switch stopped.
+    killed: Mutex<KilledSessions>,
+}
+
+/// Most stopped sessions remembered. A session outlives its switch by its stop grace only, so
+/// this bounds memory without letting a live one be forgotten.
+const MAX_KILLED_SESSIONS: usize = 65_536;
+
+#[derive(Debug, Default)]
+struct KilledSessions {
+    set: HashSet<String>,
+    oldest: VecDeque<String>,
+}
+
+impl KilledSessions {
+    /// Remembers `session`; false when it was already.
+    fn insert(&mut self, session: &str) -> bool {
+        if !self.set.insert(session.to_owned()) {
+            return false;
+        }
+        self.oldest.push_back(session.to_owned());
+        if self.oldest.len() > MAX_KILLED_SESSIONS
+            && let Some(old) = self.oldest.pop_front()
+        {
+            self.set.remove(&old);
+        }
+        true
+    }
 }
 
 /// What the desired state says of one twin pool, as this node applies it
@@ -466,6 +527,23 @@ pub fn apply_pool_sizing(cfg: &mut TwinsSection, pools: &[TwinPoolSpec]) -> Vec<
 struct FetchState {
     decoys: BTreeMap<String, FetchProxyPolicy>,
     sessions: BTreeMap<String, String>,
+    /// A switch stops the node or the twins: nothing is fetched.
+    halted: bool,
+}
+
+/// Leaves the fetch proxy with nothing it may fetch. A policy refused here would leave the old
+/// one, so this one is built to be valid whatever the node's is.
+fn fetching_off(proxy: &FetchProxy, base: &FetchPolicy) {
+    let mut off = base.clone();
+    off.enabled = false;
+    off.decoys = Selector::None;
+    off.sessions = Selector::None;
+    if let Err(e) = proxy.set_policy(off) {
+        tracing::error!(error = %e, "fake internet fetch policy could not be disabled");
+    }
+    if let Err(e) = proxy.set_decoy_policies(BTreeMap::new()) {
+        tracing::error!(error = %e, "fake internet decoy fetch policies could not be removed");
+    }
 }
 
 /// The fake internet's fetch policies: the node policy ([`fetch_policy`]: the node's own
@@ -574,6 +652,31 @@ pub fn fetch_policy(
 pub struct TwinDirectory {
     map: parking_lot::RwLock<HashMap<IpAddr, Vec<SessionTag>>>,
     twins: parking_lot::RwLock<HashMap<String, SessionTag>>,
+}
+
+/// What would stop [`TwinManager::start`] that the configuration alone shows: the driver's
+/// settings, the pool's kinds against that driver, and the fake internet's settings. Nothing
+/// is started and no driver is asked for anything.
+pub(crate) fn check_start(
+    cfg: &TwinsSection,
+    fakenet: Option<&FakeNetSection>,
+    env: Arc<dyn Env>,
+) -> Result<(), String> {
+    let driver: Arc<dyn TwinDriver> = match &cfg.driver {
+        TwinDriverConfig::Memory { .. } => Arc::new(MemoryDriver::new()),
+        TwinDriverConfig::Docker { config } => Arc::new(
+            rsh_twin::driver::docker::DockerDriver::new(config.clone())
+                .map_err(|e| format!("twins.driver: {e}"))?,
+        ),
+    };
+    // Start gives the pool these probes among others; here they only have to be there.
+    let probes: Vec<Arc<dyn ContainmentProbe>> = vec![Arc::new(GateProbe(TwinGate::new()))];
+    TwinPool::new(cfg.pool.clone(), driver, env, Arc::new(LogObserver), probes)
+        .map_err(|e| format!("twins.pool: {e}"))?;
+    if let Some(f) = fakenet {
+        f.config.validate().map_err(|e| format!("fakenet: {e}"))?;
+    }
+    Ok(())
 }
 
 /// Checks that a Docker gateway (`twins.driver.config.gateway`) has its fake-internet side:
@@ -789,22 +892,29 @@ impl TwinManager {
         gate: Arc<TwinGate>,
         recorder_sink: Arc<dyn ObjectSink>,
         extra_probes: Vec<Arc<dyn ContainmentProbe>>,
+        driver: Option<Arc<dyn TwinDriver>>,
     ) -> Result<Arc<Self>, FarmError> {
         for w in gateway_wiring(&cfg, fakenet.as_ref()).map_err(FarmError::Twin)? {
             tracing::warn!(target: "rsh_farm::twin", "{w}");
         }
-        let driver: Arc<dyn TwinDriver> = match &cfg.driver {
-            TwinDriverConfig::Memory { targets } => {
-                let d = MemoryDriver::new();
-                for (name, addr) in targets {
-                    d.set_service_target(name, *addr);
+        let configured = || -> Result<Arc<dyn TwinDriver>, FarmError> {
+            Ok(match &cfg.driver {
+                TwinDriverConfig::Memory { targets } => {
+                    let d = MemoryDriver::new();
+                    for (name, addr) in targets {
+                        d.set_service_target(name, *addr);
+                    }
+                    Arc::new(d)
                 }
-                Arc::new(d)
-            }
-            TwinDriverConfig::Docker { config } => Arc::new(
-                rsh_twin::driver::docker::DockerDriver::new(config.clone())
-                    .map_err(|e| FarmError::Twin(e.to_string()))?,
-            ),
+                TwinDriverConfig::Docker { config } => Arc::new(
+                    rsh_twin::driver::docker::DockerDriver::new(config.clone())
+                        .map_err(|e| FarmError::Twin(e.to_string()))?,
+                ),
+            })
+        };
+        let driver = match driver {
+            Some(d) => d,
+            None => configured()?,
         };
         let mut probes: Vec<Arc<dyn ContainmentProbe>> = vec![
             Arc::new(GateProbe(gate.clone())),
@@ -876,6 +986,7 @@ impl TwinManager {
             directory,
             fetch,
             fetch_state: Mutex::new(FetchState::default()),
+            killed: Mutex::new(KilledSessions::default()),
         });
         // First maintenance round now, so that tests and fast starts have a ready pool.
         let _ = pool.maintain().await;
@@ -888,13 +999,17 @@ impl TwinManager {
         let c = cancel.clone();
         let auto_rearm = me.cfg.auto_rearm;
         tokio::spawn(async move {
+            // Frozen only because a switch was on: unfreeze when it is released.
+            let mut by_switch = false;
             loop {
                 let wait = g.changed();
                 if !g.is_open() {
+                    by_switch |= !g.tripped();
                     p.freeze(g.reason().unwrap_or_else(|| "gate closed".into()))
                         .await;
-                } else if auto_rearm {
-                    let _ = p.unfreeze().await;
+                } else if auto_rearm || by_switch {
+                    // A probe that still fails leaves it for the next round.
+                    by_switch &= p.unfreeze().await.is_err();
                 }
                 tokio::select! {
                     () = c.cancelled() => return,
@@ -921,10 +1036,36 @@ impl TwinManager {
         self.pool.metrics()
     }
 
-    /// Re-arms the gate and unfreezes the pool (operator action).
+    /// Re-arms the gate and unfreezes the pool (operator action). While a kill switch
+    /// disables the twins the pool stays frozen until it is released.
     pub async fn rearm(&self) -> Result<(), TwinError> {
         self.gate.rearm();
+        if !self.gate.is_open() {
+            return Ok(());
+        }
         self.pool.unfreeze().await
+    }
+
+    /// Destroys the twins of session `session`, which a kill switch stopped, refuses it any
+    /// further twin, and takes it out of the fetch policy: a download under way for it is
+    /// abandoned.
+    pub fn kill_session(&self, session: &str) {
+        if !self.killed.lock().insert(session) {
+            return;
+        }
+        // After the set above: a session starting now sees it and gets no grant.
+        self.fetch_session_ended(session);
+        let pool = self.pool.clone();
+        let session = session.to_owned();
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move {
+                pool.revoke_session(&session).await;
+            });
+        }
+    }
+
+    fn session_killed(&self, session: &str) -> bool {
+        self.killed.lock().set.contains(session)
     }
 
     /// The hand-over settings of `decoy`, when its policy enables twins and the pool has a
@@ -1176,9 +1317,12 @@ impl TwinManager {
             tracing::warn!(note = %n, "twin pools");
         }
         if self.fetch.is_some() {
+            // Only an approved proxy (FR-53): the decoy of an unapproved one is refused,
+            // and its grant must not exist either.
             let grants: BTreeMap<String, FetchProxyPolicy> = state
                 .decoys
                 .iter()
+                .filter(|d| d.approvers(ApprovalScope::Egress).len() >= 2)
                 .filter_map(|d| d.egress.fetch_proxy.clone().map(|f| (d.id.to_string(), f)))
                 .collect();
             let mut st = self.fetch_state.lock();
@@ -1205,6 +1349,10 @@ impl TwinManager {
         let Some((proxy, base)) = &self.fetch else {
             return;
         };
+        if st.halted {
+            fetching_off(proxy, base);
+            return;
+        }
         let (node, per_decoy) = fetch_policies(base, &st.decoys, &st.sessions);
         // Each policy is narrow on its own (a decoy policy carries the node's selectors and
         // limits too), so a fetch between the two calls sees no grant wider than either the
@@ -1215,16 +1363,17 @@ impl TwinManager {
         if let Err(e) = installed {
             // Never leave a wider policy in place: fetching stops instead.
             tracing::error!(error = %e, "fake internet fetch policy refused; fetching disabled");
-            let mut off = base.clone();
-            off.enabled = false;
-            off.decoys = Selector::None;
-            off.sessions = Selector::None;
-            if let Err(e) = proxy.set_policy(off) {
-                tracing::error!(error = %e, "fake internet fetch policy could not be disabled");
-            }
-            if let Err(e) = proxy.set_decoy_policies(BTreeMap::new()) {
-                tracing::error!(error = %e, "fake internet decoy fetch policies could not be removed");
-            }
+            fetching_off(proxy, base);
+        }
+    }
+
+    /// Switches the fetch proxy off (and abandons what it is fetching) while a kill switch
+    /// stops the node or the twins; restores the grants when that ends.
+    pub fn set_fetch_halted(&self, halted: bool) {
+        let mut st = self.fetch_state.lock();
+        if st.halted != halted {
+            st.halted = halted;
+            self.install_fetch_policy(&st);
         }
     }
 
@@ -1234,7 +1383,7 @@ impl TwinManager {
             return false;
         }
         let mut st = self.fetch_state.lock();
-        if !st.decoys.contains_key(decoy) {
+        if st.halted || !st.decoys.contains_key(decoy) || self.session_killed(session) {
             return false;
         }
         st.sessions.insert(session.to_owned(), decoy.to_owned());
@@ -1360,7 +1509,7 @@ impl TwinManager {
         dt: &DecoyTwin,
         facts: &SessionFacts,
     ) -> Result<TwinSlot, Refusal> {
-        self.acquire_inner(dt, facts, None).await
+        self.acquire_detached(dt, facts, None).await
     }
 
     /// Qualifies the session and pins a twin to it; `twins.pool.quotas` count it against its
@@ -1371,7 +1520,23 @@ impl TwinManager {
         facts: &SessionFacts,
         requester: &Requester,
     ) -> Result<TwinSlot, Refusal> {
-        self.acquire_inner(dt, facts, Some(requester)).await
+        self.acquire_detached(dt, facts, Some(requester)).await
+    }
+
+    /// Acquires in a task of its own. A caller that is aborted meanwhile (a kill switch)
+    /// leaves the acquisition to finish; the slot it then yields is dropped, which gives
+    /// back the counts and destroys the twin. Dropping the future half way would leak both.
+    async fn acquire_detached(
+        self: &Arc<Self>,
+        dt: &DecoyTwin,
+        facts: &SessionFacts,
+        requester: Option<&Requester>,
+    ) -> Result<TwinSlot, Refusal> {
+        let manager = self.clone();
+        let (dt, facts, requester) = (dt.clone(), facts.clone(), requester.cloned());
+        tokio::spawn(async move { manager.acquire_inner(&dt, &facts, requester.as_ref()).await })
+            .await
+            .unwrap_or_else(|e| Err(Refusal::Pool(format!("twin acquisition failed: {e}"))))
     }
 
     /// The requester of a session: its actor key (bounded by the pool) and source address.
@@ -1392,6 +1557,9 @@ impl TwinManager {
             return Err(Refusal::GateClosed(
                 self.gate.reason().unwrap_or_else(|| "closed".into()),
             ));
+        }
+        if self.session_killed(&facts.session_id) {
+            return Err(Refusal::Killed);
         }
         if let Err(e) = &dt.egress {
             return Err(Refusal::Egress(e.clone()));
@@ -1445,6 +1613,27 @@ impl TwinManager {
             }
             Err(e) => Err(e),
         };
+        // A switch engaged while the twin was being acquired: freezing the pool or revoking
+        // the session may have run before the lease existed.
+        let stopped = !self.gate.is_open() || self.session_killed(&facts.session_id);
+        if stopped && let Ok((lease, _)) = &leased {
+            tracing::warn!(twin = %lease.twin_id(), "twin discarded: stopped during acquisition");
+            self.pool
+                .end_session(&facts.session_id, DestroyReason::Revoked)
+                .await;
+            {
+                let mut a = self.active.lock();
+                if let Some(n) = a.get_mut(&dt.decoy_id) {
+                    *n = n.saturating_sub(1);
+                }
+            }
+            self.release_pool(&dt.pool);
+            return Err(if self.session_killed(&facts.session_id) {
+                Refusal::Killed
+            } else {
+                Refusal::GateClosed(self.gate.reason().unwrap_or_else(|| "closed".into()))
+            });
+        }
         match leased {
             Ok((lease, identity)) => {
                 // The desired pool's session limit, when it is shorter than the kind's.
@@ -1555,5 +1744,90 @@ impl TwinManager {
         if let Some(f) = self.fakenet.lock().await.take() {
             f.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rsh_base::TestEnv;
+    use rsh_recorder::MemorySink;
+
+    use super::*;
+    use crate::config::SafetySection;
+    use crate::safety::Safety;
+
+    fn grant() -> FetchProxyPolicy {
+        serde_json::from_value(serde_json::json!({
+            "max_bytes": 1024, "max_fetches_per_session": 4, "schemes": ["http"]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Whether the node's policy lets `session` of `decoy` fetch.
+    fn may_fetch(t: &TwinManager, decoy: &str, session: &str) -> bool {
+        let Some((proxy, _)) = &t.fetch else {
+            panic!("no fetch proxy");
+        };
+        let p = proxy.policy();
+        p.enabled && p.decoys.allows(decoy) && p.sessions.allows(session)
+    }
+
+    #[tokio::test]
+    async fn a_kill_takes_the_session_and_then_everything_out_of_the_fetch_policy() {
+        let cfg: TwinsSection = serde_json::from_value(serde_json::json!({
+            "driver": { "kind": "memory", "targets": {} },
+            "pool": {
+                "kinds": [], "max_total_twins": 1, "probe_max_age_ms": 30_000,
+                "probe_timeout_ms": 1_000, "allow_without_probes": false, "destroy_attempts": 1,
+                "timeouts": { "ready_poll_ms": 10 },
+            },
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let mut fakenet = rsh_fakenet::FakeNetConfig::default();
+        fakenet.fetch.enabled = true;
+        fakenet.fetch.decoys = Selector::All;
+        fakenet.fetch.sessions = Selector::All;
+        let env: Arc<dyn Env> = Arc::new(TestEnv::default());
+        let gate = TwinGate::new();
+        let twins = TwinManager::start(
+            cfg,
+            Some(FakeNetSection {
+                config: fakenet,
+                probe_timeout_ms: 100,
+            }),
+            env,
+            gate.clone(),
+            Arc::new(MemorySink::new()),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+        let safety = Safety::new(&SafetySection::default(), gate);
+        safety.set_twins(twins.clone());
+        twins.fetch_state.lock().decoys.insert("d1".into(), grant());
+        assert!(twins.fetch_session_started("d1", "s1"));
+        assert!(twins.fetch_session_started("d1", "s2"));
+        assert!(may_fetch(&twins, "d1", "s1") && may_fetch(&twins, "d1", "s2"));
+
+        // One session: its grant goes, at once, and does not come back.
+        twins.kill_session("s1");
+        assert!(!may_fetch(&twins, "d1", "s1"));
+        assert!(may_fetch(&twins, "d1", "s2"), "the other keeps it");
+        assert!(!twins.fetch_session_started("d1", "s1"));
+        assert!(!may_fetch(&twins, "d1", "s1"));
+
+        // A switch over the node: nothing is fetched at all while it lasts.
+        safety.kill_node("test");
+        assert!(!may_fetch(&twins, "d1", "s2"));
+        assert!(!twins.fetch_session_started("d1", "s3"));
+        safety.release_node();
+        assert!(may_fetch(&twins, "d1", "s2"), "the grant is back");
+        assert!(
+            !may_fetch(&twins, "d1", "s1"),
+            "the killed session's is not"
+        );
+
+        twins.shutdown().await;
     }
 }

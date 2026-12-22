@@ -6,6 +6,7 @@
 //! reflection guard, key canaries and arbitrary bytes at both layers.
 
 use crate::common;
+use crate::kill_switches::{Feed, apply_list, entry};
 
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -19,6 +20,7 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rsh_base::{BoxFuture, BoxedIo, Env, SystemEnv, Transport};
+use rsh_core::fleet::kill::KillScope;
 use rsh_core::fleet::{Decoy, DesiredState, NodeState, Surface};
 use rsh_edge::SensorConfig;
 use rsh_edge::keys::{PrivateKey, PublicKey};
@@ -29,6 +31,7 @@ use rsh_edge::tunnel::TunnelState;
 use rsh_farm::NodeConfig;
 use rsh_farm::config::FrontendKind;
 use rsh_farm::frontend::tunnel::{TunnelConfig, TunnelEvent, TunnelFrontend};
+use rsh_farm::kill_list::KillListSource;
 use rsh_farm::services::{
     DatagramIn, DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd,
 };
@@ -526,6 +529,15 @@ impl TunnelFarm {
         factor: usize,
         node: impl FnOnce(&mut NodeConfig) + 'static,
     ) -> TunnelFarm {
+        Self::start_fed(tweak, factor, node, None).await
+    }
+
+    async fn start_fed(
+        tweak: impl FnOnce(&mut TunnelConfig) + 'static,
+        factor: usize,
+        node: impl FnOnce(&mut NodeConfig) + 'static,
+        kill_source: Option<Arc<dyn KillListSource>>,
+    ) -> TunnelFarm {
         let env = SystemEnv::new();
         let hub_key = PrivateKey::generate(&env);
         let sensor_key = PrivateKey::generate(&env);
@@ -535,6 +547,7 @@ impl TunnelFarm {
         };
         let seen = echo.seen.clone();
         let farm = Farm::start(FarmOpts {
+            kill_source,
             write_state: false,
             services: vec![Arc::new(echo), Arc::new(DlService), Arc::new(BlobService)],
             configure: Some(Box::new(move |c: &mut NodeConfig, dir: &Path| {
@@ -1073,6 +1086,83 @@ async fn a_sensor_removed_from_the_desired_state_is_cut_at_the_next_reconcile() 
             .is_some(),
         "answered once authorised again"
     );
+    tf.farm.stop().await;
+}
+
+/// Down means unreachable and keeps the sensor's key; a kill switch on the sensor, from the
+/// signed list or the desired state's `killed`, takes it away and ends the live sessions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_killed_sensor_loses_its_key_and_an_unreachable_one_keeps_it() {
+    let feed = Arc::new(Feed::default());
+    let mut tf = TunnelFarm::start_fed(|_| {}, 1, |_| {}, Some(feed.clone())).await;
+    let id = tf.sensor_id();
+    let peer = (Ipv4Addr::new(203, 0, 113, 7), 6000);
+    async fn answered(sensor: &mut TestSensor, peer: (Ipv4Addr, u16)) -> bool {
+        sensor
+            .exchange(
+                &udp_packet(peer, (DECOY, ECHO_PORT), b"ping"),
+                Duration::from_secs(2),
+                |p| parse_udp(p).is_some(),
+            )
+            .await
+            .is_some()
+    }
+    let revocations = |tf: &TunnelFarm| {
+        tf.tunnel()
+            .events()
+            .iter()
+            .filter(|e| matches!(e, TunnelEvent::SensorRevoked { sensor, .. } if *sensor == id))
+            .count()
+    };
+
+    let report = tf.apply(|s| s.sensors[0].state = NodeState::Down).await;
+    assert!(report.failed.is_empty(), "{report:?}");
+    let mut sensor = tf.sensor().await;
+    assert!(answered(&mut sensor, peer).await, "down is not revoked");
+    assert_eq!(revocations(&tf), 0);
+
+    // A live session through the sensor, then the switch.
+    let mut flow = TcpFlow::open(&mut sensor, (ATTACKER, 40_020), (DECOY, 80)).await;
+    flow.send(&mut sensor, &get_request("/favicon.ico"));
+    assert!(
+        flow.read_until(&mut sensor, Duration::from_secs(10), http_complete)
+            .await
+    );
+    assert_eq!(tf.farm.node().active_sessions(), 1);
+    apply_list(&tf.farm, &feed, vec![entry(KillScope::Sensor, Some(&id))]).await;
+    let node = tf.farm.node();
+    eventually("the session ends", || node.active_sessions() == 0).await;
+    assert_eq!(revocations(&tf), 1);
+    assert!(tf.tunnel().status().await.sensors.is_empty());
+    assert!(
+        !answered(&mut sensor, peer).await,
+        "a killed sensor answered"
+    );
+
+    // A new desired state does not bring it back while the switch is engaged.
+    let report = tf.apply(|_| {}).await;
+    assert!(!report.unbound.is_empty(), "{report:?}");
+    assert!(tf.tunnel().status().await.sensors.is_empty());
+
+    apply_list(&tf.farm, &feed, Vec::new()).await;
+    drop(sensor);
+    let mut sensor = tf.sensor().await;
+    assert!(
+        answered(&mut sensor, peer).await,
+        "release restores the key"
+    );
+
+    tf.apply(|s| {
+        s.sensors[0].state = NodeState::Down;
+        s.sensors[0].killed = true;
+    })
+    .await;
+    assert_eq!(revocations(&tf), 2);
+    assert!(!answered(&mut sensor, peer).await);
+    tf.apply(|_| {}).await;
+    drop(sensor);
+    let mut sensor = tf.sensor().await;
+    assert!(answered(&mut sensor, peer).await);
     tf.farm.stop().await;
 }
 

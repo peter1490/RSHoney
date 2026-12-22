@@ -626,7 +626,10 @@ async fn a_session_is_held_to_what_the_certificate_permits() {
     let user = key(d, "user", "ed25519", None);
     let pty_refused = "PTY allocation request failed";
     let options = |run: &Run| -> Vec<String> {
-        let line = run.stderr.lines().find(|l| l.contains("cert: key options:"));
+        let line = run
+            .stderr
+            .lines()
+            .find(|l| l.contains("cert: key options:"));
         let line = line.unwrap_or_else(|| panic!("no options line: {}", run.stderr));
         let (_, rest) = line.split_once("cert: key options:").expect("found");
         rest.split_whitespace().map(str::to_owned).collect()
@@ -655,7 +658,8 @@ async fn a_session_is_held_to_what_the_certificate_permits() {
     assert!(options(&run).is_empty());
     let run = verbose(held_to_permissions(&ca), &user, &["-W", "10.0.0.1:80"]).await;
     assert!(
-        run.stderr.contains("administratively prohibited: open failed"),
+        run.stderr
+            .contains("administratively prohibited: open failed"),
         "{}",
         run.stderr
     );
@@ -665,7 +669,9 @@ async fn a_session_is_held_to_what_the_certificate_permits() {
     assert!(!run.stderr.contains("key options"), "{}", run.stderr);
 
     // Extensions past the 256 that are kept still count.
-    let many: Vec<String> = (0..300).map(|i| format!("extension:a{i:03}@example.com=v")).collect();
+    let many: Vec<String> = (0..300)
+        .map(|i| format!("extension:a{i:03}@example.com=v"))
+        .collect();
     let mut arguments = vec!["-n", "root", "-O", "clear"];
     for extension in &many {
         arguments.extend(["-O", extension]);

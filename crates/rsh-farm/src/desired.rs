@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rsh_base::{BoxFuture, Env};
@@ -125,6 +126,16 @@ impl HttpsSource {
             .url
             .clone()
             .ok_or_else(|| FarmError::Config("desired_state.url is not set".into()))?;
+        Self::to(cfg, url, Duration::from_millis(cfg.timeout_ms))
+    }
+
+    /// A client for `url` on the same control plane: the CA, token and size bound of `cfg`,
+    /// each request bounded by `timeout`.
+    pub(crate) fn to(
+        cfg: &DesiredStateConfig,
+        url: String,
+        timeout: Duration,
+    ) -> Result<Self, FarmError> {
         let token_file = cfg.token_file.clone().ok_or_else(|| {
             FarmError::Config("desired_state.url needs desired_state.token_file".into())
         })?;
@@ -163,7 +174,7 @@ impl HttpsSource {
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .timeout(Duration::from_millis(cfg.timeout_ms))
+            .timeout(timeout)
             .build()
             .map_err(|e| FarmError::Config(e.to_string()))?;
         Ok(Self {
@@ -181,50 +192,58 @@ impl StateSource for HttpsSource {
     }
 
     fn fetch(&self) -> BoxFuture<'_, Result<Vec<u8>, FarmError>> {
-        Box::pin(async move {
-            let token = read_node_token(&self.token_file)?;
-            let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
-                .map_err(|_| FarmError::NodeToken("not a valid header value".into()))?;
-            auth.set_sensitive(true);
-            drop(token);
-            let mut resp = self
-                .client
-                .get(&self.url)
-                .header(reqwest::header::AUTHORIZATION, auth)
-                .send()
-                .await
-                .map_err(|e| FarmError::DesiredState(format!("pull: {}", e.without_url())))?;
-            let status = resp.status();
-            if status == reqwest::StatusCode::UNAUTHORIZED
-                || status == reqwest::StatusCode::FORBIDDEN
-            {
-                return Err(FarmError::NodeToken(format!(
-                    "the control plane refused this node's token (HTTP {})",
-                    status.as_u16()
-                )));
-            }
-            if !resp.status().is_success() {
+        Box::pin(self.get(&[]))
+    }
+}
+
+impl HttpsSource {
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
+
+    /// One `GET` with the node token and `headers`, bounded in time and size.
+    pub(crate) async fn get(&self, headers: &[(&str, String)]) -> Result<Vec<u8>, FarmError> {
+        let token = read_node_token(&self.token_file)?;
+        let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            .map_err(|_| FarmError::NodeToken("not a valid header value".into()))?;
+        auth.set_sensitive(true);
+        drop(token);
+        let mut request = self
+            .client
+            .get(&self.url)
+            .header(reqwest::header::AUTHORIZATION, auth);
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let mut resp = request
+            .send()
+            .await
+            .map_err(|e| FarmError::Pull(e.without_url().to_string()))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(FarmError::NodeToken(format!(
+                "the control plane refused this node's token (HTTP {})",
+                status.as_u16()
+            )));
+        }
+        if !resp.status().is_success() {
+            return Err(FarmError::Pull(format!("HTTP {}", resp.status())));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| FarmError::Pull(format!("body: {}", e.without_url())))?
+        {
+            if body.len().saturating_add(chunk.len()) > self.max {
                 return Err(FarmError::DesiredState(format!(
-                    "pull: HTTP {}",
-                    resp.status()
+                    "document larger than {} bytes",
+                    self.max
                 )));
             }
-            let mut body = Vec::new();
-            while let Some(chunk) = resp
-                .chunk()
-                .await
-                .map_err(|e| FarmError::DesiredState(format!("pull: {e}")))?
-            {
-                if body.len().saturating_add(chunk.len()) > self.max {
-                    return Err(FarmError::DesiredState(format!(
-                        "document larger than {} bytes",
-                        self.max
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(body)
-        })
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
     }
 }
 
@@ -274,6 +293,8 @@ pub struct DesiredStateManager {
     max: u64,
     last_good: Option<PathBuf>,
     applied_generation: parking_lot::Mutex<Option<u64>>,
+    /// When the first source last delivered a document that verifies (Unix seconds; 0: never).
+    last_pull: Arc<AtomicU64>,
     env: Arc<dyn Env>,
 }
 
@@ -339,8 +360,15 @@ impl DesiredStateManager {
             max,
             last_good: state_dir.map(|d| d.join(LAST_GOOD_FILE)),
             applied_generation: parking_lot::Mutex::new(None),
+            last_pull: Arc::default(),
             env,
         }
+    }
+
+    /// When the first source (the control plane, where there is one) last delivered a
+    /// document that verifies, in Unix seconds; 0 until it has. Stays up to date.
+    pub fn last_pull(&self) -> Arc<AtomicU64> {
+        self.last_pull.clone()
     }
 
     /// The generation currently applied.
@@ -349,10 +377,12 @@ impl DesiredStateManager {
     }
 
     /// Tries each source in turn and returns the first verified document. A signature
-    /// failure is reported and the next source is tried.
+    /// failure is reported and the next source is tried. When none delivers, a refusal is
+    /// returned before an unavailability: a later source that cannot be read does not turn
+    /// a forged document into an outage.
     pub async fn fetch_verified(&self) -> Result<Verified, FarmError> {
-        let mut last_err = FarmError::DesiredState("no desired-state source configured".into());
-        for s in &self.sources {
+        let mut failure: Option<FarmError> = None;
+        for (index, s) in self.sources.iter().enumerate() {
             match s.fetch().await {
                 // A refused or unusable node token is the operator's to fix: reported as
                 // such, not hidden behind another source.
@@ -361,19 +391,30 @@ impl DesiredStateManager {
                     return Err(e);
                 }
                 Ok(bytes) => match verify(&bytes, &self.keys, self.max) {
-                    Ok(v) => return Ok(v),
+                    Ok(v) => {
+                        if index == 0 {
+                            let now = Timestamp::now(self.env.as_ref()).unix_nanos();
+                            let seconds = u64::try_from(now / 1_000_000_000).unwrap_or(0);
+                            self.last_pull.store(seconds, Ordering::Relaxed);
+                        }
+                        return Ok(v);
+                    }
                     Err(e) => {
                         tracing::error!(source = %s.describe(), error = %e, "desired state refused");
-                        last_err = e;
+                        failure = Some(e);
                     }
                 },
                 Err(e) => {
                     tracing::warn!(source = %s.describe(), error = %e, "desired state unavailable");
-                    last_err = e;
+                    if e.is_refusal() || !failure.as_ref().is_some_and(FarmError::is_refusal) {
+                        failure = Some(e);
+                    }
                 }
             }
         }
-        Err(last_err)
+        Err(failure.unwrap_or_else(|| {
+            FarmError::DesiredState("no desired-state source configured".into())
+        }))
     }
 
     /// The last good copy, re-verified.
@@ -447,6 +488,8 @@ mod tests {
             sensors: vec![],
             farm_nodes: vec![],
             twin_pools: vec![],
+            twins_disabled: false,
+            internal_ranges: vec![],
         };
         let signed = state.sign(&key, &id).expect("sign");
         (serde_json::to_vec(&signed).expect("json"), keys)

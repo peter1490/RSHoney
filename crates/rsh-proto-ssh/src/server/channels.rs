@@ -23,10 +23,10 @@ use crate::forward::{
     DirectTcpipRequest, ForwardDecision, ForwardedConnection, RemoteForwardDecision,
     RemoteForwardRequest,
 };
-use crate::pipe;
 use crate::persona::{
     CloseStep, ForwardReaction, Refusal, RequestReply, ScpPersona, SftpPersona, wildcard_match,
 };
+use crate::pipe;
 use crate::transfer::FileService;
 use crate::wire::{Reader, Writer};
 
@@ -816,14 +816,9 @@ impl Session {
         let success = match request.as_str() {
             _ if !is_session => false,
             "pty-req" => {
-                let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) = (
-                    r.string(),
-                    r.u32(),
-                    r.u32(),
-                    r.u32(),
-                    r.u32(),
-                    r.string(),
-                ) else {
+                let (Ok(term), Ok(cols), Ok(rows), Ok(wpx), Ok(hpx), Ok(modes)) =
+                    (r.string(), r.u32(), r.u32(), r.u32(), r.u32(), r.string())
+                else {
                     return self.malformed("pty-req").await;
                 };
                 let term = self.c_string("the terminal type", term, &mut bad_nul);
@@ -991,7 +986,10 @@ impl Session {
                 } else {
                     policy.as_ref().and_then(|p| p.x11_refusal_debug.as_ref())
                 };
-                if !ok && !late && let Some(text) = text {
+                if !ok
+                    && !late
+                    && let Some(text) = text
+                {
                     let mut w = Writer::message(msg::DEBUG);
                     w.bool(false).str(text).str("");
                     self.send(w.into_vec())?;
@@ -1626,7 +1624,11 @@ mod tests {
         }
         append_pending(&mut pending, true, b"e");
         append_pending(&mut pending, false, b"o");
-        assert!(pending.len() <= 100_000 / PENDING_CHUNK + 3, "{}", pending.len());
+        assert!(
+            pending.len() <= 100_000 / PENDING_CHUNK + 3,
+            "{}",
+            pending.len()
+        );
         let bytes: usize = pending.iter().map(|(_, b)| b.len()).sum();
         assert_eq!(bytes, 100_002);
         let order: Vec<bool> = pending.iter().map(|(e, _)| *e).collect();

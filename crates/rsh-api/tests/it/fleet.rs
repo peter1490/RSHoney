@@ -342,16 +342,19 @@ async fn decoy_lifecycle_two_person_exposure_and_desired_state() {
         .post("/api/v1/desired-state/publish", &ann, json!({}))
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    // The decoy's address is not owned by a sensor of its group: refused, nothing published.
+    // The decoy's address is not owned by a sensor of its group: it is left out and reported,
+    // and the rest of the fleet is published without waiting for it.
     let r = h
         .post("/api/v1/desired-state/publish", &dee, json!({}))
         .await;
-    assert_eq!(r.code(), "policy_violation", "{}", r.text());
-    assert!(r.text().contains("address_not_owned"), "{}", r.text());
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     check(h, "publishDesiredState", &r);
+    assert_eq!(r.json["left_out"][0]["object"], format!("decoy:{dcy}"));
+    assert_eq!(r.json["left_out"][0]["code"], "address_not_owned");
+    let without = r.json["generation"].as_u64().unwrap();
     assert_eq!(
         h.get("/api/v1/desired-state", &ann).await.status,
-        StatusCode::NOT_FOUND
+        StatusCode::OK
     );
     let sp = format!("/api/v1/sensors/{sns}");
     let cur = h.get(&sp, &ann).await;
@@ -366,7 +369,8 @@ async fn decoy_lifecycle_two_person_exposure_and_desired_state() {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     check(h, "publishDesiredState", &r);
-    assert_eq!(r.json["generation"], 1);
+    assert!(r.json.get("left_out").is_none(), "{}", r.text());
+    assert!(r.json["generation"].as_u64().unwrap() > without);
     let r = h.get("/api/v1/desired-state", &ann).await;
     check(h, "getPublishedDesiredState", &r);
     let r = h
@@ -571,10 +575,8 @@ async fn kill_switches() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = h.get(&format!("/api/v1/kill-switches/{ksw}"), &vic).await;
     assert_eq!(r.json["state"], "released", "{}", r.text());
-    // Release does not resume decoys by itself; reactivation is now possible.
-    assert_eq!(h.get(&path, &ann).await.json["spec"]["lifecycle"], "paused");
-    let r = lifecycle(h, &path, &dee, "active").await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // The two-person release puts back the state from before the switch.
+    assert_eq!(h.get(&path, &ann).await.json["spec"]["lifecycle"], "active");
     // A global switch pauses everything.
     let r = h
         .post(

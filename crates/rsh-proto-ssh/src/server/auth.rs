@@ -963,7 +963,9 @@ impl Session {
             return Ok(());
         };
         let mut w = Writer::message(msg::DEBUG);
-        w.bool(false).str(&text.replace("{options}", &options)).str("");
+        w.bool(false)
+            .str(&text.replace("{options}", &options))
+            .str("");
         self.send(w.into_vec())
     }
 

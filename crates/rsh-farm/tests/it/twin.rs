@@ -20,12 +20,12 @@ use tokio::net::{TcpListener, TcpStream};
 const POOL: &str = "gw-twin";
 
 /// A stand-in for the real software: answers every request with `twin:<target>`.
-struct TwinServer {
-    addr: SocketAddr,
-    connections: Arc<AtomicU64>,
+pub(crate) struct TwinServer {
+    pub(crate) addr: SocketAddr,
+    pub(crate) connections: Arc<AtomicU64>,
 }
 
-async fn twin_server() -> TwinServer {
+pub(crate) async fn twin_server() -> TwinServer {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .unwrap_or_else(|e| panic!("{e}"));
@@ -65,7 +65,7 @@ async fn serve_twin(mut s: TcpStream) {
     }
 }
 
-fn twins_section(target: SocketAddr) -> TwinsSection {
+pub(crate) fn twins_section(target: SocketAddr) -> TwinsSection {
     let kind = serde_json::json!({
         "spec": {
             "kind": POOL,
@@ -112,7 +112,7 @@ fn twins_section(target: SocketAddr) -> TwinsSection {
     .unwrap_or_else(|e| panic!("twins section: {e}"))
 }
 
-fn pool_spec() -> TwinPoolSpec {
+pub(crate) fn pool_spec() -> TwinPoolSpec {
     serde_json::from_value(serde_json::json!({
         "name": POOL,
         "hypervisor": "firecracker",
@@ -127,7 +127,7 @@ fn pool_spec() -> TwinPoolSpec {
     .unwrap_or_else(|e| panic!("pool spec: {e}"))
 }
 
-fn twin_decoy(fleet: &Fleet) -> Decoy {
+pub(crate) fn twin_decoy(fleet: &Fleet) -> Decoy {
     let mut d = fleet.decoy();
     d.twin_policy.enabled = true;
     d.twin_policy.pool = Some(POOL.into());

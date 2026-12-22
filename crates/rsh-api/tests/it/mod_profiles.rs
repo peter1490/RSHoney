@@ -937,7 +937,8 @@ async fn vuln_packs_reach_nodes_only_through_a_signed_desired_state() {
     let r = put(packs(json!(["example-auth-bypass"])), r.etag(), dee.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     check(h, "setDecoyVulnPacks", &r);
-    assert_eq!(r.json["publication"]["generation"], 1, "{}", r.text());
+    // Activating the decoy published generation 1; this change publishes the next.
+    assert_eq!(r.json["publication"]["generation"], 2, "{}", r.text());
     assert_eq!(r.json["publication"]["key_id"], fx.key_id.as_str());
     assert!(audited(h, "fleet.desired_state.publish", "user:dee"));
     let published = h.app.port::<dyn Repository<Published>>().unwrap();
@@ -982,6 +983,13 @@ async fn vuln_packs_reach_nodes_only_through_a_signed_desired_state() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let before = h.get(&decoy, &dee).await;
+    let generation = published
+        .get("desired_state")
+        .await
+        .unwrap()
+        .unwrap()
+        .value
+        .generation;
     let r = put(packs(json!([])), before.etag(), dee.clone()).await;
     assert_eq!(r.code(), "policy_violation", "{}", r.text());
     assert!(r.text().contains("address_conflict"), "{}", r.text());
@@ -996,7 +1004,8 @@ async fn vuln_packs_reach_nodes_only_through_a_signed_desired_state() {
             .unwrap()
             .value
             .generation,
-        1
+        generation,
+        "nothing was published"
     );
 }
 
@@ -1237,4 +1246,62 @@ fn arbitrary_inputs_never_fail_inside() {
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+#[tokio::test]
+async fn one_person_cannot_arm_an_internet_facing_decoy_with_more_packs() {
+    let fx = setup().await;
+    let h = &fx.h;
+    let dee = h.token("dee", &["deception"]);
+    let dan = h.token("dan", &["deception"]);
+    let dcy = deployed_decoy(&fx, &dee).await;
+    let decoy = format!("/api/v1/decoys/{dcy}");
+    let tag = h.get(&decoy, &dee).await.etag();
+    let r = h
+        .call_with(
+            Method::POST,
+            &format!("{decoy}/lifecycle"),
+            Some(&dee),
+            Some(json!({"state": "active"})),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h
+        .post(
+            "/api/v1/approvals",
+            &dee,
+            json!({"kind": "decoy.exposure", "object_id": dcy,
+                   "change": {"exposure": "external_unattributed"}, "reason": "CHG-1"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let approval = format!("/api/v1/approvals/{}", r.json["id"].as_str().unwrap());
+    let r = h
+        .post(&format!("{approval}/approve"), &dan, json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h
+        .post(&format!("{approval}/execute"), &dee, json!({}))
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    let put = async |packs: Value| {
+        let tag = h.get(&decoy, &dee).await.etag();
+        h.call_with(
+            Method::PUT,
+            &format!("{decoy}/vuln-packs"),
+            Some(&dee),
+            Some(
+                json!({"profiles": [{"profile": "example-portal@1.0.0", "vuln_packs": packs}],
+                        "reason": "campaign"}),
+            ),
+            &[("if-match", &tag)],
+        )
+        .await
+    };
+    let r = put(json!(["example-path-traversal"])).await;
+    assert_eq!(r.code(), "approval_required", "{}", r.text());
+    let kept = h.get(&decoy, &dee).await;
+    assert_eq!(kept.json["spec"]["profiles"][0]["vuln_packs"], json!([]));
 }

@@ -518,17 +518,19 @@ async fn response_capabilities_answer_not_configured() {
     let act = |action: &str| format!("/api/v1/sessions/{}/actions/{action}", s.session);
 
     for (action, body, capability) in [
-        (
-            "end_session",
-            json!({"reason": "stop it now"}),
-            "session_control",
-        ),
         ("replay_in_lab", json!({}), "lab_replay"),
         ("watch", json!({}), "notifications"),
     ] {
         let r = h.post(&act(action), &ann, body).await;
         refused(h, "runSessionAction", capability, &r);
     }
+    // Ending a session needs no control channel: a session kill switch carries it to the nodes.
+    let r = h
+        .post(&act("end_session"), &ann, json!({"reason": "stop it now"}))
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let switch = r.json["command"].as_str().unwrap_or_default();
+    assert!(switch.starts_with("ksw_"), "{}", r.text());
     let pin = json!({"target": "session", "target_id": s.session});
     let r = h.post("/api/v1/live/pins", &ann, pin).await;
     refused(h, "pinForNotification", "notifications", &r);
@@ -604,6 +606,8 @@ const OWN: &[&str] = &[
     "feed_tombstone",
     "grant",
     "honey_credentials",
+    "internal_ranges",
+    "kill_node_report",
     "licence",
     "miss",
     "node_credential",

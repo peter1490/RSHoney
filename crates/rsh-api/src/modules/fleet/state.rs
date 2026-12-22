@@ -1,66 +1,183 @@
 //! Desired state (assemble, validate, version, sign, publish), node pull, kill switches and the
 //! two-person executors of the fleet.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
+use ipnet::IpNet;
 use rsh_base::BoxFuture;
-use rsh_core::Timestamp;
+use rsh_core::fleet::kill::{KillEntry, KillList, KillScope};
 use rsh_core::fleet::signing::{DESIRED_STATE_KIND, SignedDocument};
 use rsh_core::fleet::{
-    Approval, Decoy, DesiredState, EgressPolicy, FarmNode, LifecycleState, NodeState, Sensor,
-    TwinPoolSpec, TwinQualificationPolicy,
+    Approval, Decoy, DesiredState, EgressPolicy, FarmNode, FleetIssueCode, LifecycleState,
+    NodeState, ProfileBinding, Sensor, TwinPoolSpec, TwinQualificationPolicy,
 };
+use rsh_core::persona::Persona;
 use rsh_core::vocab::ExposureClass;
+use rsh_core::{SessionId, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::exposure;
+use super::holds::Holds;
 use super::model::{
-    KillSwitch, KillSwitchNotifier, KillSwitchScope, KillSwitchState, Published, Signer,
+    KeepPaused, KillSwitch, KillSwitchNotifier, KillSwitchScope, KillSwitchState, LeftOut,
+    NodeApplication, NodeApplicationStatus, NodeKillReport, PriorState, Published, Signer,
 };
+use super::{ranges, retire};
 use crate::app::Ctx;
 use crate::audit::AuditEvent;
 use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
-use crate::modules::shared::{Resource, Stored, repo_of};
+use crate::modules::sessions::model::SessionStore;
+use crate::modules::shared::{Resource, Stored, load, repo_of};
 use crate::store::{Repository, StoreError, Versioned};
 
-/// Kind of the signed kill-switch document.
-pub const KILL_SWITCH_KIND: &str = "rshoney.kill-switches.v1";
+pub use rsh_core::fleet::kill::KILL_SWITCH_KIND;
 /// Key of the published desired state.
 pub const DESIRED_KEY: &str = "desired_state";
 /// Key of the published kill-switch list.
 pub const KILL_KEY: &str = "kill_switches";
+/// The object of the `killswitch.release` request that moves publications past what the
+/// nodes have seen, after a restore.
+pub const GENERATION_OBJECT: &str = "generation";
 const SCAN: usize = 100_000;
+/// A signed kill list older than this is signed again when a node asks for it: nodes release
+/// nothing on an old list, and report one that stays old.
+const RESIGN_AFTER: Duration = Duration::from_secs(30);
+/// The published desired state is signed again when a node asks for it and it is older than
+/// this, so that nodes can refuse one older than they accept.
+const RESIGN_DESIRED_AFTER: Duration = Duration::from_secs(60);
+/// Furthest a stored signing time may be ahead of this instance's clock and still be followed:
+/// what nodes tolerate. One further ahead never counted for a node as a sign of life.
+const SIGNING_LEAD: Duration = Duration::from_secs(3600);
+/// How long one signature may take.
+const SIGN_TIMEOUT: Duration = Duration::from_secs(10);
+/// A session switch stays in the list this long (no session lasts as long).
+const SESSION_KILL_TTL: Duration = Duration::from_secs(86_400);
+/// A node not heard from for this long counts as silent.
+const SILENT_AFTER: Duration = Duration::from_secs(90);
+/// An unchanged node report is written again after this long.
+const REPORT_REFRESH: Duration = Duration::from_secs(15);
+/// A node-reported generation further than this above the clock is not believed.
+const GENERATION_SLACK: u64 = 1_000_000;
+
+/// Orders the changes of switches and the publications within this process. Across processes
+/// the stores' compare-and-swap refuses a stale write.
+#[derive(Debug, Default)]
+pub struct FleetLocks {
+    /// Held while switches and the states they change are read and written.
+    pub switches: tokio::sync::Mutex<()>,
+    desired_state: tokio::sync::Mutex<()>,
+    kill_list: tokio::sync::Mutex<()>,
+}
 
 async fn scan<R: Resource>(ctx: &Ctx) -> Result<Vec<(String, Versioned<Stored<R>>)>, ApiError> {
     Ok(repo_of::<R>(ctx)?.scan(SCAN).await?)
 }
 
-/// The desired state the stores describe now (generation 0, unsigned).
+/// The specs of every record of `R`, oldest first: of two records that claim one thing, the
+/// older keeps it.
+pub(super) async fn records<R: Resource>(ctx: &Ctx) -> Result<Vec<R>, ApiError> {
+    let mut all = scan::<R>(ctx).await?;
+    all.sort_by(|(a, x), (b, y)| {
+        (x.value.meta.created_at, a).cmp(&(y.value.meta.created_at, b))
+    });
+    Ok(all.into_iter().map(|(_, v)| v.value.spec).collect())
+}
+
+/// The engaged kill switches.
+pub(super) async fn engaged_switches(ctx: &Ctx) -> Result<Vec<KillSwitch>, ApiError> {
+    Ok(ctx
+        .port::<dyn Repository<KillSwitch>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, v)| v.value)
+        .filter(|k| k.state == KillSwitchState::Engaged)
+        .collect())
+}
+
+/// Whether `k` takes `sensor`'s authorisation away.
+pub(super) fn covers_sensor(k: &KillSwitch, sensor: &Sensor) -> bool {
+    let target = k.target.as_deref();
+    match k.scope {
+        KillSwitchScope::Global => true,
+        KillSwitchScope::Sensor => target == Some(sensor.id.to_string().as_str()),
+        KillSwitchScope::SensorGroup => target == Some(sensor.group.as_str()),
+        _ => false,
+    }
+}
+
+/// Whether `k` stops `decoy`: itself, its group, or a sensor that carries one of its
+/// addresses.
+pub(super) fn covers_decoy<'a>(
+    k: &KillSwitch,
+    decoy: &Decoy,
+    mut sensors: impl Iterator<Item = &'a Sensor>,
+) -> bool {
+    let target = k.target.as_deref();
+    let mut by_sensor = || {
+        sensors.any(|s| {
+            covers_sensor(k, s) && s.addresses.iter().any(|a| decoy.addresses.contains(a))
+        })
+    };
+    match k.scope {
+        KillSwitchScope::Global => true,
+        KillSwitchScope::Decoy => target == Some(decoy.id.to_string().as_str()),
+        KillSwitchScope::SensorGroup => {
+            target == Some(decoy.sensor_group.as_str()) || by_sensor()
+        }
+        KillSwitchScope::Sensor => by_sensor(),
+        KillSwitchScope::Session | KillSwitchScope::TwinFarm => false,
+    }
+}
+
+/// The desired state the stores and the engaged switches describe now (generation 0,
+/// unsigned). The switches are applied here as well as to the records, so that a record that
+/// could not be changed, or was changed back, is still published as stopped.
 pub async fn assemble(ctx: &Ctx) -> Result<DesiredState, ApiError> {
-    let decoys = scan::<Decoy>(ctx)
-        .await?
-        .into_iter()
-        .map(|(_, v)| v.value.spec)
-        .filter(|d| !matches!(d.lifecycle, LifecycleState::Draft | LifecycleState::Retired))
+    let holds = Holds::load(ctx).await?;
+    let global = holds
+        .engaged
+        .iter()
+        .any(|k| k.scope == KillSwitchScope::Global);
+    let decoys = holds
+        .decoys
+        .iter()
+        .filter(|d| exposure::deployed(d.lifecycle))
+        .map(|d| {
+            let mut d = d.clone();
+            if holds.stops_decoy(&d).is_some() {
+                pause(&mut d);
+            }
+            d
+        })
         .collect();
-    let sensors = scan::<Sensor>(ctx)
-        .await?
-        .into_iter()
-        .map(|(_, v)| v.value.spec)
+    let sensors = holds
+        .sensors
+        .iter()
         .filter(|s| s.state != NodeState::Retired)
+        .map(|s| {
+            let mut s = s.clone();
+            s.killed = holds.stops_sensor(&s).is_some();
+            if s.killed {
+                down(&mut s.state);
+            }
+            s
+        })
         .collect();
-    let farm_nodes = scan::<FarmNode>(ctx)
+    let farm_nodes = records::<FarmNode>(ctx)
         .await?
         .into_iter()
-        .map(|(_, v)| v.value.spec)
         .filter(|n| n.state != NodeState::Retired)
-        .collect();
-    let twin_pools = scan::<TwinPoolSpec>(ctx)
-        .await?
-        .into_iter()
-        .map(|(_, v)| v.value.spec)
+        .map(|mut n| {
+            if global {
+                down(&mut n.state);
+            }
+            n
+        })
         .collect();
     Ok(DesiredState {
         generation: 0,
@@ -68,7 +185,14 @@ pub async fn assemble(ctx: &Ctx) -> Result<DesiredState, ApiError> {
         decoys,
         sensors,
         farm_nodes,
-        twin_pools,
+        twin_pools: records::<TwinPoolSpec>(ctx).await?,
+        twins_disabled: holds.engaged.iter().any(|k| {
+            matches!(
+                k.scope,
+                KillSwitchScope::TwinFarm | KillSwitchScope::Global
+            )
+        }),
+        internal_ranges: ranges::internal_ranges(ctx).await?,
     })
 }
 
@@ -76,7 +200,7 @@ pub async fn assemble(ctx: &Ctx) -> Result<DesiredState, ApiError> {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct FleetFinding {
     /// Code (`address_conflict`, `exposure_not_approved`…).
-    pub code: rsh_core::fleet::FleetIssueCode,
+    pub code: FleetIssueCode,
     /// Dotted path in the desired state.
     pub path: String,
     /// Message.
@@ -94,6 +218,105 @@ pub fn findings(state: &DesiredState, now: Timestamp) -> Vec<FleetFinding> {
             message: i.message,
         })
         .collect()
+}
+
+/// What a finding of `state` is about: `decoy:<id>`, `sensor:<id>`, `farm_node:<name>` or
+/// `twin_pool:<name>`.
+pub fn object_of(state: &DesiredState, path: &str) -> Option<String> {
+    let mut parts = path.splitn(3, '.');
+    let list = parts.next()?;
+    let i: usize = parts.next()?.parse().ok()?;
+    match list {
+        "decoys" => state.decoys.get(i).map(|d| format!("decoy:{}", d.id)),
+        "sensors" => state.sensors.get(i).map(|s| format!("sensor:{}", s.id)),
+        "farm_nodes" => state
+            .farm_nodes
+            .get(i)
+            .map(|n| format!("farm_node:{}", n.name)),
+        "twin_pools" => state
+            .twin_pools
+            .get(i)
+            .map(|p| format!("twin_pool:{}", p.name)),
+        _ => None,
+    }
+}
+
+/// `message` with a `decoys.3` or `sensors.1` it names replaced by the object itself.
+fn named(message: &str, state: &DesiredState) -> String {
+    for list in ["decoys.", "sensors."] {
+        let Some((head, tail)) = message.split_once(list) else {
+            continue;
+        };
+        let digits = tail.chars().take_while(char::is_ascii_digit).count();
+        let index = tail.get(..digits).unwrap_or_default();
+        if let Some(object) = object_of(state, &format!("{list}{index}")) {
+            return format!("{head}{object}{}", tail.get(digits..).unwrap_or_default());
+        }
+    }
+    message.to_owned()
+}
+
+/// Takes out of `state` whatever does not validate, until what is left does, and says why.
+/// Twins are an addition: a twin policy or pool that does not validate costs the decoys
+/// concerned their twins, not their place. Anything else wrong with an object leaves it out,
+/// so that an invalid part of the fleet never blocks the rest, a withdrawal or a switch.
+pub fn leave_out_invalid(
+    state: &mut DesiredState,
+    now: Timestamp,
+) -> Result<Vec<LeftOut>, ApiError> {
+    use FleetIssueCode as C;
+    let mut left = Vec::new();
+    loop {
+        let issues = state.validate(now);
+        if issues.is_empty() {
+            return Ok(left);
+        }
+        let mut out: BTreeSet<String> = BTreeSet::new();
+        let mut untwinned: BTreeSet<String> = BTreeSet::new();
+        for i in issues {
+            let Some(object) = object_of(state, &i.path) else {
+                continue;
+            };
+            let mut message = named(&i.message, state);
+            if object.starts_with("decoy:")
+                && matches!(i.code, C::UnknownTwinPool | C::TwinPolicyInert)
+            {
+                message.push_str(" (served without twins)");
+                untwinned.insert(object.clone());
+            } else {
+                out.insert(object.clone());
+            }
+            if left.len() < 1000 {
+                left.push(LeftOut {
+                    object,
+                    code: i.code,
+                    message,
+                });
+            }
+        }
+        // Nothing to take out although something is wrong: publish nothing.
+        if out.is_empty() && untwinned.is_empty() {
+            return Err(ApiError::new(ErrorCode::PolicyViolation)
+                .detail("the desired state does not validate; nothing was published"));
+        }
+        for d in &mut state.decoys {
+            if untwinned.contains(&format!("decoy:{}", d.id)) {
+                d.twin_policy = TwinQualificationPolicy::default();
+            }
+        }
+        state
+            .decoys
+            .retain(|d| !out.contains(&format!("decoy:{}", d.id)));
+        state
+            .sensors
+            .retain(|s| !out.contains(&format!("sensor:{}", s.id)));
+        state
+            .farm_nodes
+            .retain(|n| !out.contains(&format!("farm_node:{}", n.name)));
+        state
+            .twin_pools
+            .retain(|p| !out.contains(&format!("twin_pool:{}", p.name)));
+    }
 }
 
 fn published_repo(ctx: &Ctx) -> Result<Arc<dyn Repository<Published>>, ApiError> {
@@ -119,16 +342,70 @@ pub fn for_group(state: &DesiredState, group: &str) -> DesiredState {
             .collect(),
         farm_nodes: state.farm_nodes.clone(),
         twin_pools: Vec::new(),
+        twins_disabled: state.twins_disabled,
+        internal_ranges: state.internal_ranges.clone(),
+    }
+}
+
+/// What a sensor that must stop is told: itself `down` (not listed at all once deleted) and no
+/// decoys.
+fn stopped_view(state: &DesiredState, sensor: Option<&Sensor>) -> DesiredState {
+    DesiredState {
+        generation: state.generation,
+        issued_at: state.issued_at,
+        decoys: Vec::new(),
+        sensors: sensor
+            .map(|s| {
+                let mut s = s.clone();
+                s.state = NodeState::Down;
+                s.killed = true;
+                s
+            })
+            .into_iter()
+            .collect(),
+        farm_nodes: state.farm_nodes.clone(),
+        twin_pools: Vec::new(),
+        twins_disabled: state.twins_disabled,
+        internal_ranges: state.internal_ranges.clone(),
     }
 }
 
 async fn sign(ctx: &Ctx, kind: &str, value: &impl Serialize) -> Result<SignedDocument, ApiError> {
     let signer = ctx.port::<dyn Signer>()?;
     let payload = serde_json::to_value(value).map_err(|_| ApiError::internal())?;
-    signer.sign(kind, &payload).await.map_err(|e| {
-        tracing::error!(error = %e, "signing failed");
-        ApiError::unavailable().detail("the signing service is unavailable")
-    })
+    let why = match tokio::time::timeout(SIGN_TIMEOUT, signer.sign(kind, &payload)).await {
+        Ok(Ok(doc)) => return Ok(doc),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => format!("no answer within {} s", SIGN_TIMEOUT.as_secs()),
+    };
+    tracing::error!(error = %why, "signing failed");
+    Err(ApiError::unavailable().detail("the signing service is unavailable"))
+}
+
+/// The time to sign at: later than the `last` publication's, also after a restart or a
+/// failover to an instance whose clock is behind. A last one absurdly far ahead (a clock that
+/// was wrong) is not followed: it would leave every later document dated in the future.
+fn signing_time(now: Timestamp, last: Option<Timestamp>) -> Timestamp {
+    match last {
+        Some(last)
+            if last
+                .duration_since(now)
+                .is_some_and(|d| d <= SIGNING_LEAD) =>
+        {
+            if last.duration_since(now).is_some_and(|d| d.as_secs() > 0) {
+                tracing::warn!(%last, "this instance's clock is behind the last signing time");
+            }
+            Timestamp::from_unix_nanos(last.unix_nanos().saturating_add(1_000_000)).unwrap_or(last)
+        }
+        _ => now,
+    }
+}
+
+/// How far apart two instants are, whichever is later.
+fn apart(a: Timestamp, b: Timestamp) -> Duration {
+    a.duration_since(b)
+        .or_else(|| b.duration_since(a))
+        .unwrap_or_default()
 }
 
 /// Summary of a publication.
@@ -142,8 +419,11 @@ pub struct PublicationSummary {
     pub issued_by: String,
     /// Signing key.
     pub key_id: String,
-    /// Audiences with a document (`farm`, `group:<name>`).
+    /// Audiences with a document (`farm`, `group:<name>`, `sensor:<id>`).
     pub audiences: Vec<String>,
+    /// What was left out because it does not validate, and why. The nodes do not have it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
 }
 
 impl PublicationSummary {
@@ -155,34 +435,83 @@ impl PublicationSummary {
             issued_by: p.issued_by.clone(),
             key_id: p.key_id.clone(),
             audiences: p.documents.keys().cloned().collect(),
+            left_out: p.left_out.clone(),
         }
+    }
+
+    /// Why decoy `id` is not in this publication, if it was left out of it.
+    pub fn why_left_out(&self, id: &str) -> Option<String> {
+        let object = format!("decoy:{id}");
+        self.left_out
+            .iter()
+            .find(|l| l.object == object && !l.message.ends_with("(served without twins)"))
+            .map(|l| {
+                format!(
+                    "left out of the desired state: {}: {}",
+                    l.code.as_str(),
+                    l.message
+                )
+            })
     }
 }
 
-/// Validates, versions, signs and publishes the desired state.
+/// Versions, signs and publishes the desired state. What does not validate is left out and
+/// listed in the publication ([`leave_out_invalid`]).
 pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
-    let mut state = assemble(ctx).await?;
-    let now = ctx.now();
-    let issues = findings(&state, now);
-    if !issues.is_empty() {
-        return Err(ApiError::new(ErrorCode::PolicyViolation)
-            .detail("the desired state does not validate; nothing was published")
-            .fields(issues.into_iter().take(200).map(|i| {
-                FieldProblem::new(
-                    Location::Body,
-                    i.path,
-                    format!("{}: {}", i.code.as_str(), i.message),
-                )
-            })));
-    }
+    publish_past(ctx, 0).await
+}
+
+/// Puts what the nodes already have ahead of what is new: of two that cannot both be served
+/// (they claim one address), validation then leaves out the newcomer and not the one serving.
+fn serving_first(state: &mut DesiredState, published: &Published) {
+    let Some(had) = published
+        .documents
+        .get("farm")
+        .and_then(|d| serde_json::from_str::<DesiredState>(&d.payload).ok())
+    else {
+        return;
+    };
+    let decoys: BTreeSet<_> = had.decoys.iter().map(|d| d.id).collect();
+    let sensors: BTreeSet<_> = had.sensors.iter().map(|s| s.id).collect();
+    state.decoys.sort_by_key(|d| !decoys.contains(&d.id));
+    state.sensors.sort_by_key(|s| !sensors.contains(&s.id));
+}
+
+/// [`publish`], with a generation of at least `floor`.
+async fn publish_past(ctx: &Ctx, floor: u64) -> Result<Published, ApiError> {
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.desired_state.lock().await;
+    // Read before assembling: a publication made meanwhile (by another process) makes the
+    // write below conflict instead of being overwritten by this older state.
     let repo = published_repo(ctx)?;
     let current = repo.get(DESIRED_KEY).await?;
+    // The switches whose failed publication this one makes good: read before assembling.
+    let waiting: Vec<String> = ctx
+        .port::<dyn Repository<KillSwitch>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .filter(|(_, v)| v.value.desired_state_error.is_some())
+        .map(|(k, _)| k)
+        .collect();
+    let mut state = assemble(ctx).await?;
+    let now = ctx.now();
+    if let Some(c) = &current {
+        serving_first(&mut state, &c.value);
+    }
+    let left_out = leave_out_invalid(&mut state, now)?;
     state.generation = current
         .as_ref()
-        .map(|c| c.value.generation.saturating_add(1))
-        .unwrap_or(1);
-    state.issued_at = now;
-    let mut documents = std::collections::BTreeMap::new();
+        .map_or(1, |c| c.value.generation.saturating_add(1))
+        .max(floor);
+    let dated = signing_time(
+        now,
+        current
+            .as_ref()
+            .map(|c| c.value.dated_at.unwrap_or(c.value.issued_at)),
+    );
+    state.issued_at = dated;
+    let mut documents = BTreeMap::new();
     documents.insert(
         "farm".to_owned(),
         sign(ctx, DESIRED_STATE_KIND, &state).await?,
@@ -192,18 +521,36 @@ pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
         let doc = sign(ctx, DESIRED_STATE_KIND, &for_group(&state, g)).await?;
         documents.insert(format!("group:{g}"), doc);
     }
+    // Sensors that must stop get a document of their own.
+    let mut stopped: BTreeMap<String, Option<Sensor>> = retire::stopping(ctx).await?;
+    for s in state.sensors.iter().filter(|s| s.killed) {
+        stopped.insert(s.id.to_string(), Some(s.clone()));
+    }
+    for (id, sensor) in stopped {
+        let view = stopped_view(&state, sensor.as_ref());
+        let doc = sign(ctx, DESIRED_STATE_KIND, &view).await?;
+        documents.insert(format!("sensor:{id}"), doc);
+    }
     let published = Published {
         generation: state.generation,
-        issued_at: now,
+        issued_at: dated,
         issued_by: ctx.principal().id.clone(),
         key_id: ctx.port::<dyn Signer>()?.key_id(),
         documents,
+        signed_at: Some(now),
+        dated_at: None,
+        left_out,
+        retired: BTreeMap::new(),
     };
     ctx.audit_write(
         AuditEvent::object("desired_state", state.generation)
             .action("fleet.desired_state.publish")
             .after(&state)
-            .detail(json!({"generation": state.generation, "decoys": state.decoys.len()})),
+            .detail(json!({
+                "generation": state.generation,
+                "decoys": state.decoys.len(),
+                "left_out": published.left_out.len(),
+            })),
     )
     .await?;
     match current {
@@ -213,85 +560,367 @@ pub async fn publish(ctx: &Ctx) -> Result<Published, ApiError> {
         }
         None => repo.insert(DESIRED_KEY, published.clone()).await?,
     };
+    for key in waiting {
+        if let Err(e) = edit_switch(ctx, &key, |k| k.desired_state_error = None).await {
+            tracing::warn!(switch = %key, error = %e, "publication not recorded");
+        }
+    }
     Ok(published)
 }
 
-/// Payload of the kill-switch document.
-#[derive(Clone, Debug, Serialize, Deserialize, schemars::JsonSchema)]
-pub struct KillSwitchList {
-    /// Generation.
-    pub generation: u64,
-    /// Issue time.
-    pub issued_at: Timestamp,
-    /// Engaged switches.
-    pub engaged: Vec<KillSwitch>,
-}
-
-/// Signs and publishes the list of engaged kill switches.
-pub async fn publish_kill_switches(ctx: &Ctx) -> Result<(), ApiError> {
-    let switches = ctx.port::<dyn Repository<KillSwitch>>()?.scan(SCAN).await?;
+/// Signs the published documents again, unchanged but for their issue time.
+async fn sign_again(ctx: &Ctx) -> Result<Published, ApiError> {
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.desired_state.lock().await;
     let repo = published_repo(ctx)?;
-    let current = repo.get(KILL_KEY).await?;
-    let generation = current
-        .as_ref()
-        .map(|c| c.value.generation.saturating_add(1))
-        .unwrap_or(1);
-    let list = KillSwitchList {
-        generation,
-        issued_at: ctx.now(),
-        engaged: switches
-            .into_iter()
-            .map(|(_, v)| v.value)
-            .filter(|k| k.state == KillSwitchState::Engaged)
-            .collect(),
-    };
-    let doc = sign(ctx, KILL_SWITCH_KIND, &list).await?;
-    let published = Published {
-        generation,
-        issued_at: list.issued_at,
-        issued_by: ctx.principal().id.clone(),
-        key_id: doc.key_id.clone(),
-        documents: [("all".to_owned(), doc)].into_iter().collect(),
-    };
-    match current {
-        Some(c) => repo.update(KILL_KEY, c.revision, published).await?,
-        None => repo.insert(KILL_KEY, published).await?,
-    };
-    Ok(())
-}
-
-/// The document a node pulls.
-pub async fn node_document(
-    ctx: &Ctx,
-    key: &str,
-    audience: &str,
-) -> Result<SignedDocument, ApiError> {
-    let p = published_repo(ctx)?
-        .get(key)
+    let current = repo
+        .get(DESIRED_KEY)
         .await?
         .ok_or_else(|| ApiError::not_found("published document"))?;
-    p.value
+    let now = ctx.now();
+    if fresh(&current.value, now) {
+        return Ok(current.value);
+    }
+    let dated = signing_time(
+        now,
+        Some(current.value.dated_at.unwrap_or(current.value.issued_at)),
+    );
+    let mut next = current.value;
+    for doc in next.documents.values_mut() {
+        let mut payload: Value =
+            serde_json::from_str(&doc.payload).map_err(|_| ApiError::internal())?;
+        payload
+            .as_object_mut()
+            .ok_or_else(ApiError::internal)?
+            .insert("issued_at".to_owned(), json!(dated));
+        *doc = sign(ctx, DESIRED_STATE_KIND, &payload).await?;
+    }
+    next.signed_at = Some(now);
+    next.dated_at = Some(dated);
+    next.key_id = ctx.port::<dyn Signer>()?.key_id();
+    repo.update(DESIRED_KEY, current.revision, next.clone())
+        .await?;
+    Ok(next)
+}
+
+fn fresh(p: &Published, now: Timestamp) -> bool {
+    apart(now, p.signed_at.unwrap_or(p.issued_at)) < RESIGN_DESIRED_AFTER
+}
+
+/// The desired state a node pulls: the first of `audiences` the publication has, signed again
+/// when it is old.
+pub async fn desired_document(
+    ctx: &Ctx,
+    audiences: &[String],
+) -> Result<(u64, SignedDocument), ApiError> {
+    let current = published_repo(ctx)?
+        .get(DESIRED_KEY)
+        .await?
+        .ok_or_else(|| ApiError::not_found("published document"))?;
+    let published = if fresh(&current.value, ctx.now()) {
+        current.value
+    } else {
+        sign_again(ctx).await.unwrap_or_else(|e| {
+            tracing::error!(error = %e, "desired state not signed again");
+            current.value
+        })
+    };
+    audiences
+        .iter()
+        .find_map(|a| published.documents.get(a))
+        .map(|d| (published.generation, d.clone()))
+        .ok_or_else(|| ApiError::not_found("published document"))
+}
+
+/// Whether the publication has a document for `audience`.
+pub async fn has_document(ctx: &Ctx, audience: &str) -> Result<bool, ApiError> {
+    Ok(published_repo(ctx)?
+        .get(DESIRED_KEY)
+        .await?
+        .is_some_and(|p| p.value.documents.contains_key(audience)))
+}
+
+fn kill_entry(k: &KillSwitch, now: Timestamp) -> Option<KillEntry> {
+    if k.state != KillSwitchState::Engaged {
+        return None;
+    }
+    let scope = match k.scope {
+        KillSwitchScope::Session => KillScope::Session,
+        KillSwitchScope::Decoy => KillScope::Decoy,
+        KillSwitchScope::Sensor => KillScope::Sensor,
+        KillSwitchScope::SensorGroup => KillScope::SensorGroup,
+        KillSwitchScope::TwinFarm => KillScope::TwinFarm,
+        KillSwitchScope::Global => KillScope::Global,
+    };
+    let over = scope == KillScope::Session
+        && now
+            .duration_since(k.engaged_at)
+            .is_some_and(|age| age > SESSION_KILL_TTL);
+    (!over).then(|| KillEntry {
+        id: k.id.to_string(),
+        scope,
+        target: k.target.clone(),
+    })
+}
+
+/// Signs and publishes the list of engaged kill switches ([`KillList`]), and records on each
+/// switch the first list that carries its state. Returns the publication. With `if_older`, a
+/// published list younger than that is returned instead. The list never depends on the rest of
+/// the fleet being valid.
+pub async fn publish_kill_switches(
+    ctx: &Ctx,
+    if_older: Option<Duration>,
+) -> Result<Published, ApiError> {
+    publish_kill_list(ctx, if_older, 0).await
+}
+
+/// [`publish_kill_switches`], with a generation of at least `floor`.
+async fn publish_kill_list(
+    ctx: &Ctx,
+    if_older: Option<Duration>,
+    floor: u64,
+) -> Result<Published, ApiError> {
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.kill_list.lock().await;
+    let switches = ctx.port::<dyn Repository<KillSwitch>>()?;
+    let repo = published_repo(ctx)?;
+    let mut conflicts = 0;
+    loop {
+        // Read before the switches: see `publish`.
+        let current = repo.get(KILL_KEY).await?;
+        let now = ctx.now();
+        if let (Some(age), Some(c)) = (if_older, &current)
+            && apart(now, c.value.signed_at.unwrap_or(c.value.issued_at)) < age
+        {
+            return Ok(c.value.clone());
+        }
+        let all = switches.scan(SCAN).await?;
+        let generation = current
+            .as_ref()
+            .map_or(1, |c| c.value.generation.saturating_add(1))
+            .max(floor);
+        let mut engaged: Vec<KillEntry> = all
+            .iter()
+            .filter_map(|(_, v)| kill_entry(&v.value, now))
+            .collect();
+        // Retired and deleted sensors that have not stopped yet.
+        let mut retired = BTreeMap::new();
+        for id in retire::stopping(ctx).await?.into_keys() {
+            engaged.push(KillEntry {
+                id: format!("retired-{id}"),
+                scope: KillScope::Sensor,
+                target: Some(id.clone()),
+            });
+            let first = current
+                .as_ref()
+                .and_then(|c| c.value.retired.get(&id).copied())
+                .unwrap_or(generation);
+            retired.insert(id, first);
+        }
+        let dated = signing_time(now, current.as_ref().map(|c| c.value.issued_at));
+        let list = KillList {
+            generation,
+            issued_at: dated,
+            engaged,
+        };
+        let doc = sign(ctx, KILL_SWITCH_KIND, &list).await?;
+        let published = Published {
+            generation,
+            issued_at: dated,
+            issued_by: ctx.principal().id.clone(),
+            key_id: doc.key_id.clone(),
+            documents: [("all".to_owned(), doc)].into_iter().collect(),
+            signed_at: Some(now),
+            dated_at: None,
+            left_out: Vec::new(),
+            retired,
+        };
+        let written = match current {
+            Some(c) => repo.update(KILL_KEY, c.revision, published.clone()).await,
+            None => repo.insert(KILL_KEY, published.clone()).await,
+        };
+        match written {
+            Ok(_) => {
+                // This list carries every switch as read: what an earlier one could not is
+                // done.
+                for (key, v) in all {
+                    if v.value.kill_list_generation.is_some() && v.value.publication_error.is_none()
+                    {
+                        continue;
+                    }
+                    let mut next = v.value;
+                    next.kill_list_generation.get_or_insert(generation);
+                    next.publication_error = None;
+                    if let Err(e) = switches.update(&key, v.revision, next).await {
+                        tracing::warn!(switch = %key, error = %e, "kill-list generation not recorded");
+                    }
+                }
+                return Ok(published);
+            }
+            Err(StoreError::Conflict { .. } | StoreError::AlreadyExists) if conflicts < 3 => {
+                conflicts += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The signed kill list for a node: signed again when it is old, so that nodes can tell a
+/// current list from a replayed one. There is one from the first pull on, empty if nothing was
+/// ever switched.
+pub async fn kill_list_document(ctx: &Ctx) -> Result<SignedDocument, ApiError> {
+    let current = published_repo(ctx)?.get(KILL_KEY).await?;
+    let published = match publish_kill_switches(ctx, Some(RESIGN_AFTER)).await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!(error = %e, "kill list not signed again");
+            current.ok_or(e)?.value
+        }
+    };
+    published
         .documents
-        .get(audience)
+        .get("all")
         .cloned()
         .ok_or_else(|| ApiError::not_found("published document"))
 }
 
-/// An engaged switch covering `decoy`.
-pub async fn switch_covering(ctx: &Ctx, decoy: &Decoy) -> Result<Option<KillSwitch>, ApiError> {
-    let id = decoy.id.to_string();
-    let switches = ctx.port::<dyn Repository<KillSwitch>>()?.scan(SCAN).await?;
-    Ok(switches.into_iter().map(|(_, v)| v.value).find(|k| {
-        k.state == KillSwitchState::Engaged
-            && match k.scope {
-                KillSwitchScope::Global => true,
-                KillSwitchScope::Decoy => k.target.as_deref() == Some(id.as_str()),
-                KillSwitchScope::SensorGroup => {
-                    k.target.as_deref() == Some(decoy.sensor_group.as_str())
+/// Records what the calling node says about its kill list (best effort), and revokes the
+/// credential of a retired sensor that says it stopped.
+pub async fn note_node_report(ctx: &Ctx, generation: u64, status: &str) {
+    let Some(node) = ctx.principal().node.as_ref().map(|n| n.label()) else {
+        return;
+    };
+    let now = ctx.now();
+    let written = async {
+        let repo = ctx.port::<dyn Repository<NodeKillReport>>()?;
+        let current = repo.get(&node).await?;
+        if current.as_ref().is_some_and(|c| {
+            c.value.generation == generation
+                && c.value.status == status
+                && now
+                    .duration_since(c.value.reported_at)
+                    .is_some_and(|d| d < REPORT_REFRESH)
+        }) {
+            return Ok(());
+        }
+        let report = NodeKillReport {
+            node: node.clone(),
+            generation,
+            status: status.to_owned(),
+            reported_at: now,
+            stopped_document: current.as_ref().and_then(|c| c.value.stopped_document),
+        };
+        match current {
+            Some(c) => repo.update(&node, c.revision, report).await?,
+            None => repo.insert(&node, report).await?,
+        };
+        Ok::<(), ApiError>(())
+    };
+    if let Err(e) = written.await {
+        tracing::warn!(%node, error = %e, "kill-list report of a node not recorded");
+    }
+    if let Err(e) = retire::revoke_if_stopped(ctx, generation, status).await {
+        tracing::warn!(%node, error = %e, "credential of a retired sensor not revoked");
+    }
+}
+
+/// What is known about the nodes, to say which of them apply a switch.
+#[derive(Debug)]
+pub struct NodeView {
+    now: Timestamp,
+    /// Generation of the published list.
+    published: u64,
+    nodes: BTreeSet<String>,
+    reports: BTreeMap<String, NodeKillReport>,
+}
+
+impl NodeView {
+    /// The farm nodes and sensors of the fleet, retired sensors that have not stopped yet, and
+    /// every farm node that reported.
+    pub async fn load(ctx: &Ctx) -> Result<Self, ApiError> {
+        let mut nodes: BTreeSet<String> = records::<FarmNode>(ctx)
+            .await?
+            .into_iter()
+            .filter(|n| n.state != NodeState::Retired)
+            .map(|n| format!("farm_node:{}", n.name))
+            .collect();
+        nodes.extend(
+            records::<Sensor>(ctx)
+                .await?
+                .into_iter()
+                .filter(|s| s.state != NodeState::Retired)
+                .map(|s| format!("sensor:{}", s.id)),
+        );
+        nodes.extend(
+            retire::live_credentials(ctx)
+                .await?
+                .into_keys()
+                .map(|id| format!("sensor:{id}")),
+        );
+        let reports: BTreeMap<String, NodeKillReport> = ctx
+            .port::<dyn Repository<NodeKillReport>>()?
+            .scan(SCAN)
+            .await?
+            .into_iter()
+            .map(|(_, v)| (v.value.node.clone(), v.value))
+            .collect();
+        nodes.extend(
+            reports
+                .keys()
+                .filter(|k| k.starts_with("farm_node:"))
+                .cloned(),
+        );
+        let published = published_repo(ctx)?
+            .get(KILL_KEY)
+            .await?
+            .map_or(0, |p| p.value.generation);
+        Ok(Self {
+            now: ctx.now(),
+            published,
+            nodes,
+            reports,
+        })
+    }
+
+    /// `switch` with `nodes` filled in.
+    pub fn of(&self, mut switch: KillSwitch) -> KillSwitch {
+        switch.nodes = self
+            .nodes
+            .iter()
+            .map(|node| {
+                let report = self.reports.get(node);
+                let heard = report.is_some_and(|r| {
+                    self.now
+                        .duration_since(r.reported_at)
+                        .is_none_or(|d| d < SILENT_AFTER)
+                });
+                let status = match report.map(|r| r.generation) {
+                    // What it said once says nothing about what it does now.
+                    _ if !heard => NodeApplicationStatus::Silent,
+                    // A generation above the published one is from before a restore of the
+                    // control plane and says nothing about this list.
+                    Some(g) if g > self.published => NodeApplicationStatus::Ahead,
+                    Some(g) if switch.kill_list_generation.is_some_and(|from| g >= from) => {
+                        NodeApplicationStatus::Applied
+                    }
+                    _ => NodeApplicationStatus::Pending,
+                };
+                NodeApplication {
+                    node: node.clone(),
+                    status,
+                    generation: report.map(|r| r.generation),
+                    list_status: report.map(|r| r.status.clone()),
+                    reported_at: report.map(|r| r.reported_at),
                 }
-                _ => false,
-            }
-    }))
+            })
+            .collect();
+        switch
+    }
+}
+
+/// An engaged switch that covers `decoy` or holds one of its addresses.
+pub async fn switch_covering(ctx: &Ctx, decoy: &Decoy) -> Result<Option<KillSwitch>, ApiError> {
+    Ok(Holds::load(ctx).await?.stops_decoy(decoy).cloned())
 }
 
 /// Request to engage a kill switch.
@@ -331,6 +960,36 @@ async fn update_with_retry<R: Resource>(
     Err(ApiError::new(ErrorCode::Conflict).detail("the object kept changing; retry"))
 }
 
+/// A stored object a switch stops by changing its state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Stopped {
+    Decoy(String),
+    Sensor(String),
+    FarmNode(String),
+}
+
+impl Stopped {
+    /// As kept in [`PriorState::object`] and `affected`.
+    fn label(&self) -> String {
+        match self {
+            Stopped::Decoy(k) => format!("decoy:{k}"),
+            Stopped::Sensor(k) => format!("sensor:{k}"),
+            Stopped::FarmNode(k) => format!("farm_node:{k}"),
+        }
+    }
+
+    fn of(label: &str) -> Option<Self> {
+        let (kind, key) = label.split_once(':')?;
+        let key = key.to_owned();
+        match kind {
+            "decoy" => Some(Stopped::Decoy(key)),
+            "sensor" => Some(Stopped::Sensor(key)),
+            "farm_node" => Some(Stopped::FarmNode(key)),
+            _ => None,
+        }
+    }
+}
+
 fn pause(d: &mut Decoy) -> bool {
     if d.lifecycle.is_exposed() || d.lifecycle == LifecycleState::Approved {
         d.lifecycle = LifecycleState::Paused;
@@ -352,8 +1011,197 @@ fn down(state: &mut NodeState) -> bool {
     }
 }
 
-/// Engages a kill switch: records it, applies its effects, notifies and republishes.
-pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<Versioned<KillSwitch>, ApiError> {
+/// The stored fleet, as read before a switch changes it.
+struct Stores {
+    decoys: Vec<(String, Versioned<Stored<Decoy>>)>,
+    sensors: Vec<(String, Versioned<Stored<Sensor>>)>,
+    farm_nodes: Vec<(String, Versioned<Stored<FarmNode>>)>,
+}
+
+impl Stores {
+    async fn read(ctx: &Ctx) -> Result<Self, ApiError> {
+        Ok(Self {
+            decoys: scan::<Decoy>(ctx).await?,
+            sensors: scan::<Sensor>(ctx).await?,
+            farm_nodes: scan::<FarmNode>(ctx).await?,
+        })
+    }
+
+    /// Whether `k` stops `object`.
+    fn covered(&self, k: &KillSwitch, object: &Stopped) -> bool {
+        let sensors = self.sensors.iter().map(|(_, v)| &v.value.spec);
+        match object {
+            Stopped::Decoy(key) => self
+                .decoys
+                .iter()
+                .find(|(k, _)| k == key)
+                .is_some_and(|(_, d)| covers_decoy(k, &d.value.spec, sensors)),
+            Stopped::Sensor(key) => self
+                .sensors
+                .iter()
+                .find(|(k, _)| k == key)
+                .is_some_and(|(_, s)| covers_sensor(k, &s.value.spec)),
+            Stopped::FarmNode(_) => k.scope == KillSwitchScope::Global,
+        }
+    }
+
+    /// What to say when nothing deployed is under `k`.
+    fn nothing_covered(&self, k: &KillSwitch) -> Option<String> {
+        if matches!(
+            k.scope,
+            KillSwitchScope::Session | KillSwitchScope::TwinFarm
+        ) {
+            return None;
+        }
+        let sensors = self.sensors.iter().map(|(_, v)| &v.value.spec);
+        let sensor = sensors
+            .clone()
+            .any(|s| s.state != NodeState::Retired && covers_sensor(k, s));
+        let decoy = self.decoys.iter().any(|(_, d)| {
+            exposure::deployed(d.value.spec.lifecycle)
+                && covers_decoy(k, &d.value.spec, sensors.clone())
+        });
+        (!sensor && !decoy).then(|| {
+            "nothing deployed is covered by this switch now: it stops nothing until something \
+             under it is deployed"
+                .to_owned()
+        })
+    }
+
+    /// Whether any sensor or decoy is in sensor group `group`.
+    fn has_group(&self, group: &str) -> bool {
+        self.sensors.iter().any(|(_, s)| s.value.spec.group == group)
+            || self
+                .decoys
+                .iter()
+                .any(|(_, d)| d.value.spec.sensor_group == group)
+    }
+
+    /// The objects `k` changes, with the state each has now when the change would alter it.
+    fn priors(&self, k: &KillSwitch) -> Vec<PriorState> {
+        let target = k.target.as_deref().unwrap_or_default();
+        let decoys = self.decoys.iter().filter(|(key, d)| match k.scope {
+            KillSwitchScope::Global => true,
+            KillSwitchScope::Decoy => key == target,
+            KillSwitchScope::SensorGroup => d.value.spec.sensor_group == target,
+            _ => false,
+        });
+        let mut out: Vec<PriorState> = decoys
+            .filter(|(_, d)| pause(&mut d.value.spec.clone()))
+            .map(|(key, d)| PriorState {
+                object: Stopped::Decoy(key.clone()).label(),
+                state: d.value.spec.lifecycle.as_str().to_owned(),
+            })
+            .collect();
+        out.extend(
+            self.sensors
+                .iter()
+                .filter(|(key, _)| k.scope == KillSwitchScope::Sensor && key == target)
+                .filter(|(_, s)| down(&mut s.value.spec.state.clone()))
+                .map(|(key, s)| PriorState {
+                    object: Stopped::Sensor(key.clone()).label(),
+                    state: s.value.spec.state.as_str().to_owned(),
+                }),
+        );
+        out.extend(
+            self.farm_nodes
+                .iter()
+                .filter(|_| k.scope == KillSwitchScope::Global)
+                .filter(|(_, n)| down(&mut n.value.spec.state.clone()))
+                .map(|(key, n)| PriorState {
+                    object: Stopped::FarmNode(key.clone()).label(),
+                    state: n.value.spec.state.as_str().to_owned(),
+                }),
+        );
+        out
+    }
+}
+
+/// Rewrites a switch's record with `edit`, whoever else wrote it meanwhile.
+async fn edit_switch(
+    ctx: &Ctx,
+    key: &str,
+    edit: impl Fn(&mut KillSwitch),
+) -> Result<Versioned<KillSwitch>, ApiError> {
+    let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
+    for _ in 0..3 {
+        let cur = repo
+            .get(key)
+            .await?
+            .ok_or_else(|| ApiError::not_found("kill switch"))?;
+        let mut next = cur.value;
+        edit(&mut next);
+        match repo.update(key, cur.revision, next).await {
+            Ok(v) => return Ok(v),
+            Err(StoreError::Conflict { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ApiError::new(ErrorCode::Conflict).detail("the object kept changing; retry"))
+}
+
+/// Publishes the kill list and the desired state after a switch changed; returns why each
+/// could not be.
+async fn publish_change(ctx: &Ctx) -> (Option<String>, Option<String>) {
+    // The list first: it reaches nodes whatever the desired state looks like.
+    let list = publish_kill_switches(ctx, None).await.err().map(|e| {
+        tracing::error!(error = %e, "kill-switch list not published");
+        e.to_string()
+    });
+    let desired = publish(ctx).await.err().map(|e| {
+        tracing::warn!(error = %e, "desired state not published after a kill switch change");
+        e.to_string()
+    });
+    (list, desired)
+}
+
+/// What a kill switch says from being stored until its notification is queued.
+const NOT_TOLD_YET: &str = "the notification was not queued yet";
+
+/// Notifies operators of a change of a switch that is already recorded. A notification that
+/// could not be queued is said on the switch, so that whoever changed it knows that nobody was
+/// told; it stops nothing else.
+async fn tell(ctx: &Ctx, mut stored: Versioned<KillSwitch>) -> Versioned<KillSwitch> {
+    // What receivers are sent does not speak of itself.
+    let mut message = stored.value.clone();
+    message.notification_failure = None;
+    let failure = match ctx.port::<dyn KillSwitchNotifier>() {
+        Ok(n) => n.notify(&message).await.err().map(|e| {
+            tracing::error!(error = %e, id = %message.id, "kill-switch notification not queued");
+            "the notification could not be queued".to_owned()
+        }),
+        Err(_) => Some("no notification channel is configured for kill switches".to_owned()),
+    };
+    if failure == stored.value.notification_failure {
+        return stored;
+    }
+    let key = message.id.to_string();
+    match edit_switch(ctx, &key, |k| k.notification_failure = failure.clone()).await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(error = %e, id = %message.id, "notification state not recorded");
+            stored.value.notification_failure = failure;
+            stored
+        }
+    }
+}
+
+/// Whether the session store has `id`; `None` when it cannot say.
+async fn known_session(ctx: &Ctx, id: SessionId) -> Option<bool> {
+    let store = ctx.port::<dyn SessionStore>().ok()?;
+    match store.get(id, 0).await {
+        Ok(found) => Some(found.is_some()),
+        Err(e) => {
+            tracing::warn!(error = %e, "session lookup for a kill switch failed");
+            None
+        }
+    }
+}
+
+/// Engages a kill switch: records it, publishes the kill list, changes the states it stops,
+/// publishes the desired state and notifies. Once recorded it stays engaged; what could not be
+/// done is returned in the switch.
+pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<KillSwitch, ApiError> {
     let reason = body.reason.trim();
     if reason.is_empty() || reason.chars().count() > 1000 {
         return Err(ApiError::invalid_field(
@@ -383,48 +1231,40 @@ pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<Versioned<KillS
     if target.is_some_and(|t| t.len() > 128) {
         return Err(ApiError::invalid_field("target", "at most 128 characters"));
     }
-    // Decide what changes before recording anything.
-    let decoys = scan::<Decoy>(ctx).await?;
-    let mut decoy_keys = Vec::new();
-    let mut sensor_keys = Vec::new();
-    let mut farm_keys = Vec::new();
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.switches.lock().await;
+    let stores = Stores::read(ctx).await?;
+    let t = target.unwrap_or_default();
+    // A mistyped target would be a switch that stops nothing and looks as if it did.
+    let mut unsure = None;
     match body.scope {
         KillSwitchScope::Session => {
-            if let Some(t) = target {
-                t.parse::<rsh_core::SessionId>()
-                    .map_err(|_| ApiError::invalid_field("target", "not a session identifier"))?;
+            let id: SessionId = t
+                .parse()
+                .map_err(|_| ApiError::invalid_field("target", "not a session identifier"))?;
+            match known_session(ctx, id).await {
+                Some(true) => {}
+                Some(false) => return Err(ApiError::not_found("session")),
+                // The switch is worth more than the check.
+                None => {
+                    unsure = Some(
+                        "the session store did not answer: whether this session exists is not \
+                         known"
+                            .to_owned(),
+                    );
+                }
             }
         }
-        KillSwitchScope::Decoy => {
-            let t = target.unwrap_or_default();
-            if !decoys.iter().any(|(k, _)| k == t) {
-                return Err(ApiError::not_found("decoy"));
-            }
-            decoy_keys.push(t.to_owned());
+        KillSwitchScope::Decoy if !stores.decoys.iter().any(|(k, _)| k == t) => {
+            return Err(ApiError::not_found("decoy"));
         }
-        KillSwitchScope::Sensor => {
-            let t = target.unwrap_or_default();
-            if repo_of::<Sensor>(ctx)?.get(t).await?.is_none() {
-                return Err(ApiError::not_found("sensor"));
-            }
-            sensor_keys.push(t.to_owned());
+        KillSwitchScope::Sensor if !stores.sensors.iter().any(|(k, _)| k == t) => {
+            return Err(ApiError::not_found("sensor"));
         }
-        KillSwitchScope::SensorGroup => {
-            let t = target.unwrap_or_default();
-            decoy_keys.extend(
-                decoys
-                    .iter()
-                    .filter(|(_, d)| d.value.spec.sensor_group == t)
-                    .map(|(k, _)| k.clone()),
-            );
+        KillSwitchScope::SensorGroup if !stores.has_group(t) => {
+            return Err(ApiError::not_found("sensor group"));
         }
-        KillSwitchScope::TwinFarm => {
-            farm_keys.extend(scan::<FarmNode>(ctx).await?.into_iter().map(|(k, _)| k));
-        }
-        KillSwitchScope::Global => {
-            decoy_keys.extend(decoys.iter().map(|(k, _)| k.clone()));
-            farm_keys.extend(scan::<FarmNode>(ctx).await?.into_iter().map(|(k, _)| k));
-        }
+        _ => {}
     }
     let mut switch = KillSwitch {
         id: crate::ids::KillSwitchId::generate(ctx.env()),
@@ -439,77 +1279,332 @@ pub async fn engage(ctx: &Ctx, body: EngageKillSwitch) -> Result<Versioned<KillS
         released_by: None,
         released_at: None,
         release_approval: None,
+        previous: Vec::new(),
+        kill_list_generation: None,
+        publication_error: None,
+        desired_state_error: None,
+        not_changed: Vec::new(),
+        notice: None,
+        keep_paused: None,
+        nodes: Vec::new(),
     };
+    switch.notice = unsure.or_else(|| stores.nothing_covered(&switch));
+    switch.previous = stores.priors(&switch);
+    switch.affected = switch.previous.iter().map(|p| p.object.clone()).collect();
     ctx.audit(
         AuditEvent::object("kill_switch", switch.id)
             .after(&switch)
             .detail(json!({"scope": body.scope.as_str(), "target": switch.target})),
     )
     .await?;
-    for k in &decoy_keys {
-        if update_with_retry::<Decoy>(ctx, k, pause).await? {
-            switch.affected.push(format!("decoy:{k}"));
-        }
-    }
-    for k in &sensor_keys {
-        if update_with_retry::<Sensor>(ctx, k, |s| down(&mut s.state)).await? {
-            switch.affected.push(format!("sensor:{k}"));
-        }
-    }
-    for k in &farm_keys {
-        if update_with_retry::<FarmNode>(ctx, k, |n| down(&mut n.state)).await? {
-            switch.affected.push(format!("farm_node:{k}"));
-        }
-    }
+    // Recorded before anything changes: the list, the desired state and a later release all
+    // start from the record.
+    let key = switch.id.to_string();
     // Until it is queued, the record says that nobody was told: a server that stops right here
     // must not leave a switch that looks announced.
     switch.notification_failure = Some(NOT_TOLD_YET.to_owned());
-    let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
-    let stored = repo.insert(&switch.id.to_string(), switch.clone()).await?;
-    Ok(after_change(ctx, stored).await)
-}
-
-/// What a kill switch says from being stored until its notification is queued.
-const NOT_TOLD_YET: &str = "the notification was not queued yet";
-
-/// Notifies and republishes after a kill switch changes (best effort: the switch itself is
-/// already recorded). A notification that could not be queued is said on the switch, so that
-/// whoever engaged it knows that nobody was told.
-async fn after_change(ctx: &Ctx, stored: Versioned<KillSwitch>) -> Versioned<KillSwitch> {
-    let mut switch = stored.value.clone();
-    // What receivers are sent does not speak of itself.
-    switch.notification_failure = None;
-    switch.notification_failure = match ctx.port::<dyn KillSwitchNotifier>() {
-        Ok(n) => n.notify(&switch).await.err().map(|e| {
-            tracing::error!(error = %e, id = %switch.id, "kill-switch notification not queued");
-            "the notification could not be queued".to_owned()
-        }),
-        Err(_) => Some("no notification channel is configured for kill switches".to_owned()),
-    };
-    let mut stored = stored;
-    if switch.notification_failure != stored.value.notification_failure {
-        let kept = match ctx.port::<dyn Repository<KillSwitch>>() {
-            Ok(repo) => {
-                repo.update(&switch.id.to_string(), stored.revision, switch.clone())
-                    .await
+    ctx.port::<dyn Repository<KillSwitch>>()?
+        .insert(&key, switch.clone())
+        .await?;
+    let list_error = publish_kill_switches(ctx, None).await.err().map(|e| {
+        tracing::error!(error = %e, "kill-switch list not published");
+        e.to_string()
+    });
+    let mut not_changed = Vec::new();
+    for p in &switch.previous {
+        let done = match Stopped::of(&p.object) {
+            Some(Stopped::Decoy(k)) => update_with_retry::<Decoy>(ctx, &k, pause).await,
+            Some(Stopped::Sensor(k)) => {
+                update_with_retry::<Sensor>(ctx, &k, |s| down(&mut s.state)).await
             }
-            Err(_) => Err(StoreError::NotFound),
+            Some(Stopped::FarmNode(k)) => {
+                update_with_retry::<FarmNode>(ctx, &k, |n| down(&mut n.state)).await
+            }
+            None => Ok(false),
         };
-        match kept {
-            Ok(v) => stored = v,
-            Err(e) => {
-                tracing::error!(error = %e, id = %switch.id, "notification state not recorded");
-                stored.value.notification_failure = switch.notification_failure.clone();
-            }
+        if let Err(e) = done {
+            not_changed.push(crate::error::clip(
+                &format!("{} not stopped: {e}", p.object),
+                300,
+            ));
         }
     }
-    if let Err(e) = publish_kill_switches(ctx).await {
-        tracing::error!(error = %e, "kill-switch list not republished");
+    let desired_error = publish(ctx).await.err().map(|e| {
+        tracing::warn!(error = %e, "desired state not published after a kill switch");
+        crate::error::clip(&e.to_string(), 1000)
+    });
+    let stored = edit_switch(ctx, &key, |k| {
+        k.publication_error = list_error.clone();
+        k.desired_state_error = desired_error.clone();
+        k.not_changed = not_changed.clone();
+    })
+    .await?;
+    let stored = tell(ctx, stored).await;
+    Ok(NodeView::load(ctx).await?.of(stored.value))
+}
+
+/// Puts back the states a released switch had changed, except the decoys `keep` leaves
+/// paused. A state another engaged switch still covers stays, and that switch takes over
+/// putting it back. Returns what was restored and what could not be: nothing here stops the
+/// publication of the release.
+async fn restore(ctx: &Ctx, released: &KillSwitch, keep: &KeepPaused) -> (Vec<String>, Vec<String>) {
+    let mut restored = Vec::new();
+    let mut failed = Vec::new();
+    let failure = |object: &str, e: &ApiError| {
+        crate::error::clip(&format!("{object} not restored: {e}"), 300)
+    };
+    if released.previous.is_empty() {
+        return (restored, failed);
     }
-    if let Err(e) = publish(ctx).await {
-        tracing::warn!(error = %e, "desired state not republished after kill switch");
+    let read = async {
+        Ok::<_, ApiError>((engaged_switches(ctx).await?, Stores::read(ctx).await?))
+    };
+    let (engaged, stores) = match read.await {
+        Ok(read) => read,
+        Err(e) => {
+            failed.extend(released.previous.iter().map(|p| failure(&p.object, &e)));
+            return (restored, failed);
+        }
+    };
+    for p in &released.previous {
+        let Some(object) = Stopped::of(&p.object) else {
+            continue;
+        };
+        if let Stopped::Decoy(k) = &object
+            && keep.keeps(k)
+        {
+            continue;
+        }
+        if let Some(other) = engaged.iter().find(|k| stores.covered(k, &object)) {
+            let taken = edit_switch(ctx, &other.id.to_string(), |k| {
+                if !k.previous.iter().any(|x| x.object == p.object) {
+                    k.previous.push(p.clone());
+                }
+            })
+            .await;
+            if let Err(e) = taken {
+                failed.push(failure(&p.object, &e));
+            }
+            continue;
+        }
+        // Only an object still in the state the switch put it in goes back.
+        let back = match &object {
+            Stopped::Decoy(k) => restore_decoy(ctx, k, &p.state).await,
+            Stopped::Sensor(k) => {
+                let to = node_state(&p.state);
+                update_with_retry::<Sensor>(ctx, k, |s| up(&mut s.state, to)).await
+            }
+            Stopped::FarmNode(k) => {
+                let to = node_state(&p.state);
+                update_with_retry::<FarmNode>(ctx, k, |n| up(&mut n.state, to)).await
+            }
+        };
+        match back {
+            Ok(true) => restored.push(p.object.clone()),
+            Ok(false) => {}
+            Err(e) => failed.push(failure(&p.object, &e)),
+        }
     }
-    stored
+    (restored, failed)
+}
+
+/// The node state spelled `s` that a switch may have replaced.
+fn node_state(s: &str) -> Option<NodeState> {
+    [
+        NodeState::Active,
+        NodeState::Provisioning,
+        NodeState::Draining,
+    ]
+    .into_iter()
+    .find(|n| n.as_str() == s)
+}
+
+fn up(state: &mut NodeState, to: Option<NodeState>) -> bool {
+    match to {
+        Some(to) if *state == NodeState::Down => {
+            *state = to;
+            true
+        }
+        _ => false,
+    }
+}
+
+async fn restore_decoy(ctx: &Ctx, key: &str, to: &str) -> Result<bool, ApiError> {
+    let Some(to) = [
+        LifecycleState::Approved,
+        LifecycleState::Active,
+        LifecycleState::Burned,
+        LifecycleState::Rotating,
+    ]
+    .into_iter()
+    .find(|l| l.as_str() == to) else {
+        return Ok(false);
+    };
+    let Some(cur) = repo_of::<Decoy>(ctx)?.get(key).await? else {
+        return Ok(false);
+    };
+    if cur.value.spec.lifecycle != LifecycleState::Paused {
+        return Ok(false);
+    }
+    if to.is_exposed() {
+        // As when a person resumes it: the world its persona claims must still be allowed.
+        let persona = load::<Persona>(ctx, &cur.value.spec.persona.to_string()).await?;
+        crate::modules::world::ensure_deployable(ctx, &[&persona.value.spec]).await?;
+    }
+    update_with_retry::<Decoy>(ctx, key, |d| {
+        let stopped = d.lifecycle == LifecycleState::Paused;
+        if stopped {
+            d.lifecycle = to;
+        }
+        stopped
+    })
+    .await
+}
+
+/// What a `killswitch.release` request may say (and what the server adds to it).
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct ReleaseChange {
+    /// Decoys the release leaves paused.
+    #[serde(default)]
+    keep_paused: KeepPaused,
+    /// Written by the server: what comes back.
+    #[serde(default)]
+    #[allow(dead_code)]
+    restores: Vec<String>,
+}
+
+/// `names`, at most twenty of them spelled out.
+fn some_of(names: &[String]) -> String {
+    let mut out = names.iter().take(20).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 20 {
+        out.push_str(&format!(" and {} more", names.len().saturating_sub(20)));
+    }
+    if names.is_empty() {
+        out.push_str("nothing");
+    }
+    out
+}
+
+/// The switch `id`, engaged and releasable.
+async fn releasable(ctx: &Ctx, id: &str) -> Result<Versioned<KillSwitch>, ApiError> {
+    let v = ctx
+        .port::<dyn Repository<KillSwitch>>()?
+        .get(id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("kill switch"))?;
+    if v.value.state != KillSwitchState::Engaged {
+        return Err(ApiError::new(ErrorCode::Conflict).detail("the kill switch is not engaged"));
+    }
+    if v.value.scope == KillSwitchScope::Session {
+        return Err(ApiError::new(ErrorCode::PolicyViolation)
+            .detail("session kill switches are one-shot; nothing to release"));
+    }
+    Ok(v)
+}
+
+/// Every decoy of `ids` is one the switch paused.
+fn check_keep(k: &KillSwitch, keep: &KeepPaused) -> Result<(), ApiError> {
+    let unknown = keep.decoys.iter().find(|id| {
+        let object = Stopped::Decoy((*id).clone()).label();
+        !k.previous.iter().any(|p| p.object == object)
+    });
+    match unknown {
+        Some(id) => Err(ApiError::invalid_field(
+            "decoys",
+            format!(
+                "the switch did not pause decoy `{}`",
+                crate::error::clip(id, 64)
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Leaves decoys of an engaged switch paused when it is released. Only ever keeps more
+/// stopped, so one person may do it.
+pub async fn keep_paused(ctx: &Ctx, id: &str, keep: KeepPaused) -> Result<KillSwitch, ApiError> {
+    if keep.decoys.len() > 10_000 {
+        return Err(ApiError::invalid_field("decoys", "at most 10000"));
+    }
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.switches.lock().await;
+    let cur = releasable(ctx, id).await?;
+    check_keep(&cur.value, &keep)?;
+    ctx.audit(
+        AuditEvent::object("kill_switch", cur.value.id)
+            .action("fleet.kill_switch.keep_paused")
+            .detail(json!({"keep_paused": keep})),
+    )
+    .await?;
+    let stored = edit_switch(ctx, id, |k| {
+        k.keep_paused.get_or_insert_default().add(&keep);
+    })
+    .await?;
+    Ok(NodeView::load(ctx).await?.of(stored.value))
+}
+
+/// The highest believable list generation a node reports, and the published one.
+async fn generations(ctx: &Ctx) -> Result<(u64, u64), ApiError> {
+    let now = u64::try_from(ctx.now().unix_seconds()).unwrap_or(0);
+    let most = now.saturating_add(GENERATION_SLACK);
+    let highest = ctx
+        .port::<dyn Repository<NodeKillReport>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, v)| v.value.generation)
+        .filter(|g| *g <= most)
+        .max()
+        .unwrap_or(0);
+    let published = published_repo(ctx)?
+        .get(KILL_KEY)
+        .await?
+        .map_or(0, |p| p.value.generation);
+    Ok((highest, published))
+}
+
+async fn prepare_generation(ctx: &Ctx) -> Result<Prepared, ApiError> {
+    let (highest, published) = generations(ctx).await?;
+    if highest <= published {
+        return Err(ApiError::new(ErrorCode::PolicyViolation)
+            .detail("no node reports a list newer than the published one"));
+    }
+    Ok(Prepared {
+        object_revision: 0,
+        change: json!({}),
+        summary: format!(
+            "after a restore of the control plane: publish past what the nodes have (a node \
+             reports list {highest}, the published one is {published}). Kill switches engaged \
+             after the restored backup and not engaged again are released."
+        ),
+    })
+}
+
+async fn execute_generation(ctx: &Ctx, req: &ApprovalRequest) -> Result<Value, ApiError> {
+    let locks = ctx.port::<FleetLocks>()?;
+    let _one = locks.switches.lock().await;
+    let (highest, published) = generations(ctx).await?;
+    // Past every counter a node can have seen: earlier ones counted up from one, or from the
+    // time of an earlier run of this.
+    let floor = u64::try_from(ctx.now().unix_seconds())
+        .unwrap_or(0)
+        .max(highest.saturating_add(1))
+        .max(published.saturating_add(1));
+    ctx.audit(
+        AuditEvent::object("kill_switch", GENERATION_OBJECT)
+            .action("fleet.generation.advance")
+            .approval(req.id)
+            .detail(json!({"to": floor, "highest_reported": highest, "published": published})),
+    )
+    .await?;
+    let list = publish_kill_list(ctx, None, floor).await?;
+    let desired = publish_past(ctx, floor).await;
+    Ok(json!({
+        "generation": list.generation,
+        "desired_state_generation": desired.as_ref().ok().map(|p| p.generation),
+        "desired_state_error": desired.err().map(|e| e.to_string()),
+    }))
 }
 
 /// Executes `killswitch.release`.
@@ -520,31 +1615,54 @@ impl ApprovalExecutor for ReleaseExecutor {
         &'a self,
         ctx: &'a Ctx,
         object_id: &'a str,
-        _change: &'a Value,
+        change: &'a Value,
     ) -> BoxFuture<'a, Result<Prepared, ApiError>> {
         Box::pin(async move {
-            let v = ctx
-                .port::<dyn Repository<KillSwitch>>()?
-                .get(object_id)
-                .await?
-                .ok_or_else(|| ApiError::not_found("kill switch"))?;
-            if v.value.state != KillSwitchState::Engaged {
-                return Err(
-                    ApiError::new(ErrorCode::Conflict).detail("the kill switch is not engaged")
-                );
+            if object_id == GENERATION_OBJECT {
+                return prepare_generation(ctx).await;
             }
-            if v.value.scope == KillSwitchScope::Session {
-                return Err(ApiError::new(ErrorCode::PolicyViolation)
-                    .detail("session kill switches are one-shot; nothing to release"));
+            let v = releasable(ctx, object_id).await?;
+            let asked = if change.is_null() {
+                ReleaseChange::default()
+            } else {
+                parse_change::<ReleaseChange>(change, "{\"keep_paused\"?: {\"all\"|\"decoys\"}}")?
+            };
+            check_keep(&v.value, &asked.keep_paused)?;
+            let mut keep = v.value.keep_paused.clone().unwrap_or_default();
+            keep.add(&asked.keep_paused);
+            let engaged = engaged_switches(ctx).await?;
+            let stores = Stores::read(ctx).await?;
+            let (mut restores, mut stays) = (Vec::new(), Vec::new());
+            for p in &v.value.previous {
+                let Some(object) = Stopped::of(&p.object) else {
+                    continue;
+                };
+                let kept = matches!(&object, Stopped::Decoy(k) if keep.keeps(k));
+                let covered = engaged
+                    .iter()
+                    .any(|k| k.id != v.value.id && stores.covered(k, &object));
+                if kept || covered {
+                    stays.push(p.object.clone());
+                } else {
+                    restores.push(p.object.clone());
+                }
             }
+            let summary = format!(
+                "release kill switch {} ({}{}); comes back: {}; stays stopped: {}",
+                v.value.id,
+                v.value.scope.as_str(),
+                v.value
+                    .target
+                    .as_deref()
+                    .map(|t| format!(" {t}"))
+                    .unwrap_or_default(),
+                some_of(&restores),
+                some_of(&stays),
+            );
             Ok(Prepared {
                 object_revision: v.revision,
-                change: json!({}),
-                summary: format!(
-                    "release kill switch {} ({})",
-                    v.value.id,
-                    v.value.scope.as_str()
-                ),
+                change: json!({"keep_paused": asked.keep_paused, "restores": restores}),
+                summary,
             })
         })
     }
@@ -555,19 +1673,33 @@ impl ApprovalExecutor for ReleaseExecutor {
         req: &'a ApprovalRequest,
     ) -> BoxFuture<'a, Result<Value, ApiError>> {
         Box::pin(async move {
+            if req.object_id == GENERATION_OBJECT {
+                return execute_generation(ctx, req).await;
+            }
+            let asked =
+                parse_change::<ReleaseChange>(&req.change, "{\"keep_paused\"?, \"restores\"?}")?;
+            let locks = ctx.port::<FleetLocks>()?;
+            let _one = locks.switches.lock().await;
             let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
             let cur = repo
                 .get(&req.object_id)
                 .await?
                 .ok_or_else(|| ApiError::not_found("kill switch"))?;
-            if cur.revision != req.object_revision {
+            // What was approved (the switch, its scope and target) never changes; the rest of
+            // the record is bookkeeping, so its revision says nothing.
+            if cur.value.state != KillSwitchState::Engaged {
                 return Err(ApiError::new(ErrorCode::ApprovalStale));
             }
+            let mut keep = cur.value.keep_paused.clone().unwrap_or_default();
+            keep.add(&asked.keep_paused);
             let mut next = cur.value.clone();
             next.state = KillSwitchState::Released;
             next.released_by = Some(ctx.principal().id.clone());
             next.released_at = Some(ctx.now());
             next.release_approval = Some(req.id);
+            next.kill_list_generation = None;
+            next.notice = None;
+            next.keep_paused = (keep != KeepPaused::default()).then(|| keep.clone());
             ctx.audit(
                 AuditEvent::object("kill_switch", next.id)
                     .before(&cur.value)
@@ -577,26 +1709,50 @@ impl ApprovalExecutor for ReleaseExecutor {
             )
             .await?;
             next.notification_failure = Some(NOT_TOLD_YET.to_owned());
-            let stored = repo
+            repo
                 .update(&req.object_id, cur.revision, next.clone())
                 .await
                 .map_err(|e| match e {
                     StoreError::Conflict { .. } => ApiError::new(ErrorCode::ApprovalStale),
                     e => e.into(),
                 })?;
-            let told = after_change(ctx, stored).await.value;
-            Ok(match told.notification_failure {
-                None => json!({"released": next.id}),
-                Some(why) => json!({"released": next.id, "notification_failure": why}),
+            let (restored, not_restored) = restore(ctx, &next, &keep).await;
+            let (list_error, desired_error) = publish_change(ctx).await;
+            let desired_error = desired_error.map(|e| crate::error::clip(&e, 1000));
+            let stored = edit_switch(ctx, &req.object_id, |k| {
+                k.publication_error = list_error.clone();
+                k.desired_state_error = desired_error.clone();
+                k.not_changed = not_restored.clone();
             })
+            .await?;
+            let told = tell(ctx, stored).await.value;
+            let mut out = json!({
+                "released": next.id,
+                "restored": restored,
+                "not_restored": not_restored,
+                "publication_error": list_error,
+                "desired_state_error": desired_error,
+            });
+            if let Some(why) = told.notification_failure {
+                out["notification_failure"] = json!(why);
+            }
+            Ok(out)
         })
     }
 }
 
+/// What `decoy.exposure` proposes: any of these, together.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExposureChange {
-    exposure: ExposureClass,
+    #[serde(default)]
+    exposure: Option<ExposureClass>,
+    #[serde(default)]
+    addresses: Option<Vec<std::net::IpAddr>>,
+    #[serde(default)]
+    profiles: Option<Vec<ProfileBinding>>,
+    #[serde(default)]
+    sensor_group: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -632,21 +1788,44 @@ pub struct DecoyChangeExecutor(pub ApprovalKind);
 
 impl DecoyChangeExecutor {
     /// Applies the change to `d`; returns a summary. Errors when the change is pointless.
-    fn apply(&self, d: &mut Decoy, change: &Value) -> Result<String, ApiError> {
+    fn apply(&self, d: &mut Decoy, change: &Value, internal: &[IpNet]) -> Result<String, ApiError> {
         match self.0 {
             ApprovalKind::DecoyExposure => {
-                let c: ExposureChange = parse_change(change, "{\"exposure\": <exposure class>}")?;
-                if !c.exposure.is_internet_facing() {
+                let c: ExposureChange = parse_change(
+                    change,
+                    "{\"exposure\": <exposure class>, \"addresses\"?, \"profiles\"?, \"sensor_group\"?}",
+                )?;
+                let mut next = d.clone();
+                if let Some(e) = c.exposure {
+                    next.exposure = e;
+                }
+                if let Some(a) = c.addresses {
+                    next.addresses = a;
+                }
+                if let Some(p) = c.profiles {
+                    next.profiles = p;
+                }
+                if let Some(g) = c.sensor_group {
+                    next.sensor_group = g;
+                }
+                if next == *d {
+                    return Err(ApiError::new(ErrorCode::PolicyViolation)
+                        .detail("the decoy already has this exposure"));
+                }
+                if !exposure::needs_exposure_approval(d, &next, internal) {
                     return Err(ApiError::new(ErrorCode::PolicyViolation).detail(
                         "only internet-facing exposure needs approval; change it directly",
                     ));
                 }
-                if c.exposure == d.exposure {
-                    return Err(ApiError::new(ErrorCode::PolicyViolation)
-                        .detail("the decoy already has this exposure"));
-                }
-                d.exposure = c.exposure;
-                Ok(format!("expose decoy {} as {}", d.id, c.exposure.as_str()))
+                *d = next;
+                Ok(format!(
+                    "expose decoy {} as {}: {} addresses, {} profiles, sensor group {}",
+                    d.id,
+                    d.exposure.as_str(),
+                    d.addresses.len(),
+                    d.profiles.len(),
+                    crate::error::clip(&d.sensor_group, 64),
+                ))
             }
             ApprovalKind::EgressPolicy => {
                 let c: EgressChange = parse_change(change, "{\"egress\": <egress policy>}")?;
@@ -685,9 +1864,17 @@ impl ApprovalExecutor for DecoyChangeExecutor {
         change: &'a Value,
     ) -> BoxFuture<'a, Result<Prepared, ApiError>> {
         Box::pin(async move {
-            let v = crate::modules::shared::load::<Decoy>(ctx, object_id).await?;
+            if self.0 == ApprovalKind::DecoyExposure && object_id == ranges::OBJECT {
+                return ranges::prepare(ctx, change).await;
+            }
+            let v = load::<Decoy>(ctx, object_id).await?;
             let mut d = v.value.spec.clone();
-            let summary = self.apply(&mut d, change)?;
+            let summary = self.apply(&mut d, change, &ranges::internal_ranges(ctx).await?)?;
+            d.validate(ctx)?;
+            super::check_references(ctx, &d).await?;
+            Holds::load(ctx)
+                .await?
+                .check_decoy(Some(&v.value.spec), &d)?;
             Ok(Prepared {
                 object_revision: v.revision,
                 change: change.clone(),
@@ -702,6 +1889,9 @@ impl ApprovalExecutor for DecoyChangeExecutor {
         req: &'a ApprovalRequest,
     ) -> BoxFuture<'a, Result<Value, ApiError>> {
         Box::pin(async move {
+            if self.0 == ApprovalKind::DecoyExposure && req.object_id == ranges::OBJECT {
+                return ranges::execute(ctx, req).await;
+            }
             let repo = repo_of::<Decoy>(ctx)?;
             let cur = repo
                 .get(&req.object_id)
@@ -712,7 +1902,11 @@ impl ApprovalExecutor for DecoyChangeExecutor {
                     .detail("the decoy changed after the request; file a new request"));
             }
             let mut next = cur.value.clone();
-            self.apply(&mut next.spec, &req.change)?;
+            self.apply(
+                &mut next.spec,
+                &req.change,
+                &ranges::internal_ranges(ctx).await?,
+            )?;
             if let Some(scope) = self.0.scope() {
                 next.spec.approvals.push(Approval {
                     approver: req.requested_by.clone(),
@@ -729,7 +1923,16 @@ impl ApprovalExecutor for DecoyChangeExecutor {
                     });
                 }
             }
+            next.spec.validate(ctx)?;
+            super::check_references(ctx, &next.spec).await?;
+            // No engage runs between the check and the write.
+            let locks = ctx.port::<FleetLocks>()?;
+            let ordered = locks.switches.lock().await;
+            Holds::load(ctx)
+                .await?
+                .check_decoy(Some(&cur.value.spec), &next.spec)?;
             next.meta.touch(ctx.now(), &ctx.principal().id);
+            let reaches_nodes = exposure::deployed(next.spec.lifecycle);
             ctx.audit(
                 AuditEvent::object("decoy", &req.object_id)
                     .before(&cur.value)
@@ -744,7 +1947,22 @@ impl ApprovalExecutor for DecoyChangeExecutor {
                     StoreError::Conflict { .. } => ApiError::new(ErrorCode::ApprovalStale),
                     e => e.into(),
                 })?;
-            Ok(json!({"decoy": req.object_id}))
+            drop(ordered);
+            let (publication, mut publication_error) = if reaches_nodes {
+                exposure::publish(ctx).await
+            } else {
+                (None, None)
+            };
+            if publication_error.is_none() {
+                publication_error = publication
+                    .as_ref()
+                    .and_then(|p| p.why_left_out(&req.object_id));
+            }
+            Ok(json!({
+                "decoy": req.object_id,
+                "generation": publication.map(|p| p.generation),
+                "publication_error": publication_error,
+            }))
         })
     }
 }

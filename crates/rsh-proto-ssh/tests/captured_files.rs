@@ -748,15 +748,23 @@ async fn copy_data_keeps_quiet_about_the_last_piece() {
     };
     // Past the end, from a handle not open for reading, into one not open for writing: not a
     // word while 64 KiB or less is to be moved.
-    for (from, at, to) in [(&ten, 100, &writer), (&other, 0, &writer), (&ten, 0, &reader)] {
+    for (from, at, to) in [
+        (&ten, 100, &writer),
+        (&other, 0, &writer),
+        (&ten, 0, &reader),
+    ] {
         let short = c.extension("copy-data", &copy(from, at, 65_536, to)).await;
         assert_eq!(short, status(0));
     }
-    let past = c.extension("copy-data", &copy(&ten, 10, 65_537, &writer)).await;
+    let past = c
+        .extension("copy-data", &copy(&ten, 10, 65_537, &writer))
+        .await;
     assert_eq!(past, status(1));
     let unreadable = c.extension("copy-data", &copy(&other, 0, 0, &writer)).await;
     assert_eq!(unreadable, status(2));
-    let unwritable = c.extension("copy-data", &copy(&ten, 0, 65_537, &reader)).await;
+    let unwritable = c
+        .extension("copy-data", &copy(&ten, 0, 65_537, &reader))
+        .await;
     assert_eq!(unwritable, status(2));
     let onto_itself = c.extension("copy-data", &copy(&ten, 0, 5, &ten)).await;
     assert_eq!(onto_itself, status(4));
@@ -800,7 +808,9 @@ async fn paths_are_followed_as_the_reference_follows_them() {
     let none = c.ask(SETSTAT, &[string("nope"), word(0)]).await;
     assert_eq!(none, status(0));
     let mode = [word(4), word(0o600)].concat();
-    let link = c.extension("lsetstat@openssh.com", &[string("flink"), mode]).await;
+    let link = c
+        .extension("lsetstat@openssh.com", &[string("flink"), mode])
+        .await;
     assert_eq!(link, status(4));
     let kept = c.path(STAT, "ten").await;
     assert_eq!(kept, Reply::Attrs(Some(10), Some(0o100_644)));

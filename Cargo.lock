@@ -5110,6 +5110,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "hex",
  "hmac 0.13.0",
+ "ipnet",
  "jsonschema",
  "parking_lot 0.13.0",
  "proptest",

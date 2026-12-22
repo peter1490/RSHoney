@@ -12,8 +12,8 @@ use std::sync::Arc;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::backend::{ChannelReader, ChannelWriter, ExitStatus, SessionIo};
 use crate::UploadReservation;
+use crate::backend::{ChannelReader, ChannelWriter, ExitStatus, SessionIo};
 use crate::files::{
     FileAttributes, FileEvent, FileProtocol, FsError, OpenFlags, name_from_wire, name_to_wire,
     parent_of, resolve_named,
@@ -1524,7 +1524,9 @@ impl Sftp {
                 } else {
                     match self.handles.get(r.string()?) {
                         Some(Handle::File {
-                            path, gone: Some(_), ..
+                            path,
+                            gone: Some(_),
+                            ..
                         }) => parent_of(path),
                         Some(Handle::File { path, .. }) | Some(Handle::Dir { path, .. }) => {
                             path.clone()

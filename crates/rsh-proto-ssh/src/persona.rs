@@ -2479,14 +2479,32 @@ mod direct_tcpip_names {
     fn what_the_reference_resolved_and_what_it_did_not() {
         let names = names();
         for host in [
-            "127.0.0.1", "127.1", "2130706433", "0x7f.0.0.1", "010.0.0.1", "::1", "localhost",
-            "LocalHost", "nwt-bastion01", "0",
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f.0.0.1",
+            "010.0.0.1",
+            "::1",
+            "localhost",
+            "LocalHost",
+            "nwt-bastion01",
+            "0",
         ] {
             assert_eq!(names.refusal(host), None, "{host}");
         }
         for host in [
-            "[::1]", "::1%lo", "nosuchhost.invalid", "a b", "1.2.3.4.5", "256.0.0.1", "+1",
-            "1.+2", "08", "0x", "1..2", "127.0.0.1.",
+            "[::1]",
+            "::1%lo",
+            "nosuchhost.invalid",
+            "a b",
+            "1.2.3.4.5",
+            "256.0.0.1",
+            "+1",
+            "1.+2",
+            "08",
+            "0x",
+            "1..2",
+            "127.0.0.1.",
         ] {
             assert_eq!(names.refusal(host), Some(&names.unknown_name), "{host}");
         }

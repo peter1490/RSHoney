@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::Catalog;
 use crate::config::{Assignment, FARM_NODE_LABEL};
 use crate::decoy::{BuildInputs, BuiltDecoy, Route, build, input_fingerprint};
+use crate::error::FarmError;
 use crate::frontend::{Endpoint, Frontend};
 use crate::metrics::Metrics;
 use crate::services::SharedDeps;
@@ -91,6 +92,7 @@ pub fn blocking(code: FleetIssueCode) -> bool {
             | FleetIssueCode::SurfaceConflict
             | FleetIssueCode::ExposureNotApproved
             | FleetIssueCode::CallbackNotApproved
+            | FleetIssueCode::EgressNotApproved
             | FleetIssueCode::CallbackOnInternalDecoy
             | FleetIssueCode::CallbackExpired
     )
@@ -158,7 +160,7 @@ pub struct Reconciler {
     node: String,
     assignment: Assignment,
     catalog: Arc<Catalog>,
-    registry: Registry,
+    registry: Arc<Registry>,
     shared: SharedDeps,
     frontend: Arc<dyn Frontend>,
     parent: CancellationToken,
@@ -193,7 +195,7 @@ impl Reconciler {
             node: node.into(),
             assignment,
             catalog,
-            registry,
+            registry: Arc::new(registry),
             shared,
             frontend,
             parent,
@@ -236,12 +238,6 @@ impl Reconciler {
             select(state, issues, &self.node, self.assignment)
         };
         report.skipped = skipped;
-        let inputs = BuildInputs {
-            catalog: &self.catalog,
-            registry: &self.registry,
-            shared: &self.shared,
-            parent: &self.parent,
-        };
         let mut next: BTreeMap<String, Arc<BuiltDecoy>> = BTreeMap::new();
         for decoy in wanted {
             let id = decoy.id.to_string();
@@ -257,8 +253,11 @@ impl Reconciler {
                 }
                 continue;
             }
-            match build(decoy, &inputs) {
-                Ok(built) => {
+            match self.build_off_thread(decoy).await {
+                Ok(mut built) => {
+                    if let Some(o) = &old {
+                        built.succeed(o);
+                    }
                     if old.is_some() {
                         report.changed.push(id.clone());
                     } else {
@@ -301,19 +300,11 @@ impl Reconciler {
             next.remove(&id);
             report.failed.push((id, reason));
         }
-        // Stop what is gone (removed decoys and replaced versions' kill state carries over).
+        // Stop what is gone, with every session its versions opened.
         for (id, old) in running.iter() {
-            match next.get(id) {
-                None => {
-                    old.stop();
-                    report.removed.push(id.clone());
-                }
-                Some(new) if !Arc::ptr_eq(new, old) => {
-                    if let Some(reason) = old.killed() {
-                        new.set_killed(Some(reason));
-                    }
-                }
-                Some(_) => {}
+            if !next.contains_key(id) {
+                old.stop();
+                report.removed.push(id.clone());
             }
         }
         // Per-decoy state of decoys no longer served goes with them.
@@ -348,6 +339,30 @@ impl Reconciler {
         );
         *self.last.lock() = Some(report.clone());
         report
+    }
+
+    /// Builds a decoy on a blocking thread: a slow build holds up neither the sessions nor
+    /// the kill switches.
+    async fn build_off_thread(&self, decoy: &Decoy) -> Result<BuiltDecoy, FarmError> {
+        let decoy = decoy.clone();
+        let id = decoy.id.to_string();
+        let catalog = self.catalog.clone();
+        let registry = self.registry.clone();
+        let shared = self.shared.clone();
+        let parent = self.parent.clone();
+        tokio::task::spawn_blocking(move || {
+            build(
+                &decoy,
+                &BuildInputs {
+                    catalog: &catalog,
+                    registry: &registry,
+                    shared: &shared,
+                    parent: &parent,
+                },
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(FarmError::build(&id, format!("build did not finish: {e}"))))
     }
 
     /// Running decoys whose inputs changed since they were built: persona, bundles or a

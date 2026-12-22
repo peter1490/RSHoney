@@ -61,14 +61,14 @@ impl UploadReservation {
             let limit = self.budget.0.limit;
             let mut granted = 0;
             // Never fails: the closure always returns a value.
-            let _ = self.budget.0.used.fetch_update(
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-                |used| {
+            let _ = self
+                .budget
+                .0
+                .used
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                     granted = wanted.min(limit.saturating_sub(used));
                     Some(used.saturating_add(granted))
-                },
-            );
+                });
             self.held = self.held.saturating_add(granted);
         }
         self.held

@@ -2,24 +2,29 @@
 # {{ ansible_managed }} (role base; changed by playbooks/kill-switch.yml)
 # Kill table: deny only, separate from inet rsh_zone so that reloading the
 # zone ruleset never lifts a kill. Drop in any base chain is final.
+# Decoy addresses reach rsh-farm inside a sensor tunnel and leave the same way:
+# these chains never see them. rsh-farm's kill files stop a decoy
+# (playbooks/kill-switch.yml writes them); the hub port drop cuts the plane.
 {% for a in kill_state_addresses | default([]) %}
 # kill-address {{ a }}
 {% endfor %}
 # kill-plane {{ (kill_state_plane | default(false)) | ternary('on', 'off') }}
 
+{% if kill_replace | default(true) %}
 table inet rsh_kill {}
 delete table inet rsh_kill
+{% endif %}
 
 table inet rsh_kill {
   set addr4 {
-    type ipv4_addr; flags interval;
+    type ipv4_addr; flags interval; auto-merge;
 {% set v4 = kill_state_addresses | default([]) | reject('search', ':') | list %}
 {% if v4 %}
     elements = { {{ v4 | join(', ') }} }
 {% endif %}
   }
   set addr6 {
-    type ipv6_addr; flags interval;
+    type ipv6_addr; flags interval; auto-merge;
 {% set v6 = kill_state_addresses | default([]) | select('search', ':') | list %}
 {% if v6 %}
     elements = { {{ v6 | join(', ') }} }
@@ -35,7 +40,7 @@ table inet rsh_kill {
 {% if kill_state_plane | default(false) %}
     iifname "rshtun*" counter name "killed" drop comment "kill:plane"
     iifname "rshtw*" counter name "killed" drop comment "kill:plane"
-    udp dport 51820 counter name "killed" drop comment "kill:plane-hub"
+    udp dport {{ farm_hub_port | default(51820) }} counter name "killed" drop comment "kill:plane-hub"
 {% endif %}
   }
   chain forward {
@@ -58,7 +63,7 @@ table inet rsh_kill {
 {% if kill_state_plane | default(false) %}
     oifname "rshtun*" counter name "killed" drop comment "kill:plane"
     oifname "rshtw*" counter name "killed" drop comment "kill:plane"
-    udp sport 51820 counter name "killed" drop comment "kill:plane-hub"
+    udp sport {{ farm_hub_port | default(51820) }} counter name "killed" drop comment "kill:plane-hub"
 {% endif %}
   }
 }

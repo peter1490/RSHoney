@@ -9261,6 +9261,47 @@
         ],
         "type": "object"
       },
+      "DecoyWritten": {
+        "description": "A decoy after a write of its record, and the publication that carries it to the nodes.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "publication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The signed desired state carrying the change (absent when the decoy is neither before\nnor after it in the desired state)."
+          },
+          "publication_error": {
+            "description": "Why the publication failed: nodes do not have the change yet. A kill switch reaches\nthem without it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Decoy",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
       "Delivery": {
         "description": "A signed delivery, as handed to the sender.",
         "properties": {
@@ -9487,6 +9528,14 @@
             "minimum": 0,
             "type": "integer"
           },
+          "internal_ranges": {
+            "default": [],
+            "description": "The organisation's own public ranges that count as internal, as `address/prefix`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
           "issued_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "Issue time."
@@ -9504,6 +9553,11 @@
               "$ref": "#/components/schemas/TwinPoolSpec"
             },
             "type": "array"
+          },
+          "twins_disabled": {
+            "default": false,
+            "description": "Set while a kill switch stops every twin. Replica traffic goes on.",
+            "type": "boolean"
           }
         },
         "required": [
@@ -14266,6 +14320,10 @@
             "description": "A controlled callback lacks two distinct egress approvers."
           },
           {
+            "const": "egress_not_approved",
+            "description": "A fetch proxy or a fake internet lacks two distinct egress approvers."
+          },
+          {
             "const": "callback_on_internal_decoy",
             "description": "A controlled callback is configured on an internal decoy."
           },
@@ -16763,6 +16821,47 @@
         ],
         "type": "object"
       },
+      "InternalRanges": {
+        "description": "The organisation's own public ranges that count as internal (one record, changed only by\ntwo persons).",
+        "properties": {
+          "approved_by": {
+            "description": "Who approved it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "changed_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was made."
+          },
+          "ranges": {
+            "description": "Ranges, as `address/prefix`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "requested_by": {
+            "description": "Who asked for the last change.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "ranges"
+        ],
+        "type": "object"
+      },
       "IssuedNodeCredential": {
         "description": "A node credential, shown once.",
         "properties": {
@@ -16969,6 +17068,25 @@
         ],
         "type": "object"
       },
+      "KeepPaused": {
+        "additionalProperties": false,
+        "description": "Decoys a release leaves paused instead of putting back.",
+        "properties": {
+          "all": {
+            "description": "Every decoy the switch paused.",
+            "type": "boolean"
+          },
+          "decoys": {
+            "description": "These decoys (at most 10 000).",
+            "items": {
+              "type": "string"
+            },
+            "type": "array",
+            "uniqueItems": true
+          }
+        },
+        "type": "object"
+      },
       "KeyStanding": {
         "description": "Standing of the key that verified the token (mirrors `rsh_honeytoken::KeyStanding`).\n\n* `current`: Active or verify-only, inside its window.\n* `expired`: Past its minting window: the token is old but genuine.\n* `revoked`: Revoked: whoever holds the key could have forged the token.",
         "enum": [
@@ -16989,6 +17107,13 @@
             },
             "type": "array"
           },
+          "desired_state_error": {
+            "description": "Why the desired state could not be published at the last change; cleared by the next\npublication. The kill list does not depend on it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "engaged_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When."
@@ -17001,8 +17126,63 @@
             "$ref": "#/components/schemas/KillSwitchId",
             "description": "Identifier."
           },
+          "keep_paused": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/KeepPaused"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Decoys that stay paused when the switch is released."
+          },
+          "kill_list_generation": {
+            "description": "The first signed kill list that carries the switch's current state; absent while no\npublished list does.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "nodes": {
+            "description": "Whether each node applies the switch's current state, from what nodes report. Filled\nwhen the switch is served; not stored.",
+            "items": {
+              "$ref": "#/components/schemas/NodeApplication"
+            },
+            "type": "array"
+          },
+          "not_changed": {
+            "description": "Records that could not be changed (or, on release, put back). What is published\nfollows the switches, not the records.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "notice": {
+            "description": "Said when the switch covers nothing that is deployed now.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "notification_failure": {
             "description": "Why operators were not notified of the last change (engaged or released); absent when\nthe notification was queued. The switch is in force either way.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous": {
+            "description": "The states engaging it changed, which releasing it puts back.",
+            "items": {
+              "$ref": "#/components/schemas/PriorState"
+            },
+            "type": "array"
+          },
+          "publication_error": {
+            "description": "Why the signed kill list could not be published at the last change. Nodes do not have\nthe change until a later publication (the next one, or the next node pull), which\nclears this.",
             "type": [
               "string",
               "null"
@@ -17106,7 +17286,7 @@
         "type": "object"
       },
       "KillSwitchScope": {
-        "description": "What a kill switch stops.\n\n* `session`: One session (one-shot: terminated, nothing to release).\n* `decoy`: One decoy (paused).\n* `sensor`: One sensor (marked down; its decoys stop answering).\n* `sensor_group`: Every decoy of a sensor group (paused).\n* `twin_farm`: The twin farm (farm nodes marked down).\n* `global`: Everything (every decoy paused, every farm node down).",
+        "description": "What a kill switch stops.\n\n* `session`: One session (one-shot: terminated, nothing to release).\n* `decoy`: One decoy (paused).\n* `sensor`: One sensor (marked down and its authorisation withdrawn; its decoys stop answering).\n* `sensor_group`: Every decoy of a sensor group (paused) and its sensors (authorisation withdrawn).\n* `twin_farm`: The twin farm (no twins; the replicas go on).\n* `global`: Everything (every decoy paused, every farm node down, every sensor withdrawn).",
         "enum": [
           "session",
           "decoy",
@@ -17581,6 +17761,29 @@
             ]
           }
         },
+        "type": "object"
+      },
+      "LeftOut": {
+        "description": "An object of the fleet that a publication left out because it does not validate, and why.",
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/FleetIssueCode",
+            "description": "What was found (`address_conflict`, `callback_expired`…)."
+          },
+          "message": {
+            "description": "The finding.",
+            "type": "string"
+          },
+          "object": {
+            "description": "`decoy:<id>`, `sensor:<id>`, `farm_node:<name>` or `twin_pool:<name>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "code",
+          "message"
+        ],
         "type": "object"
       },
       "Licence": {
@@ -19576,6 +19779,62 @@
         ],
         "type": "object"
       },
+      "NodeApplication": {
+        "additionalProperties": false,
+        "description": "One node's standing on a kill switch.",
+        "properties": {
+          "generation": {
+            "description": "Generation of the kill list it last reported.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "list_status": {
+            "description": "What it said of its list: `applied`, `stale`, `refused`, `unreachable`, `missing`, or\n`unknown` for a word this control plane does not know (a newer node).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "node": {
+            "description": "`farm_node:<name>` or `sensor:<id>`.",
+            "type": "string"
+          },
+          "reported_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it last reported."
+          },
+          "status": {
+            "$ref": "#/components/schemas/NodeApplicationStatus",
+            "description": "Standing."
+          }
+        },
+        "required": [
+          "node",
+          "status"
+        ],
+        "type": "object"
+      },
+      "NodeApplicationStatus": {
+        "description": "Whether a node applies a kill switch's current state.\n\n* `applied`: It reported a kill list that carries it.\n* `pending`: It polls, and has not reported such a list.\n* `silent`: Nothing was heard from it for 90 seconds, or ever; what it applied when last heard\n* `ahead`: It reports a list newer than the published one: the control plane was restored",
+        "enum": [
+          "applied",
+          "pending",
+          "silent",
+          "ahead"
+        ],
+        "type": "string"
+      },
       "NodeCredentialId": {
         "description": "NodeCredential identifier: `ncr_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^ncr_[0-7][0-9a-hjkmnp-tv-z]{25}$",
@@ -21537,6 +21796,25 @@
         ],
         "type": "string"
       },
+      "PriorState": {
+        "additionalProperties": false,
+        "description": "The state an object had before a kill switch changed it.",
+        "properties": {
+          "object": {
+            "description": "`decoy:<id>`, `sensor:<id>` or `farm_node:<name>`.",
+            "type": "string"
+          },
+          "state": {
+            "description": "Lifecycle or node state it returns to.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "object",
+          "state"
+        ],
+        "type": "object"
+      },
       "ProbeDiff": {
         "additionalProperties": false,
         "description": "One probe of a diff.",
@@ -22183,7 +22461,7 @@
         "description": "Summary of a publication.",
         "properties": {
           "audiences": {
-            "description": "Audiences with a document (`farm`, `group:<name>`).",
+            "description": "Audiences with a document (`farm`, `group:<name>`, `sensor:<id>`).",
             "items": {
               "type": "string"
             },
@@ -22206,6 +22484,13 @@
           "key_id": {
             "description": "Signing key.",
             "type": "string"
+          },
+          "left_out": {
+            "description": "What was left out because it does not validate, and why. The nodes do not have it.",
+            "items": {
+              "$ref": "#/components/schemas/LeftOut"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -25429,6 +25714,11 @@
             "$ref": "#/components/schemas/SensorId",
             "description": "Identifier."
           },
+          "killed": {
+            "default": false,
+            "description": "Set while a kill switch covers the sensor: its authorisation is withdrawn. Derived\nfrom the switches; a write that sets it is refused.",
+            "type": "boolean"
+          },
           "name": {
             "description": "Name.",
             "type": "string"
@@ -25641,6 +25931,47 @@
         ],
         "type": "object"
       },
+      "SensorWritten": {
+        "description": "A sensor after a write of its record, and the publication that carries it to the nodes.",
+        "properties": {
+          "id": {
+            "description": "Identifier.",
+            "type": "string"
+          },
+          "meta": {
+            "$ref": "#/components/schemas/ViewMeta",
+            "description": "Revision, entity tag, creation and change."
+          },
+          "publication": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PublicationSummary"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The signed desired state carrying the change."
+          },
+          "publication_error": {
+            "description": "Why the kill list or the desired state could not be published: nodes do not have the\nchange yet. The next publication or node pull carries it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "spec": {
+            "$ref": "#/components/schemas/Sensor",
+            "description": "Specification."
+          }
+        },
+        "required": [
+          "id",
+          "spec",
+          "meta"
+        ],
+        "type": "object"
+      },
       "SessionAction": {
         "description": "Session actions.\n\n* `replay_in_lab`: Replay in the lab against the reference system (`deception.manage` or `cases.write`).\n* `draft_rule`: Draft a detection rule from the session (`detection.write`).\n* `open_case`: Open a case with the session as evidence (`cases.write`).\n* `block_source`: Block the source through the blocking feed, within the guard rails (`feeds.publish`).\n* `watch`: Be notified of further activity: a pin (`data.read`).\n* `end_session`: End the running session (`killswitch.trigger`).\n* `hand_over_to_twin`: Hand the session over to a high-interaction twin, as the decoy's twin policy allows",
         "enum": [
@@ -25731,7 +26062,7 @@
             "description": "`open_case`: the case."
           },
           "command": {
-            "description": "`end_session`, `hand_over_to_twin`: the control command reference.",
+            "description": "`end_session`: the session kill switch (`getKillSwitch` shows which nodes applied it);\n`hand_over_to_twin`: the control command reference.",
             "type": [
               "string",
               "null"
@@ -53056,7 +53387,7 @@
                 }
               }
             },
-            "description": "Conflict: `already_exists`, `approval_required`."
+            "description": "Conflict: `conflict`, `already_exists`, `approval_required`."
           },
           "413": {
             "content": {
@@ -53183,6 +53514,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "conflict",
           "already_exists",
           "approval_required",
           "rate_limited",
@@ -53574,7 +53906,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Changes to internet exposure, egress policy, twin policy or recorded approvals are refused with `approval_required`; lifecycle changes go through `POST /api/v1/decoys/{id}/lifecycle`.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "Changes to internet exposure, egress policy, twin policy or recorded approvals are refused with `approval_required`, and so is widening a decoy that stays internet-facing (an added address, profile, surface or vulnerability pack, or another sensor group: propose it with `decoy.exposure`). Lifecycle changes go through `POST /api/v1/decoys/{id}/lifecycle`. A deployed decoy's change is published to the nodes; `publication_error` says why it could not be.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "replaceDecoy",
         "parameters": [
           {
@@ -53611,11 +53943,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DecoyView"
+                  "$ref": "#/components/schemas/DecoyWritten"
                 }
               }
             },
-            "description": "The decoy.",
+            "description": "The decoy and the publication.",
             "headers": {
               "ETag": {
                 "description": "Entity tag of the returned revision; send it in If-Match.",
@@ -53673,7 +54005,7 @@
                 }
               }
             },
-            "description": "Conflict: `approval_required`."
+            "description": "Conflict: `conflict`, `approval_required`."
           },
           "412": {
             "content": {
@@ -53822,6 +54154,7 @@
           "token_expired",
           "forbidden",
           "not_found",
+          "conflict",
           "approval_required",
           "precondition_failed",
           "precondition_required",
@@ -53838,7 +54171,7 @@
     },
     "/api/v1/decoys/{id}/lifecycle": {
       "post": {
-        "description": "Activation (also the end of a rotation) is refused while a kill switch covers the decoy, and with `policy_violation` while the world its persona claims has an error-level finding.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "Activation (also the end of a rotation) is refused while a kill switch covers the decoy, and with `policy_violation` while the world its persona claims has an error-level finding. The change is published to the nodes; `publication_error` says why it could not be.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "setDecoyLifecycle",
         "parameters": [
           {
@@ -53875,11 +54208,11 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DecoyView"
+                  "$ref": "#/components/schemas/DecoyWritten"
                 }
               }
             },
-            "description": "The decoy.",
+            "description": "The decoy and the publication.",
             "headers": {
               "ETag": {
                 "description": "Entity tag of the returned revision; send it in If-Match.",
@@ -54102,7 +54435,7 @@
     },
     "/api/v1/decoys/{id}/rotate": {
       "post": {
-        "description": "Moves the decoy to new addresses and a new persona and puts it in `rotating` (a paused decoy stays paused); `setDecoyLifecycle` with `active` ends the rotation. The change is checked against the world rules and the desired-state validation before anything is written, then carried to the nodes by a new signed desired state. Widening to an internet-facing class needs the two-person `decoy.exposure` request; an internet-facing decoy rotates to at most as many addresses as it has. Refused while a kill switch covers the decoy.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "Moves the decoy to new addresses and a new persona and puts it in `rotating` (a paused decoy stays paused); `setDecoyLifecycle` with `active` ends the rotation. The change is checked against the world rules and the desired-state validation before anything is written, then carried to the nodes by a new signed desired state. Widening to an internet-facing class needs the two-person `decoy.exposure` request, and so does another sensor group for an internet-facing decoy; an internet-facing decoy rotates to at most as many addresses as it has. Refused while a kill switch covers the decoy.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "rotateDecoy",
         "parameters": [
           {
@@ -68746,6 +69079,141 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/fleet/internal-ranges": {
+      "get": {
+        "description": "A decoy on any other address outside the private, unique-local, loopback, link-local and documentation ranges is internet-facing whatever its exposure class says. The list is changed by a two-person `decoy.exposure` request on the object `internal_ranges` with the change `{\"ranges\": [...]}`.\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "getInternalRanges",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InternalRanges"
+                }
+              }
+            },
+            "description": "The list."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "The public ranges that count as internal",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/fleet/templates": {
       "get": {
         "description": "Requires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
@@ -72279,7 +72747,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Takes effect at once: decoys in scope are paused, sensors or farm nodes marked down, the signed kill-switch list and the desired state republished, and the notifier told. Releasing a switch needs a two-person request of kind `killswitch.release`.\n\nRequires `killswitch.trigger` (analyst, deception, admin).",
+        "description": "Recorded, then carried to the nodes by the signed kill list, which nodes poll on their own and which does not depend on the rest of the fleet being valid: decoys in scope are paused, sensors marked down and withdrawn, twins stopped. The desired state is republished and the notifier told. An unknown target is 404. `notice` says when nothing deployed is covered; `publication_error`, `desired_state_error` and `not_changed` say what could not be done; `nodes` says which nodes apply the switch. While it is engaged, the tunnel keys and addresses of what it stops cannot be taken over. Releasing needs a two-person request of kind `killswitch.release`, which puts the states back.\n\nRequires `killswitch.trigger` (analyst, deception, admin).",
         "operationId": "engageKillSwitch",
         "requestBody": {
           "content": {
@@ -72632,6 +73100,235 @@
           "not_found",
           "rate_limited",
           "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
+    "/api/v1/kill-switches/{id}/keep-paused": {
+      "post": {
+        "description": "For all decoys the switch paused, or some. It adds to what was chosen before and only ever keeps more stopped, so one person may do it: the one asking for the release or the one approving it. Sensors and farm nodes come back as before.\n\nRequires one of `killswitch.trigger` (analyst, deception, admin), `decoys.expose` (deception with a second approver, admin with a second approver); refined by the request.",
+        "operationId": "keepPausedOnRelease",
+        "parameters": [
+          {
+            "description": "Kill switch identifier.",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/KillSwitchId"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "example": {
+                "all": true
+              },
+              "schema": {
+                "$ref": "#/components/schemas/KeepPaused"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KillSwitch"
+                }
+              }
+            },
+            "description": "The switch."
+          },
+          "400": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Bad request: `invalid_json`, `invalid_parameter`."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "404": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Not found: `not_found`."
+          },
+          "409": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Conflict: `conflict`."
+          },
+          "413": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Payload too large: `payload_too_large`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "415": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unsupported media type: `unsupported_media_type`."
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unprocessable content: `validation_failed`, `policy_violation`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`, `audit_missing`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Keep decoys paused when a switch is released",
+        "tags": [
+          "fleet"
+        ],
+        "x-rsh-access": {
+          "kind": "any_of",
+          "permissions": [
+            "killswitch.trigger",
+            "decoys.expose"
+          ]
+        },
+        "x-rsh-audit": "write",
+        "x-rsh-error-codes": [
+          "invalid_json",
+          "validation_failed",
+          "policy_violation",
+          "invalid_parameter",
+          "unsupported_media_type",
+          "payload_too_large",
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "not_found",
+          "conflict",
+          "rate_limited",
+          "internal",
+          "audit_missing",
           "unavailable",
           "audit_unavailable",
           "overloaded",
@@ -75609,7 +76306,7 @@
     },
     "/api/v1/nodes/kill-switches": {
       "get": {
-        "description": "Node credential (`rshn_…`) only.",
+        "description": "Signed again when the published list is older than 30 s. A node says what it applies in two request headers, which the kill switches report per node: `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullKillSwitches",
         "parameters": [
           {
@@ -83655,7 +84352,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Requires `decoys.deploy_internal` (deception, admin).",
+        "description": "A tunnel key or address that an engaged kill switch holds is refused.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "createSensor",
         "requestBody": {
           "content": {
@@ -83724,7 +84421,7 @@
                 }
               }
             },
-            "description": "Conflict: `already_exists`."
+            "description": "Conflict: `conflict`, `already_exists`."
           },
           "413": {
             "content": {
@@ -83851,6 +84548,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "conflict",
           "already_exists",
           "rate_limited",
           "internal",
@@ -83865,7 +84563,7 @@
     },
     "/api/v1/sensors/{id}": {
       "delete": {
-        "description": "Requires `decoys.deploy_internal` (deception, admin).",
+        "description": "Refused while an engaged kill switch covers the sensor. A deleted sensor that still holds a credential is told to stop before the credential is revoked.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "deleteSensor",
         "parameters": [
           {
@@ -83939,7 +84637,7 @@
                 }
               }
             },
-            "description": "Conflict: `in_use`."
+            "description": "Conflict: `conflict`, `in_use`."
           },
           "412": {
             "content": {
@@ -84053,6 +84751,7 @@
           "token_expired",
           "forbidden",
           "not_found",
+          "conflict",
           "in_use",
           "precondition_failed",
           "precondition_required",
@@ -84241,7 +84940,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Requires `decoys.deploy_internal` (deception, admin).",
+        "description": "Published at once: a retired or downed sensor is told to stop. While an engaged kill switch covers the sensor, its tunnel key, addresses and group cannot change and it cannot be made active.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "replaceSensor",
         "parameters": [
           {
@@ -84278,7 +84977,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/SensorView"
+                  "$ref": "#/components/schemas/SensorWritten"
                 }
               }
             },
@@ -84340,7 +85039,7 @@
                 }
               }
             },
-            "description": "Conflict: `approval_required`."
+            "description": "Conflict: `conflict`, `approval_required`."
           },
           "412": {
             "content": {
@@ -84489,6 +85188,7 @@
           "token_expired",
           "forbidden",
           "not_found",
+          "conflict",
           "approval_required",
           "precondition_failed",
           "precondition_required",
@@ -85153,7 +85853,7 @@
     },
     "/api/v1/sessions/{id}/actions/{action}": {
       "post": {
-        "description": "Each action needs its own permission: `replay_in_lab` deception.manage or cases.write; `draft_rule` detection.write; `open_case` cases.write; `block_source` feeds.publish; `watch` data.read; `end_session` killswitch.trigger; `hand_over_to_twin` deception.manage and an enabled twin policy on the decoy. `block_source` never blocks protected ranges, the platform's own addresses or allow-listed sources (`policy_violation`, the detail starts with the guard-rail code); entries are single addresses, need a reason and always expire. Each action accepts only its own options.\n\nRequires one of `cases.write` (analyst, intel, detection, admin), `feeds.publish` (analyst, intel, admin), `detection.write` (detection, admin), `deception.manage` (deception, admin), `killswitch.trigger` (analyst, deception, admin), `data.read` (viewer, analyst, intel, detection, deception, admin, auditor); refined by the request.",
+        "description": "Each action needs its own permission: `replay_in_lab` deception.manage or cases.write; `draft_rule` detection.write; `open_case` cases.write; `block_source` feeds.publish; `watch` data.read; `end_session` killswitch.trigger (it engages a session kill switch, whose id is the `command`); `hand_over_to_twin` deception.manage and an enabled twin policy on the decoy. `block_source` never blocks protected ranges, the platform's own addresses or allow-listed sources (`policy_violation`, the detail starts with the guard-rail code); entries are single addresses, need a reason and always expire. Each action accepts only its own options.\n\nRequires one of `cases.write` (analyst, intel, detection, admin), `feeds.publish` (analyst, intel, admin), `detection.write` (detection, admin), `deception.manage` (deception, admin), `killswitch.trigger` (analyst, deception, admin), `data.read` (viewer, analyst, intel, detection, deception, admin, auditor); refined by the request.",
         "operationId": "runSessionAction",
         "parameters": [
           {

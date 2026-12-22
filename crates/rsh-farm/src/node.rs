@@ -2,15 +2,19 @@
 //!
 //! [`Node::start`] builds the bus publisher (with the store-and-forward spool), the recorder,
 //! the state store, the handler host, the twin pool, the catalogue, the frontend and the
-//! reconciler; applies the last good desired state, then the freshest one it can fetch; and
-//! starts the dispatcher, the desired-state poller, the kill-switch watcher and the ops
-//! endpoint. [`NodeHandle::shutdown`] drains: it stops accepting, lets sessions finish until
+//! reconciler; applies the kill switches (those stored, then those the control plane has), the
+//! last good desired state, then the freshest one it can fetch; and starts the dispatcher, the
+//! desired-state poller, the kill-list poller, the kill-file watcher and the ops endpoint.
+//! [`NodeHandle::shutdown`] drains: it stops accepting, lets sessions finish until
 //! `limits.drain_deadline_ms`, cancels what is left, then flushes the bus.
+//!
+//! What a desired state or a kill list stops is applied at once, before and independently of
+//! what it starts: pool resizing, the tunnel and decoy builds come after, on another task.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
@@ -23,15 +27,16 @@ use rsh_bus::{
     BusError, KvBucketSpec, KvSource, KvStore, OutboundMessage, Provisioner, PublishAck, Publisher,
     StreamSpec, Telemetry, Topology,
 };
-use rsh_core::fleet::DesiredState;
+use rsh_core::Timestamp;
+use rsh_core::fleet::{DesiredState, FleetIssue};
 use rsh_core::ports::EventSink;
 use rsh_profile::{MemoryStateStore, StateStore};
 use rsh_recorder::{
     DirSink, FailurePolicy, FileCheckpointStore, ManifestSigner, MemorySink, ObjectSink,
     ObjectSource, Recorder, TrustedKey, recover_chain,
 };
-use rsh_twin::ContainmentProbe;
-use tokio::sync::{Semaphore, mpsc};
+use rsh_twin::{ContainmentProbe, TwinDriver};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -46,11 +51,13 @@ use crate::error::FarmError;
 use crate::events::BusEventSink;
 use crate::frontend::socket::SocketFrontend;
 use crate::frontend::tunnel::TunnelFrontend;
+use crate::frontend::tunnel::config::SensorSource;
 use crate::frontend::{Accepted, Datagram, Endpoint, Frontend, Inbound};
+use crate::kill_list::{self, KillListManager, KillListSource, KillReport, KillStatus};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::objects::{ObjectUploader, SpoolingObjectSink, StoreUploader, s3_store};
 use crate::ops::{self, OpsSource};
-use crate::reconcile::{ReconcileReport, Reconciler, node_entry, node_stopped};
+use crate::reconcile::{ReconcileReport, Reconciler, node_entry, node_stopped, select};
 use crate::refusals::{RefusalNotice, RefusalReporter, RefusedBy};
 use crate::safety::Safety;
 use crate::sequence::EventSequencer;
@@ -94,10 +101,14 @@ pub struct NodeOptions {
     pub frontend: Option<Arc<dyn Frontend>>,
     /// Desired-state sources (instead of `desired_state.file` / `url`).
     pub sources: Option<Vec<Arc<dyn StateSource>>>,
+    /// Kill-list source (instead of `safety.kill_list` / the URL beside `desired_state.url`).
+    pub kill_source: Option<Arc<dyn KillListSource>>,
     /// Extra or replacement services.
     pub services: Vec<Arc<dyn Service>>,
     /// Extra containment probes for the twin pool.
     pub twin_probes: Vec<Arc<dyn ContainmentProbe>>,
+    /// Twin driver (instead of `twins.driver`; tests wrap the in-memory driver).
+    pub twin_driver: Option<Arc<dyn TwinDriver>>,
     /// Manifest signing key (instead of `recorder.signing_key_file` or a fresh key).
     pub manifest_signer: Option<ManifestSigner>,
     /// Whether to start the ops endpoint (`ops.listen`).
@@ -118,8 +129,10 @@ impl NodeOptions {
             object_uploader: None,
             frontend: None,
             sources: None,
+            kill_source: None,
             services: Vec::new(),
             twin_probes: Vec::new(),
+            twin_driver: None,
             manifest_signer: None,
             ops: true,
             signals: false,
@@ -202,8 +215,18 @@ struct Inner {
     tunnel: Option<Arc<TunnelFrontend>>,
     budgets: RwLock<Arc<Budgets>>,
     node_cap: Mutex<Option<usize>>,
+    desired_last_pull: Arc<AtomicU64>,
     desired: tokio::sync::Mutex<DesiredStateManager>,
     safety: Arc<Safety>,
+    kill_list: Option<KillListManager>,
+    /// One application of the kill list at a time, so that an older one never lands last.
+    enforcing: tokio::sync::Mutex<()>,
+    /// The same for the killed sensors the tunnel is told of.
+    sensor_order: tokio::sync::Mutex<()>,
+    /// One application of a desired state at a time.
+    applying: tokio::sync::Mutex<()>,
+    /// Generation of the newest desired state whose stops were applied.
+    stops: Mutex<u64>,
     twins: Option<Arc<TwinManager>>,
     stop_accepting: CancellationToken,
     stop_loops: CancellationToken,
@@ -259,7 +282,7 @@ pub(crate) fn read_key(path: &std::path::Path, what: &str) -> Result<[u8; 32], F
     <[u8; 32]>::try_from(decoded.as_slice()).map_err(|_| bad())
 }
 
-async fn build_publisher(
+pub(crate) async fn build_publisher(
     config: &NodeConfig,
     env: &Arc<dyn Env>,
 ) -> Result<(Arc<dyn Publisher>, Option<MemoryBus>), FarmError> {
@@ -304,7 +327,7 @@ async fn build_publisher(
     }
 }
 
-async fn build_state(
+pub(crate) async fn build_state(
     config: &NodeConfig,
     env: &Arc<dyn Env>,
     kv: Option<Arc<dyn KvStore>>,
@@ -563,6 +586,7 @@ impl Node {
                         gate.clone(),
                         object_sink.clone(),
                         options.twin_probes.clone(),
+                        options.twin_driver.clone(),
                     )
                     .await?,
                 )
@@ -650,6 +674,51 @@ impl Node {
             pipeline.set_data_listeners(hub);
         }
         let safety = Safety::new(&config.safety, gate);
+        if let Some(t) = &twins {
+            safety.set_twins(t.clone());
+        }
+        if tunnel.is_some()
+            && let Some(cfg) = &config.frontend.tunnel
+            && matches!(cfg.sensors_from, SensorSource::Config | SensorSource::Both)
+        {
+            safety.set_static_sensors(
+                cfg.sensors
+                    .iter()
+                    .map(|s| (s.id.clone(), s.addresses.clone())),
+            );
+        }
+        pipeline.set_safety(safety.clone());
+        let plan = config.kill_list_plan().or_else(|| {
+            options.kill_source.as_ref().map(|_| {
+                config
+                    .safety
+                    .kill_list
+                    .clone()
+                    .unwrap_or_default()
+                    .plan(None)
+            })
+        });
+        let kill_list = match plan {
+            Some(plan) => {
+                let source = match options.kill_source.clone() {
+                    Some(s) => s,
+                    None => kill_list::source(&plan, &config.desired_state)?,
+                };
+                Some(KillListManager::new(
+                    source,
+                    &plan,
+                    &config.desired_state,
+                    config.node.state_dir.as_deref(),
+                    env.clone(),
+                )?)
+            }
+            None => {
+                tracing::warn!(
+                    "no kill list: switches of the control plane do not reach this node"
+                );
+                None
+            }
+        };
         let inner = Arc::new(Inner {
             budgets: RwLock::new(Budgets::new(&config.limits, None)),
             datagram_slots: Arc::new(Semaphore::new(config.limits.max_datagrams_in_flight.max(1))),
@@ -670,8 +739,14 @@ impl Node {
             frontend: frontend.clone(),
             tunnel,
             node_cap: Mutex::new(None),
+            desired_last_pull: desired.last_pull(),
             desired: tokio::sync::Mutex::new(desired),
             safety,
+            kill_list,
+            enforcing: tokio::sync::Mutex::new(()),
+            sensor_order: tokio::sync::Mutex::new(()),
+            applying: tokio::sync::Mutex::new(()),
+            stops: Mutex::new(0),
             twins,
             stop_accepting: CancellationToken::new(),
             stop_loops: CancellationToken::new(),
@@ -681,8 +756,16 @@ impl Node {
             state: Mutex::new(None),
         });
 
-        // Desired state: the last good one first, then the freshest available.
+        // The kill switches before anything is served: the files, the list stored by an earlier
+        // run, the list the control plane has now.
         inner.safety.scan();
+        if let Some(k) = &inner.kill_list {
+            if k.load_stored() {
+                inner.apply_kills().await;
+            }
+            inner.poll_kills().await;
+        }
+        // Desired state: the last good one first, then the freshest available.
         if let Some(v) = last_good {
             inner.apply(&v).await;
         }
@@ -710,6 +793,10 @@ impl Node {
         {
             let i = inner.clone();
             tasks.push(tokio::spawn(async move { i.safety_loop().await }));
+        }
+        {
+            let i = inner.clone();
+            tasks.push(tokio::spawn(async move { i.kill_loop().await }));
         }
         if options.signals {
             let i = inner.clone();
@@ -739,9 +826,111 @@ impl Node {
 }
 
 impl Inner {
+    /// Applies what `state` stops, without waiting for an application still building: the
+    /// node switch, the twin switch, killed sensors and withdrawn decoys.
+    async fn apply_stops(&self, state: &DesiredState, issues: &[FleetIssue]) {
+        {
+            let mut newest = self.stops.lock();
+            if state.generation < *newest {
+                return;
+            }
+            *newest = state.generation;
+            let name = &self.config.node.name;
+            let stopped = node_stopped(state, name);
+            let served: BTreeSet<String> = match &stopped {
+                Some(_) => BTreeSet::new(),
+                None => select(state, issues, name, self.config.node.assignment)
+                    .0
+                    .iter()
+                    .map(|d| d.id.to_string())
+                    .collect(),
+            };
+            self.safety.apply_desired(state, stopped, served);
+        }
+        self.safety.sync(&self.reconciler.table());
+        self.revoke_sensors().await;
+    }
+
+    async fn revoke_sensors(&self) {
+        if let Some(t) = &self.tunnel {
+            let _order = self.sensor_order.lock().await;
+            t.set_killed(self.safety.killed_sensors()).await;
+        }
+    }
+
+    async fn apply_kills(&self) {
+        let Some(k) = &self.kill_list else {
+            return;
+        };
+        let _enforcing = self.enforcing.lock().await;
+        self.safety.apply_kill_list(&k.entries());
+        self.safety.sync(&self.reconciler.table());
+        self.revoke_sensors().await;
+    }
+
+    /// Fetches the kill list and applies it when the switches changed; returns whether they
+    /// did.
+    async fn poll_kills(&self) -> bool {
+        let Some(k) = &self.kill_list else {
+            return false;
+        };
+        let before = k.report().generation;
+        let mut changed = self.pull_kills(k).await;
+        if changed {
+            self.apply_kills().await;
+        }
+        // Tell the control plane what is applied now, not an interval later.
+        if k.report().generation != before && self.pull_kills(k).await {
+            self.apply_kills().await;
+            changed = true;
+        }
+        changed
+    }
+
+    /// One fetch of the kill list, counted by how it ended.
+    async fn pull_kills(&self, k: &KillListManager) -> bool {
+        let changed = k.poll().await;
+        match k.report().status {
+            KillStatus::Refused => Metrics::inc(&self.metrics.kill_list_refused),
+            KillStatus::Unreachable => Metrics::inc(&self.metrics.kill_list_unreachable),
+            KillStatus::Missing | KillStatus::Applied | KillStatus::Stale => {}
+        }
+        changed
+    }
+
+    async fn kill_loop(self: Arc<Self>) {
+        let Some(every) = self.kill_list.as_ref().map(KillListManager::interval) else {
+            return;
+        };
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {}
+                () = self.stop_loops.cancelled() => return,
+            }
+            self.poll_kills().await;
+        }
+    }
+
+    fn issues(&self, state: &DesiredState) -> Vec<FleetIssue> {
+        state.validate(Timestamp::now(self.env.as_ref()))
+    }
+
     async fn apply(&self, v: &Verified) -> ReconcileReport {
         let state = &v.state;
-        let issues = self.desired.lock().await.issues(state);
+        let issues = self.issues(state);
+        // Stops first: they wait for no pool resizing, tunnel change or build.
+        self.apply_stops(state, &issues).await;
+        let _applying = self.applying.lock().await;
+        let newer = self
+            .state
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.generation > state.generation);
+        if newer || self.stop_accepting.is_cancelled() {
+            return self.reconciler.last_report().unwrap_or_default();
+        }
         let name = &self.config.node.name;
         let cap =
             node_entry(state, name).map(|n| usize::try_from(n.max_sessions).unwrap_or(usize::MAX));
@@ -752,7 +941,6 @@ impl Inner {
                 *current = cap;
             }
         }
-        self.safety.set_desired(node_stopped(state, name));
         if let Some(t) = &self.twins {
             // Pool sizes and egress grants before the decoys' twin settings are built.
             t.set_desired(state).await;
@@ -774,23 +962,29 @@ impl Inner {
     /// disk (persona, bundle, or a catalogue document its services read). Returns the report
     /// when something was rebuilt.
     async fn reload(&self) -> Option<ReconcileReport> {
+        let _applying = self.applying.lock().await;
+        if self.stop_accepting.is_cancelled() {
+            return None;
+        }
         let stale = self.reconciler.stale().await;
         if stale.is_empty() {
             return None;
         }
         let state = self.state.lock().clone()?;
         tracing::info!(decoys = ?stale, "catalogue documents changed; rebuilding");
-        let issues = self.desired.lock().await.issues(&state);
+        let issues = self.issues(&state);
+        self.apply_stops(&state, &issues).await;
         let report = self.reconciler.apply(&state, &issues).await;
         self.safety.sync(&self.reconciler.table());
         Some(report)
     }
 
-    async fn poll(&self) -> Result<Option<ReconcileReport>, FarmError> {
+    /// Fetches the desired state; `Some` when there is a new one to apply.
+    async fn fetch(&self) -> Result<Option<Box<Verified>>, FarmError> {
         let outcome = { self.desired.lock().await.poll().await };
         match outcome {
-            Ok(PollOutcome::New(v)) => Ok(Some(self.apply(&v).await)),
-            Ok(PollOutcome::Unchanged) => Ok(self.reload().await),
+            Ok(PollOutcome::New(v)) => Ok(Some(v)),
+            Ok(PollOutcome::Unchanged) => Ok(None),
             Err(e) => {
                 match &e {
                     FarmError::Signature(_)
@@ -805,15 +999,58 @@ impl Inner {
         }
     }
 
+    async fn poll(&self) -> Result<Option<ReconcileReport>, FarmError> {
+        match self.fetch().await? {
+            Some(v) => Ok(Some(self.apply(&v).await)),
+            None => Ok(self.reload().await),
+        }
+    }
+
     async fn poll_loop(self: Arc<Self>) {
         let every = Duration::from_millis(self.config.desired_state.poll_interval_ms.max(100));
+        // States are applied by their own task, so that the stops of the next one do not wait
+        // for the builds of this one.
+        let (tx, rx) = watch::channel(None::<Arc<Verified>>);
+        let applier = tokio::spawn(self.clone().apply_loop(rx));
+        let mut newest = None;
         loop {
             tokio::select! {
                 () = tokio::time::sleep(every) => {}
+                () = self.stop_loops.cancelled() => break,
+            }
+            match self.fetch().await {
+                Ok(Some(v)) if newest.is_none_or(|g| v.state.generation > g) => {
+                    newest = Some(v.state.generation);
+                    let issues = self.issues(&v.state);
+                    self.apply_stops(&v.state, &issues).await;
+                    tx.send_replace(Some(Arc::new(*v)));
+                }
+                // Nothing new: the applier looks for changed catalogue documents.
+                Ok(_) => tx.send_modify(|_| {}),
+                Err(e) => {
+                    tracing::warn!(error = %e, "desired state poll failed; keeping the current state");
+                }
+            }
+        }
+        drop(tx);
+        let _ = applier.await;
+    }
+
+    async fn apply_loop(self: Arc<Self>, mut rx: watch::Receiver<Option<Arc<Verified>>>) {
+        loop {
+            tokio::select! {
+                r = rx.changed() => if r.is_err() { return },
                 () = self.stop_loops.cancelled() => return,
             }
-            if let Err(e) = self.poll().await {
-                tracing::warn!(error = %e, "desired state poll failed; keeping the current state");
+            let next = rx.borrow_and_update().clone();
+            let applied = self.state.lock().as_ref().map(|s| s.generation);
+            match next {
+                Some(v) if applied.is_none_or(|g| v.state.generation > g) => {
+                    self.apply(&v).await;
+                }
+                _ => {
+                    self.reload().await;
+                }
             }
         }
     }
@@ -894,7 +1131,8 @@ impl Inner {
             self.refuse(accepted);
             return;
         };
-        if self.safety.decoy_killed(&decoy.id).is_some() || decoy.killed().is_some() {
+        let local = accepted.endpoint.addr.ip();
+        if self.safety.blocked(&decoy.id, local).is_some() || decoy.killed().is_some() {
             Metrics::inc(&self.metrics.refused_killed);
             self.metrics.decoy(&decoy.id, DecoyCounter::Refused);
             if let Some(a) = &accepted.abort {
@@ -954,7 +1192,8 @@ impl Inner {
             Metrics::inc(&self.metrics.refused_unrouted);
             return;
         };
-        if self.safety.decoy_killed(&decoy.id).is_some() || decoy.killed().is_some() {
+        let local = datagram.endpoint.addr.ip();
+        if self.safety.blocked(&decoy.id, local).is_some() || decoy.killed().is_some() {
             Metrics::inc(&self.metrics.refused_killed);
             return;
         }
@@ -1129,6 +1368,13 @@ impl Inner {
                     Some(old) => {
                         old.decoy = t.decoy;
                         old.routes = std::mem::take(&mut t.routes);
+                        // After a released switch the timer gets a live token again.
+                        if let Some(ctx) = &mut old.ctx
+                            && ctx.cancel.is_cancelled()
+                            && old.decoy.killed().is_none()
+                        {
+                            ctx.cancel = old.decoy.session_token();
+                        }
                     }
                     None => {
                         t.ctx = self.tick_ctx(&t);
@@ -1209,78 +1455,137 @@ impl Inner {
         let table = self.reconciler.table();
         let mut g = vec![
             (
-                "rsh_farm_bus_connected",
+                "bus_connected",
                 "Bus connection up",
                 f(u64::from(h.connected)),
             ),
             (
-                "rsh_farm_spool_queue_depth",
+                "spool_queue_depth",
                 "Events waiting in memory",
                 f(h.queue_depth),
             ),
             (
-                "rsh_farm_spool_records",
+                "spool_records",
                 "Events spooled to disk",
                 f(h.spool_records),
             ),
+            ("spool_bytes", "Bytes spooled to disk", f(h.spool_bytes)),
             (
-                "rsh_farm_spool_bytes",
-                "Bytes spooled to disk",
-                f(h.spool_bytes),
-            ),
-            (
-                "rsh_farm_bus_published",
+                "bus_published",
                 "Events acknowledged by the bus",
                 f(h.published),
             ),
             (
-                "rsh_farm_recorder_bytes_in_use",
+                "recorder_bytes_in_use",
                 "Recorder memory in use",
                 f(self.recorder.bytes_in_use()),
             ),
             (
-                "rsh_farm_sessions_active",
+                "sessions_active",
                 "Sessions running",
                 f(u64::try_from(budgets.in_use()).unwrap_or(u64::MAX)),
             ),
             (
-                "rsh_farm_sessions_capacity",
+                "sessions_capacity",
                 "Session capacity",
                 f(u64::try_from(budgets.capacity()).unwrap_or(u64::MAX)),
             ),
             (
-                "rsh_farm_decoys_running",
+                "decoys_running",
                 "Decoys served",
                 f(u64::try_from(table.decoys().len()).unwrap_or(u64::MAX)),
             ),
             (
-                "rsh_farm_endpoints",
+                "endpoints",
                 "Endpoints routed",
                 f(u64::try_from(table.endpoints().len()).unwrap_or(u64::MAX)),
             ),
             (
-                "rsh_farm_node_killed",
+                "node_killed",
                 "Node kill switch engaged",
                 f(u64::from(self.safety.node_killed().is_some())),
             ),
             (
-                "rsh_farm_twin_gate_open",
+                "twin_gate_open",
                 "Twin gate open",
                 f(u64::from(self.safety.gate().is_open())),
             ),
             (
-                "rsh_farm_desired_generation",
+                "kill_scan_failing",
+                "Kill files that could not be read at the last scan",
+                f(u64::from(self.safety.problem().is_some())),
+            ),
+            (
+                "kill_scan_errors",
+                "Scans that could not read every kill file",
+                f(self.safety.scan_errors()),
+            ),
+            (
+                "desired_generation",
                 "Applied desired-state generation",
                 f(self.state.lock().as_ref().map_or(0, |s| s.generation)),
             ),
         ];
+        g.push((
+            "desired_state_last_pull_timestamp_seconds",
+            "When the first desired-state source last delivered a verified document; 0: never",
+            f(self.desired_last_pull.load(Ordering::Relaxed)),
+        ));
         if let Some(t) = &self.twins {
             let m = t.metrics();
             g.push((
-                "rsh_farm_twins_total",
+                "twins_total",
                 "Twins in the pool",
                 f(u64::try_from(m.total_twins).unwrap_or(u64::MAX)),
             ));
+        }
+        if let Some(k) = &self.kill_list {
+            let counts = k.counts();
+            let size = |n: usize| f(u64::try_from(n).unwrap_or(u64::MAX));
+            if let Some(n) = counts.unacknowledged {
+                g.push((
+                    "kill_switches_unacknowledged",
+                    "Kill switches in force here that the control plane has not been told of",
+                    size(n),
+                ));
+            }
+            g.extend([
+                (
+                    "kill_switches_engaged",
+                    "Kill switches of the signed lists in force on this node",
+                    size(counts.engaged),
+                ),
+                (
+                    "kill_list_stops_everything",
+                    "The node stops everything because of the state of its kill list",
+                    f(u64::from(counts.stops_everything)),
+                ),
+                (
+                    "kill_list_last_pull_timestamp_seconds",
+                    "When a kill list with a good signature was last received; 0: never",
+                    f(k.last_pull()),
+                ),
+                (
+                    "kill_list_ok",
+                    "The newest kill list is applied and fresh",
+                    f(u64::from(k.problem().is_none())),
+                ),
+                (
+                    "kill_list_generation",
+                    "Applied kill-list generation",
+                    f(k.report().generation),
+                ),
+                (
+                    "kill_list_age_seconds",
+                    "Time since the applied kill list was signed; infinite with none",
+                    k.age().map_or(f64::INFINITY, |a| f(a.as_secs())),
+                ),
+                (
+                    "kill_list_errors",
+                    "Kill-list fetches that failed and lists refused",
+                    f(k.errors()),
+                ),
+            ]);
         }
         g.into_iter()
             .map(|(n, h, v)| (n.to_owned(), h.to_owned(), v))
@@ -1301,8 +1606,20 @@ impl OpsSource for Inner {
         if !self.applied.load(Ordering::Acquire) {
             return Err("no desired state applied yet".into());
         }
+        let list = self.kill_list.as_ref().and_then(KillListManager::problem);
         if let Some(r) = self.safety.node_killed() {
-            return Err(format!("kill switch: {r}"));
+            // With the list's trouble: a switch in force does not hide that a restart might
+            // not know it.
+            return Err(match list {
+                Some(p) => format!("kill switch: {r}; kill list: {p}"),
+                None => format!("kill switch: {r}"),
+            });
+        }
+        if let Some(p) = self.safety.problem() {
+            return Err(format!("kill switches not fully read: {p}"));
+        }
+        if let Some(p) = list {
+            return Err(format!("kill list: {p}"));
         }
         if self.stop_accepting.is_cancelled() {
             return Err("draining".into());
@@ -1368,6 +1685,16 @@ impl NodeHandle {
     /// Kill switches.
     pub fn safety(&self) -> &Arc<Safety> {
         &self.inner.safety
+    }
+
+    /// Fetches the kill list now and applies it; returns whether the switches changed.
+    pub async fn poll_kills_now(&self) -> bool {
+        self.inner.poll_kills().await
+    }
+
+    /// What the node tells the control plane about its kill list, when it polls one.
+    pub fn kill_report(&self) -> Option<KillReport> {
+        self.inner.kill_list.as_ref().map(KillListManager::report)
     }
 
     /// Applies the kill switches to the running decoys now.
@@ -1456,7 +1783,11 @@ impl NodeHandle {
                 .saturating_add(FINISH_GRACE);
             let _ = tokio::time::timeout(grace, t).await;
         }
-        inner.reconciler.stop_all().await;
+        {
+            // No application of a desired state runs, or starts, past this point.
+            let _applying = inner.applying.lock().await;
+            inner.reconciler.stop_all().await;
+        }
         inner.stop_loops.cancel();
         for t in self.tasks {
             let _ = tokio::time::timeout(Duration::from_secs(2), t).await;

@@ -22,6 +22,7 @@ mod detection;
 mod dev_key;
 mod feeds;
 mod fleet;
+mod fleet_kill;
 mod inventory;
 mod limits;
 mod matrix;
@@ -66,6 +67,8 @@ mod store {
     pub(crate) mod feeds;
     #[path = "../fleet.rs"]
     mod fleet;
+    #[path = "../fleet_kill.rs"]
+    mod fleet_kill;
     #[path = "../limits.rs"]
     mod limits;
     #[path = "../matrix.rs"]

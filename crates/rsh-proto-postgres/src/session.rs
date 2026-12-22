@@ -2005,10 +2005,7 @@ impl Session {
         let secret = match (&s.scheme, String::from_utf8(value)) {
             (Some(scheme), v) => CapturedSecret::Hash {
                 scheme: scheme.clone(),
-                value: v.map_or_else(
-                    |e| String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                    |v| v,
-                ),
+                value: v.unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             },
             (None, Ok(password)) => CapturedSecret::Plaintext { password },
             (None, Err(e)) => CapturedSecret::PlaintextBytes {

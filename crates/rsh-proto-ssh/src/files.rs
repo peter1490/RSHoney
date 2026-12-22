@@ -8,10 +8,10 @@
 //! refusal. Whether SFTP and SCP are served at all, and every reply text, code and limit, is
 //! persona data ([`crate::persona::SftpPersona`], [`crate::persona::ScpPersona`]).
 
-use std::borrow::Cow;
 use bytes::Bytes;
 use rsh_base::{BoxFuture, ConnInfo};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 
 /// Which transfer protocol an operation came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

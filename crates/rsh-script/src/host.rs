@@ -269,7 +269,10 @@ fn check_cache_tree(
     let _ = std::fs::remove_file(&probe);
     let ours = ours.map_err(|e| refused(format!("not writable: {e}")))?;
     if top.uid != ours {
-        return Err(refused(format!("owned by another account (uid {})", top.uid)));
+        return Err(refused(format!(
+            "owned by another account (uid {})",
+            top.uid
+        )));
     }
     for above in dir.ancestors().skip(1) {
         let meta = stat(above).map_err(|e| refused(e.to_string()))?;

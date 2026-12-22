@@ -6,7 +6,7 @@ use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use rsh_core::fleet::{DesiredState, NodeState};
+use rsh_core::fleet::{DesiredState, NodeState, Sensor};
 use rsh_edge::keys::PublicKey;
 
 use super::config::{NET_PERSONA_LABEL, SensorSource, TunnelConfig};
@@ -36,10 +36,10 @@ pub struct SensorPlan {
     pub refused: Vec<(String, String)>,
 }
 
-/// Whether a desired-state sensor in `state` keeps its key authorised. `down` means
-/// unreachable, not revoked: the key stays (the hub's revocation is permanent until restart).
-fn authorised(state: NodeState) -> bool {
-    !matches!(state, NodeState::Retired)
+/// Whether a desired-state sensor keeps its key authorised. `down` means unreachable, not
+/// revoked: the key stays. A kill switch is `killed`, whatever the state.
+fn authorised(sensor: &Sensor) -> bool {
+    !sensor.killed && !matches!(sensor.state, NodeState::Retired)
 }
 
 /// The sensors `cfg` and `state` authorise.
@@ -69,7 +69,11 @@ pub fn plan(cfg: &TunnelConfig, state: Option<&DesiredState>) -> SensorPlan {
                 continue;
             }
             let id = s.id.to_string();
-            if !authorised(s.state) {
+            if !authorised(s) {
+                // Also when the configuration lists it.
+                if s.killed {
+                    out.sensors.remove(&id);
+                }
                 continue;
             }
             match PublicKey::from_base64(s.tunnel_public_key.trim()) {

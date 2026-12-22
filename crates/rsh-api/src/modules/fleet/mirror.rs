@@ -204,6 +204,10 @@ pub struct Sensor {
     pub tunnel_public_key: String,
     /// State.
     pub state: NodeState,
+    /// Set while a kill switch covers the sensor: its authorisation is withdrawn. Derived
+    /// from the switches; a write that sets it is refused.
+    #[serde(default)]
+    pub killed: bool,
 }
 
 /// A twin-farm node.
@@ -292,6 +296,12 @@ pub struct DesiredState {
     /// Twin pools.
     #[serde(default)]
     pub twin_pools: Vec<TwinPoolSpec>,
+    /// Set while a kill switch stops every twin. Replica traffic goes on.
+    #[serde(default)]
+    pub twins_disabled: bool,
+    /// The organisation's own public ranges that count as internal, as `address/prefix`.
+    #[serde(default)]
+    pub internal_ranges: Vec<String>,
 }
 
 /// A signed document (`rshoney.desired-state.v1`, `rshoney.kill-switches.v1`).

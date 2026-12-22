@@ -415,13 +415,24 @@ async fn kill_switches_end_relays_promptly() {
     farm.node().safety().release_decoy(&decoy_id);
     farm.node().sync_safety();
 
-    // The twin gate tripping (containment failure) ends the next relay too.
+    // The twin gate tripping (containment failure) ends the next relay too. The killed
+    // session gives its place back (the decoy has room for one twin) in its own task, after
+    // its connection is closed: until then a new session is served by the engine.
     wait_pool_warm(&farm).await;
-    let s = TcpStream::connect(farm.addr(DECOY_IP, RELAY_PORT))
-        .await
-        .unwrap_or_else(|e| panic!("{e}"));
-    let mut r = BufReader::new(s);
-    assert_eq!(line(&mut r).await, "TWIN-BANNER\n");
+    let mut tries = 0;
+    let mut r = loop {
+        let s = TcpStream::connect(farm.addr(DECOY_IP, RELAY_PORT))
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut r = BufReader::new(s);
+        let first = line(&mut r).await;
+        if first == "TWIN-BANNER\n" {
+            break r;
+        }
+        tries += 1;
+        assert!(tries < 200, "no twin after the release: {first:?}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     let t0 = Instant::now();
     farm.node()
         .twins()

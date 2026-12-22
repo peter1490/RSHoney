@@ -37,6 +37,7 @@ use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::fleet::health::{FleetTelemetry, HealthPolicy};
 use crate::modules::fleet::model::{KillSwitchNotifier, Signer};
+use crate::modules::fleet::state::FleetLocks;
 use crate::modules::honeytokens::model::{TokenMinter, TripStore};
 use crate::modules::live::LiveHub;
 use crate::modules::live::pins::PinNotifier;
@@ -334,6 +335,7 @@ pub fn classify(id: TypeId) -> Option<PortClass> {
             dyn RuleValidator,
             dyn ActivityStats,
             LiveHub,
+            FleetLocks,
             TaxiiMount,
             ValiditySettings,
             ShareSettings,

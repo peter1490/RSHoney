@@ -17,7 +17,7 @@ session actions and replay, which used to be stubs. Status: `complete`.
 | `open_case` | `cases.write` | `CaseOpener` |
 | `block_source` | `feeds.publish` | guard rails, then `BlockingFeed` |
 | `watch` | `data.read` | a personal pin of the live module |
-| `end_session` | `killswitch.trigger` | `SessionControl::end`; `conflict` when not running |
+| `end_session` | `killswitch.trigger` | a session kill switch (the signed kill list), and `SessionControl::end` when a control channel is configured; `conflict` when the session is already being ended |
 | `hand_over_to_twin` | `deception.manage` | only if the decoy's twin policy (two-person, fleet) is enabled; `SessionControl::hand_over` |
 
 `end_session` and `hand_over_to_twin` are new values of `SessionAction` (the enum was closed).

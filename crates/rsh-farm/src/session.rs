@@ -1,12 +1,13 @@
 //! The session pipeline every connection and datagram goes through.
 //!
 //! 1. identifiers (rsh-core session id) and the connection's identity (`local` is the
-//!    logical decoy address);
+//!    logical decoy address), registered with the [kill switches](crate::safety): a session
+//!    one covers is not served, and one engaged later cancels it;
 //! 2. byte counting and recording (the recorder wraps the stream; the service never sees
 //!    the raw socket);
 //! 3. a `connection open` event, then the service, in its own task so that a panic stays
 //!    inside the session, bounded by `limits.max_session_ms` and cancelled by drain, decoy
-//!    removal or kill switch;
+//!    removal or kill switch (a service that does not stop within the grace is aborted);
 //! 4. the recording is finished (manifest sealed and stored) and a `connection close`
 //!    summary event is emitted with the close reason, byte counts, duration and the manifest
 //!    reference, also for sessions that sent nothing, panicked or timed out.
@@ -39,12 +40,54 @@ use crate::decoy::BuiltDecoy;
 use crate::events::{DecoyStamp, Emitter};
 use crate::frontend::{Accepted, Datagram, DatagramReply};
 use crate::metrics::{DecoyCounter, Metrics};
+use crate::safety::{LiveSession, Safety};
 use crate::services::{DatagramIn, DatagramOut, ServiceInstance, SessionCtx, SessionEnd};
 
-/// How long a service may take to stop after its session is cancelled for running too long.
+/// How long a service may take to stop after its session is cancelled.
 const STOP_GRACE: Duration = Duration::from_secs(2);
 /// Longest wait for the recorder to seal a session.
 const FINISH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Runs `task` to its end, stopping it after `max` or when `cancel` is cancelled: it has
+/// [`STOP_GRACE`] to end by itself, then it is aborted. Returns how it ended, whether it
+/// panicked and whether it ran too long.
+async fn bounded(
+    mut task: JoinHandle<SessionEnd>,
+    max: Duration,
+    cancel: &CancellationToken,
+) -> (SessionEnd, bool, bool) {
+    let finished = |r: Result<SessionEnd, tokio::task::JoinError>| match r {
+        Ok(end) => (end, false, false),
+        Err(e) => (
+            SessionEnd::reason(if e.is_panic() { "panic" } else { "aborted" }),
+            e.is_panic(),
+            false,
+        ),
+    };
+    let too_long = tokio::select! {
+        biased;
+        r = &mut task => return finished(r),
+        () = cancel.cancelled() => false,
+        () = tokio::time::sleep(max) => true,
+    };
+    cancel.cancel();
+    let (end, panicked) = match tokio::time::timeout(STOP_GRACE, &mut task).await {
+        Ok(r) => {
+            let (end, panicked, _) = finished(r);
+            (end, panicked)
+        }
+        Err(_) => {
+            task.abort();
+            let _ = task.await;
+            (SessionEnd::reason("cancelled"), false)
+        }
+    };
+    if too_long {
+        (SessionEnd::reason("max_duration"), panicked, true)
+    } else {
+        (end, panicked, false)
+    }
+}
 
 /// Byte counts of a stream.
 #[derive(Debug, Default)]
@@ -171,6 +214,7 @@ pub struct Pipeline {
     guard: PeerGuard,
     telemetry: DatagramTelemetry,
     data: std::sync::OnceLock<Arc<crate::frontend::data::DataListenerHub>>,
+    safety: std::sync::OnceLock<Arc<Safety>>,
 }
 
 impl std::fmt::Debug for Pipeline {
@@ -178,36 +222,6 @@ impl std::fmt::Debug for Pipeline {
         f.debug_struct("Pipeline")
             .field("node", &self.node)
             .finish_non_exhaustive()
-    }
-}
-
-async fn bounded(
-    mut task: JoinHandle<SessionEnd>,
-    max: Duration,
-    cancel: &CancellationToken,
-) -> (SessionEnd, bool, bool) {
-    match tokio::time::timeout(max, &mut task).await {
-        Ok(Ok(end)) => (end, false, false),
-        Ok(Err(e)) => (
-            SessionEnd::reason(if e.is_panic() { "panic" } else { "aborted" }),
-            e.is_panic(),
-            false,
-        ),
-        Err(_) => {
-            cancel.cancel();
-            let panicked = match tokio::time::timeout(STOP_GRACE, &mut task).await {
-                Ok(Ok(_)) => false,
-                Ok(Err(e)) => e.is_panic(),
-                Err(_) => {
-                    task.abort();
-                    let _ = task.await;
-                    false
-                }
-            };
-            let mut end = SessionEnd::reason("max_duration");
-            end.tls_upgraded = false;
-            (end, panicked, true)
-        }
     }
 }
 
@@ -235,7 +249,34 @@ impl Pipeline {
             guard,
             telemetry,
             data: std::sync::OnceLock::new(),
+            safety: std::sync::OnceLock::new(),
         }
+    }
+
+    /// Registers every session with `safety` (set once, at node start).
+    pub fn set_safety(&self, safety: Arc<Safety>) {
+        let _ = self.safety.set(safety);
+    }
+
+    /// Registers a session with the kill switches; `Err` when one keeps it from being served.
+    fn admit(
+        &self,
+        session: &str,
+        decoy: &BuiltDecoy,
+        local: IpAddr,
+        token: &CancellationToken,
+    ) -> Result<Option<LiveSession>, ()> {
+        let Some(safety) = self.safety.get() else {
+            return Ok(None);
+        };
+        safety
+            .register(session, &decoy.id, local, token)
+            .map(Some)
+            .map_err(|reason| {
+                Metrics::inc(&self.metrics.refused_killed);
+                self.metrics.decoy(&decoy.id, DecoyCounter::Refused);
+                tracing::debug!(decoy = %decoy.id, %reason, "session not served");
+            })
     }
 
     /// Gives stream sessions data listeners from `hub` (set once, at node start).
@@ -315,8 +356,10 @@ impl Pipeline {
         route_index: usize,
         peer: std::net::SocketAddr,
         transport: Transport,
+        session_id: String,
     ) -> Option<(ConnInfo, Arc<Emitter>, SessionRecorder, &'static str)> {
-        let (conn, emitter, engine) = self.parts(decoy, route_index, peer, transport, None)?;
+        let (conn, emitter, engine) =
+            self.parts(decoy, route_index, peer, transport, Some(session_id))?;
         let rec = self.recorder.start_session(conn.clone());
         Metrics::inc(&self.metrics.sessions_started);
         self.metrics.decoy(&decoy.id, DecoyCounter::Session);
@@ -461,8 +504,24 @@ impl Pipeline {
         route_index: usize,
         permit: SessionPermit,
     ) -> Option<SessionOutcome> {
-        let (conn, emitter, rec, engine) =
-            self.begin(&decoy, route_index, accepted.peer, Transport::Tcp)?;
+        let local = decoy.routes.get(route_index)?.endpoint.addr;
+        let session_id = SessionId::generate(self.env.as_ref()).to_string();
+        let cancel = decoy.session_token();
+        // Registered before anything is recorded or answered: a switch engaged before this
+        // keeps the session from being served, one engaged after it cancels `cancel`.
+        let Ok(_live) = self.admit(&session_id, &decoy, local.ip(), &cancel) else {
+            if let Some(a) = &accepted.abort {
+                a.reset();
+            }
+            return None;
+        };
+        let (conn, emitter, rec, engine) = self.begin(
+            &decoy,
+            route_index,
+            accepted.peer,
+            Transport::Tcp,
+            session_id,
+        )?;
         let instance = decoy.routes.get(route_index)?.instance.clone();
         let started = self.env.monotonic();
         let counters = Arc::new(ByteCounters::default());
@@ -486,7 +545,6 @@ impl Pipeline {
             }
         }
         emitter.emit(open).await;
-        let cancel = decoy.session_token();
         let data_listeners = self
             .data
             .get()
@@ -507,9 +565,15 @@ impl Pipeline {
             actor: actor_for(self.actor_key, ctx.conn.peer.ip()),
             ..ctx
         };
-        let task = tokio::spawn(instance.serve(Box::new(recorded), ctx));
         let max = Duration::from_millis(self.limits.max_session_ms.max(1));
-        let (end, panicked, timed_out) = bounded(task, max, &cancel).await;
+        let (end, panicked, timed_out) = if cancel.is_cancelled() {
+            // A switch came between: the service never sees the stream.
+            drop((recorded, ctx));
+            (SessionEnd::reason("cancelled"), false, false)
+        } else {
+            let task = tokio::spawn(instance.serve(Box::new(recorded), ctx));
+            bounded(task, max, &cancel).await
+        };
         if panicked {
             Metrics::inc(&self.metrics.sessions_panicked);
             tracing::warn!(decoy = %decoy.id, "service panicked; session isolated");
@@ -580,18 +644,30 @@ impl Pipeline {
     ) -> (Vec<bytes::Bytes>, SessionEnd, bool) {
         let mut task = tokio::spawn(instance.datagram(payload, ctx));
         let max = Duration::from_millis(self.limits.max_session_ms.max(1));
-        let out = match tokio::time::timeout(max, &mut task).await {
-            Ok(Ok(r)) => (r, SessionEnd::reason("answered"), false),
-            Ok(Err(e)) => (
+        let finished = tokio::select! {
+            r = &mut task => Some(r),
+            () = cancel.cancelled() => None,
+            () = tokio::time::sleep(max) => {
+                Metrics::inc(&self.metrics.sessions_timed_out);
+                None
+            }
+        };
+        let out = match finished {
+            // What a stopped session would have answered is not sent.
+            _ if cancel.is_cancelled() => {
+                task.abort();
+                (Vec::new(), SessionEnd::reason("cancelled"), false)
+            }
+            Some(Ok(r)) => (r, SessionEnd::reason("answered"), false),
+            Some(Err(e)) => (
                 Vec::new(),
                 SessionEnd::reason(if e.is_panic() { "panic" } else { "aborted" }),
                 e.is_panic(),
             ),
-            Err(_) => {
+            None => {
                 cancel.cancel();
                 task.abort();
                 let _ = task.await;
-                Metrics::inc(&self.metrics.sessions_timed_out);
                 (Vec::new(), SessionEnd::reason("max_duration"), false)
             }
         };
@@ -644,8 +720,17 @@ impl Pipeline {
         decoy: Arc<BuiltDecoy>,
         route_index: usize,
     ) -> Option<SessionOutcome> {
-        let (conn, emitter, rec, engine) =
-            self.begin(&decoy, route_index, datagram.peer, Transport::Udp)?;
+        let local = decoy.routes.get(route_index)?.endpoint.addr;
+        let session_id = SessionId::generate(self.env.as_ref()).to_string();
+        let cancel = decoy.session_token();
+        let _live = self.admit(&session_id, &decoy, local.ip(), &cancel).ok()?;
+        let (conn, emitter, rec, engine) = self.begin(
+            &decoy,
+            route_index,
+            datagram.peer,
+            Transport::Udp,
+            session_id,
+        )?;
         let instance = decoy.routes.get(route_index)?.instance.clone();
         let started = self.env.monotonic();
         let counters = ByteCounters::default();
@@ -657,7 +742,6 @@ impl Pipeline {
             &datagram.payload,
         );
         emitter.emit(emitter.connection_open(engine)).await;
-        let cancel = decoy.session_token();
         let ctx = SessionCtx {
             actor: actor_for(self.actor_key, conn.peer.ip()),
             conn: conn.clone(),
@@ -717,6 +801,10 @@ impl Pipeline {
         let Some(instance) = decoy.routes.get(route_index).map(|r| r.instance.clone()) else {
             return;
         };
+        let cancel = decoy.session_token();
+        let Ok(_live) = self.admit(&conn.session_id, &decoy, conn.local.ip(), &cancel) else {
+            return;
+        };
         let len = u64::try_from(datagram.payload.len()).unwrap_or(u64::MAX);
         agg.datagrams.fetch_add(1, Ordering::Relaxed);
         agg.bytes_in.fetch_add(len, Ordering::Relaxed);
@@ -727,7 +815,6 @@ impl Pipeline {
             Direction::Inbound,
             &datagram.payload,
         );
-        let cancel = decoy.session_token();
         let ctx = SessionCtx {
             actor: actor_for(self.actor_key, conn.peer.ip()),
             conn: conn.clone(),
@@ -786,6 +873,14 @@ impl Pipeline {
                 Metrics::inc(&self.metrics.unsolicited_refused);
                 continue;
             };
+            let killed = self
+                .safety
+                .get()
+                .is_some_and(|s| s.blocked(&decoy.id, out.local.ip()).is_some());
+            if killed {
+                Metrics::inc(&self.metrics.unsolicited_refused);
+                continue;
+            }
             let now = self.env.monotonic();
             let reply =
                 match self

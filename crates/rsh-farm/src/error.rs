@@ -11,6 +11,10 @@ pub enum FarmError {
     /// The desired state could not be obtained.
     #[error("desired state: {0}")]
     DesiredState(String),
+    /// The control plane did not deliver a document: no answer, a timeout, an HTTP error or a
+    /// body that broke off. Nothing was received that could be judged.
+    #[error("pull failed: {0}")]
+    Pull(String),
     /// The control plane refused this node's token (or the token is unusable).
     #[error("node token: {0}")]
     NodeToken(String),
@@ -48,6 +52,16 @@ pub enum FarmError {
 }
 
 impl FarmError {
+    /// Whether something was received, or the node's token was, and was refused: a document
+    /// that does not verify, parse or follow on, or a token the control plane does not take.
+    /// Anything else means nothing was received.
+    pub fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::DesiredState(_) | Self::Signature(_) | Self::NodeToken(_)
+        )
+    }
+
     /// A build error for `decoy`.
     pub fn build(decoy: impl Into<String>, reason: impl Into<String>) -> Self {
         Self::Build {

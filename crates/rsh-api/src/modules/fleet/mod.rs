@@ -4,8 +4,11 @@
 
 pub mod exposure;
 pub mod health;
+mod holds;
 pub mod mirror;
 pub mod model;
+pub mod ranges;
+mod retire;
 pub mod state;
 pub mod templates;
 
@@ -35,14 +38,16 @@ use crate::etag::{IfMatch, RecordMeta, etag};
 use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::{FieldSet, ListSpec, NoParams};
 use crate::modules::shared::{
-    Resource, Stored, View, crud, delete_resource, get_resource, list_resources, load,
-    repo_of, repo_source,
+    Resource, Stored, View, create_resource, crud, delete_resource, get_resource, list_resources,
+    load, replace_resource, repo_of, repo_source,
 };
-use crate::store::{Repository, StoreError};
+use crate::store::{Repository, StoreError, Versioned};
 use model::{
-    KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier, ProfileVersion, Published, Signer,
-    kill_switch_fields,
+    InternalRanges, KeepPaused, KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier,
+    NodeKillReport, ProfileVersion, Published, Signer, kill_switch_fields,
 };
+use exposure::DecoyWritten;
+use holds::Holds;
 use state::{EngageKillSwitch, FleetFinding, PublicationSummary};
 
 /// Module description.
@@ -68,6 +73,9 @@ pub fn register(r: &mut Registrar) {
     r.resource_repository::<ProfileVersion>(100_000);
     r.repository::<Published>("published", 16);
     r.repository::<KillSwitch>("kill_switch", 100_000);
+    r.repository::<NodeKillReport>("kill_node_report", 10_000);
+    r.repository::<InternalRanges>("internal_ranges", 4);
+    r.provide(Arc::new(state::FleetLocks::default()));
     let env = r.env();
     r.port(|| Arc::new(LocalSigner::generate(env.as_ref())) as Arc<dyn Signer>);
     r.port(|| Arc::new(MemoryNotifier::default()) as Arc<dyn KillSwitchNotifier>);
@@ -84,28 +92,7 @@ pub fn register(r: &mut Registrar) {
     );
 
     decoy_routes(r);
-    crud::<Sensor, mirror::Sensor>(
-        r,
-        "/api/v1/sensors",
-        "/api/v1/sensors/{id}",
-        [
-            "listSensors",
-            "createSensor",
-            "getSensor",
-            "replaceSensor",
-            "deleteSensor",
-        ],
-        [
-            "List sensors",
-            "Register a sensor",
-            "Get a sensor",
-            "Replace a sensor",
-            "Delete a sensor",
-        ],
-        Permission::Read,
-        Permission::DeployInternal,
-        "name",
-    );
+    sensor_routes(r);
     crud::<FarmNode, mirror::FarmNode>(
         r,
         "/api/v1/farm-nodes",
@@ -269,8 +256,9 @@ pub fn register(r: &mut Registrar) {
                  rotation. The change is checked against the world rules and the desired-state \
                  validation before anything is written, then carried to the nodes by a new \
                  signed desired state. Widening to an internet-facing class needs the \
-                 two-person `decoy.exposure` request; an internet-facing decoy rotates to at \
-                 most as many addresses as it has. Refused while a kill switch covers the decoy.",
+                 two-person `decoy.exposure` request, and so does another sensor group for an \
+                 internet-facing decoy; an internet-facing decoy rotates to at most as many \
+                 addresses as it has. Refused while a kill switch covers the decoy.",
             )
             .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
             .if_match()
@@ -383,6 +371,7 @@ fn decoy_routes(r: &mut Registrar) {
             .errors(&[
                 ErrorCode::AlreadyExists,
                 ErrorCode::ApprovalRequired,
+                ErrorCode::Conflict,
                 ErrorCode::PolicyViolation,
             ]),
         create_decoy,
@@ -400,15 +389,22 @@ fn decoy_routes(r: &mut Registrar) {
             .summary("Replace a decoy")
             .describe(
                 "Changes to internet exposure, egress policy, twin policy or recorded approvals \
-                 are refused with `approval_required`; lifecycle changes go through \
-                 `POST /api/v1/decoys/{id}/lifecycle`.",
+                 are refused with `approval_required`, and so is widening a decoy that stays \
+                 internet-facing (an added address, profile, surface or vulnerability \
+                 pack, or another sensor group: propose it with `decoy.exposure`). Lifecycle \
+                 changes go through `POST /api/v1/decoys/{id}/lifecycle`. A deployed decoy's \
+                 change is published to the nodes; `publication_error` says why it could not be.",
             )
             .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
             .if_match()
             .body::<mirror::Decoy>()
-            .ok::<View<mirror::Decoy>>(200, "The decoy.")
+            .ok::<DecoyWritten>(200, "The decoy and the publication.")
             .etag()
-            .errors(&[ErrorCode::ApprovalRequired, ErrorCode::PolicyViolation]),
+            .errors(&[
+                ErrorCode::ApprovalRequired,
+                ErrorCode::Conflict,
+                ErrorCode::PolicyViolation,
+            ]),
         replace_decoy,
     );
     r.add(
@@ -417,12 +413,13 @@ fn decoy_routes(r: &mut Registrar) {
             .describe(
                 "Activation (also the end of a rotation) is refused while a kill switch covers \
                  the decoy, and with `policy_violation` while the world its persona claims has \
-                 an error-level finding.",
+                 an error-level finding. The change is published to the nodes; \
+                 `publication_error` says why it could not be.",
             )
             .path_param::<rsh_core::DecoyId>("id", "Decoy identifier.")
             .if_match()
             .body::<LifecycleChange>()
-            .ok::<View<mirror::Decoy>>(200, "The decoy.")
+            .ok::<DecoyWritten>(200, "The decoy and the publication.")
             .etag()
             .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation]),
         set_lifecycle,
@@ -446,7 +443,171 @@ pub struct LifecycleChange {
     pub state: LifecycleState,
 }
 
-async fn check_references(ctx: &Ctx, d: &Decoy) -> Result<(), ApiError> {
+fn sensor_routes(r: &mut Registrar) {
+    let read = Access::Permission(Permission::Read);
+    r.add(
+        Op::get("/api/v1/sensors", "listSensors", read)
+            .summary("List sensors")
+            .list::<View<mirror::Sensor>, NoParams>(ListSpec {
+                fields: Sensor::fields,
+                default_sort: "name",
+            }),
+        list_resources::<Sensor>,
+    );
+    r.add(
+        Op::post("/api/v1/sensors", "createSensor", DEPLOY)
+            .summary("Register a sensor")
+            .describe(
+                "A tunnel key or address that an engaged kill switch holds is refused.",
+            )
+            .body::<mirror::Sensor>()
+            .ok::<View<mirror::Sensor>>(201, "Created.")
+            .etag()
+            .errors(&[
+                ErrorCode::AlreadyExists,
+                ErrorCode::PolicyViolation,
+                ErrorCode::Conflict,
+            ]),
+        create_sensor,
+    );
+    r.add(
+        Op::get("/api/v1/sensors/{id}", "getSensor", read)
+            .summary("Get a sensor")
+            .path_param::<String>("id", "Identifier.")
+            .ok::<View<mirror::Sensor>>(200, "The resource.")
+            .etag(),
+        get_resource::<Sensor>,
+    );
+    r.add(
+        Op::put("/api/v1/sensors/{id}", "replaceSensor", DEPLOY)
+            .summary("Replace a sensor")
+            .describe(
+                "Published at once: a retired or downed sensor is told to stop. While an \
+                 engaged kill switch covers the sensor, its tunnel key, addresses and group \
+                 cannot change and it cannot be made active.",
+            )
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .body::<mirror::Sensor>()
+            .ok::<SensorWritten>(200, "Replaced.")
+            .etag()
+            .errors(&[
+                ErrorCode::PolicyViolation,
+                ErrorCode::ApprovalRequired,
+                ErrorCode::Conflict,
+            ]),
+        replace_sensor,
+    );
+    r.add(
+        Op::delete("/api/v1/sensors/{id}", "deleteSensor", DEPLOY)
+            .summary("Delete a sensor")
+            .describe(
+                "Refused while an engaged kill switch covers the sensor. A deleted sensor \
+                 that still holds a credential is told to stop before the credential is \
+                 revoked.",
+            )
+            .path_param::<String>("id", "Identifier.")
+            .if_match()
+            .no_content("Deleted.")
+            .errors(&[
+                ErrorCode::InUse,
+                ErrorCode::Conflict,
+                ErrorCode::Unavailable,
+            ]),
+        delete_sensor,
+    );
+}
+
+/// A sensor after a write of its record, and the publication that carries it to the nodes.
+#[derive(Serialize, JsonSchema)]
+pub struct SensorWritten {
+    /// The sensor.
+    #[serde(flatten)]
+    #[schemars(with = "View<mirror::Sensor>")]
+    pub sensor: View<Sensor>,
+    /// The signed desired state carrying the change.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationSummary>,
+    /// Why the kill list or the desired state could not be published: nodes do not have the
+    /// change yet. The next publication or node pull carries it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
+}
+
+async fn create_sensor(ctx: Ctx, ApiJson(spec): ApiJson<Sensor>) -> Result<Response, ApiError> {
+    // No switch is engaged between the check and the write.
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let _ordered = locks.switches.lock().await;
+    Holds::load(&ctx).await?.check_sensor(None, &spec)?;
+    create_resource::<Sensor>(ctx, ApiJson(spec)).await
+}
+
+/// Publishes a change of the sensors: the kill list first, which names the retired ones.
+async fn publish_sensors(ctx: &Ctx) -> (Option<PublicationSummary>, Option<String>) {
+    let list = state::publish_kill_switches(ctx, None)
+        .await
+        .err()
+        .map(|e| format!("kill list: {e}"));
+    let (publication, desired) = exposure::publish(ctx).await;
+    let error = list.into_iter().chain(desired).collect::<Vec<_>>().join("; ");
+    (publication, (!error.is_empty()).then_some(error))
+}
+
+async fn replace_sensor(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+    ApiJson(spec): ApiJson<Sensor>,
+) -> Result<Response, ApiError> {
+    let locks = ctx.port::<state::FleetLocks>()?;
+    {
+        let _ordered = locks.switches.lock().await;
+        let current = load::<Sensor>(&ctx, &key).await?;
+        Holds::load(&ctx)
+            .await?
+            .check_sensor(Some(&current.value.spec), &spec)?;
+        replace_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key.clone()), ApiJson(spec))
+            .await?;
+    }
+    let (publication, publication_error) = publish_sensors(&ctx).await;
+    let v = load::<Sensor>(&ctx, &key).await?;
+    let sensor = View::of("sensor", &key, &v);
+    let tag = sensor.meta.etag.clone();
+    Ok(tagged(
+        StatusCode::OK,
+        &tag,
+        &SensorWritten {
+            sensor,
+            publication,
+            publication_error,
+        },
+    ))
+}
+
+async fn delete_sensor(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(key): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let response = {
+        let _ordered = locks.switches.lock().await;
+        let current = load::<Sensor>(&ctx, &key).await?;
+        Holds::load(&ctx)
+            .await?
+            .check_delete_sensor(&current.value.spec)?;
+        delete_resource::<Sensor>(ctx.clone(), if_match, ApiPath(key)).await?
+    };
+    match publish_sensors(&ctx).await.1 {
+        None => Ok(response),
+        Some(e) => Err(ApiError::unavailable().detail(crate::error::clip(
+            &format!("the sensor is deleted, but nodes do not know it yet: {e}"),
+            1000,
+        ))),
+    }
+}
+
+pub(super) async fn check_references(ctx: &Ctx, d: &Decoy) -> Result<(), ApiError> {
     if repo_of::<Persona>(ctx)?
         .get(&d.persona.to_string())
         .await?
@@ -517,6 +678,9 @@ async fn create_decoy(ctx: Ctx, ApiJson(d): ApiJson<Decoy>) -> Result<Response, 
         ));
     }
     check_references(&ctx, &d).await?;
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let _ordered = locks.switches.lock().await;
+    Holds::load(&ctx).await?.check_decoy(None, &d)?;
     let key = d.key();
     let repo = repo_of::<Decoy>(&ctx)?;
     if repo.get(&key).await?.is_some() {
@@ -555,6 +719,12 @@ async fn replace_decoy(
             "internet exposure",
         ));
     }
+    if exposure::needs_exposure_approval(old, &d, &ranges::internal_ranges(&ctx).await?) {
+        return Err(approval_required(
+            ApprovalKind::DecoyExposure,
+            "widening an internet-facing decoy",
+        ));
+    }
     if d.egress != old.egress {
         return Err(approval_required(
             ApprovalKind::EgressPolicy,
@@ -584,6 +754,9 @@ async fn replace_decoy(
         let persona = load::<Persona>(&ctx, &d.persona.to_string()).await?;
         crate::modules::world::ensure_deployable(&ctx, &[&persona.value.spec]).await?;
     }
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let ordered = locks.switches.lock().await;
+    Holds::load(&ctx).await?.check_decoy(Some(old), &d)?;
     let mut next = Stored {
         spec: d,
         meta: cur.value.meta.clone(),
@@ -595,11 +768,40 @@ async fn replace_decoy(
             .after(&next),
     )
     .await?;
+    let reaches_nodes = exposure::deployed(old.lifecycle);
     let v = repo_of::<Decoy>(&ctx)?
         .update(&key, cur.revision, next)
         .await?;
-    let out = View::of("decoy", &key, &v);
-    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+    drop(ordered);
+    written(&ctx, &key, &v, reaches_nodes).await
+}
+
+/// Answers a write of a decoy's record, publishing it when the nodes have or get the decoy.
+async fn written(
+    ctx: &Ctx,
+    key: &str,
+    v: &Versioned<Stored<Decoy>>,
+    reaches_nodes: bool,
+) -> Result<Response, ApiError> {
+    let (publication, mut publication_error) = if reaches_nodes {
+        exposure::publish(ctx).await
+    } else {
+        (None, None)
+    };
+    if publication_error.is_none() {
+        publication_error = publication.as_ref().and_then(|p| p.why_left_out(key));
+    }
+    let decoy = View::of("decoy", key, v);
+    let tag = decoy.meta.etag.clone();
+    Ok(tagged(
+        StatusCode::OK,
+        &tag,
+        &DecoyWritten {
+            decoy,
+            publication,
+            publication_error,
+        },
+    ))
 }
 
 async fn set_lifecycle(
@@ -631,6 +833,9 @@ async fn set_lifecycle(
             to.as_str()
         )));
     }
+    // A switch engaged while this runs waits for the write, then stops the decoy again.
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let ordered = locks.switches.lock().await;
     if to == LifecycleState::Active
         && let Some(k) = state::switch_covering(&ctx, &cur.value.spec).await?
     {
@@ -638,6 +843,20 @@ async fn set_lifecycle(
             .detail(format!("kill switch {} covers this decoy", k.id)));
     }
     if to == LifecycleState::Active {
+        let d = &cur.value.spec;
+        let internal = ranges::internal_ranges(&ctx).await?;
+        if d.is_internet_facing(&internal)
+            && d.approvers(rsh_core::fleet::ApprovalScope::Exposure).len() < 2
+        {
+            let what = match d.public_address(&internal) {
+                Some(a) => format!(
+                    "a decoy on {a}, which is not an internal address (file the request with \
+                     an internet-facing exposure class),"
+                ),
+                None => "an internet-facing decoy".to_owned(),
+            };
+            return Err(approval_required(ApprovalKind::DecoyExposure, &what));
+        }
         let persona = load::<Persona>(&ctx, &cur.value.spec.persona.to_string()).await?;
         crate::modules::world::ensure_deployable(&ctx, &[&persona.value.spec]).await?;
     }
@@ -654,8 +873,9 @@ async fn set_lifecycle(
     let v = repo_of::<Decoy>(&ctx)?
         .update(&key, cur.revision, next)
         .await?;
-    let out = View::of("decoy", &key, &v);
-    Ok(tagged(StatusCode::OK, &out.meta.etag.clone(), &out))
+    drop(ordered);
+    let reaches_nodes = exposure::deployed(from) || exposure::deployed(to);
+    written(&ctx, &key, &v, reaches_nodes).await
 }
 
 async fn delete_decoy(
@@ -672,6 +892,11 @@ async fn delete_decoy(
             ApiError::new(ErrorCode::Conflict).detail("retire the decoy before deleting it")
         );
     }
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let _ordered = locks.switches.lock().await;
+    Holds::load(&ctx)
+        .await?
+        .check_delete_decoy(&cur.value.spec)?;
     delete_resource::<Decoy>(ctx, if_match, path).await
 }
 
@@ -1140,6 +1365,14 @@ fn desired_state_routes(r: &mut Registrar) {
             Access::Node,
         )
         .summary("Node pull: the signed list of engaged kill switches")
+        // The node's report headers are described rather than declared: the console's
+        // generator knows no header parameters beyond the conditional ones.
+        .describe(
+            "Signed again when the published list is older than 30 s. A node says what it \
+             applies in two request headers, which the kill switches report per node: \
+             `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and \
+             `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).",
+        )
         .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
         .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.kill-switches.v1`).")
         .etag()
@@ -1202,27 +1435,57 @@ fn doc_response(headers: &HeaderMap, doc: &rsh_core::fleet::signing::SignedDocum
     resp
 }
 
-async fn node_audience(ctx: &Ctx) -> Result<String, ApiError> {
-    match &ctx.principal().node {
-        Some(NodeRef::Sensor { sensor_id }) => {
-            let s = load::<Sensor>(ctx, &sensor_id.to_string())
-                .await
-                .map_err(|_| ApiError::not_found("sensor"))?;
-            Ok(format!("group:{}", s.value.spec.group))
-        }
-        Some(NodeRef::FarmNode { .. }) => Ok("farm".into()),
-        None => Err(ApiError::new(ErrorCode::Forbidden)),
+/// The desired state of a sensor: its group's, or, when it must stop, one of its own.
+async fn sensor_document(
+    ctx: &Ctx,
+    id: rsh_core::SensorId,
+) -> Result<rsh_core::fleet::signing::SignedDocument, ApiError> {
+    let own = format!("sensor:{id}");
+    let stored = repo_of::<Sensor>(ctx)?.get(&id.to_string()).await?;
+    let serving = stored
+        .as_ref()
+        .filter(|s| s.value.spec.state != rsh_core::fleet::NodeState::Retired);
+    if let Some(s) = serving {
+        let audiences = [own, format!("group:{}", s.value.spec.group)];
+        return Ok(state::desired_document(ctx, &audiences).await?.1);
     }
+    // Retired or deleted: only ever its own stop, never its group's state again.
+    if !state::has_document(ctx, &own).await? {
+        state::publish(ctx).await?;
+    }
+    let (generation, doc) = state::desired_document(ctx, &[own]).await?;
+    if let Some(node) = ctx.principal().node.as_ref()
+        && let Err(e) = retire::note_stop_document(ctx, &node.label(), generation).await
+    {
+        tracing::warn!(error = %e, "stop document of a retired sensor not recorded");
+    }
+    Ok(doc)
 }
 
 async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
-    let audience = node_audience(&ctx).await?;
-    let doc = state::node_document(&ctx, state::DESIRED_KEY, &audience).await?;
+    let doc = match &ctx.principal().node {
+        Some(NodeRef::Sensor { sensor_id }) => sensor_document(&ctx, *sensor_id).await?,
+        Some(NodeRef::FarmNode { .. }) => {
+            state::desired_document(&ctx, &["farm".to_owned()]).await?.1
+        }
+        None => return Err(ApiError::new(ErrorCode::Forbidden)),
+    };
     Ok(doc_response(&headers, &doc))
 }
 
 async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
-    let doc = state::node_document(&ctx, state::KILL_KEY, "all").await?;
+    let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+    if let Some(generation) = text("rsh-kill-generation").and_then(|v| v.parse::<u64>().ok())
+        && let Some(said) = text("rsh-kill-status")
+    {
+        // A word of a newer node is kept as `unknown`: the report, and its generation, count.
+        let status = ["applied", "stale", "refused", "unreachable", "missing"]
+            .into_iter()
+            .find(|s| *s == said)
+            .unwrap_or("unknown");
+        state::note_node_report(&ctx, generation, status).await;
+    }
+    let doc = state::kill_list_document(&ctx).await?;
     Ok(doc_response(&headers, &doc))
 }
 
@@ -1247,10 +1510,15 @@ fn kill_switch_routes(r: &mut Registrar) {
         )
         .summary("Engage a kill switch")
         .describe(
-            "Takes effect at once: decoys in scope are paused, sensors or farm nodes marked \
-                 down, the signed kill-switch list and the desired state republished, and the \
-                 notifier told. Releasing a switch needs a two-person request of kind \
-                 `killswitch.release`.",
+            "Recorded, then carried to the nodes by the signed kill list, which nodes poll on \
+                 their own and which does not depend on the rest of the fleet being valid: \
+                 decoys in scope are paused, sensors marked down and withdrawn, twins stopped. \
+                 The desired state is republished and the notifier told. An unknown target is \
+                 404. `notice` says when nothing deployed is covered; `publication_error`, \
+                 `desired_state_error` and `not_changed` say what could not be done; `nodes` \
+                 says which nodes apply the switch. While it is engaged, the tunnel keys and \
+                 addresses of what it stops cannot be taken over. Releasing needs a two-person \
+                 request of kind `killswitch.release`, which puts the states back.",
         )
         .body::<EngageKillSwitch>()
         .body_example(
@@ -1266,25 +1534,67 @@ fn kill_switch_routes(r: &mut Registrar) {
             .ok::<KillSwitch>(200, "The switch."),
         get_switch,
     );
+    r.add(
+        Op::post(
+            "/api/v1/kill-switches/{id}/keep-paused",
+            "keepPausedOnRelease",
+            Access::AnyOf(&[Permission::KillSwitch, Permission::ExposeDecoy]),
+        )
+        .summary("Keep decoys paused when a switch is released")
+        .describe(
+            "For all decoys the switch paused, or some. It adds to what was chosen before and \
+             only ever keeps more stopped, so one person may do it: the one asking for the \
+             release or the one approving it. Sensors and farm nodes come back as before.",
+        )
+        .path_param::<KillSwitchId>("id", "Kill switch identifier.")
+        .body::<KeepPaused>()
+        .body_example(json!({"all": true}))
+        .ok::<KillSwitch>(200, "The switch.")
+        .errors(&[ErrorCode::Conflict, ErrorCode::PolicyViolation]),
+        keep_paused,
+    );
+    r.add(
+        Op::get("/api/v1/fleet/internal-ranges", "getInternalRanges", READ)
+            .summary("The public ranges that count as internal")
+            .describe(
+                "A decoy on any other address outside the private, unique-local, loopback, \
+                 link-local and documentation ranges is internet-facing whatever its exposure \
+                 class says. The list is changed by a two-person `decoy.exposure` request on \
+                 the object `internal_ranges` with the change `{\"ranges\": [...]}`.",
+            )
+            .ok::<InternalRanges>(200, "The list."),
+        ranges::get,
+    );
+}
+
+async fn keep_paused(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<KillSwitchId>,
+    ApiJson(keep): ApiJson<KeepPaused>,
+) -> Result<Json<KillSwitch>, ApiError> {
+    Ok(Json(state::keep_paused(&ctx, &id.to_string(), keep).await?))
 }
 
 async fn list_switches(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
     let repo = ctx.port::<dyn Repository<KillSwitch>>()?;
-    ctx.list(req, repo_source(repo, |_, v| v.value)).await
+    let nodes = state::NodeView::load(&ctx).await?;
+    ctx.list(req, repo_source(repo, move |_, v| nodes.of(v.value)))
+        .await
 }
 
 async fn engage(ctx: Ctx, ApiJson(body): ApiJson<EngageKillSwitch>) -> Result<Response, ApiError> {
-    let v = state::engage(&ctx, body).await?;
-    Ok((StatusCode::CREATED, Json(v.value)).into_response())
+    let switch = state::engage(&ctx, body).await?;
+    Ok((StatusCode::CREATED, Json(switch)).into_response())
 }
 
 async fn get_switch(
     ctx: Ctx,
     ApiPath(id): ApiPath<KillSwitchId>,
 ) -> Result<Json<KillSwitch>, ApiError> {
-    ctx.port::<dyn Repository<KillSwitch>>()?
+    let v = ctx
+        .port::<dyn Repository<KillSwitch>>()?
         .get(&id.to_string())
         .await?
-        .map(|v| Json(v.value))
-        .ok_or_else(|| ApiError::not_found("kill switch"))
+        .ok_or_else(|| ApiError::not_found("kill switch"))?;
+    Ok(Json(state::NodeView::load(&ctx).await?.of(v.value)))
 }
