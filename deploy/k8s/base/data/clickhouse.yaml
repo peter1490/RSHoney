@@ -36,6 +36,10 @@ spec:
         - "GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON rsh.*"
         - "GRANT SELECT ON system.mutations"
         - "GRANT SELECT ON system.merges"
+        - "GRANT SELECT ON system.processes"
+        - "GRANT SELECT ON system.server_settings"
+        - "GRANT SELECT ON system.merge_tree_settings"
+        - "GRANT SELECT ON system.metrics"
       rsh_workers/password:
         valueFrom:
           secretKeyRef:

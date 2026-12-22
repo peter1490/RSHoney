@@ -377,7 +377,7 @@ images built from the tree of that day:
 - Fail-closed: started alone, without `farm-guard`, the farm has no
   configuration and serves nothing. With a guard that cannot install its rules
   (no `NET_ADMIN`), `up` fails and the farm does not run.
-- ClickHouse: the account `rsh` holds the three grants of
+- ClickHouse: the account `rsh` holds the grants of
   `config/clickhouse-users.xml` and no other; reading `system.users` and
   creating a user are denied. The API and the workers log no refusal.
 
