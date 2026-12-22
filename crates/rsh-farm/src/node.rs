@@ -1192,6 +1192,7 @@ impl Inner {
                 s = hup.recv() => {
                     if s.is_none() { return; }
                     tracing::info!("SIGHUP: reloading changed catalogue documents");
+                    self.reconciler.retry_refused();
                     let _ = self.reload().await;
                 }
                 () = self.stop_loops.cancelled() => return,

@@ -81,12 +81,29 @@ thread_local! {
     static READS: RefCell<Option<BTreeMap<DocRef, String>>> = const { RefCell::new(None) };
 }
 
-fn note_read(doc: DocRef, bytes: &[u8]) {
+fn note(doc: DocRef, digest: String) {
     READS.with(|r| {
         if let Some(m) = r.borrow_mut().as_mut() {
-            m.insert(doc, sha256_hex(bytes));
+            m.insert(doc, digest);
         }
     });
+}
+
+/// Reads document `doc` at `path`. A failed read is recorded too, as
+/// [`Catalog::document_digest`] would see it, so that the file turning up is a change.
+fn read_doc(path: &Path, doc: DocRef) -> Result<Vec<u8>, FarmError> {
+    let read = read_limited(path);
+    note(
+        doc,
+        read.as_ref()
+            .map_or_else(|_| "unreadable".to_owned(), |b| sha256_hex(b)),
+    );
+    read
+}
+
+/// Records that document `doc` was looked for and is not in the catalogue.
+fn note_missing(doc: DocRef) {
+    note(doc, "missing".to_owned());
 }
 
 /// Records the catalogue documents read on this thread (with the SHA-256 of the bytes read)
@@ -106,9 +123,15 @@ impl ReadScope {
 
     /// Stops recording; the documents read and their digests.
     pub fn finish(mut self) -> BTreeMap<DocRef, String> {
-        let prev = self.prev.take().unwrap_or_default();
+        self.close()
+    }
+
+    /// Restores the enclosing scope, which sees the reads too: also when a build fails.
+    fn close(&mut self) -> BTreeMap<DocRef, String> {
+        let Some(prev) = self.prev.take() else {
+            return BTreeMap::new();
+        };
         let reads = READS.with(|r| r.replace(prev)).unwrap_or_default();
-        // An enclosing scope sees the reads too.
         READS.with(|r| {
             if let Some(m) = r.borrow_mut().as_mut() {
                 m.extend(reads.iter().map(|(k, v)| (k.clone(), v.clone())));
@@ -120,9 +143,7 @@ impl ReadScope {
 
 impl Drop for ReadScope {
     fn drop(&mut self) {
-        if let Some(prev) = self.prev.take() {
-            READS.with(|r| r.replace(prev));
-        }
+        self.close();
     }
 }
 
@@ -347,15 +368,14 @@ impl Catalog {
     /// `toml`, `ldif`, `txt`. `kind` and `name` must be plain names; nothing is read outside
     /// the configured locations, and at most [`MAX_DESCRIPTOR_BYTES`] are read.
     pub fn descriptor(&self, kind: &str, name: &str) -> Result<String, FarmError> {
-        let path = self.descriptor_path(kind, name)?;
-        let bytes = read_limited(&path)?;
-        note_read(
-            DocRef::Descriptor {
-                kind: kind.to_owned(),
-                name: name.to_owned(),
-            },
-            &bytes,
-        );
+        let doc = DocRef::Descriptor {
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+        };
+        let path = self
+            .descriptor_path(kind, name)
+            .inspect_err(|_| note_missing(doc.clone()))?;
+        let bytes = read_doc(&path, doc)?;
         String::from_utf8(bytes)
             .map_err(|_| FarmError::Config(format!("{} is not UTF-8", path.display())))
     }
@@ -653,8 +673,7 @@ impl Catalog {
     }
 
     fn yaml<T: serde::de::DeserializeOwned>(path: &Path, doc: DocRef) -> Result<T, FarmError> {
-        let bytes = read_limited(path)?;
-        note_read(doc, &bytes);
+        let bytes = read_doc(path, doc)?;
         serde_yaml_ng::from_slice(&bytes)
             .map_err(|e| FarmError::Config(format!("{}: {e}", path.display())))
     }
@@ -667,7 +686,10 @@ impl Catalog {
             name,
             &["yaml", "yml"],
         )
-        .ok_or_else(|| FarmError::Config(format!("TLS persona {name} is not in the catalogue")))?;
+        .ok_or_else(|| {
+            note_missing(DocRef::TlsPersona(name.to_owned()));
+            FarmError::Config(format!("TLS persona {name} is not in the catalogue"))
+        })?;
         let p: TlsPersona = Self::yaml(&path, DocRef::TlsPersona(name.to_owned()))?;
         p.validate()
             .map_err(|e| FarmError::Config(format!("TLS persona {name}: {:?}", e.problems)))?;
@@ -683,6 +705,7 @@ impl Catalog {
             &["yaml", "yml"],
         )
         .ok_or_else(|| {
+            note_missing(DocRef::H2Persona(name.to_owned()));
             FarmError::Config(format!("HTTP/2 persona {name} is not in the catalogue"))
         })?;
         let p: H2Persona = Self::yaml(&path, DocRef::H2Persona(name.to_owned()))?;
@@ -726,12 +749,12 @@ impl Catalog {
             &["pem", "yaml", "yml"],
         )
         .ok_or_else(|| {
+            note_missing(DocRef::Certificate(catalogue_name.clone()));
             FarmError::Config(format!(
                 "certificate {catalogue_name} is not in the catalogue"
             ))
         })?;
-        let bytes = read_limited(&path)?;
-        note_read(DocRef::Certificate(catalogue_name.clone()), &bytes);
+        let bytes = read_doc(&path, DocRef::Certificate(catalogue_name.clone()))?;
         if path.extension().and_then(|e| e.to_str()) == Some("pem") {
             let (chain, key) = parse_pem_identity(&bytes)
                 .map_err(|e| FarmError::Config(format!("{}: {e}", path.display())))?;

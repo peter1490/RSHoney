@@ -51,6 +51,8 @@ struct ControlPlane {
     /// Worlds of the next catalogue: id and the bytes the object store answers for it.
     worlds: Vec<(String, WorldEntry, Vec<u8>)>,
     reports: Vec<NodeReport>,
+    /// Every object asked for.
+    asked: Vec<Sha256Digest>,
 }
 
 #[derive(Clone, Default)]
@@ -97,6 +99,7 @@ impl CatalogueSource for Cp {
             if cp.down {
                 return Err(FetchError::Unreachable("down".into()));
             }
+            cp.asked.push(sha256);
             if cp.busy > 0 {
                 cp.busy -= 1;
                 return Err(FetchError::Busy(Duration::ZERO));
@@ -359,6 +362,124 @@ async fn a_node_serves_what_the_control_plane_delivers_and_says_so() {
     let sent = test.cp.0.lock().reports.len();
     assert!(node.poll_now().await.expect("poll").is_none());
     assert_eq!(test.cp.0.lock().reports.len(), sent);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_decoy_labelled_for_another_node_is_neither_served_nor_fetched() {
+    let test = Test::new();
+    let theirs = PersonaId::generate(&SystemEnv::new());
+    let mine = test.decoy();
+    let mut other =
+        test.fleet
+            .decoy_with(&test.fleet.decoy2, DECOY2_IP, vec![Fleet::surface_http()]);
+    other.persona = theirs;
+    other
+        .labels
+        .insert("rsh.farm-node".into(), "another-node".into());
+    let secret = persona(theirs, "theirs");
+    test.publish(
+        1,
+        vec![mine, other.clone()],
+        &[
+            (test.fleet.persona, persona(test.fleet.persona, "a")),
+            (theirs, secret.clone()),
+        ],
+        &[release("1", &test.signer)],
+    );
+    // The default assignment is every decoy that no label gives to another node.
+    let node = test.start(test.config()).await;
+    let report = node.report().expect("report");
+    assert_eq!(report.added, vec![test.fleet.decoy.to_string()], "{report:?}");
+    assert_eq!(favicon(&node, DECOY2_IP).await, None);
+    assert!(
+        !test.cp.0.lock().asked.contains(&Sha256Digest::of(&secret)),
+        "the other node's persona was fetched"
+    );
+
+    // A decoy given to another node is stopped here.
+    let mut moved = test.decoy();
+    moved
+        .labels
+        .insert("rsh.farm-node".into(), "another-node".into());
+    test.publish(
+        2,
+        vec![moved, other],
+        &[
+            (test.fleet.persona, persona(test.fleet.persona, "a")),
+            (theirs, secret),
+        ],
+        &[release("1", &test.signer)],
+    );
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(
+        report.removed,
+        vec![test.fleet.decoy.to_string()],
+        "{report:?}"
+    );
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_that_cannot_be_built_is_not_built_again_until_something_changes() {
+    let test = Test::new();
+    let decoy = test.fleet.decoy_with(
+        &test.fleet.decoy,
+        DECOY_IP,
+        vec![Fleet::surface_http(), Fleet::surface_https()],
+    );
+    let v1 = release("1", &test.signer);
+    test.publish(
+        1,
+        vec![decoy.clone()],
+        &[(test.fleet.persona, persona(test.fleet.persona, "a"))],
+        std::slice::from_ref(&v1),
+    );
+    let certificates = test.dir.path().join("certificates");
+    std::fs::create_dir(&certificates).expect("dir");
+    let mut config = test.config();
+    config.catalog.certificates_dir = Some(certificates.clone());
+    let node = test.start(config).await;
+    assert_eq!(node.report().expect("report").added.len(), 1);
+
+    // The new persona names a certificate the node does not have.
+    let mut broken: Persona =
+        serde_json::from_slice(&persona(test.fleet.persona, "b")).expect("persona");
+    broken.certificates[0].template = Some("not-yet-there".into());
+    test.publish(
+        2,
+        vec![decoy],
+        &[(test.fleet.persona, serde_json::to_vec(&broken).expect("json"))],
+        &[v1],
+    );
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(
+        report.rolled_back,
+        vec![test.fleet.decoy.to_string()],
+        "{report:?}"
+    );
+    for _ in 0..3 {
+        assert_eq!(node.poll_now().await.expect("poll"), None);
+    }
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    assert_eq!(
+        test.report().failed.first().map(|f| f.code),
+        Some(DecoyFailureCode::BuildFailed)
+    );
+
+    // The certificate turns up: the version is built.
+    std::fs::copy(
+        crate_dir().join("../rsh-tls/tests/fixtures/illustrative-chain-rsa.yaml"),
+        certificates.join("not-yet-there.yaml"),
+    )
+    .expect("certificate");
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert_eq!(
+        report.changed,
+        vec![test.fleet.decoy.to_string()],
+        "{report:?}"
+    );
+    assert_eq!(test.report().failed, vec![]);
     node.shutdown().await;
 }
 

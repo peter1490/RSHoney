@@ -102,6 +102,11 @@ JSON `CheckReport` and exits 0 only when usable. JSON logs on stderr (`RUST_LOG`
 SIGINT drains; SIGUSR1 engages the node kill switch; SIGHUP rebuilds the decoys whose
 catalogue documents changed.
 
+A decoy version that fails to build is not built again while what it failed with stays as it
+was: its desired-state entry, its persona, its releases and the catalogue documents the build
+read or looked for. A new desired-state generation or SIGHUP builds it again. The running
+version, if any, keeps serving.
+
 `--check` also fetches and verifies what the control plane delivers, as the node would, and
 writes and removes nothing.
 
@@ -136,7 +141,8 @@ Names are `rsh_farm_` plus the name below; no labels.
 ## Configuration reference
 
 Top-level sections (all `deny_unknown_fields`): `node` (name, state_dir, assignment
-`all`/`labelled` on label `rsh.farm-node`), `desired_state` (file | url + ca_file +
+`all`/`labelled` on label `rsh.farm-node`; a decoy labelled for another node is never served
+or fetched here, whatever the assignment), `desired_state` (file | url + ca_file +
 token_file, poll_interval_ms, timeout_ms, max_document_bytes, trusted_keys `key_id → hex`),
 `catalog`
 (personas, bundles `name@version → path | {path, sha256}`, bundle_keys,
