@@ -1669,9 +1669,10 @@ async fn clickhouse_loses_nothing_held_to_an_old_rule_or_a_delete_under_way() {
 /// the pass counts what really went.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn clickhouse_commits_nothing_after_a_protection_has_killed_a_running_delete() {
-    const ROUNDS: u32 = 4;
+    // Many short rounds: what a killed delete commits late shows in some of them only.
+    const ROUNDS: u32 = 8;
     const PARTS: u64 = 4;
-    const ROWS: u64 = 30_000;
+    const ROWS: u64 = 15_000;
     // Long enough that writing a part again outlasts a protection.
     const TEXT: u64 = 1500;
     let _one = stack_lock().lock().await;
@@ -1737,7 +1738,7 @@ async fn clickhouse_commits_nothing_after_a_protection_has_killed_a_running_dele
             filter: Filter::eq("rshoney_session_id", session.to_string()),
         };
         let answered = events.count_matching(&of_session).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let later = events.count_matching(&of_session).await.unwrap();
         proved += u32::from(answered > 0);
         if later != answered {

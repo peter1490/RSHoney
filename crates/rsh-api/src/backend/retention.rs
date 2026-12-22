@@ -1020,10 +1020,10 @@ impl StoreRetention {
         settings: &dyn Repository<RetentionRecord>,
         lease: &Lease,
     ) -> Result<Option<PassRecord>, String> {
+        self.deleting.store(false, Ordering::SeqCst);
         if !self.keep(lease).await? {
             return Ok(None);
         }
-        self.deleting.store(false, Ordering::SeqCst);
         // Without the evidence rows nothing may be deleted.
         self.token_trip_rows(None).await?;
         let unfinished = self.unfinished().await?;
