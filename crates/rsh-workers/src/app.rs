@@ -163,6 +163,14 @@ pub fn store_services(
         let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
         services.insert(crate::stages::alert::AlertStateStore(docs));
     }
+    if services.get::<crate::console::ConsoleFeed>().is_none() {
+        services.insert(crate::console::ConsoleFeed::new(
+            store.backends.state.clone(),
+            store.backends.docs.clone(),
+            store.backends.env.clone(),
+            cfg.store.console.clone(),
+        ));
+    }
     if services
         .get::<crate::stages::novelty::NoveltyVerdictStore>()
         .is_none()
@@ -588,6 +596,18 @@ pub async fn run(
         None => services,
     };
     let baseline_job = start_baseline_job(&cfg, store.as_ref(), env.clone(), &mut services).await?;
+    // What the console holds is read before the first item, then polled; the engine
+    // instances report what they run.
+    let console = services.get::<crate::console::ConsoleFeed>();
+    let console_cancel = shutdown.child_token();
+    let console_task = match &console {
+        Some(feed) => {
+            load_console(feed).await;
+            feed.start_reporting();
+            Some(feed.spawn_poller(console_cancel.clone()))
+        }
+        None => None,
+    };
     let (state, sweep_stats) =
         build_state_with_stats(&cfg.state, Some(&bus), store.as_ref().map(|s| &s.backends)).await?;
     let sinks = build_sinks(&cfg.sinks, Some(&bus), store.as_ref().map(|s| &s.sinks))?;
@@ -642,6 +662,10 @@ pub async fn run(
         }
     };
     ops_cancel.cancel();
+    console_cancel.cancel();
+    if let Some(h) = console_task {
+        let _ = h.await;
+    }
     if let Some(h) = ops_task {
         let _ = h.await;
     }
@@ -654,6 +678,14 @@ pub async fn run(
         }
     }
     result
+}
+
+/// The first read of the console's records. A store that does not answer yet leaves the
+/// files' configuration until the poller succeeds.
+async fn load_console(feed: &crate::console::ConsoleFeed) {
+    if let Err(e) = feed.refresh().await {
+        tracing::warn!(error = %e, "the console's records are not read yet: the files alone apply");
+    }
 }
 
 /// A running baseline job: the job, and how to stop its timer.
@@ -814,6 +846,11 @@ pub async fn replay(
         Some(s) => store_services(services, &cfg, s),
         None => services,
     };
+    // A replay runs what the console holds now, and reports nothing: it raises no alert of
+    // its own to enforce.
+    if let Some(feed) = services.get::<crate::console::ConsoleFeed>() {
+        load_console(&feed).await;
+    }
     let sinks = build_sinks(&cfg.sinks, bus.as_ref(), store.as_ref().map(|s| &s.sinks))?;
     let from = args.from.unwrap_or(SystemTime::UNIX_EPOCH);
     let to = args

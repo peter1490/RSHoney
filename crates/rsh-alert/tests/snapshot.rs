@@ -117,6 +117,7 @@ fn restore_keeps_mutes_reports_and_runtime_toggles() {
         starts_at: None,
         expires_at: Timestamp(now(&env).0 + 3_600_000),
         max_severity: None,
+        silent: false,
     })
     .unwrap();
     e.process(&ev(&env, json!({"k": "hit"})));

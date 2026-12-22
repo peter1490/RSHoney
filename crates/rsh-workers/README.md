@@ -81,6 +81,115 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
   and memory stays bounded by `in_flight_max` plus the admission queue; nothing is dropped
   (`store_sinks::an_event_store_outage_stops_the_pipeline_and_loses_nothing`).
 
+## The console's configuration and lists
+
+With a store (`store.kind` other than none) the workers also run what analysts stored through
+rsh-api, read from the same PostgreSQL state store: alert rules, notification routes,
+maintenance windows, suppressions and mutes, known scanners and the allow-list
+(`src/console/`). It is read before the first item, then every `poll_interval_ms`.
+
+**Precedence.** Files stay. A console record replaces the file entry of the same identifier
+(rule id, route name = destination name); the others of both are run. Maintenance windows,
+suppressions and mutes of the console are added to the file's.
+
+**Applying.** The alert set (rules, routes, maintenance windows, suppressions and mutes) is built
+and validated whole, and the engine swaps it between two items of a lane. A set that is refused
+(a rule the engine cannot load, a record that cannot be read, more than `max_records` in one of
+its collections) changes nothing: the last good one stays, `console_refused` is 1 and the reason,
+with the record, is logged and reported (rsh-api serves it as `refused`).
+
+**Restarts.** The alert lane's checkpoint keeps the last set it took (rules, routes reduced to
+the fields of a destination, windows and suppressions; no secret), and a restored lane runs it
+again before it looks at the store's: a set that is refused, or cannot be read, then changes
+nothing. Until a set was ever taken (a first start on a refused set), **nothing is sent to a
+destination that has a stored route**, since what the route asks is not known (`not_routed`; a
+digest of theirs is dropped and counted `digests_held_back`). Two cases are not covered: a lane
+without a checkpoint (no state backend) forgets its set on restart, and a lane that starts with
+the store unreadable and nothing restored does not know which routes are stored, and serves the
+files' destinations as the files say. With `store.console.enabled` off, a restored lane runs
+nothing of what its checkpoint kept of the console, and its next checkpoint keeps none.
+
+The two lists (known scanners and allow-list) are applied apart from that set: a refused set does
+not stop a new allow entry from applying. Networks and names are read by the functions the API
+writes them with (`rsh_alert::console::values`), so what the API takes is what is applied. The
+API takes at most 10,000 entries of each list; the workers read up to 20,000 (`list_bound`), for
+what was stored before that limit or written at once through several API instances.
+
+**A record that cannot be read** (one stored before the API checked it) does not stop every
+publication: what it might have allowed is held back, and the rest goes on.
+
+| Record | Held back from the feeds |
+|---|---|
+| a known scanner with an unreadable network, or with none (`network` written for `networks`) | every address and network, and URLs on one, until the scanner expires |
+| an unreadable `network` allow entry | every address and network, and URLs on one |
+| a `domain` entry written like a name that is not one (`xn--a.example.com`) | that name, every name under or above it, and URLs on them |
+| any other unreadable `domain` entry | every name, and URLs on a name |
+| a `domain` entry that holds an address or a network | every address and network too |
+| a `hash` entry without a known algorithm or with a malformed digest, a `fingerprint` without a method | every file hash, every client fingerprint |
+| an entry that does not say its kind, more allow entries than are read | everything |
+| more known scanners than are read | every address and network |
+
+An IPv4-mapped network with a prefix under 96 (`::ffff:192.0.2.0/24`) reads two ways: both are
+listed, and it is reported. A network at `::` with a prefix of 1 to 95 is unreadable: it is what
+such a value was once stored as (`::/24`), so which IPv4 network was meant is not known. Digests
+and hexadecimal fingerprints are compared in lower case. The reason for this choice: an entry protects something from being
+blocked, a publication cannot be taken back, and holding a value back can. Where a record says
+what it is about, the values it cannot concern are still safe to send.
+
+While something is held back, a new indicator it covers is refused (`console_lists_unavailable`)
+and one already waiting stays. The publish stage sets the gauge `console_lists_unavailable`;
+what is held back and the record at fault are logged, reported (`console_refused` is 1) and
+served by rsh-api as `refused` on the allow-list entries, the feeds and the console's alert
+records. The labels go on from the lists read. While the store does not answer, the last
+records stay.
+
+**Reports.** Each alert lane writes what it runs to the actor-state namespace
+`alert_config_reports`: the load time, the revision of each console rule, the destinations
+alerts can reach, why a set was refused and what the lists hold back. The report expires after `report_ttl_secs`; a
+stopping lane removes it. rsh-api answers `enforced` and accepts routes from the reports of all
+live instances. Reports are written, and the records read, by background tasks: a store that does
+not answer holds back neither events nor alerts (one report write is in flight per lane at most,
+and a failed one is retried an interval later).
+
+**Lists.** A known scanner is labelled by the enrich stage (`rshoney.pipeline.source
+.known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`), so the
+file's `known-scanners` suppression list applies to it. An allow entry of any category, research
+scanners included, only adds the label `rshoney.source.allow_listed` there and suppresses
+nothing: writing one needs `feeds.publish`, silencing alerts needs `detection.write` (a known
+scanner or a suppression). The publish stage
+adds both lists to every feed destination's allow-list. An address on either is not published
+to a blocking feed, whoever proposed it. An indicator is held against the lists when it is
+accepted, again while it waits, and before every delivery attempt, so a retry, a queue restored
+after a restart and the submission that follows a checkpoint are judged alike. One that is
+listed by then is taken back (`withdrawn_allow_listed`) and left out of the batch it was in.
+Until the lists have been read once, no indicator is submitted: a new one is refused
+(`console_lists_unavailable`) and a restored one waits. A send that already succeeded is not
+retracted, and an entry is applied only once it has been read (up to `poll_interval_ms`).
+
+**Routes.** The workers deliver through their own `stages.publish.destinations` (at-least-once,
+one dead-letter place). A destination that has a console route gets each notification the engine
+addresses to it (route's severity, reasons, rules, rate limit and digest), once, and nothing
+else (`not_routed`); it can get later notifications of one alert, which a destination without a
+route does not. The destination's own `min_severity`, `max_tlp` and opsec filters still apply. A
+disabled route sends its destination nothing, engine notices (rate caps) and what was held for
+its digest before it was disabled included (that digest is dropped); a notification already
+queued for delivery when the route is disabled is still delivered. Deleting the route gives the
+destination back what its configuration says, and what the route held for a digest still goes to
+that destination alone, also after a restart. A notification that only a route asks for (`updated`, or one
+`stages.alert.emit` leaves out) goes to that destination alone.
+
+**Replay** (`rsh-workers replay`) runs what the console holds now and reports nothing.
+
+```yaml
+store:
+  console: { enabled: true, poll_interval_ms: 5000, report_interval_ms: 5000,
+             report_ttl_secs: 30, load_timeout_ms: 10000, max_records: 10000 }
+```
+
+`enabled: false` runs the files alone; the instance then reports that it runs no console rule
+and offers no destination for a route. rsh-api still stores suppressions and maintenance
+windows: they have no effect on such an instance.
+
 ## Storage (rsh-store)
 
 `sinks.events: { kind: store }` and `sinks.derived: { kind: store }` write through
@@ -461,6 +570,13 @@ Assumed, not verified against a production system:
   different events that claim the same id and timestamp collapse into one row in rsh-store.
 - Indicators the pipeline observes go to one feed, `rsh-workers-observed`, created disabled
   at TLP red: publishing is the publish stage's decision, not the store's.
+- A `campaign_split`, and a `campaign_ended` for a campaign merged into another, carry what each
+  campaign concerned holds (`campaigns` in the finding's detail); the sink replaces the row's
+  status, dates and themes and the membership links with it. A campaign that was merged into
+  another is named with `merged_into`: its membership links are removed and its row keeps its
+  dates and themes, `dormant`. A descriptor that names any `campaign_*` finding gets
+  `campaign_split` (at `informational` unless it says otherwise). Actor links to a campaign
+  absorbed before this was done stay until the campaign is split again.
 - Actors created from cluster changes get confidence 0.5; `campaign_ended` sets a campaign
   `dormant` (an analyst closes it); an alert row's id derives from the alert id and its first
   firing time.
@@ -485,6 +601,11 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
+- The console's records are polled: a change applies within `poll_interval_ms`. Suppressions
+  can filter only on rule, severity, source address, decoy, session and actor. A destination
+  with no console route gets one publication per alert, as before.
+- An instance that stops without saying so counts in the API's answers until its report
+  expires (`report_ttl_secs`).
 - Incremental checkpoints still serialise each lane's whole snapshot at every checkpoint
   (only the writes are incremental), and a stage whose encoding reorders its state (hash
   maps) changes more chunks than it changed data. Chunks left by a crash between the head

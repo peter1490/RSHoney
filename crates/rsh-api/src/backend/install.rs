@@ -38,6 +38,7 @@ use crate::modules::credentials::honey::HoneyCredentialStore;
 use crate::modules::credentials::patterns::PatternStore;
 use crate::modules::detection::alerts::Alert;
 use crate::modules::detection::drafts::DraftRecord;
+use crate::modules::detection::live::LiveAlertConfig;
 use crate::modules::exploits::novelty::NoveltyQueue;
 use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::honeytokens::model::TripStore;
@@ -317,6 +318,14 @@ impl StoreBackend {
             objects: objects.clone(),
             env: self.env.clone(),
         });
+        // Only with the documents the engines report to can the console's rules, routes,
+        // windows and suppressions be said to run.
+        let builder = match &self.actor_state {
+            Some(docs) => builder.with_port::<dyn LiveAlertConfig>(Arc::new(
+                super::alert_config::ReportedAlertConfig::new(docs.clone()),
+            )),
+            None => builder,
+        };
         builder
             .with_port::<dyn Repository<LabQueueJob>>(lab_jobs)
             .with_port::<dyn Repository<LabDoneJob>>(lab_done)

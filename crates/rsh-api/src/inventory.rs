@@ -136,21 +136,49 @@ pub const HANDOFFS: &[Handoff] = &[
         "rsh-workers/src/sinks/store/derived.rs",
         "get::<AlertDetails>",
     ),
-    // Not taken up yet.
-    unread("alert_rule", "rules for the alert engine"),
-    unread("suppression", "suppressions for the alert engine"),
-    unread("table:SuppressionRule", "suppressions, typed"),
-    unread("notification_route", "routes for the alert engine"),
-    unread("maintenance_window", "windows for the alert engine"),
-    unread(
+    read(
+        "alert_rule",
+        "rules for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"alert_rule\")",
+    ),
+    read(
+        "suppression",
+        "suppressions for the alert engine, through their typed table",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "table:SuppressionRule",
+        "suppressions, typed",
+        "rsh-workers/src/console/mod.rs",
+        "list::<SuppressionRule>",
+    ),
+    read(
+        "notification_route",
+        "routes for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "up_to(\"notification_route\"",
+    ),
+    read(
+        "maintenance_window",
+        "windows for the alert engine",
+        "rsh-workers/src/console/mod.rs",
+        "collection(\"maintenance_window\")",
+    ),
+    read(
         "known_scanner",
-        "scanners; this API's response guard reads them, the pipeline reads its own files",
+        "scanners, for this API's response guard and the pipeline's stages",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"known_scanner\")",
     ),
-    unread(
+    read(
         "allow_entry",
-        "the allow-list; this API applies it to what it serves, the pipeline's publisher \
-         reads its own file",
+        "the allow-list, for what this API serves and what the pipeline publishes",
+        "rsh-workers/src/console/mod.rs",
+        "list(\"allow_entry\")",
     ),
+    // Not taken up yet.
     unread("persona", "personas for the nodes"),
     unread("table:PersonaRow", "personas, typed"),
     unread("profile_version", "profile releases for the nodes"),
@@ -224,8 +252,8 @@ capabilities! {
     AUDIT_FORWARDING = "audit_forwarding":
         "no audit forwarder is configured on this server; the audit log would not be sent";
     LIVE_ALERT_CONFIG = "live_alert_config":
-        "nothing on this server applies the console's alert configuration to the alert engine, \
-         which reads its own files; nothing was stored";
+        "this server has no documents shared with the workers, so nothing says the alert engine \
+         would apply this; nothing was stored";
     WEBHOOKS = "webhooks":
         "webhook delivery is not configured on this server; nothing would be sent";
     NOTIFICATIONS = "notifications":

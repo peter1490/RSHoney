@@ -220,21 +220,53 @@ builds with a strict `StandInPolicy` unless it runs on `--dev-memory-stores` or 
 
 `getRetention` says `enforced: false` while nothing applies the settings.
 
-**Alert configuration** (`live_alert_config`, `modules::detection::live::LiveAlertConfig`). The
-alert engine of `rsh-workers` reads its rules, routes, windows and suppressions from files; no
-adapter here applies the console's to it yet, so the shipped binary has none. Then:
+**Alert configuration** (`modules::detection::live::LiveAlertConfig`). `rsh-workers` on the same
+state store reads the console's rules, routes, maintenance windows, suppressions, known scanners
+and allow-list, and reports what each engine instance runs (`rsh-workers` README, "The console's
+configuration and lists"). `backend::alert_config::ReportedAlertConfig` reads those reports. It
+is registered when the server has the actor-state documents it shares with the workers;
+without them, creating or replacing a route, a window or a suppression answers `501
+not_configured` (`live_alert_config`) and every rule carries `enforced: false`. Reading and
+deleting what is stored keeps working.
 
-- creating or replacing a route, a maintenance window or a suppression answers `501
-  not_configured`. Reading and deleting what is stored keeps working;
-- alert rules are stored (drafts and back-tests need them), and every rule answered by create,
-  replace, get and list carries `enforced: false`. A CSV export has no such column (its columns
-  are the filterable fields).
-
-An adapter has to prove what the engine runs, not what was published to it:
-`LoadedAlertConfig` is the time the engine loaded its configuration and the revision of each
-rule it loaded, and a rule is `enforced` only if that revision is the stored one and the load is
-not older than the write. It must apply all four kinds, and with several engine instances report
-only what all of them run.
+- `enforced` is true only when **every** live instance runs the stored revision of the rule,
+  loaded no earlier than it was written. An unreadable report counts as an instance that runs
+  nothing. No report: `false`.
+- A route is refused (`422`) when an enabled route names a destination that not every live
+  instance delivers alerts to, when the destination's kind cannot carry its `channel` (`siem`:
+  intake or syslog; `syslog`, `chat`, `paging`, `webhook`: the same kind), when `channel` is
+  `email` (no sink sends mail), when it sets `integration` (the workers use their own
+  destination configuration), or when another route has the name. A disabled route is not
+  checked against the destinations. An enabled route cannot be written while no worker runs.
+- A disabled route is not an absent one: its destination gets **nothing** until the route is
+  enabled or deleted. When a create or replace leaves every alert destination of the running
+  workers with a disabled route, the answer (accepted) carries `warning`, for the console to
+  show. It is not stored or served again, and nothing is said while no worker reports.
+- A suppression or mute takes only the filters known when a rule fires: `rule`, `severity`,
+  `source.ip`, `decoy`, `session`, `actor`. Another field or free text is refused.
+- Stored suppressions and windows are accepted whether or not an instance is running: they are
+  not applied until one reads them.
+- The engines take the console's alert records as a set: one record they cannot take holds back
+  every change. Rules, suppressions, routes, windows and known scanners then carry `refused`,
+  the engine's reason naming the record at fault (from any instance, at most 4096 characters).
+  It is absent when the engines take the set, and when no worker reports. A refused set does not
+  hold the allow-list back.
+- Known scanners and allow-list networks and names are read by the functions the workers read
+  them with (`rsh_alert::console::values`): a value is stored in its one form
+  (`192.0.2.0/24 ` as `192.0.2.0/24`, a bare address as a host network, names, digests and
+  hexadecimal fingerprints in lower case) or refused (`422`), so an `xn--` label that does not
+  decode, a numeric last label, an IPv4-mapped network with a prefix under 96 and a network at
+  `::` with a prefix of 1 to 95 are not taken. Each list takes at most 10,000
+  entries (`422 policy_violation`).
+- A record stored before those checks may be one the workers cannot read. They then hold back
+  what it might allow (`rsh-workers` README) and allow-list entries and feeds carry `refused`,
+  naming what is held back and the record. It concerns what the workers deliver: this server
+  goes on serving what was published through it.
+- This server's own guards read a stored record as the workers do, whatever form it was stored
+  in. A record that cannot be read refuses what it might allow: a new feed entry
+  (`allow_listed`) and a block (`block_source`). A record that does not decode at all fails the
+  request. Entries already in a feed stay served: they are left out for the records that can be
+  read, not for one that cannot.
 
 **Written here for another component.** `inventory::HANDOFFS` lists every store the API writes
 for somebody else to read, with the file that reads it or none yet; a test fails on a store that
@@ -354,7 +386,8 @@ tokio::spawn(tail.run(Duration::from_secs(1), shutdown));   // the live feed on 
   `format=csv|jsonl`), and answer an empty activity for an unknown subject (no `not_found`).
 - **Sessions.** `open_case` stores the case in the cases module (session attached);
   `block_source` publishes to the oldest active internal blocking feed through the sharing
-  engine (`no_feed` without one); the guard reads the sharing allow-list and known scanners.
+  engine (`no_feed` without one); the guard reads the sharing allow-list (`network` entries,
+  and `domain` entries that hold an address) and the known scanners.
 
 ## Tests
 
@@ -413,8 +446,9 @@ cluster descriptor (fixtures written from memory) in the proof.
 - Still on in-memory ports, answering `not_configured` or "unknown": asset inventory and
   exposure correlation, the profile registry, fleet telemetry, delivery of personas to nodes, honeytoken intake from production, retention jobs,
   and every capability listed above without a setting.
-- The console's alert rules, routes, windows and suppressions do not reach the alert engine
-  (see "Nothing succeeds on a stand-in").
+- An alert rule list filter on `exclusive` does not match the object form of the field.
+- `enforced` exists for alert rules only: routes, windows, suppressions and known scanners do
+  not say whether the engines run them, only why the set is refused (`refused`).
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver
   that never accepts it shows as a dead letter in `/api/v1/deliveries`.
 - A delivery given up is seen in `/api/v1/deliveries` and in the log only: nothing announces it.

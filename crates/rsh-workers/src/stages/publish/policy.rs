@@ -5,6 +5,7 @@
 use std::collections::BTreeSet;
 use std::net::IpAddr;
 
+use rsh_alert::console::values;
 use rsh_core::ExposureClass;
 use rsh_publish::indicator::{CanonOptions, UrlHost, ValueLimits, canonical_domain};
 use rsh_publish::net::Cidr;
@@ -86,7 +87,7 @@ pub(super) fn to_value(indicator_type: &str, value: &str) -> Result<IndicatorVal
         "ja3" | "ja3s" | "ja4" | "ja4h" | "hassh" | "ja4ssh" | "ja4d" | "ja4n" => {
             IndicatorValue::ClientFingerprint {
                 method: t.clone(),
-                value: v.to_owned(),
+                value: values::fingerprint(v),
             }
         }
         _ => return Err("kind_not_publishable"),

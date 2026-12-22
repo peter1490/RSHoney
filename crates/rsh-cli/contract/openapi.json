@@ -1743,6 +1743,13 @@
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
           },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this rule). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "spec": {
             "$ref": "#/components/schemas/AlertRule",
             "description": "Specification."
@@ -2142,6 +2149,13 @@
           "note": {
             "description": "Note.",
             "type": "string"
+          },
+          "refused": {
+            "description": "Why the workers hold values back from their feeds: part of the known-scanner and\nallow lists cannot be read; the entry at fault is named (not necessarily this one).\nAbsent when they read them, or when nothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "revision": {
             "description": "Revision.",
@@ -13481,6 +13495,13 @@
               "null"
             ]
           },
+          "refused": {
+            "description": "Why the workers hold values back from the feeds they deliver (those of origin\n`pipeline`): part of the known-scanner and allow lists cannot be read. This server\ngoes on serving what was published through it. Absent when the workers read the lists,\nor when nothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "revision": {
             "description": "Revision.",
             "format": "uint64",
@@ -14039,6 +14060,13 @@
           },
           "recipient": {
             "description": "External recipient.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "refused": {
+            "description": "Why the workers hold values back from the feeds they deliver (those of origin\n`pipeline`): part of the known-scanner and allow lists cannot be read. This server\ngoes on serving what was published through it. Absent when the workers read the lists,\nor when nothing can say.",
             "type": [
               "string",
               "null"
@@ -17690,7 +17718,7 @@
         "type": "string"
       },
       "KnownScannerView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -17699,6 +17727,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/KnownScanner",
@@ -19694,7 +19729,7 @@
         "type": "string"
       },
       "MaintenanceWindowView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -19703,6 +19738,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/MaintenanceWindow",
@@ -21617,7 +21659,7 @@
           },
           "enabled": {
             "default": true,
-            "description": "Enabled (default true).",
+            "description": "Enabled (default true). A disabled route is not the same as none: its destination gets\nnothing at all while it is stored disabled.",
             "type": "boolean"
           },
           "exclude_rules": {
@@ -21649,14 +21691,14 @@
                 "type": "null"
               }
             ],
-            "description": "Integration holding the endpoint and its secrets (administration module)."
+            "description": "Not used: the workers deliver through the destination of their own configuration that\nis called `name`, with its endpoint and secrets. A route that sets it is refused."
           },
           "min_severity": {
             "$ref": "#/components/schemas/Severity",
             "description": "Lowest severity sent."
           },
           "name": {
-            "description": "Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`.",
+            "description": "Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`. The\nworkers need a destination of this name for alerts, of a kind `channel` can use.",
             "type": "string"
           },
           "notify_on": {
@@ -21703,7 +21745,7 @@
         "type": "string"
       },
       "NotificationRouteView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A notification route as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -21713,9 +21755,23 @@
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
           },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "spec": {
             "$ref": "#/components/schemas/NotificationRoute",
             "description": "Specification."
+          },
+          "warning": {
+            "description": "Only in the answer to a create or replace, when it was accepted but worth telling its\nauthor about (no alert destination left enabled). To be shown to them.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -29862,7 +29918,7 @@
         "type": "string"
       },
       "SuppressionView": {
-        "description": "A resource as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which is\nalso the stored shape, so filters and exports agree.",
+        "description": "A record of the console that the running engines load, as served.",
         "properties": {
           "id": {
             "description": "Identifier.",
@@ -29871,6 +29927,13 @@
           "meta": {
             "$ref": "#/components/schemas/ViewMeta",
             "description": "Revision, entity tag, creation and change."
+          },
+          "refused": {
+            "description": "Why the running engines refuse what the console holds, naming the record at fault\n(not necessarily this one). Until that record is fixed or deleted, nothing written\nsince the last configuration they took is in force. Absent when they take it, or when\nnothing can say.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "spec": {
             "$ref": "#/components/schemas/Suppression",
@@ -44944,7 +45007,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. The pipeline's own publication reads the allow-list in its file, not this one.\n\nRequires `feeds.publish` (analyst, intel, admin).",
+        "description": "Research scanners, content-delivery networks, shared egress, the organisation's own and partner addresses and names. This server never publishes an allow-listed value. Workers on the same state store read this list within one reload (their `store.console` settings) and publish nothing on it to a blocking feed, whoever wrote the entry. An entry silences no alert, whatever its category: it only labels the source. To collapse a scanner's alerts, declare it as a known scanner (`addKnownScanner`). A network or a name is stored in its one form (`192.0.2.0/24`, lower case); at most 10,000 entries are taken.\n\nRequires `feeds.publish` (analyst, intel, admin).",
         "operationId": "createAllowEntry",
         "requestBody": {
           "content": {
@@ -45049,7 +45112,7 @@
                 }
               }
             },
-            "description": "Unprocessable content: `validation_failed`."
+            "description": "Unprocessable content: `validation_failed`, `policy_violation`."
           },
           "429": {
             "content": {
@@ -45127,6 +45190,7 @@
         "x-rsh-error-codes": [
           "invalid_json",
           "validation_failed",
+          "policy_violation",
           "unsupported_media_type",
           "payload_too_large",
           "headers_too_large",
@@ -59935,7 +59999,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Read by this server only: `block_source` refuses the source. The pipeline takes its scanners from its own files, so an entry here neither labels a session nor silences an alert.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's, the engine's default `known-scanners` suppression list hides their alerts up to `high`, and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "addKnownScanner",
         "requestBody": {
           "content": {
@@ -60521,7 +60585,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Read by this server only: `block_source` refuses the source. The pipeline takes its scanners from its own files, so an entry here neither labels a session nor silences an alert.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Workers on the same state store read it within one reload (their `store.console` settings): sessions from these networks are labelled as a research scanner's, the engine's default `known-scanners` suppression list hides their alerts up to `high`, and none of their addresses is published to a blocking feed. `block_source` refuses the source.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceKnownScanner",
         "parameters": [
           {
@@ -62187,7 +62251,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Requires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "createNotificationRoute",
         "requestBody": {
           "content": {
@@ -62784,7 +62848,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Requires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceNotificationRoute",
         "parameters": [
           {
