@@ -71,6 +71,8 @@ const TOUCH_INTERVAL: Duration = Duration::from_secs(60);
 const REVOKED_USE_INTERVAL: Duration = Duration::from_secs(3600);
 /// How far ahead of the newest published version of a probe set a new one may be.
 const MAX_VERSION_STEP: u32 = 1000;
+/// Most probe set versions kept: none is ever removed, so this bounds what a key can add.
+pub const MAX_CORPUS_VERSIONS: usize = 2_000;
 /// Longest `Authorization` value read.
 const MAX_AUTHORIZATION: usize = 1024;
 /// Most probe sets in one publication.
@@ -1084,9 +1086,22 @@ async fn publish_corpora(
     }
     let repo = repo::<CorpusSet>(&ctx)?;
     let mut newest = std::collections::BTreeMap::<String, u32>::new();
+    let mut known = std::collections::BTreeSet::<(String, u32)>::new();
     for (_, v) in repo.scan(10_000).await? {
         let n = newest.entry(v.value.set.clone()).or_default();
         *n = (*n).max(v.value.version);
+        known.insert((v.value.set, v.value.version));
+    }
+    let added = body
+        .sets
+        .iter()
+        .filter(|s| !known.contains(&(s.set.clone(), s.version)))
+        .count();
+    if added > 0 && known.len().saturating_add(added) > MAX_CORPUS_VERSIONS {
+        return Err(ApiError::invalid_field(
+            "sets",
+            format!("at most {MAX_CORPUS_VERSIONS} probe set versions are kept"),
+        ));
     }
     for (i, s) in body.sets.iter().enumerate() {
         let from = newest.get(&s.set).copied().unwrap_or_default();

@@ -564,14 +564,13 @@ async fn a_published_profile_is_scored_and_checked_for_drift() {
     let digest = Sha256Digest::of(&std::fs::read(manifest).unwrap()).to_hex();
     let profile = "apache-httpd@2.4.72";
     common::seed_profile_version(&fx.h, &fx.dee, profile, &digest, "development").await;
-    for kind in ["score", "drift"] {
+    for body in [
+        json!({"version": "2.4.72", "kind": "score"}),
+        json!({"version": "2.4.72", "kind": "drift", "reference": "httpd-2.4.72"}),
+    ] {
         let r =
-            fx.h.post(
-                "/api/v1/profiles/apache-httpd/lab-jobs",
-                &fx.dee,
-                json!({"version": "2.4.72", "kind": kind}),
-            )
-            .await;
+            fx.h.post("/api/v1/profiles/apache-httpd/lab-jobs", &fx.dee, body)
+                .await;
         assert_eq!(r.status, 202, "{}", r.text());
     }
     let mut options = Options::new(&fx.server, Token::new(&fx.token).unwrap(), checkout());
@@ -1251,6 +1250,21 @@ async fn probe_sets_are_published_under_a_job_and_kept() {
         .await;
     assert_eq!(r.code(), "validation_failed", "{}", r.text());
     assert_eq!(listed().await.len(), 1);
+    // None is ever removed, so only so many are kept.
+    let many = |call: usize| {
+        let sets: Vec<_> = (0..200)
+            .map(|i| json!({"set": format!("s{call}-{i}"), "version": 1, "probes": 1}))
+            .collect();
+        json!({"job": job, "lease": lease, "sets": sets})
+    };
+    for call in 0..9 {
+        let r = fx.worker(&key, "corpora", many(call)).await;
+        assert_eq!(r.json["sets"], 200, "{}", r.text());
+    }
+    let r = fx.worker(&key, "corpora", many(9)).await;
+    assert_eq!(r.code(), "validation_failed", "{}", r.text());
+    let r = fx.worker(&key, "corpora", many(0)).await;
+    assert_eq!(r.json["sets"], 0, "{}", r.text());
 }
 
 /// Somebody still holds a revoked key: that is on the record, once an hour.
