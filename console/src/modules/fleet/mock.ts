@@ -54,6 +54,7 @@ import {
   MAX_ROTATION_OVERLAP_SECONDS,
   ROTATION_OVERLAP_SECONDS,
 } from './vocab';
+import { coversDecoy, nothingCovered, poll, served } from './killSwitchMock';
 
 const DAY = 86_400_000;
 /** Longest node credential lifetime (the API's default configuration is not published). */
@@ -355,11 +356,7 @@ export default defineMock((ctx) => {
 
   const switchCovering = (d: S.Decoy): S.KillSwitch | undefined =>
     [...store.killSwitches.values()].find(
-      (k) =>
-        k.state === 'engaged' &&
-        (k.scope === 'global' ||
-          (k.scope === 'decoy' && k.target === d.id) ||
-          (k.scope === 'sensor_group' && k.target === d.sensor_group)),
+      (k) => k.state === 'engaged' && coversDecoy(k, d, store.sensors.specs()),
     );
 
   const checkReferences = (d: S.Decoy) => {
@@ -664,63 +661,53 @@ export default defineMock((ctx) => {
     if (needsTarget !== (target !== null))
       invalid('target', needsTarget ? 'required for this scope' : 'not allowed for this scope');
     if (target && target.length > 128) invalid('target', 'at most 128 characters');
-    const decoyKeys: string[] = [];
-    const sensorKeys: string[] = [];
-    const farmKeys: string[] = [];
     switch (body.scope) {
       case 'session':
         if (!/^ses_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(target ?? ''))
           invalid('target', 'not a session identifier');
         break;
+      // The API answers not_found, which engageKillSwitch does not declare: field errors here.
       case 'decoy':
-        // The API answers not_found, which engageKillSwitch does not declare: field error here.
         if (!store.decoys.get(target ?? '')) invalid('target', 'no such decoy');
-        decoyKeys.push(target ?? '');
         break;
       case 'sensor':
         if (!store.sensors.get(target ?? '')) invalid('target', 'no such sensor');
-        sensorKeys.push(target ?? '');
         break;
       case 'sensor_group':
-        decoyKeys.push(
-          ...store.decoys
-            .values()
-            .filter((v) => v.spec.sensor_group === target)
-            .map((v) => v.id),
-        );
-        break;
-      case 'twin_farm':
-        farmKeys.push(...store.farmNodes.values().map((v) => v.id));
-        break;
-      case 'global':
-        decoyKeys.push(...store.decoys.values().map((v) => v.id));
-        farmKeys.push(...store.farmNodes.values().map((v) => v.id));
+        if (
+          !store.sensors.specs().some((x) => x.group === target) &&
+          !store.decoys.specs().some((x) => x.sensor_group === target)
+        )
+          invalid('target', 'no such sensor group');
         break;
     }
-    const affected: string[] = [];
     const at = store.tick();
-    for (const k of decoyKeys) {
-      const v = store.decoys.get(k);
-      if (v && (isExposedState(v.spec.lifecycle) || v.spec.lifecycle === 'approved')) {
-        store.decoys.put(k, { ...v.spec, lifecycle: 'paused' }, by, at);
-        affected.push(`decoy:${k}`);
+    const previous: S.PriorState[] = [];
+    // What the switch changes in the records. Sensors of a group or of a global switch are not
+    // rewritten: their authorisation is withdrawn by the published list.
+    for (const v of store.decoys.values()) {
+      const covered =
+        body.scope === 'global' ||
+        (body.scope === 'decoy' && v.id === target) ||
+        (body.scope === 'sensor_group' && v.spec.sensor_group === target);
+      if (!covered) continue;
+      if (isExposedState(v.spec.lifecycle) || v.spec.lifecycle === 'approved') {
+        previous.push({ object: `decoy:${v.id}`, state: v.spec.lifecycle });
+        store.decoys.put(v.id, { ...v.spec, lifecycle: 'paused' }, by, at);
       }
     }
     const down = (s: S.NodeState) => s === 'active' || s === 'provisioning' || s === 'draining';
-    for (const k of sensorKeys) {
-      const v = store.sensors.get(k);
-      if (v && down(v.spec.state)) {
-        store.sensors.put(k, { ...v.spec, state: 'down' }, by, at);
-        affected.push(`sensor:${k}`);
-      }
+    for (const v of store.sensors.values()) {
+      if (body.scope !== 'sensor' || v.id !== target || !down(v.spec.state)) continue;
+      previous.push({ object: `sensor:${v.id}`, state: v.spec.state });
+      store.sensors.put(v.id, { ...v.spec, state: 'down' }, by, at);
     }
-    for (const k of farmKeys) {
-      const v = store.farmNodes.get(k);
-      if (v && down(v.spec.state)) {
-        store.farmNodes.put(k, { ...v.spec, state: 'down' }, by, at);
-        affected.push(`farm_node:${k}`);
-      }
+    for (const v of store.farmNodes.values()) {
+      if (body.scope !== 'global' || !down(v.spec.state)) continue;
+      previous.push({ object: `farm_node:${v.id}`, state: v.spec.state });
+      store.farmNodes.put(v.id, { ...v.spec, state: 'down' }, by, at);
     }
+    store.killGeneration += 1;
     const k: S.KillSwitch = {
       id: typedId(store.rng, 'ksw'),
       scope: body.scope,
@@ -729,11 +716,42 @@ export default defineMock((ctx) => {
       state: 'engaged',
       engaged_by: by,
       engaged_at: iso(at),
-      affected,
+      affected: previous.map((p) => p.object),
+      previous,
+      kill_list_generation: store.killGeneration,
     };
+    k.notice = nothingCovered(store, k);
     store.killSwitches.set(k.id, k);
     publish(by);
-    return k;
+    // Just published: no node has polled it yet.
+    return served(store, k, ctx.now);
+  };
+
+  /** Keeps decoys of an engaged switch paused on release (`keepPausedOnRelease`). */
+  const keepPaused = (id: string, keep: S.KeepPaused): S.KillSwitch => {
+    const k = store.killSwitches.get(id);
+    if (!k) problem('not_found', 'no such kill switch');
+    if (k.state !== 'engaged') problem('conflict', 'the kill switch is not engaged');
+    if (k.scope === 'session')
+      problem('policy_violation', 'session kill switches are one-shot; nothing to release');
+    const paused = new Set((k.previous ?? []).map((p) => p.object));
+    const unknown = (keep.decoys ?? []).find((d) => !paused.has(`decoy:${d}`));
+    if (unknown !== undefined) invalid('decoys', `the switch did not pause decoy \`${unknown}\``);
+    const all = keep.all === true || k.keep_paused?.all === true;
+    const decoys = [...new Set([...(k.keep_paused?.decoys ?? []), ...(keep.decoys ?? [])])];
+    const next: S.KillSwitch = {
+      ...k,
+      keep_paused: { ...(all ? { all } : {}), ...(decoys.length ? { decoys } : {}) },
+    };
+    store.killSwitches.set(id, next);
+    return served(store, next, ctx.now);
+  };
+
+  /** Reads as served now; the nodes then poll, so a later read sees what they took. */
+  const read = <T>(serve: () => T): T => {
+    const out = serve();
+    poll(store, ctx.now);
+    return out;
   };
 
   // --- Node credentials --------------------------------------------------------------------
@@ -1239,13 +1257,21 @@ export default defineMock((ctx) => {
         ),
 
       // Kill switches
-      listKillSwitches: (req) => listPage(req, [...store.killSwitches.values()], SWITCH_SPEC),
+      listKillSwitches: (req) =>
+        read(() =>
+          listPage(
+            req,
+            [...store.killSwitches.values()].map((k) => served(store, k, ctx.now)),
+            SWITCH_SPEC,
+          ),
+        ),
       getKillSwitch: (req) => {
         const k = store.killSwitches.get(req.path.id);
         if (!k) problem('not_found', 'no such kill switch');
-        return { status: 200, body: k };
+        return read(() => ({ status: 200, body: served(store, k, ctx.now) }));
       },
       engageKillSwitch: (req) => ({ status: 201, body: engage(req.body, who(req.principal)) }),
+      keepPausedOnRelease: (req) => ({ status: 200, body: keepPaused(req.path.id, req.body) }),
 
       // Health and templates
       getFleetHealth: () => ({ status: 200, body: health() }),

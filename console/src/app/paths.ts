@@ -276,6 +276,9 @@ export const paths = {
   desiredState: '/fleet/desired-state',
   killSwitches: '/fleet/kill-switches',
   killSwitch: (id: string) => `/fleet/kill-switches/${enc(id)}`,
+  /** The kill switches page with the engage dialog proposing this scope and target. */
+  engageKillSwitch: (scope: string, target?: string) =>
+    `/fleet/kill-switches?engage=${enc(scope)}${target ? `&target=${enc(target)}` : ''}`,
   sensors: '/fleet/sensors',
   sensor: (id: string) => `/fleet/sensors/${enc(id)}`,
   farmNodes: '/fleet/farm-nodes',

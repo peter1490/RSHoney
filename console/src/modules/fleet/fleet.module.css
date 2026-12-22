@@ -159,6 +159,11 @@
   vertical-align: top;
 }
 
+.table caption {
+  text-align: left;
+  padding-bottom: var(--space-2);
+}
+
 .table th {
   color: var(--color-text-muted);
   font-weight: var(--weight-medium);
@@ -232,4 +237,50 @@
   padding: var(--space-3);
   background: var(--color-surface-sunken);
   border-radius: var(--radius-sm);
+}
+
+/* Kill switch standing: read at a glance. Colour never carries it alone (word and icon). */
+
+.verdict {
+  display: flex;
+  gap: var(--space-3);
+  align-items: flex-start;
+  padding: var(--space-3) var(--space-4);
+  border: 2px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.verdict[data-tone='danger'] {
+  border-color: var(--color-danger-border);
+  background: var(--color-danger-bg);
+}
+
+.verdict[data-tone='warning'] {
+  border-color: var(--color-warning-border);
+  background: var(--color-warning-bg);
+}
+
+.verdict[data-tone='success'] {
+  border-color: var(--color-success-border);
+  background: var(--color-success-bg);
+}
+
+.verdictHeadline {
+  display: block;
+  font-size: var(--text-lg);
+  font-weight: var(--weight-semibold);
+}
+
+.verdictDetail {
+  display: block;
+  font-size: var(--text-sm);
+}
+
+.standingList {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
 }

@@ -179,8 +179,22 @@ export function approvalsMock(ctx: MockContext, audit?: AuditTrail): ApprovalsMo
     change: Record<string, unknown> | null | undefined,
   ): { change: Record<string, unknown>; summary: string } => {
     if (kind === 'killswitch.release') {
+      // The object `generation` publishes past what the nodes hold after a restore.
+      if (objectId === 'generation')
+        return {
+          change: {},
+          summary:
+            'after a restore of the control plane: publish past what the nodes have. Kill ' +
+            'switches engaged after the restored backup and not engaged again are released.',
+        };
       if (!KILL_SWITCH_ID.test(objectId)) problem('not_found', 'no such kill switch');
-      return { change: {}, summary: `release kill switch ${objectId} (decoy)` };
+      // The fleet mock holds the switch, which this mock cannot read: the choice to keep decoys
+      // paused is carried, what comes back is not listed.
+      const keep = change?.['keep_paused'];
+      return {
+        change: keep ? { keep_paused: keep } : {},
+        summary: `release kill switch ${objectId} (decoy)`,
+      };
     }
     const c = change ?? {};
     if (!String(kind).startsWith('decoy.')) {

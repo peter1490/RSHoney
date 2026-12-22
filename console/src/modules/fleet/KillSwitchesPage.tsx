@@ -1,17 +1,28 @@
-import { useState } from 'react';
-import { useLocation, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate } from 'react-router';
 import type { KillSwitch, KillSwitchState } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
-import { Badge, Button, Field, Page, PageHeader, Select } from '@/components';
+import {
+  Badge,
+  Button,
+  Card,
+  ErrorState,
+  Field,
+  Page,
+  PageHeader,
+  Select,
+  Skeleton,
+} from '@/components';
 import { isOneOf } from '@/domain/vocab';
 import type { ColumnDef, SortState } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
-import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
-import { useKillSwitches } from './data';
+import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
+import { useEngagedKillSwitches, useKillSwitches } from './data';
 import { EngageKillSwitchDialog } from './EngageKillSwitchDialog';
 import { FleetListView, useFleetListState } from './FleetList';
-import { FleetNav } from './ui';
+import { problems, standing } from './killStanding';
+import { StaleWarning, Verdict } from './StandingViews';
+import { FleetNav, styles } from './ui';
 import { KILL_SWITCH_SCOPES, SCOPE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
 
@@ -23,6 +34,65 @@ export function KillSwitchStateBadge({ state }: { state: KillSwitchState }) {
     <Badge tone={state === 'engaged' ? 'danger' : 'neutral'}>
       {state === 'engaged' ? 'Engaged' : 'Released'}
     </Badge>
+  );
+}
+
+/** What the server said it could not do (its notes are not failures). */
+const failures = (k: KillSwitch) =>
+  problems(k)
+    .filter((p) => p.tone !== 'info')
+    .map((p) => p.title);
+
+const title = (k: KillSwitch) => `${SCOPE_LABEL[k.scope]}${k.target ? `: ${k.target}` : ''}`;
+
+/**
+ * Every engaged switch and whether the nodes apply it, read again while the page is open. An
+ * empty list is only said when the API answered it.
+ */
+function InForce() {
+  const location = useLocation();
+  const q = useEngagedKillSwitches();
+  const items = [...(q.data?.items ?? [])].sort((a, b) => b.engaged_at.localeCompare(a.engaged_at));
+  return (
+    <Card title="In force now" subtitle="Engaged switches and what the nodes report">
+      {q.isPending ? (
+        <Skeleton height={80} />
+      ) : !q.data ? (
+        <ErrorState
+          title="Which switches are engaged is not known"
+          error={q.error}
+          onRetry={() => void q.refetch()}
+          compact
+        />
+      ) : (
+        <div className={styles.stack}>
+          {q.isError && <StaleWarning at={q.dataUpdatedAt} reason={q.error.message} />}
+          {items.length === 0 ? (
+            <p className={styles.muted}>No kill switch is engaged.</p>
+          ) : (
+            <ul className={styles.standingList} aria-label="Engaged switches">
+              {items.map((k) => (
+                <li key={k.id}>
+                  <h3>
+                    <Link to={withGlobalParams(paths.killSwitch(k.id), location.search)}>
+                      {title(k)}
+                    </Link>
+                  </h3>
+                  <Verdict
+                    k={k}
+                    label={`Node standing of ${title(k)}`}
+                    asOf={q.isError ? q.dataUpdatedAt : null}
+                  />
+                  {failures(k).length > 0 && (
+                    <p className={styles.danger}>{failures(k).join('. ')}.</p>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+      )}
+    </Card>
   );
 }
 
@@ -49,6 +119,25 @@ const COLUMNS: ColumnDef<KillSwitch>[] = [
     value: (k) => k.state,
     cell: (k) => <KillSwitchStateBadge state={k.state} />,
     width: 110,
+  },
+  {
+    id: 'nodes',
+    header: 'On the nodes',
+    value: (k) => standing(k).short,
+    cell: (k) => {
+      const s = standing(k);
+      return <Badge tone={s.tone}>{s.short}</Badge>;
+    },
+    width: 170,
+    sortable: false,
+  },
+  {
+    id: 'problems',
+    header: 'Problems',
+    value: (k) => failures(k).join('; '),
+    cell: (k) => failures(k).join('; ') || '—',
+    width: 220,
+    sortable: false,
   },
   { id: 'reason', header: 'Reason', value: (k) => k.reason, width: 320, sortable: false },
   {
@@ -91,7 +180,12 @@ export function KillSwitchesPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const access = useOperationAccess('engageKillSwitch');
-  const [engaging, setEngaging] = useState(false);
+  // `?engage=<scope>&target=<id>` opens the dialog: other pages link to it, and it survives a
+  // reload made under stress.
+  const [engageParam] = useSearchParamState('engage', '');
+  const [targetParam] = useSearchParamState('target', '');
+  const setParams = useSetSearchParams();
+  const proposed = isOneOf(KILL_SWITCH_SCOPES, engageParam) ? engageParam : null;
   const [stateParam, setState] = useSearchParamState('state', '');
   const [scopeParam, setScope] = useSearchParamState('scope', '');
   const state = isOneOf(STATES, stateParam) ? stateParam : '';
@@ -112,13 +206,14 @@ export function KillSwitchesPage() {
             variant="danger"
             disabled={!access.allowed}
             title={access.allowed ? undefined : access.reason}
-            onClick={() => setEngaging(true)}
+            onClick={() => setParams({ engage: 'decoy', target: null })}
           >
             Engage a kill switch
           </Button>
         }
       />
       <FleetNav />
+      <InForce />
       <FleetListView
         label="Kill switches"
         state={list}
@@ -159,7 +254,12 @@ export function KillSwitchesPage() {
         exportName="kill-switches"
         noun="kill switches"
       />
-      {engaging && <EngageKillSwitchDialog onClose={() => setEngaging(false)} />}
+      {proposed && access.allowed && (
+        <EngageKillSwitchDialog
+          initial={{ scope: proposed, ...(targetParam ? { target: targetParam } : {}) }}
+          onClose={() => setParams({ engage: null, target: null })}
+        />
+      )}
     </Page>
   );
 }

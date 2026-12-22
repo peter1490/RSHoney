@@ -20,6 +20,7 @@ import type { CallArgs } from '@/api/contract';
 import type { FieldCatalog } from '@/api/schemas';
 import type { FieldDescriptor } from '@/lib/query';
 import { quoteValue } from '@/lib/query';
+import { refreshInterval } from './killStanding';
 
 /** Rows per page of the fleet lists (the API accepts up to 500). */
 export const FLEET_PAGE_SIZE = 100;
@@ -147,19 +148,36 @@ export function useKillSwitches(search: ListSearch) {
   return useApiInfiniteList('listKillSwitches', listArgs(search), { limit: FLEET_PAGE_SIZE });
 }
 
-/** Engaged switches (a decoy page shows the ones covering it). */
+/**
+ * Engaged switches (a decoy page shows the ones covering it). Read again while a page shows
+ * them: often until every switch is confirmed on the nodes.
+ */
 export function useEngagedKillSwitches() {
-  return useApiQuery('listKillSwitches', {
-    query: { q: 'state:engaged', limit: LOOKUP_LIMIT },
-  });
+  return useApiQuery(
+    'listKillSwitches',
+    { query: { q: 'state:engaged', limit: LOOKUP_LIMIT } },
+    {
+      staleTime: 0,
+      refetchInterval: (query) =>
+        Math.min(30_000, ...(query.state.data?.body.items ?? []).map(refreshInterval)),
+    },
+  );
 }
 
 export function useKillSwitch(id: string) {
-  return useApiQuery('getKillSwitch', id ? { path: { id } } : null);
+  return useApiQuery('getKillSwitch', id ? { path: { id } } : null, {
+    staleTime: 0,
+    refetchInterval: (query) => refreshInterval(query.state.data?.body),
+  });
 }
 
 export function useEngageKillSwitch() {
   return useApiMutation('engageKillSwitch');
+}
+
+/** Leaves decoys paused when a switch is released. Only keeps more stopped: one person. */
+export function useKeepPaused() {
+  return useApiMutation('keepPausedOnRelease');
 }
 
 // --- Sensors, farm nodes, twin pools, credentials ------------------------------------------

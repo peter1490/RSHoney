@@ -34,7 +34,9 @@ import {
   useReplaceSensor,
   useSensor,
   useSensors,
+  useEngagedKillSwitches,
 } from './data';
+import { covers } from './killStanding';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueSensorCredential } from './NodeCredentials';
 import {
@@ -47,7 +49,7 @@ import {
   parseList,
   styles,
 } from './ui';
-import { NODE_STATES, NODE_STATE_LABEL } from './vocab';
+import { NODE_STATES, NODE_STATE_LABEL, SCOPE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
 
 const DEFAULT_SORT: SortState = { id: 'name', desc: false };
@@ -298,6 +300,8 @@ export function SensorPage() {
   const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const sensor = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? sensor?.meta.etag ?? '';
+  const engageAccess = useOperationAccess('engageKillSwitch');
+  const switches = useEngagedKillSwitches();
   const decoys = useDecoyLookup(sensor ? `sensor_group:${quoteValue(sensor.spec.group)}` : '');
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
@@ -323,6 +327,10 @@ export function SensorPage() {
   const exposed = (decoys.data?.items ?? []).filter((d) =>
     d.spec.addresses.some((a) => s.addresses.includes(a)),
   );
+  const lookups = { decoys: new Map(), sensors: new Map([[sensor.id, s]]) };
+  const covering = (switches.data?.items ?? []).filter(
+    (k) => k.state === 'engaged' && covers(k, 'sensor', sensor.id, lookups) === true,
+  );
   return (
     <Page>
       <PageHeader
@@ -336,6 +344,14 @@ export function SensorPage() {
         }
         actions={
           <div className={styles.row}>
+            <Button
+              variant="danger"
+              disabled={!engageAccess.allowed}
+              title={engageAccess.allowed ? undefined : engageAccess.reason}
+              onClick={() => navigate(link(paths.engageKillSwitch('sensor', sensor.id)))}
+            >
+              Kill switch
+            </Button>
             <Button
               disabled={!replaceAccess.allowed}
               title={replaceAccess.allowed ? undefined : replaceAccess.reason}
@@ -358,6 +374,22 @@ export function SensorPage() {
         }
       />
       <FleetNav />
+      {(covering.length > 0 || s.killed) && (
+        <div role="status" aria-label="Kill switches in force" className={styles.danger}>
+          <p style={{ margin: 0 }}>
+            <strong>Stopped by a kill switch.</strong> The sensor’s authorisation is withdrawn. What
+            the sensor itself has applied is on the switch.
+          </p>
+          <ul className={styles.list}>
+            {covering.map((k) => (
+              <li key={k.id}>
+                <Link to={link(paths.killSwitch(k.id))}>{SCOPE_LABEL[k.scope]}</Link> engaged by{' '}
+                {k.engaged_by} at {formatTimestamp(k.engaged_at)}: <span>{k.reason}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
       <div className={styles.grid2}>
         <Card title="Sensor">
           <KeyValues

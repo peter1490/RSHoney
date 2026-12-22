@@ -1,6 +1,6 @@
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { useMemo, useState } from 'react';
-import type { ExposureClass, KillSwitch, DecoyView } from '@/api/schemas';
+import type { ExposureClass, KillSwitch, DecoyView, Sensor } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { useTimeRange } from '@/app/time';
@@ -25,7 +25,9 @@ import {
   usePersona,
   useLastDegradedSession,
   useProfileVersion,
+  useSensorLookup,
 } from './data';
+import { covers } from './killStanding';
 import { DecoyActions } from './DecoyActions';
 import { BurnBadge, ChannelBadge, ExposureBadge, FleetNav, LifecycleBadge, styles } from './ui';
 import { EXPOSURE_CLASS_LABEL, SCOPE_LABEL, isInternetFacing } from './vocab';
@@ -42,13 +44,11 @@ const APPROVAL_SCOPE_LABEL: Record<string, string> = {
 export function coveringSwitches(
   switches: readonly KillSwitch[],
   decoy: DecoyView,
+  sensors: ReadonlyMap<string, Sensor>,
 ): readonly KillSwitch[] {
+  const lookups = { decoys: new Map([[decoy.id, decoy.spec]]), sensors };
   return switches.filter(
-    (k) =>
-      k.state === 'engaged' &&
-      (k.scope === 'global' ||
-        (k.scope === 'decoy' && k.target === decoy.id) ||
-        (k.scope === 'sensor_group' && k.target === decoy.spec.sensor_group)),
+    (k) => k.state === 'engaged' && covers(k, 'decoy', decoy.id, lookups) === true,
   );
 }
 
@@ -65,6 +65,7 @@ export function DecoyPage() {
   const resource = useDecoy(id);
   const health = useFleetHealth();
   const switches = useEngagedKillSwitches();
+  const sensors = useSensorLookup();
   const approvals = useApprovalsFor(id, !!resource.data);
   const { now } = useTimeRange();
   const lastDegraded = useLastDegradedSession(id, now, !!resource.data);
@@ -73,8 +74,15 @@ export function DecoyPage() {
   const etag = resource.data?.etag ?? decoy?.meta.etag ?? '';
   const burn = useMemo(() => health.data?.decoys.find((d) => d.id === id), [health.data, id]);
   const covering = useMemo(
-    () => (decoy ? coveringSwitches(switches.data?.items ?? [], decoy) : []),
-    [decoy, switches.data],
+    () =>
+      decoy
+        ? coveringSwitches(
+            switches.data?.items ?? [],
+            decoy,
+            new Map((sensors.data?.items ?? []).map((s) => [s.id, s.spec])),
+          )
+        : [],
+    [decoy, switches.data, sensors.data],
   );
   const link = (to: string) => withGlobalParams(to, location.search);
 

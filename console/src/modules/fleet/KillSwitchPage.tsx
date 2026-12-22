@@ -1,24 +1,32 @@
 import { Link, useLocation, useParams } from 'react-router';
+import type { KillSwitch } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { Card, ErrorState, KeyValues, Page, PageHeader, Skeleton } from '@/components';
+import { useTimeRange } from '@/app/time';
+import { Banner, Card, ErrorState, KeyValues, Page, PageHeader, Skeleton } from '@/components';
+import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useApprovalsFor, useKillSwitch } from './data';
 import { AffectedLink } from './EngageKillSwitchDialog';
+import { hasAheadNodes } from './killStanding';
+import { NodeTable, StaleWarning, SwitchProblems, Verdict } from './StandingViews';
 import { KillSwitchStateBadge } from './KillSwitchesPage';
+import { ReleasePanel } from './ReleasePanel';
 import { FleetNav, styles } from './ui';
 import { SCOPE_EFFECT, SCOPE_LABEL } from './vocab';
-import { ApprovalRequest, ApprovalStatus } from '@/components/approval';
+
+/** Requests of `killswitch.release` that still wait for a decision or for their execution. */
+const isOpen = (status: string) => status === 'pending' || status === 'approved';
 
 /**
- * One kill switch: scope, target, reason, the objects it stopped and, while engaged, the
- * two-person release request (`killswitch.release`). A session switch is one-shot.
+ * One kill switch: first whether the nodes apply it, then what could not be done, every node,
+ * what it stopped and, while engaged, the two-person release. A session switch is one-shot.
  */
 export function KillSwitchPage() {
   const { id = '' } = useParams();
   const location = useLocation();
+  const { now } = useTimeRange();
   const k = useKillSwitch(id);
-  const approvals = useApprovalsFor(id, !!k.data);
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
     { label: 'Fleet', to: link(paths.fleet) },
@@ -39,16 +47,8 @@ export function KillSwitchPage() {
       </Page>
     );
   const s = k.data;
-  const pending = (approvals.data?.items ?? []).filter((a) => a.effective_status === 'pending');
+  const stale = k.isError;
   const title = `${SCOPE_LABEL[s.scope]}${s.target ? `: ${s.target}` : ''}`;
-  const target =
-    s.scope === 'decoy' && s.target ? (
-      <Link to={link(paths.decoy(s.target))}>{s.target}</Link>
-    ) : s.scope === 'sensor' && s.target ? (
-      <Link to={link(paths.sensor(s.target))}>{s.target}</Link>
-    ) : (
-      (s.target ?? '—')
-    );
 
   return (
     <Page>
@@ -58,39 +58,16 @@ export function KillSwitchPage() {
         meta={<KillSwitchStateBadge state={s.state} />}
       />
       <FleetNav />
+      {stale && <StaleWarning at={k.dataUpdatedAt} reason={k.error.message} />}
+      <Verdict k={s} asOf={stale ? k.dataUpdatedAt : null} />
+      <SwitchProblems k={s} />
+      {hasAheadNodes(s) && <Restored />}
+      <Card title="Nodes" subtitle="What each node reports, worst first">
+        <NodeTable k={s} now={now} />
+      </Card>
+      {s.state === 'engaged' && s.scope !== 'session' && <ReleasePanel k={s} />}
       <div className={styles.grid2}>
-        <Card title="Switch">
-          <KeyValues
-            label="Switch"
-            items={[
-              ['Scope', SCOPE_LABEL[s.scope]],
-              ['Effect', SCOPE_EFFECT[s.scope]],
-              ['Target', target],
-              ['Reason', <span key="r">{s.reason}</span>],
-              ['Engaged', `${formatTimestamp(s.engaged_at)} by ${s.engaged_by}`],
-              [
-                'Released',
-                s.released_at
-                  ? `${formatTimestamp(s.released_at)} by ${s.released_by ?? 'unknown'}`
-                  : 'No',
-              ],
-              [
-                'Release approval',
-                s.release_approval ? (
-                  <Link to={link(paths.approval(s.release_approval))}>{s.release_approval}</Link>
-                ) : (
-                  '—'
-                ),
-              ],
-              [
-                'Identifier',
-                <span key="i" className="mono">
-                  {s.id}
-                </span>,
-              ],
-            ]}
-          />
-        </Card>
+        <SwitchCard s={s} link={link} />
         <Card title="Objects stopped" subtitle={`${formatInt(s.affected.length)} when engaged`}>
           {s.affected.length === 0 ? (
             <p className={styles.muted}>Nothing was running in its scope.</p>
@@ -105,24 +82,95 @@ export function KillSwitchPage() {
           )}
         </Card>
       </div>
-      {s.state === 'engaged' && s.scope !== 'session' && (
-        <Card title="Release">
-          {pending.length > 0 ? (
-            <div className={styles.stack}>
-              {pending.map((a) => (
-                <ApprovalStatus key={a.id} approval={a} />
-              ))}
-            </div>
-          ) : (
-            <ApprovalRequest
-              invalidates={['approvals', 'fleet']}
-              kind="killswitch.release"
-              objectId={s.id}
-              what="Releasing this kill switch"
-            />
-          )}
-        </Card>
-      )}
     </Page>
+  );
+}
+
+/**
+ * The control plane was restored from a backup: nodes report a list newer than the published
+ * one, and a two-person request on the object `generation` publishes past what they have.
+ */
+function Restored() {
+  const approvals = useApprovalsFor('generation', true);
+  const open = (approvals.data?.items ?? []).filter((a) => isOpen(a.effective_status));
+  return (
+    <Card title="The control plane was restored" subtitle="Nodes hold a newer list than published">
+      <div className={styles.stack}>
+        <Banner tone="danger" label="Restore warning">
+          <span>
+            Publishing past what the nodes hold releases every kill switch engaged after the
+            restored backup that was not engaged again. Engage them again first.
+          </span>
+        </Banner>
+        {open.length > 0 ? (
+          open.map((a) => <ApprovalStatus key={a.id} approval={a} />)
+        ) : (
+          <ApprovalRequest
+            invalidates={['approvals', 'fleet']}
+            kind="killswitch.release"
+            objectId="generation"
+            what="Publishing past what the nodes hold"
+          />
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function SwitchCard({ s, link }: { s: KillSwitch; link: (to: string) => string }) {
+  const target =
+    s.scope === 'decoy' && s.target ? (
+      <Link to={link(paths.decoy(s.target))}>{s.target}</Link>
+    ) : s.scope === 'sensor' && s.target ? (
+      <Link to={link(paths.sensor(s.target))}>{s.target}</Link>
+    ) : (
+      (s.target ?? '—')
+    );
+  const keep = s.keep_paused;
+  return (
+    <Card title="Switch">
+      <KeyValues
+        label="Switch"
+        items={[
+          ['Scope', SCOPE_LABEL[s.scope]],
+          ['Effect', SCOPE_EFFECT[s.scope]],
+          ['Target', target],
+          ['Reason', <span key="r">{s.reason}</span>],
+          ['Engaged', `${formatTimestamp(s.engaged_at)} by ${s.engaged_by}`],
+          [
+            'Released',
+            s.released_at
+              ? `${formatTimestamp(s.released_at)} by ${s.released_by ?? 'unknown'}`
+              : 'No',
+          ],
+          [
+            'Release approval',
+            s.release_approval ? (
+              <Link to={link(paths.approval(s.release_approval))}>{s.release_approval}</Link>
+            ) : (
+              '—'
+            ),
+          ],
+          [
+            'Stays paused on release',
+            keep?.all
+              ? 'Every decoy it paused'
+              : keep?.decoys?.length
+                ? keep.decoys.join(', ')
+                : '—',
+          ],
+          [
+            'First kill list carrying it',
+            s.kill_list_generation == null ? 'None yet' : String(s.kill_list_generation),
+          ],
+          [
+            'Identifier',
+            <span key="i" className="mono">
+              {s.id}
+            </span>,
+          ],
+        ]}
+      />
+    </Card>
   );
 }
