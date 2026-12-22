@@ -231,7 +231,9 @@ and fixed texts only. It is read from the ports of the running application and f
 entry on a server without the adapter and compares the answer, and checks that the operations
 declaring `501` and the listed ones are the same. That test cannot find a new request variant of
 an operation that already declares `501`. `configured: true` means an adapter is there, not that
-its far side answers.
+its far side answers. One exception: `fidelity_lab` and `lab_replay` are configured only once a
+lab worker is registered, as the operations that queue a job ask; until then their listed
+operations are those that refuse, not the reads of what a lab recorded.
 
 No adapter is provided, on purpose, for:
 
@@ -317,6 +319,10 @@ because it deletes data; turn it on in one deployment only.
 - **With `apply = false`** nothing is deleted by age. Start-up does the removal above and stops
   any delete left under way. Settings cannot be changed (`not_configured`). Legal holds work:
   they are recorded and enforced.
+- **Recordings are not covered.** `getRetention` and `previewRetention` say so in `not_covered`
+  (`what: "captures"`, with the reason): no component registers session recordings yet, so
+  `captures_days` has no effect, a legal hold does not lock them and an erasure does not find
+  them. They are kept. Whatever registers them has to take this entry away.
 - **What a case keeps.** The events, credential rows and stored files its items refer to, and the
   sessions of every alert linked to it (from the case or from the alert page).
 - **An alert with more sessions than its list.** `sessions_total` and `sessions_cut` say so on

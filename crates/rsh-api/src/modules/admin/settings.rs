@@ -77,7 +77,8 @@ pub struct RetentionSettings {
     pub aggregates_days: Option<u32>,
     /// Per-source roll-ups, days.
     pub source_rollup_days: u32,
-    /// Packet captures of unflagged sessions, days.
+    /// Packet captures of unflagged sessions, days. **Without effect** while `not_covered` of
+    /// the retention view names `captures`.
     pub captures_days: u32,
     /// The legal period: evidence of a closed case is kept this long after the closure, days.
     /// A case records its date when it is closed.
@@ -327,6 +328,31 @@ pub struct RetentionView {
     /// The last expiry pass of the stores, when one ran.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_pass: Option<RetentionPassView>,
+    /// What the periods, legal holds and erasure do not reach. Absent when they reach all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_covered: Vec<NotCovered>,
+}
+
+/// Data that retention does not act on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NotCovered {
+    /// The data: `captures` (session recordings).
+    pub what: String,
+    /// Why, and what that means.
+    pub reason: String,
+}
+
+/// What no period, hold or erasure reaches in this build. Recordings stay here until a
+/// component registers them (writes their `objects` rows).
+fn not_covered() -> Vec<NotCovered> {
+    vec![NotCovered {
+        what: "captures".to_owned(),
+        reason: "no component registers session recordings yet: `captures_days` deletes none, \
+                 a legal hold does not lock them and an erasure does not find them; they are \
+                 kept"
+            .to_owned(),
+    }]
 }
 
 /// What expiry deletes, or would delete.
@@ -370,6 +396,9 @@ pub struct RetentionPreview {
     pub settings: RetentionSettings,
     /// What a pass under them would delete now.
     pub would_delete: RetentionCounts,
+    /// What the periods do not reach: none of it is in `would_delete`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_covered: Vec<NotCovered>,
 }
 
 /// Periods to count instead of those in force.
@@ -639,6 +668,7 @@ async fn retention_view(ctx: &Ctx, v: Option<Versioned<RetentionRecord>>) -> Ret
         revision,
         etag: etag(RETENTION_KIND, CURRENT, revision),
         last_pass,
+        not_covered: not_covered(),
     }
 }
 
@@ -713,6 +743,7 @@ pub(super) async fn preview_retention(
     Ok(axum::Json(RetentionPreview {
         settings,
         would_delete,
+        not_covered: not_covered(),
     })
     .into_response())
 }

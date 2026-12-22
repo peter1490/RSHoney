@@ -882,7 +882,8 @@ async fn the_list_says_what_the_refusals_say() {
     let names: Vec<&str> = CAPABILITIES.iter().map(|c| c.name).collect();
     assert_eq!(ids, names);
     for (entry, capability) in without.iter().zip(CAPABILITIES) {
-        assert_eq!(entry["configured"], brought_by_the_stores(entry), "{entry}");
+        // The labs have their adapter on the stores, and no worker to take their jobs.
+        assert_eq!(entry["configured"], false, "{entry}");
         assert_eq!(entry["detail"], capability.detail, "{entry}");
         // Compared as a set: a test build keeps members in the order they were written.
         let members: BTreeSet<&str> = entry
@@ -897,9 +898,25 @@ async fn the_list_says_what_the_refusals_say() {
             "names and fixed texts only"
         );
     }
-    // With an adapter behind each, the same list says configured.
+    // Without a worker the labs list what refuses, not what reads their records.
+    let asked: Vec<&str> = without
+        .iter()
+        .filter(|c| c["id"] == "fidelity_lab")
+        .flat_map(|c| c["operations"].as_array().unwrap())
+        .map(|o| o["operation_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(asked, ["replayMiss", "createProfileLabJob"]);
+    for entry in without.iter().filter(|c| brought_by_the_stores(c)) {
+        refused_as_listed(&bare, entry, &shared, &records, Some(&local)).await;
+    }
+    let nothing = list(&storeless, "viewer").await;
+    let adm = bare.token("adm", &["admin"]);
+    let worker = json!({"name": "lab-1"});
+    let r = bare.post("/api/v1/lab/workers", &adm, worker).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    // With an adapter behind each, and a lab worker, the same list says configured.
     let with = list(&full, "auditor").await;
-    for (entry, other) in with.iter().zip(&without) {
+    for (entry, other) in with.iter().zip(&nothing) {
         assert_eq!(entry["configured"], true, "{entry}");
         assert_eq!(entry["operations"], other["operations"], "{entry}");
     }
@@ -915,7 +932,6 @@ async fn the_list_says_what_the_refusals_say() {
             refused_as_listed(&bare, entry, &shared, &records, Some(&local)).await;
         }
     }
-    let nothing = list(&storeless, "viewer").await;
     let at_all: Vec<_> = nothing
         .iter()
         .filter(|c| c["configured"] != false)
@@ -949,7 +965,8 @@ async fn the_list_says_what_the_refusals_say() {
     }
 }
 
-/// The capabilities every server on the stores has: the lab keeps its records there.
+/// The capabilities every server on the stores has the adapter of: the lab keeps its records
+/// there. They are configured once a lab worker is registered.
 fn brought_by_the_stores(entry: &Value) -> bool {
     ["lab_replay", "fidelity_lab"].contains(&entry["id"].as_str().unwrap())
 }
