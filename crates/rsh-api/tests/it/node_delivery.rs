@@ -30,9 +30,11 @@ use tokio::net::{TcpListener, TcpStream};
 
 use rsh_api::app::ApiBuilder;
 use rsh_api::backend::StoreBackend;
+use rsh_api::config::ApiConfig;
 use rsh_api::list::{ListQuery, PageOut};
 use rsh_api::modules::fleet::delivery::BundleObjects;
-use rsh_api::modules::fleet::model::{LocalSigner, SignError, Signer};
+use rsh_api::modules::fleet::model::{LocalSigner, PendingPublication, SignError, Signer};
+use rsh_api::modules::fleet::state::DESIRED_KEY;
 use rsh_api::modules::shared::Stored;
 use rsh_api::modules::world::model::GeneratedWorld;
 use rsh_api::modules::world::ports::WorldPolicy;
@@ -73,12 +75,15 @@ struct Fx {
     sensor: String,
     /// Makes every signature fail while set.
     signing_down: Arc<AtomicBool>,
+    /// Makes every signature wait while set.
+    signing_held: Arc<AtomicBool>,
 }
 
-/// The signer, which can be made to fail.
+/// The signer, which can be made to fail or to take its time.
 struct FlakySigner {
     inner: Arc<LocalSigner>,
     down: Arc<AtomicBool>,
+    held: Arc<AtomicBool>,
 }
 
 impl Signer for FlakySigner {
@@ -93,7 +98,12 @@ impl Signer for FlakySigner {
         if self.down.load(Ordering::SeqCst) {
             return Box::pin(async { Err(SignError("signer down".into())) });
         }
-        self.inner.sign(kind, payload)
+        Box::pin(async move {
+            while self.held.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            self.inner.sign(kind, payload).await
+        })
     }
 }
 
@@ -184,9 +194,11 @@ async fn setup_in(
         hex::encode(signer.verifying_key().to_bytes()),
     );
     let signing_down = Arc::new(AtomicBool::new(false));
+    let signing_held = Arc::new(AtomicBool::new(false));
     let signer: Arc<dyn Signer> = Arc::new(FlakySigner {
         inner: signer,
         down: signing_down.clone(),
+        held: signing_held.clone(),
     });
     let h = if worlds {
         let env: Arc<dyn Env> = Arc::new(TestEnv::new(common::START, 5));
@@ -251,6 +263,7 @@ async fn setup_in(
         node,
         sensor: sensor_token,
         signing_down,
+        signing_held,
     }
 }
 
@@ -431,6 +444,14 @@ async fn a_node_gets_nothing_of_another_node_s_decoys() {
     for sha in [persona, release, file] {
         assert_eq!(object(&fx, &fx.node, &sha).await.status, StatusCode::OK);
     }
+    // It is told which node the documents are for, and of no other farm node.
+    let told = state_of(&fx, &fx.node).await;
+    assert_eq!(told["audience"], "farm-1", "{told}");
+    assert_eq!(
+        told["farm_nodes"].as_array().map(Vec::len),
+        Some(1),
+        "{told}"
+    );
 
     // A node that was there for the publication, and one registered after it.
     let later = register_farm_node(&fx, "farm-3").await;
@@ -713,6 +734,15 @@ async fn node_routes(fx: &Fx, token: &str, object_sha: &Sha256Digest) -> Vec<Sta
     out
 }
 
+/// Engages a global kill switch and returns it.
+async fn engage_global(fx: &Fx) -> Value {
+    let ann = fx.h.token("ann", &["analyst"]);
+    let body = json!({"scope": "global", "reason": "INC-1 containment"});
+    created(&fx.h, "/api/v1/kill-switches", &ann, body)
+        .await
+        .json
+}
+
 async fn farm_node_token(fx: &Fx) -> String {
     let r = created(
         &fx.h,
@@ -731,8 +761,55 @@ async fn set_farm_node(fx: &Fx, method: Method, body: Option<Value>) -> Resp {
         .await
 }
 
+/// The payload of the signed document `path` serves `token`.
+async fn pulled(fx: &Fx, token: &str, path: &str) -> Value {
+    let r = fx.h.get(path, token).await;
+    assert_eq!(r.status, StatusCode::OK, "{path}: {}", r.text());
+    let doc: SignedDocument = serde_json::from_value(r.json.clone()).expect("signed document");
+    serde_json::from_str(&doc.payload).expect("payload")
+}
+
+async fn state_of(fx: &Fx, token: &str) -> Value {
+    pulled(fx, token, "/api/v1/nodes/desired-state").await
+}
+
+/// What a node sends once it applied `generation` and runs nothing.
+async fn says_it_stopped(fx: &Fx, token: &str, generation: u64) {
+    let report = json!({"desired_generation": generation, "releases": [], "problems": [],
+                        "failed": []});
+    let r = fx.h.post("/api/v1/nodes/report", token, report).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+}
+
+/// A kill-list poll that says the list is applied.
+async fn says_its_list_is_applied(fx: &Fx, token: &str) -> StatusCode {
+    fx.h.call_with(
+        Method::GET,
+        "/api/v1/nodes/kill-switches",
+        Some(token),
+        None,
+        &[("rsh-kill-generation", "1"), ("rsh-kill-status", "applied")],
+    )
+    .await
+    .status
+}
+
+/// Every row of fleet health for farm node `farm-1`.
+async fn farm_rows(fx: &Fx) -> Vec<Value> {
+    let r = fx.h.get("/api/v1/fleet/health", &fx.dee).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    fx.h.contract().check("getFleetHealth", &r);
+    r.json["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter(|n| n["id"] == "farm-1")
+        .cloned()
+        .collect()
+}
+
 #[tokio::test]
-async fn a_removed_farm_node_s_token_opens_nothing() {
+async fn a_removed_farm_node_is_told_to_stop_and_only_then_loses_its_token() {
     let fx = setup().await;
     upload(&fx, &fx.files).await;
     deploy(&fx).await;
@@ -745,41 +822,221 @@ async fn a_removed_farm_node_s_token_opens_nothing() {
         StatusCode::NO_CONTENT,
     ];
     assert_eq!(node_routes(&fx, &fx.node, &persona).await, served);
+    let before = desired_generation(&fx).await;
 
-    // Retired: the credential is revoked, and stays revoked when the node comes back.
-    let retired = json!({"name": "farm-1", "max_sessions": 8, "state": "retired"});
-    let r = set_farm_node(&fx, Method::PUT, Some(retired)).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(
-        node_routes(&fx, &fx.node, &persona).await,
-        vec![StatusCode::UNAUTHORIZED; 5]
-    );
-    let active = json!({"name": "farm-1", "max_sessions": 8, "state": "active"});
-    let r = set_farm_node(&fx, Method::PUT, Some(active.clone())).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(
-        node_routes(&fx, &fx.node, &persona).await,
-        vec![StatusCode::UNAUTHORIZED; 5]
-    );
-
-    // Deleted: the same, also when a node of the name is registered again.
-    let token = farm_node_token(&fx).await;
-    assert_eq!(node_routes(&fx, &token, &persona).await, served);
     let r = set_farm_node(&fx, Method::DELETE, None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    // Told at once: itself, down, and nothing to serve; the kill list still; no object.
+    let told = state_of(&fx, &fx.node).await;
+    let generation = told["generation"].as_u64().expect("generation");
+    assert!(generation > before, "{told}");
+    assert_eq!(told["audience"], "farm-1", "{told}");
+    assert!(
+        told["decoys"].as_array().is_none_or(Vec::is_empty),
+        "{told}"
+    );
+    assert_eq!(told["farm_nodes"][0]["state"], "down", "{told}");
     assert_eq!(
-        node_routes(&fx, &token, &persona).await,
+        told["farm_nodes"].as_array().map(Vec::len),
+        Some(1),
+        "{told}"
+    );
+    let catalogue = pulled(&fx, &fx.node, "/api/v1/nodes/catalogue").await;
+    assert_eq!(catalogue["audience"], "farm-1", "{catalogue}");
+    assert_eq!(catalogue["releases"], json!([]), "{catalogue}");
+    assert_eq!(catalogue["personas"], json!([]), "{catalogue}");
+    let after_delete = node_routes(&fx, &fx.node, &persona).await;
+    let mut expected = served.clone();
+    expected[3] = StatusCode::NOT_FOUND;
+    assert_eq!(after_delete, expected);
+    // Sensors see it down.
+    let seen = state_of(&fx, &fx.sensor).await;
+    assert_eq!(seen["farm_nodes"][0]["name"], "farm-1", "{seen}");
+    assert_eq!(seen["farm_nodes"][0]["state"], "down", "{seen}");
+    // Its token cannot be rotated into one nothing binds.
+    let credentials = fx.h.get("/api/v1/node-credentials", &fx.dee).await;
+    let own = credentials.json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|c| c["node"]["kind"] == "farm_node")
+        .expect("farm credential")
+        .clone();
+    let rotate = format!(
+        "/api/v1/node-credentials/{}/rotate",
+        own["id"].as_str().expect("id")
+    );
+    let r =
+        fx.h.call_with(
+            Method::POST,
+            &rotate,
+            Some(&fx.dee),
+            Some(json!({})),
+            &[("if-match", own["etag"].as_str().expect("etag"))],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CONFLICT, "{}", r.text());
+
+    // Shown as leaving, however long it says nothing.
+    fx.h.env.advance(Duration::from_secs(3600));
+    let rows = farm_rows(&fx).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["leaving"], true, "{rows:?}");
+    assert_eq!(rows[0]["status"], "stale", "{rows:?}");
+    let switch = engage_global(&fx).await;
+    let listed: Vec<&Value> = switch["nodes"]
+        .as_array()
+        .expect("nodes")
+        .iter()
+        .filter(|n| n["node"] == "farm_node:farm-1")
+        .collect();
+    assert_eq!(listed.len(), 1, "{switch}");
+    assert_eq!(listed[0]["leaving"], true, "{switch}");
+
+    // The name is used again: the new node is not stopped by the old record, and shows
+    // nothing of the old one's reports.
+    created(&fx.h, "/api/v1/farm-nodes", &fx.dee, farm_1(json!({}))).await;
+    let new = farm_node_token(&fx).await;
+    let given = state_of(&fx, &new).await;
+    assert_ne!(given["farm_nodes"][0]["state"], "retired", "{given}");
+    let publish =
+        fx.h.post("/api/v1/desired-state/publish", &fx.dee, json!({}))
+            .await;
+    assert_eq!(publish.status, StatusCode::CREATED, "{}", publish.text());
+    let given = state_of(&fx, &new).await;
+    // (The global switch keeps every node down; the old record would have no decoy either.)
+    assert!(
+        !given["decoys"].as_array().expect("decoys").is_empty(),
+        "{given}"
+    );
+    let old = state_of(&fx, &fx.node).await;
+    assert!(old["decoys"].as_array().is_none_or(Vec::is_empty), "{old}");
+    let rows = farm_rows(&fx).await;
+    let fresh = rows
+        .iter()
+        .find(|r| r.get("leaving").is_none())
+        .expect("the new node");
+    assert_eq!(fresh.get("content"), None, "{fresh}");
+
+    // Half of what is awaited revokes nothing.
+    let generation = old["generation"].as_u64().expect("generation");
+    says_it_stopped(&fx, &fx.node, generation).await;
+    assert_eq!(state_of(&fx, &fx.node).await["audience"], "farm-1");
+    // With its kill list applied too, the old token is revoked; the new one is untouched.
+    assert_eq!(
+        says_its_list_is_applied(&fx, &fx.node).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        node_routes(&fx, &fx.node, &persona).await,
         vec![StatusCode::UNAUTHORIZED; 5]
     );
-    created(&fx.h, "/api/v1/farm-nodes", &fx.dee, active).await;
-    assert_eq!(
-        node_routes(&fx, &token, &persona).await,
-        vec![StatusCode::UNAUTHORIZED; 5]
+    let rows = farm_rows(&fx).await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].get("leaving"), None, "{rows:?}");
+    assert!(
+        !state_of(&fx, &new).await["decoys"]
+            .as_array()
+            .expect("decoys")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_retired_farm_node_is_told_to_stop_and_can_be_brought_back() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    deploy(&fx).await;
+    let persona = catalogue(&fx).await.personas[0].sha256;
+    assert!(
+        !state_of(&fx, &fx.node).await["decoys"]
+            .as_array()
+            .expect("decoys")
+            .is_empty()
     );
 
-    // A live credential whose node record is gone (lost, or removed by another path) is
-    // refused too.
-    let token = farm_node_token(&fx).await;
+    // Any change of state is published at once.
+    let draining = json!({"name": "farm-1", "max_sessions": 8, "state": "draining"});
+    let r = set_farm_node(&fx, Method::PUT, Some(draining)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(
+        state_of(&fx, &fx.node).await["farm_nodes"][0]["state"],
+        "draining"
+    );
+
+    let retired = json!({"name": "farm-1", "max_sessions": 8, "state": "retired"});
+    let r = set_farm_node(&fx, Method::PUT, Some(retired.clone())).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let told = state_of(&fx, &fx.node).await;
+    assert_eq!(told["farm_nodes"][0]["state"], "down", "{told}");
+    assert!(
+        told["decoys"].as_array().is_none_or(Vec::is_empty),
+        "{told}"
+    );
+    assert_eq!(farm_rows(&fx).await[0]["leaving"], true);
+
+    // Undone before it stopped: it is a node of the fleet again, with the same token.
+    let active = json!({"name": "farm-1", "max_sessions": 8, "state": "active"});
+    let r = set_farm_node(&fx, Method::PUT, Some(active)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let back = state_of(&fx, &fx.node).await;
+    assert!(
+        !back["decoys"].as_array().expect("decoys").is_empty(),
+        "{back}"
+    );
+    assert_eq!(farm_rows(&fx).await[0].get("leaving"), None);
+
+    // A dead or captured machine is not waited for.
+    let r = set_farm_node(&fx, Method::PUT, Some(retired)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let credentials = fx.h.get("/api/v1/node-credentials", &fx.dee).await;
+    let own = credentials.json["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .find(|c| c["node"]["kind"] == "farm_node")
+        .expect("farm credential")
+        .clone();
+    let path = format!(
+        "/api/v1/node-credentials/{}",
+        own["id"].as_str().expect("id")
+    );
+    let r =
+        fx.h.call_with(
+            Method::DELETE,
+            &path,
+            Some(&fx.dee),
+            None,
+            &[("if-match", own["etag"].as_str().expect("etag"))],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert!(farm_rows(&fx).await.is_empty());
+
+    // A token issued to a retired node opens the kill list and nothing else.
+    let issued = farm_node_token(&fx).await;
+    let mut expected = vec![StatusCode::FORBIDDEN; 5];
+    expected[1] = StatusCode::OK;
+    assert_eq!(node_routes(&fx, &issued, &persona).await, expected);
+}
+
+#[tokio::test]
+async fn nothing_but_a_signed_document_stops_a_farm_node() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    deploy(&fx).await;
+    let persona = catalogue(&fx).await.personas[0].sha256;
+    // A credential that was never used holds nothing: a removal revokes it at once.
+    let unused = farm_node_token(&fx).await;
+    assert!(
+        !state_of(&fx, &fx.node).await["decoys"]
+            .as_array()
+            .expect("decoys")
+            .is_empty()
+    );
+
+    // The node's record is lost (or the API restored without it): nothing says stop. It is
+    // refused, which changes nothing on it, and the kill list still reaches it.
     let repo =
         fx.h.app
             .port::<dyn Repository<Stored<FarmNode>>>()
@@ -788,9 +1045,16 @@ async fn a_removed_farm_node_s_token_opens_nothing() {
     repo.delete("farm-1", record.revision)
         .await
         .expect("delete");
+    let mut expected = vec![StatusCode::FORBIDDEN; 5];
+    expected[1] = StatusCode::OK;
+    assert_eq!(node_routes(&fx, &fx.node, &persona).await, expected);
+
+    created(&fx.h, "/api/v1/farm-nodes", &fx.dee, farm_1(json!({}))).await;
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
     assert_eq!(
-        node_routes(&fx, &token, &persona).await,
-        vec![StatusCode::FORBIDDEN; 5]
+        node_routes(&fx, &unused, &persona).await,
+        vec![StatusCode::UNAUTHORIZED; 5]
     );
 }
 
@@ -880,6 +1144,24 @@ async fn ask(addr: SocketAddr) -> String {
         .expect("an answer in time")
         .expect("read");
     String::from_utf8_lossy(&answer).into_owned()
+}
+
+/// Whether the decoy at `addr` still serves a page.
+async fn answers(addr: SocketAddr) -> bool {
+    let asked = async {
+        let mut s = TcpStream::connect(addr).await.ok()?;
+        s.write_all(b"GET / HTTP/1.1\r\nHost: web-01.corp.example\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut answer = Vec::new();
+        s.read_to_end(&mut answer).await.ok()?;
+        Some(answer.starts_with(b"HTTP/1.1 200 OK"))
+    };
+    tokio::time::timeout(Duration::from_secs(2), asked)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
 }
 
 /// Persona, registered release and decoy written through the API; a farm node that has no
@@ -989,6 +1271,99 @@ async fn a_farm_node_pulls_and_serves_what_the_console_wrote() {
     assert_eq!(report.changed, vec![decoy], "{report:?}");
     let addr = node.bound(&endpoint).expect("served");
     assert!(ask(addr).await.starts_with("HTTP/1.1 200 OK\r\n"));
+    node.shutdown().await;
+}
+
+/// A real node that is deleted still obeys a kill switch, drains, says so and only then loses
+/// its token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_farm_node_still_obeys_a_switch_and_leaves() {
+    let fx = setup().await;
+    // Unsigned here: the node is told to take it.
+    assert_eq!(upload(&fx, &fx.files).await.status, StatusCode::OK);
+    deploy(&fx).await;
+    let persona = catalogue(&fx).await.personas[0].sha256;
+    let other = register_farm_node(&fx, "farm-2").await;
+
+    let (port, ca_pem) = over_https(&fx.h).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("ca.pem"), ca_pem).expect("ca");
+    std::fs::write(dir.path().join("node-token"), &fx.node).expect("token");
+    let mut config = NodeConfig::minimal("farm-1");
+    config.node.state_dir = Some(dir.path().join("state"));
+    config.desired_state.url = Some(format!(
+        "https://127.0.0.1:{port}/api/v1/nodes/desired-state"
+    ));
+    config.desired_state.ca_file = Some(dir.path().join("ca.pem"));
+    config.desired_state.token_file = Some(dir.path().join("node-token"));
+    // The desired state is pulled only when the test says: the switch must travel alone.
+    config.desired_state.poll_interval_ms = 3_600_000;
+    let (id, key) = fx.signing.clone();
+    config.desired_state.trusted_keys.insert(id, key);
+    config.catalog.require_bundle_signature = false;
+    config.safety.kill_list = Some(rsh_farm::config::KillListSection {
+        poll_interval_ms: Some(100),
+        ..Default::default()
+    });
+    let decoy_ip: IpAddr = ADDRESS.parse().expect("address");
+    config
+        .frontend
+        .bind_map
+        .insert(decoy_ip, IpAddr::from([127, 0, 0, 1]));
+    config.frontend.ephemeral_ports = true;
+    config.limits.drain_deadline_ms = 2_000;
+    let env: Arc<dyn Env> = Arc::new(ScenarioEnv(SystemEnv::new()));
+    let mut options = NodeOptions::new(env);
+    options.ops = false;
+    let node = Node::start(config, options).await.expect("node start");
+    let endpoint = Endpoint::tcp(SocketAddr::new(decoy_ip, 8080));
+    let addr = node
+        .bound(&endpoint)
+        .unwrap_or_else(|| panic!("not served: {:?}", node.report()));
+    assert!(ask(addr).await.starts_with("HTTP/1.1 200 OK\r\n"));
+
+    let r = set_farm_node(&fx, Method::DELETE, None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    engage_global(&fx).await;
+    let closed = async {
+        while answers(addr).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), closed)
+        .await
+        .expect("the switch closes the port of a deleted node");
+
+    // It takes what it is told, drains, reports, and is revoked.
+    let report = node.poll_now().await.expect("poll").expect("applied");
+    assert!(report.node_stopped, "{report:?}");
+    let revoked = async {
+        loop {
+            let r = fx.h.get("/api/v1/node-credentials", &fx.dee).await;
+            let gone = r.json["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .any(|c| c["node"]["name"] == "farm-1" && c.get("revoked_at").is_some());
+            if gone {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), revoked)
+        .await
+        .expect("the credential of a node that stopped is revoked");
+    let r = fx.h.get("/api/v1/nodes/desired-state", &fx.node).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED, "{}", r.text());
+    // Refused, the node stays stopped; the others are served as before.
+    let _ = node.poll_now().await;
+    assert!(!answers(addr).await);
+    let routes = node_routes(&fx, &other, &persona).await;
+    assert!(
+        routes.iter().take(3).all(|s| *s == StatusCode::OK),
+        "{routes:?}"
+    );
     node.shutdown().await;
 }
 
@@ -1147,6 +1522,156 @@ async fn a_catalogue_that_cannot_be_built_does_not_keep_the_desired_state_back()
     assert!(desired_generation(&fx).await > before.generation);
     // The node keeps the catalogue it had.
     assert_eq!(catalogue(&fx).await.generation, before.generation);
+}
+
+/// The record of what waits to be published.
+async fn pending(fx: &Fx) -> Option<PendingPublication> {
+    fx.h.app
+        .port::<dyn Repository<PendingPublication>>()
+        .expect("pending publications")
+        .get(DESIRED_KEY)
+        .await
+        .expect("read")
+        .map(|v| v.value)
+}
+
+/// Waits until a publication past `generation` is stored; false if none comes.
+async fn published_past(fx: &Fx, generation: u64) -> bool {
+    for _ in 0..400 {
+        if desired_generation(fx).await > generation && pending(fx).await.is_some_and(|p| p.done) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn a_publication_that_is_cut_off_is_flagged_and_still_made() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    let decoy = deploy(&fx).await;
+    let before = desired_generation(&fx).await;
+    let path = format!("/api/v1/decoys/{decoy}");
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+
+    // The signer takes too long and whoever asked goes away.
+    fx.signing_held.store(true, Ordering::SeqCst);
+    let lifecycle = format!("{path}/lifecycle");
+    let precondition = [("if-match", tag.as_str())];
+    let pause = fx.h.call_with(
+        Method::POST,
+        &lifecycle,
+        Some(&fx.dee),
+        Some(json!({"state": "paused"})),
+        &precondition,
+    );
+    let cut = tokio::time::timeout(Duration::from_millis(300), pause).await;
+    assert!(cut.is_err(), "the request was not cut off");
+    // Flagged before the first signature: a server that stops here would still publish it.
+    let waiting = pending(&fx).await.expect("flagged");
+    assert!(!waiting.done, "{waiting:?}");
+    assert_eq!(desired_generation(&fx).await, before);
+
+    // The publication goes on without the request.
+    fx.signing_held.store(false, Ordering::SeqCst);
+    assert!(published_past(&fx, before).await, "never published");
+    let given = state_of(&fx, &fx.node).await;
+    assert_eq!(given["decoys"][0]["lifecycle"], "paused", "{given}");
+}
+
+/// A kill switch signs its list before anything else: cut off there, the desired state is
+/// published at a node's next pull.
+#[tokio::test]
+async fn a_kill_switch_cut_off_before_the_desired_state_is_published_later() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    deploy(&fx).await;
+    let before = desired_generation(&fx).await;
+    let ann = fx.h.token("ann", &["analyst"]);
+
+    fx.signing_held.store(true, Ordering::SeqCst);
+    let body = json!({"scope": "global", "reason": "INC-3"});
+    let engage = fx.h.post("/api/v1/kill-switches", &ann, body);
+    let cut = tokio::time::timeout(Duration::from_millis(300), engage).await;
+    assert!(cut.is_err(), "the request was not cut off");
+    fx.signing_held.store(false, Ordering::SeqCst);
+    assert!(pending(&fx).await.is_some_and(|p| !p.done));
+
+    fx.h.env.advance(Duration::from_secs(31));
+    node_pulls_desired(&fx).await;
+    assert!(desired_generation(&fx).await > before);
+    let given = state_of(&fx, &fx.node).await;
+    assert_eq!(given["farm_nodes"][0]["state"], "down", "{given}");
+}
+
+/// A catalogue that cannot be built is tried again less and less often, without a new
+/// generation or a record each time, and is built alone once it can be.
+#[tokio::test]
+async fn a_catalogue_that_keeps_failing_is_retried_alone_and_more_and_more_rarely() {
+    let records = Arc::new(MemoryRepository::<GeneratedWorld>::new(16));
+    let port = records.clone();
+    let fx = setup_on(true, move |b| {
+        b.with_port::<dyn Repository<GeneratedWorld>>(port)
+    })
+    .await;
+    let (decoy, _, _) = deploy_with_world(&fx).await;
+    let had = catalogue(&fx).await;
+    let persona = had.personas[0].sha256;
+    let published = || {
+        fx.h.audit
+            .records()
+            .iter()
+            .filter(|r| {
+                r.action == "fleet.desired_state.publish" || r.action == "fleet.catalogue.publish"
+            })
+            .count()
+    };
+
+    records.set_unavailable(true);
+    let path = format!("/api/v1/decoys/{decoy}");
+    let tag = fx.h.get(&path, &fx.dee).await.etag();
+    let r =
+        fx.h.call_with(
+            Method::POST,
+            &format!("{path}/lifecycle"),
+            Some(&fx.dee),
+            Some(json!({"state": "paused"})),
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let generation = desired_generation(&fx).await;
+    let records_then = published();
+    // Flagged, and what the kept catalogue names is still served.
+    let waiting = pending(&fx).await.expect("flagged");
+    assert!(!waiting.done && waiting.catalogues_only, "{waiting:?}");
+    assert_eq!(catalogue(&fx).await.generation, had.generation);
+    let r = object(&fx, &fx.node, &persona).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // Pulls every half minute: the attempts space out, and leave nothing behind.
+    for _ in 0..16 {
+        fx.h.env.advance(Duration::from_secs(31));
+        node_pulls_desired(&fx).await;
+    }
+    let attempts = pending(&fx).await.expect("flagged").attempts;
+    assert!(
+        (2..=5).contains(&attempts),
+        "{attempts} attempts in 8 minutes"
+    );
+    assert_eq!(desired_generation(&fx).await, generation);
+    assert_eq!(published(), records_then);
+
+    records.set_unavailable(false);
+    // Longer than the fifth wait, well within the life of the test's tokens.
+    fx.h.env.advance(Duration::from_secs(1000));
+    node_pulls_desired(&fx).await;
+    let built = catalogue(&fx).await;
+    assert_eq!(built.generation, generation);
+    assert_eq!(desired_generation(&fx).await, generation);
+    assert_eq!(published(), records_then + 1);
+    assert!(pending(&fx).await.is_some_and(|p| p.done));
 }
 
 async fn replace_password(fx: &Fx, password: &str) -> Resp {
@@ -1548,6 +2073,159 @@ async fn health_compares_a_node_report_with_what_the_node_was_published() {
 }
 
 #[tokio::test]
+async fn health_says_when_a_node_is_behind_or_does_not_report_what_it_was_given() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    let decoy = deploy(&fx).await;
+    let published = desired_generation(&fx).await;
+    let send = |report: Value| {
+        let fx = &fx;
+        async move {
+            let r = fx.h.post("/api/v1/nodes/report", &fx.node, report).await;
+            assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+            farm_health(fx).await
+        }
+    };
+    let reasons = |row: &Value| row["reasons"].to_string();
+    let report = |desired: u64, catalogue: u64| {
+        json!({"desired_generation": desired, "catalogue_generation": catalogue,
+               "releases": [], "problems": [], "failed": []})
+    };
+
+    // Right after a publication a node has not had the time.
+    let row = send(report(0, 0)).await;
+    assert_eq!(row["status"], "unknown", "{row}");
+    fx.h.env.advance(Duration::from_secs(121));
+    // Without any telemetry, what it reports says it lags.
+    let row = farm_health(&fx).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    let said = reasons(&row);
+    assert!(
+        said.contains(&format!("desired generation 0 of {published}")),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("catalogue generation 0 of {published}")),
+        "{said}"
+    );
+
+    // Up to date, and silent about the decoy it was given.
+    let row = send(report(published, published)).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert!(
+        reasons(&row).contains(&format!("does not report running decoy {decoy}")),
+        "{row}"
+    );
+    // A node that serves only what is labelled for it owes nothing for an unlabelled one.
+    let mut labelled = report(published, published);
+    labelled["labelled_only"] = json!(true);
+    let row = send(labelled).await;
+    assert_eq!(row["status"], "unknown", "{row}");
+    // Named as running, or as failed: nothing is missing.
+    let mut running = report(published, published);
+    running["releases"] = json!([{"profile": PROFILE, "bundle_sha256": manifest_sha(&fx.files),
+                                  "source": "delivered", "decoys": [decoy]}]);
+    let row = send(running).await;
+    assert_eq!(row["status"], "unknown", "{row}");
+    let mut failed = report(published, published);
+    failed["failed"] = json!([{"decoy": decoy, "code": "build_failed"}]);
+    let row = send(failed).await;
+    assert!(!reasons(&row).contains("does not report"), "{row}");
+}
+
+#[tokio::test]
+async fn health_names_a_withdrawn_release_and_a_decoy_pinned_to_no_node() {
+    let fx = setup().await;
+    upload(&fx, &fx.files).await;
+    let decoy = deploy_with(&fx, json!({"rsh.farm-node": "farm-9"})).await;
+    let r = fx.h.get("/api/v1/fleet/health", &fx.dee).await;
+    let row = &r.json["decoys"][0];
+    assert_eq!(row["id"], decoy, "{row}");
+    assert!(
+        row["reasons"].to_string().contains("served nowhere"),
+        "{row}"
+    );
+
+    let version = format!("/api/v1/profile-versions/{PROFILE}");
+    let found = fx.h.get(&version, &fx.dee).await;
+    let mut next = found.json["spec"].clone();
+    next["channel"] = json!("withdrawn");
+    let r =
+        fx.h.call_with(
+            Method::PUT,
+            &version,
+            Some(&fx.dee),
+            Some(next),
+            &[("if-match", &found.etag())],
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let report = json!({"releases": [{"profile": PROFILE,
+                                      "bundle_sha256": manifest_sha(&fx.files),
+                                      "source": "delivered", "decoys": [decoy]}],
+                        "problems": [], "failed": []});
+    let r = fx.h.post("/api/v1/nodes/report", &fx.node, report).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    let row = farm_health(&fx).await;
+    assert_eq!(row["status"], "lagging", "{row}");
+    assert!(
+        row["reasons"].to_string().contains("which was withdrawn"),
+        "{row}"
+    );
+}
+
+/// A node fetching a lot of content still hears its switches, and the other way round; only
+/// the two operations say they differ.
+#[tokio::test]
+async fn the_kill_list_has_a_rate_limit_of_its_own() {
+    let config = ApiConfig {
+        principal_burst: 4,
+        principal_rate: 0.001,
+        ..relaxed()
+    };
+    let h = Harness::build(config, |b| b).await;
+    let dee = h.token("dee", &["deception"]);
+    created(
+        &h,
+        "/api/v1/farm-nodes",
+        &dee,
+        json!({"name": "farm-1", "max_sessions": 8, "state": "active"}),
+    )
+    .await;
+    let r = created(&h, "/api/v1/farm-nodes/farm-1/credentials", &dee, json!({})).await;
+    let token = r.json["token"].as_str().expect("token").to_owned();
+    let pull = |path: &'static str| {
+        let (h, token) = (&h, &token);
+        async move { h.get(path, token).await.status }
+    };
+    let mut last = StatusCode::OK;
+    for _ in 0..6 {
+        last = pull("/api/v1/nodes/catalogue").await;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(pull("/api/v1/nodes/kill-switches").await, StatusCode::OK);
+    for _ in 0..6 {
+        last = pull("/api/v1/nodes/kill-switches").await;
+    }
+    assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+
+    let ops = h.app.state().operations();
+    let own: Vec<&str> = ops
+        .iter()
+        .filter(|o| o.own_rate_limit)
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(own, ["pullKillSwitches"]);
+    // Who may answer a success without an audit record: a node repeating itself, no one else.
+    let quiet: Vec<&str> = ops
+        .iter()
+        .filter(|o| o.may_record_nothing)
+        .map(|o| o.id)
+        .collect();
+    assert_eq!(quiet, ["reportNodeContent"]);
+}
+
+#[tokio::test]
 async fn a_node_report_is_audited_only_when_it_changes() {
     let fx = setup().await;
     let report = |generation: u64| json!({"desired_generation": generation, "releases": [], "problems": [], "failed": []});
@@ -1578,4 +2256,27 @@ async fn a_node_report_is_audited_only_when_it_changes() {
     assert_eq!(audited(), 1);
     post(2).await;
     assert_eq!(audited(), 2);
+
+    // A node that changes its story all the time makes one record a minute, which counts the
+    // changes between.
+    for generation in 3..=6 {
+        post(generation).await;
+    }
+    assert_eq!(audited(), 2);
+    fx.h.env.advance(Duration::from_secs(61));
+    let decoy = "dcy_01h455vb4pex5vsknk084sn02q";
+    let failing = json!({"desired_generation": 7, "releases": [], "problems": [],
+                         "failed": [{"decoy": decoy, "code": "build_failed"}]});
+    let r = fx.h.post("/api/v1/nodes/report", &fx.node, failing).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    assert_eq!(audited(), 3);
+    let last =
+        fx.h.audit
+            .records()
+            .into_iter()
+            .rfind(|r| r.action == "nodes.content.report")
+            .expect("record");
+    let detail = serde_json::to_value(&last.detail).expect("detail");
+    assert_eq!(detail["unrecorded_changes"], 4, "{detail}");
+    assert_eq!(detail["failed"], 1, "{detail}");
 }

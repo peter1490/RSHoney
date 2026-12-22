@@ -391,7 +391,13 @@ Each farm node has its own documents. Its desired state and its catalogue hold o
 decoys that no `rsh.farm-node` label gives to another node (`on_farm_node`), and what those
 refer to: a node's token reads nothing of the others'. Decoys without the label go to every
 node. The documents have the same kinds and keys as before, and every node's carry the
-generation of the publication they come from, so a node needs no change to read them.
+generation of the publication they come from.
+
+Both documents name their node (`audience`, the farm node's name), and the desired state lists
+no other farm node. A node refuses a document that names another node. It takes one that names
+none until it has verified one that names it, and refuses it from then on, also after a
+restart (the stored copy says it). `DesiredState` refuses unknown fields: a node built before
+`audience` refuses the new documents, so **nodes are upgraded before the control plane**.
 
 Node endpoints, beside the desired-state URL, with the farm node's token:
 
@@ -428,6 +434,7 @@ decoys are defined and reviewed, so a stale file on a node must not replace its 
 silently.
 
 A `NodeReport` holds codes and hashes only, never free text, so no content can leak into it.
+`labelled_only` says the node serves only the decoys labelled for it.
 
 ## Verified against a real system, and not
 

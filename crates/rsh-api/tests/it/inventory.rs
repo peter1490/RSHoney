@@ -600,6 +600,7 @@ const OWN: &[&str] = &[
     "event_cursor",
     "evidence_export",
     "evidence_package",
+    "farm_leaving",
     "farm_node",
     "feed",
     "feed_entry",

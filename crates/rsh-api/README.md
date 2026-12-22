@@ -418,6 +418,9 @@ cluster descriptor (fixtures written from memory) in the proof.
   take content from, which no farm service reads yet. TLS personas, certificates and service descriptors stay the nodes' own
   files. A release must be signed by a key the node
   pins unless the node is configured not to require it.
+- A deleted or retired farm node is told to stop before its credential is revoked, and the
+  signed documents of a farm node name it: **upgrade farm nodes before the control plane**
+  (`fleet` module README).
 - The console's alert rules, routes, windows and suppressions do not reach the alert engine
   (see "Nothing succeeds on a stand-in").
 - A kill switch says whether its notification was queued, not whether it arrived: a receiver

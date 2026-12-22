@@ -6,6 +6,7 @@ pub mod delivery;
 pub mod exposure;
 pub mod health;
 mod holds;
+mod leaving;
 pub mod mirror;
 pub mod model;
 pub mod ranges;
@@ -50,6 +51,7 @@ use model::{
     NodeKillReport, PendingPublication, ProfileVersion, Published, Signer, kill_switch_fields,
 };
 use exposure::DecoyWritten;
+use model::FarmLeaving;
 use holds::Holds;
 use state::{EngageKillSwitch, FleetFinding, PENDING_COLLECTION, PublicationSummary};
 
@@ -78,6 +80,7 @@ pub fn register(r: &mut Registrar) {
     r.repository::<PendingPublication>(PENDING_COLLECTION, 4);
     r.repository::<KillSwitch>("kill_switch", 100_000);
     r.repository::<NodeKillReport>("kill_node_report", 10_000);
+    r.repository::<FarmLeaving>(leaving::COLLECTION, 10_000);
     r.repository::<delivery::BundleRelease>("bundle_release", 100_000);
     r.repository::<delivery::NodeContent>("node_release_report", 10_000);
     r.port(|| Arc::new(delivery::BundleObjects::memory()));
@@ -1060,6 +1063,13 @@ fn credential_routes(r: &mut Registrar) {
             DEPLOY,
         )
         .summary("Revoke a node credential")
+        .describe(
+            "Immediate, for a node that is dead or in other hands. A node that still runs is \
+             then refused: it receives no switch and no change any more, keeps serving what it \
+             holds, and stops everything only when its last kill list is 24 h old (sooner if \
+             its own settings say so). Stop it on the machine. To remove a node that runs, \
+             delete or retire it instead: it is told to stop and revoked once it says it did.",
+        )
         .path_param::<NodeCredentialId>("id", "Credential identifier.")
         .if_match()
         .no_content("Revoked."),
@@ -1075,8 +1085,8 @@ fn credential_routes(r: &mut Registrar) {
         .describe(
             "The old credential keeps working for `overlap_seconds` (default one hour, at most \
              seven days; 0 revokes it at once) so the node can install the new token, then \
-             expires. A credential rotates once; a revoked or expired one cannot rotate. Nodes \
-             cannot rotate their own credential.",
+             expires. A credential rotates once; a revoked or expired one cannot rotate, nor one \
+             of a removed node that is still to stop. Nodes cannot rotate their own credential.",
         )
         .path_param::<NodeCredentialId>("id", "Credential identifier.")
         .if_match()
@@ -1152,6 +1162,10 @@ async fn rotate_credential(
     if_match.check(&etag("node_credential", &key, cur.revision))?;
     let now = ctx.now();
     let old = &cur.value;
+    if leaving::holds(&ctx, id).await? {
+        return Err(ApiError::new(ErrorCode::Conflict)
+            .detail("the node was removed and is being told to stop; revoke the credential"));
+    }
     if old.revoked_at.is_some() || now >= old.expires_at || old.replaced_by.is_some() {
         return Err(ApiError::new(ErrorCode::Conflict).detail(
             "only a live credential that was not rotated yet rotates; issue a new one",
@@ -1281,6 +1295,8 @@ async fn revoke_credential(
     ctx.audit_write(AuditEvent::object("node_credential", id).detail(json!({"node": next.node.label()})))
         .await?;
     repo.update(&key, cur.revision, next).await?;
+    // A dead or captured machine is no longer waited for.
+    leaving::forget_credential(&ctx, id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -1438,8 +1454,9 @@ fn delivery_routes(r: &mut Registrar) {
             .summary("Node pull: the signed catalogue of what the desired state refers to")
             .describe(
                 "Farm nodes only. It names personas and profile releases by content hash, with \
-                 the generation of the desired state published with it. Supports \
-                 `If-None-Match` with the returned `ETag`.",
+                 the generation of the desired state published with it and, as `audience`, the \
+                 node it is for. A removed node that has not stopped gets an empty one. \
+                 Supports `If-None-Match` with the returned `ETag`.",
             )
             .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
             .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.node-catalogue.v1`).")
@@ -1457,7 +1474,8 @@ fn delivery_routes(r: &mut Registrar) {
         .summary("Node pull: one object the catalogue names")
         .describe(
             "Farm nodes only: the JSON of a persona, or a file of a profile release, by the \
-             SHA-256 of its bytes. Only objects of the published catalogue are served.",
+             SHA-256 of its bytes. Only objects of the published catalogue are served, and \
+             none to a removed node.",
         )
         .path_param::<String>("sha256", "SHA-256 of the object, lower-case hex.")
         .ok_media(200, "application/octet-stream", None, "The bytes.")
@@ -1466,10 +1484,13 @@ fn delivery_routes(r: &mut Registrar) {
     );
     r.add(
         Op::post("/api/v1/nodes/report", "reportNodeContent", Access::Node)
+            .may_record_nothing()
             .summary("Node report: the releases a farm node runs and what it could not get")
             .describe(
                 "Farm nodes only. Codes, identifiers and hashes; no free text. A report that \
-                 differs from the node's last one is audited (`nodes.content.report`).",
+                 differs from the node's last one is audited (`nodes.content.report`), at most \
+                 once a minute for one node: the next record counts the changes between. The \
+                 report of a removed node is what lets its credential be revoked.",
             )
             .body::<NodeReport>()
             .no_content("Recorded."),
@@ -1525,7 +1546,8 @@ fn desired_state_routes(r: &mut Registrar) {
             "Refused with `policy_violation` (each finding in `errors`) when the state does \
                  not validate, or when the world claimed by a deployed decoy's persona has an \
                  error-level finding. Each sensor group receives a document with its own decoys \
-                 and sensors; farm nodes receive the complete state.",
+                 and sensors. Each farm node receives one for itself alone: every sensor and \
+                 twin pool, the decoys not labelled for another node, and no other farm node.",
         )
         .ok::<PublicationSummary>(201, "The new publication.")
         .error(ErrorCode::PolicyViolation),
@@ -1538,7 +1560,12 @@ fn desired_state_routes(r: &mut Registrar) {
             Access::Node,
         )
         .summary("Node pull: the signed desired state for the calling node")
-        .describe("Supports `If-None-Match` with the returned `ETag` (304 when unchanged).")
+        .describe(
+            "A farm node's document names it in `audience`. A deleted or retired farm node \
+             that has not stopped gets one with itself `down` and nothing to serve; a retired \
+             or deleted sensor, one that stops it. Supports `If-None-Match` with the returned \
+             `ETag` (304 when unchanged).",
+        )
         .header_param::<String>("If-None-Match", false, "ETag of the copy the node holds.")
         .ok::<mirror::SignedDocument>(200, "The signed document (`rshoney.desired-state.v1`).")
         .etag()
@@ -1552,11 +1579,14 @@ fn desired_state_routes(r: &mut Registrar) {
             "pullKillSwitches",
             Access::Node,
         )
+        // A node busy fetching content still hears a switch.
+        .own_rate_limit()
         .summary("Node pull: the signed list of engaged kill switches")
         // The node's report headers are described rather than declared: the console's
         // generator knows no header parameters beyond the conditional ones.
         .describe(
-            "Signed again when the published list is older than 30 s. A node says what it \
+            "Every farm node that holds a credential gets it, removed or not. Signed again \
+             when the published list is older than 30 s. A node says what it \
              applies in two request headers, which the kill switches report per node: \
              `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and \
              `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).",
@@ -1654,17 +1684,21 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
     // What could not be published goes out before a node is answered.
     if ctx.principal().node.is_some() {
         if let Some(NodeRef::FarmNode { .. }) = &ctx.principal().node {
-            delivery::farm_node(&ctx).await?;
+            delivery::farm_caller(&ctx).await?;
         }
         state::retry_pending(&ctx).await;
     }
     let doc = match &ctx.principal().node {
         Some(NodeRef::Sensor { sensor_id }) => sensor_document(&ctx, *sensor_id).await?,
         Some(NodeRef::FarmNode { .. }) => {
-            let node = delivery::farm_node(&ctx).await?;
-            state::documents_for_new_node(&ctx, &node).await?;
-            let audiences = [state::farm_audience(&node)];
-            state::desired_document(&ctx, &audiences).await?.1
+            let audience = match delivery::farm_caller(&ctx).await? {
+                delivery::Caller::Member(node) => {
+                    state::documents_for_new_node(&ctx, &node).await?;
+                    state::farm_audience(&node)
+                }
+                delivery::Caller::Leaving(l) => state::leaving_audience(&l.1.value.node),
+            };
+            state::desired_document(&ctx, &[audience]).await?.1
         }
         None => return Err(ApiError::new(ErrorCode::Forbidden)),
     };
@@ -1672,10 +1706,9 @@ async fn pull_desired(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError
 }
 
 async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
-    // Before anything is taken from the request: a removed farm node reports nothing either.
-    if matches!(ctx.principal().node, Some(NodeRef::FarmNode { .. })) {
-        delivery::farm_node(&ctx).await?;
-    }
+    // Served to every farm node that holds a credential, registered or not: a switch only
+    // ever stops things.
+    let leaving = leaving::of_caller(&ctx).await?;
     let text = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     if let Some(generation) = text("rsh-kill-generation").and_then(|v| v.parse::<u64>().ok())
         && let Some(said) = text("rsh-kill-status")
@@ -1685,7 +1718,14 @@ async fn pull_kill(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
             .into_iter()
             .find(|s| *s == said)
             .unwrap_or("unknown");
-        state::note_node_report(&ctx, generation, status).await;
+        match &leaving {
+            Some((key, _)) => {
+                if let Err(e) = leaving::note_kill(&ctx, key, generation, status).await {
+                    tracing::warn!(error = %e, "kill-list report of a leaving node not recorded");
+                }
+            }
+            None => state::note_node_report(&ctx, generation, status).await,
+        }
     }
     let doc = state::kill_list_document(&ctx).await?;
     Ok(doc_response(&headers, &doc))

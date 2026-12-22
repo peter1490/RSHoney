@@ -4,10 +4,15 @@
 //! and its generation is not older than the one already applied (rollback protection). The
 //! last verified document is kept under the state directory and used when the control plane
 //! is unreachable at start.
+//!
+//! The control plane names, inside what it signs, the farm node a document is for. A node
+//! refuses a document that names another one. A document that names none is taken until the
+//! node has verified one that names it, and refused from then on: an older control plane
+//! still works, and its documents cannot be played back to a node that has moved on.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rsh_base::{BoxFuture, Env};
@@ -326,6 +331,41 @@ pub fn verify(bytes: &[u8], keys: &TrustedKeys, max: u64) -> Result<Verified, Fa
     })
 }
 
+/// Which farm node the signed documents must be for.
+#[derive(Debug)]
+pub(crate) struct Audience {
+    node: String,
+    /// A verified document has named this node: one that names none is refused.
+    named: AtomicBool,
+}
+
+impl Audience {
+    pub(crate) fn new(node: &str) -> Self {
+        Self {
+            node: node.to_owned(),
+            named: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether a verified document for `audience` is for this node; why not otherwise.
+    pub(crate) fn admit(&self, audience: Option<&str>) -> Result<(), String> {
+        match audience {
+            Some(other) if other != self.node => Err(format!(
+                "the document is for node `{other}`; this node is `{}` (node.name)",
+                self.node
+            )),
+            Some(_) => {
+                self.named.store(true, Ordering::Release);
+                Ok(())
+            }
+            None if self.named.load(Ordering::Acquire) => {
+                Err("the document does not name its node, and an earlier one did".to_owned())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
 /// Tracks the applied generation and the last good copy.
 pub struct DesiredStateManager {
     sources: Vec<Arc<dyn StateSource>>,
@@ -335,6 +375,8 @@ pub struct DesiredStateManager {
     applied_generation: parking_lot::Mutex<Option<u64>>,
     /// When the first source last delivered a document that verifies (Unix seconds; 0: never).
     last_pull: Arc<AtomicU64>,
+    /// The node the documents must be for, once [`DesiredStateManager::for_node`] named it.
+    audience: Option<Audience>,
     env: Arc<dyn Env>,
 }
 
@@ -401,8 +443,28 @@ impl DesiredStateManager {
             last_good: state_dir.map(|d| d.join(LAST_GOOD_FILE)),
             applied_generation: parking_lot::Mutex::new(None),
             last_pull: Arc::default(),
+            audience: None,
             env,
         }
+    }
+
+    /// Takes only documents for farm node `node` (see the module documentation). What the
+    /// last good copy names counts as already seen.
+    #[must_use]
+    pub fn for_node(mut self, node: &str) -> Self {
+        self.audience = Some(Audience::new(node));
+        // Verifying the stored copy records that it named this node.
+        let _ = self.load_last_good();
+        self
+    }
+
+    fn admit(&self, v: Verified) -> Result<Verified, FarmError> {
+        if let Some(audience) = &self.audience {
+            audience
+                .admit(v.state.audience.as_deref())
+                .map_err(FarmError::DesiredState)?;
+        }
+        Ok(v)
     }
 
     /// When the first source (the control plane, where there is one) last delivered a
@@ -430,7 +492,8 @@ impl DesiredStateManager {
                     tracing::error!(source = %s.describe(), error = %e, "desired state pull refused");
                     return Err(e);
                 }
-                Ok(bytes) => match verify(&bytes, &self.keys, self.max) {
+                Ok(bytes) => match verify(&bytes, &self.keys, self.max).and_then(|v| self.admit(v))
+                {
                     Ok(v) => {
                         if index == 0 {
                             let now = Timestamp::now(self.env.as_ref()).unix_nanos();
@@ -463,7 +526,9 @@ impl DesiredStateManager {
             return Ok(None);
         };
         match std::fs::read(path) {
-            Ok(bytes) => verify(&bytes, &self.keys, self.max).map(Some),
+            Ok(bytes) => verify(&bytes, &self.keys, self.max)
+                .and_then(|v| self.admit(v))
+                .map(Some),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(FarmError::io(path, e)),
         }
@@ -515,6 +580,11 @@ mod tests {
     use rsh_core::fleet::signing::{generate_signing_key, key_id_for};
 
     fn doc(generation: u64, env: &dyn Env) -> (Vec<u8>, TrustedKeys) {
+        doc_for(generation, None, env)
+    }
+
+    /// The same `env` seed gives the same key.
+    fn doc_for(generation: u64, node: Option<&str>, env: &dyn Env) -> (Vec<u8>, TrustedKeys) {
         let key = generate_signing_key(env);
         let vk = key.verifying_key();
         let id = key_id_for(&vk);
@@ -524,6 +594,7 @@ mod tests {
         let state = DesiredState {
             generation,
             issued_at: Timestamp::now(env),
+            audience: node.map(str::to_owned),
             decoys: vec![],
             sensors: vec![],
             farm_nodes: vec![],
@@ -555,6 +626,31 @@ mod tests {
         ));
         assert!(verify(&bytes, &keys, 10).is_err());
         assert!(verify(b"{not json", &keys, 1 << 20).is_err());
+    }
+
+    #[tokio::test]
+    async fn what_the_last_good_copy_names_counts_as_seen() {
+        let fresh = || TestEnv::new(1_772_366_400, 1);
+        let (named, keys) = doc_for(2, Some("farm-a"), &fresh());
+        let (unnamed, _) = doc_for(3, None, &fresh());
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join(LAST_GOOD_FILE), named).expect("stored");
+        let source = dir.path().join("desired.json");
+        std::fs::write(&source, unnamed).expect("source");
+        let manager = |node: &str| {
+            DesiredStateManager::with_sources(
+                vec![Arc::new(FileSource::new(&source, 1 << 20))],
+                keys.clone(),
+                1 << 20,
+                Some(dir.path()),
+                Arc::new(fresh()),
+            )
+            .for_node(node)
+        };
+        // As `--check` does: the source is asked before the stored copy is read.
+        assert!(manager("farm-a").fetch_verified().await.is_err());
+        // A copy for another node teaches nothing.
+        assert!(manager("farm-b").fetch_verified().await.is_ok());
     }
 
     #[test]

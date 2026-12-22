@@ -251,6 +251,7 @@ impl Fleet {
         DesiredState {
             generation,
             issued_at: Timestamp::now(&SystemEnv::new()),
+            audience: None,
             decoys,
             sensors: vec![Sensor {
                 id: self.sensor,

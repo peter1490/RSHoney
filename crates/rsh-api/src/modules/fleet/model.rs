@@ -16,11 +16,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::{exposure, retire, state};
+use super::delivery::NodeContent;
+use super::{exposure, leaving, state};
 use crate::app::Ctx;
 use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
-use crate::ids::KillSwitchId;
+use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
 use crate::modules::shared::{Resource, Stored, repo_of};
@@ -193,6 +194,10 @@ impl Resource for FarmNode {
         });
         &SET
     }
+    const WRITE_NOTE: &'static str =
+        "A change of `state` is published at once. Retiring or deleting a node whose \
+         credential was used makes it leave: it is told `down`, keeps receiving the kill list, \
+         and is revoked once it reports that it stopped.";
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
         if let Some(reason) = self.labels.get(DEVELOPMENT_RELEASES_LABEL)
             && (reason.trim().is_empty() || reason.chars().count() > 500)
@@ -207,22 +212,35 @@ impl Resource for FarmNode {
     fn after_replace<'a>(ctx: &'a Ctx, old: &'a Self, new: &'a Self) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             let choice = |n: &Self| n.labels.contains_key(DEVELOPMENT_RELEASES_LABEL);
-            if choice(old) != choice(new) {
+            if old.state != new.state {
+                leaving::state_changed(ctx, &new.name, old.state, new.state).await;
+            } else if choice(old) != choice(new) {
                 state::publish_later(ctx, "a farm node's development releases changed").await;
             }
         })
     }
-    // A node that is deleted or retired loses its credentials: its token opens nothing, and
-    // does not come back to life with a new node of the same name.
+    // A node that is deleted or retired is told to stop before its credential goes
+    // ([`leaving`]); the record is written first, and counts only once the change is stored.
     fn before_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
-        Box::pin(retire::revoke_farm_credentials(ctx, key, "the farm node was deleted"))
+        Box::pin(async move {
+            state::announce(ctx, "a farm node was removed").await;
+            leaving::open(ctx, key).await
+        })
+    }
+    fn after_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(leaving::deleted(ctx, key))
     }
     fn before_replace<'a>(ctx: &'a Ctx, next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async move {
+            let current = repo_of::<Self>(ctx)?.get(&next.name).await?;
+            if current.is_none_or(|c| c.value.spec.state == next.state) {
+                return Ok(());
+            }
+            state::announce(ctx, "a farm node changed state").await;
             if next.state != NodeState::Retired {
                 return Ok(());
             }
-            retire::revoke_farm_credentials(ctx, &next.name, "the farm node was retired").await
+            leaving::open(ctx, &next.name).await
         })
     }
 }
@@ -657,6 +675,9 @@ pub struct NodeApplication {
     /// When it last reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reported_at: Option<Timestamp>,
+    /// A farm node that was deleted or retired and has not stopped yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
 }
 
 /// What a node last said about its kill list (stored per node).
@@ -674,6 +695,33 @@ pub struct NodeKillReport {
     /// that it fetched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_document: Option<u64>,
+}
+
+/// A farm node that was deleted or retired and has not stopped yet, one record per machine,
+/// stored by its newest credential. While it lasts, the machine that holds one of the
+/// credentials is served a document that stops it, and the kill list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FarmLeaving {
+    /// The node's name. A new node may take it meanwhile: the record is not about that one.
+    pub node: String,
+    /// The machine's credentials (two while a rotation overlaps).
+    pub credentials: Vec<NodeCredentialId>,
+    /// The record as it was.
+    pub spec: FarmNode,
+    /// When it was bound.
+    pub since: Timestamp,
+    /// The node's record is gone (not only retired): nothing undoes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    /// The first published generation that tells it to stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// What it last said of its content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<NodeContent>,
+    /// What it last said of its kill list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill: Option<NodeKillReport>,
 }
 
 /// An object of the fleet that a publication left out because it does not validate, and why.
@@ -747,10 +795,11 @@ pub struct Published {
     /// Signing key.
     pub key_id: String,
     /// Documents by audience: `farm` (complete state), `farm:<node>` (the state one farm
-    /// node gets), `group:<sensor group>` (sensors), `sensor:<id>` (a sensor that must stop).
+    /// node gets), `leaving:<node>` (a removed farm node that has not stopped),
+    /// `group:<sensor group>` (sensors), `sensor:<id>` (a sensor that must stop).
     pub documents: BTreeMap<String, SignedDocument>,
     /// The node catalogue of each farm node, by name: what the decoys of its `farm:<node>`
-    /// document refer to (`rshoney.node-catalogue.v1`).
+    /// document refer to (`rshoney.node-catalogue.v1`). `leaving:<node>` holds an empty one.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub catalogues: BTreeMap<String, SignedDocument>,
     /// The persona documents those catalogues name, by the hex SHA-256 of their bytes. A node
@@ -786,11 +835,25 @@ pub struct PendingPublication {
     pub since: Timestamp,
     /// Who made the change that waits.
     pub by: String,
-    /// The last attempt that failed; none when nothing was tried yet.
+    /// The last attempt; none when nothing was tried yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tried_at: Option<Timestamp>,
     /// Why it is not published.
     pub reason: String,
+    /// Published since: nothing waits. The record stays, so that its revision only grows and
+    /// a publication never clears what was flagged after it began.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    /// Only node catalogues wait: the desired state is out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catalogues_only: bool,
+    /// Failed attempts at those catalogues so far; each waits twice as long.
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub attempts: u32,
+}
+
+fn u32_is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Why signing failed.

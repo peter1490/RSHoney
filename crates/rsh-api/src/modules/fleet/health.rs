@@ -7,7 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::Json;
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
-use rsh_core::fleet::catalogue::{NodeCatalogue, NodeReport};
+use rsh_core::fleet::catalogue::{
+    FARM_NODE_LABEL, MAX_REPORT_ENTRIES, NodeCatalogue, NodeReport,
+};
 use rsh_core::fleet::{Decoy, DesiredState, FarmNode, LifecycleState, NodeState, Sensor};
 use rsh_core::vocab::ExposureClass;
 use rsh_core::{DecoyId, Timestamp};
@@ -15,8 +17,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use super::delivery::{self, NodeContent};
-use super::model::{DEVELOPMENT_RELEASES_LABEL, ProfileVersion, Published};
-use super::state;
+use super::model::{DEVELOPMENT_RELEASES_LABEL, ProfileVersion, Published, ReleaseChannel};
+use super::{exposure, leaving, state};
 use crate::app::Ctx;
 use crate::error::ApiError;
 use crate::macros::api_enum;
@@ -238,6 +240,10 @@ pub struct NodeHealth {
     /// How old that report is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content_age_seconds: Option<u64>,
+    /// A farm node that was deleted or retired and has not stopped yet. It is listed until it
+    /// reports that it stopped, or its credential is revoked by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
 }
 
 /// Counts.
@@ -404,6 +410,8 @@ pub fn node_status(
 const MAX_CONTENT_REASONS: usize = 5;
 /// Nodes send an unchanged report every ten minutes: one twice that old says nothing about now.
 const CONTENT_STALE_SECONDS: u64 = 20 * 60;
+/// How long after a publication a node is given to apply it and report it.
+const APPLY_GRACE_SECONDS: i64 = 120;
 
 /// What `report` says that differs from what farm node `node` was published.
 async fn differences(
@@ -419,49 +427,119 @@ async fn differences(
         .catalogues
         .get(node)
         .and_then(|d| serde_json::from_str(&d.payload).ok());
-    let versions = repo_of::<ProfileVersion>(ctx)?;
+    let desired: Option<DesiredState> = published
+        .documents
+        .get(&state::farm_audience(node))
+        .and_then(|d| serde_json::from_str(&d.payload).ok());
     let mut out = Vec::new();
+    // A node has had time to apply what was published and to say so.
+    let since = ctx.now().unix_seconds() - published.issued_at.unix_seconds();
+    if since >= APPLY_GRACE_SECONDS {
+        let mut behind = |what: &str, holds: Option<u64>, published: u64| {
+            if holds.is_none_or(|g| g < published) {
+                let holds = holds.map_or_else(|| "none".to_owned(), |g| g.to_string());
+                out.push(format!("reports {what} generation {holds} of {published}"));
+            }
+        };
+        behind("desired", report.desired_generation, published.generation);
+        if let Some(c) = &catalogue {
+            behind("catalogue", report.catalogue_generation, c.generation);
+        }
+    }
+    let versions = repo_of::<ProfileVersion>(ctx)?;
+    let mut releases = 0;
     for r in &report.releases {
-        if out.len() >= MAX_CONTENT_REASONS {
+        if releases >= MAX_CONTENT_REASONS {
             break;
+        }
+        let version = versions.get(&r.profile.to_string()).await?;
+        let version = version.map(|v| v.value.spec);
+        if version
+            .as_ref()
+            .is_some_and(|v| v.channel == ReleaseChannel::Withdrawn)
+        {
+            releases += 1;
+            out.push(format!(
+                "still runs {}, which was withdrawn: a node keeps it until it restarts or the \
+                 decoy changes",
+                r.profile
+            ));
+            continue;
         }
         // The release the catalogue names, else the registered one the node has a file of.
         let named = catalogue
             .as_ref()
             .and_then(|c| c.releases.iter().find(|e| e.profile == r.profile))
             .map(|e| e.manifest.sha256);
-        let expected = match named {
-            Some(sha) => Some(sha),
-            None => versions
-                .get(&r.profile.to_string())
-                .await?
-                .map(|v| v.value.spec.bundle_sha256),
-        };
-        match expected {
+        match named.or_else(|| version.map(|v| v.bundle_sha256)) {
             Some(sha) if sha == r.bundle_sha256 => {}
-            Some(_) => out.push(format!(
-                "runs another bundle of {} than the published one",
-                r.profile
-            )),
-            None => out.push(format!("runs {}, which is not registered", r.profile)),
+            Some(_) => {
+                releases += 1;
+                out.push(format!(
+                    "runs another bundle of {} than the published one",
+                    r.profile
+                ));
+            }
+            None => {
+                releases += 1;
+                out.push(format!("runs {}, which is not registered", r.profile));
+            }
         }
     }
-    let given: Option<BTreeSet<DecoyId>> = published
-        .documents
-        .get(&state::farm_audience(node))
-        .and_then(|d| serde_json::from_str::<DesiredState>(&d.payload).ok())
-        .map(|s| s.decoys.iter().map(|d| d.id).collect());
-    if let Some(given) = given {
-        let unknown: BTreeSet<DecoyId> = report
+    let Some(desired) = desired else {
+        return Ok(out);
+    };
+    let named: BTreeSet<DecoyId> = report
+        .releases
+        .iter()
+        .flat_map(|r| r.decoys.iter().copied())
+        .chain(report.failed.iter().map(|f| f.decoy))
+        .collect();
+    let given: BTreeSet<DecoyId> = desired.decoys.iter().map(|d| d.id).collect();
+    let unknown = named.difference(&given).count();
+    if unknown > 0 {
+        out.push(format!("names {unknown} decoys it was not given"));
+    }
+    // What it should serve and says nothing about. Only of the generation it says it applies,
+    // and only when its lists are whole.
+    let stopped = desired.farm_nodes.iter().any(|n| {
+        matches!(
+            n.state,
+            NodeState::Draining | NodeState::Down | NodeState::Retired
+        )
+    });
+    let cut = report.releases.len() >= MAX_REPORT_ENTRIES
+        || report
             .releases
             .iter()
-            .flat_map(|r| r.decoys.iter().copied())
-            .chain(report.failed.iter().map(|f| f.decoy))
-            .filter(|d| !given.contains(d))
+            .any(|r| r.decoys.len() >= MAX_REPORT_ENTRIES);
+    if stopped || cut || report.desired_generation != Some(published.generation) {
+        return Ok(out);
+    }
+    let missing: Vec<String> = desired
+        .decoys
+        .iter()
+        .filter(|d| d.lifecycle.is_exposed())
+        .filter(|d| !report.labelled_only || d.labels.contains_key(FARM_NODE_LABEL))
+        .filter(|d| !named.contains(&d.id))
+        .map(|d| d.id.to_string())
+        .collect();
+    if !missing.is_empty() {
+        let shown: Vec<&str> = missing
+            .iter()
+            .take(MAX_CONTENT_REASONS)
+            .map(String::as_str)
             .collect();
-        if !unknown.is_empty() {
-            out.push(format!("names {} decoys it was not given", unknown.len()));
-        }
+        let more = missing.len() - shown.len();
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        out.push(format!(
+            "does not report running decoy {}{more}",
+            shown.join(", ")
+        ));
     }
     Ok(out)
 }
@@ -540,6 +618,13 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         .await?
         .map(|p| p.value);
     let published = publication.as_ref().map(|p| p.generation);
+    let registered: BTreeSet<String> = repo_of::<FarmNode>(&ctx)?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .filter(|(_, v)| v.value.spec.state != NodeState::Retired)
+        .map(|(_, v)| v.value.spec.name)
+        .collect();
     let mut totals = HealthTotals::default();
     let mut decoys = Vec::new();
     for (_, v) in repo_of::<Decoy>(&ctx)?.scan(SCAN).await? {
@@ -548,7 +633,16 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             continue;
         }
         let t = snap.decoys.get(&d.id.to_string());
-        let (burn, reasons) = burn_of(&d, t, &policy, now);
+        let (burn, mut reasons) = burn_of(&d, t, &policy, now);
+        if let Some(node) = d.labels.get(FARM_NODE_LABEL)
+            && exposure::deployed(d.lifecycle)
+            && !registered.contains(node)
+        {
+            reasons.push(format!(
+                "served nowhere: labelled for farm node `{}`, which is not registered",
+                crate::error::clip(node, 100)
+            ));
+        }
         totals.decoys = totals.decoys.saturating_add(1);
         if d.lifecycle.is_exposed() {
             totals.exposed = totals.exposed.saturating_add(1);
@@ -590,6 +684,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             telemetry: t.cloned(),
             content: None,
             content_age_seconds: None,
+            leaving: false,
         });
     }
     let mut reported = delivery::reports(&ctx).await?;
@@ -629,6 +724,40 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             telemetry: t.cloned(),
             content,
             content_age_seconds: age,
+            leaving: false,
+        });
+    }
+    let stale = i64::try_from(policy.node_stale_after_minutes.saturating_mul(60))
+        .unwrap_or(i64::MAX);
+    for (_, v) in leaving::standing(&ctx).await? {
+        let l = v.value;
+        let reasons = leaving::waiting_for(&ctx, &l).await?;
+        let heard = l
+            .content
+            .as_ref()
+            .map(|c| c.reported_at)
+            .max(l.kill.as_ref().map(|k| k.reported_at));
+        let silent = heard.is_none_or(|h| now.unix_seconds() - h.unix_seconds() >= stale);
+        let age = l.content.as_ref().map(|c| {
+            let age = now.unix_seconds().saturating_sub(c.reported_at.unix_seconds());
+            u64::try_from(age).unwrap_or(0)
+        });
+        nodes.push(NodeHealth {
+            kind: NodeKind::FarmNode,
+            id: l.node.clone(),
+            name: l.node,
+            group: None,
+            state: NodeState::Down,
+            status: if silent {
+                NodeHealthStatus::Stale
+            } else {
+                NodeHealthStatus::Lagging
+            },
+            reasons,
+            telemetry: None,
+            content: l.content,
+            content_age_seconds: age,
+            leaving: true,
         });
     }
     totals.nodes = u64::try_from(nodes.len()).unwrap_or(u64::MAX);

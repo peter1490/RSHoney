@@ -13,7 +13,9 @@
 //! * files are stored by hash, readable by the node only, written to a temporary file and
 //!   renamed: no path comes from a document;
 //! * anything refused or missing changes nothing: the last verified version is kept, across
-//!   restarts too. A node that never had one does not fall back to a local file.
+//!   restarts too. A node that never had one does not fall back to a local file;
+//! * a version refused for what it is (signature, format, the node's own policy and limits)
+//!   is not fetched again until the catalogue names another, or the node restarts.
 //!
 //! A persona holds honey passwords. Nothing of a document goes into an error or a log line
 //! here: failures are closed codes.
@@ -44,7 +46,7 @@ use rsh_world::{FrozenWorld, World};
 
 use super::{Catalog, LoadedPersona};
 use crate::config::{DeliveryConfig, DesiredStateConfig};
-use crate::desired::HttpsSource;
+use crate::desired::{Audience, HttpsSource};
 use crate::error::FarmError;
 
 /// Most stored catalogues read at start.
@@ -325,6 +327,55 @@ struct Release {
     objects: Vec<Sha256Digest>,
 }
 
+/// Why a version was not taken.
+#[derive(Clone, Copy, Debug)]
+struct Refusal {
+    code: ContentFailure,
+    /// Decided on the whole content by the node's own checks, which the same entry would
+    /// meet again. Not what the control plane or the disk may get right next time.
+    lasting: bool,
+}
+
+impl Refusal {
+    fn lasting(code: ContentFailure) -> Self {
+        Self {
+            code,
+            lasting: true,
+        }
+    }
+}
+
+impl From<ContentFailure> for Refusal {
+    fn from(code: ContentFailure) -> Self {
+        Self {
+            code,
+            lasting: false,
+        }
+    }
+}
+
+/// The versions refused for good, by name: the entry that was, and why.
+type Refused<K, E> = BTreeMap<K, (E, ContentFailure)>;
+
+/// The failure of `entry`, when this very entry was refused for good.
+fn refused_before<K: Ord, E: PartialEq>(
+    refused: &Refused<K, E>,
+    name: &K,
+    entry: &E,
+) -> Option<ContentFailure> {
+    refused
+        .get(name)
+        .and_then(|(known, code)| (known == entry).then_some(*code))
+}
+
+fn remember<K: Ord, E: Clone>(refused: &mut Refused<K, E>, name: K, entry: &E, why: Refusal) {
+    if why.lasting {
+        refused.insert(name, (entry.clone(), why.code));
+    } else {
+        refused.remove(&name);
+    }
+}
+
 #[derive(Default)]
 struct Held {
     accepted: Option<NodeCatalogue>,
@@ -335,6 +386,9 @@ struct Held {
     release_failures: BTreeMap<ProfileRef, ContentFailure>,
     world_failures: BTreeMap<String, ContentFailure>,
     catalogue_failure: Option<ContentFailure>,
+    refused_personas: Refused<PersonaId, PersonaEntry>,
+    refused_releases: Refused<ProfileRef, ReleaseEntry>,
+    refused_worlds: Refused<String, WorldEntry>,
     /// Releases the control plane stopped answering for: their objects, so that what is
     /// stored of them stays for the next round.
     unfinished: BTreeMap<ProfileRef, Vec<Sha256Digest>>,
@@ -360,6 +414,8 @@ pub struct Delivery {
     env: Arc<dyn Env>,
     limits: DeliveryConfig,
     read_only: bool,
+    /// The node the catalogue must be for, once [`Delivery::for_node`] named it.
+    audience: Option<Audience>,
     held: tokio::sync::Mutex<Held>,
     reported: Mutex<Option<(NodeReport, Duration)>>,
 }
@@ -450,9 +506,20 @@ impl Delivery {
             env,
             limits,
             read_only: false,
+            audience: None,
             held: tokio::sync::Mutex::new(Held::default()),
             reported: Mutex::new(None),
         }
+    }
+
+    /// Takes only catalogues for farm node `node`, as [`crate::desired`] does of desired
+    /// states. What a stored catalogue names counts as already seen.
+    #[must_use]
+    pub fn for_node(mut self, node: &str) -> Self {
+        self.audience = Some(Audience::new(node));
+        // Verifying a stored catalogue records that it named this node.
+        let _ = self.stored_catalogues();
+        self
     }
 
     /// Writes through `storage` instead of the disk.
@@ -626,10 +693,10 @@ impl Delivery {
         &self,
         session: &mut Session,
         entry: &PersonaEntry,
-    ) -> Result<LoadedPersona, ContentFailure> {
+    ) -> Result<LoadedPersona, Refusal> {
         let r = entry.object();
         let bytes = self.object(session, r).await?;
-        let persona = parse_persona(entry.id, &bytes)?;
+        let persona = parse_persona(entry.id, &bytes).map_err(Refusal::lasting)?;
         self.keep(&[(r, &bytes)])?;
         Ok(persona)
     }
@@ -639,7 +706,7 @@ impl Delivery {
         &self,
         session: &mut Session,
         entry: &WorldEntry,
-    ) -> Result<Arc<World>, ContentFailure> {
+    ) -> Result<Arc<World>, Refusal> {
         let r = entry.object();
         let bytes = self
             .object_within(session, r, self.limits.max_world_bytes)
@@ -655,7 +722,7 @@ impl Delivery {
         })
         .await
         .map_err(|_| ContentFailure::Invalid)?;
-        let world = world.ok_or(ContentFailure::Invalid)?;
+        let world = world.ok_or(Refusal::lasting(ContentFailure::Invalid))?;
         self.keep(&[(r, &frozen.canonical)])?;
         Ok(Arc::new(world))
     }
@@ -687,8 +754,13 @@ impl Delivery {
                 held.world_failures.remove(&entry.id);
                 continue;
             }
+            if let Some(code) = refused_before(&held.refused_worlds, &entry.id, entry) {
+                held.world_failures.insert(entry.id.clone(), code);
+                continue;
+            }
             match self.world(session, entry).await {
                 Ok(value) => {
+                    held.refused_worlds.remove(&entry.id);
                     held.world_failures.remove(&entry.id);
                     let kept = Kept {
                         entry: entry.clone(),
@@ -697,9 +769,10 @@ impl Delivery {
                     };
                     held.worlds.insert(entry.id.clone(), kept);
                 }
-                Err(code) => {
-                    tracing::warn!(world = %entry.id, code = %code, "delivered world not taken");
-                    held.world_failures.insert(entry.id.clone(), code);
+                Err(why) => {
+                    tracing::warn!(world = %entry.id, code = %why.code, "delivered world not taken");
+                    held.world_failures.insert(entry.id.clone(), why.code);
+                    remember(&mut held.refused_worlds, entry.id.clone(), entry, why);
                 }
             }
         }
@@ -752,7 +825,7 @@ impl Delivery {
         session: &mut Session,
         entry: &ReleaseEntry,
         parts: &mut Vec<Sha256Digest>,
-    ) -> Result<Release, ContentFailure> {
+    ) -> Result<Release, Refusal> {
         let manifest = self.part(session, entry.manifest).await?;
         parts.push(entry.manifest.sha256);
         let signature = match entry.signature {
@@ -762,7 +835,9 @@ impl Delivery {
             }
             None => None,
         };
-        let listed = self.listed(&manifest, signature.as_ref().map_or(0, Bytes::len))?;
+        let listed = self
+            .listed(&manifest, signature.as_ref().map_or(0, Bytes::len))
+            .map_err(Refusal::lasting)?;
         parts.extend(listed.iter().map(|(_, r)| r.sha256));
         // Refused before anything more is fetched when it could not be kept whole.
         self.fits(session, listed.iter().map(|(_, r)| r))?;
@@ -778,7 +853,8 @@ impl Delivery {
         let profile = entry.profile.clone();
         let bundle = tokio::task::spawn_blocking(move || catalog.delivered_bundle(&profile, files))
             .await
-            .map_err(|_| ContentFailure::Invalid)??;
+            .map_err(|_| ContentFailure::Invalid)?
+            .map_err(Refusal::lasting)?;
         Ok(Release {
             bundle,
             objects: parts.clone(),
@@ -788,13 +864,21 @@ impl Delivery {
     fn verify(&self, bytes: &[u8]) -> Result<NodeCatalogue, ContentFailure> {
         let doc: SignedDocument =
             serde_json::from_slice(bytes).map_err(|_| ContentFailure::Invalid)?;
-        NodeCatalogue::verify(&doc, &self.keys, DEFAULT_MAX_CATALOGUE_PAYLOAD).map_err(|e| {
-            tracing::error!(error = %e, "node catalogue refused");
-            match e {
-                CatalogueError::Signing(_) => ContentFailure::BadSignature,
-                CatalogueError::Invalid(_) => ContentFailure::Invalid,
-            }
-        })
+        let catalogue = NodeCatalogue::verify(&doc, &self.keys, DEFAULT_MAX_CATALOGUE_PAYLOAD)
+            .map_err(|e| {
+                tracing::error!(error = %e, "node catalogue refused");
+                match e {
+                    CatalogueError::Signing(_) => ContentFailure::BadSignature,
+                    CatalogueError::Invalid(_) => ContentFailure::Invalid,
+                }
+            })?;
+        if let Some(audience) = &self.audience
+            && let Err(why) = audience.admit(catalogue.audience.as_deref())
+        {
+            tracing::error!(error = %why, "node catalogue refused");
+            return Err(ContentFailure::Invalid);
+        }
+        Ok(catalogue)
     }
 
     /// Takes a fetched catalogue document into force, when it verifies, is not older and can
@@ -942,8 +1026,13 @@ impl Delivery {
                     held.persona_failures.remove(&entry.id);
                     continue;
                 }
+                if let Some(code) = refused_before(&held.refused_personas, &entry.id, entry) {
+                    held.persona_failures.insert(entry.id, code);
+                    continue;
+                }
                 match self.persona(&mut session, entry).await {
                     Ok(value) => {
+                        held.refused_personas.remove(&entry.id);
                         held.persona_failures.remove(&entry.id);
                         let kept = Kept {
                             entry: entry.clone(),
@@ -952,9 +1041,10 @@ impl Delivery {
                         };
                         held.personas.insert(entry.id, kept);
                     }
-                    Err(code) => {
-                        tracing::warn!(persona = %entry.id, code = %code, "delivered persona not taken");
-                        held.persona_failures.insert(entry.id, code);
+                    Err(why) => {
+                        tracing::warn!(persona = %entry.id, code = %why.code, "delivered persona not taken");
+                        held.persona_failures.insert(entry.id, why.code);
+                        remember(&mut held.refused_personas, entry.id, entry, why);
                     }
                 }
             }
@@ -969,12 +1059,19 @@ impl Delivery {
                     held.release_failures.remove(&entry.profile);
                     continue;
                 }
+                if let Some(code) = refused_before(&held.refused_releases, &entry.profile, entry) {
+                    held.release_failures.insert(entry.profile.clone(), code);
+                    continue;
+                }
                 let mut parts = Vec::new();
                 let taken = self.release(&mut session, entry, &mut parts).await;
                 // Kept only while the control plane is the reason it is not complete.
                 if matches!(
                     taken,
-                    Err(ContentFailure::Unreachable | ContentFailure::Missing)
+                    Err(Refusal {
+                        code: ContentFailure::Unreachable | ContentFailure::Missing,
+                        ..
+                    })
                 ) {
                     held.unfinished.insert(entry.profile.clone(), parts);
                 } else {
@@ -982,6 +1079,7 @@ impl Delivery {
                 }
                 match taken {
                     Ok(value) => {
+                        held.refused_releases.remove(&entry.profile);
                         held.release_failures.remove(&entry.profile);
                         let kept = Kept {
                             entry: entry.clone(),
@@ -990,9 +1088,16 @@ impl Delivery {
                         };
                         held.releases.insert(entry.profile.clone(), kept);
                     }
-                    Err(code) => {
-                        tracing::warn!(release = %entry.profile, code = %code, "delivered release not taken");
-                        held.release_failures.insert(entry.profile.clone(), code);
+                    Err(why) => {
+                        tracing::warn!(release = %entry.profile, code = %why.code, "delivered release not taken");
+                        held.release_failures
+                            .insert(entry.profile.clone(), why.code);
+                        remember(
+                            &mut held.refused_releases,
+                            entry.profile.clone(),
+                            entry,
+                            why,
+                        );
                     }
                 }
             }
@@ -1011,6 +1116,12 @@ impl Delivery {
             held.unfinished.retain(|profile, _| {
                 wanted.releases.contains(profile) && catalogue.release(profile).is_some()
             });
+            held.refused_personas
+                .retain(|id, _| catalogue.persona(*id).is_some());
+            held.refused_releases
+                .retain(|profile, _| catalogue.release(profile).is_some());
+            held.refused_worlds
+                .retain(|id, _| catalogue.worlds.iter().any(|w| &w.id == id));
             self.prune(&held);
         }
         self.install(&held)

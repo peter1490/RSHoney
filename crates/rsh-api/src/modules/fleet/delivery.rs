@@ -31,17 +31,20 @@ use serde_json::json;
 
 use super::model::{DEVELOPMENT_RELEASES_LABEL, ProfileVersion, ReleaseChannel};
 use super::state::{self, PublicationSummary};
-use super::{doc_response, exposure};
+use super::{doc_response, exposure, leaving};
 use crate::app::{ApiJson, ApiPath, AppState, Ctx, parse_json};
 use crate::audit::AuditEvent;
 use crate::auth::node::NodeRef;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
 use crate::modules::shared::{load, repo_of};
 use crate::modules::world::model::{GeneratedWorld, WorldDefinition, WorldSeverity};
-use crate::store::Repository;
+use crate::store::{Repository, Versioned};
 
 /// An unchanged node report is written again after this long.
 const REPORT_REFRESH: Duration = Duration::from_secs(60);
+/// A node's changing reports make at most one audit record in this long: a node that talks
+/// nonsense does not fill the log. The next record counts what was not recorded.
+const RECORD_EVERY: Duration = Duration::from_secs(60);
 /// Diagnostics of a refused bundle given back to the caller.
 const MAX_DIAGNOSTICS: usize = 20;
 /// Most node reports read at once.
@@ -108,6 +111,16 @@ pub struct NodeContent {
     pub reported_at: Timestamp,
     /// What it said.
     pub report: NodeReport,
+    /// When a change of its report was last written to the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<Timestamp>,
+    /// Changes since then that have no record of their own.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unrecorded: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The JSON of a persona as a node receives it; the catalogue names its hash.
@@ -295,12 +308,23 @@ async fn object_of_catalogue(
         .map_err(|e| ApiError::unavailable().detail(e.to_string()))
 }
 
-/// The farm node making the request; 403 for anything else, and for a node that is retired
-/// or no longer registered.
-pub async fn farm_node(ctx: &Ctx) -> Result<String, ApiError> {
+/// Which farm node is calling.
+pub(super) enum Caller {
+    /// A registered node that is not retired.
+    Member(String),
+    /// A machine of a removed node that has not stopped yet ([`leaving`]).
+    Leaving(Box<leaving::Leaving>),
+}
+
+/// The farm node making the request; 403 for anything else, and for one that is retired or
+/// no longer registered and that nothing tells to stop: it keeps what it holds.
+pub(super) async fn farm_caller(ctx: &Ctx) -> Result<Caller, ApiError> {
     let Some(NodeRef::FarmNode { name }) = &ctx.principal().node else {
         return Err(ApiError::new(ErrorCode::Forbidden));
     };
+    if let Some(l) = leaving::of_caller(ctx).await? {
+        return Ok(Caller::Leaving(Box::new(l)));
+    }
     let registered = repo_of::<FarmNode>(ctx)?
         .get(name)
         .await?
@@ -308,20 +332,28 @@ pub async fn farm_node(ctx: &Ctx) -> Result<String, ApiError> {
     if !registered {
         return Err(ApiError::new(ErrorCode::Forbidden));
     }
-    Ok(name.clone())
+    Ok(Caller::Member(name.clone()))
 }
 
 /// `GET /api/v1/nodes/catalogue`.
 pub async fn pull_catalogue(ctx: Ctx, headers: HeaderMap) -> Result<Response, ApiError> {
-    let node = farm_node(&ctx).await?;
-    state::documents_for_new_node(&ctx, &node).await?;
-    let doc: SignedDocument = state::catalogue_document(&ctx, &node).await?;
+    let key = match farm_caller(&ctx).await? {
+        Caller::Member(node) => {
+            state::documents_for_new_node(&ctx, &node).await?;
+            node
+        }
+        Caller::Leaving(l) => state::leaving_audience(&l.1.value.node),
+    };
+    let doc: SignedDocument = state::catalogue_document(&ctx, &key).await?;
     Ok(doc_response(&headers, &doc))
 }
 
 /// `GET /api/v1/nodes/objects/{sha256}`.
 pub async fn pull_object(ctx: Ctx, ApiPath(sha): ApiPath<String>) -> Result<Response, ApiError> {
-    let node = farm_node(&ctx).await?;
+    // A node that is leaving is given nothing more.
+    let Caller::Member(node) = farm_caller(&ctx).await? else {
+        return Err(ApiError::not_found("object"));
+    };
     let sha = Sha256Digest::parse(&sha).map_err(|_| ApiError::not_found("object"))?;
     let bytes = object_of_catalogue(&ctx, &node, sha)
         .await?
@@ -341,25 +373,40 @@ pub async fn post_report(
     ctx: Ctx,
     ApiJson(report): ApiJson<NodeReport>,
 ) -> Result<Response, ApiError> {
-    let node = farm_node(&ctx).await?;
+    let caller = farm_caller(&ctx).await?;
     report
         .check()
         .map_err(|e| ApiError::invalid_field("report", e.to_string()))?;
+    let (node, leaving) = match caller {
+        Caller::Member(node) => (node, None),
+        Caller::Leaving(l) => {
+            let (key, l) = *l;
+            (l.value.node, Some((key, l.value.content)))
+        }
+    };
     let repo = ctx.port::<dyn Repository<NodeContent>>()?;
-    let current = repo.get(&node).await?;
+    // What a leaving node says is kept with its record: its name may be another node's.
+    let current = match &leaving {
+        Some((_, content)) => content.clone().map(|value| Versioned { revision: 0, value }),
+        None => repo.get(&node).await?,
+    };
     let now = ctx.now();
     let unchanged = current.as_ref().is_some_and(|c| c.value.report == report);
-    // An unchanged report only says that the node is still there: its time is refreshed now
-    // and then, and there is nothing to audit.
-    let fresh = current.as_ref().is_some_and(|c| {
-        now.duration_since(c.value.reported_at)
-            .is_some_and(|d| d < REPORT_REFRESH)
-    });
+    let within = |since: Option<Timestamp>, long| {
+        since.is_some_and(|t| now.duration_since(t).is_some_and(|d| d < long))
+    };
+    let mut recorded_at = current.as_ref().and_then(|c| c.value.recorded_at);
+    let mut unrecorded = current.as_ref().map_or(0, |c| c.value.unrecorded);
     if unchanged {
+        // It only says that the node is still there: its time is refreshed now and then, and
+        // there is nothing to audit.
         ctx.nothing_to_audit();
-        if fresh {
+        if within(current.as_ref().map(|c| c.value.reported_at), REPORT_REFRESH) {
             return Ok(StatusCode::NO_CONTENT.into_response());
         }
+    } else if within(recorded_at, RECORD_EVERY) {
+        ctx.nothing_to_audit();
+        unrecorded = unrecorded.saturating_add(1);
     } else {
         ctx.audit_write(
             AuditEvent::object("node_release_report", &node)
@@ -370,15 +417,24 @@ pub async fn post_report(
                     "releases": report.releases.len(),
                     "problems": report.problems.len(),
                     "failed": report.failed.len(),
+                    "unrecorded_changes": unrecorded,
                 })),
         )
         .await?;
+        recorded_at = Some(now);
+        unrecorded = 0;
     }
     let next = NodeContent {
         node: node.clone(),
         reported_at: now,
         report,
+        recorded_at,
+        unrecorded,
     };
+    if let Some((key, _)) = leaving {
+        leaving::note_content(&ctx, &key, next).await?;
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     match current {
         Some(c) => repo.update(&node, c.revision, next).await?,
         None => repo.insert(&node, next).await?,

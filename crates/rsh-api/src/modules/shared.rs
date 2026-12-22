@@ -133,6 +133,10 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn before_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
     }
+    /// What follows a stored deletion; it cannot undo it.
+    fn after_delete<'a>(_ctx: &'a Ctx, _key: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
     /// What has to happen before a replacement is stored, for what the change takes away.
     fn before_replace<'a>(_ctx: &'a Ctx, _next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
         Box::pin(async { Ok(()) })
@@ -345,6 +349,7 @@ pub async fn delete_resource<R: Resource>(
     ctx.audit_write(AuditEvent::object(R::KIND, &key).before(&current.value))
         .await?;
     repo_of::<R>(&ctx)?.delete(&key, current.revision).await?;
+    R::after_delete(&ctx, &key).await;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

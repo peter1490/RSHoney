@@ -162,6 +162,11 @@ pub struct OperationSpec {
     pub events: Vec<(&'static str, SchemaFn)>,
     /// Long-lived response (server-sent events): no request timeout, no concurrency slot.
     pub stream: bool,
+    /// The caller's requests to it are counted apart from its other requests.
+    pub own_rate_limit: bool,
+    /// The handler may answer a success without an audit record, for a request that changes
+    /// nothing a record is for.
+    pub may_record_nothing: bool,
 }
 
 /// Builder of an [`OperationSpec`].
@@ -198,6 +203,8 @@ impl Op {
             not_found: true,
             events: Vec::new(),
             stream: false,
+            own_rate_limit: false,
+            may_record_nothing: false,
         })
     }
 
@@ -413,6 +420,18 @@ impl Op {
     /// The route reads sensitive data: the handler audits each access.
     pub fn audit_read(mut self) -> Self {
         self.0.audit = AuditPolicy::SensitiveRead;
+        self
+    }
+    /// Counts the caller's requests to this route apart from its other requests, so that
+    /// neither starves the other.
+    pub fn own_rate_limit(mut self) -> Self {
+        self.0.own_rate_limit = true;
+        self
+    }
+    /// The route is audited, but a call of it may change nothing to record: the handler says
+    /// so with [`crate::app::Ctx::nothing_to_audit`], which only such a route may.
+    pub fn may_record_nothing(mut self) -> Self {
+        self.0.may_record_nothing = true;
         self
     }
     /// The route changes nothing worth auditing (node pulls, previews, validation).

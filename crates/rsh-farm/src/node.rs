@@ -45,7 +45,9 @@ use tokio_util::task::TaskTracker;
 use crate::budget::{Budgets, Refusal as BudgetRefusal};
 use crate::catalog::Catalog;
 use crate::catalog::delivery::{CatalogueSource, Delivery, HttpsCatalogueSource, Wanted};
-use crate::config::{BusKind, FrontendKind, NodeConfig, OverBudget, RecorderSink, StateKind};
+use crate::config::{
+    Assignment, BusKind, FrontendKind, NodeConfig, OverBudget, RecorderSink, StateKind,
+};
 use crate::datagram::{InFlight, InFlightRefusal};
 use crate::decoy::BuiltDecoy;
 use crate::desired::{DesiredStateManager, PollOutcome, StateSource, Verified, trusted_keys};
@@ -101,13 +103,16 @@ pub(crate) fn node_catalogue(
         Some(source) => source,
         None => Arc::new(HttpsCatalogueSource::new(&config.desired_state)?),
     };
-    Ok(Some(Delivery::new(
-        source,
-        catalog.clone(),
-        trusted_keys(&config.desired_state)?,
-        state_dir,
-        env.clone(),
-    )))
+    Ok(Some(
+        Delivery::new(
+            source,
+            catalog.clone(),
+            trusted_keys(&config.desired_state)?,
+            state_dir,
+            env.clone(),
+        )
+        .for_node(&config.node.name),
+    ))
 }
 
 /// Name of the in-memory event stream.
@@ -606,7 +611,8 @@ impl Node {
                 config.node.state_dir.as_deref(),
                 env.clone(),
             )?,
-        };
+        }
+        .for_node(&config.node.name);
         // The last good desired state, read once: it sizes the twin pool (`twin_pools`)
         // before the pool starts, and is applied first below.
         let last_good = match desired.load_last_good() {
@@ -999,6 +1005,7 @@ impl Inner {
             releases: self.reconciler.releases_in_use(),
             problems: status.problems,
             failed: self.reconciler.build_failures(),
+            labelled_only: self.config.node.assignment == Assignment::Labelled,
         };
         tokio::select! {
             () = delivery.report(report) => {}

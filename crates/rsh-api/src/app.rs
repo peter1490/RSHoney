@@ -857,9 +857,13 @@ impl Ctx {
     }
 
     /// Says that this call of an audited operation changed nothing a record is for (a node
-    /// repeating its report). What does change is recorded with [`Ctx::audit_write`].
-    pub fn nothing_to_audit(&self) {
-        self.req.audited.store(true, Ordering::SeqCst);
+    /// repeating its report). What does change is recorded with [`Ctx::audit_write`]. Only an
+    /// operation declared [`crate::contract::Op::may_record_nothing`] may: any other answers
+    /// `audit_missing` as before.
+    pub(crate) fn nothing_to_audit(&self) {
+        if self.req.op.may_record_nothing {
+            self.req.audited.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Records a change that the very next state write commits (same transaction when the
@@ -1173,10 +1177,14 @@ async fn operation_inner(
             }
         }
     };
-    if principal.is_authenticated()
-        && let Err(wait) = state.0.principal_limiter.take(&principal.id, env.as_ref())
-    {
-        return header_problem(rate_limited(wait));
+    if principal.is_authenticated() {
+        let own = spec
+            .own_rate_limit
+            .then(|| format!("{}#{}", principal.id, spec.id));
+        let key = own.as_deref().unwrap_or(&principal.id);
+        if let Err(wait) = state.0.principal_limiter.take(key, env.as_ref()) {
+            return header_problem(rate_limited(wait));
+        }
     }
     let request_id = current_request_id().unwrap_or_default();
     let decision = if matches!(spec.access, Access::FeedKey) {

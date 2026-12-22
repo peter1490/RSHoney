@@ -112,7 +112,7 @@ pub async fn check(config: &NodeConfig, env: Arc<dyn Env>) -> CheckReport {
         config.node.state_dir.as_deref(),
         env.clone(),
     ) {
-        Ok(m) => m,
+        Ok(m) => m.for_node(&config.node.name),
         Err(e) => {
             report.errors.push(e.to_string());
             return report;

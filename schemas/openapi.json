@@ -20008,6 +20008,10 @@
               "null"
             ]
           },
+          "leaving": {
+            "description": "A farm node that was deleted or retired and has not stopped yet.",
+            "type": "boolean"
+          },
           "list_status": {
             "description": "What it said of its list: `applied`, `stale`, `refused`, `unreachable`, `missing`, or\n`unknown` for a word this control plane does not know (a newer node).",
             "type": [
@@ -20058,6 +20062,17 @@
             "description": "Farm node.",
             "type": "string"
           },
+          "recorded_at": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When a change of its report was last written to the audit log."
+          },
           "report": {
             "$ref": "#/components/schemas/NodeReport",
             "description": "What it said."
@@ -20065,6 +20080,12 @@
           "reported_at": {
             "$ref": "#/components/schemas/Timestamp",
             "description": "When."
+          },
+          "unrecorded": {
+            "description": "Changes since then that have no record of their own.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -20220,6 +20241,10 @@
             "$ref": "#/components/schemas/NodeKind",
             "description": "Kind."
           },
+          "leaving": {
+            "description": "A farm node that was deleted or retired and has not stopped yet. It is listed until it\nreports that it stopped, or its credential is revoked by hand.",
+            "type": "boolean"
+          },
           "name": {
             "description": "Name.",
             "type": "string"
@@ -20351,6 +20376,10 @@
               "$ref": "#/components/schemas/DecoyFailure"
             },
             "type": "array"
+          },
+          "labelled_only": {
+            "description": "The node serves only decoys labelled for it: an unlabelled one is not missing here.",
+            "type": "boolean"
           },
           "problems": {
             "default": [],
@@ -22809,7 +22838,7 @@
         "description": "Summary of a publication.",
         "properties": {
           "audiences": {
-            "description": "Audiences with a document (`farm`, `group:<name>`, `sensor:<id>`).",
+            "description": "Audiences with a document (`farm`, `farm:<node>`, `leaving:<node>`, `group:<name>`,\n`sensor:<id>`).",
             "items": {
               "type": "string"
             },
@@ -56272,7 +56301,7 @@
     },
     "/api/v1/desired-state/publish": {
       "post": {
-        "description": "Refused with `policy_violation` (each finding in `errors`) when the state does not validate, or when the world claimed by a deployed decoy's persona has an error-level finding. Each sensor group receives a document with its own decoys and sensors; farm nodes receive the complete state.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "Refused with `policy_violation` (each finding in `errors`) when the state does not validate, or when the world claimed by a deployed decoy's persona has an error-level finding. Each sensor group receives a document with its own decoys and sensors. Each farm node receives one for itself alone: every sensor and twin pool, the decoys not labelled for another node, and no other farm node.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "publishDesiredState",
         "responses": {
           "201": {
@@ -64607,7 +64636,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Requires `decoys.deploy_internal` (deception, admin).",
+        "description": "A change of `state` is published at once. Retiring or deleting a node whose credential was used makes it leave: it is told `down`, keeps receiving the kill list, and is revoked once it reports that it stopped.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "createFarmNode",
         "requestBody": {
           "content": {
@@ -65193,7 +65222,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Requires `decoys.deploy_internal` (deception, admin).",
+        "description": "A change of `state` is published at once. Retiring or deleting a node whose credential was used makes it leave: it is told `down`, keeps receiving the kill list, and is revoked once it reports that it stopped.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "replaceFarmNode",
         "parameters": [
           {
@@ -76079,7 +76108,7 @@
     },
     "/api/v1/node-credentials/{id}": {
       "delete": {
-        "description": "Requires `decoys.deploy_internal` (deception, admin).",
+        "description": "Immediate, for a node that is dead or in other hands. A node that still runs is then refused: it receives no switch and no change any more, keeps serving what it holds, and stops everything only when its last kill list is 24 h old (sooner if its own settings say so). Stop it on the machine. To remove a node that runs, delete or retire it instead: it is told to stop and revoked once it says it did.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "revokeNodeCredential",
         "parameters": [
           {
@@ -76272,7 +76301,7 @@
     },
     "/api/v1/node-credentials/{id}/rotate": {
       "post": {
-        "description": "The old credential keeps working for `overlap_seconds` (default one hour, at most seven days; 0 revokes it at once) so the node can install the new token, then expires. A credential rotates once; a revoked or expired one cannot rotate. Nodes cannot rotate their own credential.\n\nRequires `decoys.deploy_internal` (deception, admin).",
+        "description": "The old credential keeps working for `overlap_seconds` (default one hour, at most seven days; 0 revokes it at once) so the node can install the new token, then expires. A credential rotates once; a revoked or expired one cannot rotate, nor one of a removed node that is still to stop. Nodes cannot rotate their own credential.\n\nRequires `decoys.deploy_internal` (deception, admin).",
         "operationId": "rotateNodeCredential",
         "parameters": [
           {
@@ -76527,7 +76556,7 @@
     },
     "/api/v1/nodes/catalogue": {
       "get": {
-        "description": "Farm nodes only. It names personas and profile releases by content hash, with the generation of the desired state published with it. Supports `If-None-Match` with the returned `ETag`.\n\nNode credential (`rshn_…`) only.",
+        "description": "Farm nodes only. It names personas and profile releases by content hash, with the generation of the desired state published with it and, as `audience`, the node it is for. A removed node that has not stopped gets an empty one. Supports `If-None-Match` with the returned `ETag`.\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullNodeCatalogue",
         "parameters": [
           {
@@ -76692,7 +76721,7 @@
     },
     "/api/v1/nodes/desired-state": {
       "get": {
-        "description": "Supports `If-None-Match` with the returned `ETag` (304 when unchanged).\n\nNode credential (`rshn_…`) only.",
+        "description": "A farm node's document names it in `audience`. A deleted or retired farm node that has not stopped gets one with itself `down` and nothing to serve; a retired or deleted sensor, one that stops it. Supports `If-None-Match` with the returned `ETag` (304 when unchanged).\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullDesiredState",
         "parameters": [
           {
@@ -76857,7 +76886,7 @@
     },
     "/api/v1/nodes/kill-switches": {
       "get": {
-        "description": "Signed again when the published list is older than 30 s. A node says what it applies in two request headers, which the kill switches report per node: `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).\n\nNode credential (`rshn_…`) only.",
+        "description": "Every farm node that holds a credential gets it, removed or not. Signed again when the published list is older than 30 s. A node says what it applies in two request headers, which the kill switches report per node: `Rsh-Kill-Generation` (generation of the list it applies, 0 for none) and `Rsh-Kill-Status` (`applied`, `stale`, `refused`, `unreachable` or `missing`).\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullKillSwitches",
         "parameters": [
           {
@@ -77022,7 +77051,7 @@
     },
     "/api/v1/nodes/objects/{sha256}": {
       "get": {
-        "description": "Farm nodes only: the JSON of a persona, or a file of a profile release, by the SHA-256 of its bytes. Only objects of the published catalogue are served.\n\nNode credential (`rshn_…`) only.",
+        "description": "Farm nodes only: the JSON of a persona, or a file of a profile release, by the SHA-256 of its bytes. Only objects of the published catalogue are served, and none to a removed node.\n\nNode credential (`rshn_…`) only.",
         "operationId": "pullNodeObject",
         "parameters": [
           {
@@ -77183,7 +77212,7 @@
     },
     "/api/v1/nodes/report": {
       "post": {
-        "description": "Farm nodes only. Codes, identifiers and hashes; no free text. A report that differs from the node's last one is audited (`nodes.content.report`).\n\nNode credential (`rshn_…`) only.",
+        "description": "Farm nodes only. Codes, identifiers and hashes; no free text. A report that differs from the node's last one is audited (`nodes.content.report`), at most once a minute for one node: the next record counts the changes between. The report of a removed node is what lets its credential be revoked.\n\nNode credential (`rshn_…`) only.",
         "operationId": "reportNodeContent",
         "requestBody": {
           "content": {

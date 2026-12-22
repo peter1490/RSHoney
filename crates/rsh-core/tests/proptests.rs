@@ -315,6 +315,7 @@ proptest! {
             twin_pools: vec![],
             twins_disabled: false,
             internal_ranges: vec![],
+            audience: None,
         };
         let doc = state.sign(&key, &key_id).unwrap_or_else(|e| panic!("{e}"));
         let mut bytes = doc.payload.clone().into_bytes();

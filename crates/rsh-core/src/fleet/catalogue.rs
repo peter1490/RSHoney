@@ -173,6 +173,9 @@ pub struct NodeCatalogue {
     /// Worlds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub worlds: Vec<WorldEntry>,
+    /// The farm node this catalogue is for, as [`super::DesiredState::audience`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
 }
 
 fn world_id_ok(id: &str) -> bool {
@@ -190,6 +193,7 @@ impl NodeCatalogue {
             personas: Vec::new(),
             releases: Vec::new(),
             worlds: Vec::new(),
+            audience: None,
         }
     }
 
@@ -379,6 +383,9 @@ pub struct NodeReport {
     /// Decoys not built as published.
     #[serde(default)]
     pub failed: Vec<DecoyFailure>,
+    /// The node serves only decoys labelled for it: an unlabelled one is not missing here.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub labelled_only: bool,
 }
 
 impl NodeReport {

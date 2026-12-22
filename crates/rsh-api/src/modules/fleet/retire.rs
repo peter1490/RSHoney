@@ -44,33 +44,6 @@ pub(super) async fn live_credentials(ctx: &Ctx) -> Result<Credentials, ApiError>
     Ok(out)
 }
 
-/// Revokes every live credential of farm node `name`.
-pub(super) async fn revoke_farm_credentials(
-    ctx: &Ctx,
-    name: &str,
-    reason: &str,
-) -> Result<(), ApiError> {
-    let repo = ctx.port::<dyn Repository<NodeCredentialRecord>>()?;
-    let now = ctx.now();
-    for (key, v) in repo.scan(SCAN).await? {
-        let theirs = matches!(&v.value.node, NodeRef::FarmNode { name: n } if n == name);
-        if !theirs || v.value.revoked_at.is_some() || now >= v.value.expires_at {
-            continue;
-        }
-        let mut next = v.value;
-        next.revoked_at = Some(now);
-        ctx.audit_write(
-            AuditEvent::object("node_credential", next.id)
-                .action("node_credential.revoke")
-                .detail(json!({"node": next.node.label(), "reason": reason})),
-        )
-        .await?;
-        // A concurrent change fails the whole write: the caller tries again.
-        repo.update(&key, v.revision, next).await?;
-    }
-    Ok(())
-}
-
 /// The record of sensor `id` when it is retired or deleted (`Some(None)`: deleted), `None`
 /// while it is a sensor of the fleet.
 pub(super) async fn retired(ctx: &Ctx, id: &str) -> Result<Option<Option<Sensor>>, ApiError> {

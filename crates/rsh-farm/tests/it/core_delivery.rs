@@ -52,6 +52,8 @@ struct ControlPlane {
     quota: Option<u32>,
     /// Worlds of the next catalogue: id and the bytes the object store answers for it.
     worlds: Vec<(String, WorldEntry, Vec<u8>)>,
+    /// The node the next desired state and the next catalogue name.
+    audience: (Option<String>, Option<String>),
     reports: Vec<NodeReport>,
     /// Every object asked for.
     asked: Vec<Sha256Digest>,
@@ -260,6 +262,7 @@ impl Test {
                 cp.objects.insert(Sha256Digest::of(bytes), bytes.to_vec());
             }
         }
+        catalogue.audience = cp.audience.1.clone();
         let worlds = cp.worlds.clone();
         for (_, entry, bytes) in worlds {
             cp.objects.insert(entry.sha256, bytes);
@@ -269,7 +272,9 @@ impl Test {
             .sign(catalogue_key, &self.fleet.key_id)
             .expect("sign");
         cp.catalogue = Some(serde_json::to_vec(&document).expect("json"));
-        cp.desired = self.fleet.signed(&self.fleet.state(generation, decoys));
+        let mut state = self.fleet.state(generation, decoys);
+        state.audience = cp.audience.0.clone();
+        cp.desired = self.fleet.signed(&state);
     }
 
     /// The node's configuration: nothing but what the control plane delivers, signed
@@ -998,11 +1003,11 @@ async fn a_damaged_store_is_not_served() {
         .delivery_dir()
         .join("objects")
         .join(Sha256Digest::of(&persona).to_hex());
-    let mut bytes = std::fs::read(&stored).expect("stored persona");
-    if let Some(last) = bytes.last_mut() {
-        *last ^= 1;
-    }
-    std::fs::write(&stored, bytes).expect("damage");
+    // As long, and still a persona: only its hash says it is not the one.
+    let text = std::fs::read_to_string(&stored).expect("stored persona");
+    let damaged = text.replace("\"revision\":\"a\"", "\"revision\":\"z\"");
+    assert_ne!(damaged, text);
+    std::fs::write(&stored, damaged).expect("damage");
     test.down(true);
     let node = test.start(test.config()).await;
     assert!(favicon(&node, DECOY_IP).await.is_none());
@@ -1219,4 +1224,123 @@ async fn the_world_a_persona_takes_content_from_is_delivered_and_checked() {
         );
         assert_eq!(catalog.world("acme").expect("kept").meta.id, "acme");
     }
+    // Refused for what it is: not fetched again while the catalogue names it.
+    let asked = test.cp.0.lock().asked.len();
+    delivery.sync(&wanted).await;
+    assert_eq!(test.cp.0.lock().asked.len(), asked);
+    assert_eq!(delivery.status().await.problems.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_version_is_not_fetched_again_until_the_catalogue_names_another() {
+    let test = Test::new();
+    let forged = release("1", &ed25519_dalek::SigningKey::from_bytes(&[7; 32]));
+    let personas = [(test.fleet.persona, b"{\"not\":\"a persona\"}".to_vec())];
+    test.publish(
+        1,
+        vec![test.decoy()],
+        &personas,
+        std::slice::from_ref(&forged),
+    );
+    let node = test.start(test.config()).await;
+    let asked = test.cp.0.lock().asked.len();
+    assert!(asked > 0);
+    // Neither at the next polls, nor when a new generation names the same entries.
+    for generation in [1, 1, 2] {
+        test.publish(
+            generation,
+            vec![test.decoy()],
+            &personas,
+            std::slice::from_ref(&forged),
+        );
+        let _ = node.poll_now().await.expect("poll");
+    }
+    assert_eq!(test.cp.0.lock().asked.len(), asked);
+    let report = test.report();
+    assert_eq!(
+        (
+            problem(&report, CatalogueItemKind::Persona),
+            problem(&report, CatalogueItemKind::Release)
+        ),
+        (
+            Some(ContentFailure::Invalid),
+            Some(ContentFailure::BadSignature)
+        ),
+        "{report:?}"
+    );
+
+    // Another version under the same names is fetched and served.
+    let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
+    let signed = release("2", &test.signer);
+    test.publish(
+        3,
+        vec![test.decoy()],
+        &personas,
+        std::slice::from_ref(&signed),
+    );
+    let _ = node.poll_now().await.expect("poll");
+    assert_eq!(favicon(&node, DECOY_IP).await, Some(golden("favicon.http")));
+    assert_eq!(test.report().problems, vec![]);
+    node.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_node_takes_only_the_documents_that_are_for_it() {
+    let test = Test::new();
+    let personas = [(test.fleet.persona, persona(test.fleet.persona, "a"))];
+    let (v1, v2) = (release("1", &test.signer), release("2", &test.signer));
+    let publish = |generation, state: Option<&str>, catalogue: Option<&str>, v: &Release| {
+        test.cp.0.lock().audience = (state.map(str::to_owned), catalogue.map(str::to_owned));
+        test.publish(
+            generation,
+            vec![test.decoy()],
+            &personas,
+            std::slice::from_ref(v),
+        );
+    };
+    let running = || test.report().releases.first().map(|r| r.bundle_sha256);
+
+    // A control plane that names no node is still obeyed, until it has named this one.
+    publish(1, None, None, &v1);
+    let node = test.start(test.config()).await;
+    assert_eq!(node.generation(), Some(1));
+    publish(2, Some(NODE), Some(NODE), &v1);
+    let _ = node.poll_now().await.expect("its own");
+    assert_eq!(node.generation(), Some(2));
+
+    publish(3, Some("another-node"), Some(NODE), &v1);
+    let refused = node.poll_now().await.expect_err("another node's state");
+    assert!(refused.to_string().contains("another-node"), "{refused}");
+    publish(4, None, Some(NODE), &v1);
+    let refused = node.poll_now().await.expect_err("a state from before");
+    assert!(refused.to_string().contains("does not name"), "{refused}");
+    assert_eq!(node.generation(), Some(2));
+
+    for (generation, catalogue) in [(5, Some("another-node")), (6, None)] {
+        publish(generation, Some(NODE), catalogue, &v2);
+        let _ = node.poll_now().await.expect("the state is its own");
+        assert_eq!(node.generation(), Some(generation));
+        let report = test.report();
+        assert_eq!(
+            problem(&report, CatalogueItemKind::Catalogue),
+            Some(ContentFailure::Invalid),
+            "{catalogue:?}: {report:?}"
+        );
+        assert_eq!(running(), Some(v1.digest()), "{catalogue:?}");
+    }
+
+    // What was stored remembers it across a restart.
+    node.shutdown().await;
+    publish(7, None, None, &v2);
+    let node = test.start(test.config()).await;
+    node.poll_now().await.expect_err("a state from before");
+    assert_eq!(node.generation(), Some(6));
+    publish(8, Some(NODE), None, &v2);
+    let _ = node.poll_now().await.expect("the state is its own");
+    assert_eq!(
+        problem(&test.report(), CatalogueItemKind::Catalogue),
+        Some(ContentFailure::Invalid)
+    );
+    assert_eq!(running(), Some(v1.digest()));
+    node.shutdown().await;
 }

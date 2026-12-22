@@ -474,6 +474,10 @@ pub struct DesiredState {
     /// ([`is_internal_address`]). Changed only by two persons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub internal_ranges: Vec<IpNet>,
+    /// The farm node this document is for, in the signed bytes: a node refuses another's.
+    /// Absent in the documents of sensors and of older control planes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audience: Option<String>,
 }
 
 closed_enum! {

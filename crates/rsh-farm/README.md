@@ -219,6 +219,13 @@ malformed file, as an error even when a last good copy exists; the running node 
 current state and counts it (`desired_state_refused`). A pull that delivers nothing is counted
 as `desired_state_unreachable` instead.
 
+**Documents for this node.** The control plane names the farm node inside what it signs
+(`audience`), and `node.name` must be that name. A desired state or a node catalogue that
+names another node is refused. One that names no node is taken until the node has verified one
+that names it, and refused from then on, also after a restart. This holds for a
+`desired_state.file` used beside the URL too. A removed node is told to go `down`: it drains,
+and its kill switches still reach it until it has said so.
+
 **Tunnel frontend (`frontend.kind: tunnel`).** Thin sensors (rsh-edge) capture the packets
 sent to decoy addresses on their segment and forward them through WireGuard to the node,
 which answers as the decoy from a userspace TCP/IP stack (rsh-netstack) and feeds the same
@@ -329,13 +336,16 @@ Which wins:
   `bundle_keys`. A decoy with any other release, delivered or local, is served without the
   WebAssembly host (possible only with `require_bundle_signature` off).
 - TLS, HTTP/2 and NTLM personas, certificates and service descriptors stay local files.
+- A release the catalogue no longer names (a withdrawn one) keeps running until the node
+  restarts or the decoy changes. The control plane's health view says so.
 
 Content is stored by hash under `state_dir/delivery`, readable by the node only, written to a
 temporary file and renamed. Each object of a release is stored once its hash matches, so that
 a release of more objects than the control plane answers in one round is completed over the
 next ones; those of a release refused for good are removed. A release is used only once it is
 whole and passes the node's policy, and one that could not fit in `max_store_bytes` is not
-fetched. A new version that cannot be taken (unreachable, missing, wrong hash, unsigned or wrongly signed,
+fetched. A version refused for what it is (signature, format, the node's policy and limits) is
+not fetched again until the catalogue names another one, or the node restarts. A new version that cannot be taken (unreachable, missing, wrong hash, unsigned or wrongly signed,
 over a limit, a full disk, an older or forged catalogue) changes nothing: the version held
 keeps being served, across restarts too, where it is verified again. A changed persona or
 release rebuilds the decoys that use it and no other.
