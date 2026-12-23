@@ -25,6 +25,46 @@ pub struct StoreSeed {
     pub default_account: Option<String>,
     /// UIDVALIDITY of the empty INBOX given to unlisted principals without a default.
     pub empty_uid_validity: u32,
+    /// What the seeded mailboxes show of their past, by account. Absent: every mailbox looks
+    /// freshly filled.
+    #[serde(default)]
+    pub history: BTreeMap<String, AccountHistory>,
+    /// A mailbox made with CREATE (and its missing parents) is not subscribed. By default
+    /// it is.
+    #[serde(default)]
+    pub new_folders_unsubscribed: bool,
+    /// A mailbox name may hold the LIST wildcards `%` and `*`. By default CREATE and RENAME
+    /// refuse them.
+    #[serde(default)]
+    pub wildcard_names: bool,
+}
+
+/// The past of one account's mailboxes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AccountHistory {
+    /// The order LSUB lists subscribed mailboxes in (the order they were subscribed in).
+    /// Every name must be a subscribed folder of the account. Empty: folder order.
+    #[serde(default)]
+    pub subscription_order: Vec<String>,
+    /// Modification sequences (RFC 7162) by folder name.
+    #[serde(default)]
+    pub folders: BTreeMap<String, FolderHistory>,
+}
+
+/// The modification sequences of one folder.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FolderHistory {
+    /// HIGHESTMODSEQ of the folder. Absent: the highest of `modseq`, or 1.
+    #[serde(default)]
+    pub highest_modseq: Option<u64>,
+    /// MODSEQ by UID. A message not listed has `default_modseq`.
+    #[serde(default)]
+    pub modseq: BTreeMap<u32, u64>,
+    /// MODSEQ of the messages not listed (1 if absent).
+    #[serde(default)]
+    pub default_modseq: Option<u64>,
 }
 
 /// One account's folders.
@@ -100,6 +140,8 @@ pub(crate) struct MailboxState {
     pub quota_bytes: Option<u64>,
     /// Annotations of the server set by this principal.
     pub metadata: super::Annotations,
+    /// Subscribed mailboxes in subscription order; empty when folder order applies.
+    pub subscription_order: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -133,6 +175,8 @@ pub(crate) struct Msg {
     pub guid: String,
     pub recent: bool,
     pub modseq: u64,
+    /// Set for a message that was appended while the store served.
+    pub saved: Option<MailDate>,
 }
 
 impl FolderState {
@@ -262,6 +306,7 @@ impl MailboxSeed {
                     guid,
                     recent: m.recent,
                     modseq: 1,
+                    saved: None,
                 });
             }
             let next = last_uid.saturating_add(1);
@@ -280,6 +325,47 @@ impl MailboxSeed {
             folders,
             quota_bytes: self.quota_bytes,
             metadata: Default::default(),
+            subscription_order: Vec::new(),
         })
+    }
+}
+
+impl AccountHistory {
+    pub(crate) fn apply(&self, mb: &mut MailboxState, path: &str) -> Result<(), PersonaError> {
+        let mut order: Vec<String> = Vec::new();
+        for name in &self.subscription_order {
+            let Some(f) = mb.folders.iter().find(|f| same_folder(&f.name, name)) else {
+                return Err(perr(
+                    format!("{path}.subscription_order"),
+                    format!("unknown folder {name:?}"),
+                ));
+            };
+            if !f.subscribed || order.contains(&f.name) {
+                return Err(perr(
+                    format!("{path}.subscription_order"),
+                    format!("{name:?} is not subscribed or is listed twice"),
+                ));
+            }
+            order.push(f.name.clone());
+        }
+        mb.subscription_order = order;
+        for (name, h) in &self.folders {
+            let fpath = format!("{path}.folders.{name}");
+            let Some(f) = mb.folders.iter_mut().find(|f| same_folder(&f.name, name)) else {
+                return Err(perr(fpath, "unknown folder"));
+            };
+            let default = h.default_modseq.unwrap_or(1);
+            let mut highest = 1;
+            for m in &mut f.messages {
+                m.modseq = h.modseq.get(&m.uid).copied().unwrap_or(default).max(1);
+                highest = highest.max(m.modseq);
+            }
+            f.highest_modseq = match h.highest_modseq {
+                Some(n) if n >= highest => n,
+                Some(_) => return Err(perr(fpath, "highest_modseq is below a message's")),
+                None => highest,
+            };
+        }
+        Ok(())
     }
 }

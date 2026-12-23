@@ -1,0 +1,352 @@
+# Captured 2026-12-23 from lab/refs/dovecot-2.4.1: the seeded Maildirs of persona A, as the
+# reference serves them. Generated from lab/refs/dovecot-2.4.1/seed (see PROVENANCE.md).
+# Invented people, companies and content; reserved .example domains.
+delimiter: "."
+wildcard_names: true
+new_folders_unsubscribed: true
+empty_uid_validity: 1773650000
+accounts:
+  jsmith:
+    folders:
+      - name: Trash
+        special_use: '\Trash'
+        uid_validity: 1773650004
+        uid_next: 4
+        messages:
+          - uid: 3
+            flags: ['\Deleted', '\Seen']
+            internal_date: "2026-03-22T03:12:50+00:00"
+            raw: |
+              Return-Path: <offers@adventure-works.example>
+              Date: Sun, 22 Mar 2026 03:12:45 +0000
+              From: Offers <offers@adventure-works.example>
+              To: jsmith@northwind-trading.example
+              Subject: Limited time offer
+              Message-ID: <20260322031245.0001@adventure-works.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              This week only. Unsubscribe at any time.
+      - name: Archive
+        uid_validity: 1773650006
+        uid_next: 6
+        messages:
+          - uid: 4
+            flags: ['\Seen']
+            internal_date: "2026-01-12T10:00:03+00:00"
+            raw: |
+              Date: Mon, 12 Jan 2026 10:00:00 +0000
+              From: IT Support <it@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Your laptop replacement
+              Message-ID: <20260112100000.1010@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Your replacement laptop can be collected from the IT desk on Thursday.
+          - uid: 5
+            flags: ['\Seen']
+            internal_date: "2026-02-13T16:20:04+00:00"
+            raw: |
+              Date: Fri, 13 Feb 2026 16:20:00 +0000
+              From: HR <hr@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Holiday calendar 2026
+              Message-ID: <20260213162000.2020@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              The holiday calendar for 2026 is on the shared drive.
+      - name: Archive.2025
+        uid_validity: 1773650007
+        uid_next: 3
+        messages:
+          - uid: 2
+            flags: ['\Seen']
+            internal_date: "2025-12-10T12:00:02+00:00"
+            raw: |
+              Date: Wed, 10 Dec 2025 12:00:00 +0000
+              From: Maria Lopez <mlopez@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Year end stock count
+              Message-ID: <20251210120000.3030@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              The stock count is on 29 December. Please plan cover.
+      - name: Sent
+        special_use: '\Sent'
+        uid_validity: 1773650002
+        uid_next: 3
+        messages:
+          - uid: 1
+            flags: ['\Seen']
+            internal_date: "2026-03-17T15:11:10+00:00"
+            raw: |
+              Date: Tue, 17 Mar 2026 15:11:09 +0000
+              From: John Smith <jsmith@northwind-trading.example>
+              To: Maria Lopez <mlopez@northwind-trading.example>
+              Subject: Re: Q3 shipping schedule
+              Message-ID: <20260317151109.AAAA@northwind-trading.example>
+              In-Reply-To: <20260317140251.C3D4@northwind-trading.example>
+              References: <20260317140251.C3D4@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Looks fine to me. I will confirm the Rotterdam slot.
+
+              John
+          - uid: 2
+            flags: ['\Seen']
+            internal_date: "2026-03-19T17:02:01+00:00"
+            raw: |
+              Date: Thu, 19 Mar 2026 17:02:00 +0000
+              From: John Smith <jsmith@northwind-trading.example>
+              To: accounts@fabrikam.example
+              Subject: Payment of invoice 2026-118
+              Message-ID: <20260319170200.BBBB@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Invoice 2026-118 is scheduled for payment on 30 March.
+      - name: Drafts
+        special_use: '\Drafts'
+        uid_validity: 1773650003
+        uid_next: 2
+        messages:
+          - uid: 1
+            flags: ['\Seen', '\Draft']
+            internal_date: "2026-03-21T09:00:01+00:00"
+            raw: |
+              Date: Sat, 21 Mar 2026 09:00:00 +0000
+              From: John Smith <jsmith@northwind-trading.example>
+              To: Maria Lopez <mlopez@northwind-trading.example>
+              Subject: VPN access for the new warehouse
+              Message-ID: <20260321090000.DDDD@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Maria, the warehouse team needs VPN accounts. Draft list to follow.
+      - name: Junk
+        special_use: '\Junk'
+        subscribed: false
+        uid_validity: 1773650005
+        uid_next: 1
+      - name: INBOX
+        uid_validity: 1773650001
+        uid_next: 8
+        messages:
+          - uid: 1
+            flags: ['\Seen']
+            internal_date: "2026-03-16T09:14:05+00:00"
+            raw: |
+              Return-Path: <mlopez@northwind-trading.example>
+              Delivered-To: jsmith@northwind-trading.example
+              Date: Mon, 16 Mar 2026 09:14:02 +0000
+              From: Maria Lopez <mlopez@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Welcome to the new mail server
+              Message-ID: <20260316091402.A1B2@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+              Content-Transfer-Encoding: 7bit
+
+              Hi John,
+
+              The mail migration finished over the weekend. Your folders should look the
+              same as before. Tell me if anything is missing.
+
+              Maria
+          - uid: 2
+            flags: ['\Answered', '\Seen']
+            internal_date: "2026-03-17T14:02:55+00:00"
+            raw: |
+              Return-Path: <mlopez@northwind-trading.example>
+              Date: Tue, 17 Mar 2026 14:02:51 +0000
+              From: Maria Lopez <mlopez@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Cc: Logistics <logistics@northwind-trading.example>, ops@northwind-trading.example
+              Subject: Q3 shipping schedule
+              Message-ID: <20260317140251.C3D4@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: multipart/alternative; boundary="=_alt-7f3a"
+
+              This is a message with several parts in MIME format.
+
+              --=_alt-7f3a
+              Content-Type: text/plain; charset=utf-8
+              Content-Transfer-Encoding: quoted-printable
+
+              John,
+
+              Please check the Q3 shipping schedule before Friday =E2=80=93 the Rotterda=
+              m slot moved.
+
+              Maria
+
+              --=_alt-7f3a
+              Content-Type: text/html; charset=utf-8
+              Content-Transfer-Encoding: quoted-printable
+
+              <html><body><p>John,</p>
+              <p>Please check the Q3 shipping schedule before Friday =E2=80=93 the Rotte=
+              rdam slot moved.</p>
+              <p>Maria</p></body></html>
+
+              --=_alt-7f3a--
+          - uid: 3
+            flags: []
+            internal_date: "2026-03-18T07:45:14+00:00"
+            raw: |
+              Return-Path: <accounts@fabrikam.example>
+              Date: Wed, 18 Mar 2026 08:45:10 +0100
+              From: "Fabrikam Accounts" <accounts@fabrikam.example>
+              Sender: billing@fabrikam.example
+              Reply-To: accounts@fabrikam.example
+              To: jsmith@northwind-trading.example
+              Subject: Invoice 2026-118
+              Message-ID: <20260318074510.99F1@fabrikam.example>
+              MIME-Version: 1.0
+              Content-Type: multipart/mixed; boundary="----=_Part_118"
+
+              ------=_Part_118
+              Content-Type: text/plain; charset=us-ascii
+              Content-Disposition: inline
+
+              Dear Mr Smith,
+
+              Please find attached invoice 2026-118 for the March delivery.
+
+              ------=_Part_118
+              Content-Type: application/pdf; name="invoice-2026-118.pdf"
+              Content-Transfer-Encoding: base64
+              Content-Disposition: attachment; filename="invoice-2026-118.pdf"; size=190
+
+              JVBERi0xLjQKJSBGaWN0aW9uYWwgaW52b2ljZSBkb2N1bWVudCBmb3IgdGhlIGxhYiBtYWlsYm94
+              CjEgMCBvYmogPDwgL1R5cGUgL0NhdGFsb2cgPj4gZW5kb2JqCnRyYWlsZXIgPDwgL1Jvb3QgMSAw
+              IFIgPj4KJSVFT0YK
+
+              ------=_Part_118--
+          - uid: 5
+            flags: ['\Flagged', '\Seen']
+            internal_date: "2026-03-19T16:30:04+00:00"
+            raw: |
+              Return-Path: <mlopez@northwind-trading.example>
+              Date: Thu, 19 Mar 2026 16:30:00 +0000
+              From: Maria Lopez <mlopez@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Fwd: supplier quote
+              Message-ID: <20260319163000.E5F6@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: multipart/mixed; boundary="fwd-2026-0319"
+
+              --fwd-2026-0319
+              Content-Type: text/plain; charset=us-ascii
+
+              FYI, the quote we talked about is attached.
+
+              --fwd-2026-0319
+              Content-Type: message/rfc822
+              Content-Disposition: inline
+
+              Date: Thu, 19 Mar 2026 10:11:12 +0000
+              From: Ahmed Hassan <ahassan@tailwind-supplies.example>
+              To: Maria Lopez <mlopez@northwind-trading.example>
+              Subject: supplier quote
+              Message-ID: <20260319101112.7777@tailwind-supplies.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Hello Maria,
+
+              Our price for 400 pallet wraps is 3.10 per unit, valid for 30 days.
+
+              Regards,
+              Ahmed
+
+              --fwd-2026-0319--
+          - uid: 6
+            flags: ['\Seen', '$Forwarded']
+            internal_date: "2026-03-20T10:05:37+00:00"
+            raw: |
+              Return-Path: <jdupont@contoso.example>
+              Date: Fri, 20 Mar 2026 11:05:33 +0100
+              From: =?UTF-8?Q?Jos=C3=A9_Dupont?= <jdupont@contoso.example>
+              To: =?utf-8?B?Sm9obiBTbWl0aA==?= <jsmith@northwind-trading.example>
+              Subject: =?UTF-8?B?UsOpdW5pb24gZGUgbOKAmcOpcXVpcGU=?=
+              Message-ID: <20260320100533.0a0b@contoso.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=utf-8
+              Content-Transfer-Encoding: 8bit
+
+              Bonjour John,
+
+              La réunion est déplacée à mardi. Merci de confirmer.
+
+              José
+          - uid: 7
+            flags: []
+            internal_date: "2026-03-23T07:58:44+00:00"
+            recent: true
+            raw: |
+              Return-Path: <ops@northwind-trading.example>
+              Date: Mon, 23 Mar 2026 07:58:41 +0000
+              From: Operations <ops@northwind-trading.example>
+              To: John Smith <jsmith@northwind-trading.example>
+              Subject: Re: Q3 shipping schedule
+              Message-ID: <20260323075841.1122@northwind-trading.example>
+              In-Reply-To: <20260317140251.C3D4@northwind-trading.example>
+              References: <20260317140251.C3D4@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Confirmed with the haulier: Rotterdam loads on the 6th.
+  mlopez:
+    folders:
+      - name: INBOX
+        uid_validity: 1773660001
+        uid_next: 3
+        messages:
+          - uid: 1
+            flags: ['\Seen']
+            internal_date: "2026-03-17T15:11:11+00:00"
+            raw: |
+              Date: Tue, 17 Mar 2026 15:11:09 +0000
+              From: John Smith <jsmith@northwind-trading.example>
+              To: Maria Lopez <mlopez@northwind-trading.example>
+              Subject: Re: Q3 shipping schedule
+              Message-ID: <20260317151109.AAAA@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Looks fine to me. I will confirm the Rotterdam slot.
+
+              John
+          - uid: 2
+            flags: []
+            internal_date: "2026-03-18T09:30:02+00:00"
+            recent: true
+            raw: |
+              Date: Wed, 18 Mar 2026 09:30:00 +0000
+              From: IT Support <it@northwind-trading.example>
+              To: Maria Lopez <mlopez@northwind-trading.example>
+              Subject: Password change reminder
+              Message-ID: <20260318093000.4040@northwind-trading.example>
+              MIME-Version: 1.0
+              Content-Type: text/plain; charset=us-ascii
+
+              Your mail password expires in 14 days.
+history:
+  jsmith:
+    subscription_order: [INBOX, Sent, Drafts, Trash, Archive, Archive.2025]
+    folders:
+      Trash: {default_modseq: 2}
+      Archive: {default_modseq: 2}
+      Archive.2025: {default_modseq: 2}
+      Sent: {default_modseq: 2}
+      Drafts: {default_modseq: 2}
+      INBOX: {default_modseq: 2, modseq: {6: 3}, highest_modseq: 3}
+  mlopez:
+    subscription_order: [INBOX]
+    folders:
+      INBOX: {default_modseq: 2}

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::{
-    DateFormat, FinalToken, Identity, ImapReply, LineEnding, MechanismKind, PersonaError,
-    SessionLimits, StartTlsPipelined, ViolationAction, check_mechanisms, check_range, check_verbs,
-    perr,
+    DateFormat, FinalToken, Identity, ImapReply, LineEnding, LoginPenalty, MechanismKind,
+    PersonaError, SessionLimits, StartTlsPipelined, ViolationAction, check_mechanisms, check_range,
+    check_verbs, perr,
 };
 use crate::template::Template;
 
@@ -38,6 +38,7 @@ pub const IMAP_VERBS: &[&str] = &[
     "CHECK",
     "CLOSE",
     "UNSELECT",
+    "REPLACE",
     "EXPUNGE",
     "SEARCH",
     "SORT",
@@ -61,12 +62,73 @@ pub const IMAP_VERBS: &[&str] = &[
     "NOTIFY",
 ];
 
+/// Reasons `errors.argument_errors` knows.
+pub(crate) const ARGUMENT_REASONS: &[&str] = &[
+    "incomplete",
+    "reference",
+    "pattern",
+    "unterminated_string",
+    "invalid_message_set",
+    "unknown_fetch_item",
+    "missing_paren",
+    "invalid_section",
+    "invalid_system_flag",
+    "unknown_search_key",
+    "missing_search_value",
+    "unknown_sort_key",
+    "unknown_thread_algorithm",
+    "invalid_status_item",
+    "missing_command",
+    "unknown_uid_command",
+    "unknown_preview_modifier",
+    "invalid_atom_byte",
+    "atom_8bit",
+    "nul_in_string",
+    "bare_cr",
+    "unexpected_paren",
+    "invalid_literal_size",
+    "missing_lf_after_literal",
+    "invalid_id",
+    "unknown_select_option",
+    "select_options_non_atoms",
+    "qresync_not_enabled",
+    "empty_fetch_list",
+    "empty_sort_program",
+    "empty_status_list",
+    "unclosed_section",
+    "partial_start",
+    "partial_end",
+    "partial_unclosed",
+    "partial_trailing",
+    "invalid_date",
+    "no_arguments",
+    "missing_message_size",
+    "invalid_search_date",
+    "invalid_search_size",
+    "invalid_search_interval",
+    "missing_search_argument",
+    "empty_search_list",
+    "recursivematch_alone",
+    "unknown_list_select",
+    "unknown_list_return",
+    "extra_arguments",
+    "invalid_sort_argument",
+    "sort_ends_reverse",
+    "missing_search_parameters",
+    "unknown_fetch_modifier",
+    "invalid_replace_sequence",
+];
+
 /// Complete description of one IMAP product build as served by one decoy.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapPersona {
     /// Who the host is.
     pub identity: Identity,
+    /// What differs while the client is not authenticated, for products that serve the login
+    /// phase separately and answer differently there. Absent: nothing differs.
+    #[serde(default)]
+    pub not_authenticated: Option<ImapNotAuthenticated>,
     /// Format of `{date}`. Absent: `{date}` renders empty.
     #[serde(default)]
     pub date_format: Option<DateFormat>,
@@ -153,10 +215,34 @@ pub struct ImapNotify {
     pub poll_secs: u64,
     /// Tagged OK of NOTIFY.
     pub ok: ImapReply,
-    /// An event type the server does not offer (`{arg}`: those it does).
+    /// An event type the server does not offer (`{arg}`: those it does, or the refused ones
+    /// with `bad_event_names_refused`).
     pub bad_event: ImapReply,
+    /// `{arg}` of `bad_event` names the event types asked for that are not offered.
+    #[serde(default)]
+    pub bad_event_names_refused: bool,
     /// Events that may not be asked for together (RFC 5465 §5).
     pub bad_arguments: ImapReply,
+    /// MessageNew without MessageExpunge or the reverse. Absent: `bad_arguments`. With
+    /// this or `flag_change_requires`, the pairs are checked before the events on offer.
+    #[serde(default)]
+    pub new_expunge_required: Option<ImapReply>,
+    /// FlagChange or AnnotationChange without MessageNew. Absent: `bad_arguments`.
+    #[serde(default)]
+    pub flag_change_requires: Option<ImapReply>,
+    /// An event name RFC 5465 does not know is `bad_arguments`, not `bad_event`.
+    #[serde(default)]
+    pub unknown_names_are_arguments: bool,
+    /// `NOTIFY SET` without event groups is accepted and watches nothing.
+    #[serde(default)]
+    pub empty_set_ok: bool,
+    /// The initial `STATUS` of `NOTIFY SET STATUS` also carries UNSEEN.
+    #[serde(default)]
+    pub status_unseen: bool,
+    /// The initial `STATUS` lines come INBOX first, then in the store's order of mailboxes
+    /// (otherwise by name).
+    #[serde(default)]
+    pub status_inbox_first: bool,
     /// More mailboxes than `limits.notify_mailboxes_max`.
     pub too_complex: ImapReply,
 }
@@ -260,6 +346,9 @@ pub struct ImapSort {
     pub sort_ok: ImapReply,
     /// Tagged OK of THREAD.
     pub thread_ok: ImapReply,
+    /// A THREAD that finds nothing sends `* THREAD ` with its space.
+    #[serde(default)]
+    pub empty_thread_space: bool,
 }
 
 impl ImapAcl {
@@ -439,6 +528,31 @@ pub enum MailboxQuoting {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapSyntax {
+    /// `\\x` in a quoted string stands for `x`, whatever `x` is. By default only `\"` and
+    /// `\\\\` are escapes.
+    #[serde(default)]
+    pub lenient_quoted_escapes: bool,
+    /// Spaces after the last argument of a command are passed over.
+    #[serde(default)]
+    pub trailing_space_ignored: bool,
+    /// `BODY[0]` and `BODY[0.MIME]` are taken as sections, of nothing.
+    #[serde(default)]
+    pub part_zero: bool,
+    /// `CHANGEDSINCE 0` is taken.
+    #[serde(default)]
+    pub changed_since_zero: bool,
+    /// Longest tag accepted; a longer one is no usable tag. Absent: no bound of its own.
+    #[serde(default)]
+    pub tag_max: Option<usize>,
+    /// How the argument of ID is read.
+    #[serde(default)]
+    pub id_arguments: IdArguments,
+    /// A FETCH partial may give no length (`<10>`) or a length of 0.
+    #[serde(default)]
+    pub open_partials: bool,
+    /// `SELECT x ()` is SELECT without parameters.
+    #[serde(default)]
+    pub empty_select_options: bool,
     /// Line endings accepted.
     pub line_ending: LineEnding,
     /// Verbs and keywords are matched case-insensitively (RFC behaviour). If false, only
@@ -458,6 +572,34 @@ pub struct ImapSyntax {
     /// Order of the untagged EXPUNGE responses when several messages go at once.
     #[serde(default)]
     pub expunge_order: ExpungeOrder,
+    /// `* n RECENT` follows the removal of recent messages.
+    #[serde(default)]
+    pub recent_after_expunge: bool,
+    /// Verbs (upper case) whose surplus arguments are ignored instead of being an error. For
+    /// SELECT and EXAMINE: surplus words after the mailbox name that are not a parameter list.
+    #[serde(default)]
+    pub extra_arguments_ignored: Vec<String>,
+    /// Upper-case verb → verb the engine implements, such as `XLIST: LIST`.
+    #[serde(default)]
+    pub verb_aliases: BTreeMap<String, String>,
+    /// A STORE with no flags after the item name succeeds and changes nothing.
+    #[serde(default)]
+    pub empty_store_accepted: bool,
+    /// STORE rejects a `\Name` flag that is not a system flag (`invalid_system_flag`).
+    #[serde(default)]
+    pub system_flags_only: bool,
+    /// A line holding only a tag is a command without a verb (tagged), not a bad tag.
+    #[serde(default)]
+    pub bare_tag_is_missing_command: bool,
+    /// The line is checked as it arrives. A byte no tag may hold (`errors.missing_tag`), a
+    /// control or 8-bit byte in the command name (`missing_command`) and a lexical error of
+    /// the arguments (`invalid_atom_byte`, `atom_8bit`, `nul_in_string`, `bare_cr`,
+    /// `unexpected_paren`, `invalid_literal_size`, `missing_lf_after_literal`, keys of
+    /// `errors.argument_errors`) are answered without waiting for the end of the line, the
+    /// rest of which is dropped; so is a line that is already too long. After
+    /// authentication the arguments of a command that takes none are not checked.
+    #[serde(default)]
+    pub streaming_checks: bool,
 }
 
 /// One check before an IMAP command runs.
@@ -656,6 +798,96 @@ pub struct ImapErrors {
     pub bad_limit_reply: ImapReply,
     /// Untagged response sent when the service shuts down.
     pub shutdown: ImapReply,
+    /// Replies to particular kinds of malformed arguments, keyed `VERB:reason` or `reason`;
+    /// anything not listed gets `syntax_error`. Reasons: `incomplete` (the command ended where
+    /// an argument was expected), `reference` and `pattern` (LIST ends before or after the
+    /// reference), `unterminated_string`, `invalid_message_set`, `unknown_fetch_item`,
+    /// `missing_paren`, `invalid_section`, `invalid_system_flag`, `unknown_search_key`,
+    /// `missing_search_value`, `unknown_sort_key`, `unknown_thread_algorithm`,
+    /// `invalid_status_item`, `missing_command`, `unknown_uid_command`. `{arg}` is the
+    /// offending word.
+    #[serde(default)]
+    pub argument_errors: BTreeMap<String, ImapReply>,
+    /// Commands the product knows but refuses whatever their arguments, by verb, once the
+    /// client is authenticated (a feature that is compiled in and switched off).
+    #[serde(default)]
+    pub refused_commands: BTreeMap<String, ImapReply>,
+    /// A command that is not answered `BAD` sets the BAD count back to zero, so `bad_limit`
+    /// counts consecutive bad commands.
+    #[serde(default)]
+    pub bad_count_resets_on_success: bool,
+}
+
+/// What differs while the client is not authenticated. Every field left out keeps the value of
+/// the main section.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapNotAuthenticated {
+    /// Replaces `syntax.tag_max`.
+    #[serde(default)]
+    pub tag_max: Option<usize>,
+    /// Replaces `syntax.id_arguments`.
+    #[serde(default)]
+    pub id_arguments: Option<IdArguments>,
+    /// Replaces `limits.line_max`.
+    #[serde(default)]
+    pub line_max: Option<usize>,
+    /// Longest AUTHENTICATE line, initial response included, where `line_max` above is
+    /// shorter. Absent: `line_max` holds for it too.
+    #[serde(default)]
+    pub sasl_line_max: Option<usize>,
+    /// Replaces `limits.literal_max`.
+    #[serde(default)]
+    pub literal_max: Option<u64>,
+    /// Replaces `errors.over_long_line`.
+    #[serde(default)]
+    pub over_long_line: Option<OverLongLine>,
+    /// Replaces `errors.unknown_command`.
+    #[serde(default)]
+    pub unknown_command: Option<ImapReply>,
+    /// Replaces `errors.syntax_error`.
+    #[serde(default)]
+    pub syntax_error: Option<ImapReply>,
+    /// Replaces `errors.missing_tag`.
+    #[serde(default)]
+    pub missing_tag: Option<ImapReply>,
+    /// Replaces `errors.empty_line`.
+    #[serde(default)]
+    pub empty_line: Option<ImapReply>,
+    /// Replaces `errors.argument_errors` entirely (what is not listed gets the syntax error
+    /// of this phase).
+    #[serde(default)]
+    pub argument_errors: BTreeMap<String, ImapReply>,
+    /// Reasons of `argument_errors` whose reply does not count toward `bad_limit`, for
+    /// products whose command reader answers them without counting the command.
+    #[serde(default)]
+    pub uncounted_errors: Vec<String>,
+    /// Bad commands in this phase after which the connection is closed; the count is never
+    /// reset and does not carry over to the authenticated phase.
+    #[serde(default)]
+    pub bad_limit: Option<u32>,
+    /// Sent when `bad_limit` is reached. Replaces `errors.bad_limit_reply`.
+    #[serde(default)]
+    pub bad_limit_reply: Option<ImapReply>,
+    /// The command reaching `bad_limit` gets no reply of its own, only `bad_limit_reply`.
+    #[serde(default)]
+    pub bad_limit_replaces_reply: bool,
+    /// Replaces `replies.capability_ok`.
+    #[serde(default)]
+    pub capability_ok: Option<ImapReply>,
+    /// Replaces `replies.noop_ok`.
+    #[serde(default)]
+    pub noop_ok: Option<ImapReply>,
+    /// Replaces `replies.logout_ok`.
+    #[serde(default)]
+    pub logout_ok: Option<ImapReply>,
+    /// Replaces `id.ok`.
+    #[serde(default)]
+    pub id_ok: Option<ImapReply>,
+    /// ENABLE is accepted before authentication (list it in `commands.not_authenticated`):
+    /// an empty `* ENABLED` and this reply, enabling nothing.
+    #[serde(default)]
+    pub enable_ok: Option<ImapReply>,
 }
 
 /// What to do with a non-synchronising literal above the limit.
@@ -702,6 +934,13 @@ pub struct ImapStartTls {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapAuth {
+    /// The characters a user name may hold; one with another is refused without asking the
+    /// password database, as `rejected_early` is. Absent: any.
+    #[serde(default)]
+    pub username_chars: Option<String>,
+    /// A line of an AUTHENTICATE exchange that begins with a space or a tab is not base64.
+    #[serde(default)]
+    pub continuation_untrimmed: bool,
     /// Successful LOGIN (`CAPABILITY {capabilities}` in the code advertises the new list).
     pub login_ok: ImapReply,
     /// Successful AUTHENTICATE.
@@ -740,6 +979,9 @@ pub struct ImapAuth {
     pub cancelled: ImapReply,
     /// SASL response that is not valid base64.
     pub bad_base64: ImapReply,
+    /// An initial response that is not base64. Absent: `bad_base64`.
+    #[serde(default)]
+    pub bad_base64_initial: Option<ImapReply>,
     /// Failed logins allowed per connection. Absent: no limit.
     #[serde(default)]
     pub max_failures: Option<u32>,
@@ -747,6 +989,30 @@ pub struct ImapAuth {
     /// closing). Absent: silent close.
     #[serde(default)]
     pub too_many_failures: Option<ImapReply>,
+    /// Untagged response sent before `login_disabled` (an `[ALERT]`, for one).
+    #[serde(default)]
+    pub login_disabled_untagged: Option<ImapReply>,
+    /// Mechanisms answered with `login_disabled`, not `unsupported`, while LOGINDISABLED is
+    /// advertised and they are not.
+    #[serde(default)]
+    pub login_disabled_mechanisms: Vec<String>,
+    /// Up to this many random milliseconds are added to the delay of a failed LOGIN or
+    /// AUTHENTICATE, for products whose failure delay varies.
+    #[serde(default)]
+    pub failure_jitter_ms: u64,
+    /// The per-address penalty applied before an attempt is answered.
+    #[serde(default)]
+    pub penalty: Option<LoginPenalty>,
+    /// The answer to an attempt the server refuses without asking its password database: a
+    /// PLAIN response that does not have three fields, an empty user name, or a refused
+    /// authorization identity. Its delay is used (with the jitter) instead of that of the
+    /// other failures, and it counts for the penalty. Absent: `authenticate_failed` or
+    /// `login_failed`.
+    #[serde(default)]
+    pub rejected_early: Option<ImapReply>,
+    /// A PLAIN authorization identity other than the user name is refused.
+    #[serde(default)]
+    pub foreign_authzid_refused: bool,
 }
 
 /// One field of the ID response.
@@ -779,6 +1045,14 @@ pub struct ImapEnable {
     pub enableable: Vec<String>,
     /// Tagged OK.
     pub ok: ImapReply,
+    /// The `* ENABLED` line names every enableable capability that was asked for, enabled
+    /// before or not, and is left out when there is none; ENABLE without arguments is
+    /// accepted.
+    #[serde(default)]
+    pub list_requested: bool,
+    /// `[HIGHESTMODSEQ …]` of a newly enabled CONDSTORE comes before the `* ENABLED` line.
+    #[serde(default)]
+    pub modseq_first: bool,
 }
 
 /// One namespace of the NAMESPACE response.
@@ -826,6 +1100,23 @@ pub struct ImapList {
     /// Attributes of the reply to `LIST "" ""` (the hierarchy delimiter query).
     #[serde(default = "default_root_attributes")]
     pub root_attributes: Vec<String>,
+    /// An extended LIST (RFC 5258) carries only the attributes its options ask for:
+    /// children and special-use attributes are not added on their own.
+    #[serde(default)]
+    pub extended_only_requested: bool,
+    /// `\Subscribed` comes before the children attribute.
+    #[serde(default)]
+    pub subscribed_first: bool,
+    /// LSUB carries special-use attributes.
+    #[serde(default)]
+    pub lsub_special_use: bool,
+    /// The `CHILDINFO` tag of an extended response is written as an atom, not quoted.
+    #[serde(default)]
+    pub childinfo_atom: bool,
+    /// A missing parent of a listed mailbox is listed for any pattern (not only for `%`),
+    /// with these attributes instead of `\Noselect`. Absent: only for `%`, as `\Noselect`.
+    #[serde(default)]
+    pub missing_parent_attributes: Option<Vec<String>>,
 }
 
 fn default_notify_mailboxes() -> usize {
@@ -862,6 +1153,15 @@ fn default_root_attributes() -> Vec<String> {
 pub struct ImapStatusCommand {
     /// Tagged OK.
     pub ok: ImapReply,
+    /// Tagged OK of a STATUS of the selected mailbox. Absent: `ok`.
+    #[serde(default)]
+    pub ok_selected: Option<ImapReply>,
+    /// Order of the items in `* STATUS`, upper case. Empty: the order asked for.
+    #[serde(default)]
+    pub item_order: Vec<String>,
+    /// `* STATUS` repeats the mailbox name as the client wrote it (`InBox`).
+    #[serde(default)]
+    pub echo_requested_name: bool,
 }
 
 /// When an untagged SELECT line is sent.
@@ -919,8 +1219,21 @@ impl<'de> Deserialize<'de> for SelectLine {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapSelect {
+    /// Every SELECT or EXAMINE whose argument list reads closes the selected mailbox before
+    /// anything else is said about it, also one that then fails.
+    #[serde(default)]
+    pub closes_first: bool,
     /// Untagged lines, in order.
     pub untagged: Vec<SelectLine>,
+    /// Untagged lines (the text after `* `, with `{flags}` and `{permanent_flags}`) sent
+    /// when the selected mailbox gains a keyword, ahead of the change that brought it.
+    /// Empty: nothing is said.
+    #[serde(default)]
+    pub keyword_update: Vec<Template>,
+    /// Messages that arrive in the selected mailbox during the session are `\Recent` for
+    /// it, and `* n RECENT` follows the `EXISTS`.
+    #[serde(default)]
+    pub new_messages_recent: bool,
     /// Tagged OK of SELECT.
     pub ok_read_write: ImapReply,
     /// Tagged OK of EXAMINE.
@@ -951,6 +1264,99 @@ pub struct ImapMailboxCommands {
     pub invalid_name: ImapReply,
     /// The store's folder limit is reached.
     pub limit_reached: ImapReply,
+    /// CREATE or RENAME with an empty name. Absent: `invalid_name`.
+    #[serde(default)]
+    pub empty_name: Option<ImapReply>,
+    /// Characters a mailbox name may not contain besides what the store refuses.
+    #[serde(default)]
+    pub forbidden_name_chars: String,
+    /// SUBSCRIBE of a mailbox that does not exist. Absent: `errors.no_such_mailbox`.
+    #[serde(default)]
+    pub subscribe_missing: Option<ImapReply>,
+    /// UNSUBSCRIBE of a mailbox that does not exist succeeds.
+    #[serde(default)]
+    pub unsubscribe_missing_ok: bool,
+    /// DELETE of a mailbox with children removes it and keeps them (needs a store that can).
+    #[serde(default)]
+    pub delete_parent_keeps_children: bool,
+    /// What a mailbox name is refused for, tried in order before the store is asked. They
+    /// hold for every command that names a mailbox except LIST, LSUB and SUBSCRIBE. With
+    /// rules, CREATE drops one trailing delimiter; without, all of them.
+    #[serde(default)]
+    pub name_rules: Vec<NameRule>,
+    /// `DELETE ""`. Absent: treated as any other name.
+    #[serde(default)]
+    pub delete_root: Option<ImapReply>,
+    /// RENAME onto the same name. Absent: the store's answer.
+    #[serde(default)]
+    pub rename_same: Option<ImapReply>,
+    /// RENAME of INBOX. Absent: the store's answer.
+    #[serde(default)]
+    pub rename_inbox: Option<ImapReply>,
+    /// RENAME onto a mailbox that exists. Absent: `already_exists`.
+    #[serde(default)]
+    pub rename_target_exists: Option<ImapReply>,
+}
+
+/// One thing that makes a mailbox name unacceptable.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NameRule {
+    /// What is looked for.
+    pub when: NameFault,
+    /// The characters or prefix of `contains` and `starts_with`.
+    #[serde(default)]
+    pub value: String,
+    /// The tagged answer.
+    pub reply: ImapReply,
+}
+
+/// What a [`NameRule`] looks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NameFault {
+    /// The empty name.
+    Empty,
+    /// Starts with the hierarchy delimiter.
+    LeadingDelimiter,
+    /// Ends with the hierarchy delimiter.
+    TrailingDelimiter,
+    /// Two hierarchy delimiters in a row.
+    AdjacentDelimiters,
+    /// Has one of the characters of `value`.
+    Contains,
+    /// Starts with `value`.
+    StartsWith,
+}
+
+impl NameRule {
+    pub(crate) fn matches(&self, name: &str, delimiter: char) -> bool {
+        match self.when {
+            NameFault::Empty => name.is_empty(),
+            NameFault::LeadingDelimiter => name.starts_with(delimiter),
+            NameFault::TrailingDelimiter => name.ends_with(delimiter),
+            NameFault::AdjacentDelimiters => name
+                .chars()
+                .zip(name.chars().skip(1))
+                .any(|(a, b)| a == delimiter && b == delimiter),
+            NameFault::Contains => name.chars().any(|c| self.value.contains(c)),
+            NameFault::StartsWith => !self.value.is_empty() && name.starts_with(&self.value),
+        }
+    }
+}
+
+/// How the argument of ID (RFC 2971) is read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IdArguments {
+    /// `NIL` or a list of name and value pairs; anything else is a syntax error.
+    #[default]
+    Pairs,
+    /// As above, but also no argument at all, a last name without its value and anything
+    /// behind the list; what is not of that form is `invalid_id`.
+    KeyedList,
+    /// Anything whose parentheses close.
+    Any,
 }
 
 /// Where the implicit UID of a UID FETCH goes.
@@ -1015,6 +1421,17 @@ pub enum Rfc2231Mode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapFetch {
+    /// Items written ahead of the rest (`FLAGS`, `UID`, …), each group in the order it was
+    /// asked for. Empty: all in the order asked.
+    #[serde(default)]
+    pub items_ahead: Vec<String>,
+    /// A header field name the client quoted is quoted in the answer.
+    #[serde(default)]
+    pub header_fields_keep_quotes: bool,
+    /// SAVEDATE of the messages the store did not see arrive, as a date-time
+    /// (`23-Dec-2026 10:00:00 +0000`). Absent: their INTERNALDATE.
+    #[serde(default)]
+    pub seeded_save_date: Option<String>,
     /// Tagged OK.
     pub ok: ImapReply,
     /// Position of the implicit UID item of UID FETCH.
@@ -1045,6 +1462,20 @@ pub struct ImapFetch {
     /// How a BODY[…] section of a missing part is sent.
     #[serde(default)]
     pub missing_section: MissingSection,
+    /// The `FLAGS (\Seen)` of an implicitly read message comes before the other items
+    /// instead of last.
+    #[serde(default)]
+    pub implicit_seen_first: bool,
+    /// BINARY data is always a literal8 (`~{n}`), not only when it holds a NUL.
+    #[serde(default)]
+    pub binary_literal8: bool,
+    /// Once CONDSTORE is on, a FETCH that asks for FLAGS carries MODSEQ unasked.
+    #[serde(default = "yes")]
+    pub modseq_with_flags: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// SEARCH.
@@ -1069,8 +1500,17 @@ pub struct ImapSearch {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapStoreCommand {
+    /// MODSEQ is written ahead of FLAGS in the answers of STORE.
+    #[serde(default)]
+    pub modseq_first: bool,
     /// Tagged OK.
     pub ok: ImapReply,
+    /// STORE in a mailbox opened with EXAMINE. Absent: `errors.read_only`.
+    #[serde(default)]
+    pub read_only: Option<ImapReply>,
+    /// No untagged FETCH for a message the STORE did not change.
+    #[serde(default)]
+    pub unchanged_silent: bool,
 }
 
 /// COPY and MOVE.
@@ -1089,12 +1529,34 @@ pub struct ImapCopy {
     pub move_copyuid: Option<ImapReply>,
     /// Destination does not exist.
     pub trycreate: ImapReply,
+    /// MOVE works in a mailbox opened with EXAMINE (contrary to RFC 6851).
+    #[serde(default)]
+    pub move_in_read_only: bool,
+    /// `UID COPY` or `UID MOVE` that names no message; the destination is not looked at.
+    /// Absent: it is, and the answer is `copy_ok` or `move_ok`.
+    #[serde(default)]
+    pub no_messages: Option<ImapReply>,
+}
+
+/// The answers of REPLACE (RFC 8508).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapReplace {
+    /// The untagged answer naming the new message (`{uid_validity}`, `{uid}`).
+    pub saved: ImapReply,
+    /// Tagged OK.
+    pub ok: ImapReply,
+    /// UID REPLACE of a UID that is not there.
+    pub no_such_uid: ImapReply,
 }
 
 /// APPEND.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImapAppend {
+    /// REPLACE (RFC 8508). Absent, though offered: the syntax error.
+    #[serde(default)]
+    pub replace: Option<ImapReplace>,
     /// Appended, UIDPLUS not advertised.
     pub ok: ImapReply,
     /// Appended, UIDPLUS advertised (`{uid_validity}`, `{uid}`).
@@ -1117,6 +1579,19 @@ pub struct ImapAppend {
     /// is stored like any other.
     #[serde(default)]
     pub empty_message: Option<ImapReply>,
+    /// With `early_checks`, a first message announced as empty is refused before the
+    /// continuation.
+    #[serde(default)]
+    pub empty_refused_early: bool,
+    /// The date a client gives is stored as an instant and shown in the server's zone
+    /// (`date_format.utc_offset_minutes`), not in the zone it was written in.
+    #[serde(default)]
+    pub dates_in_server_zone: bool,
+    /// The command is judged as it is read: mailbox, then flags, then date, then size, and a
+    /// fault answers at once without reading the literal, whose bytes a client that sends
+    /// them uninvited will see taken as commands.
+    #[serde(default)]
+    pub judged_before_literal: bool,
 }
 
 /// Periodic untagged response during IDLE.
@@ -1127,6 +1602,10 @@ pub struct IdleKeepalive {
     pub every_secs: u64,
     /// Untagged response (usually `OK Still here`).
     pub reply: ImapReply,
+    /// Keepalives fall on multiples of the interval shifted by a value derived from the client
+    /// address, so that the first one of an IDLE comes after anything up to the interval.
+    #[serde(default)]
+    pub aligned: bool,
 }
 
 /// IDLE.
@@ -1144,6 +1623,10 @@ pub struct ImapIdle {
     pub keepalive: Option<IdleKeepalive>,
     /// How often the store is polled for changes made by other sessions.
     pub poll_secs: u64,
+    /// Only a line that is exactly `DONE` (in any case) ends IDLE well; spaces around it
+    /// make it `bad_done`.
+    #[serde(default)]
+    pub exact_done: bool,
 }
 
 /// Flag lists.
@@ -1155,6 +1638,10 @@ pub struct ImapFlags {
     /// Flags of the `{permanent_flags}` list (keywords are inserted before `\*`). Clients
     /// may create new keywords only when `\*` is present.
     pub permanent: Vec<String>,
+    /// The order system flags (`\Recent` included) are written in for one message;
+    /// keywords follow them. Empty: the order they were set in, `\Recent` last.
+    #[serde(default)]
+    pub order: Vec<String>,
 }
 
 /// Responses of commands with a single outcome.
@@ -1177,9 +1664,73 @@ pub struct ImapReplies {
     pub logout_bye: ImapReply,
     /// Tagged OK of LOGOUT.
     pub logout_ok: ImapReply,
+    /// EXPUNGE in a mailbox opened with EXAMINE (nothing is removed). Absent:
+    /// `errors.read_only`.
+    #[serde(default)]
+    pub expunge_read_only: Option<ImapReply>,
 }
 
 impl ImapPersona {
+    /// The persona as it applies before authentication, when that differs.
+    pub(crate) fn not_authenticated_view(&self) -> Option<ImapPersona> {
+        let n = self.not_authenticated.as_ref()?;
+        let mut p = self.clone();
+        if let Some(v) = n.tag_max {
+            p.syntax.tag_max = Some(v);
+        }
+        if let Some(v) = n.id_arguments {
+            p.syntax.id_arguments = v;
+        }
+        if let Some(v) = n.line_max {
+            p.limits.line_max = v;
+        }
+        if let Some(v) = n.literal_max {
+            p.limits.literal_max = v;
+        }
+        if let Some(v) = &n.over_long_line {
+            p.errors.over_long_line = v.clone();
+        }
+        if let Some(v) = &n.unknown_command {
+            p.errors.unknown_command = v.clone();
+        }
+        // What this phase does not list falls back to its syntax error, not the main list's.
+        if let Some(v) = &n.syntax_error {
+            p.errors.syntax_error = v.clone();
+            p.errors.argument_errors = n.argument_errors.clone();
+        } else {
+            p.errors.argument_errors.extend(n.argument_errors.clone());
+        }
+        if let Some(v) = &n.missing_tag {
+            p.errors.missing_tag = v.clone();
+        }
+        if let Some(v) = &n.empty_line {
+            p.errors.empty_line = Some(v.clone());
+        }
+        if let Some(v) = n.bad_limit {
+            p.errors.bad_limit = Some(v);
+            p.errors.bad_count_resets_on_success = false;
+        }
+        if let Some(v) = &n.bad_limit_reply {
+            p.errors.bad_limit_reply = v.clone();
+        }
+        if let Some(v) = &n.capability_ok {
+            p.replies.capability_ok = v.clone();
+        }
+        if let Some(v) = &n.noop_ok {
+            p.replies.noop_ok = v.clone();
+        }
+        if let Some(v) = &n.logout_ok {
+            p.replies.logout_ok = v.clone();
+        }
+        if let Some(v) = &n.id_ok {
+            p.id.ok = v.clone();
+        }
+        if let Some(v) = &n.enable_ok {
+            p.enable.ok = v.clone();
+        }
+        Some(p)
+    }
+
     /// Checks everything serde cannot. [`crate::imap::serve_connection`] calls it before
     /// sending a byte.
     pub fn validate(&self) -> Result<(), PersonaError> {
@@ -1231,6 +1782,61 @@ impl ImapPersona {
             &self.auth.mechanisms,
             self.auth.cram_md5_challenge.is_some(),
         )?;
+        self.starttls
+            .pipelined_input
+            .check_alert("starttls.pipelined_input")?;
+        if let Some(pen) = &self.auth.penalty {
+            pen.check("auth.penalty")?;
+        }
+        check_range(
+            "auth.failure_jitter_ms",
+            self.auth.failure_jitter_ms,
+            0,
+            600_000,
+        )?;
+        check_verbs(
+            "syntax.extra_arguments_ignored",
+            &self.syntax.extra_arguments_ignored,
+            IMAP_VERBS,
+        )?;
+        for (from, to) in &self.syntax.verb_aliases {
+            if from.is_empty()
+                || !from
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'-')
+                || !IMAP_VERBS.contains(&to.as_str())
+                || matches!(to.as_str(), "LOGIN" | "AUTHENTICATE" | "APPEND" | "UID")
+            {
+                return Err(perr(
+                    format!("syntax.verb_aliases.{from}"),
+                    "an upper-case name standing for a verb of the engine without secrets",
+                ));
+            }
+        }
+        for key in self.errors.argument_errors.keys().chain(
+            self.not_authenticated
+                .iter()
+                .flat_map(|n| n.argument_errors.keys()),
+        ) {
+            let reason = key.split_once(':').map_or(key.as_str(), |(_, r)| r);
+            if !ARGUMENT_REASONS.contains(&reason) {
+                return Err(perr(
+                    format!("errors.argument_errors.{key}"),
+                    format!("unknown reason; the engine knows {ARGUMENT_REASONS:?}"),
+                ));
+            }
+        }
+        if let Some(n) = &self.not_authenticated {
+            if let Some(v) = n.sasl_line_max {
+                check_range("not_authenticated.sasl_line_max", v as u64, 64, 1 << 20)?;
+            }
+            if let Some(v) = n.line_max {
+                check_range("not_authenticated.line_max", v as u64, 64, 1 << 20)?;
+            }
+            if let Some(v) = n.literal_max {
+                check_range("not_authenticated.literal_max", v, 1, 64 << 20)?;
+            }
+        }
 
         let l = &self.limits;
         check_range("limits.line_max", l.line_max as u64, 64, 1 << 20)?;
@@ -1353,6 +1959,14 @@ impl ImapPersona {
             if l.line.source().is_empty() || l.line.source().contains(['\r', '\n']) {
                 return Err(perr(
                     format!("select.untagged[{i}]"),
+                    "lines must be non-empty single lines",
+                ));
+            }
+        }
+        for (i, l) in self.select.keyword_update.iter().enumerate() {
+            if l.source().is_empty() || l.source().contains(['\r', '\n']) {
+                return Err(perr(
+                    format!("select.keyword_update[{i}]"),
                     "lines must be non-empty single lines",
                 ));
             }
@@ -1552,6 +2166,89 @@ impl ImapPersona {
 
     /// Calls `f` for every response in the persona, with its path and whether it is tagged.
     pub fn visit_replies(&self, f: &mut dyn FnMut(&str, bool, &ImapReply)) {
+        if let Some(n) = &self.not_authenticated {
+            for (p, r) in [
+                ("not_authenticated.unknown_command", &n.unknown_command),
+                ("not_authenticated.syntax_error", &n.syntax_error),
+                ("not_authenticated.capability_ok", &n.capability_ok),
+                ("not_authenticated.noop_ok", &n.noop_ok),
+                ("not_authenticated.logout_ok", &n.logout_ok),
+                ("not_authenticated.id_ok", &n.id_ok),
+                ("not_authenticated.enable_ok", &n.enable_ok),
+            ] {
+                if let Some(r) = r {
+                    f(p, true, r);
+                }
+            }
+            for (p, r) in [
+                ("not_authenticated.missing_tag", &n.missing_tag),
+                ("not_authenticated.empty_line", &n.empty_line),
+                ("not_authenticated.bad_limit_reply", &n.bad_limit_reply),
+            ] {
+                if let Some(r) = r {
+                    f(p, false, r);
+                }
+            }
+            if let Some(o) = &n.over_long_line {
+                f("not_authenticated.over_long_line", o.tagged, &o.reply);
+            }
+            for r in n.argument_errors.values() {
+                f("not_authenticated.argument_errors", true, r);
+            }
+        }
+        for r in self.errors.argument_errors.values() {
+            f("errors.argument_errors", true, r);
+        }
+        for r in self.errors.refused_commands.values() {
+            f("errors.refused_commands", true, r);
+        }
+        for (p, tagged, r) in [
+            ("auth.rejected_early", true, &self.auth.rejected_early),
+            (
+                "auth.bad_base64_initial",
+                true,
+                &self.auth.bad_base64_initial,
+            ),
+            (
+                "auth.login_disabled_untagged",
+                false,
+                &self.auth.login_disabled_untagged,
+            ),
+            ("store.read_only", true, &self.store.read_only),
+            ("status.ok_selected", true, &self.status.ok_selected),
+            (
+                "replies.expunge_read_only",
+                true,
+                &self.replies.expunge_read_only,
+            ),
+            ("mailboxes.empty_name", true, &self.mailboxes.empty_name),
+            ("mailboxes.delete_root", true, &self.mailboxes.delete_root),
+            ("mailboxes.rename_same", true, &self.mailboxes.rename_same),
+            ("mailboxes.rename_inbox", true, &self.mailboxes.rename_inbox),
+            (
+                "mailboxes.rename_target_exists",
+                true,
+                &self.mailboxes.rename_target_exists,
+            ),
+            ("copy.no_messages", true, &self.copy.no_messages),
+            (
+                "mailboxes.subscribe_missing",
+                true,
+                &self.mailboxes.subscribe_missing,
+            ),
+        ] {
+            if let Some(r) = r {
+                f(p, tagged, r);
+            }
+        }
+        if let Some(r) = &self.append.replace {
+            f("append.replace.saved", false, &r.saved);
+            f("append.replace.ok", true, &r.ok);
+            f("append.replace.no_such_uid", true, &r.no_such_uid);
+        }
+        for rule in &self.mailboxes.name_rules {
+            f("mailboxes.name_rules", true, &rule.reply);
+        }
         f("greeting.reply", false, &self.greeting.reply);
         if let ViolationAction::Reject { reply } = &self.greeting.early_talker {
             f("greeting.early_talker.reply", false, reply);
@@ -1707,6 +2404,14 @@ impl ImapPersona {
             f("notify.ok", true, &n.ok);
             f("notify.bad_event", true, &n.bad_event);
             f("notify.bad_arguments", true, &n.bad_arguments);
+            for (path, r) in [
+                ("notify.new_expunge_required", &n.new_expunge_required),
+                ("notify.flag_change_requires", &n.flag_change_requires),
+            ] {
+                if let Some(r) = r {
+                    f(path, true, r);
+                }
+            }
             f("notify.too_complex", true, &n.too_complex);
         }
         if let Some(q) = &self.quota {

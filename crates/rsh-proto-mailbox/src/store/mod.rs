@@ -19,7 +19,7 @@ use crate::events::FlagOp;
 use crate::search::SearchKey;
 
 pub use memory::{MemoryStore, StoreLimits};
-pub use seed::{FolderSeed, MailboxSeed, MessageSeed, StoreSeed};
+pub use seed::{AccountHistory, FolderHistory, FolderSeed, MailboxSeed, MessageSeed, StoreSeed};
 
 /// A message's internal date: seconds since the epoch and the zone it is shown in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +107,9 @@ pub struct MessageMeta {
     /// does not keep modification sequences.
     #[serde(default)]
     pub modseq: u64,
+    /// When the message was put into the folder, if the store saw it happen (RFC 8514).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<MailDate>,
 }
 
 impl MessageMeta {
@@ -467,6 +470,29 @@ pub trait MailStore: Send + Sync + 'static {
     fn unlock_maildrop<'a>(&'a self, principal: &'a str, holder: u64) -> BoxFuture<'a, ()> {
         let _ = (principal, holder);
         Box::pin(async {})
+    }
+
+    /// The failed-login penalty table of this decoy, shared by every connection and protocol
+    /// served from the store. Stores without one never delay a login.
+    fn login_penalties(&self) -> Option<&crate::LoginPenalties> {
+        None
+    }
+
+    /// The subscribed mailboxes of `principal` in the order LSUB lists them. Empty: the order
+    /// of [`MailStore::folders`].
+    fn subscription_order<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Vec<String>> {
+        let _ = principal;
+        Box::pin(async { Vec::new() })
+    }
+
+    /// Deletes a mailbox that has children, keeping them. The default refuses.
+    fn delete_keeping_children<'a>(
+        &'a self,
+        principal: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let _ = (principal, name);
+        Box::pin(async { Err(StoreError::HasChildren) })
     }
 }
 

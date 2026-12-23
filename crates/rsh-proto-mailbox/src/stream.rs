@@ -43,6 +43,9 @@ pub(crate) enum StreamError {
     Shutdown,
 }
 
+/// Says whether a line that has not ended yet is to be returned as it stands.
+pub(crate) type EarlyLine<'a> = &'a (dyn Fn(&[u8]) -> bool + Send + Sync);
+
 /// One line.
 #[derive(Debug, Clone)]
 pub(crate) struct Line {
@@ -69,6 +72,8 @@ pub(crate) struct Stream {
     /// The kept prefix of an over-long line whose end has not come yet, and how many of its
     /// bytes were dropped. It outlives a timeout: IDLE and NOTIFY read on after one.
     over_long: Option<(Vec<u8>, usize)>,
+    /// A line was returned before its end had come: what is left of it is dropped.
+    skip_line: bool,
     /// Time and bytes spent reading on once the client is lost.
     close_grace: (Duration, u64),
     /// The write or read failure that lost the client, and when reading stops.
@@ -98,6 +103,7 @@ impl Stream {
             deadline,
             eof: false,
             over_long: None,
+            skip_line: false,
             close_grace: (Duration::ZERO, 0),
             lost: None,
             silent: false,
@@ -148,6 +154,11 @@ impl Stream {
 
     /// Takes what is left of an unfinished line.
     pub fn take_partial(&mut self) -> Vec<u8> {
+        if std::mem::take(&mut self.skip_line) {
+            // The line it belongs to has been returned already.
+            self.buf.clear();
+            return Vec::new();
+        }
         let kept = self.over_long.take().map(|(kept, _)| kept);
         let partial = kept.unwrap_or_else(|| self.excerpt_up_to(PARTIAL_MAX));
         self.buf.clear();
@@ -179,6 +190,7 @@ impl Stream {
         let n = self.buf.len();
         self.buf.clear();
         self.over_long = None;
+        self.skip_line = false;
         n
     }
 
@@ -309,7 +321,32 @@ impl Stream {
         timeout: Duration,
         mode: LineEnding,
     ) -> Result<Line, StreamError> {
+        self.read_line_early(max, timeout, mode, None).await
+    }
+
+    /// Like [`Self::read_line`]. With `early`, a line is also returned before its end has
+    /// come: as it stands when `early` holds for it, or as too long once it is over `max`.
+    /// The rest of such a line is dropped by the next read.
+    pub async fn read_line_early(
+        &mut self,
+        max: usize,
+        timeout: Duration,
+        mode: LineEnding,
+        early: Option<EarlyLine<'_>>,
+    ) -> Result<Line, StreamError> {
         let mut scanned = 0usize;
+        while self.skip_line {
+            if let Some(end) = find_eol(&self.buf, 0, mode) {
+                drop(self.buf.split_to(end.saturating_add(1)));
+                self.skip_line = false;
+            } else {
+                // Keep a final CR that may start the CRLF.
+                let keep_tail = self.buf.last() == Some(&b'\r');
+                let cut = self.buf.len().saturating_sub(usize::from(keep_tail));
+                drop(self.buf.split_to(cut));
+                self.fill(timeout).await?;
+            }
+        }
         loop {
             if let Some(end) = find_eol(&self.buf, scanned, mode) {
                 let raw = self.buf.split_to(end.saturating_add(1));
@@ -339,6 +376,22 @@ impl Stream {
                 });
             }
             scanned = self.buf.len();
+            if let Some(early) = early.filter(|_| !self.buf.is_empty() && self.over_long.is_none())
+            {
+                let too_long = self.buf.len() > max.saturating_add(1);
+                if too_long || early(&self.buf) {
+                    self.skip_line = true;
+                    let mut content = self.buf.split().to_vec();
+                    let length = content.len();
+                    content.truncate(if too_long { max } else { length });
+                    return Ok(Line {
+                        content,
+                        ending: LineEndingSeen::Crlf,
+                        too_long,
+                        length,
+                    });
+                }
+            }
             if self.buf.len() > max.saturating_add(1) {
                 // Over-long: keep a prefix for the event, drop the rest, but keep a final CR
                 // that may start the CRLF.

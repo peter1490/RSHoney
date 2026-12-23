@@ -1,0 +1,9 @@
+# user    folder        uidvalidity  uidnext  subscribed  mailbox guid
+jsmith    INBOX         1773650001   8        yes         0a5b1c6e2f3d4a7890b1c2d3e4f50001
+jsmith    Sent          1773650002   3        yes         0a5b1c6e2f3d4a7890b1c2d3e4f50002
+jsmith    Drafts        1773650003   2        yes         0a5b1c6e2f3d4a7890b1c2d3e4f50003
+jsmith    Trash         1773650004   4        yes         0a5b1c6e2f3d4a7890b1c2d3e4f50004
+jsmith    Junk          1773650005   1        no          0a5b1c6e2f3d4a7890b1c2d3e4f50005
+jsmith    Archive       1773650006   6        yes         0a5b1c6e2f3d4a7890b1c2d3e4f50006
+jsmith    Archive.2025  1773650007   3        yes         0a5b1c6e2f3d4a7890b1c2d3e4f50007
+mlopez    INBOX         1773660001   3        yes         0a5b1c6e2f3d4a7890b1c2d3e4f60001

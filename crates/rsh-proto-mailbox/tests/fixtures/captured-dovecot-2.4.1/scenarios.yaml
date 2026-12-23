@@ -1,0 +1,937 @@
+# Client conversations run against the lab reference `dovecot-2.4.1` (examples/capture_reference.rs)
+# and replayed against this crate's engines (tests/dovecot_parity.rs). Every scenario starts from
+# the seeded mailbox and with no login penalty.
+# Accounts: jsmith / Northwind2026!, mlopez / Welcome123 (fictional).
+scenarios:
+  # ----------------------------------------------------------------- IMAP before TLS
+  - id: imap-greeting-plain
+    service: imap
+    steps:
+      - send: "a1 CAPABILITY"
+      - send: "a2 NOOP"
+      - send: "a3 noop"
+      - send: "a4 LOGOUT"
+  - id: imap-plain-login-refused
+    service: imap
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 AUTHENTICATE PLAIN"
+      - send: "a3 AUTHENTICATE CRAM-MD5"
+      - send: "a4 AUTHENTICATE LOGIN"
+      - send: "a5 LOGOUT"
+  - id: imap-prelogin-commands
+    service: imap
+    steps:
+      - send: "a1 ID NIL"
+      - send: 'a2 ID ("name" "Probe" "version" "1.0")'
+      - send: "a3 ENABLE CONDSTORE"
+      - send: "a4 NOOP trailing words"
+      - send: "a5 CAPABILITY extra"
+      - send: "a6 LOGOUT now"
+  - id: imap-prelogin-empty-line
+    service: imap
+    steps:
+      - send: ""
+      - send: "a1 NOOP"
+      - send: "a2 FOO"
+      - send: "a3 NOOP"
+      - send: "a4 SELECT INBOX"
+  - id: imap-prelogin-state-errors
+    service: imap
+    steps:
+      - send: "a1 SELECT INBOX"
+      - send: "a2 LIST"
+  - id: imap-prelogin-bad-tag
+    service: imap
+    steps:
+      - send: "* NOOP"
+      - send: "+ NOOP"
+  - id: imap-prelogin-bad-tag-literal
+    service: imap
+    steps:
+      - send: "{5} NOOP"
+      - send: "a1 NOOP"
+      - send: "a2"
+  - id: imap-prelogin-quoting
+    service: imap
+    steps:
+      - send: 'a1 LOGIN "unterminated'
+      - send: "a2 NOOP"
+      - send: "a3 LOGIN onlyuser"
+      - send: "a4 NOOP"
+      - send: "a5 AUTHENTICATE"
+  - id: imap-prelogin-bare-lf
+    service: imap
+    steps:
+      - raw: "a1 NOOP\n"
+      - raw: "a2 LOGOUT\n"
+  - id: imap-prelogin-long-line
+    service: imap
+    steps:
+      - flood: {prefix: "a1 NOOP ", byte: "a", count: 9000}
+      - send: "a2 NOOP"
+  - id: imap-prelogin-pipelining
+    service: imap
+    steps:
+      - raw: "a1 CAPABILITY\r\na2 NOOP\r\na3 LOGOUT\r\n"
+  - id: imap-starttls
+    service: imap
+    steps:
+      - {send: "t STARTTLS", starttls: true}
+      - send: "a1 CAPABILITY"
+      - send: "a2 STARTTLS"
+      - send: "a3 NOOP"
+      - send: "a4 ID NIL"
+      - send: "a5 LOGOUT"
+  - id: imap-starttls-pipelined
+    service: imap
+    steps:
+      - raw: "t STARTTLS\r\na1 NOOP\r\n"
+  - id: imaps-greeting
+    service: imaps
+    steps:
+      - send: "a1 CAPABILITY"
+      - send: "a2 STARTTLS"
+      - send: "a3 LOGOUT"
+  # ----------------------------------------------------------------- IMAP authentication
+  - id: imap-login-ok
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 CAPABILITY"
+      - send: "a3 NOOP"
+      - send: "a4 NAMESPACE"
+      - send: "a5 ID NIL"
+      - send: "a6 LOGOUT"
+  - id: imap-login-quoted-literal
+    service: imaps
+    steps:
+      - send: "a1 LOGIN {6}"
+      - send: "jsmith {14}"
+      - send: "Northwind2026!"
+      - send: "a2 LOGOUT"
+  - id: imap-login-literal-plus
+    service: imaps
+    steps:
+      - raw: "a1 LOGIN {6+}\r\njsmith {14+}\r\nNorthwind2026!\r\n"
+      - send: "a2 LOGOUT"
+  - id: imap-login-after-login
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 LOGIN jsmith Northwind2026!"
+      - send: "a3 AUTHENTICATE PLAIN"
+      - send: "a4 STARTTLS"
+      - send: "a5 LOGOUT"
+  - id: imap-auth-plain-sasl-ir
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "a2 LOGOUT"
+  - id: imap-auth-plain-continuation
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN"
+      - send: "anNtaXRoAGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "a2 LOGOUT"
+  - id: imap-auth-plain-cancel
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN"
+      - send: "*"
+      - send: "a2 AUTHENTICATE PLAIN"
+      - send: "!!!not-base64"
+      - send: "a3 AUTHENTICATE XOAUTH2"
+      - send: "a4 AUTHENTICATE LOGIN"
+      - send: "a5 AUTHENTICATE CRAM-MD5"
+      - send: "a6 NOOP"
+  - id: imap-auth-plain-empty
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN ="
+      - send: "a2 AUTHENTICATE PLAIN AGpzbWl0aA=="
+  - id: imap-auth-plain-authzid
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN b3RoZXIAanNtaXRoAE5vcnRod2luZDIwMjYh"
+  - id: imap-login-failures-growth
+    service: imaps
+    note: wrong passwords, each different; the right one; wrong again
+    steps:
+      - {send: "a1 LOGIN jsmith wrong1", wait_ms: 60000}
+      - {send: "a2 LOGIN jsmith wrong2", wait_ms: 60000}
+      - {send: "a3 LOGIN jsmith wrong3", wait_ms: 60000}
+      - {send: "a4 LOGIN jsmith wrong4", wait_ms: 60000}
+      - {send: "a5 LOGIN jsmith wrong5", wait_ms: 60000}
+      - {send: "a6 LOGIN jsmith Northwind2026!", wait_ms: 60000}
+      - send: "a7 LOGOUT"
+  - id: imap-login-failures-same-password
+    service: imaps
+    note: the same wrong password does not raise the penalty
+    steps:
+      - {send: "a1 LOGIN jsmith same-wrong", wait_ms: 60000}
+      - {send: "a2 LOGIN jsmith same-wrong", wait_ms: 60000}
+      - {send: "a3 LOGIN jsmith same-wrong", wait_ms: 60000}
+      - {send: "a4 LOGIN jsmith Northwind2026!", wait_ms: 60000}
+      - send: "a5 LOGOUT"
+  - id: imap-login-failure-unknown-user
+    service: imaps
+    steps:
+      - {send: "a1 LOGIN nosuchuser x", wait_ms: 60000}
+      - {send: "a2 LOGIN root toor", wait_ms: 60000}
+      - send: "a3 LOGOUT"
+  # ----------------------------------------------------------------- IMAP mailboxes
+  - id: imap-list
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: 'b1 LIST "" "*"'
+      - send: 'b2 LIST "" "%"'
+      - send: 'b3 LIST "" ""'
+      - send: 'b4 LSUB "" "*"'
+      - send: 'b5 LIST (SPECIAL-USE) "" "*"'
+      - send: 'b6 LIST "" "*" RETURN (SUBSCRIBED CHILDREN SPECIAL-USE)'
+      - send: 'b7 LIST (SUBSCRIBED RECURSIVEMATCH) "" "%"'
+      - send: 'b8 LIST "" ("INBOX" "Sent")'
+      - send: 'b9 LIST "" "Arch%"'
+      - send: 'c1 LIST "Archive." "%"'
+      - send: 'c2 LIST "" "Sent"'
+      - send: 'c3 XLIST "" "*"'
+      - send: "c4 LIST"
+      - send: 'c5 LIST "" '
+      - send: 'c6 LIST "" "%" RETURN (STATUS (MESSAGES UNSEEN SIZE))'
+      - send: "z LOGOUT"
+  - id: imap-status
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "b1 STATUS INBOX (MESSAGES RECENT UIDNEXT UIDVALIDITY UNSEEN)"
+      - send: "b2 STATUS INBOX (SIZE HIGHESTMODSEQ MESSAGES)"
+      - send: "b3 STATUS Archive (MESSAGES UIDNEXT)"
+      - send: "b4 STATUS NoSuch (MESSAGES)"
+      - send: "b5 STATUS INBOX (FOO)"
+      - send: "b6 STATUS INBOX (MESSAGES DELETED)"
+      - send: "b7 STATUS INBOX"
+      - send: 'b8 STATUS "Archive.2025" (MESSAGES)'
+      - send: "z LOGOUT"
+  - id: imap-select
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 NOOP"
+      - send: "a4 CHECK"
+      - send: "a5 SELECT INBOX"
+      - send: "a6 EXAMINE INBOX"
+      - send: "a7 SELECT NoSuch"
+      - send: "a8 FETCH 1 (FLAGS)"
+      - send: "a9 SELECT Junk"
+      - send: "b1 SELECT inbox"
+      - send: "b2 CLOSE"
+      - send: "b3 CLOSE"
+      - send: "b4 SELECT Sent"
+      - send: "b5 UNSELECT"
+      - send: "z LOGOUT"
+  - id: imap-fetch-attributes
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 FETCH 1:* (FLAGS INTERNALDATE RFC822.SIZE)"
+      - send: "a4 FETCH 1:* (UID ENVELOPE)"
+      - send: "a5 FETCH 1:* (BODYSTRUCTURE)"
+      - send: "a6 FETCH 2:4 (BODY)"
+      - send: "a7 FETCH 1 FAST"
+      - send: "a8 FETCH 1 ALL"
+      - send: "a9 FETCH 1 FULL"
+      - send: "b1 UID FETCH 1:* (FLAGS)"
+      - send: "b2 UID FETCH 99 (FLAGS)"
+      - send: "b3 FETCH 3 (PREVIEW)"
+      - send: "z LOGOUT"
+  - id: imap-fetch-sections
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 FETCH 1 (BODY.PEEK[])"
+      - send: "a4 FETCH 1 (BODY.PEEK[HEADER])"
+      - send: "a5 FETCH 1 (BODY.PEEK[TEXT])"
+      - send: "a6 FETCH 2 (BODY.PEEK[1])"
+      - send: "a7 FETCH 2 (BODY.PEEK[2]<10.20>)"
+      - send: "a8 FETCH 2 (BODY.PEEK[1.MIME])"
+      - send: "a9 FETCH 3 (BODY.PEEK[2.MIME] BODY.PEEK[3])"
+      - send: "b1 FETCH 3 (BODY.PEEK[9])"
+      - send: "b2 FETCH 4 (BODY.PEEK[2.HEADER] BODY.PEEK[2.TEXT] BODY.PEEK[2.1])"
+      - send: "b3 FETCH 1 (BODY.PEEK[HEADER.FIELDS (subject from x-missing)])"
+      - send: "b4 FETCH 1 (BODY.PEEK[HEADER.FIELDS.NOT (Received Return-Path)])"
+      - send: "b5 FETCH 1 (BODY.PEEK[1.MIME])"
+      - send: "b6 FETCH 1 (BODY.PEEK[]<0.40>)"
+      - send: "b7 FETCH 1 (BODY.PEEK[]<100000.10>)"
+      - send: "b8 FETCH 1 (RFC822.HEADER)"
+      - send: "b9 FETCH 3 (BODY[])"
+      - send: "c1 FETCH 3 (FLAGS)"
+      - send: "c2 FETCH 6 (RFC822.TEXT)"
+      - send: "c3 FETCH 5 (BODY[TEXT])"
+      - send: "c4 FETCH 2 (BINARY.PEEK[1] BINARY.SIZE[1])"
+      - send: "c5 UID FETCH 1 (BODY.PEEK[HEADER.FIELDS (DATE)])"
+      - send: "z LOGOUT"
+  - id: imap-fetch-errors
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "b1 FETCH 99 (FLAGS)"
+      - send: "b2 FETCH 0 (FLAGS)"
+      - send: "b3 FETCH x (FLAGS)"
+      - send: "b4 FETCH 1 (FOO)"
+      - send: "b5 FETCH 1 (FLAGS"
+      - send: "b6 FETCH 1"
+      - send: "b7 FETCH"
+      - send: "b8 FETCH 1 (BODY[HEADER.FIELDS])"
+      - send: "b9 FETCH 1:* FLAGS"
+      - send: "c1 NOOP"
+      - send: "z LOGOUT"
+  - id: imap-search
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "b1 SEARCH ALL"
+      - send: "b2 SEARCH UNSEEN SINCE 1-Mar-2026"
+      - send: "b3 SEARCH CHARSET UTF-8 SUBJECT {5+}\r\nhello"
+      - send: "b4 SEARCH CHARSET KOI8-R ALL"
+      - send: "b5 SEARCH 99"
+      - send: "b6 SEARCH HEADER message-id A1B2"
+      - send: "b7 SEARCH BODY pallet"
+      - send: 'b8 SEARCH TEXT "Rotterdam"'
+      - send: "b9 SEARCH OR FLAGGED ANSWERED"
+      - send: "c1 SEARCH NOT SEEN LARGER 500 SMALLER 1000"
+      - send: "c2 SEARCH BEFORE 19-Mar-2026 SENTSINCE 17-Mar-2026"
+      - send: "c3 SEARCH KEYWORD $Forwarded"
+      - send: "c4 SEARCH RETURN () 1:3"
+      - send: "c5 SEARCH RETURN (MIN MAX COUNT ALL) 1:2,5"
+      - send: "c6 SEARCH RETURN (SAVE) FROM maria"
+      - send: "c7 FETCH $ (UID)"
+      - send: "c8 UID SEARCH SEEN"
+      - send: "c9 SEARCH FROM nobody"
+      - send: "d1 SEARCH"
+      - send: "d2 SEARCH FOO"
+      - send: "d3 SEARCH SUBJECT"
+      - send: "z LOGOUT"
+  - id: imap-sort-thread
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "b1 SORT (DATE) UTF-8 ALL"
+      - send: "b2 SORT (REVERSE DATE) US-ASCII ALL"
+      - send: "b3 SORT (SUBJECT FROM) UTF-8 ALL"
+      - send: "b4 UID SORT (SIZE) UTF-8 ALL"
+      - send: "b5 THREAD REFERENCES UTF-8 ALL"
+      - send: "b6 THREAD ORDEREDSUBJECT UTF-8 ALL"
+      - send: "b7 SORT RETURN (ALL) (ARRIVAL) UTF-8 ALL"
+      - send: "b8 SORT (FOO) UTF-8 ALL"
+      - send: "b9 THREAD FOO UTF-8 ALL"
+      - send: "z LOGOUT"
+  - id: imap-store
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: 'b1 STORE 1 +FLAGS (\Flagged)'
+      - send: 'b2 STORE 1 -FLAGS.SILENT (\Flagged)'
+      - send: 'b3 STORE 3 FLAGS (\Seen \Answered)'
+      - send: "b4 UID STORE 5 +FLAGS ($Forwarded)"
+      - send: "b5 STORE 6 +FLAGS ($NewKeyword)"
+      - send: 'b6 STORE 1 +FLAGS (\Recent)'
+      - send: 'b7 STORE 1 +FLAGS (\Bogus)'
+      - send: "b8 STORE 1 FOO (x)"
+      - send: "b9 STORE 1 +FLAGS"
+      - send: 'c1 STORE 99 +FLAGS (\Seen)'
+      - send: "z LOGOUT"
+  - id: imap-copy-move-expunge
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "b1 UID COPY 1:2 Trash"
+      - send: "b2 UID MOVE 2 Archive"
+      - send: "b3 COPY 1 Sent"
+      - send: 'b4 UID STORE 1 +FLAGS.SILENT (\Deleted)'
+      - send: "b5 UID EXPUNGE 1"
+      - send: "b6 EXPUNGE"
+      - send: "b7 COPY 1 NoSuch"
+      - send: "b8 MOVE 1 NoSuch"
+      - send: "b9 COPY 1"
+      - send: "c1 COPY 99 Trash"
+      - send: "c2 STATUS Trash (MESSAGES UIDNEXT)"
+      - send: "z LOGOUT"
+  - id: imap-examine-readonly
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 EXAMINE INBOX"
+      - send: "b1 FETCH 3 (BODY[])"
+      - send: "b2 FETCH 3 (FLAGS)"
+      - send: 'b3 STORE 1 +FLAGS (\Deleted)'
+      - send: "b4 EXPUNGE"
+      - send: "b5 COPY 1 Trash"
+      - send: "b6 MOVE 1 Trash"
+      - send: "b7 CLOSE"
+      - send: "z LOGOUT"
+  - id: imap-append
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - raw: "a3 APPEND INBOX {21+}\r\nSubject: hi\r\n\r\nbody\r\n\r\n"
+      - send: 'a4 APPEND INBOX (\Seen $Junk) "01-Jan-2026 10:00:00 +0100" {21}'
+      - raw: "Subject: hi\r\n\r\nbody\r\n\r\n"
+      - raw: "a5 APPEND Sent {21+}\r\nSubject: hi\r\n\r\nbody\r\n {21+}\r\nSubject: hi\r\n\r\nbody\r\n\r\n"
+      - send: "a6 UID FETCH 8:* (FLAGS INTERNALDATE RFC822.SIZE)"
+      - send: "a7 APPEND NoSuch {3}"
+      - send: "a8 APPEND INBOX {0}"
+      - send: ""
+      - send: "a9 APPEND INBOX {18+}"
+      - send: "z LOGOUT"
+  - id: imap-mailbox-management
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "b1 CREATE Projects"
+      - send: "b2 CREATE Projects.2026"
+      - send: "b3 CREATE Other."
+      - send: 'b4 CREATE "a/b"'
+      - send: 'b5 CREATE ""'
+      - send: "b6 CREATE INBOX"
+      - send: "b7 CREATE Sent"
+      - send: "b8 RENAME Projects Work"
+      - send: 'b9 LIST "" "*"'
+      - send: "c1 DELETE Work"
+      - send: 'c2 LIST "" "Work*"'
+      - send: "c3 DELETE Work"
+      - send: "c4 DELETE INBOX"
+      - send: "c5 RENAME NoSuch Other2"
+      - send: "c6 SUBSCRIBE NoSuch"
+      - send: "c7 UNSUBSCRIBE NoSuch"
+      - send: "c8 SUBSCRIBE Junk"
+      - send: 'c9 LSUB "" "*"'
+      - send: "d1 UNSUBSCRIBE Junk"
+      - send: "d2 DELETE Junk"
+      - send: 'd3 LIST "" "*"'
+      - send: "z LOGOUT"
+  - id: imap-idle
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 IDLE"
+      - send: "DONE"
+      - send: "a4 IDLE"
+      - send: "foo"
+      - send: "a5 IDLE"
+      - send: "done"
+      - send: "z LOGOUT"
+  - id: imap-condstore
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "b1 ENABLE CONDSTORE QRESYNC"
+      - send: "b2 ENABLE UTF8=ACCEPT IMAP4rev2 FOO"
+      - send: "b3 SELECT INBOX (CONDSTORE)"
+      - send: "b4 FETCH 1:2 (FLAGS MODSEQ)"
+      - send: "b5 UID FETCH 1:* (FLAGS) (CHANGEDSINCE 1)"
+      - send: 'b6 STORE 1 (UNCHANGEDSINCE 1) +FLAGS (\Seen)'
+      - send: 'b7 STORE 1 (UNCHANGEDSINCE 100) +FLAGS (\Seen)'
+      - send: "b8 SEARCH MODSEQ 2"
+      - send: "b9 SELECT INBOX (QRESYNC (1773650001 1))"
+      - send: "z LOGOUT"
+  - id: imap-postlogin-errors
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: ""
+      - send: "a2"
+      - send: "a3 "
+      - send: "a4 FOO"
+      - send: "a5 UID"
+      - send: "a6 UID FOO 1"
+      - send: "a7 SELECT"
+      - send: "a8 SELECT INBOX extra"
+      - send: "a9 NOOP extra"
+      - send: "b1 CAPABILITY extra"
+      - send: "b2 LOGOUT2"
+      - send: "* NOOP"
+      - send: 'b3 LIST "" "unterminated'
+      - send: "b4 GETQUOTAROOT INBOX"
+      - send: "b5 GETACL INBOX"
+      - send: "b6 COMPRESS GZIP"
+      - send: "b7 noop"
+      - send: "b8 NAMESPACE extra"
+      - send: "b9 FETCH 1 (FLAGS)"
+      - send: "c1 NOOP"
+      - send: "z LOGOUT"
+  - id: imap-postlogin-bad-limit
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - {raw: "x1 FOO\r\nx2 FOO\r\nx3 FOO\r\nx4 FOO\r\nx5 FOO\r\nx6 FOO\r\nx7 FOO\r\nx8 FOO\r\nx9 FOO\r\n"}
+      - {raw: "y1 FOO\r\ny2 FOO\r\ny3 FOO\r\ny4 FOO\r\ny5 FOO\r\ny6 FOO\r\ny7 FOO\r\ny8 FOO\r\ny9 FOO\r\n"}
+      - send: "z1 FOO"
+      - send: "z2 FOO"
+      - send: "z3 NOOP"
+  - id: imap-postlogin-long-line
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - flood: {prefix: "a2 SELECT ", byte: "a", count: 70000}
+      - send: "a3 NOOP"
+  - id: imap-literal-limits
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 APPEND INBOX {200000000}"
+      - send: "a3 NOOP"
+      - send: "a4 SELECT {100000}"
+      - send: "a5 NOOP"
+  - id: imap-compress
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 COMPRESS DEFLATE"
+  - id: imap-enable-selected
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 ENABLE CONDSTORE QRESYNC"
+      - send: "a4 ENABLE CONDSTORE"
+      - send: "a5 ENABLE"
+      - send: "a6 FETCH 1 (FLAGS)"
+      - send: "z LOGOUT"
+  - id: imap-literal-limits-command
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT {100000}"
+      - send: "a3 NOOP"
+      - send: "a4 SELECT {70000+}"
+      - send: "a5 NOOP"
+  - id: imap-prelogin-literal-limit
+    service: imaps
+    steps:
+      - send: "a1 LOGIN {100000}"
+      - send: "a2 NOOP"
+  - id: imap-prelogin-literal-small
+    service: imaps
+    steps:
+      - send: "a1 LOGIN {6}"
+      - send: "jsmith {14}"
+      - send: "Northwind2026!"
+      - send: "z LOGOUT"
+  - id: imap-penalty-forget
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith wrong-one"
+      - send: "a2 LOGIN jsmith wrong-two"
+      - {raw: "", wait_ms: 17000}
+      - send: "a3 LOGIN jsmith wrong-three"
+      - send: "z LOGOUT"
+  # ----------------------------------------------------------------- IMAP NOTIFY
+  - id: imap-notify
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "b1 NOTIFY NONE"
+      - send: "b2 NOTIFY SET (SELECTED (MessageNew (UID FLAGS) MessageExpunge))"
+      - send: "b3 NOTIFY SET (PERSONAL (MessageNew MessageExpunge))"
+      - send: "b4 NOTIFY SET STATUS (PERSONAL (MessageNew MessageExpunge))"
+      - send: "b5 NOTIFY SET (PERSONAL (MessageNew))"
+      - send: "b6 NOTIFY SET (PERSONAL (ServerMetadataChange))"
+      - send: "b7 NOTIFY SET (PERSONAL (AnnotationChange))"
+      - send: "b8 NOTIFY SET (PERSONAL (NoSuchEvent))"
+      - send: "b9 NOTIFY"
+      - send: "c1 NOTIFY SET"
+      - send: "c2 NOTIFY NONE"
+      - send: "z LOGOUT"
+  - id: imap-extensions-errors
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "b1 GETQUOTAROOT INBOX"
+      - send: "b2 GETACL INBOX"
+      - send: "b3 GETMETADATA \"\" /shared/admin"
+      - send: "b4 UNSELECT"
+      - send: "b5 CHECK"
+      - send: "b6 CLOSE"
+      - send: "b7 NAMESPACE x"
+      - send: "b8 CAPABILITY"
+      - send: "z LOGOUT"
+  - id: imap-append-envelope-gaps
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "b1 APPEND Junk {50+}\r\nFrom: bob\r\nTo: \"Alice\" <alice>\r\nSubject: x\r\n\r\nhi\r\n"
+      - send: "b2 SELECT Junk"
+      - send: "b3 FETCH 1 (ENVELOPE)"
+      - send: "b4 FETCH 1 (BODY[2] BODY[1] BODY[1.MIME] BODY[TEXT]<100.5>)"
+      - send: "b5 STORE 1 +FLAGS (\\Deleted)"
+      - send: "b6 EXPUNGE"
+      - send: "z LOGOUT"
+  - id: imap-expunge-multi
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "b1 STORE 1,3,4 +FLAGS.SILENT (\\Deleted)"
+      - send: "b2 EXPUNGE"
+      - send: "b3 STATUS INBOX (MESSAGES UNSEEN RECENT)"
+      - send: "b4 LOGOUT"
+  - id: imap-literal-nonsync-post
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT {70000+}"
+      - send: "a3 NOOP"
+  - id: pop3-stls-pipelined
+    service: pop3
+    steps:
+      - raw: "STLS\r\nNOOP\r\n"
+  # ----------------------------------------------------------------- IMAP timeouts
+  - id: imap-prelogin-idle-timeout
+    service: imap
+    slow: true
+    steps:
+      - {raw: "", wait_ms: 200000}
+  - id: imap-idle-keepalive
+    service: imaps
+    slow: true
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 SELECT INBOX"
+      - send: "a3 IDLE"
+      - {raw: "", wait_ms: 130000}
+      - send: "DONE"
+      - send: "z LOGOUT"
+  - id: imap-authenticated-idle-timeout
+    service: imaps
+    slow: true
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - {raw: "", wait_ms: 1860000}
+  # ----------------------------------------------------------------- POP3
+  - id: pop3-greeting
+    service: pop3
+    steps:
+      - send: "CAPA"
+      - send: "AUTH"
+      - send: "USER jsmith"
+      - send: "PASS x"
+      - send: "APOP jsmith 0123456789abcdef0123456789abcdef"
+      - send: "AUTH PLAIN"
+      - send: "capa"
+      - send: "QUIT"
+  - id: pop3-prelogin-unknown
+    service: pop3
+    steps:
+      - send: "STAT"
+      - send: "LIST"
+      - send: "FOO"
+      - send: "NOOP"
+  - id: pop3-prelogin-empty
+    service: pop3
+    steps:
+      - send: ""
+      - send: "USER"
+      - send: "PASS"
+      - send: "CAPA"
+      - send: ""
+      - send: ""
+      - send: ""
+  - id: pop3-prelogin-long-line
+    service: pop3
+    steps:
+      - flood: {prefix: "USER ", byte: "a", count: 9000}
+      - send: "CAPA"
+  - id: pop3-stls
+    service: pop3
+    steps:
+      - {send: "STLS extra", starttls: true}
+      - send: "CAPA"
+      - send: "AUTH"
+      - send: "USER"
+      - send: "PASS"
+      - send: "STLS"
+      - send: "QUIT"
+  - id: pop3s-greeting
+    service: pop3s
+    steps:
+      - send: "CAPA"
+      - send: "STLS"
+      - send: "QUIT"
+  - id: pop3-login-errors
+    service: pop3s
+    steps:
+      - send: "PASS x"
+      - send: "USER nobody"
+      - {send: "PASS nope", wait_ms: 60000}
+      - {send: "AUTH PLAIN AGpzbWl0aAB3cm9uZzE=", wait_ms: 60000}
+      - send: "AUTH CRAM-MD5"
+      - send: "APOP a b"
+      - send: "QUIT"
+  - id: pop3-failures-growth
+    service: pop3s
+    steps:
+      - send: "USER jsmith"
+      - {send: "PASS wrong1", wait_ms: 60000}
+      - send: "USER jsmith"
+      - {send: "PASS wrong2", wait_ms: 60000}
+      - send: "USER jsmith"
+      - {send: "PASS wrong3", wait_ms: 60000}
+      - send: "USER jsmith"
+      - {send: "PASS Northwind2026!", wait_ms: 60000}
+      - send: "QUIT"
+  - id: pop3-auth-plain
+    service: pop3s
+    steps:
+      - send: "AUTH PLAIN"
+      - send: "*"
+      - send: "AUTH PLAIN"
+      - send: "!!!not-base64"
+      - send: "AUTH PLAIN"
+      - send: "AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "QUIT"
+  - id: pop3-auth-sasl-ir
+    service: pop3s
+    steps:
+      - send: "AUTH PLAIN AGpzbWl0aABOb3J0aHdpbmQyMDI2IQ=="
+      - send: "STAT"
+      - send: "QUIT"
+  - id: pop3-transaction
+    service: pop3s
+    steps:
+      - send: "USER jsmith"
+      - send: "PASS Northwind2026!"
+      - send: "CAPA"
+      - send: "STAT"
+      - send: "LIST"
+      - send: "LIST 1"
+      - send: "UIDL"
+      - send: "UIDL 2"
+      - send: "RETR 1"
+      - send: "TOP 2 3"
+      - send: "TOP 2 0"
+      - send: "RETR 3"
+      - send: "DELE 1"
+      - send: "DELE 1"
+      - send: "RETR 1"
+      - send: "LIST 1"
+      - send: "UIDL 1"
+      - send: "STAT"
+      - send: "LIST"
+      - send: "RSET"
+      - send: "STAT"
+      - send: "NOOP"
+      - send: "DELE 2"
+      - send: "QUIT"
+  - id: pop3-errors
+    service: pop3s
+    steps:
+      - send: "USER jsmith"
+      - send: "PASS Northwind2026!"
+      - send: "LIST 99"
+      - send: "LIST 0"
+      - send: "LIST x"
+      - send: "LIST -1"
+      - send: "LIST 1 2"
+      - send: "UIDL 99"
+      - send: "TOP 2"
+      - send: "TOP x 1"
+      - send: "TOP 2 -1"
+      - send: "RETR"
+      - send: "RETR 99"
+      - send: "RETR x"
+      - send: "DELE"
+      - send: "NOOP x"
+      - send: "USER x"
+      - send: "PASS x"
+      - send: "AUTH PLAIN"
+      - send: "STLS"
+      - send: "APOP a b"
+      - send: "FOO"
+      - send: ""
+      - send: "stat"
+      - send: "QUIT"
+  - id: pop3-bad-limit
+    service: pop3s
+    steps:
+      - send: "USER jsmith"
+      - send: "PASS Northwind2026!"
+      - {raw: "X\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\nX\r\n"}
+      - send: "X"
+      - send: "X"
+      - send: "STAT"
+  - id: pop3-idle-timeout
+    service: pop3
+    slow: true
+    steps:
+      - {raw: "", wait_ms: 200000}
+  - id: pop3-transaction-idle-timeout
+    service: pop3s
+    slow: true
+    steps:
+      - send: "USER jsmith"
+      - send: "PASS Northwind2026!"
+      - {raw: "", wait_ms: 660000}
+  - id: imap-preview
+    service: imaps
+    steps:
+      - send: "a1 LOGIN jsmith Northwind2026!"
+      - send: "a2 EXAMINE INBOX"
+      - send: "b1 FETCH 1:* (PREVIEW)"
+      - send: "a3 EXAMINE Sent"
+      - send: "b2 FETCH 1:* (PREVIEW)"
+      - send: "a4 EXAMINE Archive"
+      - send: "b3 FETCH 1:* (PREVIEW)"
+      - send: "a5 EXAMINE Drafts"
+      - send: "b4 FETCH 1:* (PREVIEW)"
+      - send: "a6 EXAMINE Trash"
+      - send: "b5 FETCH 1:* (PREVIEW)"
+      - send: "a7 EXAMINE Archive.2025"
+      - send: "b6 FETCH 1:* (PREVIEW)"
+      - send: "b7 FETCH 1 (PREVIEW (LAZY))"
+      - send: "b8 FETCH 1 (PREVIEW (FOO))"
+      - send: "z LOGOUT"
+  # ----------------------------------------------------------------- malformed input
+  - id: imap-prelogin-binary
+    service: imap
+    note: a byte no tag may hold is answered at once and the rest of the line dropped
+    steps:
+      - {raw: "\x01"}
+      - {raw: "abc\r\n", wait_ms: 1500}
+      - send: "a2 NOOP"
+      - {raw: "\x00"}
+      - {raw: "\r\n", wait_ms: 1500}
+      - send: "a3 NOOP"
+      - {raw: "a\x80 NOOP\r\n"}
+  - id: imap-prelogin-tag-chars
+    service: imap
+    steps:
+      - {raw: "("}
+      - {raw: "\r\n", wait_ms: 1500}
+      - {raw: "{"}
+      - {raw: "\r\n", wait_ms: 1500}
+      - send: "] NOOP"
+      - send: "a:1 NOOP"
+      - send: "a}b=c NOOP"
+      - {raw: "a\x7f NOOP\r\n"}
+  - id: imap-prelogin-name-chars
+    service: imap
+    steps:
+      - {raw: "a1 /", wait_ms: 1500}
+      - {raw: "x\r\n"}
+      - send: "a2 NOOP"
+      - send: "a3  NOOP"
+      - send: "a4 NOOP"
+      - {raw: "a5 NOOP\t\r\n"}
+  - id: imap-prelogin-atom-chars
+    service: imap
+    steps:
+      - send: 'a1 LOGIN a"b c'
+      - send: "a2 NOOP"
+      - send: "a3 NOOP )"
+      - send: "a4 NOOP"
+      - send: "a5 LOGIN a(b c"
+  - id: imap-prelogin-atom-bytes
+    service: imap
+    steps:
+      - {raw: "a1 LOGIN a\x80 c\r\n"}
+      - send: "a2 NOOP"
+      - {raw: "a3 LOGIN a\x00"}
+      - {raw: "\r\n", wait_ms: 1500}
+      - send: "a4 NOOP"
+      - {raw: "a5 NO\rOP\r\n"}
+  - id: imap-prelogin-literal-syntax
+    service: imap
+    steps:
+      - send: "a1 LOGIN {x}"
+      - send: "a2 NOOP"
+      - send: "a3 LOGIN {3}x"
+      - send: "a4 NOOP"
+      - {raw: "a5 LOGIN \"a\x00"}
+      - {raw: "\" c\r\n", wait_ms: 1500}
+  - id: imap-starttls-argument
+    service: imap
+    steps:
+      - {send: "a1 STARTTLS now", starttls: true}
+      - send: "a2 CAPABILITY"
+      - send: "a3 LOGOUT"
+  - id: pop3-stls-argument
+    service: pop3
+    steps:
+      - {send: "STLS now", starttls: true}
+      - send: "CAPA now"
+      - send: "QUIT now"
+  - id: imap-auth-bad-base64
+    service: imaps
+    steps:
+      - send: "a1 AUTHENTICATE PLAIN !!!"
+      - send: "a2 AUTHENTICATE PLAIN"
+      - send: "!!!"
+      - send: "a3 NOOP"
+  - id: pop3-auth-bad-base64
+    service: pop3s
+    steps:
+      - send: "AUTH PLAIN !!!"
+      - send: "AUTH PLAIN"
+      - send: "!!!"
+      - send: "CAPA"
+  - id: imap-postlogin-malformed-tags
+    service: imaps
+    steps:
+      - send: "l LOGIN jsmith Northwind2026!"
+      - {raw: "\x01"}
+      - {raw: "\r\n", wait_ms: 1500}
+      - send: "a2 NOOP"
+      - send: "(x NOOP"
+      - send: "] NOOP"
+      - {raw: "a3 NO\x01"}
+      - {raw: "OP\r\n", wait_ms: 1500}
+      - send: "a4  NOOP"
+      - send: "a5 / x"
+      - send: "a6 STARTTLS now"
+      - send: "z LOGOUT"
+  - id: imap-postlogin-malformed-args
+    service: imaps
+    steps:
+      - send: "l LOGIN jsmith Northwind2026!"
+      - {raw: "a1 SELECT x\x01"}
+      - {raw: "\r\n", wait_ms: 1500}
+      - {raw: "a2 SELECT x\x80\r\n"}
+      - send: "a3 SELECT {x}"
+      - send: "a4 SELECT a\"b"
+      - send: "a5 NOOP )"
+      - {raw: "a6 SELECT \"a\x00"}
+      - {raw: "\"\r\n", wait_ms: 1500}
+      - {raw: "a7 SEL\rECT x\r\n"}
+      - send: "z LOGOUT"
+  - id: pop3-transaction-arguments
+    service: pop3s
+    steps:
+      - send: "USER jsmith"
+      - send: "PASS Northwind2026!"
+      - send: "NOOP x"
+      - send: "STAT x"
+      - send: "RSET x"
+      - send: "CAPA x"
+      - send: "STLS x"
+      - {raw: "\x01abc\r\n"}
+      - send: "  NOOP"
+      - send: "NOOP  "
+      - send: "RETR 1 "
+      - send: "LIST 1 2"
+      - send: "TOP 1"
+      - send: "DELE"
+      - send: "UIDL x"
+      - {raw: "NOOP\x00x\r\n"}
+      - send: "QUIT"

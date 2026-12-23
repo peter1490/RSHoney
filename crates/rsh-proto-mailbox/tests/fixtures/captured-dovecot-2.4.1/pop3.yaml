@@ -1,0 +1,116 @@
+# Dovecot 2.4.1 as packaged by Debian 13 (1:2.4.1+dfsg1-6+deb13u7), POP3.
+# Captured from the lab reference lab/refs/dovecot-2.4.1 on 2026-12-23; see PROVENANCE.md for
+# the commands, the normalisation the replay applies and what is assumed rather than captured.
+identity:
+  hostname: mail.northwind-trading.example
+greeting:
+  reply: "+OK Dovecot ready."
+  delay_ms: 0
+  early_talker: { action: tolerate }
+capabilities:
+  authorization: [CAPA, TOP, UIDL, RESP-CODES, PIPELINING, AUTH-RESP-CODE, STLS, SASL]
+  authorization_tls: [CAPA, TOP, UIDL, RESP-CODES, PIPELINING, AUTH-RESP-CODE, USER, "SASL PLAIN"]
+  transaction: [CAPA, TOP, UIDL, RESP-CODES, PIPELINING, AUTH-RESP-CODE]
+syntax:
+  line_ending: lf_accepted
+  verbs_case_insensitive: true
+  nul_ends_line: true
+  over_long_at_once: true
+  echo_bytes_unchanged: true
+  arguments_skip_spaces: true
+  auth_splits_once: true
+limits:
+  line_max: 2046
+  auth_line_max: 8192
+  auth_legs_max: 4
+  over_long_line: { line: "-ERR Input line too long.", close: true }
+  session: { max_input_bytes: 134217728, max_secs: 86400, write_timeout_secs: 60 }
+timeouts:
+  authorization_secs: 180
+  transaction_secs: 600
+  auth_secs: 180
+  tls_handshake_secs: 180
+  reply: "-ERR Disconnected for inactivity."
+commands:
+  authorization: [CAPA, USER, PASS, APOP, AUTH, STLS, QUIT]
+  transaction: [CAPA, STAT, LIST, UIDL, RETR, TOP, DELE, NOOP, RSET, QUIT]
+errors:
+  unknown_command: "-ERR Unknown command: {arg}"
+  syntax_error: "-ERR Invalid arguments."
+  needs_auth: "-ERR Unknown command."
+  already_authenticated: "-ERR Unknown command: {arg}"
+  empty_line: "-ERR Unknown command: "
+  invalid_number: "-ERR Invalid message number: {arg}"
+  no_such_message: "-ERR There's no message {msg}."
+  message_deleted: "-ERR Message is deleted."
+  server_failure: "-ERR [SYS/TEMP] Internal error occurred. Refer to server log for more information."
+  trailing_noise: "-ERR Noise after message number: {arg}"
+  invalid_size: "-ERR Invalid size: {arg}"
+  size_noise: "-ERR Noise after size: {arg}"
+  number_too_large: "-ERR Message number too large: {arg}"
+  size_too_large: "-ERR Size too large: {arg}"
+  refused_commands:
+    LAST: "-ERR LAST command not enabled"
+  bad_limit: 21
+  bad_limit_reply: "-ERR Too many bad commands."
+  bad_count_resets_on_success: true
+  shutdown: "-ERR Server shutting down."
+not_authenticated:
+  unknown_command: "-ERR Unknown command."
+  line_max: 1029
+  sasl_line_max: 8192
+  over_long_line: { line: "-ERR Input buffer full, aborting", close: true }
+  bad_limit: 3
+  bad_limit_reply: "-ERR Too many invalid bad commands."
+auth:
+  user_ok: "+OK"
+  pass_without_user: "-ERR No username given."
+  ok: "+OK Logged in."
+  failed: { line: "-ERR [AUTH] Authentication failed.", delay_ms: 3150 }
+  auth_failed: { line: "-ERR [AUTH] Authentication failed.", delay_ms: 3150 }
+  rejected_early: { line: "-ERR [AUTH] Authentication failed.", delay_ms: 1200 }
+  username_chars: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890.-_@"
+  foreign_authzid_refused: true
+  failure_jitter_ms: 1200
+  penalty: { delays_ms: [4000, 8000, 15000, 15000], forget_secs: 15, repeats_free: true }
+  plaintext_disabled: "-ERR [AUTH] Cleartext authentication disallowed on non-secure (SSL/TLS) connections."
+  plaintext_disabled_mechanisms: [PLAIN]
+  apop_unsupported: "-ERR APOP not enabled."
+  mechanisms:
+    PLAIN: { kind: plain }
+  accept_unadvertised: false
+  list_mechanisms: "+OK"
+  login_username_prompt: "Username:"
+  login_password_prompt: "Password:"
+  empty_continuation: ""
+  final_token: omit
+  unsupported: "-ERR [AUTH] Unsupported authentication mechanism."
+  cancelled: "-ERR Authentication aborted by client."
+  bad_base64: "-ERR [AUTH] Invalid base64 in response"
+  bad_base64_initial: "-ERR [AUTH] Invalid base64 data in initial response"
+  user_takes_rest: true
+stls:
+  ok: "+OK Begin TLS negotiation now."
+  unavailable: "-ERR TLS support isn't enabled."
+  already_active: "-ERR TLS is already active."
+  pipelined_input: { action: fail_handshake, bytes_hex: "15030300020250" }
+maildrop:
+  stat_ok: "+OK {count} {size}"
+  list_all_ok: "+OK {count} messages:"
+  list_one_ok: "+OK {msg} {octets}"
+  uidl_all_ok: "+OK"
+  uidl_one_ok: "+OK {msg} {uidl}"
+  uidl_format: "{uid_hex8}{uid_validity_hex8}"
+  retr_ok: "+OK {octets} octets"
+  top_ok: "+OK"
+  dele_ok: "+OK Marked to be deleted."
+  retr_marks_seen: true
+replies:
+  capa_ok: "+OK"
+  noop_ok: "+OK"
+  rset_ok: "+OK"
+  quit_ok: "+OK Logging out"
+  quit_update_ok: "+OK Logging out."
+  quit_deleted_ok: "+OK Logging out, messages deleted."
+pipelining:
+  flush: when_input_drained

@@ -136,6 +136,16 @@ pub enum SearchKey {
     Old,
     /// Recent (session-relative).
     Recent,
+    /// Arrived at least this many seconds ago (RFC 5032; resolved by the engine).
+    Older(u64),
+    /// Arrived at most this many seconds ago (RFC 5032; resolved by the engine).
+    Younger(u64),
+    /// Saved before this day (RFC 8514; resolved by the engine).
+    SavedBefore(i64),
+    /// Saved on this day (resolved by the engine).
+    SavedOn(i64),
+    /// Saved on or after this day (resolved by the engine).
+    SavedSince(i64),
     /// Not `\Answered`.
     Unanswered,
     /// Not `\Deleted`.
@@ -278,6 +288,11 @@ impl fmt::Display for SearchKey {
             Self::New => f.write_str("NEW"),
             Self::Old => f.write_str("OLD"),
             Self::Recent => f.write_str("RECENT"),
+            Self::Older(n) => write!(f, "OLDER {n}"),
+            Self::Younger(n) => write!(f, "YOUNGER {n}"),
+            Self::SavedBefore(d) => write!(f, "SAVEDBEFORE {}", day_text(*d)),
+            Self::SavedOn(d) => write!(f, "SAVEDON {}", day_text(*d)),
+            Self::SavedSince(d) => write!(f, "SAVEDSINCE {}", day_text(*d)),
             Self::Unanswered => f.write_str("UNANSWERED"),
             Self::Undeleted => f.write_str("UNDELETED"),
             Self::Undraft => f.write_str("UNDRAFT"),
@@ -420,7 +435,13 @@ impl Eval<'_> {
             SearchKey::Unflagged => !m.has_flag("\\Flagged"),
             SearchKey::Unseen => !m.has_flag("\\Seen"),
             // Session-relative keys reach a store only unresolved: nothing is recent there.
-            SearchKey::New | SearchKey::Recent => false,
+            SearchKey::New
+            | SearchKey::Recent
+            | SearchKey::Older(_)
+            | SearchKey::Younger(_)
+            | SearchKey::SavedBefore(_)
+            | SearchKey::SavedOn(_)
+            | SearchKey::SavedSince(_) => false,
             SearchKey::Old => true,
             SearchKey::Keyword(k) => m.has_flag(k),
             SearchKey::Unkeyword(k) => !m.has_flag(k),
@@ -506,6 +527,7 @@ mod tests {
 
     fn meta(flags: &[&str], size: u64, unix: i64) -> MessageMeta {
         MessageMeta {
+            saved: None,
             modseq: 1,
             uid: 7,
             flags: flags.iter().map(|s| (*s).to_owned()).collect(),

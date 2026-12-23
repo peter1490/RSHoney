@@ -27,6 +27,11 @@ pub(crate) enum SortKey {
     Size,
     Subject,
     To,
+    /// RFC 5957: the display name, else the address.
+    DisplayFrom,
+    DisplayTo,
+    /// Of a fuzzy search; every message matches alike here.
+    Relevancy,
 }
 
 /// One sort criterion.
@@ -51,6 +56,9 @@ pub(crate) struct Entry {
     pub cc: String,
     pub from: String,
     pub to: String,
+    /// DISPLAYFROM and DISPLAYTO of RFC 5957, upper-cased.
+    pub display_from: String,
+    pub display_to: String,
     /// Base subject, upper-cased.
     pub subject: String,
     /// The subject marks a reply or forward.
@@ -83,6 +91,28 @@ impl Entry {
                 .map(|m| String::from_utf8_lossy(&m).to_uppercase())
                 .unwrap_or_default()
         };
+        let display = |name: &str| {
+            field(name)
+                .and_then(|v| {
+                    mime::parse_addresses(v).into_iter().find_map(|a| match a {
+                        Address::Mailbox { name: Some(n), .. } if !n.is_empty() => {
+                            Some(mime::decode_words(&n))
+                        }
+                        Address::Mailbox { local, domain, .. } => {
+                            let mut full = local;
+                            if let Some(d) = domain {
+                                full.push(b'@');
+                                full.extend(d);
+                            }
+                            Some(full)
+                        }
+                        Address::GroupStart(n) => Some(mime::decode_words(&n)),
+                        Address::GroupEnd => None,
+                    })
+                })
+                .map(|m| String::from_utf8_lossy(&m).to_uppercase())
+                .unwrap_or_default()
+        };
         let subject = field("Subject")
             .map(|v| String::from_utf8_lossy(&mime::decode_words(&mime::unfold(v))).into_owned())
             .unwrap_or_default();
@@ -105,6 +135,8 @@ impl Entry {
             cc: mailbox("Cc"),
             from: mailbox("From"),
             to: mailbox("To"),
+            display_from: display("From"),
+            display_to: display("To"),
             subject: base.to_uppercase(),
             reply,
             message_id: field("Message-ID").and_then(|v| message_ids(v).into_iter().next()),
@@ -251,6 +283,9 @@ pub(crate) fn sort(entries: &mut [Entry], criteria: &[Criterion]) -> Vec<u32> {
                 SortKey::Size => a.size.cmp(&b.size),
                 SortKey::Subject => a.subject.cmp(&b.subject),
                 SortKey::To => a.to.cmp(&b.to),
+                SortKey::DisplayFrom => a.display_from.cmp(&b.display_from),
+                SortKey::DisplayTo => a.display_to.cmp(&b.display_to),
+                SortKey::Relevancy => std::cmp::Ordering::Equal,
             };
             let order = if c.reverse { order.reverse() } else { order };
             if order.is_ne() {
@@ -552,6 +587,42 @@ pub(crate) fn references(entries: &[Entry]) -> String {
     }
     top.sort_by_cached_key(|&n| sort_key(&nodes, entries, n));
     write_threads(&nodes, entries, &top)
+}
+
+/// THREAD REFS: the threads of REFERENCES, in the order of their latest message.
+pub(crate) fn refs(entries: &[Entry]) -> String {
+    let threads = references(entries);
+    let sent: std::collections::HashMap<u32, i64> =
+        entries.iter().map(|e| (e.number, e.sent)).collect();
+    // The lists of the top level, each with the latest date among its messages.
+    let mut groups: Vec<(i64, &str)> = Vec::new();
+    let (mut depth, mut start) = (0usize, 0usize);
+    for (i, b) in threads.bytes().enumerate() {
+        match b {
+            b'(' => {
+                if depth == 0 {
+                    start = i;
+                }
+                depth = depth.saturating_add(1);
+            }
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let group = threads.get(start..=i).unwrap_or_default();
+                    let latest = group
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter_map(|n| n.parse::<u32>().ok())
+                        .filter_map(|n| sent.get(&n).copied())
+                        .max()
+                        .unwrap_or(i64::MIN);
+                    groups.push((latest, group));
+                }
+            }
+            _ => {}
+        }
+    }
+    groups.sort_by_key(|g| g.0);
+    groups.iter().map(|g| g.1).collect()
 }
 
 /// `thread-data` without the keyword: one parenthesised list per thread.

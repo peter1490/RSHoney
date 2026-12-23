@@ -127,7 +127,10 @@ failure showed are served as usual: a server processes the input it has buffered
 
 ## Persona reference
 
-The fixtures under `tests/fixtures/illustrative-*.yaml` are complete, commented examples.
+One persona pair is captured from a real server, Dovecot 2.4.1 as Debian 13 packages it:
+`tests/fixtures/captured-dovecot-2.4.1/{imap,pop3}.yaml` with its mailbox `seed.yaml`
+([PROVENANCE](tests/fixtures/captured-dovecot-2.4.1/PROVENANCE.md)). The fixtures under
+`tests/fixtures/illustrative-*.yaml` are complete, commented examples written from memory.
 Unknown fields are rejected, and so are unknown template placeholders, both when the persona
 is loaded. `validate()` checks everything serde cannot: ranges, atoms, verbs, mechanisms and
 reply shapes. The error names the dotted path of the offending field.
@@ -188,6 +191,30 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
 | `replies` | `capa_ok`, `noop_ok`, `rset_ok`, `quit_ok`, `quit_update_ok` |
 | `pipelining` | `flush` (each_reply or when_input_drained) |
 
+**Behaviour options** (all optional; left out, the engine keeps the RFC-style behaviour):
+
+| Area | IMAP fields |
+|---|---|
+| Login phase served separately | `not_authenticated`: its own `line_max`, `sasl_line_max` (AUTHENTICATE lines), `literal_max`, `over_long_line`, error texts, `argument_errors`, `uncounted_errors`, `bad_limit`, reply texts |
+| Reading the line | `syntax.streaming_checks` (refuse as the bytes arrive: binary probes get an answer with no line end; a long line is refused without its end), `extra_arguments_ignored`, `verb_aliases`, `bare_tag_is_missing_command` |
+| Arguments | `syntax.tag_max`, `id_arguments` (pairs, keyed_list or any), `lenient_quoted_escapes`, `trailing_space_ignored`, `open_partials`, `part_zero`, `changed_since_zero`, `empty_select_options`; also in `not_authenticated`: `tag_max`, `id_arguments` |
+| Errors | `errors.argument_errors` by reason (`incomplete`, `invalid_atom_byte`, `atom_8bit`, `nul_in_string`, …; `VERB:reason` for one command), `refused_commands`, `bad_count_resets_on_success` |
+| Login failures | `auth.penalty` (delay rising per address), `failure_jitter_ms`, `rejected_early`, `username_chars`, `foreign_authzid_refused`, `continuation_untrimmed`, `login_disabled_untagged`, `login_disabled_mechanisms`, `bad_base64_initial` |
+| Mailbox replies | `list.*` (RETURN and extended data order), `status.item_order`, `status.ok_selected`, `status.echo_requested_name`, `select.keyword_update`, `select.new_messages_recent`, `select.closes_first`, `mailboxes.*` (with `name_rules`, `delete_root`, `rename_same`, `rename_inbox`, `rename_target_exists`), `fetch.*` (`items_ahead`, `header_fields_keep_quotes`, `seeded_save_date`), `store.*` (`modseq_first`), `copy.no_messages`, `append.judged_before_literal`, `append.replace`, `sort.empty_thread_space`, `idle.keepalive.aligned`, `idle.exact_done`, `replies.expunge_read_only`, NOTIFY strictness |
+
+| Area | POP3 fields |
+|---|---|
+| Login phase | `not_authenticated`: `line_max`, `sasl_line_max`, `over_long_line`, `unknown_command`, `bad_limit` |
+| Reading the line | `syntax.nul_ends_line`, `over_long_at_once`, `echo_bytes_unchanged` |
+| Arguments | `syntax.arguments_skip_spaces`, `auth_splits_once`; `errors.number_too_large`, `size_too_large`, `refused_commands` |
+| Errors and login | `errors.trailing_noise`, `invalid_size`, `size_noise`, `bad_count_resets_on_success`; `auth.penalty`, `failure_jitter_ms`, `rejected_early`, `username_chars`, `bad_base64_initial`, `user_takes_rest`, `plaintext_disabled_mechanisms`; `replies.quit_deleted_ok` |
+
+`StoreSeed.new_folders_unsubscribed` leaves folders made with CREATE unsubscribed;
+`StoreSeed.wildcard_names` lets a name hold `%` and `*`.
+
+Offering REPLACE, SAVEDATE, WITHIN, SORT=DISPLAY, THREAD=REFS or a `…=FUZZY` capability
+switches the commands, items and keys of those on.
+
 **Store seed (`StoreSeed`):**
 
 - Top level: `delimiter`, `empty_uid_validity`, `default_account`, and `accounts`.
@@ -223,23 +250,42 @@ The full table is in `src/template.rs`. `{{` and `}}` are literal braces.
   Known gaps as modelled), 1939 and 2449. The reply texts
   in these tests are invented.
 
-**Not verified against any real server.** Both persona pairs are `illustrative-*`, written
-from memory and marked `UNVERIFIED`. No product profile ships with this crate.
+**Compared with a real server** (Dovecot 2.4.1, the lab reference `lab/refs/dovecot-2.4.1`;
+what exactly, and what is left out, is in the fixture's PROVENANCE):
 
-The following engine behaviours follow the RFCs, but are not compared with captures from
-real servers:
+- `tests/dovecot_parity.rs` replays 296 captured conversations, 2175 exchanges, against the
+  captured persona and compares reply bytes, connection ends and imposed delays: greetings
+  and capabilities, STARTTLS/STLS, every login path with its delays and growth, the mailbox,
+  message and extension commands (IDLE, NAMESPACE, ID, ENABLE, CONDSTORE, QRESYNC, SORT,
+  THREAD, ESEARCH, NOTIFY, COMPRESS, PREVIEW, SAVEDATE, REPLACE, literals), POP3 in both
+  states, malformed input, limits, timeouts and the disconnect after bad commands. 10
+  exchanges differ by choice or as quirks and 31 more are gaps (below); both are listed in
+  the test with the reason, and each must still differ. 120 of the conversations were
+  recorded after the persona was written and then used to complete it.
+- `tests/real_clients.rs` runs `imaplib`, `poplib`, `curl` and `openssl s_client` (76 steps)
+  and compares what they print with what they printed against the reference. Skipped when one
+  of them is missing.
+- `tests/dovecot_hostile.rs`: property tests of both engines with the captured persona,
+  input cut into pieces.
 
-- the order of EXPUNGE responses;
-- where the implicit `\Seen` FETCH goes;
-- LIST attribute order;
-- the line counts of `message/rfc822` parts;
-- the order of the CAPABILITY response after login.
+The `illustrative-*` persona pairs are written from memory and marked `UNVERIFIED`.
+
+Behaviours of the engines that no capture covers follow the RFCs: what other products do
+differently in the order of EXPUNGE responses, where the implicit `\Seen` FETCH goes, LIST
+attribute order or the CAPABILITY list after login is set by persona options whose values for
+those products nobody has captured.
 
 ## Tests
 
 ```
-cargo test                                # unit, conversations, extensions, interop, proptests
+cargo test                                # unit, conversations, extensions, interop, proptests, parity
 PROPTEST_CASES=4000 cargo test --test proptests   # longer fuzzing run
+PROPTEST_CASES=3000 cargo test --test dovecot_hostile
+PARITY_ONLY=imap-penalty cargo test --test dovecot_parity   # one group of captured conversations
+# new conversations recorded from the reference, to look for differences nobody has seen
+PARITY_SUITE=/abs/scenarios.yaml:/abs/transcripts.json cargo test --test dovecot_parity
+# against a lab reference (lab/up.sh dovecot-2.4.1): record it again
+cargo run --example capture_reference -- --scenarios … --out …   # see PROVENANCE
 ```
 
 What the suites cover:
@@ -263,14 +309,28 @@ What the suites cover:
 
 ## Known gaps
 
+- **Against Dovecot 2.4.1, advertised by the captured persona and not done:**
+  `APPEND CATENATE` / URL-PARTIAL (answered `Invalid arguments`); the
+  `SEARCH RETURN (CONTEXT|UPDATE|PARTIAL)` and `CANCELUPDATE` of CONTEXT=SEARCH; also not
+  `RETURN (RELEVANCY)` and `INTHREAD`. A client that uses them sees an error where the
+  reference answers.
+- **Against Dovecot 2.4.1, other:** APPEND above `limits.append_max` is refused (the reference
+  takes any size); after ENABLE in a selected mailbox the reference repeats HIGHESTMODSEQ
+  once; when CONDSTORE is first enabled on a selected mailbox the reference gives every
+  message the highest mod-sequence, the engine keeps the seeded ones; folders created in a
+  session are listed in seed order, not directory order; the `\Marked`/`\UnMarked`
+  attributes are not sent; REPLACE in a read-only mailbox and the reading of a broken APPEND
+  line differ; `PREVIEW` of HTML mail is cruder; line limits are exact only for the commands
+  measured; the TLS alerts come from the `TlsUpgrader`, not from this crate. Probing new
+  inputs found differences in each round, so others are likely.
 - **A client that leaves:** bytes still on their way when a connection is reset never reach
   the server's memory. CRAM-MD5, SCRAM and token exchanges are not run for a client that
   cannot be answered: their later lines answer a challenge it never got, and are recorded as
   commands if they come anyway. Input that a persona throws away (`early_talker` discard or
   reject, `stls.pipelined_input: discard`) is in the transport recording only, apart from the
   excerpt of its anomaly.
-- **Missing IMAP extensions:** CATENATE, URLAUTH, ESORT and the
-  other contexts of RFC 5267, the `-PLUS` SCRAM variants (no channel
+- **Missing IMAP extensions:** CATENATE, URLAUTH (refused in the persona's words), the
+  contexts of RFC 5267, the `-PLUS` SCRAM variants (no channel
   binding: `rsh_base::TlsSummary` carries none), DIGEST-MD5.
 - **IMAP4rev2** (after ENABLE, or from authentication on when the capability list offers
   IMAP4rev2 without IMAP4rev1): UTF-8 mailbox names, ESEARCH for every SEARCH, no
@@ -323,10 +383,9 @@ What the suites cover:
 - **POP3 locking** goes through `MailStore::lock_maildrop`; a store that keeps the default
   body never refuses, and a lock dies with the process. A cancelled session releases its lock
   from a task spawned on the current tokio runtime.
-- **Not verified:** none of the new persona options (check order, expunge order, section
-  strings, missing host, root attributes) has values captured from a real server; their
-  defaults keep the earlier bytes. The extension behaviour is checked against the RFC
-  texts and Python clients only, not against a real IMAP or POP3 server.
+- **Not verified:** QUOTA, ACL, METADATA, BINARY beyond FETCH, MULTIAPPEND and UTF8=ACCEPT
+  are not offered by the captured reference: they are checked against the RFC texts and
+  Python clients only. No second product is captured (no Courier, Cyrus or Exchange).
 - **Time:** sleeps and timeouts use tokio timers, not `Env`, because `Env` has no sleep. The
   times in events and templates do come from `Env`.
 - **Store:** the `MemoryStore` overlay lives in memory and is lost on restart. A persistent

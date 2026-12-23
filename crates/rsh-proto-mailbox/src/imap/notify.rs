@@ -8,10 +8,10 @@ use std::sync::Arc;
 use tokio::time::Instant;
 
 use super::{End, R, Session, State, lossy, wire};
-use crate::persona::ImapNotify;
+use crate::persona::{ImapNotify, ImapReply};
 use crate::search::SeqSet;
 use crate::store::{Annotations, FolderStatus, same_folder};
-use crate::stream::{Line, StreamError};
+use crate::stream::{EarlyLine, Line, StreamError};
 use crate::template::Values;
 
 use super::parser::{FetchItem, NotifyFilter, NotifyGroup, NotifySet};
@@ -28,6 +28,38 @@ pub(crate) mod event {
     pub const SERVER_METADATA_CHANGE: u8 = 128;
     /// The events about the messages of a mailbox.
     pub const MESSAGES: u8 = MESSAGE_NEW | MESSAGE_EXPUNGE | FLAG_CHANGE | ANNOTATION_CHANGE;
+}
+
+/// What a NOTIFY SET is told before its events are compared with those on offer: a name
+/// that is none, or events that must come together.
+fn event_names_refusal<'a>(n: &'a ImapNotify, set: &NotifySet) -> Option<&'a ImapReply> {
+    if n.unknown_names_are_arguments
+        && set
+            .groups
+            .iter()
+            .flat_map(|g| &g.events)
+            .any(|e| event_bit(&e.name).is_none())
+    {
+        return Some(&n.bad_arguments);
+    }
+    if n.new_expunge_required.is_none() && n.flag_change_requires.is_none() {
+        return None;
+    }
+    for group in &set.groups {
+        let mask = group
+            .events
+            .iter()
+            .filter_map(|e| event_bit(&e.name))
+            .fold(0, |a, b| a | b);
+        let new = mask & event::MESSAGE_NEW != 0;
+        if new != (mask & event::MESSAGE_EXPUNGE != 0) {
+            return Some(n.new_expunge_required.as_ref().unwrap_or(&n.bad_arguments));
+        }
+        if mask & (event::FLAG_CHANGE | event::ANNOTATION_CHANGE) != 0 && !new {
+            return Some(n.flag_change_requires.as_ref().unwrap_or(&n.bad_arguments));
+        }
+    }
+    None
 }
 
 /// The bit of an event name (any case).
@@ -293,12 +325,28 @@ impl Session {
             self.notify = None;
             return self.send(&n.ok, tag, Values::default()).await;
         };
+        if let Some(r) = event_names_refusal(n, &set) {
+            return self.send(r, tag, Values::default()).await;
+        }
         let watch = match self.notify_register(n, &set) {
             Ok(w) => w,
             Err(Refusal::Event) => {
-                let offered = n.events.join(" ");
+                let shown = if n.bad_event_names_refused {
+                    let mut refused: Vec<&str> = Vec::new();
+                    for e in set.groups.iter().flat_map(|g| &g.events) {
+                        if !n.events.iter().any(|o| o.eq_ignore_ascii_case(&e.name))
+                            && !refused.iter().any(|r| r.eq_ignore_ascii_case(&e.name))
+                            && refused.len() < 16
+                        {
+                            refused.push(&e.name);
+                        }
+                    }
+                    refused.join(" ")
+                } else {
+                    n.events.join(" ")
+                };
                 let v = Values {
-                    arg: Some(&offered),
+                    arg: Some(&shown),
                     ..Values::default()
                 };
                 return self.send(&n.bad_event, tag, v).await;
@@ -326,7 +374,31 @@ impl Session {
             .as_bytes()
             .to_vec();
         let mut out = Vec::new();
-        for (name, seen) in &snap.folders {
+        let mut order: Vec<&String> = snap.folders.keys().collect();
+        if n.status_inbox_first {
+            let stored: Vec<String> = self
+                .handler
+                .mail_store()
+                .folders(&self.principal())
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+            order.sort_by_cached_key(|name| {
+                (
+                    !name.eq_ignore_ascii_case("INBOX"),
+                    stored
+                        .iter()
+                        .position(|s| s == *name)
+                        .unwrap_or(stored.len()),
+                )
+            });
+        }
+        for name in order {
+            let Some(seen) = snap.folders.get(name) else {
+                continue;
+            };
             if selected.as_deref() == Some(name.as_str()) || seen.mask == 0 {
                 continue;
             }
@@ -350,6 +422,9 @@ impl Session {
                 let mut items: Vec<String> = ["UIDVALIDITY", "UIDNEXT", "MESSAGES"]
                     .map(String::from)
                     .to_vec();
+                if n.status_unseen {
+                    items.push("UNSEEN".into());
+                }
                 if self.condstore && seen.mask & event::FLAG_CHANGE != 0 {
                     items.push("HIGHESTMODSEQ".into());
                 }
@@ -412,19 +487,31 @@ impl Session {
         max: usize,
         secs: u64,
         state: &str,
+        early: Option<EarlyLine<'_>>,
     ) -> R<Line> {
         let poll = match (&self.notify, &self.p.notify) {
             (Some(_), Some(n)) if !self.stream.silent() => {
                 std::time::Duration::from_secs(n.poll_secs.max(1))
             }
-            _ => return self.read_line_timed(max, secs, state).await,
+            _ => {
+                let (t, dl) = self.read_timeout(secs);
+                let mode = self.p.syntax.line_ending;
+                return match self.stream.read_line_early(max, t, mode, early).await {
+                    Ok(line) => Ok(line),
+                    Err(e) => Err(self.read_err(e, state, dl).await),
+                };
+            }
         };
         let (limit, deadline) = self.read_timeout(secs);
         let end = Instant::now() + limit;
         let mode = self.p.syntax.line_ending;
         loop {
             let left = end.saturating_duration_since(Instant::now());
-            match self.stream.read_line(max, left.min(poll), mode).await {
+            match self
+                .stream
+                .read_line_early(max, left.min(poll), mode, early)
+                .await
+            {
                 Ok(line) => return Ok(line),
                 Err(StreamError::Timeout)
                     if Instant::now() < end && self.stream.lost().is_none() =>

@@ -30,6 +30,7 @@
 //! | `{guid}` | the store's GUID of the message concerned |
 //! | `{arg}` | the argument of the current command (sanitised) |
 //! | `{apop_timestamp}` | the POP3 greeting timestamp |
+//! | `{timing}` | IMAP: seconds spent on the command and waiting for the client during it, as `0.001 + 0.000`, or `0.403 + 0.402 + 0.402` when it waited |
 //! | `{modseq}` | a modification sequence (HIGHESTMODSEQ of the mailbox concerned) |
 //! | `{set}` | a UID or message set computed by the engine (MODIFIED, VANISHED) |
 //! | `{used}`, `{quota}` | storage used and allowed, in the unit of the QUOTA reply |
@@ -105,6 +106,7 @@ enum Var {
     Guid,
     Arg,
     ApopTimestamp,
+    Timing,
     RandHex(u8),
     RandHexUpper(u8),
     RandAlnum(u8),
@@ -257,6 +259,7 @@ fn parse_var(name: &str) -> Result<Var, String> {
         "guid" => no_arg(Var::Guid),
         "arg" => no_arg(Var::Arg),
         "apop_timestamp" => no_arg(Var::ApopTimestamp),
+        "timing" => no_arg(Var::Timing),
         "uuid" => no_arg(Var::Uuid),
         "UUID" => no_arg(Var::UuidUpper),
         "rand_hex" => Ok(Var::RandHex(len(arg)?)),
@@ -328,6 +331,7 @@ pub(crate) struct Values<'a> {
     pub guid: Option<&'a str>,
     pub arg: Option<&'a str>,
     pub apop_timestamp: Option<&'a str>,
+    pub timing: Option<&'a str>,
     pub modseq: Option<u64>,
     pub set: Option<&'a str>,
     pub used: Option<u64>,
@@ -409,6 +413,7 @@ impl RenderContext<'_> {
             Var::Quota => num(out, x.quota),
             Var::Guid => out.push_str(x.guid.unwrap_or("")),
             Var::ApopTimestamp => out.push_str(x.apop_timestamp.unwrap_or("")),
+            Var::Timing => out.push_str(x.timing.unwrap_or("")),
             Var::UidHex8(upper) => push_hex8(x.uid, upper, out),
             Var::UidValidityHex8(upper) => push_hex8(x.uid_validity, upper, out),
             Var::RandHex(n) => push_random(self.env, n, b"0123456789abcdef", out),

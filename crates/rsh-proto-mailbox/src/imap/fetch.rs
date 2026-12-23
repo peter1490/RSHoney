@@ -13,6 +13,8 @@ use crate::persona::{BodyCase, FieldCase, Rfc2231Mode};
 pub(crate) struct FetchStyle {
     pub case: BodyCase,
     pub field_case: FieldCase,
+    /// A name the client quoted is quoted back.
+    pub keep_quotes: bool,
     pub strings: StringStyle,
     pub rfc2231: Rfc2231Mode,
     /// Host of an ENVELOPE address without a domain.
@@ -347,7 +349,7 @@ pub(crate) fn section_bytes<'r>(raw: &'r [u8], top: &Part, s: &Section) -> Optio
             Some(m) => slice(m.body.clone()),
             None => Cow::Borrowed(&[][..]),
         },
-        Some(SectionText::HeaderFields { not, fields }) => match entity {
+        Some(SectionText::HeaderFields { not, fields, .. }) => match entity {
             Some(m) => Cow::Owned(header_fields(raw, m, *not, fields)),
             None => Cow::Borrowed(&[][..]),
         },
@@ -404,7 +406,11 @@ pub(crate) fn section_name(out: &mut Vec<u8>, s: &Section, st: &FetchStyle) {
         SectionText::Header => out.extend_from_slice(b"HEADER"),
         SectionText::Text => out.extend_from_slice(b"TEXT"),
         SectionText::Mime => out.extend_from_slice(b"MIME"),
-        SectionText::HeaderFields { not, fields } => {
+        SectionText::HeaderFields {
+            not,
+            fields,
+            quoted,
+        } => {
             out.extend_from_slice(if *not {
                 b"HEADER.FIELDS.NOT ("
             } else {
@@ -418,7 +424,18 @@ pub(crate) fn section_name(out: &mut Vec<u8>, s: &Section, st: &FetchStyle) {
                     FieldCase::AsRequested => f.clone(),
                     FieldCase::Upper => f.to_ascii_uppercase(),
                 };
-                wire::astring(out, &f, st.strings);
+                if st.keep_quotes && quoted.get(i) == Some(&true) {
+                    out.push(b'"');
+                    for &b in &f {
+                        if matches!(b, b'"' | b'\\') {
+                            out.push(b'\\');
+                        }
+                        out.push(b);
+                    }
+                    out.push(b'"');
+                } else {
+                    wire::astring(out, &f, st.strings);
+                }
             }
             out.push(b')');
         }
@@ -439,6 +456,7 @@ mod tests {
         FetchStyle {
             case,
             field_case: FieldCase::Upper,
+            keep_quotes: false,
             strings: StringStyle {
                 max_quoted: 1024,
                 allow_8bit: false,
@@ -524,7 +542,8 @@ mod tests {
                 &[],
                 Some(SectionText::HeaderFields {
                     not: false,
-                    fields: vec![b"from".to_vec()]
+                    fields: vec![b"from".to_vec()],
+                    quoted: Vec::new(),
                 })
             )
             .as_deref(),
@@ -568,6 +587,7 @@ mod tests {
             text: Some(SectionText::HeaderFields {
                 not: true,
                 fields: vec![b"From".to_vec(), b"X Y".to_vec()],
+                quoted: Vec::new(),
             }),
         };
         let mut out = Vec::new();

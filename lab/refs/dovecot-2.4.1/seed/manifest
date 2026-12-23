@@ -1,0 +1,16 @@
+# user    folder        uid  dir  flags  internal date (UTC)    message
+jsmith    INBOX         1    cur  S      2026-03-16T09:14:05    welcome.eml
+jsmith    INBOX         2    cur  RS     2026-03-17T14:02:55    schedule.eml
+jsmith    INBOX         3    cur  -      2026-03-18T07:45:14    invoice.eml
+jsmith    INBOX         5    cur  FS     2026-03-19T16:30:04    quote.eml
+jsmith    INBOX         6    cur  Sa     2026-03-20T10:05:37    utf8.eml
+jsmith    INBOX         7    new  -      2026-03-23T07:58:44    reply.eml
+jsmith    Sent          1    cur  S      2026-03-17T15:11:10    sent1.eml
+jsmith    Sent          2    cur  S      2026-03-19T17:02:01    sent2.eml
+jsmith    Drafts        1    cur  DS     2026-03-21T09:00:01    draft.eml
+jsmith    Trash         3    cur  ST     2026-03-22T03:12:50    spamtrash.eml
+jsmith    Archive       4    cur  S      2026-01-12T10:00:03    arch1.eml
+jsmith    Archive       5    cur  S      2026-02-13T16:20:04    arch2.eml
+jsmith    Archive.2025  2    cur  S      2025-12-10T12:00:02    arch2025.eml
+mlopez    INBOX         1    cur  S      2026-03-17T15:11:11    maria1.eml
+mlopez    INBOX         2    new  -      2026-03-18T09:30:02    maria2.eml

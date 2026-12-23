@@ -1,0 +1,33 @@
+Return-Path: <mlopez@northwind-trading.example>
+Date: Tue, 17 Mar 2026 14:02:51 +0000
+From: Maria Lopez <mlopez@northwind-trading.example>
+To: John Smith <jsmith@northwind-trading.example>
+Cc: Logistics <logistics@northwind-trading.example>, ops@northwind-trading.example
+Subject: Q3 shipping schedule
+Message-ID: <20260317140251.C3D4@northwind-trading.example>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="=_alt-7f3a"
+
+This is a message with several parts in MIME format.
+
+--=_alt-7f3a
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+John,
+
+Please check the Q3 shipping schedule before Friday =E2=80=93 the Rotterda=
+m slot moved.
+
+Maria
+
+--=_alt-7f3a
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<html><body><p>John,</p>
+<p>Please check the Q3 shipping schedule before Friday =E2=80=93 the Rotte=
+rdam slot moved.</p>
+<p>Maria</p></body></html>
+
+--=_alt-7f3a--

@@ -1,0 +1,409 @@
+# Dovecot 2.4.1 as packaged by Debian 13 (1:2.4.1+dfsg1-6+deb13u7), IMAP.
+# Captured from the lab reference lab/refs/dovecot-2.4.1 on 2026-12-23; see PROVENANCE.md for
+# the commands, the normalisation the replay applies and what is assumed rather than captured.
+identity:
+  hostname: mail.northwind-trading.example
+date_format:
+  format: "[day]-[month repr:short]-[year] [hour]:[minute]:[second] [offset_hour sign:mandatory][offset_minute]"
+  utc_offset_minutes: 0
+greeting:
+  reply: "OK [CAPABILITY {capabilities}] Dovecot ready."
+  delay_ms: 0
+  early_talker: { action: tolerate }
+capabilities:
+  plain: [IMAP4rev1, LOGIN-REFERRALS, ID, ENABLE, IDLE, SASL-IR, "LITERAL+", STARTTLS, LOGINDISABLED]
+  tls: [IMAP4rev1, LOGIN-REFERRALS, ID, ENABLE, IDLE, SASL-IR, "LITERAL+", "AUTH=PLAIN"]
+  authenticated: [IMAP4rev1, SASL-IR, LOGIN-REFERRALS, ID, ENABLE, IDLE, SORT, "SORT=DISPLAY",
+    "THREAD=REFERENCES", "THREAD=REFS", "THREAD=ORDEREDSUBJECT", MULTIAPPEND, URL-PARTIAL,
+    CATENATE, UNSELECT, CHILDREN, NAMESPACE, UIDPLUS, LIST-EXTENDED, "I18NLEVEL=1", CONDSTORE,
+    QRESYNC, ESEARCH, ESORT, SEARCHRES, WITHIN, "CONTEXT=SEARCH", LIST-STATUS, BINARY, MOVE,
+    REPLACE, "SNIPPET=FUZZY", "PREVIEW=FUZZY", PREVIEW, SPECIAL-USE, "STATUS=SIZE", SAVEDATE,
+    "COMPRESS=DEFLATE", INPROGRESS, NOTIFY, "LITERAL+"]
+syntax:
+  line_ending: lf_accepted
+  verbs_case_insensitive: true
+  mailbox_encoding: modified_utf7
+  mailbox_quoting: when_needed
+  max_quoted_len: 4096
+  expunge_order: descending
+  recent_after_expunge: true
+  extra_arguments_ignored: [CAPABILITY, NOOP, LOGOUT, NAMESPACE, SELECT, EXAMINE, STARTTLS, STATUS,
+    IDLE, CHECK, CLOSE, UNSELECT, EXPUNGE, CREATE, DELETE, SUBSCRIBE, UNSUBSCRIBE, RENAME, COPY,
+    MOVE, ENABLE, STORE]
+  lenient_quoted_escapes: true
+  trailing_space_ignored: true
+  part_zero: true
+  changed_since_zero: true
+  id_arguments: any
+  open_partials: true
+  empty_select_options: true
+  # Lines are checked as they arrive: binary probes are answered before any line ending.
+  streaming_checks: true
+  verb_aliases: { XLIST: LIST }
+  empty_store_accepted: true
+  system_flags_only: true
+  bare_tag_is_missing_command: true
+limits:
+  line_max: 65536
+  command_max: 131072
+  literal_max: 65536
+  literals_per_command: 64
+  # The reference accepts any size it has quota for; this bounds the decoy's memory.
+  append_max: 33554432
+  sequence_ranges_max: 4096
+  search_keys_max: 256
+  nesting_max: 32
+  fetch_items_max: 64
+  id_fields_max: 30
+  flags_max: 64
+  mime_depth_max: 32
+  mime_parts_max: 1000
+  search_scan_bytes_max: 16777216
+  list_results_max: 1000
+  auth_line_max: 8192
+  auth_legs_max: 4
+  session: { max_input_bytes: 134217728, max_secs: 86400, write_timeout_secs: 60 }
+timeouts:
+  not_authenticated_secs: 180
+  authenticated_secs: 1800
+  idle_secs: 1800
+  literal_secs: 1800
+  auth_secs: 180
+  tls_handshake_secs: 180
+  autologout: "BYE Disconnected for inactivity."
+commands:
+  not_authenticated: [CAPABILITY, NOOP, LOGOUT, STARTTLS, LOGIN, AUTHENTICATE, ID, ENABLE]
+  authenticated: [CAPABILITY, NOOP, LOGOUT, ID, ENABLE, NAMESPACE, LIST, LSUB, STATUS, SELECT,
+    EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE, COMPRESS, NOTIFY]
+  selected: [CAPABILITY, NOOP, LOGOUT, ID, ENABLE, NAMESPACE, LIST, LSUB, STATUS, SELECT,
+    EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE, COMPRESS, NOTIFY,
+    CHECK, CLOSE, UNSELECT, EXPUNGE, SEARCH, SORT, THREAD, FETCH, STORE, COPY, MOVE, UID, REPLACE]
+errors:
+  unknown_command: "BAD Error in IMAP command {command}: Unknown command ({timing} secs)."
+  syntax_error: "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+  missing_tag: "BAD Error in IMAP tag: Invalid tag ({timing} secs)."
+  empty_line: "BAD Error in IMAP tag: Invalid tag ({timing} secs)."
+  needs_auth: "BAD Error in IMAP command received by server."
+  needs_selected: "BAD No mailbox selected ({timing} secs)."
+  already_authenticated: "BAD Error in IMAP command {command}: Unknown command ({timing} secs)."
+  no_such_mailbox: "NO [NONEXISTENT] Mailbox doesn't exist: {mailbox} ({timing} secs)."
+  read_only: "NO Mailbox is read-only ({timing} secs)."
+  invalid_sequence: "BAD Error in IMAP command {command}: Invalid messageset ({timing} secs)."
+  server_failure: "NO [SERVERBUG] Internal error occurred. Refer to server log for more information. ({timing} secs)."
+  over_long_line: { reply: "BAD Error in IMAP command {command}: Too long argument ({timing} secs).", tagged: true }
+  command_too_large: { line: "BYE Too long argument", close: true }
+  bad_limit: 20
+  bad_limit_reply: "BYE Too many invalid IMAP commands."
+  bad_count_resets_on_success: true
+  shutdown: "BYE Server shutting down."
+  argument_errors:
+    incomplete: "BAD Error in IMAP command {command}: Missing arguments ({timing} secs)."
+    "SELECT:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "EXAMINE:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "FETCH:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "STORE:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "APPEND:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "ENABLE:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "COMPRESS:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "EXPUNGE:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    "SEARCH:incomplete": "BAD Error in IMAP command {command}: Missing search parameters ({timing} secs)."
+    reference: "BAD Error in IMAP command {command}: Invalid reference ({timing} secs)."
+    pattern: "BAD Error in IMAP command {command}: Invalid pattern ({timing} secs)."
+    unterminated_string: "BAD Error in IMAP command {command}: Missing '\"' ({timing} secs)."
+    invalid_message_set: "BAD Error in IMAP command {command}: Invalid messageset ({timing} secs)."
+    unknown_fetch_item: "BAD Error in IMAP command {command}: Unknown parameter: {arg} ({timing} secs)."
+    missing_paren: "BAD Error in IMAP command {command}: Missing ')' ({timing} secs)."
+    invalid_section: "BAD Error in IMAP command {command}: Invalid BODY[..] section ({timing} secs)."
+    invalid_system_flag: "BAD Error in IMAP command {command}: Invalid system flag {arg} ({timing} secs)."
+    unknown_search_key: "BAD Error in IMAP command {command}: Unknown argument {arg} ({timing} secs)."
+    missing_search_value: "BAD Error in IMAP command {command}: Missing parameter for search key (for search key: {arg}) ({timing} secs)."
+    unknown_sort_key: "BAD Error in IMAP command {command}: Unknown sort argument: {arg} ({timing} secs)."
+    unknown_thread_algorithm: "BAD Error in IMAP command {command}: Unknown thread algorithm ({timing} secs)."
+    invalid_status_item: "BAD Error in IMAP command {command}: Invalid status item {arg} ({timing} secs)."
+    missing_command: "BAD Error in IMAP command: Invalid command name ({timing} secs)."
+    unknown_uid_command: "BAD Error in IMAP command UID {arg}: Unknown command ({timing} secs)."
+    unknown_preview_modifier: "BAD Error in IMAP command {command}: '{arg}' is not a supported PREVIEW modifier ({timing} secs)."
+    "NOTIFY:incomplete": "BAD Error in IMAP command NOTIFY: Invalid arguments ({timing} secs)."
+    invalid_atom_byte: "BAD Error in IMAP command {command}: Invalid characters in atom ({timing} secs)."
+    atom_8bit: "BAD Error in IMAP command {command}: 8bit data in atom ({timing} secs)."
+    nul_in_string: "BAD Error in IMAP command {command}: NULs not allowed in strings ({timing} secs)."
+    bare_cr: "BAD Error in IMAP command {command}: CR sent without LF ({timing} secs)."
+    unexpected_paren: "BAD Error in IMAP command {command}: Unexpected ')' ({timing} secs)."
+    invalid_literal_size: "BAD Error in IMAP command {command}: Invalid literal size ({timing} secs)."
+    missing_lf_after_literal: "BAD Error in IMAP command {command}: Missing LF after literal size ({timing} secs)."
+    unknown_select_option: "BAD Error in IMAP command {command}: Unknown SELECT option ({timing} secs)."
+    select_options_non_atoms: "BAD Error in IMAP command {command}: SELECT options contain non-atoms ({timing} secs)."
+    qresync_not_enabled: "BAD Error in IMAP command {command}: QRESYNC not enabled ({timing} secs)."
+    empty_fetch_list: "BAD Error in IMAP command {command}: FETCH list is empty ({timing} secs)."
+    empty_sort_program: "BAD Error in IMAP command {command}: Empty sort program ({timing} secs)."
+    empty_status_list: "BAD Error in IMAP command {command}: Empty status list ({timing} secs)."
+    unclosed_section: "BAD Error in IMAP command {command}: Invalid BODY[..] parameter: Missing ']' ({timing} secs)."
+    partial_start: "BAD Error in IMAP command {command}: Invalid BODY[..] parameter: Too big partial start ({timing} secs)."
+    partial_end: "BAD Error in IMAP command {command}: Invalid BODY[..] parameter: Too big partial end ({timing} secs)."
+    partial_unclosed: "BAD Error in IMAP command {command}: Invalid BODY[..] parameter: Missing '>' in partial ({timing} secs)."
+    partial_trailing: "BAD Error in IMAP command {command}: Invalid BODY[..] parameter: Unexpected data after '>' ({timing} secs)."
+    invalid_date: "BAD Error in IMAP command {command}: Invalid internal date ({timing} secs)."
+    no_arguments: "BAD Error in IMAP command {command}: Missing arguments ({timing} secs)."
+    invalid_search_date: "BAD Error in IMAP command {command}: Invalid search date parameter ({timing} secs)."
+    invalid_search_size: "BAD Error in IMAP command {command}: Invalid search size parameter ({timing} secs)."
+    invalid_search_interval: "BAD Error in IMAP command {command}: Invalid search interval parameter ({timing} secs)."
+    missing_search_argument: "BAD Error in IMAP command {command}: Missing argument ({timing} secs)."
+    empty_search_list: "BAD Error in IMAP command {command}: No search parameters inside list ({timing} secs)."
+    "SORT:incomplete": "BAD Error in IMAP command {command}: Invalid sort argument ({timing} secs)."
+    "THREAD:incomplete": "BAD Error in IMAP command {command}: Invalid arguments ({timing} secs)."
+    invalid_sort_argument: "BAD Error in IMAP command {command}: Invalid sort argument ({timing} secs)."
+    sort_ends_reverse: "BAD Error in IMAP command {command}: Sort list ends with REVERSE ({timing} secs)."
+    missing_search_parameters: "BAD Error in IMAP command {command}: Missing search parameters ({timing} secs)."
+    recursivematch_alone: "BAD Error in IMAP command {command}: RECURSIVEMATCH must not be the only selection ({timing} secs)."
+    unknown_list_select: "BAD Error in IMAP command {command}: Unknown select options ({timing} secs)."
+    unknown_list_return: "BAD Error in IMAP command {command}: Unknown return options ({timing} secs)."
+    extra_arguments: "BAD Error in IMAP command {command}: Extra arguments ({timing} secs)."
+    unknown_fetch_modifier: "BAD Error in IMAP command {command}: Unknown FETCH modifier ({timing} secs)."
+    "UID EXPUNGE:invalid_message_set": "BAD Error in IMAP command {command}: Invalid uidset ({timing} secs)."
+    invalid_replace_sequence: "BAD Error in IMAP command {command}: Invalid message sequence ({timing} secs)."
+    missing_message_size: "BAD Error in IMAP command {command}: Missing message size ({timing} secs)."
+  refused_commands:
+    GETMETADATA: "NO [CANNOT] Generic mailbox attributes not enabled ({timing} secs)."
+    URLFETCH: "BAD Error in IMAP command {command}: URLAUTH disabled ({timing} secs)."
+    GENURLAUTH: "BAD Error in IMAP command {command}: URLAUTH disabled ({timing} secs)."
+not_authenticated:
+  tag_max: 126
+  id_arguments: keyed_list
+  # The reference bounds what it has not parsed yet at about 1 KiB; 1036 is where a LOGIN with a
+  # short name and a long password is first refused.
+  line_max: 1036
+  sasl_line_max: 8192
+  literal_max: 8192
+  over_long_line: { reply: { line: "BYE Input buffer full, aborting", close: true }, tagged: false }
+  unknown_command: "BAD Error in IMAP command received by server."
+  syntax_error: "BAD Error in IMAP command received by server."
+  missing_tag: "BAD Error in IMAP command received by server."
+  empty_line: "BAD Error in IMAP command received by server."
+  argument_errors:
+    unterminated_string: "BAD Missing '\"'"
+    invalid_atom_byte: "BAD Invalid characters in atom"
+    atom_8bit: "BAD 8bit data in atom"
+    nul_in_string: "BAD NULs not allowed in strings"
+    bare_cr: "BAD CR sent without LF"
+    unexpected_paren: "BAD Unexpected ')'"
+    invalid_literal_size: "BAD Invalid literal size"
+    missing_lf_after_literal: "BAD Missing LF after literal size"
+    invalid_id: "BAD Invalid ID parameters"
+    missing_paren: "BAD Missing ')'"
+  uncounted_errors: [invalid_id, missing_paren, unterminated_string, invalid_atom_byte, atom_8bit, nul_in_string, bare_cr, unexpected_paren, invalid_literal_size, missing_lf_after_literal]
+  bad_limit: 3
+  bad_limit_reply: "BYE Too many invalid IMAP commands."
+  bad_limit_replaces_reply: true
+  capability_ok: "OK Pre-login capabilities listed, post-login capabilities have more."
+  noop_ok: "OK NOOP completed."
+  logout_ok: "OK Logout completed."
+  id_ok: "OK ID completed."
+  enable_ok: "OK ENABLE ignored in non-authenticated state."
+literals:
+  continuation: "OK"
+  # Sent, and the connection closed, for a literal above the limit before and after login.
+  too_large: { status: NO, raw: "* BYE Literal size too large\r\n", close: true }
+  nonsync_too_large: disconnect
+  nonsync_unadvertised: { action: tolerate }
+starttls:
+  ok: "OK Begin TLS negotiation now."
+  unavailable: "BAD TLS support isn't enabled."
+  already_active: "BAD TLS is already active."
+  pipelined_input: { action: fail_handshake, bytes_hex: "15030300020250" }
+auth:
+  login_ok: "OK [CAPABILITY {capabilities}] Logged in"
+  authenticate_ok: "OK [CAPABILITY {capabilities}] Logged in"
+  untagged_capability_on_success: false
+  login_failed: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 3150 }
+  authenticate_failed: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 3150 }
+  rejected_early: { line: "NO [AUTHENTICATIONFAILED] Authentication failed.", delay_ms: 1200 }
+  username_chars: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234567890.-_@"
+  continuation_untrimmed: true
+  foreign_authzid_refused: true
+  failure_jitter_ms: 1200
+  penalty: { delays_ms: [4000, 8000, 15000, 15000], forget_secs: 15, repeats_free: true }
+  login_disabled: "NO [PRIVACYREQUIRED] Cleartext authentication disallowed on non-secure (SSL/TLS) connections."
+  login_disabled_untagged: "BAD [ALERT] cleartext authentication not allowed without SSL/TLS, but your client did it anyway. If anyone was listening, the password was exposed."
+  login_disabled_mechanisms: [PLAIN]
+  mechanisms:
+    PLAIN: { kind: plain }
+  accept_unadvertised: false
+  login_username_prompt: "Username:"
+  login_password_prompt: "Password:"
+  empty_continuation: ""
+  final_token: omit
+  unsupported: "NO [ALERT] Unsupported authentication mechanism."
+  cancelled: "BAD Authentication aborted by client."
+  bad_base64: "NO [ALERT] Invalid base64 in response"
+  bad_base64_initial: "BAD Invalid base64 data in initial response"
+id:
+  fields:
+    - { name: name, value: "Dovecot" }
+  ok: "OK ID completed ({timing} secs)."
+enable:
+  enableable: [CONDSTORE, QRESYNC]
+  ok: "OK Enabled ({timing} secs)."
+  list_requested: true
+  modseq_first: true
+namespace:
+  personal: [{ prefix: "" }]
+  ok: "OK Namespace completed ({timing} secs)."
+list:
+  ok: "OK List completed ({timing} secs)."
+  lsub_ok: "OK Lsub completed ({timing} secs)."
+  children_attributes: true
+  special_use_attributes: true
+  special_use_first: false
+  root_attributes: ['\Noselect']
+  extended_only_requested: true
+  subscribed_first: true
+  lsub_special_use: true
+  childinfo_atom: true
+  missing_parent_attributes: []
+status:
+  ok: "OK Status completed ({timing} secs)."
+  ok_selected: "OK [CLIENTBUG] Status on selected mailbox completed ({timing} secs)."
+  item_order: [MESSAGES, RECENT, UIDNEXT, UIDVALIDITY, UNSEEN, HIGHESTMODSEQ, SIZE]
+  echo_requested_name: true
+select:
+  closes_first: true
+  untagged:
+    - "FLAGS ({flags})"
+    - { line: "OK [PERMANENTFLAGS ({permanent_flags})] Flags permitted.", when: read_write }
+    - { line: "OK [PERMANENTFLAGS ()] Read-only mailbox.", when: read_only }
+    - "{exists} EXISTS"
+    - "{recent} RECENT"
+    - { line: "OK [UNSEEN {first_unseen}] First unseen.", when: has_unseen }
+    - "OK [UIDVALIDITY {uid_validity}] UIDs valid"
+    - "OK [UIDNEXT {uid_next}] Predicted next UID"
+  keyword_update:
+    - "FLAGS ({flags})"
+    - "OK [PERMANENTFLAGS ({permanent_flags})] Flags permitted."
+  new_messages_recent: true
+  ok_read_write: "OK [READ-WRITE] Select completed ({timing} secs)."
+  ok_read_only: "OK [READ-ONLY] Examine completed ({timing} secs)."
+mailboxes:
+  create_ok: "OK Create completed ({timing} secs)."
+  delete_ok: "OK Delete completed ({timing} secs)."
+  rename_ok: "OK Rename completed ({timing} secs)."
+  subscribe_ok: "OK Subscribe completed ({timing} secs)."
+  unsubscribe_ok: "OK Unsubscribe completed ({timing} secs)."
+  already_exists: "NO [ALREADYEXISTS] Mailbox already exists ({timing} secs)."
+  inbox_refused: "NO INBOX can't be deleted ({timing} secs)."
+  has_children: "NO Mailbox has children, delete them first ({timing} secs)."
+  invalid_name: "NO [CANNOT] Invalid mailbox name: Name must not have '/' characters ({timing} secs)."
+  limit_reached: "NO [LIMIT] Too many mailboxes ({timing} secs)."
+  empty_name: "NO [CANNOT] Invalid mailbox name: Name is empty ({timing} secs)."
+  name_rules:
+    - { when: empty, reply: "NO [CANNOT] Invalid mailbox name: Name is empty ({timing} secs)." }
+    - { when: leading_delimiter, reply: "NO [CANNOT] Invalid mailbox name: Begins with hierarchy separator ({timing} secs)." }
+    - { when: trailing_delimiter, reply: "NO [CANNOT] Invalid mailbox name: Ends with hierarchy separator ({timing} secs)." }
+    - { when: adjacent_delimiters, reply: "NO [CANNOT] Invalid mailbox name: Has adjacent hierarchy separators ({timing} secs)." }
+    - { when: contains, value: "/", reply: "NO [CANNOT] Invalid mailbox name: Name must not have '/' characters ({timing} secs)." }
+    - { when: starts_with, value: "~", reply: "NO [CANNOT] Invalid mailbox name: Begins with '~' ({timing} secs)." }
+  delete_root: "NO [CANNOT] Storage root can't be deleted ({timing} secs)."
+  rename_same: "NO [ALREADYEXISTS] Can't rename mailbox to itself ({timing} secs)."
+  rename_inbox: "NO [CANNOT] Renaming INBOX isn't supported ({timing} secs)."
+  rename_target_exists: "NO [ALREADYEXISTS] Target mailbox already exists ({timing} secs)."
+  subscribe_missing: "NO Mailbox doesn't exist: {mailbox} ({timing} secs)."
+  unsubscribe_missing_ok: true
+  delete_parent_keeps_children: true
+fetch:
+  ok: "OK Fetch completed ({timing} secs)."
+  items_ahead: [FLAGS, UID, INTERNALDATE, RFC822.SIZE, MODSEQ, SAVEDATE]
+  header_fields_keep_quotes: true
+  # The reference gave its seeded messages the time its Maildirs were first read.
+  seeded_save_date: "23-Dec-2026 19:00:00 +0000"
+  binary_literal8: true
+  modseq_with_flags: false
+  uid_placement: first
+  header_fields_case: upper
+  report_implicit_seen: true
+  internaldate_day: zero
+  bodystructure_case: lower
+  envelope_missing_host: MISSING_DOMAIN
+  missing_section: empty
+  implicit_seen_first: true
+  unknown_cte: "NO [UNKNOWN-CTE] Invalid data in MIME part: Unknown Content-Transfer-Encoding. ({timing} secs)."
+search:
+  ok: "OK Search completed ({timing} secs)."
+  charsets: [US-ASCII, UTF-8, KOI8-R]
+  bad_charset: "NO [BADCHARSET] Unknown charset ({timing} secs)."
+  empty_trailing_space: false
+  esearch_order: [MIN, MAX, ALL, COUNT]
+store:
+  ok: "OK Store completed ({timing} secs)."
+  read_only: "OK Store ignored with read-only mailbox ({timing} secs)."
+  unchanged_silent: true
+  modseq_first: true
+copy:
+  copy_ok: "OK Copy completed ({timing} secs)."
+  copy_ok_uidplus: "OK [COPYUID {uid_validity} {source_uids} {dest_uids}] Copy completed ({timing} secs)."
+  move_ok: "OK Move completed ({timing} secs)."
+  move_copyuid: "OK [COPYUID {uid_validity} {source_uids} {dest_uids}] Moved UIDs."
+  trycreate: "NO [TRYCREATE] Mailbox doesn't exist: {mailbox} ({timing} secs)."
+  move_in_read_only: true
+  no_messages: "OK No messages found ({timing} secs)."
+append:
+  ok: "OK Append completed ({timing} secs)."
+  ok_uidplus: "OK [APPENDUID {uid_validity} {uid}] Append completed ({timing} secs)."
+  multi_ok_uidplus: "OK [APPENDUID {uid_validity} {set}] Append completed ({timing} secs)."
+  empty_message: "NO Can't save a zero byte message ({timing} secs)."
+  empty_refused_early: true
+  dates_in_server_zone: true
+  trycreate: "NO [TRYCREATE] Mailbox doesn't exist: {mailbox} ({timing} secs)."
+  too_big: "NO [TOOBIG] Message is too large ({timing} secs)."
+  over_quota: "NO [OVERQUOTA] Not enough disk quota ({timing} secs)."
+  early_checks: true
+  judged_before_literal: true
+  replace:
+    saved: "OK [APPENDUID {uid_validity} {uid}] Replacement message saved."
+    ok: "OK Replace completed ({timing} secs)."
+    no_such_uid: "NO Invalid UID for replaced message ({timing} secs)."
+idle:
+  continuation: "idling"
+  done_ok: "OK Idle completed ({timing} secs)."
+  bad_done: "BAD Expected DONE ({timing} secs)."
+  keepalive: { every_secs: 120, reply: "OK Still here", aligned: true }
+  exact_done: true
+  poll_secs: 30
+flags:
+  mailbox: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft']
+  permanent: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft', '\*']
+  order: ['\Answered', '\Flagged', '\Deleted', '\Seen', '\Draft', '\Recent']
+replies:
+  capability_ok: "OK Capability completed ({timing} secs)."
+  noop_ok: "OK NOOP completed ({timing} secs)."
+  check_ok: "OK Check completed ({timing} secs)."
+  close_ok: "OK Close completed ({timing} secs)."
+  unselect_ok: "OK Unselect completed ({timing} secs)."
+  expunge_ok: "OK Expunge completed ({timing} secs)."
+  expunge_read_only: "OK Expunge completed ({timing} secs)."
+  logout_bye: "BYE Logging out"
+  logout_ok: "OK Logout completed ({timing} secs)."
+condstore:
+  highest_modseq: "OK [HIGHESTMODSEQ {modseq}] Highest"
+  closed: "OK [CLOSED] Previous mailbox closed."
+  modified: "OK [MODIFIED {set}] Conditional store failed ({timing} secs)."
+compress:
+  ok: "OK Begin compression ({timing} secs)."
+  already_active: "NO [COMPRESSIONACTIVE] COMPRESSION=DEFLATE already enabled. ({timing} secs)."
+  unknown_algorithm: "NO Unknown compression mechanism ({timing} secs)."
+sort:
+  sort_ok: "OK Sort completed ({timing} secs)."
+  thread_ok: "OK Thread completed ({timing} secs)."
+  empty_thread_space: true
+notify:
+  events: [MessageNew, MessageExpunge, FlagChange, MailboxName, SubscriptionChange]
+  poll_secs: 30
+  ok: "OK NOTIFY completed ({timing} secs)."
+  bad_event: "NO [BADEVENT {arg}] Unsupported NOTIFY events ({timing} secs)."
+  bad_event_names_refused: true
+  bad_arguments: "BAD Error in IMAP command NOTIFY: Invalid arguments ({timing} secs)."
+  new_expunge_required: "BAD Error in IMAP command NOTIFY: MessageNew and MessageExpunge must be together ({timing} secs)."
+  flag_change_requires: "BAD Error in IMAP command NOTIFY: FlagChange requires MessageNew and MessageExpunge ({timing} secs)."
+  unknown_names_are_arguments: true
+  empty_set_ok: true
+  status_unseen: true
+  status_inbox_first: true
+  too_complex: "NO [NOTIFICATIONOVERFLOW] NOTIFY error: Too many mailboxes ({timing} secs)."

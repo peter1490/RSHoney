@@ -1,0 +1,152 @@
+== imap greeting
+b'* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ STARTTLS LOGINDISABLED] Dovecot ready.'
+== imap capabilities before TLS
+['IMAP4REV1', 'LOGIN-REFERRALS', 'ID', 'ENABLE', 'IDLE', 'SASL-IR', 'LITERAL+', 'STARTTLS', 'LOGINDISABLED']
+== imap login without TLS
+['error', '[PRIVACYREQUIRED] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.']
+== imap capabilities after STARTTLS
+['IMAP4REV1', 'LOGIN-REFERRALS', 'ID', 'ENABLE', 'IDLE', 'SASL-IR', 'LITERAL+', 'AUTH=PLAIN']
+== imap wrong password
+['error', '[AUTHENTICATIONFAILED] Authentication failed.']
+== imap login
+['OK', [b'Logged in']]
+== imap capabilities after login
+['OK', [b'IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+', b'IMAP4rev1 SASL-IR LOGIN-REFERRALS ID ENABLE IDLE SORT SORT=DISPLAY THREAD=REFERENCES THREAD=REFS THREAD=ORDEREDSUBJECT MULTIAPPEND URL-PARTIAL CATENATE UNSELECT CHILDREN NAMESPACE UIDPLUS LIST-EXTENDED I18NLEVEL=1 CONDSTORE QRESYNC ESEARCH ESORT SEARCHRES WITHIN CONTEXT=SEARCH LIST-STATUS BINARY MOVE REPLACE SNIPPET=FUZZY PREVIEW=FUZZY PREVIEW SPECIAL-USE STATUS=SIZE SAVEDATE COMPRESS=DEFLATE INPROGRESS NOTIFY LITERAL+']]
+== list
+['OK', [b'(\\HasNoChildren \\Trash) "." Trash', b'(\\HasChildren) "." Archive', b'(\\HasNoChildren) "." Archive.2025', b'(\\HasNoChildren \\Sent) "." Sent', b'(\\HasNoChildren \\Drafts) "." Drafts', b'(\\HasNoChildren \\Junk) "." Junk', b'(\\HasNoChildren) "." INBOX']]
+== list subfolders
+['OK', [b'(\\HasNoChildren) "." Archive.2025']]
+== lsub
+['OK', [b'() "." INBOX', b'(\\Sent) "." Sent', b'(\\Drafts) "." Drafts', b'(\\Trash) "." Trash', b'() "." Archive', b'() "." Archive.2025']]
+== namespace
+['OK', [b'(("" ".")) NIL NIL']]
+== status
+['OK', [b'INBOX (MESSAGES 6 RECENT 1 UIDNEXT 8 UIDVALIDITY 1773650001 UNSEEN 2)']]
+== select
+['OK', [b'6']]
+== flags
+['OK', [b'1 (UID 1 FLAGS (\\Seen) RFC822.SIZE 587 INTERNALDATE "16-Mar-2026 09:14:05 +0000")', b'2 (UID 2 FLAGS (\\Answered \\Seen) RFC822.SIZE 992 INTERNALDATE "17-Mar-2026 14:02:55 +0000")', b'3 (UID 3 FLAGS () RFC822.SIZE 966 INTERNALDATE "18-Mar-2026 07:45:14 +0000")', b'4 (UID 5 FLAGS (\\Flagged \\Seen) RFC822.SIZE 973 INTERNALDATE "19-Mar-2026 16:30:04 +0000")', b'5 (UID 6 FLAGS (\\Seen $Forwarded) RFC822.SIZE 495 INTERNALDATE "20-Mar-2026 10:05:37 +0000")', b'6 (UID 7 FLAGS (\\Recent) RFC822.SIZE 527 INTERNALDATE "23-Mar-2026 07:58:44 +0000")']]
+== headers
+['OK', [[b'1 (BODY[HEADER.FIELDS (SUBJECT FROM DATE)] {136}', b'Date: Mon, 16 Mar 2026 09:14:02 +0000\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nSubject: Welcome to the new mail server\r\n\r\n'], b')', [b'2 (BODY[HEADER.FIELDS (SUBJECT FROM DATE)] {126}', b'Date: Tue, 17 Mar 2026 14:02:51 +0000\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nSubject: Q3 shipping schedule\r\n\r\n'], b')', [b'3 (BODY[HEADER.FIELDS (SUBJECT FROM DATE)] {123}', b'Date: Wed, 18 Mar 2026 08:45:10 +0100\r\nFrom: "Fabrikam Accounts" <accounts@fabrikam.example>\r\nSubject: Invoice 2026-118\r\n\r\n'], b')']]
+== envelope
+['OK', [b'3 (ENVELOPE ("Wed, 18 Mar 2026 08:45:10 +0100" "Invoice 2026-118" (("Fabrikam Accounts" NIL "accounts" "fabrikam.example")) ((NIL NIL "billing" "fabrikam.example")) ((NIL NIL "accounts" "fabrikam.example")) ((NIL NIL "jsmith" "northwind-trading.example")) NIL NIL NIL "<20260318074510.99F1@fabrikam.example>"))']]
+== bodystructure
+['OK', [b'4 (BODYSTRUCTURE (("text" "plain" ("charset" "us-ascii") NIL NIL "7bit" 45 1 NIL NIL NIL NIL)("message" "rfc822" NIL NIL NIL "7bit" 402 ("Thu, 19 Mar 2026 10:11:12 +0000" "supplier quote" (("Ahmed Hassan" NIL "ahassan" "tailwind-supplies.example")) (("Ahmed Hassan" NIL "ahassan" "tailwind-supplies.example")) (("Ahmed Hassan" NIL "ahassan" "tailwind-supplies.example")) (("Maria Lopez" NIL "mlopez" "northwind-trading.example")) NIL NIL NIL "<20260319101112.7777@tailwind-supplies.example>") ("text" "plain" ("charset" "us-ascii") NIL NIL "7bit" 104 6 NIL NIL NIL NIL) 14 NIL ("inline" NIL) NIL NIL) "mixed" ("boundary" "fwd-2026-0319") NIL NIL NIL))']]
+== partial
+['OK', [[b'2 (BODY[TEXT]<0> {40}', b'This is a message with several parts in '], b')']]
+== uid search all
+['OK', [b'1 2 3 5 6 7']]
+== search unseen
+['OK', [b'3 6']]
+== search text
+['OK', [b'3']]
+== sort
+['OK', [b'6 5 4 3 2 1']]
+== thread
+['OK', [b'(1)(2 6)(3)(4)(5)']]
+== full message
+['OK', [[b'1 (RFC822 {587}', b'Return-Path: <mlopez@northwind-trading.example>\r\nDelivered-To: jsmith@northwind-trading.example\r\nDate: Mon, 16 Mar 2026 09:14:02 +0000\r\nFrom: Maria Lopez <mlopez@northwind-trading.example>\r\nTo: John Smith <jsmith@northwind-trading.example>\r\nSubject: Welcome to the new mail server\r\nMessage-ID: <20260316091402.A1B2@northwind-trading.example>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\nContent-Transfer-Encoding: 7bit\r\n\r\nHi John,\r\n\r\nThe mail migration finished over the weekend. Your folders should look the\r\nsame as before. Tell me if anything is missing.\r\n\r\nMaria\r\n'], b')']]
+== store
+['OK', [b'1 (FLAGS (\\Flagged \\Seen))']]
+== copy
+['OK', [b'[COPYUID 1773650006 1 6] Copy completed (T secs).']]
+== copy to nothing
+['NO', [b"[TRYCREATE] Mailbox doesn't exist: NoSuchFolder (T secs)."]]
+== delete flag
+['OK', [b'2 (FLAGS (\\Answered \\Deleted \\Seen))']]
+== expunge
+['OK', [b'2']]
+== examine
+['OK', [b'2']]
+== store read-only
+['OK', [None]]
+== select missing
+['NO', [b"[NONEXISTENT] Mailbox doesn't exist: Nope (T secs)."]]
+== close
+['error', 'command CLOSE illegal in state AUTH, only allowed in states SELECTED']
+== logout
+['BYE', [b'Logging out']]
+== imaps greeting
+b'* OK [CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN] Dovecot ready.'
+== imaps login
+['OK', [b'Logged in']]
+== imaps append
+['OK', [b'[APPENDUID 1773650003 2] Append completed (T secs).']]
+== imaps select
+['OK', [b'2']]
+== imaps fetch appended
+['OK', [b'2 (RFC822.SIZE 17 FLAGS (\\Draft \\Recent))']]
+== imaps logout
+['BYE', [b'Logging out']]
+== pop3 greeting
+b'+OK Dovecot ready.'
+== pop3 capa before TLS
+[['AUTH-RESP-CODE', []], ['CAPA', []], ['PIPELINING', []], ['RESP-CODES', []], ['SASL', []], ['STLS', []], ['TOP', []], ['UIDL', []]]
+== pop3 user without TLS
+['error', '-ERR [AUTH] Cleartext authentication disallowed on non-secure (SSL/TLS) connections.']
+== pop3 stls
+b'+OK Begin TLS negotiation now.'
+== pop3 capa after STLS
+[['AUTH-RESP-CODE', []], ['CAPA', []], ['PIPELINING', []], ['RESP-CODES', []], ['SASL', ['PLAIN']], ['TOP', []], ['UIDL', []], ['USER', []]]
+== pop3 wrong password
+['error', '-ERR [AUTH] Authentication failed.']
+== pop3 user
+b'+OK'
+== pop3 pass
+b'+OK Logged in.'
+== pop3 stat
+[5, 3548]
+== pop3 list
+[b'+OK 5 messages:', [b'1 587', b'2 966', b'3 973', b'4 495', b'5 527'], 35]
+== pop3 list one
+b'+OK 2 966'
+== pop3 uidl
+[b'+OK', [b'1 0000000169b7c051', b'2 0000000369b7c051', b'3 0000000569b7c051', b'4 0000000669b7c051', b'5 0000000769b7c051'], 100]
+== pop3 retr
+[b'+OK 587 octets', [b'Return-Path: <mlopez@northwind-trading.example>', b'Delivered-To: jsmith@northwind-trading.example', b'Date: Mon, 16 Mar 2026 09:14:02 +0000', b'From: Maria Lopez <mlopez@northwind-trading.example>', b'To: John Smith <jsmith@northwind-trading.example>', b'Subject: Welcome to the new mail server', b'Message-ID: <20260316091402.A1B2@northwind-trading.example>', b'MIME-Version: 1.0', b'Content-Type: text/plain; charset=us-ascii', b'Content-Transfer-Encoding: 7bit', b'', b'Hi John,', b'', b'The mail migration finished over the weekend. Your folders should look the', b'same as before. Tell me if anything is missing.', b'', b'Maria'], 587]
+== pop3 top
+[b'+OK', [b'Return-Path: <mlopez@northwind-trading.example>', b'Date: Thu, 19 Mar 2026 16:30:00 +0000', b'From: Maria Lopez <mlopez@northwind-trading.example>', b'To: John Smith <jsmith@northwind-trading.example>', b'Subject: Fwd: supplier quote', b'Message-ID: <20260319163000.E5F6@northwind-trading.example>', b'MIME-Version: 1.0', b'Content-Type: multipart/mixed; boundary="fwd-2026-0319"', b'', b'--fwd-2026-0319', b'Content-Type: text/plain; charset=us-ascii'], 423]
+== pop3 bad number
+['error', "-ERR There's no message 99."]
+== pop3 dele
+b'+OK Marked to be deleted.'
+== pop3 rset
+b'+OK'
+== pop3 noop
+b'+OK'
+== pop3 quit
+b'+OK Logging out.'
+== pop3s greeting
+b'+OK Dovecot ready.'
+== pop3s user
+b'+OK'
+== pop3s pass
+b'+OK Logged in.'
+== pop3s stat
+[5, 3548]
+== pop3s quit
+b'+OK Logging out.'
+== curl imaps list
+[0, b'* LIST (\\HasNoChildren \\Trash) "." Trash\r\n* LIST (\\HasChildren) "." Archive\r\n* LIST (\\HasNoChildren) "." Archive.2025\r\n* LIST (\\HasNoChildren \\Sent) "." Sent\r\n* LIST (\\HasNoChildren \\Drafts) "." Drafts\r\n* LIST (\\HasNoChildren \\Junk) "." Junk\r\n* LIST (\\HasNoChildren) "." INBOX\r\n']
+== curl imaps fetch
+[0, b'Return-Path: <accounts@fabrikam.example>\r\nDate: Wed, 18 Mar 2026 08:45:10 +0100\r\nFrom: "Fabrikam Accounts" <accounts@fabrikam.example>\r\nSender: billing@fabrikam.example\r\nReply-To: accounts@fabrikam.example\r\nTo: jsmith@northwind-trading.example\r\nSubject: Invoice 2026-118\r\nMessage-ID: <20260318074510.99F1@fabrikam.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="----=_Part_118"\r\n\r\n------=_Part_118\r\nContent-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nDear Mr Smith,\r\n\r\nPlease find attached invoice 2026-118 for the March delivery.\r\n\r\n------=_Part_118\r\nContent-Type: application/pdf; name="invoice-2026-118.pdf"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename="invoice-2026-118.pdf"; size=190\r\n\r\nJVBERi0xLjQKJSBGaWN0aW9uYWwgaW52b2ljZSBkb2N1bWVudCBmb3IgdGhlIGxhYiBtYWlsYm94\r\nCjEgMCBvYmogPDwgL1R5cGUgL0NhdGFsb2cgPj4gZW5kb2JqCnRyYWlsZXIgPDwgL1Jvb3QgMSAw\r\nIFIgPj4KJSVFT0YK\r\n\r\n------=_Part_118--\r\n']
+== curl imaps status
+[0, b'* STATUS Archive (MESSAGES 3 UNSEEN 0)\r\n']
+== curl imap starttls list
+[0, b'* LIST (\\HasNoChildren \\Trash) "." Trash\r\n* LIST (\\HasChildren) "." Archive\r\n* LIST (\\HasNoChildren) "." Archive.2025\r\n* LIST (\\HasNoChildren \\Sent) "." Sent\r\n* LIST (\\HasNoChildren \\Drafts) "." Drafts\r\n* LIST (\\HasNoChildren \\Junk) "." Junk\r\n* LIST (\\HasNoChildren) "." INBOX\r\n']
+== curl imap without TLS
+[67, b'']
+== curl imaps wrong password
+[67, b'']
+== curl pop3s list
+[0, b'1 587\r\n2 966\r\n3 973\r\n4 495\r\n5 527\r\n']
+== curl pop3s retr
+[0, b'Return-Path: <accounts@fabrikam.example>\r\nDate: Wed, 18 Mar 2026 08:45:10 +0100\r\nFrom: "Fabrikam Accounts" <accounts@fabrikam.example>\r\nSender: billing@fabrikam.example\r\nReply-To: accounts@fabrikam.example\r\nTo: jsmith@northwind-trading.example\r\nSubject: Invoice 2026-118\r\nMessage-ID: <20260318074510.99F1@fabrikam.example>\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary="----=_Part_118"\r\n\r\n------=_Part_118\r\nContent-Type: text/plain; charset=us-ascii\r\nContent-Disposition: inline\r\n\r\nDear Mr Smith,\r\n\r\nPlease find attached invoice 2026-118 for the March delivery.\r\n\r\n------=_Part_118\r\nContent-Type: application/pdf; name="invoice-2026-118.pdf"\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename="invoice-2026-118.pdf"; size=190\r\n\r\nJVBERi0xLjQKJSBGaWN0aW9uYWwgaW52b2ljZSBkb2N1bWVudCBmb3IgdGhlIGxhYiBtYWlsYm94\r\nCjEgMCBvYmogPDwgL1R5cGUgL0NhdGFsb2cgPj4gZW5kb2JqCnRyYWlsZXIgPDwgL1Jvb3QgMSAw\r\nIFIgPj4KJSVFT0YK\r\n\r\n------=_Part_118--\r\n']
+== curl pop3 stls list
+[0, b'1 587\r\n2 966\r\n3 973\r\n4 495\r\n5 527\r\n']
+== curl pop3s wrong password
+[67, b'']
+== s_client imap
+[0, b'* CAPABILITY IMAP4rev1 LOGIN-REFERRALS ID ENABLE IDLE SASL-IR LITERAL+ AUTH=PLAIN\r\na1 OK Pre-login capabilities listed, post-login capabilities have more.\r\n* BYE Logging out\r\na2 OK Logout completed.\r\n']
+== s_client pop3
+[0, b'+OK\r\nCAPA\r\nTOP\r\nUIDL\r\nRESP-CODES\r\nPIPELINING\r\nAUTH-RESP-CODE\r\nUSER\r\nSASL PLAIN\r\n.\r\n+OK Logging out\r\n']

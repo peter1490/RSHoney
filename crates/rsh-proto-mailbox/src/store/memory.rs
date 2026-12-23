@@ -24,6 +24,7 @@ use super::{
     StoreError, StoreResult, StoreSeed, canonical_flag, same_folder,
 };
 use crate::events::FlagOp;
+use crate::penalty::LoginPenalties;
 use crate::persona::{PersonaError, perr};
 use crate::search::{SearchKey, matches};
 
@@ -85,8 +86,11 @@ struct Inner {
 pub struct MemoryStore {
     delimiter: char,
     seed: Compiled,
+    new_folders_subscribed: bool,
+    wildcard_names: bool,
     limits: StoreLimits,
     inner: Mutex<Inner>,
+    penalties: LoginPenalties,
 }
 
 impl std::fmt::Debug for MemoryStore {
@@ -116,6 +120,13 @@ impl MemoryStore {
         for (name, mb) in &seed.accounts {
             accounts.insert(name.clone(), mb.compile(&format!("accounts.{name}"))?);
         }
+        for (name, history) in &seed.history {
+            let path = format!("history.{name}");
+            let Some(mb) = accounts.get_mut(name) else {
+                return Err(perr(path, "unknown account"));
+            };
+            history.apply(mb, &path)?;
+        }
         if let Some(d) = &seed.default_account
             && !accounts.contains_key(d)
         {
@@ -123,6 +134,8 @@ impl MemoryStore {
         }
         Ok(Self {
             delimiter: seed.delimiter,
+            new_folders_subscribed: !seed.new_folders_unsubscribed,
+            wildcard_names: seed.wildcard_names,
             seed: Compiled {
                 accounts,
                 default: seed.default_account.clone(),
@@ -130,6 +143,7 @@ impl MemoryStore {
                     folders: vec![FolderState::empty("INBOX", seed.empty_uid_validity)],
                     quota_bytes: None,
                     metadata: Default::default(),
+                    subscription_order: Vec::new(),
                 },
             },
             limits,
@@ -138,6 +152,7 @@ impl MemoryStore {
                 tick: 0,
                 locks: HashMap::new(),
             }),
+            penalties: LoginPenalties::new(),
         })
     }
 
@@ -211,7 +226,9 @@ impl MemoryStore {
         let d = self.delimiter;
         !name.is_empty()
             && name.len() <= self.limits.folder_name_max
-            && !name.chars().any(|c| c.is_control() || c == '*' || c == '%')
+            && !name
+                .chars()
+                .any(|c| c.is_control() || (!self.wildcard_names && matches!(c, '*' | '%')))
             && !name.starts_with(d)
             && !name.split(d).any(str::is_empty)
     }
@@ -245,6 +262,7 @@ fn meta(m: &Msg) -> MessageMeta {
         size: m.raw.len() as u64,
         guid: m.guid.clone(),
         modseq: m.modseq,
+        saved: m.saved,
     }
 }
 
@@ -344,6 +362,7 @@ fn push_message(
         guid,
         recent: true,
         modseq,
+        saved: Some(internal_date),
     });
     Ok(AppendResult { uid_validity, uid })
 }
@@ -769,6 +788,7 @@ impl MailStore for MemoryStore {
         now: SystemTime,
     ) -> BoxFuture<'a, StoreResult<()>> {
         let d = self.delimiter;
+        let subscribed = self.new_folders_subscribed;
         let name = name.strip_suffix(d).unwrap_or(name);
         let valid = self.valid_name(name);
         let r = self.with(principal, |p, limits| {
@@ -798,6 +818,7 @@ impl MailStore for MemoryStore {
             for n in to_create {
                 let uv = uid_validity_for_new(&p.mailbox, now);
                 let mut folder = FolderState::empty(&n, uv);
+                folder.subscribed = subscribed;
                 // A new mailbox takes the list of its parent (RFC 4314 §4).
                 folder.acl = n
                     .rsplit_once(d)
@@ -834,10 +855,38 @@ impl MailStore for MemoryStore {
                 return Err(StoreError::HasChildren);
             }
             p.mailbox.folders.remove(i);
+            p.mailbox.subscription_order.retain(|n| *n != full);
             p.dirty = true;
             Ok(())
         });
         Box::pin(async move { r })
+    }
+
+    fn delete_keeping_children<'a>(
+        &'a self,
+        principal: &'a str,
+        name: &'a str,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        let r = self.with(principal, |p, _| {
+            if name.eq_ignore_ascii_case("INBOX") {
+                return Err(StoreError::InboxRefused);
+            }
+            let i = find(&p.mailbox, name).ok_or(StoreError::NoSuchFolder)?;
+            let full = p.mailbox.folders.remove(i).name;
+            p.mailbox.subscription_order.retain(|n| *n != full);
+            p.dirty = true;
+            Ok(())
+        });
+        Box::pin(async move { r })
+    }
+
+    fn subscription_order<'a>(&'a self, principal: &'a str) -> BoxFuture<'a, Vec<String>> {
+        let r = self.with(principal, |p, _| p.mailbox.subscription_order.clone());
+        Box::pin(async move { r })
+    }
+
+    fn login_penalties(&self) -> Option<&LoginPenalties> {
+        Some(&self.penalties)
     }
 
     fn rename<'a>(
@@ -871,11 +920,22 @@ impl MailStore for MemoryStore {
                 return Err(StoreError::InvalidName);
             }
             let child_prefix = format!("{old}{d}");
+            let renamed = |n: &str| {
+                if n == old {
+                    Some(to.to_owned())
+                } else {
+                    n.strip_prefix(&child_prefix)
+                        .map(|rest| format!("{to}{d}{rest}"))
+                }
+            };
             for f in &mut p.mailbox.folders {
-                if f.name == old {
-                    f.name = to.to_owned();
-                } else if let Some(rest) = f.name.strip_prefix(&child_prefix) {
-                    f.name = format!("{to}{d}{rest}");
+                if let Some(n) = renamed(&f.name) {
+                    f.name = n;
+                }
+            }
+            for n in &mut p.mailbox.subscription_order {
+                if let Some(new) = renamed(n) {
+                    *n = new;
                 }
             }
             p.dirty = true;
@@ -891,9 +951,17 @@ impl MailStore for MemoryStore {
         subscribed: bool,
     ) -> BoxFuture<'a, StoreResult<()>> {
         let r = self.with(principal, |p, _| {
+            let ordered = !p.mailbox.subscription_order.is_empty();
             let f = find_mut(&mut p.mailbox, name)?;
             if f.subscribed != subscribed {
                 f.subscribed = subscribed;
+                let full = f.name.clone();
+                if ordered {
+                    p.mailbox.subscription_order.retain(|n| *n != full);
+                    if subscribed {
+                        p.mailbox.subscription_order.push(full);
+                    }
+                }
                 p.dirty = true;
             }
             Ok(())
