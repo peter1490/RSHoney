@@ -16,7 +16,7 @@
 | `network namespace tests` | `crates/rsh-fakenet/tests/netns.sh`, `crates/rsh-edge/tests/netns.sh`: netfilter, TPROXY and packet sockets in containers with their own network namespace |
 | `sensor in containers` | `cargo test -p rsh-edge --test docker` with `RSH_EDGE_DOCKER=1`, without its round-trip time bound |
 | `twin containment in containers` | `cargo test -p rsh-twin --test docker_containment`, after building the gateway image |
-| `deployment checks` | `deploy/validate.sh --strict`: zone model, firewall rules, OpenTofu, Kubernetes, policies, every shipped configuration parsed by the real binary, systemd units, the fetch proxy, alert rules, runbooks, Ansible lint and role convergence |
+| `deployment checks` | `deploy/validate.sh --strict`: zone model, firewall rules, OpenTofu, Kubernetes, policies, every shipped configuration parsed by the real binary, systemd units, the fetch proxy, alert rules, runbooks and Ansible lint. `--strict` leaves role convergence out (`deploy/validate.sh`) |
 | `cargo-deny` | `cargo deny --all-features check`: advisories, licences, bans (OpenSSL), sources. Policy in `/deny.toml`. |
 | `dependency audit` | `just audit` (cargo-audit with the accepted advisories of `deny.toml`); on PRs, GitHub dependency review (informative until the dependency graph is enabled on the repository) |
 | `SBOM (CycloneDX)` | `just sbom` (one CycloneDX 1.5 JSON per workspace crate) and `npm sbom` for the console; uploaded as artifact `sbom-<sha>` (30 days) |

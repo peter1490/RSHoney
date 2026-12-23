@@ -61,10 +61,13 @@ also checks every command line and `RSH_*` variable against the binaries.
 `RSH_BIN_DIR` to a cargo `target/debug` directory that has them; without it they
 are built (`tests/bins.sh`). `config-render` runs them in a Linux container:
 elsewhere, set `RSH_BIN_DIR` to Linux builds and `RSH_HOST_BIN_DIR` to local
-ones of `rsh-edge` and `rsh-api`. `twin-egress` and `role-convergence` start
+ones (`runbooks` runs those; `config-render` needs `rsh-edge` and `rsh-api` of
+them). `twin-egress` and `role-convergence` start
 privileged containers, and `role-convergence` mounts the Docker socket:
 `RSH_DEPLOY_NO_PRIVILEGED=1` skips both on a machine where that is not
-acceptable. CI runs them.
+acceptable. CI runs `twin-egress`. `role-convergence` needs two local images
+(`tools/ansible-tools.Dockerfile`, `ansible/tests/target.Dockerfile`); CI does
+not build the second, and a `--strict` run leaves the check out.
 
 Change a flow: edit `zones/zones.yaml` (and the addresses in
 `zones/environments/<env>.yaml`), run `generate`, commit the model and the
@@ -100,19 +103,27 @@ Nothing in this directory runs `apply` by itself.
 
 ## Tests and evidence
 
-On 23 December 2026, macOS arm64 with Docker Desktop: **25 PASS, 0 FAIL, 1
-SKIP** (`docker-daemon`: no `dockerd`), `twin-egress` included. `config-render`
-ran with Linux binaries of this checkout. `runbooks` passed in a Linux
-container with the same binaries (20 runbooks, 141 commands, routes and
-alerts). `role-convergence` was not run. The single-host deployment was started
-from nothing and checked through its API ([compose/README](compose/README.md#verified)),
-and `dev/demo/demo.sh e2e` passed ([dev/README](dev/README.md)).
+On 23 December 2026, macOS arm64 with Docker Desktop, one run of all checks:
+**27 PASS, 0 FAIL, 1 SKIP** (`docker-daemon`: no `dockerd`), `twin-egress` and
+`role-convergence` included. `config-render` ran with Linux binaries of this
+checkout, `runbooks` with this machine's (20 runbooks, 141 commands, routes and
+alerts). The single-host deployment was started from nothing and checked through
+its API ([compose/README](compose/README.md#verified)), and `dev/demo/demo.sh
+e2e` passed ([dev/README](dev/README.md)).
+
+`role-convergence` converges each of the six roles twice in a privileged
+container that stands in for a host, on the Docker host's kernel. Its first runs
+dropped Docker Desktop's amd64 emulation for every container on the machine
+(`systemd-binfmt` in the test image). The image now masks the units that act on
+that kernel; runs since left the registered emulators and the sampled kernel
+settings as they were. Rebuild the image after changing it, and think twice
+where others share the Docker host.
 
 The table below is the run of 22 December on x86_64.
 
 `deploy/validate.sh` on an x86_64 machine (22 December 2026, binaries built from
 this checkout, `RSH_DEPLOY_NO_PRIVILEGED=1`): **24 PASS, 0 FAIL, 2 SKIP**. The
-skips are the two checks that start privileged containers; CI runs them.
+skips are the two checks that start privileged containers.
 
 | Check | Result |
 |---|---|
@@ -142,8 +153,8 @@ acknowledgement; other buckets, stream management and other subjects refused).
 
 ## Verified and assumed
 
-Verified here: everything in the table above and the NATS permissions, in
-containers, and on one machine the compose stack: capture, a kill switch end to
+Verified here: everything in the table above, the NATS permissions and the
+Ansible roles on stand-in containers, and on one machine the compose stack: capture, a kill switch end to
 end, signed profiles and the farm's egress block. Not verified against any real
 system: every provider behaviour (firewall semantics, private load balancer
 annotation, CSI encryption parameters, VPC connector across projects, Kapsule

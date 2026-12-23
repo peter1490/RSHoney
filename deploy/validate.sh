@@ -4,12 +4,13 @@
 #
 #   deploy/validate.sh            run everything available
 #   deploy/validate.sh --strict   a SKIP counts as a failure (CI with Docker);
-#                                 role-convergence, never run yet, is left out
+#                                 role-convergence, not set up in CI, is left out
 #   deploy/validate.sh --list     list the checks
 #   deploy/validate.sh CHECK...   run only these checks
 #
 # config-render and runbooks run the real binaries: from $RSH_BIN_DIR (a cargo
-# target/debug directory) when set, otherwise they are built with cargo.
+# target/debug directory) when set, otherwise they are built with cargo. On macOS
+# give Linux binaries there and this machine's own in $RSH_HOST_BIN_DIR.
 # RSH_DEPLOY_NO_PRIVILEGED=1 skips the two checks that start privileged
 # containers: twin-egress, and role-convergence (which also mounts the Docker
 # socket).
@@ -56,7 +57,7 @@ CHECKS=(
   nats-permissions ansible-lint role-convergence
 )
 [ ! -f "$DEPLOY/ansible/tests/kill-switch-test.sh" ] || CHECKS+=(kill-switch)
-# Checks that have never run: not part of a --strict run until they have once
+# Checks left out of a --strict run: CI does not build the images they need
 # (README.md, "Tests and evidence"). Naming one runs it.
 UNPROVEN=(role-convergence)
 
@@ -308,7 +309,7 @@ done
 if [ ${#selected[@]} -eq 0 ]; then
   for name in "${CHECKS[@]}"; do
     if [ $STRICT = 1 ] && [[ " ${UNPROVEN[*]} " == *" $name "* ]]; then
-      echo "NOTE  $name: never run yet, left out of --strict"
+      echo "NOTE  $name: not set up in CI, left out of --strict"
     else
       selected+=("$name")
     fi
