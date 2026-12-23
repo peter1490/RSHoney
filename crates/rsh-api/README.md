@@ -348,6 +348,7 @@ because it deletes data; turn it on in one deployment only.
   - A legal hold locks the objects of the case's sessions where the bucket has object lock. It
     answers 503, naming sessions, while a recording of one has not arrived, cannot be read, or
     is known to exist with no manifest known: the hold is recorded and the rest is protected.
+    A session still running does not make it fail (until it has run for 6 days).
     With object lock, a case whose recordings name some thousands of objects may exceed the
     request time: raise `RSH_API_REQUEST_TIMEOUT_SECS` and ask again (a release that does not
     finish leaves the case held).

@@ -991,6 +991,42 @@ async fn a_hold_is_told_what_it_cannot_cover_and_the_named_files_stay() {
     assert!(!w.has(a.manifest).await);
 }
 
+/// An attack that is still going on is put on hold: its recording comes with its last event,
+/// and what it offered to the store meanwhile is not deleted. That is no gap to refuse a hold
+/// for, until it has been open for so long that the store may have forgotten the offer.
+#[tokio::test]
+async fn a_running_session_does_not_make_a_hold_incomplete() {
+    let w = World::new().await;
+    let a = w.record(&["payload"], "203.0.113.1").await;
+    w.advance(40);
+    let shared = w.put("payload").await;
+    let running = session_id(&w.env);
+    let mut row = SessionRow {
+        closed: false,
+        ..session_row(&running, w.now())
+    };
+    w.state.create(ACTOR, &row).await.unwrap();
+    let case = w.case(true, &[&running]).await;
+    let hold = w.jobs().set_case_legal_hold(case, true).await.unwrap();
+    assert_eq!(hold.recordings_unknown, 0, "{hold:?}");
+    assert!(hold.recordings_uncovered.is_empty(), "{hold:?}");
+    let report = w.expire().await;
+    assert_eq!(report.deleted, 0, "offered again today: {report:?}");
+    assert!(w.has(shared).await && w.has(a.manifest).await);
+
+    // Open for a week, and seen today.
+    row.started_at = w.now();
+    w.advance(7);
+    row.last_seen = w.now();
+    row.id = session_id(&w.env).parse().unwrap();
+    let long = row.id.to_string();
+    w.state.create(ACTOR, &row).await.unwrap();
+    let case = w.case(true, &[&long]).await;
+    let hold = w.jobs().set_case_legal_hold(case, true).await.unwrap();
+    assert_eq!(hold.recordings_unknown, 1, "{hold:?}");
+    assert_eq!(hold.recordings_uncovered, vec![long]);
+}
+
 struct Asked(AtomicUsize, usize);
 
 impl StepGate for Asked {

@@ -38,7 +38,10 @@ pub(super) struct Registration {
 /// What looking at some sessions found.
 #[derive(Debug, Default)]
 pub(super) struct Looked {
-    /// Sessions that were recorded and have no recording to show: open ones included.
+    /// Sessions that were recorded and have no recording to show, though one is due: they are
+    /// over, silent for a day, or open for so long that what they recorded first may be older
+    /// than [`UPLOAD_GRACE`]. A session that runs is not among them: nothing offered to the
+    /// store in that time is deleted, and its last event registers it.
     pub(super) unknown: Vec<String>,
     /// Those of them that are over, or silent for a day: nothing more will come of them.
     over: Vec<String>,
@@ -95,7 +98,9 @@ impl Jobs<'_> {
         let mut looked = Looked::default();
         let sessions: BTreeSet<String> = rows.iter().map(|r| r.id.to_string()).collect();
         let have = self.recordings_of(&sessions).await?;
-        let quiet = before(self.state.now(), super::LISTING_PATIENCE);
+        let now = self.state.now();
+        let quiet = before(now, super::LISTING_PATIENCE);
+        let long_open = before(now, UPLOAD_GRACE.saturating_sub(super::LISTING_PATIENCE));
         for r in rows {
             let session = r.id.to_string();
             let mut known = false;
@@ -121,10 +126,13 @@ impl Jobs<'_> {
                     .extend(r.file_digests.iter().map(|d| d.to_ascii_lowercase()));
             }
             if !known && was_recorded(&r) {
-                if r.closed || r.last_seen < quiet {
+                let over = r.closed || r.last_seen < quiet;
+                if over {
                     looked.over.push(session.clone());
                 }
-                looked.unknown.push(session);
+                if over || r.started_at < long_open {
+                    looked.unknown.push(session);
+                }
             }
         }
         Ok(looked)
