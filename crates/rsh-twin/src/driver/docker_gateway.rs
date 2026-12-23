@@ -316,13 +316,15 @@ fn haproxy_head(cfg: &GatewayConfig) -> String {
 }
 
 /// `tc` commands limiting every interface of the current namespace to `limits` (token bucket
-/// on egress, policer on ingress), as one shell fragment.
+/// on egress, policer on ingress), as one shell fragment. With the bonding module loaded,
+/// `/sys/class/net` also holds a plain file, `bonding_masters`, which is no interface.
 pub(crate) fn shaping_script(limits: &ResourceLimits) -> String {
     let rate = limits.bandwidth_kbit;
     // Bucket of a tenth of a second of traffic, at least 16 KiB.
     let burst = (limits.bandwidth_bytes_per_sec() / 10).max(16 * 1024);
     format!(
         "for d in $(ls /sys/class/net); do [ \"$d\" = lo ] && continue; \
+         [ -d \"/sys/class/net/$d\" ] || continue; \
          tc qdisc replace dev \"$d\" root tbf rate {rate}kbit burst {burst} latency 400ms; \
          tc qdisc replace dev \"$d\" handle ffff: ingress; \
          tc filter add dev \"$d\" parent ffff: protocol all prio 1 u32 match u32 0 0 \
