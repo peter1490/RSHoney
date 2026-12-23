@@ -109,7 +109,8 @@ pub enum FsError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteMode {
-    /// `STOR`: create or replace (keeping the first `offset` bytes after `REST`).
+    /// `STOR`: create or replace, keeping the first `offset` bytes after `REST` (zeros where
+    /// the file was shorter).
     Store,
     /// `APPE`: append.
     Append,
@@ -181,6 +182,26 @@ pub trait FtpFileSystem: Send + Sync + 'static {
         _now: i64,
     ) -> BoxFuture<'a, Result<Box<dyn FileWriter>, FsError>> {
         Box::pin(ready(Err(FsError::ReadOnly)))
+    }
+    /// Gives a node the session has just created to an owner and group (`unix_writes`).
+    /// Default: not kept.
+    fn set_owner<'a>(
+        &'a self,
+        _path: &'a FtpPath,
+        _uid: u32,
+        _gid: u32,
+        _name: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(ready(Err(FsError::Unsupported)))
+    }
+    /// Sets the modification time of a directory an entry was made in, removed from or
+    /// renamed in (`unix_writes`). Default: not kept.
+    fn set_mtime<'a>(
+        &'a self,
+        _path: &'a FtpPath,
+        _mtime: i64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(ready(Err(FsError::Unsupported)))
     }
     /// Sets the permission bits (`0o7777`) of `path` (`SITE CHMOD`).
     fn set_mode<'a>(
@@ -868,6 +889,47 @@ enum View {
 }
 
 impl OverlayFs {
+    /// Records `path` with its metadata changed.
+    async fn change_meta(
+        &self,
+        path: &FtpPath,
+        change: impl FnOnce(&mut FileMeta) + Send,
+    ) -> Result<(), FsError> {
+        let meta = self.stat_inner(path).await?;
+        let changed = |mut m: FileMeta| {
+            change(&mut m);
+            m
+        };
+        let node = match self.view(path) {
+            View::Node(OvNode::File { meta, content }) => OvNode::File {
+                meta: changed(meta),
+                content,
+            },
+            View::Node(OvNode::Moved { meta, from }) => OvNode::Moved {
+                meta: changed(meta),
+                from,
+            },
+            View::Node(OvNode::Dir { meta, opaque }) => OvNode::Dir {
+                meta: changed(meta),
+                opaque,
+            },
+            View::Base if meta.is_dir() => OvNode::Dir {
+                meta: changed(meta),
+                opaque: false,
+            },
+            View::Base => OvNode::Moved {
+                meta: changed(meta),
+                from: path.clone(),
+            },
+            View::Node(OvNode::Deleted) | View::Hidden => return Err(FsError::NotFound),
+        };
+        let mut s = lock(&self.state);
+        if !s.nodes.contains_key(path) && s.nodes.len() >= self.limits.max_entries {
+            return Err(FsError::NoSpace);
+        }
+        s.nodes.insert(path.clone(), node);
+        Ok(())
+    }
     /// An overlay over `base`.
     pub fn new(base: Arc<dyn FtpFileSystem>, limits: OverlayLimits) -> Self {
         Self {
@@ -1176,42 +1238,32 @@ impl FtpFileSystem for OverlayFs {
     }
 
     fn set_mode<'a>(&'a self, path: &'a FtpPath, mode: u32) -> BoxFuture<'a, Result<(), FsError>> {
-        Box::pin(async move {
-            let meta = self.stat_inner(path).await?;
-            let with_mode = |mut m: FileMeta| {
-                m.mode = (m.mode & !0o7777) | (mode & 0o7777);
-                m
-            };
-            let node = match self.view(path) {
-                View::Node(OvNode::File { meta, content }) => OvNode::File {
-                    meta: with_mode(meta),
-                    content,
-                },
-                View::Node(OvNode::Moved { meta, from }) => OvNode::Moved {
-                    meta: with_mode(meta),
-                    from,
-                },
-                View::Node(OvNode::Dir { meta, opaque }) => OvNode::Dir {
-                    meta: with_mode(meta),
-                    opaque,
-                },
-                View::Base if meta.is_dir() => OvNode::Dir {
-                    meta: with_mode(meta),
-                    opaque: false,
-                },
-                View::Base => OvNode::Moved {
-                    meta: with_mode(meta),
-                    from: path.clone(),
-                },
-                View::Node(OvNode::Deleted) | View::Hidden => return Err(FsError::NotFound),
-            };
-            let mut s = lock(&self.state);
-            if !s.nodes.contains_key(path) && s.nodes.len() >= self.limits.max_entries {
-                return Err(FsError::NoSpace);
-            }
-            s.nodes.insert(path.clone(), node);
-            Ok(())
-        })
+        Box::pin(self.change_meta(path, move |m| {
+            m.mode = (m.mode & !0o7777) | (mode & 0o7777);
+        }))
+    }
+
+    fn set_mtime<'a>(
+        &'a self,
+        path: &'a FtpPath,
+        mtime: i64,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(self.change_meta(path, move |m| m.mtime = mtime))
+    }
+
+    fn set_owner<'a>(
+        &'a self,
+        path: &'a FtpPath,
+        uid: u32,
+        gid: u32,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<(), FsError>> {
+        Box::pin(self.change_meta(path, move |m| {
+            m.uid = uid;
+            m.gid = gid;
+            name.clone_into(&mut m.owner);
+            name.clone_into(&mut m.group);
+        }))
     }
 
     fn open_write<'a>(
@@ -1239,7 +1291,7 @@ impl FtpFileSystem for OverlayFs {
             let parent = self.stat_inner(&path.parent()).await?;
             let keep = match (mode, &existing) {
                 (WriteMode::Append, Some(m)) => m.size,
-                (WriteMode::Store, Some(m)) => offset.min(m.size),
+                (WriteMode::Store, _) => offset,
                 _ => 0,
             };
             let mut content = Vec::new();
@@ -1254,6 +1306,8 @@ impl FtpFileSystem for OverlayFs {
                 pos = pos.saturating_add(chunk.len() as u64);
                 content.extend_from_slice(&chunk);
             }
+            // `REST` past the end leaves a hole, which reads as zeros.
+            content.resize(usize::try_from(keep.min(cap)).unwrap_or(0), 0);
             let meta = FileMeta {
                 kind: FileKind::File,
                 size: keep,

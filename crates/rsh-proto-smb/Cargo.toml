@@ -19,6 +19,8 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+# MD5 for SMB1 message signing (RustCrypto, pure Rust, MIT OR Apache-2.0).
+md-5 = { workspace = true }
 # AES-CMAC signing for SMB 3.x (RustCrypto, pure Rust, MIT OR Apache-2.0).
 aes = "0.9"
 cmac = "0.8"
@@ -26,14 +28,22 @@ cmac = "0.8"
 aes-gcm = { version = "0.11", default-features = false, features = ["aes"] }
 # AES-CCM encryption for SMB 3.x (RustCrypto, pure Rust, Apache-2.0 OR MIT).
 ccm = { version = "0.6", default-features = false }
+# DES for the passwords MS-SCMR encrypts with the session key (MS-LSAD 5.1.2; RustCrypto, pure
+# Rust, MIT OR Apache-2.0).
+des = "0.9"
+# LZ4 block decompression for SMB 3.1.1 compressed messages (pure Rust, MIT; its safe decoder).
+lz4_flex = { version = "0.14.2", default-features = false, features = ["std", "safe-decode"] }
 
 [dev-dependencies]
-md-5 = { workspace = true }
+# The paused clock, for tests of time limits.
+tokio = { workspace = true, features = ["test-util"] }
 proptest = { workspace = true }
 serde_json = { workspace = true }
 serde_yaml_ng = { workspace = true }
 # NT hash (MD4) for the NTLM test double used by the end-to-end test only.
 md4 = "0.11"
+# Independent LZNT1 compressor for the decompressor tests.
+lznt1 = "0.1.3"
 # The real NTLMSSP/SPNEGO server, for the lab candidate (examples/lab_candidate.rs) and the
 # captured-reference replay tests, so real tools can log in. Not a dependency of the library.
 rsh-proto-ntlm = { path = "../rsh-proto-ntlm" }

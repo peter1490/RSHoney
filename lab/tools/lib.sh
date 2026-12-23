@@ -25,12 +25,21 @@ tool_fetch() {
 }
 
 # tool_target <ref> <variant>: resolve a running lab instance from its target.yaml.
+# <ref> may be cand-<name>, a candidate put behind the lab gateway by lab/candidate.sh (its
+# target is lab/out/candidates/<name>/target.yaml; the variant is ignored).
 # Sets T_REF T_VARIANT T_FILE T_HOST T_SERVICE T_NETWORK T_CONTAINER T_IP T_ENDPOINTS (name=host:port ...).
 # Refuses anything that is not a running rshlab container on an internal rshlab network.
 tool_target() {
   T_REF="$1"; T_VARIANT="$(echo "${2:-a}" | tr '[:upper:]' '[:lower:]')"
-  local dir; dir="$(lab_ref_dir "$T_REF")"
-  T_FILE="$dir/$T_VARIANT/target.yaml"
+  if [[ "$T_REF" == cand-* ]]; then
+    local cand="${T_REF#cand-}"
+    [[ "$cand" =~ ^[a-z0-9][a-z0-9-]{0,31}$ ]] || lab_die "invalid candidate name '$cand'"
+    T_FILE="$LAB_OUT/candidates/$cand/target.yaml"
+    [[ -f "$T_FILE" ]] || lab_die "candidate $cand is not up ($T_FILE missing). Start it with: lab/candidate.sh up"
+  else
+    local dir; dir="$(lab_ref_dir "$T_REF")"
+    T_FILE="$dir/$T_VARIANT/target.yaml"
+  fi
   [[ -f "$T_FILE" ]] || lab_die "no variant '$T_VARIANT' for $T_REF ($T_FILE missing)"
   T_HOST="$(awk '/^host:/ { print $2; exit }' "$T_FILE")"
   T_SERVICE="$(awk '/^    service:/ { print $2; exit }' "$T_FILE")"
@@ -73,7 +82,7 @@ tool_run() {
   [[ "${1:-}" == "--" ]] && shift
   { echo "image: $image"; printf 'command:'; printf ' %q' "$@"; echo; } >> "$out/run.txt"
   set +e
-  docker run --rm --name "rshlab-tool-$tool-$$" --network "$T_NETWORK" \
+  docker run --rm --ulimit core=1:1 --name "rshlab-tool-$tool-$$" --network "$T_NETWORK" \
     --add-host "$T_HOST:$T_IP" --memory 1g --pids-limit 512 --security-opt no-new-privileges \
     -v "$out:/out" ${extra[@]+"${extra[@]}"} "$image" "$@" 2>&1 | tee "$out/console.log"
   local rc="${PIPESTATUS[0]}"

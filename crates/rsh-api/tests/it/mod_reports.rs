@@ -4,16 +4,24 @@
 use super::common;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use common::{Harness, relaxed};
-use http::StatusCode;
+use http::{Method, StatusCode};
 use parking_lot::RwLock;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use rsh_api::audit::AuditOutcome;
 use rsh_api::ids::ReportId;
+use rsh_api::inventory::StandInPolicy;
+use rsh_api::modules::detection::webhooks::{MemorySender, WebhookSender};
+use rsh_api::modules::reports::ScheduleRunner;
 use rsh_api::modules::reports::render::{MemoryReportRenderer, ReportRenderer};
+use rsh_api::modules::reports::schedule::{
+    LEASE, MAX_ATTEMPTS, MemoryReportNotifier, ReportNotifier, ReportRun, ReportScheduler, RunState,
+};
 use rsh_api::modules::sharing::opsec::{OpsecInventory, OpsecSnapshot, StaticOpsecInventory};
+use rsh_api::store::Repository;
 use rsh_base::TestEnv;
 use serde_json::{Value, json};
 
@@ -438,4 +446,656 @@ async fn request_examples_match_their_schemas() {
         }
     }
     assert!(checked >= 2, "{checked}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// The schedule runner
+
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(86_400);
+
+struct Running {
+    h: Harness,
+    renderer: Arc<MemoryReportRenderer>,
+    notifier: Arc<MemoryReportNotifier>,
+    webhooks: Arc<MemorySender>,
+}
+
+async fn running(renderer: MemoryReportRenderer) -> Running {
+    let renderer = Arc::new(renderer);
+    let notifier = Arc::new(MemoryReportNotifier::default());
+    let webhooks = Arc::new(MemorySender::default());
+    let (r, n, w) = (renderer.clone(), notifier.clone(), webhooks.clone());
+    let inventory: Arc<dyn OpsecInventory> =
+        Arc::new(StaticOpsecInventory(RwLock::new(OpsecSnapshot {
+            networks: vec![DECOY.parse().unwrap()],
+            strings: vec!["FS-PARIS-01".into()],
+            internal_suffixes: Vec::new(),
+        })));
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn ReportRenderer>(r)
+            .with_port::<dyn OpsecInventory>(inventory)
+            .with_port::<dyn ReportNotifier>(n)
+            .with_port::<dyn WebhookSender>(w)
+    })
+    .await;
+    Running {
+        h,
+        renderer,
+        notifier,
+        webhooks,
+    }
+}
+
+/// A daily schedule at 07:00 (the clock starts at midnight) sent to the SOC.
+fn daily() -> Value {
+    json!({"name": "Daily for FS-PARIS-01", "kind": "weekly_soc_digest", "cadence": "daily",
+           "hour_utc": 7, "format": "markdown", "recipients": ["group:soc"]})
+}
+
+async fn schedule(h: &Harness, body: Value) -> (String, String) {
+    let ivy = h.token("ivy", &["intel"]);
+    let r = h.post("/api/v1/report-schedules", &ivy, body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    (r.json["id"].as_str().unwrap().to_owned(), r.etag())
+}
+
+async fn reports_of(h: &Harness, schedule: &str) -> Vec<Value> {
+    let vic = h.token("vic", &["viewer"]);
+    let r = h
+        .get(&format!("/api/v1/reports?q=schedule:{schedule}"), &vic)
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json["items"].as_array().unwrap().clone()
+}
+
+async fn next_run_of(h: &Harness, schedule: &str) -> String {
+    let vic = h.token("vic", &["viewer"]);
+    let r = h.get("/api/v1/report-schedules", &vic).await;
+    r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == schedule)
+        .unwrap()["next_run_at"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+async fn runs(h: &Harness) -> Vec<(String, ReportRun, u64)> {
+    h.app
+        .port::<dyn Repository<ReportRun>>()
+        .unwrap()
+        .scan(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (k, v.value, v.revision))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_due_schedule_runs_once_and_its_recipients_are_told() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let ada = h.token("ada", &["admin"]);
+    let r = h
+        .post(
+            "/api/v1/webhooks",
+            &ada,
+            json!({"name": "chat", "url": "https://chat.example.test/hook",
+                   "events": ["report.ready"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let (id, _) = schedule(h, daily()).await;
+    let runner = ReportScheduler;
+
+    let pass = runner.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced, pass.failed), (0, 0, 0));
+    h.env.advance(7 * HOUR + Duration::from_secs(1));
+    let pass = runner.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced, pass.failed), (1, 1, 0));
+
+    let made = reports_of(h, &id).await;
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["status"]["state"], "ready");
+    assert_eq!(made[0]["period"]["to"], "2026-01-01T07:00:00Z");
+    assert_eq!(made[0]["period"]["from"], "2025-12-25T07:00:00Z");
+    assert_eq!(made[0]["requested_by"], "user:ivy");
+    // The operational-security filter applies to a scheduled report as to any other.
+    assert!(!made[0]["title"].as_str().unwrap().contains("FS-PARIS-01"));
+    assert_eq!(
+        successes(h, "reports.schedule.run", "system:report-scheduler"),
+        1
+    );
+    assert_eq!(next_run_of(h, &id).await, "2026-01-02T07:00:00Z");
+
+    let sent = w.notifier.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].recipients, ["group:soc"]);
+    assert_eq!(
+        sent[0].report_id.to_string(),
+        made[0]["id"].as_str().unwrap()
+    );
+    assert!(sent[0].output.is_some());
+    assert!(!sent[0].title.as_deref().unwrap().contains("FS-PARIS-01"));
+    {
+        let queued = w.webhooks.queued.lock();
+        assert_eq!(queued.len(), 1);
+        let body: Value = serde_json::from_str(&queued[0].body).unwrap();
+        assert_eq!(body["event"], "report.ready");
+        assert_eq!(body["report_id"], made[0]["id"]);
+    }
+    assert!(runs(h).await.is_empty(), "a finished run leaves no record");
+
+    let pass = runner.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced, pass.failed), (0, 0, 0));
+
+    // Three days without a runner: one report, not three.
+    h.env.advance(3 * DAY);
+    let pass = runner.run_once(h.app.state()).await;
+    assert_eq!(pass.generated, 1);
+    assert_eq!(reports_of(h, &id).await.len(), 2);
+    assert_eq!(next_run_of(h, &id).await, "2026-01-05T07:00:00Z");
+}
+
+#[tokio::test]
+async fn two_runners_make_one_report() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let (id, _) = schedule(h, daily()).await;
+    h.env.advance(8 * HOUR);
+    let (a, b) = tokio::join!(
+        ReportScheduler.run_once(h.app.state()),
+        ReportScheduler.run_once(h.app.state())
+    );
+    assert_eq!(a.generated + b.generated, 1, "{a:?} {b:?}");
+    assert_eq!(a.announced + b.announced, 1, "{a:?} {b:?}");
+    assert_eq!(reports_of(h, &id).await.len(), 1);
+    assert_eq!(w.notifier.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_run_left_by_a_dead_process_is_taken_over_when_its_lease_ends() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let (id, _) = schedule(h, daily()).await;
+    h.env.advance(8 * HOUR);
+    let due: rsh_core::Timestamp = serde_json::from_value(json!("2026-01-01T07:00:00Z")).unwrap();
+    // What a process leaves that stopped right after claiming the run.
+    let claimed = ReportRun {
+        schedule_id: id.parse().unwrap(),
+        due,
+        report_id: ReportId::generate(h.env.as_ref()),
+        lease_until: common::env_now(&h.env).checked_add(LEASE),
+        attempts: 1,
+        state: RunState::Claimed,
+        recipients: vec!["group:soc".into()],
+        operators_told: false,
+        told: Vec::new(),
+    };
+    let repo = h.app.port::<dyn Repository<ReportRun>>().unwrap();
+    let key = format!("{id}.{}", due.unix_millis());
+    repo.insert(&key, claimed.clone()).await.unwrap();
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced, pass.failed), (0, 0, 0));
+
+    h.env.advance(LEASE + Duration::from_secs(1));
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced), (1, 1));
+    let made = reports_of(h, &id).await;
+    assert_eq!(made.len(), 1);
+    assert_eq!(made[0]["id"], claimed.report_id.to_string());
+
+    // Stopped after recording the report and before moving the schedule on: the schedule moves,
+    // and no second report is made.
+    let schedules = h
+        .app
+        .port::<dyn Repository<rsh_api::modules::reports::model::ReportSchedule>>()
+        .unwrap();
+    let cur = schedules.get(&id).await.unwrap().unwrap();
+    let mut back = cur.value.clone();
+    back.next_run_at = due;
+    schedules.update(&id, cur.revision, back).await.unwrap();
+    repo.insert(
+        &key,
+        ReportRun {
+            lease_until: None,
+            ..claimed
+        },
+    )
+    .await
+    .unwrap();
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!(pass.failed, 0);
+    assert_eq!(reports_of(h, &id).await.len(), 1);
+    assert_eq!(next_run_of(h, &id).await, "2026-01-02T07:00:00Z");
+    assert!(runs(h).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_report_is_announced_once_rendered_and_again_until_it_gets_through() {
+    let w = running(MemoryReportRenderer::queued()).await;
+    let h = &w.h;
+    let (id, _) = schedule(h, daily()).await;
+    h.env.advance(8 * HOUR);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced), (1, 0));
+    assert!(
+        w.notifier.sent().is_empty(),
+        "nobody is told of a report still queued"
+    );
+    assert_eq!(next_run_of(h, &id).await, "2026-01-02T07:00:00Z");
+
+    w.renderer.run_pending(common::env_now(&h.env));
+    w.notifier.set_failing(true);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.announced, pass.failed), (0, 1));
+    // Not before the pause.
+    w.notifier.set_failing(false);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.announced, pass.failed), (0, 0));
+    h.env.advance(LEASE + Duration::from_secs(1));
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.announced, pass.failed), (1, 0));
+    assert_eq!(w.notifier.sent().len(), 1);
+
+    // A receiver that never answers is given up on, and the run does not stay for ever.
+    h.env.advance(DAY);
+    w.notifier.set_failing(true);
+    ReportScheduler.run_once(h.app.state()).await;
+    w.renderer.run_pending(common::env_now(&h.env));
+    for _ in 0..MAX_ATTEMPTS {
+        h.env.advance(LEASE + Duration::from_secs(1));
+        ReportScheduler.run_once(h.app.state()).await;
+    }
+    assert!(runs(h).await.is_empty());
+    assert_eq!(reports_of(h, &id).await.len(), 2);
+}
+
+#[tokio::test]
+async fn an_internal_report_names_nothing_in_its_notification() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let dee = h.token("dee", &["admin"]);
+    let mut body = daily();
+    body["include_internals"] = json!(true);
+    let r = h.post("/api/v1/report-schedules", &dee, body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    h.env.advance(8 * HOUR);
+    ReportScheduler.run_once(h.app.state()).await;
+    let sent = w.notifier.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].title, None);
+    assert!(
+        !serde_json::to_string(&sent[0])
+            .unwrap()
+            .contains("FS-PARIS")
+    );
+}
+
+#[tokio::test]
+async fn schedules_are_changed_and_deleted_with_permission_precondition_and_audit() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let c = h.contract();
+    let ivy = h.token("ivy", &["intel"]);
+    let ann = h.token("ann", &["analyst"]);
+    let (id, tag) = schedule(h, daily()).await;
+    let path = format!("/api/v1/report-schedules/{id}");
+    let mut paused = daily();
+    paused["enabled"] = json!(false);
+    let put = async |who: &str, tag: &str, body: Value| {
+        h.call_with(
+            Method::PUT,
+            &path,
+            Some(who),
+            Some(body),
+            &[("if-match", tag)],
+        )
+        .await
+    };
+    let delete = async |who: &str, tag: &str| {
+        h.call_with(Method::DELETE, &path, Some(who), None, &[("if-match", tag)])
+            .await
+    };
+
+    let r = put(&ann, &tag, paused.clone()).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    c.check("replaceReportSchedule", &r);
+    let r = put(&ivy, "\"stale\"", paused.clone()).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+    c.check("replaceReportSchedule", &r);
+    // Internals need the same permission on a change as on creation.
+    let mut internals = daily();
+    internals["include_internals"] = json!(true);
+    let r = put(&ivy, &tag, internals).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    h.audit.set_failing(true);
+    let r = put(&ivy, &tag, paused.clone()).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    h.audit.set_failing(false);
+    let r = put(&ivy, &tag, paused).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("replaceReportSchedule", &r);
+    assert_eq!(r.json["enabled"], false);
+    assert_eq!(r.json["id"], id.as_str());
+    assert_eq!(successes(h, "replaceReportSchedule", "user:ivy"), 1);
+    let fresh = r.etag();
+
+    // Paused: nothing runs.
+    h.env.advance(3 * DAY);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!(pass.generated, 0);
+    assert!(reports_of(h, &id).await.is_empty());
+    // The tokens of before have expired.
+    let ivy = h.token("ivy", &["intel"]);
+    let ann = h.token("ann", &["analyst"]);
+
+    let r = delete(&ann, &fresh).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    c.check("deleteReportSchedule", &r);
+    let r = delete(&ivy, &tag).await;
+    assert_eq!(r.status, StatusCode::PRECONDITION_FAILED);
+    h.audit.set_failing(true);
+    let r = delete(&ivy, &fresh).await;
+    assert_eq!(r.code(), "audit_unavailable", "{}", r.text());
+    h.audit.set_failing(false);
+    let r = delete(&ivy, &fresh).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.text());
+    c.check("deleteReportSchedule", &r);
+    let r = delete(&ivy, &fresh).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn recipients_need_a_way_to_tell_them() {
+    let h = Harness::build(relaxed(), |b| {
+        b.with_port::<dyn ScheduleRunner>(Arc::new(ReportScheduler))
+            .with_stand_ins(StandInPolicy::Development)
+    })
+    .await;
+    let ivy = h.token("ivy", &["intel"]);
+    let r = h.post("/api/v1/report-schedules", &ivy, daily()).await;
+    assert_eq!(r.status, StatusCode::NOT_IMPLEMENTED, "{}", r.text());
+    assert_eq!(r.json["capability"], "report_delivery");
+    h.contract().check("createReportSchedule", &r);
+    let mut alone = daily();
+    alone["recipients"] = json!([]);
+    let r = h.post("/api/v1/report-schedules", &ivy, alone).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+}
+
+/// A [`MemorySender`] that refuses the deliveries of one subscription while told to.
+#[derive(Default)]
+struct RefusingSender {
+    inner: MemorySender,
+    refuse: parking_lot::Mutex<Option<String>>,
+}
+
+impl WebhookSender for RefusingSender {
+    fn enqueue(
+        &self,
+        d: rsh_api::modules::detection::webhooks::Delivery,
+    ) -> rsh_base::BoxFuture<'_, Result<(), String>> {
+        let refused = self.refuse.lock().as_deref() == Some(d.webhook.to_string().as_str());
+        Box::pin(async move {
+            if refused {
+                return Err("the queue is full".to_owned());
+            }
+            self.inner.enqueue(d).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_announcement_tried_again_leaves_out_who_already_has_it() {
+    let renderer = Arc::new(MemoryReportRenderer::default());
+    let notifier = Arc::new(MemoryReportNotifier::default());
+    let webhooks = Arc::new(RefusingSender::default());
+    let (r, n, w) = (renderer.clone(), notifier.clone(), webhooks.clone());
+    let h = Harness::build(relaxed(), move |b| {
+        b.with_port::<dyn ReportRenderer>(r)
+            .with_port::<dyn ReportNotifier>(n)
+            .with_port::<dyn WebhookSender>(w)
+    })
+    .await;
+    let ada = h.token("ada", &["admin"]);
+    let mut hooks = Vec::new();
+    for name in ["told", "refused"] {
+        let r = h
+            .post(
+                "/api/v1/webhooks",
+                &ada,
+                json!({"name": name, "url": format!("https://{name}.example.test/in"),
+                       "events": ["report.ready"]}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        hooks.push(r.json["id"].as_str().unwrap().to_owned());
+    }
+    schedule(&h, daily()).await;
+    *webhooks.refuse.lock() = Some(hooks[1].clone());
+    h.env.advance(8 * HOUR);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.generated, pass.announced, pass.failed), (1, 0, 1));
+    *webhooks.refuse.lock() = None;
+    h.env.advance(LEASE + Duration::from_secs(1));
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!((pass.announced, pass.failed), (1, 0));
+    let queued = webhooks.inner.queued.lock();
+    for hook in &hooks {
+        let copies = queued
+            .iter()
+            .filter(|d| d.webhook.to_string() == *hook)
+            .count();
+        assert_eq!(copies, 1, "{hook}");
+    }
+    assert_eq!(notifier.sent().len(), 1, "the operators were told twice");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Internals: checked again at every run, and read by those who may ask for them
+
+/// A daily schedule keeping internals, written by `who`.
+async fn internal_schedule(h: &Harness, who: &str) -> String {
+    let mut body = daily();
+    body["include_internals"] = json!(true);
+    let r = h.post("/api/v1/report-schedules", who, body).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    r.json["id"].as_str().unwrap().to_owned()
+}
+
+/// What `reader` lists of a schedule's reports, oldest first.
+async fn listed(h: &Harness, reader: &str, schedule: &str) -> Vec<Value> {
+    let r = h
+        .get(
+            &format!("/api/v1/reports?q=schedule:{schedule}&sort=requested_at"),
+            reader,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    r.json["items"].as_array().unwrap().clone()
+}
+
+/// The audit details of the runs so far.
+fn run_details(h: &Harness) -> Vec<Value> {
+    h.audit
+        .records()
+        .iter()
+        .filter(|r| r.action == "reports.schedule.run")
+        .filter_map(|r| r.detail.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn internals_are_kept_only_while_the_author_still_holds_the_permission() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let id = internal_schedule(h, &h.token("dee", &["admin"])).await;
+    let next_day = async || {
+        h.env.advance(DAY);
+        let pass = ReportScheduler.run_once(h.app.state()).await;
+        assert_eq!((pass.generated, pass.failed), (1, 0), "{pass:?}");
+    };
+    next_day().await;
+    let admin = h.token("ada", &["admin"]);
+    let made = listed(h, &admin, &id).await;
+    assert_eq!(made[0]["include_internals"], true);
+    assert!(made[0]["title"].as_str().unwrap().contains("FS-PARIS-01"));
+    assert_eq!(run_details(h)[0]["readers"], "deception.manage");
+    assert_eq!(run_details(h)[0]["internals_dropped"], Value::Null);
+    let sent = w.notifier.sent();
+    assert_eq!(sent[0].title, None);
+    assert_eq!(sent[0].output, None, "the file is read through the API");
+
+    // Who may not ask for internals neither reads nor lists them.
+    let vic = h.token("vic", &["viewer"]);
+    let report = made[0]["id"].as_str().unwrap().to_owned();
+    let r = h.get(&format!("/api/v1/reports/{report}"), &vic).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    h.contract().check("getReport", &r);
+    assert!(listed(h, &vic, &id).await.is_empty());
+    let r = h.get("/api/v1/reports", &vic).await;
+    assert_eq!(r.json["total"], 0, "{}", r.text());
+
+    // The author loses the permission: the next run is scrubbed, and says so.
+    h.env.advance(Duration::from_secs(2 * 3600));
+    let _ = listed(h, &h.token("dee", &["intel"]), &id).await;
+    next_day().await;
+    let made = listed(h, &h.token("vic", &["viewer"]), &id).await;
+    assert_eq!(made.len(), 1, "the scrubbed run is anybody's to read");
+    assert_eq!(made[0]["include_internals"], false);
+    assert!(!made[0]["title"].as_str().unwrap().contains("FS-PARIS-01"));
+    let why = run_details(h)[1]["internals_dropped"].clone();
+    assert!(why.as_str().unwrap().contains("no longer"), "{why}");
+    assert_eq!(run_details(h)[1]["readers"], "data.read");
+
+    // It comes back with the permission.
+    let _ = listed(h, &h.token("dee", &["deception"]), &id).await;
+    next_day().await;
+    assert_eq!(run_details(h)[2]["internals_dropped"], Value::Null);
+
+    // Nothing heard of the author for longer than the record stands.
+    h.env.advance(31 * DAY);
+    let pass = ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!(pass.generated, 1);
+    let why = run_details(h)[3]["internals_dropped"].clone();
+    assert!(why.as_str().unwrap().contains("recently"), "{why}");
+}
+
+#[tokio::test]
+async fn an_api_keys_schedule_keeps_internals_while_the_key_does() {
+    let w = running(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let ada = h.token("ada", &["admin"]);
+    let r = h
+        .post(
+            "/api/v1/admin/api-keys",
+            &ada,
+            json!({"name": "reporting", "roles": ["admin"]}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let token = r.json["token"].as_str().unwrap().to_owned();
+    let key = r.json["id"].as_str().unwrap().to_owned();
+    let id = internal_schedule(h, &token).await;
+    h.env.advance(8 * HOUR);
+    ReportScheduler.run_once(h.app.state()).await;
+    assert_eq!(run_details(h)[0]["internals_dropped"], Value::Null);
+
+    let ada = h.token("ada", &["admin"]);
+    let path = format!("/api/v1/admin/api-keys/{key}");
+    let tag = h.get(&path, &ada).await.etag();
+    let r = h
+        .call_with(
+            Method::DELETE,
+            &path,
+            Some(&ada),
+            None,
+            &[("if-match", &tag)],
+        )
+        .await;
+    assert!(r.status.is_success(), "{}", r.text());
+    h.env.advance(DAY);
+    ReportScheduler.run_once(h.app.state()).await;
+    let why = run_details(h)[1]["internals_dropped"].clone();
+    assert!(why.as_str().unwrap().contains("API key"), "{why}");
+    let made = listed(h, &h.token("vic", &["viewer"]), &id).await;
+    assert_eq!(made.len(), 1);
+}
+
+#[tokio::test]
+async fn the_file_of_a_report_with_internals_is_downloaded_by_those_who_may_read_it() {
+    let h = Harness::build(relaxed(), |b| b).await;
+    let objects = h.app.port::<dyn rsh_core::ports::ObjectStore>().unwrap();
+    let stored = objects
+        .put(bytes::Bytes::from_static(b"a report, as a file"))
+        .await
+        .unwrap();
+    common::built(&h, stored.sha256).await;
+    let path = format!("/api/v1/objects/{}", stored.sha256.to_hex());
+    let ann = h.token("ann", &["analyst"]);
+    assert_eq!(h.get(&path, &ann).await.status, StatusCode::OK);
+    let restricted = h
+        .app
+        .port::<dyn Repository<rsh_api::modules::reports::access::RestrictedObject>>()
+        .unwrap();
+    restricted
+        .insert(
+            &stored.sha256.to_hex(),
+            rsh_api::modules::reports::access::RestrictedObject {
+                report_id: ReportId::generate(h.env.as_ref()),
+            },
+        )
+        .await
+        .unwrap();
+    let r = h.get(&path, &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    let dee = h.token("dee", &["deception"]);
+    assert_eq!(h.get(&path, &dee).await.status, StatusCode::OK);
+}
+
+/// A file rendered before files that keep internals were recorded as such. The in-memory
+/// renderer records nothing, so putting its output in the object store is that situation.
+#[tokio::test]
+async fn an_unrecorded_report_with_internals_is_still_restricted() {
+    let w = world(MemoryReportRenderer::default()).await;
+    let h = &w.h;
+    let ada = h.token("ada", &["admin"]);
+    let ann = h.token("ann", &["analyst"]);
+    let dee = h.token("dee", &["deception"]);
+    let objects = h.app.port::<dyn rsh_core::ports::ObjectStore>().unwrap();
+    let mut files = Vec::new();
+    for internals in [false, true] {
+        let r = h
+            .post(
+                "/api/v1/reports",
+                &ada,
+                json!({"kind": "weekly_soc_digest", "format": "markdown",
+                       "title": format!("digest of {DECOY}"), "include_internals": internals}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+        let bytes = w.renderer.output(r.json["job"].as_str().unwrap()).unwrap();
+        let stored = objects.put(bytes.into()).await.unwrap();
+        common::built(h, stored.sha256).await;
+        files.push(format!("/api/v1/objects/{}", stored.sha256.to_hex()));
+    }
+    let [scrubbed, with_internals] = [&files[0], &files[1]];
+    let r = h.get(scrubbed, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = h.get(with_internals, &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    let r = h.get(with_internals, &dee).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // It is now recorded like a new one.
+    let sha = with_internals.rsplit('/').next().unwrap();
+    let records = h
+        .app
+        .port::<dyn Repository<rsh_api::modules::reports::access::RestrictedObject>>()
+        .unwrap();
+    assert!(records.get(sha).await.unwrap().is_some());
 }

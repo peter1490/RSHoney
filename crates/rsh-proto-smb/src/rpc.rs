@@ -2,13 +2,20 @@
 //! and `wkssvc` operations clients use to enumerate shares and identify the server.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use uuid::Uuid;
 
+use crate::events::{SessionPrincipal, SmbEvent};
+use crate::host::{Role, ServiceStart, SmbHost, Upload};
 use crate::persona::{PipePersona, PipeService, RpcCall, RpcInterface, SharePersona, SmbPersona};
 use crate::wire::{Put, Reader, from_utf16le_z, le_u16, utf16_len, utf16le_z};
 
+#[cfg(test)]
+mod admin_tests;
 mod directory;
+mod svcctl;
+mod winreg;
 
 /// NDR transfer syntax 8a885d04-1ceb-11c9-9fe8-08002b104860 v2.
 const NDR32: [u8; 16] = [
@@ -36,7 +43,7 @@ const PFC_LAST: u8 = 0x02;
 const PFC_OBJECT_UUID: u8 = 0x80;
 
 /// Something the pipe wants reported.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum RpcNote {
     Bind {
         interfaces: Vec<String>,
@@ -50,6 +57,20 @@ pub(crate) enum RpcNote {
         result: u32,
     },
     Malformed(String),
+    /// Something done to the services or the registry.
+    Event(Box<SmbEvent>),
+}
+
+/// What the `svcctl` and `winreg` services work with.
+pub(crate) struct HostCtx {
+    pub(crate) session_id: u64,
+    pub(crate) role: Role,
+    pub(crate) principal: SessionPrincipal,
+    /// The session's application key, which encrypts passwords.
+    pub(crate) app_key: Option<[u8; 16]>,
+    pub(crate) host: Arc<dyn SmbHost>,
+    /// Files clients wrote, for linking them to command lines.
+    pub(crate) uploads: Vec<Upload>,
 }
 
 /// What the pipe needs to know about the caller.
@@ -65,6 +86,10 @@ pub(crate) struct RpcCaller<'a> {
     pub(crate) share_uses: Vec<(String, u32)>,
     /// Kind of the session the pipe was opened on.
     pub(crate) kind: crate::events::SessionKind,
+    /// User name that session authenticated with.
+    pub(crate) user: Option<String>,
+    /// Present on `svcctl` and `winreg` pipes.
+    pub(crate) host: Option<HostCtx>,
 }
 
 impl RpcCaller<'_> {
@@ -83,15 +108,20 @@ impl RpcCaller<'_> {
     /// An NDR writer for a response to a request that carried `request_ptrs` non-NULL
     /// pointers.
     fn ndr_out(&self, request_ptrs: u32) -> NdrOut {
-        let rp = &self.persona.rpc;
-        let base = if rp.referents_follow_request {
-            rp.referent_base
-                .wrapping_add(rp.referent_step.wrapping_mul(request_ptrs))
-        } else {
-            rp.referent_base
-        };
-        NdrOut::new(base, rp.referent_step)
+        ndr_out(self.persona, request_ptrs)
     }
+}
+
+/// [`RpcCaller::ndr_out`] with the persona alone.
+fn ndr_out(persona: &SmbPersona, request_ptrs: u32) -> NdrOut {
+    let rp = &persona.rpc;
+    let base = if rp.referents_follow_request {
+        rp.referent_base
+            .wrapping_add(rp.referent_step.wrapping_mul(request_ptrs))
+    } else {
+        rp.referent_base
+    };
+    NdrOut::new(base, rp.referent_step)
 }
 
 /// Most context handles a transcript pipe remembers; the oldest are forgotten first.
@@ -129,6 +159,20 @@ pub(crate) struct RpcPipe {
     handles: VecDeque<([u8; HANDLE_LEN], [u8; HANDLE_LEN])>,
     /// `lsarpc` and `samr` pipes: handles handed out, with what each stands for.
     dir_handles: VecDeque<([u8; HANDLE_LEN], directory::DirHandle)>,
+    /// `svcctl` and `winreg` pipes: handles handed out.
+    svc_handles: VecDeque<([u8; HANDLE_LEN], svcctl::SvcHandle)>,
+    reg_handles: VecDeque<([u8; HANDLE_LEN], winreg::RegHandle)>,
+    /// A service start that waits for the handler.
+    start: Option<PendingStart>,
+}
+
+#[derive(Debug)]
+struct PendingStart {
+    call_id: u32,
+    ctx_id: u16,
+    interface: String,
+    opnum: u16,
+    start: Box<ServiceStart>,
 }
 
 fn iface_string(uuid: &Uuid, major: u16, minor: u16) -> String {
@@ -171,6 +215,9 @@ impl RpcPipe {
             output_bytes: 0,
             handles: VecDeque::new(),
             dir_handles: VecDeque::new(),
+            svc_handles: VecDeque::new(),
+            reg_handles: VecDeque::new(),
+            start: None,
         }
     }
 
@@ -219,7 +266,8 @@ impl RpcPipe {
             return notes;
         }
         self.input.extend_from_slice(data);
-        while self.input.len() >= 16 {
+        // A call that waits for the handler is answered before the ones behind it.
+        while self.start.is_none() && self.input.len() >= 16 {
             let frag_len = usize::from(le_u16(&self.input, 8).unwrap_or(0));
             if frag_len < 16 {
                 self.input.clear();
@@ -481,6 +529,8 @@ impl RpcPipe {
                 status: rp.fault_unimplemented,
                 operation: None,
             },
+            PipeService::Svcctl => self.svcctl(p.opnum, &p.stub, caller, notes),
+            PipeService::Winreg => self.winreg(p.opnum, &p.stub, caller, notes),
             PipeService::Lsarpc => self.directory(false, p.opnum, &p.stub, caller),
             PipeService::Samr => self.directory(true, p.opnum, &p.stub, caller),
             PipeService::Transcript => {
@@ -493,6 +543,15 @@ impl RpcPipe {
             }
         };
         match outcome {
+            Outcome::Start(start) => {
+                self.start = Some(PendingStart {
+                    call_id,
+                    ctx_id: p.ctx_id,
+                    interface: iface,
+                    opnum: p.opnum,
+                    start,
+                });
+            }
             Outcome::Reply {
                 stub,
                 operation,
@@ -526,6 +585,36 @@ impl RpcPipe {
 }
 
 impl RpcPipe {
+    /// The service start the handler is to be asked about.
+    pub(crate) fn pending_start(&self) -> Option<&ServiceStart> {
+        self.start.as_ref().map(|s| &*s.start)
+    }
+
+    /// Answers the waiting service start: `answer` is the handler's, `None` leaves it to the
+    /// persona.
+    pub(crate) fn finish_start(
+        &mut self,
+        answer: Option<u32>,
+        caller: &mut RpcCaller<'_>,
+        notes: &mut Vec<RpcNote>,
+    ) {
+        let Some(p) = self.start.take() else {
+            return;
+        };
+        let (stub, status) = svcctl::finish_start(&p.start, answer, caller, notes);
+        notes.push(RpcNote::Call {
+            interface: p.interface,
+            opnum: p.opnum,
+            operation: Some("RStartServiceW"),
+            detail: format!("service={}", p.start.name),
+            result: status,
+        });
+        let limit = caller.persona.limits.max_pipe_buffer as usize;
+        for pdu in response_pdus(p.call_id, p.ctx_id, &stub, self.max_xmit) {
+            self.push_out(pdu, limit);
+        }
+    }
+
     /// The recorded handle a request handle stands for (itself when it was not handed out).
     fn recorded_handle(&self, h: &[u8]) -> Vec<u8> {
         self.handles
@@ -687,6 +776,8 @@ fn response_pdus(call_id: u32, ctx_id: u16, stub: &[u8], max_xmit: u16) -> Vec<V
 }
 
 enum Outcome {
+    /// `RStartServiceW`, answered once the handler has been asked.
+    Start(Box<ServiceStart>),
     Reply {
         stub: Vec<u8>,
         operation: &'static str,
@@ -730,10 +821,14 @@ impl<'a> NdrIn<'a> {
     }
     /// Conformant varying UTF-16 string (the pointee of a string pointer).
     fn wstr(&mut self) -> Option<String> {
+        self.wstr_up_to(4096)
+    }
+    /// The same, of at most `limit` characters.
+    fn wstr_up_to(&mut self, limit: u32) -> Option<String> {
         let max = self.u32()?;
         let offset = self.u32()?;
         let actual = self.u32()?;
-        if offset != 0 || actual > max || actual > 4096 {
+        if offset != 0 || actual > max || actual > limit {
             return None;
         }
         let bytes = self.r.take(usize::try_from(actual).ok()?.checked_mul(2)?)?;
@@ -1264,6 +1359,8 @@ pub(crate) mod tests {
             home: None,
             share_uses: Vec::new(),
             kind: crate::events::SessionKind::Authenticated,
+            user: None,
+            host: None,
         };
         let mut pipe = RpcPipe::new(index);
         let notes = pipe.write(&pipe_p, &bind_pdu(&pipe_p.interfaces[0], 1), &mut caller);
@@ -1341,6 +1438,8 @@ pub(crate) mod tests {
             home: None,
             share_uses: Vec::new(),
             kind: crate::events::SessionKind::Authenticated,
+            user: None,
+            host: None,
         };
         let mut pipe = RpcPipe::new(0);
         let notes = pipe.write(
@@ -1385,5 +1484,52 @@ pub(crate) mod tests {
         assert_eq!(total, 1000);
         let joined: Vec<u8> = pdus.concat();
         assert_eq!(response_stub(&joined), Some(stub));
+    }
+
+    /// `NetrShareGetInfo(public, 502)` as rpcclient sent it to the samba-4.22.11 reference, and
+    /// the reference's answer byte for byte (relay log ref-tools 0020): referent ids continue
+    /// after the request's one pointer, `current_uses` 1 with only IPC$ connected, Samba's
+    /// default share ACL.
+    #[test]
+    fn share_get_info_502_matches_the_reference() {
+        let persona: SmbPersona = serde_yaml_ng::from_str(include_str!(
+            "../tests/fixtures/captured-samba-4.22.11/persona.yaml"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let request = hex::decode(
+            "000002001f000000000000001f00000066007300300031002e006e006f00720074006800770069006e00\
+             64002d00740072006100640069006e0067002e006500780061006d0070006c0065000000000007000000\
+             00000000070000007000750062006c006900630000000000f6010000",
+        )
+        .unwrap_or_default();
+        let reference = hex::decode(
+            "f60100000400020008000200000000000c00020000000000ffffffff01000000100002001400020030000000\
+             180002000700000000000000070000007000750062006c0069006300000000001100000000000000110000\
+             005000750062006c0069006300200064006f00630075006d0065006e00740073000000000014000000000000\
+             001400000043003a005c007300720076005c00730061006d00620061005c007000750062006c00690063000\
+             0000100000000000000010000000000000030000000010004800000000000000000000000001400000002001c\
+             000100000000001400ff011f0001010000000000010000000000000000",
+        )
+        .unwrap_or_default();
+        let mut alloc = || 1u32;
+        let mut rnd = |b: &mut [u8]| b.fill(7);
+        let caller = RpcCaller {
+            persona: &persona,
+            assoc_group: &mut alloc,
+            random: &mut rnd,
+            home: None,
+            share_uses: vec![("IPC$".into(), 1)],
+            kind: crate::events::SessionKind::Anonymous,
+            user: None,
+            host: None,
+        };
+        match srvsvc(16, &request, &caller) {
+            Outcome::Reply { stub, werror, .. } => {
+                assert_eq!(werror, 0);
+                assert_eq!(hex::encode(stub), hex::encode(reference));
+            }
+            Outcome::Fault { status, .. } => panic!("fault {status:#x}"),
+            Outcome::Start(_) => panic!("a share query starts no program"),
+        }
     }
 }

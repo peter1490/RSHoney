@@ -22,7 +22,7 @@ use http::StatusCode;
 use rsh_base::BoxFuture;
 use rsh_core::ports::ObjectStore;
 use rsh_core::ports::memory::{MemoryObjectStore, ObjectStoreLimits};
-use rsh_core::{Sha256Digest, Timestamp};
+use rsh_core::{SessionId, Sha256Digest, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -31,13 +31,14 @@ use std::sync::LazyLock;
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
 use crate::audit::AuditEvent;
 use crate::authz::approvals::{ApprovalExecutor, ApprovalKind, ApprovalRequest, Prepared};
-use crate::authz::{Access, Permission};
+use crate::authz::{Access, Decision, Permission};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::ArchiveJobId;
 use crate::list::export::ListSource;
 use crate::list::{FieldSet, Filter, ListQuery, ListSpec, NoParams, PageOut, SortSpec};
+use crate::modules::sessions::marks;
 use crate::store::{Repository, Versioned};
 pub use model::{
     AnalysisLayer, ArchiveBuilder, ArchiveEncryption, ArchiveEntry, ArchiveError, ArchiveSpec,
@@ -77,7 +78,10 @@ pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(DevArchiveBuilder::new(env, MAX_ARCHIVE_BYTES)) as Arc<dyn ArchiveBuilder>);
     r.repository::<ArchiveJob>("archive_job", 100_000);
     r.repository::<ShareRecord>("share_record", 100_000);
-    r.approval_executor(ApprovalKind::ArtifactSharing, Arc::new(ArtifactSharingExecutor));
+    r.approval_executor(
+        ApprovalKind::ArtifactSharing,
+        Arc::new(ArtifactSharingExecutor),
+    );
     r.port(|| Arc::new(DisabledCtiSink) as Arc<dyn CtiSink>);
     r.port(|| Arc::new(ShareSettings::default()));
     r.port(|| {
@@ -125,13 +129,19 @@ pub fn register(r: &mut Registrar) {
             "The only way sample bytes leave the platform. Audited with requester and reason \
              before the sample is read. The archive is stored by its digest and downloaded with \
              `downloadObject` (`href`). Password: the conventional `infected` unless given; a \
-             given password is never echoed.",
+             given password is never echoed. A sample that holds, or may hold, a credential \
+             needs `credentials.cleartext`, to make the archive and to download it, and each \
+             time is audited as a reveal.",
         )
         .path_param::<Sha256Digest>("sha256", "SHA-256 of the artifact.")
         .body::<ArchiveRequest>()
         .body_example(json!({"reason": "Detonation in the offline lab for case IR-2026-014", "case_id": "IR-2026-014"}))
         .ok::<ArchiveJob>(202, "The archive, ready to download.")
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
+        .errors(&[
+            ErrorCode::PolicyViolation,
+            ErrorCode::Conflict,
+            ErrorCode::GrantRequired,
+        ]),
         archive,
     );
     r.add(
@@ -152,7 +162,12 @@ pub fn register(r: &mut Registrar) {
         .body::<ShareRequest>()
         .body_example(json!({"destination": "national-cert", "reason": "New loader family seen on the store network", "tlp": "amber"}))
         .ok::<ShareRecord>(202, "Sent.")
-        .errors(&[ErrorCode::PolicyViolation, ErrorCode::Conflict]),
+        .errors(&[
+            ErrorCode::PolicyViolation,
+            ErrorCode::Conflict,
+            ErrorCode::GrantRequired,
+        ])
+        .error(crate::error::ErrorCode::NotConfigured),
         share,
     );
     r.add(
@@ -185,7 +200,10 @@ pub struct ShareDestinations {
 
 async fn list_destinations(ctx: Ctx) -> Result<Json<ShareDestinations>, ApiError> {
     let settings = ctx.port::<ShareSettings>()?;
-    let connector_configured = ctx.port::<dyn CtiSink>()?.configured();
+    let connector_configured = ctx
+        .state
+        .port::<dyn CtiSink>()
+        .is_some_and(|sink| sink.configured());
     Ok(Json(ShareDestinations {
         destinations: settings.destinations.iter().take(1000).cloned().collect(),
         connector_configured,
@@ -556,7 +574,7 @@ async fn archive(
     if let Some(p) = &body.password {
         check_password(p)?;
     }
-    load(&ctx, &sha).await?;
+    let artifact = load(&ctx, &sha).await?.value;
     let builder = ctx.port::<dyn ArchiveBuilder>()?;
     let encryption = body
         .encryption
@@ -568,6 +586,21 @@ async fn archive(
         ));
     }
     require_sample(&ctx, &sha).await?;
+    // A sample that holds a credential leaves only for who may read clear passwords.
+    let marked = match sample_mark(&ctx, &sha, &artifact).await? {
+        Some((why, decision)) => {
+            marks::reveal(
+                &ctx,
+                &decision,
+                KIND,
+                sha.to_hex(),
+                json!({ "why": why, "archive": true }),
+            )
+            .await?;
+            true
+        }
+        None => false,
+    };
     let id = ArchiveJobId::generate(ctx.env());
     let now = ctx.now();
     let me = ctx.principal().id.clone();
@@ -610,6 +643,8 @@ async fn archive(
             tracing::error!(error = %e, "object store refused an archive");
             ApiError::unavailable().detail("the object store is unavailable")
         })?;
+    // The platform built it; downloading it asks for the same as making it.
+    marks::mark_built(&ctx, &stored, marked).await?;
     let job = ArchiveJob {
         id,
         sha256: sha,
@@ -645,16 +680,50 @@ async fn share(
     Ok((StatusCode::ACCEPTED, Json(record)).into_response())
 }
 
+/// The mark of a sample and the right that lets this caller have its bytes all the same
+/// (refused, and recorded as refused, without it).
+async fn sample_mark(
+    ctx: &Ctx,
+    sha: &Sha256Digest,
+    artifact: &StoredArtifact,
+) -> Result<Option<(marks::Withheld, Decision)>, ApiError> {
+    let seen_in: Vec<SessionId> = artifact
+        .recent_sightings
+        .iter()
+        .filter_map(|s| s.session_id)
+        .collect();
+    let holder = marks::cleartext(ctx).await.is_some();
+    let seen = (artifact.artifact.first_seen, artifact.artifact.last_seen);
+    let Some(why) = marks::of_sample(ctx, sha, &seen_in, seen, holder).await? else {
+        return Ok(None);
+    };
+    let decision = ctx
+        .require(Permission::CleartextPasswords)
+        .await
+        .map_err(|e| e.detail(why.detail()))?;
+    Ok(Some((why, decision)))
+}
+
 /// The partner of `body` and the checks that do not depend on time: partner listed, marking
 /// accepted, sample accepted and stored. Returns the partner and the case reference.
 async fn share_checks(
     ctx: &Ctx,
     sha: &Sha256Digest,
+    artifact: &StoredArtifact,
     body: &ShareRequest,
-) -> Result<(ShareDestination, Option<String>), ApiError> {
+) -> Result<
+    (
+        ShareDestination,
+        Option<String>,
+        Option<(marks::Withheld, Decision)>,
+    ),
+    ApiError,
+> {
     check_text("destination", &body.destination, 1, 64)?;
     check_text("reason", &body.reason, 10, 1000)?;
     let case_id = check_case(&body.case_id)?;
+    // Before anyone is asked to approve a share nothing could send.
+    ctx.port::<dyn CtiSink>()?;
     let settings = ctx.port::<ShareSettings>()?;
     let dest = settings
         .destinations
@@ -682,7 +751,12 @@ async fn share_checks(
         }
         require_sample(ctx, sha).await?;
     }
-    Ok((dest, case_id))
+    let marked = if body.include_sample {
+        sample_mark(ctx, sha, artifact).await?
+    } else {
+        None
+    };
+    Ok((dest, case_id, marked))
 }
 
 /// Sends the bundle of `v` to the partner of `body` and records the share (`approval`: the
@@ -694,7 +768,17 @@ async fn perform_share(
     body: ShareRequest,
     approval: Option<crate::ids::ApprovalId>,
 ) -> Result<ShareRecord, ApiError> {
-    let (dest, case_id) = share_checks(ctx, &sha, &body).await?;
+    let (dest, case_id, marked) = share_checks(ctx, &sha, &v.value, &body).await?;
+    if let Some((why, decision)) = &marked {
+        marks::reveal(
+            ctx,
+            decision,
+            KIND,
+            sha.to_hex(),
+            json!({ "why": why, "shared_with": dest.id }),
+        )
+        .await?;
+    }
     let id = ArtifactShareId::generate(ctx.env());
     let now = ctx.now();
     let me = ctx.principal().id.clone();
@@ -756,8 +840,7 @@ async fn perform_share(
         .send(&bundle)
         .await
         .map_err(|e| match e {
-            CtiError::Disabled => ApiError::new(ErrorCode::PolicyViolation)
-                .detail("no CTI platform is configured; nothing was sent"),
+            CtiError::Disabled => ApiError::not_configured(crate::inventory::CTI_SHARING),
             CtiError::Refused(m) => {
                 tracing::warn!(error = %m, destination = %dest.id, "CTI platform refused a bundle");
                 ApiError::new(ErrorCode::PolicyViolation)
@@ -804,10 +887,11 @@ impl ApprovalExecutor for ArtifactSharingExecutor {
         Box::pin(async move {
             let sha = Sha256Digest::parse(object_id)
                 .map_err(|_| ApiError::invalid_field("object_id", "an artifact SHA-256"))?;
-            let body: ShareRequest = serde_json::from_value(change.clone())
-                .map_err(|e| ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 200)))?;
+            let body: ShareRequest = serde_json::from_value(change.clone()).map_err(|e| {
+                ApiError::invalid_field("change", crate::error::clip(&e.to_string(), 200))
+            })?;
             let v = load(ctx, &sha).await?;
-            let (dest, _) = share_checks(ctx, &sha, &body).await?;
+            let (dest, _, _) = share_checks(ctx, &sha, &v.value, &body).await?;
             let mut normalised = body.clone();
             normalised.destination = dest.id.clone();
             normalised.reason = body.reason.trim().to_owned();

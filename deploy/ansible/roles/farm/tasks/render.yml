@@ -1,0 +1,18 @@
+---
+# Used by deploy/tests/config only: renders what the role installs into
+# rsh_render_dir, without touching the host.
+- name: Preconditions
+  ansible.builtin.import_tasks: preconditions.yml
+
+- name: Account, directories, secrets and configuration as installed
+  ansible.builtin.import_tasks: files.yml
+
+- name: Render the farm configuration and units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ rsh_render_dir }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - { src: rsh-farm.service.j2, dest: rsh-farm.service }
+    - { src: rsh-node-relay.socket.j2, dest: rsh-node-relay.socket }
+    - { src: rsh-node-relay.service.j2, dest: rsh-node-relay.service }

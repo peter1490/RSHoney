@@ -46,6 +46,26 @@ pub const CMD_BUILTINS: &[&str] = &[
     "cmd",
     "setlocal",
     "endlocal",
+    "call",
+    "goto",
+    "shift",
+    "start",
+    "pushd",
+    "popd",
+    "ren",
+    "move",
+    "rmdir",
+    "attrib",
+    "xcopy",
+    "certutil",
+    "bitsadmin",
+    "powershell",
+    "find",
+    "sort",
+    "reg",
+    "sc",
+    "schtasks",
+    "wmic",
 ];
 
 fn lf() -> String {
@@ -84,6 +104,9 @@ pub struct CmdDialect {
     /// Delayed expansion (`!VAR!`) on from the start (as with `cmd /v:on`).
     #[serde(default)]
     pub delayed_expansion: bool,
+    /// The extensions tried for a program while `PATHEXT` is unset.
+    #[serde(default)]
+    pub pathext: String,
     /// Commands that exist, and how each is answered (names lower case).
     pub commands: IndexMap<String, CommandSpec>,
     /// The command list was captured exhaustively: an unknown command gets the dialect's

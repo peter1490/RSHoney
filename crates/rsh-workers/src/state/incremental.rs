@@ -39,9 +39,15 @@ pub trait ChunkIo: Send + Sync {
     /// Deletes `key` (best effort).
     async fn delete(&self, key: &str);
     /// Up to `limit` keys of the namespace (relative, as passed to the other methods), and
-    /// whether more exist. Backends that cannot list answer an error (the default).
-    async fn list(&self, limit: usize) -> Result<(Vec<String>, bool), StateError> {
-        let _ = limit;
+    /// whether more exist. A backend whose listing has a cursor returns the keys that sort
+    /// after `after`; one without ignores it. Backends that cannot list answer an error (the
+    /// default).
+    async fn list(
+        &self,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<(Vec<String>, bool), StateError> {
+        let _ = (after, limit);
         Err(StateError::Backend("key listing is not supported".into()))
     }
 }

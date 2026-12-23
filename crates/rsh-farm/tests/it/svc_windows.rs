@@ -549,6 +549,19 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
         c.write(fid, 6000, &payload[6000..]).await.status(),
         status::SUCCESS
     );
+    // Two ranges of the file are locked in one request.
+    let mut lock = Vec::new();
+    lock.extend(48u16.to_le_bytes());
+    lock.extend(2u16.to_le_bytes());
+    lock.extend(0u32.to_le_bytes());
+    lock.extend(fid);
+    for (offset, length) in [(0u64, 512u64), (4096, 1)] {
+        lock.extend(offset.to_le_bytes());
+        lock.extend(length.to_le_bytes());
+        lock.extend(0x12u32.to_le_bytes()); // exclusive, fail immediately
+        lock.extend(0u32.to_le_bytes());
+    }
+    assert_eq!(c.call(0x000A, &lock).await.status(), status::SUCCESS);
     c.close(fid).await;
     // The writer sees its file.
     let (st, back) = c.read_file("Scans\\update.exe").await;
@@ -569,6 +582,17 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
     let sees_it = names.iter().any(|n| n == "update.exe");
     drop(other);
     let v = farm.wait_summaries(2).await;
+    let locks = smb_events(&v, "LOCK");
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    assert_eq!(str_at(locks[0], "/rshoney/smb/path"), "\\Scans\\update.exe");
+    assert_eq!(
+        locks[0].pointer("/rshoney/smb/elements"),
+        Some(&serde_json::json!(2))
+    );
+    assert_eq!(
+        locks[0].pointer("/rshoney/smb/ranges/1"),
+        Some(&serde_json::json!({"offset": 4096, "length": 1, "flags": 0x12}))
+    );
     let files = of_dataset(&v, "rshoney.file");
     assert_eq!(files.len(), 1, "{files:?}");
     let f = files[0];
@@ -591,6 +615,84 @@ async fn written_files_stay_in_the_overlay_and_are_stored_not_run() {
     if actors.len() == 2 {
         assert!(!sees_it, "a private overlay leaked to another actor");
     }
+    assert_events_valid(&v);
+    farm.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_named_stream_is_written_listed_and_captured() {
+    const QUERY_INFO: u16 = 16;
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let descriptor = dir.path().join("smb-streams.yaml");
+    let text = std::fs::read_to_string(fixtures().join("illustrative-smb-service.yaml"))
+        .unwrap_or_else(|e| panic!("{e}"))
+        .replace(
+            "manifest: illustrative-share-public\n",
+            "manifest: illustrative-share-public\n    alternate_streams: true\n",
+        );
+    std::fs::write(&descriptor, text).unwrap_or_else(|e| panic!("{e}"));
+    let mut farm = windows_farm_with(smb_surfaces(), "illustrative-smb-service.yaml", move |c| {
+        c.catalog
+            .descriptors
+            .entry("smb".into())
+            .or_default()
+            .insert("illustrative-gateway".into(), descriptor);
+    })
+    .await;
+    let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+    c.negotiate_21().await;
+    let (user, domain, pass) = SVC_BACKUP;
+    assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+    assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+    let payload = b"MZ illustrative stream";
+    let r = c
+        .create(
+            "notes.txt:payload.exe",
+            RW_ACCESS,
+            FILE_CREATE,
+            NON_DIRECTORY_FILE,
+        )
+        .await;
+    assert_eq!(r.status(), status::SUCCESS);
+    let fid = r.file_id();
+    assert_eq!(c.write(fid, 0, payload).await.status(), status::SUCCESS);
+    c.close(fid).await;
+    // The file the stream hangs from exists, empty, and lists it.
+    let base = c
+        .create("notes.txt", READ_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(base.status(), status::SUCCESS);
+    let fid = base.file_id();
+    let mut query = Vec::new();
+    query.extend_from_slice(&41u16.to_le_bytes());
+    query.extend_from_slice(&[1, 22]); // file information, FileStreamInformation
+    query.extend_from_slice(&4096u32.to_le_bytes());
+    query.extend_from_slice(&[0; 16]);
+    query.extend_from_slice(&fid);
+    let streams = c.call(QUERY_INFO, &query).await;
+    assert_eq!(streams.status(), status::SUCCESS);
+    let listed = streams.output();
+    let name = utf16(":payload.exe:$DATA");
+    assert!(
+        listed.windows(name.len()).any(|w| w == name),
+        "stream not listed: {listed:?}"
+    );
+    c.close(fid).await;
+    drop(c);
+    let v = farm.wait_summaries(1).await;
+    let files = of_dataset(&v, "rshoney.file");
+    assert_eq!(files.len(), 1, "{files:?}");
+    assert_eq!(str_at(files[0], "/file/name"), "notes.txt:payload.exe");
+    assert_eq!(
+        str_at(files[0], "/file/hash/sha256"),
+        hex::encode(Sha256::digest(payload))
+    );
+    // The name is parsed by every call that takes it: it is reported once, not once a call.
+    let odd: Vec<_> = of_dataset(&v, "rshoney.anomaly")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/anomaly/code") == "vfs_path")
+        .collect();
+    assert_eq!(odd.len(), 1, "{odd:?}");
     assert_events_valid(&v);
     farm.stop().await;
 }
@@ -1120,6 +1222,50 @@ async fn rdp_nla_attempts_are_judged_by_the_honey_accounts() {
     farm.stop().await;
 }
 
+/// A production node runs on tokio's default 2 MiB worker stacks, and a stack overflow
+/// aborts it. Events are large, so one service function that holds them by value can need
+/// megabytes (the SMB telemetry once did): sessions here must fit in a small part of a stack.
+#[test]
+fn sessions_fit_in_a_small_part_of_a_worker_stack() {
+    on_worker_stacks(SMALL_STACK, async {
+        let (user, domain, pass) = SVC_BACKUP;
+        let mut farm = smb_farm().await;
+        let mut c = SmbClient::tcp(farm.addr(DECOY_IP, SMB)).await;
+        c.negotiate_21().await;
+        assert_eq!(c.login(user, domain, pass).await.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        let r = c
+            .create(
+                "Scans\\note.txt",
+                RW_ACCESS,
+                FILE_CREATE,
+                NON_DIRECTORY_FILE,
+            )
+            .await;
+        assert_eq!(r.status(), status::SUCCESS);
+        let fid = r.file_id();
+        assert_eq!(c.write(fid, 0, b"text").await.status(), status::SUCCESS);
+        c.close(fid).await;
+        drop(c);
+        let v = farm.wait_summaries(1).await;
+        assert_eq!(of_dataset(&v, "rshoney.file").len(), 1, "{v:?}");
+        farm.stop().await;
+
+        let mut farm = rdp_farm("illustrative-rdp-service-refuse.yaml").await;
+        let mut c = RdpClient::tcp(farm.addr(DECOY_IP, RDP)).await;
+        assert_eq!(
+            c.connect(None, proto::HYBRID).await,
+            Negotiated::Selected(proto::HYBRID)
+        );
+        let mut c = c.starttls().await;
+        c.nla(user, domain, pass).await;
+        assert!(c.closed_within(Duration::from_secs(20)).await);
+        let v = farm.wait_summaries(1).await;
+        assert!(!of_dataset(&v, "rshoney.credential").is_empty(), "{v:?}");
+        farm.stop().await;
+    });
+}
+
 // ---------------------------------------------------------------------------------------------
 // RDP hand-over to a twin
 // ---------------------------------------------------------------------------------------------
@@ -1546,4 +1692,74 @@ fn arbitrary_bytes_on_the_rdp_surface_never_panic() {
     if let Err(e) = result {
         panic!("{e}");
     }
+}
+
+/// Connections of one source meet in one world, so a file that one holds unshared is refused
+/// to the next until that connection ends. Another source has its own world: it sees neither
+/// the file nor the hold, or names would leak from one attacker to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actors_connections_see_each_others_share_modes() {
+    let front = Arc::new(ChannelFrontend::new(64));
+    let mut farm = Farm::start(FarmOpts {
+        frontend: Some(front.clone()),
+        configure: Some(Box::new(|c: &mut NodeConfig, _| configure_windows(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, smb_surfaces())]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let logged_in = async |source: u8, port: u16| {
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, source)), port);
+        let io = front
+            .connect(peer, Endpoint::tcp(decoy_addr(DECOY_IP, SMB)), 64 * 1024)
+            .await
+            .expect("endpoint not served");
+        let mut c = SmbClient::over(Box::new(io));
+        c.negotiate_21().await;
+        let login = c.login(JDOE.0, "RETAIL", JDOE.1).await;
+        assert_eq!(login.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        c
+    };
+    let mut unshared = SmbClient::create_body("held.txt", RW_ACCESS, FILE_OPEN_IF, 0);
+    // ShareAccess.
+    unshared[32..36].fill(0);
+
+    let mut a = logged_in(10, 40_000).await;
+    let held = a.call(cmd::CREATE, &unshared).await;
+    assert_eq!(held.status(), status::SUCCESS, "create");
+
+    let mut stranger = logged_in(11, 40_000).await;
+    let theirs = stranger
+        .create("held.txt", RW_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(theirs.status(), status::NAME_NOT_FOUND);
+    let own = stranger.call(cmd::CREATE, &unshared).await;
+    assert_eq!(own.status(), status::SUCCESS, "held by another source");
+
+    let mut again = logged_in(10, 40_001).await;
+    let refused = again
+        .create("held.txt", RW_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(refused.status(), status::SHARING_VIOLATION);
+    // The holder leaves without closing: nothing stays held.
+    drop(a);
+    let mut released = false;
+    for _ in 0..200 {
+        let open = again
+            .create("held.txt", RW_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+            .await;
+        if open.status() == status::SUCCESS {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The other source still holds its own file of that name.
+    assert!(
+        released,
+        "held by the connection that left or by another source"
+    );
+    farm.stop().await;
 }

@@ -140,8 +140,15 @@ pub enum AnomalyKind {
     IdleViolation,
     /// SETQUOTA: an attempt to change the storage limits.
     QuotaChangeAttempt,
+    /// SETACL or DELETEACL: an attempt to change who may access a mailbox.
+    AclChangeAttempt,
+    /// SETMETADATA: a client stored or removed an annotation.
+    MetadataChange,
     /// A POP3 login refused because another session holds the maildrop.
     MaildropLocked,
+    /// Commands that came behind the point where the server ended the session: counted, and
+    /// not recorded one by one.
+    UnrecordedCommands,
 }
 
 /// Change applied to flags by STORE.
@@ -225,6 +232,13 @@ pub struct ClientProfile {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MailboxEventKind {
+    /// What follows was received and is not served: a reply could not be written, or the
+    /// session is over. Nothing behind this is answered or run, and the passwords in it were
+    /// not put to the policy.
+    Unanswered {
+        /// Why.
+        reason: EndReason,
+    },
     /// The engine took the connection.
     SessionStart {
         /// The connection was already TLS (implicit-TLS port).

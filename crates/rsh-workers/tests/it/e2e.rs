@@ -15,6 +15,11 @@
 //! analysis, indicators, an object row), an out-of-order event, duplicates (the same bytes
 //! published again under a new bus id, and under the same bus id), a malformed message, and a
 //! kill of the first process after its sinks wrote but before its checkpoint.
+//!
+//! The events carry fixed dates, and nothing here depends on the day the tests run. A bus
+//! stamps each message with its own clock, so the in-process one gets [`ScenarioClock`]. A
+//! JetStream server stamps the machine's clock: those runs widen ingest's clock sanity bounds
+//! (`bus_to_store_with_a_bus_clock_a_year_ahead` proves that configuration without a server).
 
 use crate::support;
 use crate::support::docker;
@@ -43,7 +48,7 @@ use rsh_store::state::model::{
 };
 use rsh_workers::app::{self, BusHandles, StoreHandles};
 use rsh_workers::config::{StoreKind, WorkersConfig};
-use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
+use rsh_workers::harness::{Harness, ScenarioClock, TEST_START_UNIX_SECS};
 use rsh_workers::records::{AlertAction, DerivedRecord, PlacementInfo};
 use rsh_workers::sinks::store::{DocKind, StoreBackends, StoreSinks};
 use rsh_workers::source::BusSource;
@@ -458,9 +463,34 @@ fn topology() -> Topology {
     }
 }
 
-/// JetStream in Docker when the image is present, else the in-process bus.
-async fn bus() -> (BusHandles, Option<docker::NatsContainer>) {
-    if let Some(c) = docker::NatsContainer::start().await {
+/// The scenario's events lie within its first minutes; the in-process bus stamps them an hour
+/// after its start, as a farm's messages arrive after the events in them.
+const BUS_DELAY_SECS: u64 = 3600;
+
+/// What carries the stream.
+#[derive(Clone, Copy)]
+enum Carrier {
+    /// JetStream in Docker when the image is present, else the in-process bus on the
+    /// scenario's clock.
+    Any,
+    /// The in-process bus stamping this far past the scenario: what a real server's stamps
+    /// look like when the test runs later.
+    InProcessLater(u64),
+}
+
+/// The bus, the server behind it if any, whether its stamps are unrelated to the scenario's
+/// dates, and the clock it stamps with.
+async fn bus(
+    carrier: Carrier,
+) -> (
+    BusHandles,
+    Option<docker::NatsContainer>,
+    bool,
+    Arc<dyn Env>,
+) {
+    if matches!(carrier, Carrier::Any)
+        && let Some(c) = docker::NatsContainer::start().await
+    {
         let mut cfg = NatsConfig::new(c.url());
         cfg.auth = NatsAuth::UserPassword {
             user: "admin".into(),
@@ -479,15 +509,38 @@ async fn bus() -> (BusHandles, Option<docker::NatsContainer>) {
             provisioner: js,
             telemetry,
         };
-        return (handles, Some(c));
+        return (handles, Some(c), true, Arc::new(SystemEnv::new()));
     }
-    eprintln!("rsh-workers: no JetStream; the in-process bus carries the stream");
+    let later = match carrier {
+        Carrier::Any => {
+            eprintln!("rsh-workers: no JetStream; the in-process bus carries the stream");
+            0
+        }
+        Carrier::InProcessLater(secs) => secs,
+    };
     let telemetry = Telemetry::default();
-    let env: Arc<dyn Env> = Arc::new(SystemEnv::default());
+    let env: Arc<dyn Env> = Arc::new(ScenarioClock::new(
+        TEST_START_UNIX_SECS + BUS_DELAY_SECS + later,
+    ));
     (
-        BusHandles::memory(Arc::new(MemoryBus::new(env, telemetry.clone())), telemetry),
+        BusHandles::memory(
+            Arc::new(MemoryBus::new(env.clone(), telemetry.clone())),
+            telemetry,
+        ),
         None,
+        later > 0,
+        env,
     )
+}
+
+/// For a bus on a clock unrelated to the scenario's dates: ingest must not take the difference
+/// for a farm whose clock is wrong.
+fn accept_any_bus_time(cfg: &mut WorkersConfig) {
+    const CENTURY_SECS: u64 = 100 * 365 * 86_400;
+    cfg.stages.insert(
+        "ingest".into(),
+        serde_json::json!({"clock_past_secs": CENTURY_SECS, "clock_future_secs": CENTURY_SECS}),
+    );
 }
 
 fn alert_fixture(name: &str) -> String {
@@ -678,10 +731,18 @@ async fn everything(read: &StoreBackends, sinks: &StoreSinks) -> String {
 
 /// Runs the stream into `target` and checks everything; `dump` adds the backends' own dumps
 /// to the secret scan (real run).
-async fn run(target: Target, seed: u64, dump: Option<&(dyn Fn() -> String + Sync)>) {
+async fn run(
+    mut target: Target,
+    carrier: Carrier,
+    seed: u64,
+    dump: Option<&(dyn Fn() -> String + Sync)>,
+) {
     let logs = support::logs();
     let sc = scenario(seed);
-    let (bus, nats) = bus().await;
+    let (bus, nats, foreign_clock, bus_clock) = bus(carrier).await;
+    if foreign_clock {
+        accept_any_bus_time(&mut target.cfg);
+    }
     bus.provisioner.provision(&topology()).await.unwrap();
     eprintln!(
         "{}: bus {}",
@@ -736,14 +797,20 @@ async fn run(target: Target, seed: u64, dump: Option<&(dyn Fn() -> String + Sync
     let (p2, s2) = start(&target, &bus, &sc).await;
     publish(&bus, &sc.third).await;
     wait_stored(target.read.events.as_ref(), &sc.ids, "all").await;
-    // Everything idle, then four hours pass: the sessions close.
+    // Everything idle, then four hours pass by the bus's clock: the sessions close.
     let deadline = Instant::now() + Duration::from_secs(60);
     while p2.status().in_flight > 0 || p2.status().received == 0 {
         assert!(Instant::now() < deadline, "stalled: {:?}", p2.status());
         p2.checkpoint().await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    sc.env.advance(Duration::from_secs(4 * 3600));
+    // Sessions close by when their messages reached the bus, so the workers' clock must be
+    // past the bus's.
+    let behind = bus_clock
+        .now()
+        .duration_since(sc.env.now())
+        .unwrap_or_default();
+    sc.env.advance(behind + Duration::from_secs(4 * 3600));
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         p2.tick().await.unwrap();
@@ -979,19 +1046,31 @@ async fn run(target: Target, seed: u64, dump: Option<&(dyn Fn() -> String + Sync
     drop(nats);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bus_to_store_on_the_doubles() {
-    let _one = docker::stack_lock().lock().await;
-    let store_env: Arc<dyn Env> = Arc::new(SystemEnv::default());
+/// The doubles as a test target.
+fn doubles(label: &'static str) -> Target {
+    let store_env: Arc<dyn Env> =
+        Arc::new(ScenarioClock::new(TEST_START_UNIX_SECS + BUS_DELAY_SECS));
     let backends = StoreBackends::memory(store_env.clone());
-    let target = Target {
-        label: "doubles",
+    Target {
+        label,
         cfg: workers_config(StoreKind::Memory),
         shared: Some(backends.clone()),
         read: backends,
         store_env,
-    };
-    run(target, 71, None).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bus_to_store_on_the_doubles() {
+    let _one = docker::stack_lock().lock().await;
+    run(doubles("doubles"), Carrier::Any, 71, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bus_to_store_with_a_bus_clock_a_year_ahead() {
+    let _one = docker::stack_lock().lock().await;
+    let a_year = Carrier::InProcessLater(365 * 86_400);
+    run(doubles("doubles, bus a year ahead"), a_year, 73, None).await;
 }
 
 const STORE_PASSWORD: &str = "rsh-workers-e2e";
@@ -1073,6 +1152,14 @@ async fn bus_to_store_on_real_backends() {
     };
 
     let mut cfg = workers_config(StoreKind::Remote);
+    // ClickHouse expires rows by event date (credential events after 90 days by default), and
+    // the scenario's dates are fixed.
+    let keep = &mut cfg.store.connection.retention;
+    keep.events_total_days = 20_000;
+    keep.events_hot_days = 20_000;
+    keep.credentials_days = 20_000;
+    keep.source_rollup_days = 20_000;
+    keep.aggregates_days = None;
     let c = &mut cfg.store.connection;
     c.clickhouse.url = format!("http://127.0.0.1:{}", ch.port);
     c.clickhouse.database = "rsh".into();
@@ -1160,6 +1247,6 @@ async fn bus_to_store_on_real_backends() {
         assert!(out.len() > 1000, "the dumps are empty");
         out
     };
-    run(target, 72, Some(&dump)).await;
+    run(target, Carrier::Any, 72, Some(&dump)).await;
     drop((ch, pg, s3));
 }

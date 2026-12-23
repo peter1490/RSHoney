@@ -1,0 +1,352 @@
+# vsftpd 3.0.5 as packaged by Debian 13, lab reference `vsftpd-3.0.5` with `write_enable=YES`
+# appended to its configuration: `persona.yaml` with the values that differ.
+#
+# The write values were read from captures of the reference (`scenarios-writable.yaml`,
+# `transcripts-writable.json`; see PROVENANCE.md). Everything else is as in `persona.yaml`.
+identity:
+  hostname: nwt-ftp01
+wire:
+  verbs_case_insensitive: true
+  line_ending: lf_accepted
+  reply_line_ending: crlf
+  telnet: literal
+  skip_extra_spaces: false
+  trim_trailing_whitespace: false
+  strip_trailing_crs: true
+  pipelining:
+    extra_input: process
+    flush: each_reply
+greeting:
+  reply: { code: 220, text: "(vsFTPd 3.0.5)" }
+limits:
+  line_max: 4096
+  line_max_includes_terminator: true
+  over_long_line: { action: disconnect, reply: { code: 500, text: "Input line too long." } }
+  over_long_line_immediate: true
+  argument_anomaly_len: 512
+  max_failed_logins: 3
+  max_session_input_bytes: 16777216
+  max_session_secs: 86400
+  write_timeout_secs: 300
+  # An engine bound, not a product value.
+  max_upload_bytes: 16777216
+  max_listing_entries: 10000
+  data_chunk_bytes: 65536
+  max_path_bytes: 4096
+timeouts:
+  idle_secs: 300
+  data_connect_secs: 60
+  data_stall_secs: 300
+  data_stall_periodic: true
+  tls_handshake_secs: 300
+  # vsftpd shuts the socket down, then exits; with input unread the exit sends a RST about
+  # 0.16-0.5 ms after the FIN (direct check, 20 closes, median 0.3 ms).
+  close_release_us: 300
+replies:
+  unknown_command: { code: 500, text: "Unknown command." }
+  not_implemented: { code: 500, text: "Unknown command." }
+  # Only reached by AUTH without an argument.
+  syntax_error: { code: 504, text: "Unknown AUTH type." }
+  permission_denied: { code: 550, text: "Permission denied." }
+  idle_timeout: { code: 421, text: "Timeout." }
+pre_login:
+  allowed: [FEAT, OPTS, AUTH, PBSZ, PROT, QUIT]
+  plain_only: [AUTH]
+  reply: { code: 530, text: "Please login with USER and PASS." }
+  unknown: { code: 530, text: "Please login with USER and PASS." }
+  max_rejections: 10
+  too_many: { code: 500, text: "Too many errors.", close: true }
+login:
+  user_ok: { code: 331, text: "Please specify the password." }
+  logged_in: { code: 230, text: "Login successful." }
+  failed: { code: 530, text: "Login incorrect." }
+  pass_without_user: { code: 503, text: "Login with USER first." }
+  already_logged_in: { code: 230, text: "Already logged in." }
+  user_after_login: { code: 530, text: "Can't change to another user." }
+  same_user_after_login: { code: 331, text: "Any password will do." }
+  user_without_argument: { code: 331, text: "Please specify the password." }
+  check_delay: { min_ms: 25, max_ms: 45 }
+  # On top of check_delay; mean of three draws (bell-shaped), fitted to 170 failed logins.
+  failed_delay: { min_ms: 2000, max_ms: 4000, draws: 3 }
+  home: "/home/{user}"
+  chroot: false
+  writable: true
+tls:
+  mechanisms: [TLS, TLS-C, SSL, TLS-P]
+  ssl_implies_private: true
+  private_mechanisms: [TLS-P]
+  auth_ok: { code: 234, text: "Proceed with negotiation." }
+  auth_unknown: { code: 504, text: "Unknown AUTH type." }
+  # Unreachable: AUTH under TLS gets the pre-login refusal, or auth_after_login.
+  already_active: { code: 500, text: "Unknown command." }
+  # Unreachable: the lab and the farm always provide an upgrader.
+  unavailable: { code: 500, text: "Unknown command." }
+  auth_after_login: { code: 500, text: "Unknown command." }
+  pbsz_ok: { code: 200, text: "PBSZ set to 0." }
+  pbsz_before_auth: { code: 503, text: "PBSZ needs a secure connection." }
+  prot_clear: { code: 200, text: "PROT now Clear." }
+  prot_private: { code: 200, text: "PROT now Private." }
+  prot_unsupported: { code: 536, text: "PROT not supported." }
+  prot_unknown: { code: 504, text: "PROT not recognized." }
+  prot_before_pbsz: { code: 503, text: "PROT needs a secure connection." }
+  prot_requires_pbsz: false
+  refused_users:
+    names: [anonymous, ftp]
+    reply: { code: 530, text: "Anonymous sessions may not use encryption." }
+  require_before_login: false
+  anonymous_exempt: false
+  # Unreachable: require_before_login is false.
+  login_requires_tls: { code: 530, text: "Please login with USER and PASS." }
+  require_private_data: false
+  # Unreachable: require_private_data is false.
+  data_requires_private: { code: 522, text: "SSL connection failed: session reuse required" }
+  # Unreachable: data_tls_failed_close is true.
+  data_tls_failed: { code: 522, text: "SSL connection failed: session reuse required" }
+  data_tls_failed_close: true
+  data_handshake_after_mark: true
+  data_not_resumed: { code: 522, text: "SSL connection failed: session reuse required", close: true }
+  pipelined_after_auth: discard
+  implicit_private: false
+  close_notify: false
+paths:
+  backslash_separator: false
+  empty_argument: invalid
+  dotdot_above_root: clamp
+  tilde_home: true
+listing:
+  line: "{mode} {nlink:>4} {uid:<8} {gid:<8} {size:>8} {mtime} {name}{link}"
+  recent_date: "[month repr:short] [day] [hour]:[minute]"
+  old_date: "[month repr:short] [day]  [year]"
+  recent_window_secs: 15724801
+  future_tolerance_secs: 0
+  utc_offset_minutes: 0
+  line_ending: crlf
+  sort: name
+  hidden: with_all_flag
+  dot_entries: true
+  dot_entries_sorted: true
+  flags: honour
+  honoured_flags: "artFl"
+  argument: directory_or_filter
+  dot_filter_implies_all: true
+  classify: { long_dir: "/", name_dir: "/", name_symlink: "@" }
+  dir_size_text: ""
+  link_arrow: " -> "
+  nlst_prefix: true
+  unreadable: { code: 226, text: "Transfer done (but failed to open directory)." }
+passive:
+  pasv: { code: 227, text: "Entering Passive Mode ({pasv})." }
+  epsv: { code: 229, text: "Entering Extended Passive Mode (|||{port}|)" }
+  announce: { kind: control_local }
+  port_range: { min: 18141, max: 18144 }
+  # Unobservable: the lab control connection is IPv4.
+  pasv_on_ipv6: { code: 522, text: "Bad network protocol." }
+  epsv_bad_protocol: { code: 522, text: "Bad network protocol." }
+  epsv_bad_argument: { code: 522, text: "Bad network protocol." }
+  epsv_all: { code: 200, text: "EPSV ALL ok." }
+  after_epsv_all: { code: 550, text: "Permission denied." }
+  epsv_all_allows_eprt: true
+  # Unobservable: a listener that cannot open.
+  unavailable: { code: 425, text: "Failed to establish connection." }
+  # vsftpd compares the data connection's address with the control connection's and closes
+  # the listener at the first foreign one.
+  check_peer: true
+  bad_peer: { code: 425, text: "Security: Bad IP connecting." }
+active:
+  port: { code: 200, text: "PORT command successful. Consider using PASV." }
+  eprt: { code: 200, text: "EPRT command successful. Consider using EPSV." }
+  bad_syntax: { code: 500, text: "Illegal PORT command." }
+  eprt_parse: lenient
+  eprt_bad_syntax: { code: 500, text: "Bad EPRT command." }
+  eprt_bad_protocol: { code: 500, text: "Bad EPRT protocol." }
+  refuse_foreign: { code: 500, text: "Illegal PORT command." }
+  refuse_privileged: { code: 500, text: "Illegal PORT command." }
+  eprt_refused: { code: 500, text: "Illegal EPRT command." }
+  clear_setup_first: true
+transfer:
+  list:
+    opening_ascii: { code: 150, text: "Here comes the directory listing." }
+    opening_binary: { code: 150, text: "Here comes the directory listing." }
+    complete: { code: 226, text: "Directory send OK." }
+  retr:
+    opening_ascii: { code: 150, text: "Opening BINARY mode data connection for {arg} ({size} bytes)." }
+    opening_binary: { code: 150, text: "Opening BINARY mode data connection for {arg} ({size} bytes)." }
+    complete: { code: 226, text: "Transfer complete." }
+  stor:
+    opening_ascii: { code: 150, text: "Ok to send data." }
+    opening_binary: { code: 150, text: "Ok to send data." }
+    complete: { code: 226, text: "Transfer complete." }
+  appe:
+    opening_ascii: { code: 150, text: "Ok to send data." }
+    opening_binary: { code: 150, text: "Ok to send data." }
+    complete: { code: 226, text: "Transfer complete." }
+  stou:
+    opening_ascii: { code: 150, text: "FILE: {arg}" }
+    opening_binary: { code: 150, text: "FILE: {arg}" }
+    complete: { code: 226, text: "Transfer complete." }
+  stou_name: "STOU"
+  stou_naming: { use_argument: true, collision_suffix: ".{n}", suffix_default: true, max_tries: 1000 }
+  rest_stor_keeps_tail: true
+  mark_before_connect: false
+  no_data_connection: { code: 425, text: "Use PORT or PASV first." }
+  cant_open: { code: 425, text: "Failed to establish connection." }
+  aborted: { code: 426, text: "Failure writing network stream." }
+  upload_aborted: { code: 426, text: "Failure reading network stream." }
+  not_found: { code: 550, text: "Failed to open file." }
+  upload_denied: { code: 553, text: "Could not create file." }
+  over_cap: { action: truncate }
+  ascii_download: none
+  ascii_upload: none
+  watch_abor: false
+  stall_reply: { code: 421, text: "Data timeout. Reconnect. Sorry.", close: true }
+commands:
+  syst: { code: 215, text: "UNIX Type: L8" }
+  feat:
+    plain:
+      code: 211
+      continuation: bare
+      text:
+        - "Features:"
+        - " EPRT"
+        - " EPSV"
+        - " MDTM"
+        - " PASV"
+        - " PBSZ"
+        - " PROT"
+        - " REST STREAM"
+        - " SIZE"
+        - " TVFS"
+        - "End"
+  help:
+    general:
+      code: 214
+      continuation: bare
+      text:
+        - "The following commands are recognized."
+        - " ABOR ACCT ALLO APPE CDUP CWD  DELE EPRT EPSV FEAT HELP LIST MDTM MKD"
+        - " MODE NLST NOOP OPTS PASS PASV PORT PWD  QUIT REIN REST RETR RMD  RNFR"
+        - " RNTO SITE SIZE SMNT STAT STOR STOU STRU SYST TYPE USER XCUP XCWD XMKD"
+        - " XPWD XRMD"
+        - "Help OK."
+  noop: { code: 200, text: "NOOP ok." }
+  quit: { code: 221, text: "Goodbye." }
+  stat:
+    general:
+      code: 211
+      continuation: bare
+      text:
+        - "FTP server status:"
+        - "     Connected to {client_ip}"
+        - "     Logged in as {user}"
+        - "     TYPE: {type_word}"
+        - "     No session bandwidth limit"
+        - "     Session timeout in seconds is 300"
+        - "     Control connection is {control_word}"
+        - "     Data connections will be {data_word}"
+        - "     At session startup, client count was {client_count}"
+        - "     vsFTPd 3.0.5 - secure, fast, stable"
+        - "End of status"
+    words:
+      ascii: ASCII
+      binary: BINARY
+      control_plain: plain text
+      control_tls: encrypted
+      data_clear: plain text
+      data_private: encrypted
+    path_code: 213
+    path_first: "Status follows:"
+    path_last: "End of status"
+    path_line_prefix: ""
+    path_all: true
+  site:
+    commands:
+      HELP: { code: 214, text: "CHMOD UMASK HELP" }
+    chmod:
+      ok: { code: 200, text: "SITE CHMOD command ok." }
+      fail: { code: 550, text: "SITE CHMOD command failed." }
+      bad_argument: { code: 500, text: "SITE CHMOD needs 2 arguments." }
+      lenient_mode: true
+      mode_mask: 511 # 0o777
+    unknown: { code: 500, text: "Unknown SITE command." }
+    missing_arg: { code: 500, text: "Unknown SITE command." }
+    umask:
+      initial: 63 # 0o077
+      show: { code: 200, text: "Your current UMASK is {umask}" }
+      set: { code: 200, text: "UMASK set to {umask}" }
+  pwd: { code: 257, text: "\"{cwd_quoted}\" is the current directory" }
+  cwd:
+    ok: { code: 250, text: "Directory successfully changed." }
+    fail: { code: 550, text: "Failed to change directory." }
+  cdup:
+    ok: { code: 250, text: "Directory successfully changed." }
+    fail: { code: 550, text: "Failed to change directory." }
+  mkd:
+    ok: { code: 257, text: "\"{path_quoted}\" created" }
+    fail: { code: 550, text: "Create directory operation failed." }
+  rmd:
+    ok: { code: 250, text: "Remove directory operation successful." }
+    fail: { code: 550, text: "Remove directory operation failed." }
+  dele:
+    ok: { code: 250, text: "Delete operation successful." }
+    fail: { code: 550, text: "Delete operation failed." }
+  rnfr:
+    ok: { code: 350, text: "Ready for RNTO." }
+    fail: { code: 550, text: "RNFR command failed." }
+  rnto:
+    ok: { code: 250, text: "Rename successful." }
+    fail: { code: 550, text: "Rename failed." }
+    without_rnfr: { code: 503, text: "RNFR required first." }
+  rnfr_persists: true
+  size:
+    ok: { code: 213, text: "{size}" }
+    fail: { code: 550, text: "Could not get file size." }
+  mdtm:
+    ok: { code: 213, text: "{mtime}" }
+    fail: { code: 550, text: "Could not get file modification time." }
+    format: "[year][month][day][hour][minute][second]"
+    utc_offset_minutes: 0
+  rest:
+    ok: { code: 350, text: "Restart position accepted ({offset})." }
+    # Unreachable with lenient_max_digits: every argument is accepted.
+    bad: { code: 350, text: "Restart position accepted ({offset})." }
+    lenient_max_digits: 15
+  type:
+    ascii: { code: 200, text: "Switching to ASCII mode." }
+    image: { code: 200, text: "Switching to Binary mode." }
+    local8: { code: 200, text: "Switching to Binary mode." }
+    unknown: { code: 500, text: "Unrecognised TYPE command." }
+  mode:
+    accepted: { code: 200, text: "Mode set to S." }
+    other: { code: 504, text: "Bad MODE command." }
+  stru:
+    accepted: { code: 200, text: "Structure set to F." }
+    other: { code: 504, text: "Bad STRU command." }
+  allo: { code: 202, text: "ALLO command ignored." }
+  abor:
+    idle: { code: 225, text: "No transfer to ABOR." }
+    idle_keeps_data: true
+    # Unreachable: transfer.watch_abor is false, so ABOR always finds no transfer.
+    aborted: { code: 426, text: "Failure writing network stream." }
+    success: { code: 225, text: "No transfer to ABOR." }
+  opts:
+    utf8_on: { code: 200, text: "Always in UTF8 mode." }
+    unknown: { code: 501, text: "Option not understood." }
+    utf8_exact: true
+aliases:
+  XPWD: PWD
+  XCWD: CWD
+  XCUP: CDUP
+  XMKD: MKD
+  XRMD: RMD
+custom_commands:
+  GET: { code: 500, text: "HTTP protocol commands not allowed.", close: true }
+  POST: { code: 500, text: "HTTP protocol commands not allowed.", close: true }
+  HEAD: { code: 500, text: "HTTP protocol commands not allowed.", close: true }
+  OPTIONS: { code: 500, text: "HTTP protocol commands not allowed.", close: true }
+  CONNECT: { code: 500, text: "HTTP protocol commands not allowed.", close: true }
+gated_commands:
+  REIN: { code: 502, text: "REIN not implemented." }
+  SMNT: { code: 502, text: "SMNT not implemented." }
+  ACCT: { code: 502, text: "ACCT not implemented." }
+unix_permissions: true
+unix_writes: true

@@ -4,20 +4,20 @@
   become: true
   gather_facts: false
   tasks:
-    - name: The service is sandboxed
+    - name: The service is sandboxed  # noqa: command-instead-of-module
       ansible.builtin.command: systemctl show rsh-farm.service -p User -p NoNewPrivileges -p ProtectSystem -p CapabilityBoundingSet
-      register: v
+      register: farm_verify
       changed_when: false
       failed_when: >-
-        'User=rsh-farm' not in v.stdout or 'NoNewPrivileges=yes' not in v.stdout or
-        'ProtectSystem=strict' not in v.stdout or 'CapabilityBoundingSet=cap_net_bind_service' not in v.stdout
+        'User=rsh-farm' not in farm_verify.stdout or 'NoNewPrivileges=yes' not in farm_verify.stdout or
+        'ProtectSystem=strict' not in farm_verify.stdout or 'CapabilityBoundingSet=cap_net_bind_service' not in farm_verify.stdout
     - name: The bus credentials are not world-readable
       ansible.builtin.stat:
         path: /etc/rsh/farm/bus.creds
-      register: v
-      failed_when: v.stat.mode != '0440'
+      register: farm_verify
+      failed_when: farm_verify.stat.mode != '0440'
     - name: The decoy-leak guard is loaded
       ansible.builtin.command: nft list chain inet rsh_zone output
-      register: v
+      register: farm_verify
       changed_when: false
-      failed_when: "'guard:decoy-leak' not in v.stdout"
+      failed_when: "'guard:decoy-leak' not in farm_verify.stdout"

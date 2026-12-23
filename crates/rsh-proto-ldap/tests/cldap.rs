@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::*;
+use rsh_base::CapturedSecret;
 use rsh_proto_ldap::msg::{LdapMessage, decode_message, encode_minimal};
 use rsh_proto_ldap::{CldapAction, CldapResponder, LdapEvent, ProtocolOp};
 
@@ -136,4 +137,60 @@ fn refusals_and_malformed() {
     assert_eq!(outcome(&a), "refused");
     // A persona without a cldap section cannot build a responder.
     assert!(CldapResponder::new(persona("beta"), directory()).is_err());
+}
+
+/// A password sent over UDP is recorded as a credential, and only there.
+#[test]
+fn a_password_in_a_datagram_is_a_credential_and_never_an_anomaly() {
+    let mut r = responder();
+    let bind = encode_minimal(&LdapMessage::new(
+        3,
+        simple_bind("cn=alice,dc=corp,dc=example", "Wrong-Pass-9"),
+    ));
+    let actions = r.handle_datagram(t(0), peer(1), &bind);
+    assert_eq!(outcome(&actions), "refused");
+    assert!(replies(&actions).is_empty());
+    let kept: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CldapAction::Event(e) => match e.as_ref() {
+                LdapEvent::Bind(b) => b.credential.clone(),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(kept.len(), 1, "{actions:?}");
+    assert_eq!(
+        kept[0].secret,
+        CapturedSecret::Plaintext {
+            password: "Wrong-Pass-9".into()
+        }
+    );
+
+    // The same bind, cut short: its bytes are kept, and the anomaly names their number.
+    let cut = &bind[..bind.len() - 1];
+    let actions = r.handle_datagram(t(10), peer(1), cut);
+    assert_eq!(outcome(&actions), "malformed");
+    let mut secrets = 0;
+    for a in &actions {
+        let CldapAction::Event(e) = a else { continue };
+        match e.as_ref() {
+            LdapEvent::Anomaly { detail, raw, .. } => {
+                assert!(raw.0.is_empty() && detail.contains("withheld"), "{detail}");
+            }
+            LdapEvent::Bind(b) => {
+                let secret = &b.credential.as_ref().expect("credential").secret;
+                assert_eq!(
+                    secret,
+                    &CapturedSecret::PlaintextBytes {
+                        password: cut.to_vec()
+                    }
+                );
+                secrets += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(secrets, 1, "{actions:?}");
 }

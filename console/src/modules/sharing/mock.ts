@@ -28,7 +28,13 @@ import {
 } from '@/api/mock/kit';
 import { whoAmIFor } from '@/api/mock/mockTransport';
 import type * as S from '@/api/schemas';
-import { ALLOW_CATALOG, DISCLOSURE_CATALOG, ENTRY_CATALOG, FEED_CATALOG } from './catalog';
+import {
+  ALLOW_CATALOG,
+  DISCLOSURE_CATALOG,
+  ENTRY_CATALOG,
+  FEED_CATALOG,
+  FEED_KEY_CATALOG,
+} from './catalog';
 import { canonical, judge } from './guard';
 
 const MINUTE = 60_000;
@@ -671,12 +677,16 @@ export default defineMock((ctx) => {
     revision: r.revision,
     etag: etagFor(r.feed.id, r.revision),
   });
+  // Why the workers hold values back from their feeds (`refused`), on every feed and entry.
+  const held = ctx.hasFault('lists_unreadable')
+    ? { refused: 'allow entry ale_illustrative: value: not a network' }
+    : {};
   const viewOf = (r: FeedRecord): S.FeedView => {
     const { delivery: _delivery, ...rest } = detailOf(r);
     void _delivery;
     const { entry_count: _count, ...view } = rest;
     void _count;
-    return view;
+    return { ...view, ...held };
   };
   const disclosureOf = (r: DisclosureRecord): S.DisclosureView => ({
     ...r.d,
@@ -749,6 +759,16 @@ export default defineMock((ctx) => {
     freeText: (a) => [a.value, a.note],
     id: (a) => a.id,
   };
+  const feedKeySpec: ListSpec<S.FeedKeyView> = {
+    catalog: FEED_KEY_CATALOG,
+    fields: {
+      id: (k) => k.id,
+      name: (k) => k.name,
+      created_at: (k) => k.created_at,
+    },
+    freeText: (k) => [k.name],
+    id: (k) => k.id,
+  };
   const disclosureSpec: ListSpec<S.DisclosureView> = {
     catalog: DISCLOSURE_CATALOG,
     fields: {
@@ -784,8 +804,72 @@ export default defineMock((ctx) => {
     return [out, count];
   };
 
+  // Keys a consumer reads a feed with: the token is only in the answer that creates it.
+  const feedKeys = new Map<string, S.FeedKeyView[]>();
+  const keyView = (
+    feedId: string,
+    name: string,
+    createdBy: string,
+    createdAt: number,
+    expiresAt: number,
+  ): S.FeedKeyView => {
+    const id = typedId(rng, 'fky');
+    return {
+      id,
+      feed_id: feedId,
+      name,
+      created_by: createdBy,
+      created_at: iso(createdAt),
+      expires_at: iso(expiresAt),
+      last_used_at: null,
+      last_used_from: null,
+      revoked_at: null,
+      revoked_by: null,
+      revision: 1,
+      etag: etagFor(id, 1),
+    };
+  };
+  const [firstFeed] = [...feeds.values()].map((r) => r.feed.id);
+  if (firstFeed)
+    feedKeys.set(firstFeed, [
+      {
+        ...keyView(firstFeed, 'edge-firewall', 'dev-soc-lead', now - 30 * DAY, now + 60 * DAY),
+        last_used_at: iso(now - 60_000),
+        last_used_from: '203.0.113.10',
+      },
+    ]);
+
+  /** The feed, checked against `If-Match`, unless the pipeline writes it. */
+  const writable = (req: { ifMatch: string | null; path: { id: string } }) => {
+    const cur = loadFeed(req.path.id);
+    checkIfMatch(req, etagFor(cur.feed.id, cur.revision));
+    if (cur.feed.origin === 'pipeline')
+      problem('conflict', 'this feed is written by the pipeline and is read-only through the API');
+    return cur;
+  };
+  const entryOf = (feedId: string, key: string) => {
+    const rec = loadFeed(feedId);
+    if (rec.feed.origin === 'pipeline')
+      problem('conflict', 'this feed is written by the pipeline and is read-only through the API');
+    const e = entries.get(rec.feed.id)?.get(key);
+    if (!e) problem('not_found', 'no such feed entry');
+    return e;
+  };
+  const entryRevisions = new Map<string, number>();
+  const entryView = (e: S.PublishedEntry): S.FeedEntryView => {
+    const revision = entryRevisions.get(`${e.feed_id}/${e.key}`) ?? 1;
+    return { ...e, revision, etag: `"entry-${revision}-${Date.parse(e.updated_at)}"` };
+  };
+  const allowOf = (req: { ifMatch: string | null; path: { id: string } }) => {
+    const cur = allow.get(req.path.id);
+    if (!cur) problem('not_found', 'no such allow-list entry');
+    checkIfMatch(req, cur.etag);
+    return cur;
+  };
+
   return {
     catalogs: {
+      listFeedKeys: FEED_KEY_CATALOG,
       listFeeds: FEED_CATALOG,
       listFeedEntries: ENTRY_CATALOG,
       listAllowEntries: ALLOW_CATALOG,
@@ -795,7 +879,7 @@ export default defineMock((ctx) => {
       listFeeds: (req) => listPage(req, [...feeds.values()].map(viewOf), feedSpec),
 
       getFeed: (req) => {
-        const body = detailOf(loadFeed(req.path.id));
+        const body = { ...detailOf(loadFeed(req.path.id)), ...held };
         return { status: 200, body, etag: body.etag };
       },
 
@@ -983,7 +1067,189 @@ export default defineMock((ctx) => {
         return { status: 200, body: report };
       },
 
-      listAllowEntries: (req) => listPage(req, [...allow.values()], allowSpec),
+      updateFeed: (req) => {
+        const cur = writable(req);
+        const b = req.body;
+        const external = cur.feed.audience === 'external';
+        const widening = [
+          b.kinds,
+          b.format,
+          b.min_confidence,
+          b.max_ttl_secs,
+          b.max_entries,
+          b.tlp,
+        ].some((v) => v !== undefined && v !== null);
+        if (external && widening)
+          problem(
+            'conflict',
+            'only the name and the description of an external feed change; anything else takes ' +
+              'a new feed and its second person',
+          );
+        if (b.name != null) checkText('name', b.name, 1, 200);
+        if (b.description != null) checkText('description', b.description, 0, 2000);
+        if (b.kinds && b.kinds.length === 0)
+          problem('validation_failed', 'at least one kind', {
+            errors: [field('kinds', 'at least one kind')],
+          });
+        const next: FeedRecord = {
+          feed: {
+            ...cur.feed,
+            ...(b.name != null ? { name: b.name.trim() } : {}),
+            ...(b.description != null ? { description: b.description.trim() || null } : {}),
+            ...(b.kinds ? { kinds: [...b.kinds] } : {}),
+            ...(b.format ? { format: b.format } : {}),
+            ...(b.min_confidence != null ? { min_confidence: b.min_confidence } : {}),
+            ...(b.max_ttl_secs != null ? { max_ttl_secs: b.max_ttl_secs } : {}),
+            ...(b.max_entries != null ? { max_entries: b.max_entries } : {}),
+            ...(b.tlp ? { tlp: b.tlp } : {}),
+          },
+          revision: cur.revision + 1,
+        };
+        feeds.set(next.feed.id, next);
+        const body = detailOf(next);
+        return { status: 200, body, etag: body.etag };
+      },
+
+      deleteFeed: (req) => {
+        const cur = writable(req);
+        feeds.delete(cur.feed.id);
+        entries.delete(cur.feed.id);
+        return { status: 204, body: undefined };
+      },
+
+      getFeedEntry: (req) => {
+        const view = entryView(entryOf(req.path.id, req.query.key ?? ''));
+        return { status: 200, body: view, etag: view.etag };
+      },
+
+      updateFeedEntry: (req) => {
+        const before = entryOf(req.path.id, req.query.key ?? '');
+        checkIfMatch(req, entryView(before).etag);
+        const feed = loadFeed(req.path.id).feed;
+        const b = req.body;
+        const next = { ...before, updated_at: iso(now) };
+        if (b.expires) {
+          const at = Date.parse(b.expires);
+          if (!(at > now && at <= now + feed.max_ttl_secs * 1000))
+            problem('validation_failed', 'expires: in the future, within the maximum lifetime', {
+              errors: [field('expires', "in the future, within the feed's maximum lifetime")],
+            });
+          next.expires = b.expires;
+        }
+        if (b.confidence != null) {
+          if (b.confidence > 100)
+            problem('validation_failed', '0 to 100', {
+              errors: [field('confidence', '0 to 100')],
+            });
+          next.confidence = b.confidence;
+        }
+        if (b.tags) {
+          if (!b.tags.every((t) => /^[A-Za-z0-9_.:/=-]{1,64}$/.test(t)))
+            problem('validation_failed', 'tags: letters, digits and `_.:/=-`', {
+              errors: [field('tags', 'letters, digits and `_.:/=-`')],
+            });
+          next.tags = [...b.tags];
+        }
+        entries.get(feed.id)?.set(next.key, next);
+        const id = `${next.feed_id}/${next.key}`;
+        entryRevisions.set(id, (entryRevisions.get(id) ?? 1) + 1);
+        const view = entryView(next);
+        return { status: 200, body: view, etag: view.etag };
+      },
+
+      withdrawFeedEntries: (req) => {
+        const rec = loadFeed(req.path.id);
+        if (rec.feed.origin === 'pipeline')
+          problem(
+            'conflict',
+            'the pipeline writes this feed; add an allow-list entry to stop a value being served',
+          );
+        checkText('reason', req.body.reason, 1, 1000);
+        const held = entries.get(rec.feed.id) ?? new Map<string, S.PublishedEntry>();
+        const withdrawn: string[] = [];
+        const notFound: string[] = [];
+        for (const key of new Set(req.body.keys)) {
+          (held.delete(key) ? withdrawn : notFound).push(key);
+        }
+        return {
+          status: 200,
+          body: { withdrawn, not_found: notFound, unannounced: [], entry_count: held.size },
+        };
+      },
+
+      listFeedKeys: (req) => {
+        loadFeed(req.path.id);
+        return listPage(req, feedKeys.get(req.path.id) ?? [], feedKeySpec);
+      },
+
+      createFeedKey: (req) => {
+        const rec = loadFeed(req.path.id);
+        checkText('name', req.body.name, 1, 200);
+        if (effectivePublication(rec.feed, now) !== 'active')
+          problem('conflict', 'this feed is not published');
+        const expires = req.body.expires_at ? Date.parse(req.body.expires_at) : now + 90 * DAY;
+        if (!(expires > now && expires <= now + 365 * DAY))
+          problem('validation_failed', 'expires_at: in the future, within 365 days', {
+            errors: [field('expires_at', 'in the future, within 365 days')],
+          });
+        const key = keyView(
+          rec.feed.id,
+          req.body.name.trim(),
+          req.principal?.id ?? 'unknown',
+          now,
+          expires,
+        );
+        feedKeys.set(rec.feed.id, [...(feedKeys.get(rec.feed.id) ?? []), key]);
+        return {
+          status: 201,
+          body: { token: `rshf_${key.id}.${rng.id(40)}`, key },
+          etag: key.etag,
+        };
+      },
+
+      revokeFeedKey: (req) => {
+        const list = feedKeys.get(req.path.id) ?? [];
+        const key = list.find((k) => k.id === req.path.key);
+        if (!key) problem('not_found', 'no such feed key');
+        if (key.revoked_at) problem('conflict', 'the key is already revoked');
+        key.revoked_at = iso(now);
+        key.revoked_by = req.principal?.id ?? 'unknown';
+        return { status: 204, body: undefined };
+      },
+
+      updateAllowEntry: (req) => {
+        const cur = allowOf(req);
+        const b = req.body;
+        if (b.note != null && b.note.length > 1000)
+          problem('validation_failed', 'at most 1000 characters', {
+            errors: [field('note', 'at most 1000 characters')],
+          });
+        if (b.value != null) checkText('value', b.value, 1, 200);
+        const revision = cur.revision + 1;
+        const next: S.AllowView = {
+          ...cur,
+          ...(b.category ? { category: b.category } : {}),
+          ...(b.value != null ? { value: b.value.trim() } : {}),
+          ...(b.note != null ? { note: b.note.trim() } : {}),
+          updated_at: iso(now),
+          revision,
+          etag: etagFor(cur.id, revision),
+        };
+        allow.set(cur.id, next);
+        return { status: 200, body: { ...next, ...held }, etag: next.etag };
+      },
+
+      deleteAllowEntry: (req) => {
+        allow.delete(allowOf(req).id);
+        return { status: 204, body: undefined };
+      },
+
+      listAllowEntries: (req) =>
+        listPage(
+          req,
+          [...allow.values()].map((a) => ({ ...a, ...held })),
+          allowSpec,
+        ),
 
       createAllowEntry: (req) => {
         const b = req.body;
@@ -1031,7 +1297,7 @@ export default defineMock((ctx) => {
           etag: etagFor(id, 1),
         };
         allow.set(id, view);
-        return { status: 201, body: view, etag: view.etag };
+        return { status: 201, body: { ...view, ...held }, etag: view.etag };
       },
 
       listDisclosures: (req) =>

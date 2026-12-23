@@ -1,4 +1,4 @@
-import { useContext, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import type {
   ApprovalView,
@@ -9,7 +9,7 @@ import type {
   DecoyView,
 } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { ClockContext } from '@/app/time';
+import { useClock } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -25,6 +25,7 @@ import {
   Stepper,
   Textarea,
   TextInput,
+  failureTitle,
 } from '@/components';
 import { formatInt } from '@/lib/format';
 import {
@@ -112,7 +113,7 @@ const EMPTY: Draft = {
  */
 export function DecoyCreatePage() {
   const location = useLocation();
-  const now = useContext(ClockContext);
+  const clock = useClock();
   const access = useOperationAccess('createDecoy');
   const versions = useProfileVersionLookup();
   const personas = usePersonaLookup();
@@ -174,7 +175,7 @@ export function DecoyCreatePage() {
   const submit = async () => {
     if (!valid.every(Boolean) || !chosenVersion) return;
     const body: Decoy = {
-      id: newTypedId('dcy', now()),
+      id: newTypedId('dcy', clock()),
       name: draft.name.trim() || null,
       lifecycle: 'draft',
       persona: draft.persona,
@@ -468,7 +469,12 @@ export function DecoyCreatePage() {
               <ChangeError error={create.error} label="Creation refused" />
               {created && internet && !filed && (
                 <p className={styles.notice} style={{ margin: 0 }}>
-                  The draft {created.id} was created; the exposure request was not filed.
+                  The draft {created.id} was created;{' '}
+                  {failureTitle(
+                    approval.error,
+                    'the exposure request was not filed.',
+                    'whether the exposure request was filed is not known.',
+                  )}
                 </p>
               )}
               <ChangeError error={approval.error} label="Approval request refused" />

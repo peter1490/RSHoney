@@ -18,11 +18,15 @@ Randomness (JARM probes) comes from `rsh_base::Env`. `#![forbid(unsafe_code)]`.
 
 > **JA4+ is behind the cargo feature `ja4plus`, which is OFF by default.**
 > JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, JA4L, JA4LS, JA4D and JA4N are part of FoxIO's
-> JA4+ family. They are licensed under
-> the **FoxIO License 1.1**, which is separate from JA4's BSD-3-Clause licence. That licence
-> allows internal business use, but not monetisation without an OEM licence from FoxIO.
-> docs/06 §4.1 asks for the terms to be checked before use. **This project has not cleared
-> them yet**, so keep the feature off until it has. Without the feature, none of that code is
+> JA4+ family. They are licensed under the
+> **[FoxIO License 1.1](https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE)**, which is separate
+> from JA4's BSD-3-Clause licence, and FoxIO states that the methods are patent pending. The
+> licence allows internal business use. It does not allow selling the software, or running it as
+> a hosted or managed service for others, without an OEM licence from FoxIO. Whoever gets a copy
+> of this crate must get those terms too, so keep this notice with it.
+> docs/06 §4.1 asks for the terms to be checked before use. They were read on 23 December 2026:
+> internal use with no commercial use is within them. The feature stays off because no other
+> crate turns it on yet. Without the feature, none of that code is
 > compiled. The `FingerprintKind::Ja4*` enum variants always exist, so that stored data stays
 > readable.
 
@@ -40,6 +44,7 @@ pub enum Material {            // serde tag "type", snake_case
     Certificate { der }, SshClient { bytes }, SshServer { bytes },
     HttpRequest { bytes }, HttpResponse { bytes }, Favicon { bytes },
     Http2Client { preface: Http2ClientPreface }, Http2ClientBytes { bytes }, TcpPacket { bytes },
+    Http2ServerBytes { bytes },
     PacketTrace { packets: Vec<TimedPacket>, server_port: Option<u16> },   // JA4SSH, JA4L/LS
     Dhcp { bytes }, Ntp { payload, first_packet_unix_secs },              // JA4D, JA4N
 }
@@ -74,9 +79,12 @@ akamai_string(&Http2ClientPreface);  http2_fingerprint(&Http2ClientPreface)
 parse_client_preface(bytes, &Http2Limits) -> ParsedHttp2Client { preface, frames, headers, complete, .. }
 Http2ClientPreface::from_bytes(bytes);  http2_fingerprint_from_bytes(bytes, &Http2Limits)
 HpackDecoder::new(HpackLimits).decode_block(block) -> Vec<Http2HeaderField>
+parse_server_stream(bytes, &Http2Limits) -> ParsedHttp2Server { settings, window_update, frames, headers, complete, .. }
+server_string(&ParsedHttp2Server);  http2_server_fingerprint(bytes, &Http2Limits)
 // TCP (tcp::)
 parse_packet(bytes) -> TcpPacket;  signature(&p) -> TcpSignature;  tcp_fingerprint(bytes)
 signature_with_peer_mss(&p, Option<u16>);  window_form(..) -> WindowForm
+syn_ack_fingerprint(syn_ack, Option<syn>) -> Fingerprint   // lab role; errors on anything else
 inferred_mtu(mss, ip_version);  link_type(mtu, &[MtuLabel]);  parse_udp_packet(bytes) -> UdpPacket
 [ja4plus] ja4t(&p), ja4t_fingerprint(bytes)
 // JA4+ connection and protocol fingerprints (ja4plus::, feature ja4plus)
@@ -104,6 +112,7 @@ fields rather than failing.
 | `http_client_headers` / `http_server_headers` | `orderhash_casinghash` (2×SHA-256/12) | names as sent, `,`-joined | The order hash uses lowercased names, so it ignores casing. The casing hash uses the exact names |
 | `favicon_mmh3` | signed decimal MurmurHash3 | — | Details: `md5`, `sha256`, `size` |
 | `http2_akamai` | MD5 | `1:65536;3:1000\|15663105\|0\|m,a,s,p` | See below. From bytes, details: `magic`, `frames`, `headers_priority`, `header_order`, `representations`, `window_updates`, `table_size_updates`, `anomalies` |
+| `http2_server` | MD5 | `3:128;4:65536\|983041\|S,W,SA,H,D/e` | Server SETTINGS, connection WINDOW_UPDATE, frame order up to the end of the first response. Details: `header_order`, `representations`, `frame_lengths`, `anomalies`. See below |
 | `tcp_syn` / `tcp_syn_ack` | p0f-layout signature (initial TTL) | p0f raw form (`observed+distance`) | See below. Details: `window_multiple`, `raw_window`, `inferred_mtu` |
 | `ja4ssh` (`ja4plus`) | `c36s36_c51s80_c69s0` | — | Details: `all` (every window), `complete`, `server_port` |
 | `ja4l` / `ja4ls` (`ja4plus`) | `{half latency µs}_{ttl}_{half latency µs \| tcp \| quic}` | — | Details: `delta`, `transport` |
@@ -166,6 +175,18 @@ that ends early gives `complete = false`. The registry then reports `Truncated`,
 preface is never indexed. `Http2Limits` bounds frames, frame size, header block, strings,
 fields and the dynamic table.
 
+**HTTP/2 server (our own notation).** `SETTINGS|WINDOW_UPDATE|FRAMES`, from the server's
+bytes after TLS (for h2c upgrade, after the `101` head): the first SETTINGS frame, the first
+connection-level WINDOW_UPDATE (`00` when none), and every frame up to the end of the first
+response (END_STREAM or RST_STREAM on an odd stream) or a GOAWAY: `S`, `SA` (ACK), `W`
+(connection) / `WS` (stream), `H`, `C`, `D`, `P`, `R`, `G`, `PI`, `PA`, `Y`, `X<type>`, with
+`/e` for END_STREAM. The position of ACKs and PINGs and the number of DATA frames depend on
+the request and its timing: compare reference and decoy with the same client doing the same
+thing. A stream that ends before the response does gives `Truncated`, so nothing partial is
+indexed. `header_order` and `representations` are those of the final response: interim 1xx
+responses before it are skipped (their frames stay in `FRAMES`), and later blocks are
+decoded against the table the earlier ones, PUSH_PROMISE included, built.
+
 **TCP (p0f v3 layout).** `ver:ittl:olen:mss:wsize,scale:olayout:quirks:pclass`.
 
 * `ittl` is the first of 32/64/128/255 not below the observed TTL.
@@ -204,19 +225,20 @@ decoys.** It never takes a target from attacker input.
 | HASSH | **Published vector** | Cyberduck `8a8ae540…` (hassh README), from payload, packet and stream |
 | hasshServer | Hand-derived | The README publishes hashes only. Same code path as HASSH apart from the direction |
 | JARM | **Reference-checked** | Probes are byte-for-byte equal to `jarm.py`'s functions, run with fixed randomness (SHA-256 of every probe, plus one full probe in hex). The offline hash equals the reference's `jarm_hash` on recorded answers. The scanner is tested against a local rustls server, a closed port and a silent server |
-| Favicon mmh3 | **Reference-checked** | Values from the Python `mmh3` package and `base64.encodebytes` (multi-line, exact 57-byte, and empty inputs) |
+| Favicon mmh3 | **Published vectors, reference-checked** | SMHasher's verification value for MurmurHash3 x86_32 (`0xB0F57EE3`) and published test vectors; favicon values from the Python `mmh3` package and `base64.encodebytes` (multi-line, exact 57-byte, and empty inputs) |
 | X.509 shape | Spec only | Checked on rcgen certificates and hand-assembled DER. The canonical form is our own design: there is no external reference |
 | HTTP header order | Spec only | Our own definition. Hand-derived tests |
-| HTTP/2 Akamai | Spec only | Notation from the Akamai paper and public services. Hand-derived; no captured vector. The frame reader follows RFC 9113 and the HPACK decoder RFC 7541. Neither has been run against a captured browser preface |
-| TCP p0f layout | Spec only | Quirks from the p0f v3 README. The window multiple and the MTU follow p0f v3's `fp_tcp.c` / `fp_mtu.c` (read from the p0f source). Not compared with p0f output |
+| HTTP/2 Akamai | Reader checked against real clients; notation spec only | The `h2` 0.4.21 client with chosen settings is read back value for value; a curl 8.5.0 / nghttp2 preface gives the header fields in the order curl reports them (`3:100;4:10485760;2:0\|1048510465\|0\|m,s,a,p`). No browser preface was captured |
+| HTTP/2 server | Reader checked against a real server | The `h2` 0.4.21 server with chosen settings is read back value for value; two runs give one fingerprint. The notation is our own |
+| TCP p0f layout | **Checked against p0f 3.09b** (IPv4) | 23 packets with p0f's own `raw_sig`: a SYN of Linux 7.2 and 22 SYN-ACKs reaching each quirk and window form (`tests/tcp_p0f_vectors.rs`, captured in the `rsh-netstack` lab). IPv6 and the MTU table were not compared |
 | JA4S (`ja4plus`) | **Published value** | JA4+ README: `t130200_1301_a56c5b993250` (Sliver/SoftEther). Part c was confirmed by pre-image (`002b,0033`) |
 | JA4X (`ja4plus`) | **Published values** | JA4+ README: Cobalt Strike, Pikabot, SoftEther, Qakbot. The OID lists were recovered by SHA-256 pre-image search, and the certificates were assembled from them |
 | JA4H (`ja4plus`) | **Published a+b sections** | IcedID, Cobalt Strike and LummaC2 examples (header lists recovered by pre-image). The cookie sections c and d are hand-derived |
 | JA4T/JA4TS (`ja4plus`) | Hand-derived | Format from FoxIO's Wireshark `ja4t()`. No published vector reproduced |
-| JA4SSH (`ja4plus`) | Implemented from source | FoxIO Wireshark plugin: 200-packet windows, mode ties to the smallest length, pure-ACK counting, FIN+ACK emission. No vector reproduced. The server port is a parameter, not hard-coded to 22 |
-| JA4L/JA4LS (`ja4plus`) | Implemented from source | FoxIO Wireshark plugin: TCP points A–F and the HTTP short form, QUIC on port 443, µs halves truncated, deltas rounded to 0.1. "HTTP" is a server payload starting with `HTTP/`, where the plugin asks Wireshark's HTTP dissector |
-| JA4D (`ja4plus`) | Implemented from source | FoxIO Wireshark plugin (type table, exclusions 0/50/53/81). The published examples show no `255`, so End is excluded too. DHCPv6 is not implemented |
-| JA4N (`ja4plus`) | Implemented from source | No FoxIO document exists. Follows Arkime's `ja4plus.c` (format, codes, refid and poll rules); its comment example `c4-0-1-10-25-22_1111_addr_1024` is the documented form. No vector reproduced |
+| JA4SSH (`ja4plus`) | Implemented from source, tested on built traces | FoxIO Wireshark plugin: 200-packet windows, mode ties to the smallest length, pure-ACK counting, FIN+ACK emission. No captured vector reproduced. The server port is a parameter, not hard-coded to 22 |
+| JA4L/JA4LS (`ja4plus`) | Implemented from source, tested on built traces | FoxIO Wireshark plugin: TCP points A–F and the HTTP short form, QUIC on port 443, µs halves truncated, deltas rounded to 0.1. "HTTP" is a server payload starting with `HTTP/`, where the plugin asks Wireshark's HTTP dissector |
+| JA4D (`ja4plus`) | Implemented from source; **published value** reproduced | FoxIO Wireshark plugin (type table, exclusions 0/50/53/81). The published examples show no `255`, so End is excluded too. The JA4+ README's Windows 11 value `disco0000in_61-12-60-55_1-3-6-15-…-252` comes out of a discover built with those options (the captured packet was not available). DHCPv6 is not implemented |
+| JA4N (`ja4plus`) | Implemented from source, documented form reproduced | No FoxIO document exists. Follows Arkime's `ja4plus.c` (format, codes, refid and poll rules); its comment example `c4-0-1-10-25-22_1111_addr_1024` comes out of a message built to match |
 
 "Pre-image search" means a published hash was matched by hashing candidate inputs. That fixes
 the exact pre-image format, but the full captured packet was never available.
@@ -261,7 +283,8 @@ the exact pre-image format, but the full captured packet was never available.
 `TlsLimits` (handshake 256 KiB, 256 records, 512 extensions), `SshLimits` (packet,
 identification line and preamble lines), `HttpLimits` (64 KiB head, 256 headers),
 `Http2Limits` (128 frames, header block 64 KiB, HPACK strings 16 KiB, 256 fields, dynamic
-table 4096) and `JarmScanOptions` (bytes kept, timeouts) are all configurable. Packet traces
+table 4096; a server stream that reaches the frame limit before its response ends is
+`LimitExceeded`) and `JarmScanOptions` (bytes kept, timeouts) are all configurable. Packet traces
 read at most 100 000 packets; extension value lists keep at most 256 entries. There is no `unwrap`, no
 unchecked indexing, and no unchecked arithmetic on input values. The property tests
 (`tests/proptest_parsers.rs`) feed arbitrary bytes, every truncation of valid material of
@@ -272,7 +295,7 @@ included.
 
 ```
 cd crates/rsh-fingerprint
-cargo test                        # default features
+cargo test                        # default features (the curl test skips without HTTP/2)
 cargo test --features ja4plus     # JA4+ vectors too
 cargo clippy --all-targets -- -D warnings   (and with --features ja4plus)
 cargo fmt --check
@@ -283,14 +306,15 @@ The JARM scanner tests start a rustls server on `127.0.0.1:0` (dev-dependencies 
 
 ## Known gaps
 
-* JA4+ as a whole stays off until its licence is cleared. JA4D6 (DHCPv6) is not implemented:
+* JA4+ as a whole is off: no other crate turns the feature on yet. JA4D6 (DHCPv6) is not implemented:
   the plugin's DHCPv6 fields (`dhcpv6.iata`, `dhcpv6.client_domain`) could not be mapped to
-  wire options with confidence. JA4SSH, JA4L/JA4LS, JA4D and JA4N have no published vector
-  reproduced here, and no tests were written for them or for the HTTP/2 reader in this round.
-* hasshServer, JA4T/JA4TS, HTTP/2 and TCP have no externally published vector reproduced
-  here. HTTP/2, TCP and header order were not compared with a live capture or with p0f.
-* The HTTP/2 reader stops at the first header block. It does not follow later streams or
-  the server's SETTINGS (HPACK table size changes the server announced are a limit to set).
+  wire options with confidence. JA4SSH and JA4L/JA4LS were not compared with a capture that
+  FoxIO's tools fingerprinted.
+* hasshServer and JA4T/JA4TS have no externally published vector reproduced here. Header
+  order was not compared with a live capture; TCP over IPv6 was not compared with p0f.
+* The HTTP/2 client reader stops at the first header block and the server reader at the end
+  of the first response. Neither follows the other direction's SETTINGS (a header table
+  larger than the default is a limit to set in `HpackLimits`).
 * No MTU-to-link table is shipped. It must be compiled from a reference database such as
   p0f's `[mtu]` section.
 * The X.509 shape compares single certificates. Statistical traits of a generator, such as

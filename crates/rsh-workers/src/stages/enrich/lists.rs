@@ -41,7 +41,9 @@ pub struct ListFetchConfig {
     pub ca_file: Option<PathBuf>,
     /// Allow `http://` locations (development only).
     pub allow_http: bool,
-    /// `User-Agent` sent.
+    /// `User-Agent` sent to list providers; empty: none is sent. The default names neither
+    /// this product nor what it is used for: a list provider learns only that something
+    /// fetches its list.
     pub user_agent: String,
     /// Also run rsh-enrich's provider retry task (requests skipped for rate limits or quota,
     /// retried later), when a provider is configured.
@@ -57,7 +59,7 @@ impl Default for ListFetchConfig {
             max_bytes: 64 * 1024 * 1024,
             ca_file: None,
             allow_http: false,
-            user_agent: "rsh-workers".to_owned(),
+            user_agent: "http-client".to_owned(),
             provider_retry: true,
         }
     }
@@ -111,8 +113,7 @@ fn check_location(location: &str, allow_http: bool) -> Result<url::Url, String> 
 /// A validator from a response header: visible ASCII, bounded.
 fn validator(h: Option<&reqwest::header::HeaderValue>) -> Option<String> {
     let s = h?.to_str().ok()?;
-    (s.len() <= MAX_VALIDATOR && s.bytes().all(|b| (0x20..0x7f).contains(&b)))
-        .then(|| s.to_owned())
+    (s.len() <= MAX_VALIDATOR && s.bytes().all(|b| (0x20..0x7f).contains(&b))).then(|| s.to_owned())
 }
 
 fn transport(e: &reqwest::Error) -> FetchError {
@@ -162,17 +163,18 @@ impl HttpsListFetcher {
             .map_err(|e| format!("TLS: {e}"))?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        let client = reqwest::Client::builder()
+        let mut client = reqwest::Client::builder()
             .tls_backend_preconfigured(tls)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .referer(false)
-            .user_agent(cfg.user_agent.clone())
             .connect_timeout(Duration::from_millis(cfg.connect_timeout_ms))
             .pool_max_idle_per_host(1)
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| format!("HTTP client: {e}"))?;
+            .pool_idle_timeout(Duration::from_secs(30));
+        if !cfg.user_agent.is_empty() {
+            client = client.user_agent(cfg.user_agent.clone());
+        }
+        let client = client.build().map_err(|e| format!("HTTP client: {e}"))?;
         Ok(Self {
             client,
             allowed,
@@ -216,7 +218,10 @@ impl HttpsListFetcher {
             return Ok(FetchResponse::NotModified);
         }
         if !status.is_success() {
-            return Err(FetchError::Failed(format!("HTTP status {}", status.as_u16())));
+            return Err(FetchError::Failed(format!(
+                "HTTP status {}",
+                status.as_u16()
+            )));
         }
         let max = req.max_bytes.min(self.max_bytes);
         if resp.content_length().is_some_and(|n| n > max) {
@@ -255,3 +260,6 @@ impl ListFetcher for HttpsListFetcher {
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

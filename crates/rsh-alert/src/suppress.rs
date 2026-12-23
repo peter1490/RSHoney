@@ -83,6 +83,8 @@ pub struct MuteSpec {
     #[serde(default)]
     pub created_by: Option<String>,
     /// Scope.
+    // Without this, YAML would only take `!rules [..]`, not `{ rules: [..] }`.
+    #[serde(with = "serde_yaml_ng::with::singleton_map")]
     pub scope: MuteScope,
     /// Optional extra condition on the triggering event.
     #[serde(default)]
@@ -95,6 +97,33 @@ pub struct MuteSpec {
     /// Most severe firing hidden (default: all).
     #[serde(default)]
     pub max_severity: Option<Severity>,
+    /// A silent mute hides nothing: the firing raises and updates its alert, which is marked
+    /// [`crate::Alert::silenced`] and notifies no destination.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub silent: bool,
+}
+
+/// Whether the mute `s` covers a firing of `rule_id` now.
+fn mute_covers(
+    s: &MuteSpec,
+    cond: Option<&Condition>,
+    rule_id: &str,
+    severity: Severity,
+    doc: &Value,
+    ctx: &EvalCtx,
+    now: Timestamp,
+) -> bool {
+    if now >= s.expires_at || s.starts_at.is_some_and(|st| now < st) {
+        return false;
+    }
+    if s.max_severity.is_some_and(|m| severity > m) {
+        return false;
+    }
+    let in_scope = match &s.scope {
+        MuteScope::Global => true,
+        MuteScope::Rules(r) => r.iter().any(|x| x == rule_id),
+    };
+    in_scope && cond.is_none_or(|c| c.eval(doc, ctx))
 }
 
 /// A maintenance window over decoys, sensors or sensor groups.
@@ -308,6 +337,31 @@ impl Suppressor {
         Ok(())
     }
 
+    /// Takes over the accounting of the suppressor this one replaces: every report stays,
+    /// inactive until its suppression is added again.
+    pub fn adopt_reports(&mut self, old: &Suppressor) {
+        self.reports = old.reports.clone();
+        for report in self.reports.values_mut() {
+            report.active = false;
+        }
+    }
+
+    /// Marks active the reports of the suppressions in force, and only those.
+    pub fn refresh_active(&mut self) {
+        let lists: Vec<(String, String)> = self
+            .lists
+            .iter()
+            .map(|(s, _)| (s.kind.as_str().to_owned(), s.id.clone()))
+            .collect();
+        for ((kind, id), report) in &mut self.reports {
+            report.active = match kind.as_str() {
+                "mute" => self.mutes.iter().any(|(s, _)| &s.id == id),
+                "maintenance" => self.maintenance.iter().any(|(s, _)| &s.id == id),
+                _ => lists.iter().any(|(k, i)| k == kind && i == id),
+            };
+        }
+    }
+
     pub fn add_list(&mut self, spec: SuppressionListSpec, loc: &str) -> Result<(), LoadIssue> {
         validate_id(&spec.id, &format!("{loc}.id"))?;
         validate_reason(&spec.reason, &format!("{loc}.reason"))?;
@@ -329,6 +383,7 @@ impl Suppressor {
         spec: MuteSpec,
         now: Timestamp,
         max: Millis,
+        tolerance: Millis,
         loc: &str,
     ) -> Result<(), LoadIssue> {
         validate_id(&spec.id, &format!("{loc}.id"))?;
@@ -346,7 +401,7 @@ impl Suppressor {
             ));
         }
         let start = spec.starts_at.unwrap_or(now).max(now);
-        if spec.expires_at.since(start) > max {
+        if spec.expires_at.since(start) > max.plus(tolerance) {
             return Err(LoadIssue::new(
                 format!("{loc}.expires_at"),
                 format!("a mute may last at most {max}"),
@@ -549,17 +604,7 @@ impl Suppressor {
             }
         }
         for (s, cond) in &self.mutes {
-            if now >= s.expires_at || s.starts_at.is_some_and(|st| now < st) {
-                continue;
-            }
-            if s.max_severity.is_some_and(|m| severity > m) {
-                continue;
-            }
-            let in_scope = match &s.scope {
-                MuteScope::Global => true,
-                MuteScope::Rules(r) => r.iter().any(|x| x == rule_id),
-            };
-            if in_scope && cond.as_ref().is_none_or(|c| c.eval(doc, ctx)) {
+            if !s.silent && mute_covers(s, cond.as_ref(), rule_id, severity, doc, ctx, now) {
                 out.push(SuppressionRef {
                     kind: "mute".into(),
                     id: s.id.clone(),
@@ -569,13 +614,34 @@ impl Suppressor {
         out
     }
 
-    /// Records a hidden firing under every suppression that matched.
-    pub fn record(&mut self, firing: &SuppressedFiring, max_samples: usize, max_reports: usize) {
+    /// Whether a silent mute covers the firing: it is raised and notifies nobody.
+    pub fn silences(
+        &self,
+        rule_id: &str,
+        severity: Severity,
+        doc: &Value,
+        ctx: &EvalCtx,
+        now: Timestamp,
+    ) -> bool {
+        self.mutes.iter().any(|(s, cond)| {
+            s.silent && mute_covers(s, cond.as_ref(), rule_id, severity, doc, ctx, now)
+        })
+    }
+
+    /// Records a hidden firing under every suppression that matched. Returns how many
+    /// retired reports were forgotten to make room.
+    pub fn record(
+        &mut self,
+        firing: &SuppressedFiring,
+        max_samples: usize,
+        max_reports: usize,
+    ) -> u64 {
+        let mut forgotten = 0u64;
         for r in &firing.by {
             if !self.reports.contains_key(&(r.kind.clone(), r.id.clone()))
                 && self.reports.len() >= max_reports
             {
-                self.evict_inactive_report();
+                forgotten = forgotten.saturating_add(self.trim(max_reports.saturating_sub(1)));
             }
             let rep = self.report_entry(&r.kind, &r.id, "", None);
             rep.count = rep.count.saturating_add(1);
@@ -590,18 +656,30 @@ impl Suppressor {
                 rep.samples.push_back(firing.clone());
             }
         }
+        forgotten
     }
 
-    fn evict_inactive_report(&mut self) {
-        let victim = self
+    /// Forgets retired reports, those unused longest first, until at most `max` are left or
+    /// only those of suppressions in force. Returns how many were forgotten.
+    pub fn trim(&mut self, max: usize) -> u64 {
+        let excess = self.reports.len().saturating_sub(max);
+        if excess == 0 {
+            return 0;
+        }
+        let mut retired: Vec<(Timestamp, (String, String))> = self
             .reports
             .iter()
             .filter(|(_, r)| !r.active)
-            .min_by_key(|(_, r)| r.last.unwrap_or_default())
-            .map(|(k, _)| k.clone());
-        if let Some(k) = victim {
-            self.reports.remove(&k);
+            .map(|(k, r)| (r.last.unwrap_or_default(), k.clone()))
+            .collect();
+        retired.sort();
+        let mut forgotten = 0u64;
+        for (_, key) in retired.into_iter().take(excess) {
+            if self.reports.remove(&key).is_some() {
+                forgotten = forgotten.saturating_add(1);
+            }
         }
+        forgotten
     }
 
     fn report_entry(

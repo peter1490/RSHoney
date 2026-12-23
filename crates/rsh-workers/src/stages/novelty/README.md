@@ -168,7 +168,8 @@ a miss scoring above an answered request, candidate findings and keys, attributi
 the score in one pipeline, the shared baseline lowering rarity, identical rescoring after
 restarts and kills (with restarts from lane state), caps and their counters, pass-through,
 `--check` errors, no clear secret in outputs, and no panic on arbitrary targets, headers,
-versions, line commands and bus bytes.
+versions, line commands and bus bytes. The verdict feed is covered there too (applied,
+malformed, skipped and not-held verdicts, restarts), against rsh-store's in-memory store.
 
 Assumed: every marker, weight, threshold and severity band; the route mapping above; that the
 rebuilt request head is close enough to the bytes received (header folding, duplicate
@@ -177,8 +178,8 @@ whitespace and body are lost).
 Gaps:
 - Request bodies are not scored (they are not in the event).
 - Rarity is per lane plus the baseline.
-- No tests cover the verdict feed yet: only `cargo check --all-targets` was run.
-- The verdict listing has no cursor (the whole namespace at each poll, per lane).
+- Each lane walks the verdict namespace on its own, one page of keys per poll, so with many
+  documents a verdict is applied several polls after it is written.
 - A verdict goes to every lane holding a candidate of that id.
 - A late-delivered verdict is applied after newer ones.
 - Verdicts are never reverted (the API has no revert) or written back.

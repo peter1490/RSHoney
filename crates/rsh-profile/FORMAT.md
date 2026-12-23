@@ -82,8 +82,23 @@ fidelity_gate:
   consistency_contradictions: 0
   fingerprints_equal: false
   timing_test: false
-  measured:                      # optional: result of the last differential run
-    { tool_parity: 0.97, byte_parity: 0.93, detector_hits: 0, run: diff-1 }
+  held_out_parity: 1.0           # optional: share of the held-out probes that must match; 0 = not required
+  measured:                      # optional: what the lab measured over this content (below)
+    at: "2026-01-20T00:00:00Z"   # RFC 3339
+    by: rsh-lab 0.1.0            # the tool and version that measured
+    content_sha256: "…64 hex…"   # the content that was measured
+    references:                  # what it was compared against
+      - { id: lab/illustrative-gateway-4.2.1, variant: a, version: "4.2.1", image: "name@sha256:…", captured: "2026-01-15T00:00:00Z" }
+    tls_personas:                # the TLS personas the replica served, when TLS was measured
+      - { name: illustrative/4.2.1, sha256: "…64 hex, of the persona file…" }
+    corpus:
+      - { set: corpus-illustrative, version: 1, sha256: "…", probes: 100, replayed: 100, passed: 93, repetitions: 5 }
+    held_out:                    # sets the compiler never saw (the `generalisation` check)
+      - { set: corpus-held-out, version: 1, sha256: "…", probes: 40, replayed: 40, passed: 31, repetitions: 5 }
+    checks:                      # one entry per check; a missing one is not measured
+      bytes: { state: passed, value: 0.93, detail: "93/100 probes byte-identical" }
+      timing: { state: not_measured, detail: "response times were not measured" }
+    not_measured: [ "1 probe(s) over tls not replayed" ]   # everything left out, in words
 encoders: { <name>: EncoderSpec }            # §6.4
 variables: { <name>: VariableSpec }          # §5
 texts: { <id>: Template }                    # §9
@@ -92,14 +107,52 @@ layers: [ LayerSpec ]                        # §7.1
 credentials: [ CredentialSpec ]              # §7.5
 honeytokens: [ { id, kind, description? } ]  # §8.3
 miss: { fallback: <route-id> }               # §7.4
+head_as_get: false                           # true: a HEAD no route answers is answered by the
+                                             # route a GET selects, and no HEAD answer has a body
 limits: { max_inspect_body, max_render_bytes, max_reflect_bytes, max_fields, max_headers, max_eval_depth,
           max_state_retries, max_auth_exchanges, max_auth_token_bytes,
           max_handler_effects, max_handler_state_keys, max_handler_state_bytes }
 ```
 
-**Gate.** `GateStatus` is `NotMeasured` without `measured`, `Passed` when every measured value
-meets its threshold (parities ≥, counts ≤, required booleans true), else `Failed(reasons)`.
-`LoadOptions::require_gate_pass` refuses bundles that have not passed.
+**Gate.** The checks are `tools`, `bytes`, `fingerprints`, `detectors`, `consistency`,
+`timing` (docs/03 §10) and `generalisation`: byte parity over **held-out** probes, which the
+compiler never saw, so that it measures what the profile does with requests it was not made
+from and not what it remembers. Each record is `passed`, `failed`, `not_measured` or
+`incomplete`, with a `value` (parity 0..1 for `bytes`, `tools` and `generalisation`, a count for
+`detectors` and `consistency`).
+
+A check passes only when **every probe of its sets was replayed**. `bytes`, `fingerprints`,
+`consistency` and `timing` are judged over `corpus`, `generalisation` over `held_out`: a recorded
+pass over a part of a set (`replayed` < `probes`) is `incomplete`, which is not a pass.
+
+What was measured over TLS holds for the personas of `tls_personas` only: `name` is the one of
+`surfaces[].tls_persona`, `sha256` the digest of the persona file served. A host that configures
+TLS personas compares both (`GateReport::tls_personas`); the load itself does not, as it never
+sees a persona.
+
+A check that did not run is **not measured**, never passed. So is every check when:
+
+- there is no `measured` block;
+- `content_sha256` is not the digest of this content: SHA-256 over `path NUL sha256 LF` for every
+  file except `manifest.yaml` and `signature.yaml`, sorted by path, with `profile.yaml` in its
+  canonical form without `measured`. Editing a route, a blob or a threshold voids the
+  measurement; editing a comment in `profile.yaml` does not.
+
+A recorded `passed` is believed only when its numbers support it: `bytes` and
+`generalisation` need `replayed > 0`, `passed ≤ replayed ≤ probes`, a `value` in 0..1 that is no
+more than `passed / replayed`, and not below the threshold.
+
+`Bundle::gate_status` judges the checks the bundle's own thresholds ask for: `detectors` and
+`consistency` always, `bytes`, `tools` and `generalisation` when their threshold is above 0
+(`held_out_parity` for the last), `fingerprints` and `timing` when the flag is set. `LoadOptions::require_gate_pass` refuses anything but `Passed`.
+`Bundle::gate_verdict(&GatePolicy)` judges what the caller asks for, whatever the bundle
+declares; `GatePolicy::default()` is every check with parity 100 % and no hit.
+`Failed` means a required check failed, else `Incomplete` that one covered only part of its
+probes, else `NotMeasured` that one did not run.
+
+`record_gate(dir, measurement)` writes a measurement into a bundle directory: it refuses one whose
+`content_sha256` is not that of the directory's content (it changed since it was loaded), rewrites `profile.yaml` in canonical form (comments are lost), removes
+`signature.yaml` and rewrites `manifest.yaml`. Sign after measuring.
 
 **Limits** (defaults): body bytes inspected by matchers 64 KiB; rendered output 16 MiB;
 reflected request value 8 KiB (before encoding); parsed fields (query, form, cookies) 256;
@@ -116,6 +169,7 @@ routes:
     layer: webserver               # required when the profile declares more than one layer
     match: { exact: { method: GET, target: /login.html } }   # §7.2
     when: Condition                # optional, §4.2
+    forms: [ FormSpec ]            # optional: the only request forms answered (§4.4)
     priority: 0                    # higher first within a tier
     latency: static                # latency class, default `latency.default`
     vars: { <name>: VariableSpec } # route-local variables (may use `param.*`)
@@ -166,7 +220,7 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `header_order` | `{ names: [ByteLit], mode?: exact\|prefix\|subsequence, case_sensitive?: bool }` | header names in arrival order are exactly / start with / contain in order the listed names |
 | `header_count` | Range | number of header lines |
 | `body` | `{ length?: Range, content?: BytesMatch }` | `length` uses the length the engine declared or observed; `content` the inspected prefix (≤ `max_inspect_body`) |
-| `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter |
+| `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch, fact?: [path] }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter; `fact`: the value is, byte for byte, one of these persona facts (each a scalar or a list of scalars), which tells an account the decoy has from one it has not. A decoy without such a fact is refused at instantiation |
 | `tls` | `bool` | the connection is TLS |
 | `sni` | BytesMatch | server name from the TLS handshake |
 | `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …) |
@@ -209,10 +263,12 @@ response:
   appear only if the template writes them. `${body.length}` (status, headers, trailers only) is
   the byte length of the rendered body.
 - `framing`: `content_length` and `close_delimited` send the body as is; `none` sends no body;
-  `chunked: { sizes: [n…], rest: n, upper: bool, width: n, trailers: [header…] }` sends the body
-  in chunks of the listed sizes, then chunks of `rest` (0: the remainder in one chunk), sizes in
-  hex (upper-case if `upper`, zero-padded to `width` ≤ 32), a `0` chunk, the trailers and CRLF.
-  Chunk lines always use CRLF.
+  `chunked: { sizes: [n…], rest: n, tail: [n…], upper: bool, width: n, trailers: [header…] }`
+  sends the body in chunks of the listed sizes, then chunks of `rest` (0: the remainder in one
+  chunk), sizes in hex (upper-case if `upper`, zero-padded to `width` ≤ 32), a `0` chunk, the
+  trailers and CRLF. `tail` lists the sizes of the last chunks, counted from the end of the body:
+  `sizes` and `rest` split what comes before them, so the chunk before the tail grows with what
+  is echoed into it. Chunk lines always use CRLF.
 - `raw: BodySpec` sends the given bytes verbatim (whole wire answer, no head processing).
 - `handler: { name: <id>, config: any }` delegates to `handlers/<name>.wasm` through the
   caller's `HandlerHost` (§10).
@@ -233,6 +289,32 @@ xfl, os, name? } }` writes one RFC 1952 member whose header fields are exactly t
 or raw DEFLATE data. `level` is 0–10. Every field is required: the bytes of a real server's
 compressed answer depend on them. `${body.length}` is the encoded length; the template writes
 `Content-Encoding` itself. Static bodies are encoded once at load.
+
+### 4.4 Request forms
+
+What a server does with a request depends on more than its method and target: whether it keeps
+the connection, and with which status, follows from the version, `Connection`, `Host`, `Expect`
+and the body's framing and size. A route compiled from captures lists the forms it was captured
+with; a request of another form is not answered by it, because what the server does with it was
+never seen. It is a miss, answered by the profile's miss rule (§7.4) and recorded as one.
+
+```yaml
+forms:
+  - { version: HTTP/1.1, host: name }                       # no Connection, no body
+  - { version: HTTP/1.1, connection: close, host: name }
+  - { version: HTTP/1.1, host: name, expect: 100-continue, body: { length: { min: 1, max: 1024 } } }
+```
+
+| field | meaning |
+|---|---|
+| `version` | the version token, byte for byte |
+| `connection` | what the `Connection` headers ask of the connection: `close` when a token says so, else `keep-alive` when one does, else absent (no header, or only other options such as `te`) |
+| `host` | `absent` (default), `empty`, `name`, `address` (an IP address), `other`, `repeated` |
+| `expect` | the tokens of every `Expect` header, lower case, sorted, joined by `,`. Absent: the request has none |
+| `body` | `none` (default), `{ length: { min, max? } }` (a declared `Content-Length` in that range), `chunked`, `other` (an unreadable or contradictory length, other transfer codings) |
+
+A `Connection` or `Expect` value longer than 256 bytes is of no listed form. At most 1024 forms
+per route. A route without `forms` answers any form.
 
 ## 5. Variables
 
@@ -380,6 +462,9 @@ touch raw answers or bodies. A wrap on the innermost layer has no effect (warned
 3. **Class**: in order; the first validated rule whose `when` holds answers. The first
    unvalidated rule whose `when` holds is remembered as the degraded answer.
 
+A route with `forms` (§4.4) is passed over by a request of another form, like one whose `when`
+does not hold.
+
 "In order" is: enabled vuln-pack routes first, then higher `priority`, then declaration order
 (files in path order, routes in file order). Exact and parametric routes whose key matched but
 whose `when` failed are reported as near misses.
@@ -394,11 +479,13 @@ attempts, handler, evidence, the timing split (§7.6) and the tags a handler set
 ### 7.4 Misses
 
 When nothing answers exactly or by a validated class rule, the outcome is a `Miss` with a
-reason (`no_layer`, `no_route`, `unvalidated_class`, `handler_unavailable`, `handler_failed`,
-`render_failed`, `state_unavailable`), the layer, near misses, credential attempts, and the
+reason (`no_layer`, `no_route`, `unvalidated_class`, `uncaptured_form`, `handler_unavailable`,
+`handler_failed`, `render_failed`, `state_unavailable`), the layer, near misses, credential attempts, and the
 nearest degraded answer: the remembered unvalidated class rule, else the `fallback` of the
 first layer that answered, else the `fallback` of the layer where the search stopped, else
-`miss.fallback`. When the selected route fails (handler, render, state), the degraded answer is
+`miss.fallback`. `uncaptured_form` names a route that would have answered had the request been
+of one of its forms. The degraded answer to a `HEAD` is its head alone, whatever it was made
+from. When the selected route fails (handler, render, state), the degraded answer is
 its layer's `fallback`, else `miss.fallback`. Fallbacks must be profile routes. A degraded
 answer applies its flow events like any answer.
 

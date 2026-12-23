@@ -16,7 +16,40 @@ spec:
       - name: events
         layout:
           shardsCount: 1
-          replicasCount: 2
+          # One server. The store creates plain MergeTree tables, which replicas do not
+          # copy: two would each hold half of the events, and the retention pass would
+          # delete from one only. Keep backups for safety, until the store supports
+          # replicated tables (Keeper below is ready for them).
+          replicasCount: 1
+    # The accounts of rsh-api and rsh-workers, with the grants of crates/rsh-api/README.md
+    # ("Grants of the ClickHouse user") on the database `rsh` and no other. The database
+    # must exist before the first `rsh-api --migrate` (CREATE DATABASE IF NOT EXISTS rsh,
+    # once, by an administrator): the accounts cannot create it.
+    users:
+      rsh_api/password:
+        valueFrom:
+          secretKeyRef:
+            name: rsh-clickhouse-users
+            key: api-password
+      rsh_api/networks/ip: "::/0"
+      rsh_api/grants/query:
+        - "GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON rsh.*"
+        - "GRANT SELECT ON system.mutations"
+        - "GRANT SELECT ON system.merges"
+        - "GRANT SELECT ON system.processes"
+        - "GRANT SELECT ON system.server_settings"
+        - "GRANT SELECT ON system.merge_tree_settings"
+        - "GRANT SELECT ON system.metrics"
+      rsh_workers/password:
+        valueFrom:
+          secretKeyRef:
+            name: rsh-clickhouse-users
+            key: workers-password
+      rsh_workers/networks/ip: "::/0"
+      rsh_workers/grants/query:
+        - "GRANT SELECT, INSERT, ALTER, CREATE TABLE, CREATE VIEW ON rsh.*"
+        - "GRANT SELECT ON system.mutations"
+        - "GRANT SELECT ON system.merges"
     settings:
       https_port: 8443
       tcp_port_secure: 9440
@@ -74,6 +107,7 @@ spec:
             - name: tls
               secret:
                 secretName: rsh-events-tls
+                defaultMode: 0440
             - name: tmp
               emptyDir:
                 sizeLimit: 1Gi

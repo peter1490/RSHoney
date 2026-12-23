@@ -1,7 +1,8 @@
 //! File, directory and volume information classes (MS-FSCC section 2.4 and 2.5).
 
-use crate::fs::FileMeta;
-use crate::persona::VolumePersona;
+use crate::fs::{FileMeta, StreamInfo};
+use crate::persona::{AlternateNamePersona, VolumePersona};
+use crate::shortname::alternate_name;
 use crate::wire::{Put, filetime_from_unix, utf16le};
 
 /// File information classes served.
@@ -14,6 +15,7 @@ pub(crate) mod file_class {
     pub(crate) const INTERNAL: u8 = 6;
     pub(crate) const EA: u8 = 7;
     pub(crate) const ACCESS: u8 = 8;
+    pub(crate) const NAME: u8 = 9;
     pub(crate) const RENAME: u8 = 10;
     pub(crate) const NAMES: u8 = 12;
     pub(crate) const DISPOSITION: u8 = 13;
@@ -38,6 +40,7 @@ pub(crate) mod file_class {
 /// File-system information classes served.
 pub(crate) mod fs_class {
     pub(crate) const VOLUME: u8 = 1;
+    pub(crate) const LABEL: u8 = 2;
     pub(crate) const SIZE: u8 = 3;
     pub(crate) const DEVICE: u8 = 4;
     pub(crate) const ATTRIBUTE: u8 = 5;
@@ -116,7 +119,13 @@ pub(crate) struct FileInfoCtx<'a> {
     pub(crate) mode: u32,
     pub(crate) alignment: u32,
     pub(crate) stream_name: &'a str,
+    /// Named alternate data streams, for `FILE_STREAM_INFORMATION`.
+    pub(crate) streams: &'a [StreamInfo],
     pub(crate) delete_pending: bool,
+    /// Persona `files.alternate_name`.
+    pub(crate) alternate_name: Option<&'a AlternateNamePersona>,
+    /// The handle is the root directory of the share.
+    pub(crate) is_root: bool,
 }
 
 fn basic(b: &mut Vec<u8>, m: &FileMeta) {
@@ -138,8 +147,12 @@ fn standard(b: &mut Vec<u8>, c: &FileInfoCtx<'_>) {
     b.put_u16(0);
 }
 
-/// Encoded file information of class `class`, with the minimum length of its fixed part,
-/// or `None` when the class is not served.
+/// Encoded file information of class `class`, with the shortest output buffer the class accepts
+/// (a shorter one is `STATUS_INFO_LENGTH_MISMATCH`), or `None` when the class is not served.
+///
+/// The minimum is the size of the C structure, so it counts the first name character and the
+/// padding to its 8-byte alignment (MS-FSA 2.1.5.12; Samba's `smb2.getinfo` buffer checks,
+/// which it also runs against Windows).
 pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usize)> {
     let m = c.meta;
     let mut b = Vec::with_capacity(128);
@@ -163,6 +176,24 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
         file_class::ACCESS => {
             b.put_u32(c.granted_access);
             4
+        }
+        file_class::NAME => {
+            let n = utf16le(c.full_name);
+            b.put_u32(u32::try_from(n.len()).unwrap_or(0));
+            b.put_slice(&n);
+            8
+        }
+        file_class::DISPOSITION => {
+            b.put_u8(u8::from(c.delete_pending));
+            1
+        }
+        file_class::ALLOCATION => {
+            b.put_u64(m.allocation_size);
+            8
+        }
+        file_class::END_OF_FILE => {
+            b.put_u64(m.size);
+            8
         }
         file_class::POSITION => {
             b.put_u64(0);
@@ -188,28 +219,43 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
             let n = utf16le(c.full_name);
             b.put_u32(u32::try_from(n.len()).unwrap_or(0));
             b.put_slice(&n);
-            100
+            104
         }
         file_class::ALTERNATE_NAME => {
-            let n = m
-                .short_name
-                .as_deref()
-                .map(utf16le)
-                .unwrap_or_else(|| utf16le(&m.name));
+            let n = match (m.short_name.as_deref(), c.alternate_name) {
+                (Some(s), _) => utf16le(s),
+                (None, Some(a)) => utf16le(&alternate_name(a, &m.name, c.is_root)),
+                (None, None) => utf16le(&m.name),
+            };
             b.put_u32(u32::try_from(n.len()).unwrap_or(0));
             b.put_slice(&n);
-            4
+            8
         }
         file_class::STREAM => {
-            if !m.is_directory {
-                let n = utf16le(c.stream_name);
+            // The unnamed stream (files only), then the named ones: entries 8 bytes aligned.
+            let unnamed =
+                (!m.is_directory).then(|| (utf16le(c.stream_name), m.size, m.allocation_size));
+            let named = c.streams.iter().map(|s| {
+                let name = utf16le(&format!(":{}:$DATA", s.name));
+                (name, s.size, s.allocation_size)
+            });
+            let mut entries = unnamed.into_iter().chain(named).peekable();
+            while let Some((name, size, allocation)) = entries.next() {
+                let start = b.len();
                 b.put_u32(0);
-                b.put_u32(u32::try_from(n.len()).unwrap_or(0));
-                b.put_u64(m.size);
-                b.put_u64(m.allocation_size);
-                b.put_slice(&n);
+                b.put_u32(u32::try_from(name.len()).unwrap_or(0));
+                b.put_u64(size);
+                b.put_u64(allocation);
+                b.put_slice(&name);
+                if entries.peek().is_some() {
+                    b.resize(b.len().next_multiple_of(8), 0);
+                    let next = u32::try_from(b.len().saturating_sub(start)).unwrap_or(0);
+                    if let Some(field) = b.get_mut(start..start.saturating_add(4)) {
+                        field.copy_from_slice(&next.to_le_bytes());
+                    }
+                }
             }
-            0
+            32
         }
         file_class::COMPRESSION => {
             b.put_u64(m.size);
@@ -241,20 +287,50 @@ pub(crate) fn file_info(class: u8, c: &FileInfoCtx<'_>) -> Option<(Vec<u8>, usiz
     Some((b, fixed))
 }
 
-/// Encoded file-system information of class `class`, with its fixed length,
-/// or `None` when the class is not served.
-pub(crate) fn fs_info(class: u8, v: &VolumePersona) -> Option<(Vec<u8>, usize)> {
+/// Length of the whole entries of a `FILE_STREAM_INFORMATION` list that fit in `max` bytes.
+/// The last entry kept still names the one after it, as the list was built.
+pub(crate) fn whole_streams(list: &[u8], max: usize) -> usize {
+    let mut kept = 0usize;
+    let mut at = 0usize;
+    loop {
+        let (Some(next), Some(name)) = (
+            crate::wire::le_u32(list, at),
+            crate::wire::le_u32(list, at.saturating_add(4)),
+        ) else {
+            return kept;
+        };
+        let end = at.saturating_add(24).saturating_add(name as usize);
+        if end > max {
+            return kept;
+        }
+        kept = end;
+        if next == 0 {
+            return kept;
+        }
+        at = at.saturating_add(next as usize);
+    }
+}
+
+/// Encoded file-system information of class `class`, with the shortest output buffer the class
+/// accepts (see [`file_info`]), or `None` when the class is not served.
+pub(crate) fn fs_info(class: u8, v: &VolumePersona, share: &str) -> Option<(Vec<u8>, usize)> {
     let mut b = Vec::with_capacity(64);
     let fixed = match class {
+        fs_class::LABEL => {
+            let label = v.label_for(share);
+            b.put_u32(u32::try_from(label.len()).unwrap_or(0));
+            b.put_slice(label.as_bytes());
+            0
+        }
         fs_class::VOLUME => {
-            let label = utf16le(&v.label);
+            let label = utf16le(&v.label_for(share));
             b.put_u64(filetime_from_unix(v.creation_time_unix_secs));
             b.put_u32(v.serial_number);
             b.put_u32(u32::try_from(label.len()).unwrap_or(0));
             b.put_u8(u8::from(v.supports_objects));
             b.put_u8(0);
             b.put_slice(&label);
-            18
+            24
         }
         fs_class::SIZE => {
             b.put_u64(v.total_allocation_units);
@@ -274,7 +350,7 @@ pub(crate) fn fs_info(class: u8, v: &VolumePersona) -> Option<(Vec<u8>, usize)> 
             b.put_u32(v.max_component_name_length);
             b.put_u32(u32::try_from(name.len()).unwrap_or(0));
             b.put_slice(&name);
-            12
+            16
         }
         fs_class::FULL_SIZE => {
             b.put_u64(v.total_allocation_units);
@@ -429,10 +505,15 @@ mod tests {
             mode: 0,
             alignment: 0,
             stream_name: "::$DATA",
+            streams: &[],
             delete_pending: false,
+            alternate_name: None,
+            is_root: false,
         };
         let (b, fixed) = file_info(file_class::ALL, &c).unwrap_or_default();
-        assert_eq!(fixed, 100);
+        // The smallest buffer accepted is sizeof(FILE_ALL_INFORMATION); the data itself has
+        // 100 bytes before the name.
+        assert_eq!(fixed, 104);
         assert_eq!(b.len(), 100 + 12);
         assert_eq!(&b[64..72], &0x99u64.to_le_bytes());
         assert_eq!(&b[96..100], &12u32.to_le_bytes());

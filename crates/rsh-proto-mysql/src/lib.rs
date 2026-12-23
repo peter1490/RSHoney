@@ -31,6 +31,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+mod budget;
 pub mod classify;
 pub mod codec;
 mod events;
@@ -39,6 +40,7 @@ mod io;
 pub mod matcher;
 mod persona;
 pub mod responder;
+pub mod secrets;
 mod session;
 pub mod sqltok;
 pub mod template;
@@ -50,6 +52,7 @@ use rsh_base::{ConnInfo, Env, Io, TlsSummary};
 use serde::{Deserialize, Serialize};
 
 pub use auth::RsaPadding;
+pub use budget::{DEFAULT_PRE_AUTH_BUDGET, PRE_AUTH_ALLOWANCE, PreAuthBudget};
 pub use classify::{Classification, Classifier, Heuristics, HeuristicsError, StatementClass};
 pub use events::{
     AnomalyKind, Attribute, EndReason, FileRequestKind, MyEvent, MyEventKind, PasswordPath,
@@ -61,14 +64,15 @@ pub use handler::{
 };
 pub use io::PrefixedIo;
 pub use persona::{
-    AccountMatch, AdmissionPoint, AuthConfig, AuthFactor, AuthRule, BulkConfig, BulkInsertId,
-    CacheMetadata, ChangeUserAuth, CharsetEntry, Charsets, Clock, CollationEntry, ColumnTemplate,
-    CommandReply, Compression, ConnType, Cursors, DatabaseAccess, Diagnostics, EarlyData,
-    ErrorSpec, FactorAnswer, FastAuth, Field, Greeting, IdRange, Item, KeyPair, LimitAction,
-    Limits, LinkedVariables, MalformedScramble, MariaDb, MyPersona, OptionalMetadata,
-    OutOfOrderSeq, Pacing, PersonaError, Plugin, PrepareMiss, Protocol, REQUIRED_ERRORS,
-    ReplicationReplies, ScrambleRule, SessionConfig, SetOptionReply, SwitchScramble, Timeout,
-    Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, UnitColumn, UnitValue, Variable,
+    AccountMatch, AdmissionPoint, AuthConfig, AuthFactor, AuthRule, BulkConfig, BulkInfo,
+    BulkInsertId, CacheMetadata, ChangeUserAuth, CharsetEntry, Charsets, Clock, CollationEntry,
+    ColumnTemplate, CommandReply, Compression, ConnType, Cursors, DatabaseAccess, Diagnostics,
+    EarlyData, ErrorSpec, FactorAnswer, FastAuth, Field, Greeting, IdRange, Item, KeyPair,
+    LimitAction, Limits, LinkedVariables, MalformedScramble, MariaDb, MyPersona, OptionalMetadata,
+    OutOfOrderSeq, Pacing, ParsecConfig, PersonaError, Plugin, PrepareMiss, Protocol,
+    REQUIRED_ERRORS, ReplicationReplies, ScrambleRule, SessionConfig, SetOptionReply,
+    SwitchScramble, Timeout, Timeouts, TlsConfig, TlsResponseCaps, TrackConfig, UnitColumn,
+    UnitValue, Variable,
 };
 pub use responder::{
     Answer, Cell, DescriptorError, Effect, ErrorOut, Exchanges, FallbackResponder, MissResponder,

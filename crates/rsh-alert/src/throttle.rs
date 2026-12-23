@@ -1,13 +1,13 @@
 //! Per-destination rate limiting and digests.
 //!
-//! A destination may declare a `rate_limit` (at most `max` notifications per `per`, fixed
-//! windows opened by the first notification) and a `digest` schedule (notifications below a
+//! A destination may declare a `rate_limit` (at most `max` notifications per `per`, in fixed
+//! windows opened by the first notification or in any sliding period) and a `digest` schedule (notifications below a
 //! severity are held and released together every `every`). Withheld notifications are never
 //! lost silently: they are folded into a [`Digest`] (one item per alert, bounded by
 //! `max_items`, the rest counted) released on [`crate::Engine::tick`], or counted as dropped
 //! when the destination asks for `overflow: drop`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,20 @@ use crate::time::{Millis, Timestamp};
 
 /// Largest `max_items` accepted for a digest.
 pub const MAX_DIGEST_ITEMS: usize = 1_000;
+/// Largest `max` accepted for a sliding rate limit (each delivery is remembered).
+pub const MAX_SLIDING: u32 = 10_000;
+
+/// Which periods a rate limit counts in.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateWindow {
+    /// Consecutive windows, each opened by the first notification after the previous one
+    /// ended: up to `2 × max` can pass around the boundary of two windows.
+    #[default]
+    Fixed,
+    /// Any period of length `per`: never more than `max` in it.
+    Sliding,
+}
 
 /// What happens to notifications beyond a rate limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,15 +51,24 @@ pub enum Overflow {
 pub struct RateLimitSpec {
     /// Notifications allowed per window (at least 1).
     pub max: u32,
-    /// Window length (at least 1s). A window opens with the first notification after the
-    /// previous one ended.
+    /// Window length (at least 1s).
     pub per: Millis,
+    /// `fixed` (default) or `sliding`.
+    #[serde(default)]
+    pub window: RateWindow,
     /// What happens beyond the limit (default `digest`).
     #[serde(default)]
     pub overflow: Overflow,
-    /// Alerts at or above this severity are never rate limited (default: none exempt).
-    #[serde(default)]
+    /// Alerts at or above this severity are never rate limited (default: `critical`;
+    /// `null`: none exempt).
+    #[serde(default = "default_exempt")]
     pub exempt_min_severity: Option<Severity>,
+}
+
+// An `Option`, because `null` in a document means something else than leaving the field out.
+#[allow(clippy::unnecessary_wraps)]
+fn default_exempt() -> Option<Severity> {
+    Some(Severity::Critical)
 }
 
 fn default_max_items() -> usize {
@@ -62,8 +85,9 @@ pub struct DigestSpec {
     /// limit). Default: everything goes into the digest.
     #[serde(default)]
     pub immediate_min_severity: Option<Severity>,
-    /// Alerts listed per digest (1 to 1000, default 100); further alerts are counted in
-    /// [`Digest::omitted`].
+    /// Alerts listed per digest (1 to 1000, default 100), the most severe first; the others
+    /// are counted in [`Digest::omitted`]. Critical alerts are listed beyond this, up to
+    /// 1000.
     #[serde(default = "default_max_items")]
     pub max_items: usize,
 }
@@ -102,7 +126,7 @@ pub struct Digest {
     pub from: Timestamp,
     /// When the digest was released.
     pub to: Timestamp,
-    /// One item per alert, in the order they were first held.
+    /// One item per alert, the most severe first, then in the order they were listed.
     pub items: Vec<DigestItem>,
     /// Alerts not listed because `max_items` was reached.
     pub omitted: u64,
@@ -168,15 +192,30 @@ impl Buffer {
             item.alert = r.alert;
             return false;
         }
+        let mut unlisted = false;
         if self.items.len() >= max_items.clamp(1, MAX_DIGEST_ITEMS) {
-            if !self.omitted_seen.contains(&r.alert.id) {
-                self.omitted_ids = self.omitted_ids.saturating_add(1);
-                if self.omitted_seen.len() < MAX_OMITTED_SEEN {
-                    self.omitted_seen.push(r.alert.id);
+            // The least severe one listed, the latest of them, gives way to a more severe one.
+            let lowest = self
+                .items
+                .iter()
+                .enumerate()
+                .min_by_key(|(i, item)| (item.alert.severity, std::cmp::Reverse(*i)))
+                .map(|(i, item)| (i, item.alert.severity));
+            match lowest {
+                Some((i, severity)) if severity < r.alert.severity => {
+                    let gone = self.items.remove(i);
+                    unlisted = self.omit(gone.alert.id);
                 }
-                return true;
+                // A critical alert is never left out for one as severe.
+                _ if r.alert.severity == Severity::Critical
+                    && self.items.len() < MAX_DIGEST_ITEMS => {}
+                _ => return self.omit(r.alert.id),
             }
-            return false;
+        }
+        // Listed now, so no longer among the omitted.
+        if let Some(i) = self.omitted_seen.iter().position(|id| *id == r.alert.id) {
+            self.omitted_seen.swap_remove(i);
+            self.omitted_ids = self.omitted_ids.saturating_sub(1);
         }
         let mut reasons = BTreeMap::new();
         reasons.insert(r.reason, 1);
@@ -186,10 +225,25 @@ impl Buffer {
             first_at: now,
             last_at: now,
         });
-        false
+        unlisted
     }
 
-    fn release(self, destination: &str, now: Timestamp) -> Digest {
+    /// Counts an alert that is not listed; true the first time.
+    fn omit(&mut self, id: String) -> bool {
+        if self.omitted_seen.contains(&id) {
+            return false;
+        }
+        self.omitted_ids = self.omitted_ids.saturating_add(1);
+        if self.omitted_seen.len() < MAX_OMITTED_SEEN {
+            self.omitted_seen.push(id);
+        }
+        true
+    }
+
+    fn release(mut self, destination: &str, now: Timestamp) -> Digest {
+        // A stable sort: equals stay in the order they were listed.
+        self.items
+            .sort_by_key(|item| std::cmp::Reverse(item.alert.severity));
         Digest {
             destination: destination.to_owned(),
             reason: self.reason,
@@ -210,6 +264,9 @@ pub(crate) struct DestState {
     window_start: Option<Timestamp>,
     #[serde(default)]
     sent: u32,
+    /// Times of the deliveries a sliding limit still counts.
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    recent: VecDeque<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     buffer: Option<Buffer>,
     #[serde(default)]
@@ -217,6 +274,36 @@ pub(crate) struct DestState {
 }
 
 impl DestState {
+    /// Counts one delivery against `limit`, unless the limit is reached.
+    fn take(&mut self, limit: &RateLimitSpec, now: Timestamp) -> bool {
+        match limit.window {
+            RateWindow::Fixed => {
+                if self.window_start.is_none_or(|ws| now >= ws.plus(limit.per)) {
+                    self.window_start = Some(now);
+                    self.sent = 0;
+                }
+                if self.sent >= limit.max {
+                    return false;
+                }
+                self.sent = self.sent.saturating_add(1);
+            }
+            RateWindow::Sliding => {
+                while self
+                    .recent
+                    .front()
+                    .is_some_and(|sent| now >= sent.plus(limit.per))
+                {
+                    self.recent.pop_front();
+                }
+                if self.recent.len() >= usize::try_from(limit.max).unwrap_or(usize::MAX) {
+                    return false;
+                }
+                self.recent.push_back(now);
+            }
+        }
+        true
+    }
+
     fn hold(&mut self, r: RoutedAlert, reason: DigestReason, max_items: usize, now: Timestamp) {
         let b = self.buffer.get_or_insert_with(|| Buffer::new(now, reason));
         self.stats.digested = self.stats.digested.saturating_add(1);
@@ -246,6 +333,12 @@ pub(crate) fn validate(spec: &DestinationSpec, loc: &str) -> Result<(), LoadIssu
             return Err(LoadIssue::new(
                 format!("{loc}.rate_limit.per"),
                 "must be at least 1s",
+            ));
+        }
+        if rl.window == RateWindow::Sliding && rl.max > MAX_SLIDING {
+            return Err(LoadIssue::new(
+                format!("{loc}.rate_limit.max"),
+                format!("a sliding limit counts at most {MAX_SLIDING}"),
             ));
         }
     }
@@ -301,29 +394,23 @@ impl Throttle {
             }
             if let Some(rl) = &d.rate_limit
                 && rl.exempt_min_severity.is_none_or(|m| sev < m)
+                && !st.take(rl, now)
             {
-                if st.window_start.is_none_or(|ws| now >= ws.plus(rl.per)) {
-                    st.window_start = Some(now);
-                    st.sent = 0;
-                }
-                if st.sent >= rl.max {
-                    st.stats.rate_limited = st.stats.rate_limited.saturating_add(1);
-                    match rl.overflow {
-                        Overflow::Digest => {
-                            let reason = if d.digest.is_some() {
-                                DigestReason::Scheduled
-                            } else {
-                                DigestReason::RateLimited
-                            };
-                            st.hold(r, reason, max_items(d), now);
-                        }
-                        Overflow::Drop => {
-                            st.stats.dropped = st.stats.dropped.saturating_add(1);
-                        }
+                st.stats.rate_limited = st.stats.rate_limited.saturating_add(1);
+                match rl.overflow {
+                    Overflow::Digest => {
+                        let reason = if d.digest.is_some() {
+                            DigestReason::Scheduled
+                        } else {
+                            DigestReason::RateLimited
+                        };
+                        st.hold(r, reason, max_items(d), now);
                     }
-                    continue;
+                    Overflow::Drop => {
+                        st.stats.dropped = st.stats.dropped.saturating_add(1);
+                    }
                 }
-                st.sent = st.sent.saturating_add(1);
+                continue;
             }
             st.stats.delivered = st.stats.delivered.saturating_add(1);
             out.push(r);
@@ -346,7 +433,14 @@ impl Throttle {
             let due = match spec(name) {
                 Some(d) => match (&d.digest, &d.rate_limit) {
                     (Some(dg), _) => now >= b.opened_at.plus(dg.every),
-                    (None, Some(rl)) => st.window_start.is_none_or(|ws| now >= ws.plus(rl.per)),
+                    (None, Some(rl)) => match rl.window {
+                        RateWindow::Fixed => {
+                            st.window_start.is_none_or(|ws| now >= ws.plus(rl.per))
+                        }
+                        // One digest per period: releasing as soon as a slot frees would
+                        // make digests as frequent as the notifications they stand for.
+                        RateWindow::Sliding => now >= b.opened_at.plus(rl.per),
+                    },
                     (None, None) => true,
                 },
                 None => true,
@@ -357,6 +451,14 @@ impl Throttle {
             }
         }
         out
+    }
+
+    /// Releases what is held for one destination.
+    pub fn flush_destination(&mut self, name: &str, now: Timestamp) -> Option<Digest> {
+        let st = self.dests.get_mut(name)?;
+        let buffer = st.buffer.take()?;
+        st.stats.digests = st.stats.digests.saturating_add(1);
+        Some(buffer.release(name, now))
     }
 
     /// Releases every held digest now.

@@ -229,6 +229,10 @@ pub(crate) struct HeadScanner {
     line_start: usize,
     seen_request_line: bool,
     header_lines: usize,
+    /// Where the header lines start, once the request line has ended.
+    headers_from: Option<usize>,
+    /// Bytes after which a broken limit is noticed, however they arrive.
+    limit_at: usize,
 }
 
 impl HeadScanner {
@@ -242,9 +246,49 @@ impl HeadScanner {
         self.seen_request_line
     }
 
+    /// Where the header lines start, once the request line has ended.
+    pub(crate) fn headers_from(&self) -> Option<usize> {
+        self.headers_from
+    }
+
+    /// After [`Scan::Limit`]: the length of the shortest input that breaks the limit.
+    pub(crate) fn limit_at(&self) -> usize {
+        self.limit_at
+    }
+
+    /// Notes where a line's limit is first noticed: at the end of `buf`, which ends with the
+    /// line, at the latest.
+    fn line_limit(&mut self, limit: usize, buf: &[u8], limits: &Limits) {
+        let mut bytes = match limits.line_cutoff {
+            LineCutoff::LineEnd => usize::MAX,
+            LineCutoff::Certain if limits.count_terminator => limit,
+            LineCutoff::Exceeded | LineCutoff::Certain => limit.saturating_add(1),
+        };
+        // A CR there may be the start of the terminator: the byte after it tells.
+        let over = self.line_start.saturating_add(limit);
+        if !limits.count_terminator && buf.get(over) == Some(&b'\r') {
+            bytes = bytes.saturating_add(1);
+        }
+        self.limit_at = self.line_start.saturating_add(bytes).min(buf.len());
+    }
+
     /// Scans `buf` (the bytes of this request received so far; it only ever grows between
     /// calls).
     pub(crate) fn scan(&mut self, buf: &[u8], limits: &Limits, http09: bool) -> Scan {
+        let scan = self.lines(buf, limits, http09);
+        // A head already too large when the limit is noticed is reported as that, as it is
+        // when the bytes arrive one at a time.
+        let largest = limits.max_head.saturating_add(1);
+        if matches!(scan, Scan::Limit(_)) && self.limit_at > largest {
+            self.limit_at = largest;
+            return Scan::Limit(Anomaly::HeadTooLarge {
+                limit: limits.max_head,
+            });
+        }
+        scan
+    }
+
+    fn lines(&mut self, buf: &[u8], limits: &Limits, http09: bool) -> Scan {
         while let Some(rel) = buf
             .get(self.pos..)
             .and_then(|s| s.iter().position(|&b| b == b'\n'))
@@ -265,7 +309,13 @@ impl HeadScanner {
                     continue;
                 }
                 self.seen_request_line = true;
+                self.headers_from = Some(end);
                 if measured > limits.max_request_line {
+                    self.line_limit(
+                        limits.max_request_line,
+                        buf.get(..end).unwrap_or(buf),
+                        limits,
+                    );
                     return Scan::Limit(Anomaly::RequestLineTooLong {
                         limit: limits.max_request_line,
                     });
@@ -278,6 +328,11 @@ impl HeadScanner {
                     return self.finish(end, false, limits);
                 }
                 if measured > limits.max_header_line {
+                    self.line_limit(
+                        limits.max_header_line,
+                        buf.get(..end).unwrap_or(buf),
+                        limits,
+                    );
                     return Scan::Limit(Anomaly::HeaderLineTooLong {
                         line: self.header_lines,
                         limit: limits.max_header_line,
@@ -285,6 +340,7 @@ impl HeadScanner {
                 }
                 self.header_lines = self.header_lines.saturating_add(1);
                 if self.header_lines > limits.max_headers {
+                    self.limit_at = end;
                     return Scan::Limit(Anomaly::TooManyHeaders {
                         limit: limits.max_headers,
                     });
@@ -296,17 +352,20 @@ impl HeadScanner {
         let partial = buf.get(self.line_start..).unwrap_or_default();
         if !self.seen_request_line {
             if partial_exceeds(partial, limits.max_request_line, limits) {
+                self.line_limit(limits.max_request_line, buf, limits);
                 return Scan::Limit(Anomaly::RequestLineTooLong {
                     limit: limits.max_request_line,
                 });
             }
         } else if partial_exceeds(partial, limits.max_header_line, limits) {
+            self.line_limit(limits.max_header_line, buf, limits);
             return Scan::Limit(Anomaly::HeaderLineTooLong {
                 line: self.header_lines,
                 limit: limits.max_header_line,
             });
         }
         if buf.len() > limits.max_head {
+            self.limit_at = limits.max_head.saturating_add(1);
             return Scan::Limit(Anomaly::HeadTooLarge {
                 limit: limits.max_head,
             });
@@ -314,8 +373,9 @@ impl HeadScanner {
         Scan::NeedMore
     }
 
-    fn finish(&self, end: usize, http09: bool, limits: &Limits) -> Scan {
+    fn finish(&mut self, end: usize, http09: bool, limits: &Limits) -> Scan {
         if end > limits.max_head {
+            self.limit_at = limits.max_head.saturating_add(1);
             Scan::Limit(Anomaly::HeadTooLarge {
                 limit: limits.max_head,
             })

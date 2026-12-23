@@ -24,10 +24,11 @@ use rsh_core::{ExposureClass, Timestamp};
 use rsh_farm::NodeConfig;
 use rsh_farm::config::BundleLocation;
 use rsh_farm::frontend::{Endpoint, Frontend};
+use rsh_farm::kill_list::KillListSource;
 use rsh_farm::node::{Node, NodeHandle, NodeOptions};
 use rsh_farm::services::Service;
 use rsh_recorder::{MemorySink, ObjectSink, Sha256Digest};
-use rsh_twin::ContainmentProbe;
+use rsh_twin::{ContainmentProbe, TwinDriver};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -41,6 +42,21 @@ pub const PROFILE: &str = "illustrative-gateway@4.2.1";
 pub const NODE: &str = "farm-test";
 /// Host header the profile goldens were made with.
 pub const HOST: &str = "gw.example.test";
+
+/// A small part of the 2 MiB a tokio worker has in production.
+pub const SMALL_STACK: usize = 768 * 1024;
+
+/// Runs `sessions` with `stack` bytes of stack for each worker thread. A stack overflow aborts
+/// the node: here it aborts the test binary.
+pub fn on_worker_stacks(stack: usize, sessions: impl std::future::Future<Output = ()>) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(stack)
+        .enable_all()
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"))
+        .block_on(sessions);
+}
 
 pub fn crate_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -250,6 +266,7 @@ impl Fleet {
         DesiredState {
             generation,
             issued_at: Timestamp::now(&SystemEnv::new()),
+            audience: None,
             decoys,
             sensors: vec![Sensor {
                 id: self.sensor,
@@ -260,6 +277,7 @@ impl Fleet {
                 addresses,
                 tunnel_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
                 state: NodeState::Active,
+                killed: false,
             }],
             farm_nodes: vec![FarmNode {
                 name: NODE.into(),
@@ -269,6 +287,8 @@ impl Fleet {
                 labels: Default::default(),
             }],
             twin_pools: self.twin_pools.clone(),
+            twins_disabled: false,
+            internal_ranges: vec![],
         }
     }
 
@@ -348,6 +368,10 @@ pub struct FarmOpts {
     pub twin_pools: Vec<TwinPoolSpec>,
     /// Builds the decoys from the fleet (used when `decoys` is `None`).
     pub decoys_from: Option<DecoysFrom>,
+    /// Kill-list source, instead of the control plane's.
+    pub kill_source: Option<Arc<dyn KillListSource>>,
+    /// Twin driver, instead of the configured one.
+    pub twin_driver: Option<Arc<dyn TwinDriver>>,
 }
 
 impl Default for FarmOpts {
@@ -362,6 +386,8 @@ impl Default for FarmOpts {
             write_state: true,
             twin_pools: Vec::new(),
             decoys_from: None,
+            kill_source: None,
+            twin_driver: None,
         }
     }
 }
@@ -406,6 +432,8 @@ impl Farm {
         options.services = opts.services;
         options.twin_probes = opts.twin_probes;
         options.frontend = opts.frontend;
+        options.kill_source = opts.kill_source;
+        options.twin_driver = opts.twin_driver;
         let node = Node::start(config, options)
             .await
             .unwrap_or_else(|e| panic!("node start: {e}"));
@@ -835,4 +863,31 @@ pub fn published_contains(farm: &Farm, text: &str) -> bool {
         .messages()
         .iter()
         .any(|m| String::from_utf8_lossy(&m.payload).contains(text))
+}
+
+/// The mark of a stored object that holds a credential, at the end of its label.
+pub const CREDENTIAL_MARK: &str = "access=credential";
+
+/// The labels of the stored bodies of every session ended so far, with their digests, from
+/// the verified manifests.
+pub fn artifact_labels(farm: &Farm, events: &[serde_json::Value]) -> Vec<(String, String)> {
+    let key = farm.node().manifest_key();
+    let mut out = Vec::new();
+    for summary in summaries(events) {
+        let digest = summary
+            .pointer("/rshoney/capture/manifest_sha256")
+            .and_then(|v| v.as_str())
+            .unwrap_or_else(|| panic!("no manifest in {summary}"));
+        let bytes = farm
+            .object(digest)
+            .unwrap_or_else(|| panic!("manifest not stored"));
+        let manifest = rsh_recorder::verify_manifest_json(&bytes, std::slice::from_ref(&key))
+            .unwrap_or_else(|e| panic!("manifest: {e}"));
+        for a in manifest.artifacts {
+            if let rsh_recorder::ArtifactKind::Body { label, .. } = a.kind {
+                out.push((a.sha256.to_hex(), label.unwrap_or_default()));
+            }
+        }
+    }
+    out
 }

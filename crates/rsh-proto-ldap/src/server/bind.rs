@@ -7,16 +7,19 @@ use std::time::Duration;
 use rsh_base::{AuthDecision, CapturedCredential, CapturedSecret, Mechanism, TokenStep};
 
 use super::{Conn, Identity, SaslState, Tpl, lossy};
+use crate::binding::{self, ChannelBinding};
 use crate::events::EndReason;
 use crate::events::{AnomalyKind, BindEvent, IdentityClass, LdapEvent};
 use crate::msg::{BindAuth, BindRequest, Control, ProtocolOp};
 use crate::octets::Octets;
+use crate::overlay::password_digest;
 use crate::persona::{
-    IdentityForm, MethodMatch, OtherAuthRole, Outcome, Permit, SaslBehaviour, TokenField,
+    ControlOp, IdentityForm, MethodMatch, OtherAuthRole, Outcome, Permit, SaslBehaviour, Situation,
+    TokenField,
 };
 use crate::store::{DirectoryStore, EntryId, IndexQuery};
 
-const SERVICE: &str = "ldap";
+pub(super) const SERVICE: &str = "ldap";
 
 /// Everything known about a bind when answering it.
 struct BindFacts {
@@ -32,6 +35,7 @@ struct BindFacts {
     field: TokenField,
     /// The exchange continues with the next bind request.
     keep_exchange: bool,
+    binding: Option<ChannelBinding>,
 }
 
 impl BindFacts {
@@ -48,6 +52,7 @@ impl BindFacts {
             token: None,
             field: TokenField::ServerSaslCreds,
             keep_exchange: false,
+            binding: None,
         }
     }
 }
@@ -98,11 +103,25 @@ impl Conn {
             BindAuth::Sasl { .. } => "sasl",
             BindAuth::Other { .. } => "other",
         };
-        if let Some(o) = self.check_controls(id, controls, &|_| false, &mut tpl) {
+        if req.version < 3
+            && !controls.is_empty()
+            && self.enforces(Situation::BindControlsNeedVersion3)
+        {
+            self.sasl = None;
+            tpl.situation = Some(Situation::BindControlsNeedVersion3);
+            let f = BindFacts::new(method, Outcome::ProtocolError);
+            return self.finish_bind(id, &req, f, &tpl, t0).await;
+        }
+        if let Some(o) = self.check_controls(id, controls, ControlOp::Bind, &mut tpl) {
             self.sasl = None;
             return self
                 .finish_bind(id, &req, BindFacts::new(method, o), &tpl, t0)
                 .await;
+        }
+        if self.p.bind.name_checked_first && self.name_is_no_dn(&req.name) {
+            self.sasl = None;
+            let f = BindFacts::new(method, Outcome::BindInvalidDn);
+            return self.finish_bind(id, &req, f, &tpl, t0).await;
         }
         if !self.p.bind.versions.contains(&req.version) {
             self.sasl = None;
@@ -141,6 +160,44 @@ impl Conn {
         }
     }
 
+    /// Records a bind that meets a reaction instead of being looked at.
+    pub(super) fn record_bind(&mut self, id: i64, req: &BindRequest, outcome: Outcome) {
+        self.summary.binds = self.summary.binds.saturating_add(1);
+        self.sasl = None;
+        let (method, mechanism) = match &req.auth {
+            BindAuth::Simple(_) => ("simple", None),
+            BindAuth::Sasl { mechanism, .. } => ("sasl", Some(lossy(mechanism))),
+            BindAuth::Other { tag, .. } => ("other", Some(format!("tag-{tag}"))),
+        };
+        let result_code = self.result(outcome, &Tpl::default()).code;
+        self.emit(LdapEvent::Bind(BindEvent {
+            message_id: id,
+            version: req.version,
+            name: req.name.clone(),
+            method: method.to_owned(),
+            mechanism,
+            leg: 1,
+            credential: refused_credential(req),
+            decision: None,
+            outcome,
+            result_code,
+            principal: None,
+            entry_dn: None,
+            tls: self.tls,
+            channel_binding: None,
+            layer: None,
+        }));
+    }
+
+    /// Whether a bind name is neither a DN nor resolved by an identity form, where the
+    /// persona refuses such names.
+    fn name_is_no_dn(&self, name: &[u8]) -> bool {
+        self.p.bind.reject_non_dn_names
+            && !name.is_empty()
+            && self.h.directory().schema().normalize_dn(name).is_err()
+            && self.resolve_name(name).0.is_none()
+    }
+
     async fn simple_bind(
         &mut self,
         id: i64,
@@ -161,11 +218,7 @@ impl Conn {
         };
         let mut f = BindFacts::new("simple", Outcome::BindSuccess);
         f.credential = Some(cred.clone());
-        if self.p.bind.reject_non_dn_names
-            && !req.name.is_empty()
-            && self.h.directory().schema().normalize_dn(&req.name).is_err()
-            && self.resolve_name(&req.name).0.is_none()
-        {
+        if self.name_is_no_dn(&req.name) {
             f.outcome = Outcome::BindInvalidDn;
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
@@ -187,8 +240,7 @@ impl Conn {
             f.outcome = o;
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
-        let h = Arc::clone(&self.h);
-        let decision = h.auth_policy().check(&self.conn, SERVICE, &cred).await;
+        let decision = self.password_decision(&req.name, pw, &cred).await;
         let (entry, invalid) = self.resolve_name(&req.name);
         let (outcome, principal) = self.decide(&decision, entry, invalid);
         f.decision = Some(decision);
@@ -226,6 +278,7 @@ impl Conn {
         let Some(spec) = spec else {
             self.sasl = None;
             if let Some(c) = &creds {
+                f.binding = self.channel_binding(Some(&mech), c);
                 f.credential = Some(CapturedCredential {
                     mechanism: format!("sasl-{}", mech.to_ascii_lowercase()),
                     username: None,
@@ -245,6 +298,9 @@ impl Conn {
             SaslBehaviour::Refuse { outcome } => {
                 self.sasl = None;
                 f.outcome = outcome;
+                if let Some(c) = &creds {
+                    f.binding = self.channel_binding(Some(&mech), c);
+                }
                 f.credential = Some(CapturedCredential {
                     mechanism: format!("sasl-{}", mech.to_ascii_lowercase()),
                     username: None,
@@ -270,12 +326,13 @@ impl Conn {
                 let authcid = parts.next().map(<[u8]>::to_vec);
                 let passwd = parts.next().map(<[u8]>::to_vec);
                 let (Some(authcid), Some(passwd)) = (authcid, passwd) else {
+                    // The bytes are in the bind event's credential.
                     self.anomaly(
                         AnomalyKind::AuthTokenMalformed,
                         Some(id),
-                        "malformed PLAIN credentials",
+                        format!("malformed PLAIN credentials ({} bytes withheld)", c.len()),
                         Vec::new(),
-                        &c,
+                        &[],
                     );
                     f.outcome = Outcome::BindSaslFailed;
                     return self.finish_bind(id, req, f, tpl, t0).await;
@@ -293,8 +350,7 @@ impl Conn {
                     f.outcome = o;
                     return self.finish_bind(id, req, f, tpl, t0).await;
                 }
-                let h = Arc::clone(&self.h);
-                let decision = h.auth_policy().check(&self.conn, SERVICE, &cred).await;
+                let decision = self.password_decision(&authcid, &passwd, &cred).await;
                 let (entry, invalid) = self.resolve_name(&authcid);
                 let (outcome, principal) = self.decide(&decision, entry, invalid);
                 f.decision = Some(decision);
@@ -369,6 +425,7 @@ impl Conn {
                 mechanism,
                 continue_outcome,
                 field,
+                may_negotiate_layer,
             } => {
                 self.sasl = None;
                 self.exchange_step(
@@ -377,7 +434,7 @@ impl Conn {
                     ExchangeStart {
                         key: "other".into(),
                         mechanism,
-                        layer: false,
+                        layer: may_negotiate_layer,
                         field,
                         continue_outcome,
                         label: format!("tag-{tag}"),
@@ -466,6 +523,8 @@ impl Conn {
             return self.finish_bind(id, req, f, tpl, t0).await;
         }
         let step = state.exchange.step(&token);
+        let sasl_mechanism = (start.method == "sasl").then_some(start.label.as_str());
+        f.binding = self.channel_binding(sasl_mechanism, &token);
         match step {
             TokenStep::Continue(out) => {
                 f.outcome = start.continue_outcome;
@@ -479,7 +538,7 @@ impl Conn {
                 decision,
                 ..
             } => {
-                self.sasl = None;
+                let done = self.sasl.take();
                 let name = match (&credential.domain, &credential.username) {
                     (Some(d), Some(u)) if !d.is_empty() => format!("{d}\\{u}"),
                     (_, Some(u)) => u.clone(),
@@ -493,6 +552,7 @@ impl Conn {
                 let (outcome, principal) = self.decide(&decision, entry, invalid);
                 if outcome == Outcome::BindSuccess && layer {
                     self.layer_possible = true;
+                    self.next_layer = done.and_then(|mut s| s.exchange.security_context());
                 }
                 f.credential = Some(credential);
                 f.decision = Some(decision);
@@ -504,16 +564,78 @@ impl Conn {
             }
             TokenStep::Failed { output, reason } => {
                 self.sasl = None;
+                // The token is in the bind event's credential.
                 self.anomaly(
                     AnomalyKind::AuthTokenMalformed,
                     Some(id),
-                    reason,
+                    format!("{reason} ({} bytes withheld)", token.len()),
                     Vec::new(),
-                    &token,
+                    &[],
                 );
                 f.token = output;
                 self.finish_bind(id, req, f, tpl, t0).await
             }
+        }
+    }
+
+    /// What `token` says about channel binding, judged against this connection's
+    /// certificate when the handler knows it.
+    fn channel_binding(&self, mechanism: Option<&str>, token: &[u8]) -> Option<ChannelBinding> {
+        let hash = self
+            .conn
+            .tls
+            .as_ref()
+            .and_then(|_| self.h.tls_server_end_point(&self.conn));
+        binding::inspect(mechanism, token, hash.as_deref())
+    }
+
+    /// The verdict on a password for the account `name`: the policy's, unless the author
+    /// of this connection has written that account's password (see
+    /// [`LdapHandler::author`]), where what they wrote is what they sign in with.
+    ///
+    /// [`LdapHandler::author`]: crate::events::LdapHandler::author
+    pub(super) async fn password_decision(
+        &mut self,
+        name: &[u8],
+        password: &[u8],
+        cred: &CapturedCredential,
+    ) -> AuthDecision {
+        let h = Arc::clone(&self.h);
+        // The policy sees every attempt, whatever settles it. It is not waited for without
+        // end: the attempt is recorded once it is answered.
+        let wait = self.policy_wait();
+        let decision = tokio::time::timeout(wait, h.auth_policy().check(&self.conn, SERVICE, cred))
+            .await
+            .unwrap_or(AuthDecision::Reject);
+        let Some(overlay) = h.overlay() else {
+            return decision;
+        };
+        let Some(written) = self
+            .account(name)
+            .and_then(|ndn| overlay.password(&h.author(&self.conn), &ndn))
+        else {
+            return decision;
+        };
+        let given = password_digest(password);
+        if written.values.contains(&given) {
+            AuthDecision::Accept {
+                principal: written
+                    .principal
+                    .unwrap_or_else(|| cred.username.clone().unwrap_or_default()),
+            }
+        } else if written.only {
+            AuthDecision::Reject
+        } else {
+            decision
+        }
+    }
+
+    /// The normalised DN of the account a bind name stands for.
+    pub(super) fn account(&self, name: &[u8]) -> Option<String> {
+        let h = Arc::clone(&self.h);
+        match self.resolve_name(name).0 {
+            Some(id) => h.directory().entry(id).map(|e| e.ndn.to_string()),
+            None => h.directory().schema().normalize_dn(name).ok(),
         }
     }
 
@@ -687,8 +809,9 @@ impl Conn {
             }
             _ => {
                 self.identity = Identity::Anonymous;
+                // A layer already in place outlives a failed bind (RFC 4513 §4).
                 if !success {
-                    self.layer_possible = false;
+                    self.layer_possible = self.layer.is_some();
                 }
             }
         }
@@ -702,6 +825,11 @@ impl Conn {
         } else {
             self.p.pacing.bind_failure
         };
+        // However a bind was refused, what it carried is recorded.
+        let refused = !f.keep_exchange && !success;
+        let credential = f
+            .credential
+            .or_else(|| refused.then(|| refused_credential(req)).flatten());
         self.emit(LdapEvent::Bind(BindEvent {
             message_id: id,
             version: req.version,
@@ -709,13 +837,15 @@ impl Conn {
             method: f.method.to_owned(),
             mechanism: f.mechanism,
             leg: f.leg,
-            credential: f.credential,
+            credential,
             decision: f.decision,
             outcome: f.outcome,
             result_code: result.code,
             principal: if success { f.principal } else { None },
             entry_dn,
             tls: self.tls,
+            channel_binding: f.binding,
+            layer: self.next_layer.as_ref().map(|c| c.protection()),
         }));
         self.pace(delay, t0).await;
         self.send_msg(
@@ -726,10 +856,13 @@ impl Conn {
             },
             None,
         )
-        .await
+        .await?;
+        // What follows the response is protected by what this bind negotiated.
+        self.install_layer();
+        Ok(())
     }
 
-    fn class_for(&self, principal: &str, entry: Option<EntryId>) -> IdentityClass {
+    pub(super) fn class_for(&self, principal: &str, entry: Option<EntryId>) -> IdentityClass {
         if self
             .p
             .access
@@ -760,4 +893,71 @@ struct ExchangeStart {
     label: String,
     method: &'static str,
     must_continue: bool,
+}
+
+/// The credential a refused bind carried, whatever refused it.
+pub(crate) fn refused_credential(req: &BindRequest) -> Option<CapturedCredential> {
+    let (user, domain) = split_name(&lossy(&req.name));
+    let token = |mechanism: String, bytes: &[u8]| CapturedCredential {
+        username: (!user.is_empty()).then_some(user.clone()),
+        domain: domain.clone(),
+        workstation: None,
+        secret: CapturedSecret::ChallengeResponse {
+            scheme: mechanism.trim_start_matches("sasl-").to_owned(),
+            challenge: Vec::new(),
+            response: bytes.to_vec(),
+            crackable: None,
+        },
+        mechanism,
+    };
+    match &req.auth {
+        BindAuth::Simple(pw) if !pw.is_empty() => Some(CapturedCredential {
+            mechanism: "simple-bind".into(),
+            username: (!user.is_empty()).then_some(user),
+            domain,
+            workstation: None,
+            secret: secret_of(pw),
+        }),
+        BindAuth::Sasl {
+            mechanism,
+            credentials: Some(c),
+        } if lossy(mechanism).eq_ignore_ascii_case("PLAIN") => Some(plain_credential(&c.0)),
+        BindAuth::Sasl {
+            mechanism,
+            credentials: Some(c),
+        } => Some(token(
+            format!("sasl-{}", lossy(mechanism).to_ascii_lowercase()),
+            &c.0,
+        )),
+        BindAuth::Other { tag, content, .. } if !content.0.is_empty() => {
+            Some(token(format!("tag-{tag}"), &content.0))
+        }
+        _ => None,
+    }
+}
+
+/// The credential in the value of a SASL PLAIN bind; the whole value as the secret where
+/// it is not of that shape.
+fn plain_credential(value: &[u8]) -> CapturedCredential {
+    let mut parts = value.splitn(3, |b| *b == 0);
+    let authzid = parts.next().unwrap_or_default();
+    let (Some(authcid), Some(passwd)) = (parts.next(), parts.next()) else {
+        return CapturedCredential {
+            mechanism: "sasl-plain".into(),
+            username: None,
+            domain: None,
+            workstation: None,
+            secret: CapturedSecret::PlaintextBytes {
+                password: value.to_vec(),
+            },
+        };
+    };
+    let (user, domain) = split_name(&lossy(authcid));
+    CapturedCredential {
+        mechanism: "sasl-plain".into(),
+        username: Some(user),
+        domain,
+        workstation: (!authzid.is_empty()).then(|| lossy(authzid)),
+        secret: secret_of(passwd),
+    }
 }

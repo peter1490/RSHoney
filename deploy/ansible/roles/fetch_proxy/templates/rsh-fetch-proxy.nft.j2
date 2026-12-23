@@ -1,0 +1,46 @@
+#!/usr/sbin/nft -f
+# {{ ansible_managed }} (role fetch_proxy)
+#
+# What the proxy's own account may never connect to, whatever it is asked
+# (crates/rsh-fakenet/README.md, "Fetch hard rules"). The zone ruleset (table
+# inet rsh_zone) accepts loopback traffic, and traffic to the host's own
+# addresses goes through loopback: this table closes that, and holds by itself
+# if the zone ruleset is loose.
+{% set deny4 = fetch_proxy_deny_cidrs | reject('search', ':') | list %}
+{% set deny6 = fetch_proxy_deny_cidrs | select('search', ':') | list %}
+
+table inet rsh_fetch_proxy {}
+delete table inet rsh_fetch_proxy
+
+table inet rsh_fetch_proxy {
+  set forbidden4 {
+    type ipv4_addr; flags interval; auto-merge;
+    elements = { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16,
+                 172.16.0.0/12, 168.63.129.16/32, 192.0.0.0/24, 192.0.2.0/24, 192.31.196.0/24,
+                 192.52.193.0/24, 192.88.99.0/24, 192.168.0.0/16, 192.175.48.0/24, 198.18.0.0/15,
+                 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/3{% for c in deny4 %}, {{ c }}{% endfor %} }
+  }
+  # Inside global unicast; everything outside 2000::/3 is refused by rule.
+  set forbidden6 {
+    type ipv6_addr; flags interval; auto-merge;
+    elements = { 2001::/23, 2001:db8::/32, 2002::/16, 2620:4f:8000::/48, 3fff::/20{% for c in deny6 %}, {{ c }}{% endfor %} }
+  }
+  chain output {
+    type filter hook output priority filter; policy accept;
+    meta skuid "tinyproxy" jump proxy
+  }
+  chain proxy {
+    # Answers to the twin hosts' own connections.
+    ct direction reply accept
+    # Name lookups (the zone ruleset limits which resolvers).
+    udp dport 53 accept
+    tcp dport 53 accept
+    fib daddr type local counter drop comment "own and loopback addresses"
+    ip daddr @forbidden4 counter drop comment "forbidden-v4"
+    ip6 daddr != 2000::/3 counter drop comment "not-global-v6"
+    ip6 daddr @forbidden6 counter drop comment "forbidden-v6"
+    meta l4proto != tcp counter drop comment "not-tcp"
+    tcp dport != { 80, 443 } counter drop comment "other-port"
+    counter comment "allowed"
+  }
+}

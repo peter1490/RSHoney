@@ -79,9 +79,17 @@ pub(crate) struct FetchCache {
     /// Keys oldest first.
     order: VecDeque<String>,
     bytes: u64,
+    /// Moves on whenever entries are invalidated.
+    generation: u64,
 }
 
 impl FetchCache {
+    /// Changes whenever entries are invalidated: an object fetched before the change must
+    /// not be stored after it.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     /// A fresh object for `key`, if any (an expired one is dropped).
     pub fn get(
         &mut self,
@@ -173,6 +181,7 @@ impl FetchCache {
 
     /// Drops every entry whose key starts with `prefix`.
     pub fn remove_prefix(&mut self, prefix: &str) {
+        self.generation = self.generation.wrapping_add(1);
         let doomed: Vec<String> = self
             .order
             .iter()
@@ -192,6 +201,7 @@ impl FetchCache {
 
     /// Empties the cache.
     pub fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.entries.clear();
         self.order.clear();
         self.bytes = 0;

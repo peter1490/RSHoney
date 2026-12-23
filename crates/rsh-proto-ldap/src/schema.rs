@@ -7,11 +7,14 @@
 //! comparison kind. Nothing here is product knowledge: it is all loaded from a descriptor.
 
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dn;
+
+/// Canonical key of the attribute that names an entry's object classes.
+pub const OBJECT_CLASS_KEY: &str = "objectclass";
 
 /// Value syntax of an attribute, which selects its comparison functions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +77,10 @@ pub struct AttributeTypeDef {
     pub aliases: Vec<String>,
     #[serde(default)]
     pub oid: Option<String>,
+    /// The attribute type this one is a subtype of (RFC 4512 §2.5.1): assertions and
+    /// attribute lists naming the supertype cover it.
+    #[serde(default)]
+    pub sup: Option<String>,
     /// Defaults to the schema's `default_syntax`.
     #[serde(default)]
     pub syntax: Option<Syntax>,
@@ -102,6 +109,10 @@ pub struct AttributeTypeDef {
     /// Clients may not write it (schema checks refuse writes of it).
     #[serde(default)]
     pub no_user_modification: bool,
+    /// Values travel in their binary form: the `;binary` option is valid on it (RFC 4522).
+    /// Only consulted where the persona lists the options it knows.
+    #[serde(default)]
+    pub binary_transfer: bool,
 }
 
 fn yes() -> bool {
@@ -115,6 +126,7 @@ impl AttributeTypeDef {
             name: name.to_owned(),
             aliases: Vec::new(),
             oid: None,
+            sup: None,
             syntax: None,
             single_valued: false,
             operational: false,
@@ -124,6 +136,7 @@ impl AttributeTypeDef {
             ordering: true,
             substrings: true,
             no_user_modification: false,
+            binary_transfer: false,
         }
     }
 }
@@ -205,6 +218,9 @@ pub struct SchemaDescriptor {
     /// DNs naming attribute types the schema does not list are invalid.
     #[serde(default)]
     pub strict_dn_attribute_types: bool,
+    /// DNs holding a value in the `#hex` form of RFC 4514 §2.4 are invalid.
+    #[serde(default)]
+    pub reject_hex_dn_values: bool,
 }
 
 impl SchemaDescriptor {
@@ -217,6 +233,7 @@ impl SchemaDescriptor {
             object_classes: Vec::new(),
             open_classes: Vec::new(),
             strict_dn_attribute_types: false,
+            reject_hex_dn_values: false,
         }
     }
 }
@@ -240,6 +257,60 @@ pub struct Schema {
     class_by_name: HashMap<String, usize>,
     open_classes: Vec<String>,
     strict_dn: bool,
+    reject_hex_dn: bool,
+    /// Canonical key → keys of its subtypes, direct and indirect.
+    subtypes: HashMap<String, Vec<String>>,
+    /// Canonical key → keys of its supertypes, direct and indirect.
+    supertypes: HashMap<String, Vec<String>>,
+}
+
+/// What the options of an attribute description say, to a server that knows only some.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DescriptionKind {
+    /// No option, or only ones that leave the attribute itself named.
+    Attribute,
+    /// A known tagging option: a variant of the attribute.
+    Variant,
+    /// An option the server does not know, or `binary` on a type not transferred so.
+    Unrecognised,
+}
+
+/// Whether a DN string writes a value in the `#hex` form: a `#` where an attribute value
+/// starts, outside quotes and escapes.
+fn has_hex_value(s: &[u8]) -> bool {
+    let mut in_value = false;
+    let mut at_start = false;
+    let mut quoted = false;
+    let mut i = 0usize;
+    while let Some(&b) = s.get(i) {
+        i = i.saturating_add(1);
+        if at_start && b == b' ' {
+            continue;
+        }
+        if at_start && b == b'#' {
+            return true;
+        }
+        at_start = false;
+        match b {
+            b'\\' => i = i.saturating_add(1),
+            b'"' if in_value => quoted = !quoted,
+            b'=' if !in_value => {
+                in_value = true;
+                at_start = true;
+            }
+            b',' | b';' | b'+' if !quoted => in_value = false,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether an attribute description carries a tagging option: any option but `binary` and
+/// `range=` (RFC 4512 §2.5).
+pub fn has_tagging_option(desc: &str) -> bool {
+    desc.split(';')
+        .skip(1)
+        .any(|o| !o.eq_ignore_ascii_case("binary") && !o.to_ascii_lowercase().starts_with("range="))
 }
 
 /// Lower-cased attribute description without options (`member;range=0-9` → `member`).
@@ -295,6 +366,29 @@ impl Schema {
                 }
             }
         }
+        let mut subtypes: HashMap<String, Vec<String>> = HashMap::new();
+        let mut supertypes: HashMap<String, Vec<String>> = HashMap::new();
+        for (i, a) in d.attributes.iter().enumerate() {
+            let key = a.name.to_ascii_lowercase();
+            let mut seen = vec![i];
+            let mut next = a.sup.as_deref();
+            while let Some(sup) = next {
+                let Some(&j) = by_name.get(&sup.to_ascii_lowercase()) else {
+                    return Err(SchemaError(format!("unknown supertype {sup:?}")));
+                };
+                if seen.contains(&j) {
+                    return Err(SchemaError(format!("{key}: supertype cycle")));
+                }
+                seen.push(j);
+                let Some(s) = d.attributes.get(j) else {
+                    break;
+                };
+                let above = s.name.to_ascii_lowercase();
+                subtypes.entry(above.clone()).or_default().push(key.clone());
+                supertypes.entry(key.clone()).or_default().push(above);
+                next = s.sup.as_deref();
+            }
+        }
         Ok(Schema {
             default_syntax: d.default_syntax,
             attrs: d.attributes.clone(),
@@ -308,7 +402,21 @@ impl Schema {
                 .map(|c| c.to_ascii_lowercase())
                 .collect(),
             strict_dn: d.strict_dn_attribute_types,
+            reject_hex_dn: d.reject_hex_dn_values,
+            subtypes,
+            supertypes,
         })
+    }
+
+    /// Keys of the subtypes of the attribute with canonical key `key`: a filter or a
+    /// selection naming `key` covers them.
+    pub fn subtypes(&self, key: &str) -> &[String] {
+        self.subtypes.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    /// Keys of the supertypes of the attribute with canonical key `key`.
+    pub fn supertypes(&self, key: &str) -> &[String] {
+        self.supertypes.get(key).map_or(&[], Vec::as_slice)
     }
 
     /// Whether the schema defines object classes (schema checks are possible).
@@ -321,6 +429,119 @@ impl Schema {
         self.class_by_name
             .get(&name.trim().to_ascii_lowercase())
             .and_then(|&i| self.classes.get(i))
+    }
+
+    /// Indexes of the classes `values` names and of all their superclasses (bounded).
+    fn closure<'a>(&self, values: impl Iterator<Item = &'a [u8]>) -> Vec<usize> {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut stack: Vec<usize> = values
+            .filter_map(|v| {
+                let name = String::from_utf8_lossy(v);
+                self.class_by_name
+                    .get(&name.trim().to_ascii_lowercase())
+                    .copied()
+            })
+            .collect();
+        while let Some(i) = stack.pop() {
+            if seen.contains(&i) || seen.len() > 256 {
+                continue;
+            }
+            seen.push(i);
+            let Some(c) = self.classes.get(i) else {
+                continue;
+            };
+            for s in &c.sup {
+                if let Some(&j) = self.class_by_name.get(&s.to_ascii_lowercase()) {
+                    stack.push(j);
+                }
+            }
+        }
+        seen
+    }
+
+    /// Superclasses of the classes `values` names that `values` does not list itself. An
+    /// entry has them implicitly (RFC 4512 §2.4).
+    pub fn implied_classes(&self, values: &[&[u8]]) -> Vec<&str> {
+        let listed: HashSet<usize> = values
+            .iter()
+            .filter_map(|v| {
+                let name = String::from_utf8_lossy(v);
+                self.class_by_name
+                    .get(&name.trim().to_ascii_lowercase())
+                    .copied()
+            })
+            .collect();
+        self.closure(values.iter().copied())
+            .into_iter()
+            .filter(|i| !listed.contains(i))
+            .filter_map(|i| self.classes.get(i))
+            .map(|c| c.name.as_str())
+            .collect()
+    }
+
+    /// The first of the objectClass `values` that requires the attribute `key`, by itself
+    /// or through its superclasses.
+    pub fn requiring_class(&self, values: &[&[u8]], key: &str) -> Option<&str> {
+        values.iter().find_map(|v| {
+            let requires = self
+                .closure(std::iter::once(*v))
+                .into_iter()
+                .filter_map(|i| self.classes.get(i))
+                .any(|c| c.must.iter().any(|m| self.canonical(m) == key));
+            requires
+                .then(|| self.object_class(&String::from_utf8_lossy(v)))
+                .flatten()
+                .map(|c| c.name.as_str())
+        })
+    }
+
+    /// The structural object class of an entry with the objectClass `values`: the structural
+    /// class every other structural one among them and their superclasses is a superclass
+    /// of. `Ok(None)` when there is none; `Err` when the structural classes do not form one
+    /// chain (RFC 4512 §2.4.2).
+    #[allow(clippy::result_unit_err)]
+    pub fn structural_class(&self, values: &[&[u8]]) -> Result<Option<&ObjectClassDef>, ()> {
+        let structural: Vec<&ObjectClassDef> = self
+            .closure(values.iter().copied())
+            .into_iter()
+            .filter_map(|i| self.classes.get(i))
+            .filter(|c| c.kind == ObjectClassKind::Structural)
+            .collect();
+        if structural.is_empty() {
+            return Ok(None);
+        }
+        for c in &structural {
+            let chain = self.closure(std::iter::once(c.name.as_bytes()));
+            let covers = structural.iter().all(|other| {
+                chain
+                    .iter()
+                    .filter_map(|&i| self.classes.get(i))
+                    .any(|x| x.name == other.name)
+            });
+            if covers {
+                return Ok(Some(c));
+            }
+        }
+        Err(())
+    }
+
+    /// The first two structural classes named by `values` that are not on one chain.
+    pub fn structural_conflict<'a>(&'a self, values: &[&[u8]]) -> Option<(&'a str, &'a str)> {
+        let mut named = values
+            .iter()
+            .filter_map(|v| self.object_class(&String::from_utf8_lossy(v)))
+            .filter(|c| c.kind == ObjectClassKind::Structural);
+        let first = named.next()?;
+        let above = |of: &ObjectClassDef, name: &str| {
+            self.closure(std::iter::once(of.name.as_bytes()))
+                .into_iter()
+                .filter_map(|i| self.classes.get(i))
+                .any(|c| c.name == name)
+        };
+        named
+            .take(64)
+            .find(|other| !above(first, &other.name) && !above(other, &first.name))
+            .map(|other| (first.name.as_str(), other.name.as_str()))
     }
 
     /// Requirements of the object classes `values` (an entry's objectClass values),
@@ -403,6 +624,18 @@ impl Schema {
             .and_then(|&i| self.attrs.get(i))
     }
 
+    /// Names, aliases and OIDs of the attributes whose values are passwords.
+    pub(crate) fn password_names(&self) -> impl Iterator<Item = &str> {
+        self.attrs
+            .iter()
+            .filter(|a| a.password.is_some())
+            .flat_map(|a| {
+                std::iter::once(a.name.as_str())
+                    .chain(a.aliases.iter().map(String::as_str))
+                    .chain(a.oid.as_deref())
+            })
+    }
+
     /// Canonical key of `desc`: the primary name lower-cased, or `desc` lower-cased without
     /// options when the schema does not list it.
     pub fn canonical(&self, desc: &str) -> String {
@@ -410,6 +643,40 @@ impl Schema {
             Some(a) => a.name.to_ascii_lowercase(),
             None => base_name(desc),
         }
+    }
+
+    /// The key of the description `desc` where tagging options name a variant of their own: the
+    /// type's key, then the options lower-cased, sorted and without repeats. The `binary`
+    /// transfer option and `range=` name no variant.
+    pub fn variant_key(&self, desc: &str) -> String {
+        let mut options: Vec<String> = desc
+            .split(';')
+            .skip(1)
+            .map(str::to_ascii_lowercase)
+            .filter(|o| !o.is_empty() && o != "binary" && !o.starts_with("range="))
+            .collect();
+        options.sort_unstable();
+        options.dedup();
+        let mut key = self.canonical(desc);
+        for o in &options {
+            key.push(';');
+            key.push_str(o);
+        }
+        key
+    }
+
+    /// Whether the description with key `wanted` names the attribute with key `held`: the same
+    /// type or a supertype of it, with no option that `held` lacks. Both keys are as
+    /// [`Schema::variant_key`] or [`Schema::canonical`] make them: the options are sorted, so
+    /// the cost is linear in them.
+    pub fn names(&self, wanted: &str, held: &str) -> bool {
+        let (wanted_type, wanted_options) = wanted.split_once(';').unwrap_or((wanted, ""));
+        let (held_type, held_options) = held.split_once(';').unwrap_or((held, ""));
+        let mut held = held_options.split(';');
+        (wanted_type == held_type || self.supertypes(held_type).iter().any(|s| s == wanted_type))
+            && wanted_options
+                .split(';')
+                .all(|o| o.is_empty() || held.any(|h| h == o))
     }
 
     /// Whether the schema lists `desc`.
@@ -454,13 +721,58 @@ impl Schema {
                 }
             }
         }
+        if self.reject_hex_dn && has_hex_value(s) {
+            return Err(dn::DnError("value in hexadecimal form".into()));
+        }
         dn::normalize_with(s, &|t| self.canonical(t))
     }
 
+    /// Classifies the options of `desc` for a server whose tagging options are those
+    /// starting with one of `known` (`lang-`).
+    pub fn description_kind(&self, desc: &str, known: &[String]) -> DescriptionKind {
+        let mut parts = desc.split(';');
+        let name = parts.next().unwrap_or_default();
+        let mut kind = DescriptionKind::Attribute;
+        for option in parts {
+            let option = option.to_ascii_lowercase();
+            if option == "binary" && self.attr(name).is_some_and(|a| a.binary_transfer) {
+                continue;
+            }
+            if !known
+                .iter()
+                .any(|p| !p.is_empty() && option.starts_with(&p.to_ascii_lowercase()))
+            {
+                return DescriptionKind::Unrecognised;
+            }
+            kind = DescriptionKind::Variant;
+        }
+        kind
+    }
+
     /// Normalised form of `v` under the syntax of `desc`, or `None` if `v` is not a valid
-    /// value of that syntax. Used for equality, substrings, ordering and index keys.
+    /// value of that syntax. Used for equality and index keys. An objectClass value naming
+    /// a class of the schema (by name, alias or OID) takes that class's one form.
     pub fn normalize(&self, desc: &str, v: &[u8]) -> Option<Vec<u8>> {
-        self.normalize_syntax(self.syntax(desc), v)
+        let key = self.canonical(desc);
+        self.normalize_value_of(&key, self.syntax(desc), v)
+    }
+
+    /// As [`Schema::normalize`] for the canonical key `key`, comparing under `syntax`.
+    pub fn normalize_value_of(&self, key: &str, syntax: Syntax, v: &[u8]) -> Option<Vec<u8>> {
+        if key == OBJECT_CLASS_KEY
+            && let Some(class) = self.class_key(v)
+        {
+            return Some(class);
+        }
+        self.normalize_syntax(syntax, v)
+    }
+
+    /// The equality form of an objectClass value: the primary name, lower-cased, of the
+    /// class it names by name, alias or OID. `None` when the schema defines no such class.
+    pub fn class_key(&self, v: &[u8]) -> Option<Vec<u8>> {
+        let name = std::str::from_utf8(v).ok()?;
+        self.object_class(name)
+            .map(|c| c.name.to_ascii_lowercase().into_bytes())
     }
 
     /// Normalised form of `v` under `syntax`.

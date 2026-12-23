@@ -493,6 +493,21 @@ pub struct LimitsPersona {
     /// Largest field of an RDSTLS Authentication Request, in bytes.
     #[serde(default = "default_max_rdstls_field_len")]
     pub max_rdstls_field_len: u16,
+    /// Milliseconds spent reading what a client that can no longer be answered had sent.
+    /// Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read then, at most.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2_000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 fn default_max_rdstls_field_len() -> u16 {
@@ -713,6 +728,9 @@ impl RdpPersona {
         if l.max_credssp_message_len < 16 || l.max_credssp_rounds == 0 || l.max_mcs_pdus == 0 {
             return err("limits too small".to_owned());
         }
+        if l.close_grace_ms > 60_000 || l.close_grace_bytes > 1 << 24 {
+            return err("close grace too large".to_owned());
+        }
         if self.may_select(SecurityProtocol::Rdp) && !m.block_order.contains(&ServerBlock::Security)
         {
             return err("selecting rdp requires a security block in mcs.block_order".to_owned());
@@ -740,7 +758,7 @@ pub const ENCRYPTION_METHOD_40BIT: u32 = 0x0000_0001;
 pub const ENCRYPTION_METHOD_128BIT: u32 = 0x0000_0002;
 /// `ENCRYPTION_METHOD_56BIT`.
 pub const ENCRYPTION_METHOD_56BIT: u32 = 0x0000_0008;
-/// `ENCRYPTION_METHOD_FIPS` (not implemented).
+/// `ENCRYPTION_METHOD_FIPS` (Triple DES, only at `encryptionLevel` 4).
 pub const ENCRYPTION_METHOD_FIPS: u32 = 0x0000_0010;
 
 /// Standard RDP security ([MS-RDPBCGR] 5.3): what `TS_UD_SC_SEC1` carries and how the server
@@ -749,11 +767,12 @@ pub const ENCRYPTION_METHOD_FIPS: u32 = 0x0000_0010;
 #[serde(deny_unknown_fields)]
 pub struct StandardSecurityPersona {
     /// Encryption methods the server accepts, most preferred first: `0x01` (40-bit), `0x02`
-    /// (128-bit), `0x08` (56-bit). The first one the client offers is selected. FIPS is not
-    /// implemented.
+    /// (128-bit), `0x08` (56-bit), `0x10` (FIPS). The first one the client offers is
+    /// selected.
     pub method_preference: Vec<u32>,
-    /// `encryptionLevel`: 1 (low: client-to-server only), 2 (client compatible) or 3 (high).
-    /// 0 (none) selects no method and sends no random or certificate.
+    /// `encryptionLevel`: 1 (low: client-to-server only), 2 (client compatible), 3 (high) or
+    /// 4 (FIPS, whose only method is `0x10`). 0 (none) selects no method and sends no random
+    /// or certificate.
     pub encryption_level: u32,
     /// When the client's `encryptionMethods` is zero, read `extEncryptionMethods` instead
     /// (the French-locale clients of [MS-RDPBCGR] 2.2.1.3.3).
@@ -820,22 +839,27 @@ impl StandardSecurityPersona {
     /// Checks that the engine can honour every value.
     pub fn validate(&self) -> Result<(), PersonaError> {
         let err = |m: &str| Err(PersonaError(format!("standard_security: {m}")));
-        if self.encryption_level > 3 {
-            return err("encryption_level must be 0..=3 (FIPS is not implemented)");
+        if self.encryption_level > 4 {
+            return err("encryption_level must be 0..=4");
         }
         if self.encryption_level > 0 {
             if self.method_preference.is_empty() {
                 return err("method_preference is empty");
             }
-            if self.method_preference.iter().any(|m| {
-                ![
+            let allowed: &[u32] = if self.encryption_level == 4 {
+                &[ENCRYPTION_METHOD_FIPS]
+            } else {
+                &[
                     ENCRYPTION_METHOD_40BIT,
                     ENCRYPTION_METHOD_56BIT,
                     ENCRYPTION_METHOD_128BIT,
                 ]
-                .contains(m)
-            }) {
-                return err("method_preference holds a method other than 0x01, 0x02, 0x08");
+            };
+            if self.method_preference.iter().any(|m| !allowed.contains(m)) {
+                return err(
+                    "method_preference: 0x10 goes with encryption_level 4, 0x01, 0x02 and \
+                     0x08 with levels 1 to 3",
+                );
             }
         }
         if self.server_certificate.is_empty()
@@ -996,6 +1020,13 @@ pub enum ServerActivationPdu {
         action: u16,
         grant_id: IdSource,
         control_id: IdSource,
+    },
+    /// Save Session Info PDU with a fresh auto-reconnect cookie ([MS-RDPBCGR] 5.5). Sent only
+    /// to an accepted session, and only when the handler has a
+    /// [`crate::reconnect::ReconnectStore`].
+    AutoReconnectCookie {
+        /// Session number of the first principal given a cookie.
+        first_logon_id: u32,
     },
     /// Font Map PDU (`PDUTYPE2_FONTMAP`).
     FontMap {

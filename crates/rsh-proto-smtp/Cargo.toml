@@ -12,6 +12,7 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 hex = { workspace = true }
 hmac = { workspace = true }
+ipnet = { version = "2.12", features = ["serde"] }
 md-5 = { workspace = true }
 rsh-base = { workspace = true }
 serde = { workspace = true }

@@ -44,10 +44,22 @@ variables {
   state_passphrase = "test-only-placeholder-passphrase-not-a-secret"
   images           = { hcloud = "img-placeholder", scaleway = "img-placeholder" }
   sensors = {
-    s1 = { provider = "hcloud", location = "hel1", server_type = "type-placeholder", hostname = "vm-a1", sensor_config = { decoys = ["198.51.100.1/32"], farm_nodes = [] } }
-    s2 = { provider = "scaleway", location = "nl-ams-1", server_type = "type-placeholder", hostname = "vm-b2", sensor_config = { decoys = ["198.51.100.2/32"], farm_nodes = [] } }
+    s1 = { provider = "hcloud", location = "hel1", server_type = "type-placeholder", hostname = "vm-a1", sensor_config = { decoys = ["198.51.100.1/32"], farm_nodes = [], control = { url = "https://nodes.example.net:8443/api/v1/nodes/desired-state", trusted_keys = {} } } }
+    s2 = { provider = "scaleway", location = "nl-ams-1", server_type = "type-placeholder", hostname = "vm-b2", sensor_config = { decoys = ["198.51.100.2/32"], farm_nodes = [], control = { url = "https://nodes.example.net:8443/api/v1/nodes/desired-state", trusted_keys = {} } } }
   }
   tunnel_keys = { s1 = "PLACEHOLDER-KEY-NOT-A-SECRET", s2 = "PLACEHOLDER-KEY-NOT-A-SECRET" }
+  node_credentials = {
+    s1 = { node_token = "PLACEHOLDER-TOKEN-NOT-A-SECRET", ca = "PLACEHOLDER-CA" }
+    s2 = { node_token = "PLACEHOLDER-TOKEN-NOT-A-SECRET", ca = "PLACEHOLDER-CA" }
+  }
+}
+
+run "warns_about_a_sensor_without_kill_switches" {
+  command = plan
+  variables {
+    node_credentials = { s1 = { node_token = "PLACEHOLDER-TOKEN-NOT-A-SECRET", ca = "PLACEHOLDER-CA" } }
+  }
+  expect_failures = [check.signed_kill_switches]
 }
 
 run "plan_sensors" {

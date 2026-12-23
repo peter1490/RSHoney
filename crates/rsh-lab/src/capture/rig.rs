@@ -22,6 +22,7 @@ use crate::capture::model::{
 };
 use crate::capture::tls::{TapIo, WireLog, client_config, server_name, version_name};
 use crate::corpus::{CloseMode, Probe, RecvSpec, Step, TransportKind, Until};
+use crate::isolation::{RigStream, Route};
 use crate::placeholder::{ExpandCtx, Expansion, Piece, V2Ctx, flatten, region_lengths};
 use crate::target::TargetDef;
 
@@ -70,10 +71,56 @@ pub struct RawRun {
     pub wire: Option<(Vec<u8>, Vec<u8>, Vec<ChunkEvent>)>,
 }
 
-type TlsStream = tokio_rustls::client::TlsStream<TapIo<TcpStream>>;
+/// What a connection runs over: a socket, or the pipe into a reference without network.
+enum Stream {
+    Socket(TcpStream),
+    Pipe(Box<dyn RigStream>),
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Socket(s) => Pin::new(s).poll_read(cx, buf),
+            Stream::Pipe(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Stream::Socket(s) => Pin::new(s).poll_write(cx, data),
+            Stream::Pipe(s) => Pin::new(s).poll_write(cx, data),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Socket(s) => Pin::new(s).poll_flush(cx),
+            Stream::Pipe(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Stream::Socket(s) => Pin::new(s).poll_shutdown(cx),
+            Stream::Pipe(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
+
+type TlsStream = tokio_rustls::client::TlsStream<TapIo<Stream>>;
 
 enum Conn {
-    Tcp(TapIo<TcpStream>),
+    Tcp(TapIo<Stream>),
     Tls(Box<TlsStream>),
     Udp(UdpSocket),
     Gone,
@@ -81,10 +128,14 @@ enum Conn {
 
 impl Conn {
     fn tcp(&self) -> Option<&TcpStream> {
-        match self {
-            Conn::Tcp(t) => Some(t.get_ref()),
-            Conn::Tls(t) => Some(t.get_ref().0.get_ref()),
-            _ => None,
+        let stream = match self {
+            Conn::Tcp(t) => t.get_ref(),
+            Conn::Tls(t) => t.get_ref().0.get_ref(),
+            _ => return None,
+        };
+        match stream {
+            Stream::Socket(s) => Some(s),
+            Stream::Pipe(_) => None,
         }
     }
 }
@@ -537,9 +588,12 @@ impl Exec<'_> {
         let conn = std::mem::replace(&mut self.conn, Conn::Gone);
         match conn {
             Conn::Tcp(tap) if !closed => {
-                let addr = tap.get_ref().peer_addr().map(|a| a.ip());
+                let addr = match tap.get_ref() {
+                    Stream::Socket(s) => s.peer_addr().ok().map(|a| a.ip()),
+                    Stream::Pipe(_) => None,
+                };
                 let name = sni.or(default_sni);
-                match self.handshake(tap, name, addr.ok(), Some(index)).await {
+                match self.handshake(tap, name, addr, Some(index)).await {
                     Ok(tls) => self.conn = Conn::Tls(Box::new(tls)),
                     Err(e) => {
                         self.note_server_end(OutcomeKind::TlsError, Some(e.clone()));
@@ -558,7 +612,7 @@ impl Exec<'_> {
 
     async fn handshake(
         &mut self,
-        tap: TapIo<TcpStream>,
+        tap: TapIo<Stream>,
         sni: Option<&str>,
         ip: Option<IpAddr>,
         at_step: Option<usize>,
@@ -607,10 +661,16 @@ impl Exec<'_> {
         let mut rec = self.step_record(index, "close", t0);
         match mode {
             CloseMode::Rst => {
-                if let Some(tcp) = self.conn.tcp()
-                    && let Err(e) = tcp.set_zero_linger()
-                {
-                    rec.error = Some(e.to_string());
+                match self.conn.tcp() {
+                    Some(tcp) => {
+                        if let Err(e) = tcp.set_zero_linger() {
+                            rec.error = Some(e.to_string());
+                        }
+                    }
+                    None if matches!(self.conn, Conn::Tcp(_) | Conn::Tls(_)) => {
+                        rec.error = Some("no reset can be sent through the relay".into());
+                    }
+                    None => {}
                 }
                 if self.client_end.is_none() {
                     self.client_end = Some((OutcomeKind::Rst, self.now_us(), None));
@@ -710,7 +770,35 @@ fn unspecified_like(addr: &SocketAddr) -> IpAddr {
 }
 
 /// Executes `probe` once against `target`.
+///
+/// A probe tagged `untrusted` holds what an attacker wrote: it is not sent this way, only by
+/// [`run_isolated`].
 pub async fn run_probe(
+    probe: &Probe,
+    set: &str,
+    target: &TargetDef,
+    cfg: &RigConfig,
+    env: Arc<dyn Env>,
+    ids: &RunIds,
+) -> RawRun {
+    execute(None, probe, set, target, cfg, env, ids).await
+}
+
+/// Executes `probe` once against the reference `route` leads to.
+pub async fn run_isolated(
+    route: &Route,
+    probe: &Probe,
+    set: &str,
+    target: &TargetDef,
+    cfg: &RigConfig,
+    env: Arc<dyn Env>,
+    ids: &RunIds,
+) -> RawRun {
+    execute(Some(route), probe, set, target, cfg, env, ids).await
+}
+
+async fn execute(
+    route: Option<&Route>,
     probe: &Probe,
     set: &str,
     target: &TargetDef,
@@ -781,6 +869,25 @@ pub async fn run_probe(
                 "service {:?} not in target definition",
                 probe.service
             )),
+        ));
+        false
+    } else if let Some(route) = route {
+        addr_used = route.address(&probe.service);
+        match connect_through(&mut ex, probe, route, sni.as_deref()).await {
+            Ok(local) => {
+                client = Some(local);
+                true
+            }
+            Err((kind, detail)) => {
+                ex.server_end = Some((kind, ex.now_us(), Some(detail)));
+                false
+            }
+        }
+    } else if crate::capture::untrusted(probe) {
+        ex.server_end = Some((
+            OutcomeKind::IoError,
+            0,
+            Some("untrusted request: not sent to the target's address".into()),
         ));
         false
     } else {
@@ -1031,6 +1138,44 @@ async fn connect(
     let local = stream
         .local_addr()
         .map_err(|e| (OutcomeKind::IoError, e.to_string()))?;
+    open(ex, Stream::Socket(stream), transport, addr, sni).await?;
+    Ok(local)
+}
+
+/// A connection made by the relay of `route`, inside the reference's network namespace.
+async fn connect_through(
+    ex: &mut Exec<'_>,
+    probe: &Probe,
+    route: &Route,
+    sni: Option<&str>,
+) -> Result<SocketAddr, (OutcomeKind, String)> {
+    let Some(addr) = route.address(&probe.service) else {
+        return Err((OutcomeKind::IoError, "no such service".into()));
+    };
+    if probe.transport == TransportKind::Udp {
+        return Err((OutcomeKind::IoError, "the relay carries TCP only".into()));
+    }
+    let timeout = Duration::from_millis(ex.cfg.connect_timeout_ms);
+    let (stream, local) = match tokio::time::timeout(timeout, route.connect(&probe.service)).await {
+        Err(_) => return Err((OutcomeKind::ConnectTimeout, "connect timeout".into())),
+        Ok(Err(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+            return Err((OutcomeKind::Refused, e.to_string()));
+        }
+        Ok(Err(e)) => return Err((OutcomeKind::IoError, format!("connect: {e}"))),
+        Ok(Ok(c)) => c,
+    };
+    open(ex, Stream::Pipe(stream), probe.transport, addr, sni).await?;
+    Ok(local)
+}
+
+/// Makes `stream`, just connected to `addr`, the connection of this run.
+async fn open(
+    ex: &mut Exec<'_>,
+    stream: Stream,
+    transport: TransportKind,
+    addr: SocketAddr,
+    sni: Option<&str>,
+) -> Result<(), (OutcomeKind, String)> {
     ex.connect_t = ex.now_us();
     let log = Arc::new(Mutex::new(WireLog {
         cap: ex.cfg.max_conn_bytes,
@@ -1049,5 +1194,5 @@ async fn connect(
     } else {
         ex.conn = Conn::Tcp(tap);
     }
-    Ok(local)
+    Ok(())
 }

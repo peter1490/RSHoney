@@ -94,6 +94,7 @@ use super::{Endpoint, EndpointStatus, Frontend, FrontendCounters, Inbound};
 use crate::catalog::Catalog;
 use crate::config::FrontendConfig;
 use crate::error::FarmError;
+use crate::safety::KilledSensors;
 
 /// How often the dispatcher sweeps idle flows and snapshots the hub's counters.
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
@@ -379,6 +380,12 @@ pub struct TunnelFrontend {
     socket: Option<SocketFrontend>,
     hosts: tokio::sync::Mutex<HashMap<IpAddr, HostRun>>,
     applied: tokio::sync::Mutex<BTreeMap<String, PlannedSensor>>,
+    /// The last desired state, for when only the switches change.
+    desired: Mutex<Option<Arc<DesiredState>>>,
+    /// Sensors a kill switch covers.
+    killed: Mutex<KilledSensors>,
+    /// The endpoints asked for, re-served when a switch moves addresses.
+    endpoints: tokio::sync::Mutex<Vec<Endpoint>>,
     personas: Mutex<HashMap<IpAddr, String>>,
     bound: Mutex<Vec<(Endpoint, SocketAddr)>>,
     shutdown: CancellationToken,
@@ -497,12 +504,15 @@ impl TunnelFrontend {
             socket: socket_fe,
             hosts: tokio::sync::Mutex::new(HashMap::new()),
             applied: tokio::sync::Mutex::new(BTreeMap::new()),
+            desired: Mutex::new(None),
+            killed: Mutex::new(KilledSensors::default()),
+            endpoints: tokio::sync::Mutex::new(Vec::new()),
             personas: Mutex::new(HashMap::new()),
             bound: Mutex::new(Vec::new()),
             shutdown,
             tasks: Mutex::new(tasks),
         });
-        this.apply_sensors(None).await;
+        this.apply_sensors().await;
         tracing::info!(
             target: "rsh_farm::tunnel",
             listen = %local_addr,
@@ -650,19 +660,44 @@ impl TunnelFrontend {
     /// address ownership and stack personas. Called before the reconciler sets endpoints.
     pub async fn set_desired(&self, state: &DesiredState) {
         *self.personas.lock() = sensors::stack_personas(&self.shared.cfg, Some(state));
-        self.apply_sensors(Some(state)).await;
+        *self.desired.lock() = Some(Arc::new(state.clone()));
+        self.apply_sensors().await;
     }
 
-    async fn apply_sensors(&self, state: Option<&DesiredState>) {
+    /// Takes the authorisation of the sensors in `killed` away (their flows are forgotten and
+    /// their addresses withdrawn) and gives it back to those no longer in it.
+    pub async fn set_killed(&self, killed: KilledSensors) {
+        {
+            let mut current = self.killed.lock();
+            if *current == killed {
+                return;
+            }
+            *current = killed;
+        }
+        self.apply_sensors().await;
+        let endpoints = self.endpoints.lock().await;
+        for status in self.serve_endpoints(endpoints.clone()).await {
+            if let Err(e) = status.bound {
+                tracing::warn!(target: "rsh_farm::tunnel", endpoint = %status.endpoint, error = %e, "endpoint not served");
+            }
+        }
+    }
+
+    async fn apply_sensors(&self) {
         let shared = &self.shared;
-        let plan = sensors::plan(&shared.cfg, state);
+        let mut applied = self.applied.lock().await;
+        // Read under the lock, so that the latest state and switches are the ones applied.
+        let state = self.desired.lock().clone();
+        let killed = self.killed.lock().clone();
+        let mut plan = sensors::plan(&shared.cfg, state.as_deref());
+        plan.sensors.retain(|id, _| !killed.covers(id));
         for (sensor, reason) in plan.refused {
             shared.event(TunnelEvent::SensorRefused { sensor, reason });
         }
-        let mut applied = self.applied.lock().await;
         let gone: Vec<(String, &'static str)> = applied
             .iter()
             .filter_map(|(id, cur)| match plan.sensors.get(id) {
+                None if killed.covers(id) => Some((id.clone(), "kill switch")),
                 None => Some((id.clone(), "no longer authorised")),
                 Some(p)
                     if p.public_key != cur.public_key
@@ -913,6 +948,95 @@ impl TunnelFrontend {
 
     /// Serves `address` with exactly these ports (starting its stack, or changing the
     /// running one in place). `Ok` carries the ports that could not be served.
+    /// Serves `endpoints` on the addresses the authorised sensors carry. The caller holds
+    /// `self.endpoints`.
+    async fn serve_endpoints(&self, endpoints: Vec<Endpoint>) -> Vec<EndpointStatus> {
+        let owned: HashSet<IpAddr> = self.shared.routes.read().keys().copied().collect();
+        let (tunnel, other): (Vec<Endpoint>, Vec<Endpoint>) = endpoints
+            .into_iter()
+            .partition(|e| owned.contains(&e.addr.ip()));
+        let mut wanted: BTreeMap<IpAddr, (BTreeSet<u16>, BTreeSet<u16>)> = BTreeMap::new();
+        for e in &tunnel {
+            let w = wanted.entry(e.addr.ip()).or_default();
+            match e.transport {
+                Transport::Tcp => w.0.insert(e.addr.port()),
+                Transport::Udp => w.1.insert(e.addr.port()),
+            };
+        }
+        let personas = self.personas.lock().clone();
+        let mut hosts = self.hosts.lock().await;
+        let stale: Vec<IpAddr> = hosts
+            .keys()
+            .filter(|a| !wanted.contains_key(a))
+            .copied()
+            .collect();
+        for a in stale {
+            if let Some(h) = hosts.remove(&a) {
+                self.stop_host(h, "no endpoint left").await;
+            }
+            self.shared.flows.lock().forget_local(a);
+        }
+        let mut results: HashMap<IpAddr, Result<(), String>> = HashMap::new();
+        let mut port_failures: HashMap<(IpAddr, Transport, u16), String> = HashMap::new();
+        for (address, (tcp, udp)) in wanted {
+            let persona = sensors::persona_for(&self.shared.cfg, &personas, address);
+            let r = self
+                .ensure_host(&mut hosts, address, tcp, udp, persona)
+                .await;
+            let r = match r {
+                Ok(failed) => {
+                    for (t, p, e) in failed {
+                        TunnelMetrics::inc(&self.shared.metrics.host_failures);
+                        tracing::error!(target: "rsh_farm::tunnel", %address, port = p, error = %e, "cannot serve decoy port");
+                        port_failures.insert((address, t, p), e);
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    TunnelMetrics::inc(&self.shared.metrics.host_failures);
+                    tracing::error!(target: "rsh_farm::tunnel", %address, error = %e, "cannot serve decoy address");
+                    Err(e)
+                }
+            };
+            results.insert(address, r);
+        }
+        drop(hosts);
+        let mut out = Vec::with_capacity(tunnel.len().saturating_add(other.len()));
+        let mut bound = Vec::new();
+        for e in tunnel {
+            let r = match port_failures.get(&(e.addr.ip(), e.transport, e.addr.port())) {
+                Some(why) => Err(why.clone()),
+                None => results
+                    .get(&e.addr.ip())
+                    .cloned()
+                    .unwrap_or_else(|| Err("not served".into())),
+            };
+            if r.is_ok() {
+                bound.push((e, e.addr));
+            }
+            out.push(EndpointStatus {
+                endpoint: e,
+                bound: r.map(|()| e.addr),
+            });
+        }
+        match &self.socket {
+            Some(s) => {
+                out.extend(s.set_endpoints(other).await);
+                bound.extend(s.bound());
+            }
+            None => {
+                for e in other {
+                    out.push(EndpointStatus {
+                        endpoint: e,
+                        bound: Err(format!("no tunnel sensor carries {}", e.addr.ip())),
+                    });
+                }
+            }
+        }
+        *self.bound.lock() = bound;
+        out
+    }
+
     async fn ensure_host(
         &self,
         hosts: &mut HashMap<IpAddr, HostRun>,
@@ -1038,90 +1162,9 @@ impl Frontend for TunnelFrontend {
 
     fn set_endpoints(&self, endpoints: Vec<Endpoint>) -> BoxFuture<'_, Vec<EndpointStatus>> {
         Box::pin(async move {
-            let owned: HashSet<IpAddr> = self.shared.routes.read().keys().copied().collect();
-            let (tunnel, other): (Vec<Endpoint>, Vec<Endpoint>) = endpoints
-                .into_iter()
-                .partition(|e| owned.contains(&e.addr.ip()));
-            let mut wanted: BTreeMap<IpAddr, (BTreeSet<u16>, BTreeSet<u16>)> = BTreeMap::new();
-            for e in &tunnel {
-                let w = wanted.entry(e.addr.ip()).or_default();
-                match e.transport {
-                    Transport::Tcp => w.0.insert(e.addr.port()),
-                    Transport::Udp => w.1.insert(e.addr.port()),
-                };
-            }
-            let personas = self.personas.lock().clone();
-            let mut hosts = self.hosts.lock().await;
-            let stale: Vec<IpAddr> = hosts
-                .keys()
-                .filter(|a| !wanted.contains_key(a))
-                .copied()
-                .collect();
-            for a in stale {
-                if let Some(h) = hosts.remove(&a) {
-                    self.stop_host(h, "no endpoint left").await;
-                }
-                self.shared.flows.lock().forget_local(a);
-            }
-            let mut results: HashMap<IpAddr, Result<(), String>> = HashMap::new();
-            let mut port_failures: HashMap<(IpAddr, Transport, u16), String> = HashMap::new();
-            for (address, (tcp, udp)) in wanted {
-                let persona = sensors::persona_for(&self.shared.cfg, &personas, address);
-                let r = self
-                    .ensure_host(&mut hosts, address, tcp, udp, persona)
-                    .await;
-                let r = match r {
-                    Ok(failed) => {
-                        for (t, p, e) in failed {
-                            TunnelMetrics::inc(&self.shared.metrics.host_failures);
-                            tracing::error!(target: "rsh_farm::tunnel", %address, port = p, error = %e, "cannot serve decoy port");
-                            port_failures.insert((address, t, p), e);
-                        }
-                        Ok(())
-                    }
-                    Err(e) => {
-                        TunnelMetrics::inc(&self.shared.metrics.host_failures);
-                        tracing::error!(target: "rsh_farm::tunnel", %address, error = %e, "cannot serve decoy address");
-                        Err(e)
-                    }
-                };
-                results.insert(address, r);
-            }
-            drop(hosts);
-            let mut out = Vec::with_capacity(tunnel.len().saturating_add(other.len()));
-            let mut bound = Vec::new();
-            for e in tunnel {
-                let r = match port_failures.get(&(e.addr.ip(), e.transport, e.addr.port())) {
-                    Some(why) => Err(why.clone()),
-                    None => results
-                        .get(&e.addr.ip())
-                        .cloned()
-                        .unwrap_or_else(|| Err("not served".into())),
-                };
-                if r.is_ok() {
-                    bound.push((e, e.addr));
-                }
-                out.push(EndpointStatus {
-                    endpoint: e,
-                    bound: r.map(|()| e.addr),
-                });
-            }
-            match &self.socket {
-                Some(s) => {
-                    out.extend(s.set_endpoints(other).await);
-                    bound.extend(s.bound());
-                }
-                None => {
-                    for e in other {
-                        out.push(EndpointStatus {
-                            endpoint: e,
-                            bound: Err(format!("no tunnel sensor carries {}", e.addr.ip())),
-                        });
-                    }
-                }
-            }
-            *self.bound.lock() = bound;
-            out
+            let mut current = self.endpoints.lock().await;
+            current.clone_from(&endpoints);
+            self.serve_endpoints(endpoints).await
         })
     }
 

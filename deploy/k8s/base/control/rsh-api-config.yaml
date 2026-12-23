@@ -1,0 +1,60 @@
+# Configuration of rsh-api (crates/rsh-api, `DeployConfig`): it refuses unknown
+# keys, and deploy/tests/config/run.sh loads this file with `rsh-api --check`.
+# No secret here: store passwords and key files come from Secrets
+# (secrets/external-secrets.yaml), mounted or set in rsh-api.yaml. The overlays
+# replace the example.net names with their own.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rsh-api-config
+  namespace: rsh-control
+  labels:
+    app.kubernetes.io/name: rsh-api
+data:
+  api.toml: |
+    [api]
+    # People (behind the SSO proxy). Nodes and metrics go through the
+    # node-gateway sidecar, which reaches this listener on the pod's loopback.
+    listen = "0.0.0.0:8080"
+    hsts = true
+
+    [oidc]
+    issuer = "https://idp.example.net"
+    audience = "rsh-api"
+    groups_claim = "groups"
+    console_client_id = "rsh-console"
+    cli_client_id = "rsh-cli"
+
+    [signing]
+    key_file = "/var/run/secrets/rsh/api-keys/fleet-signing.key"
+
+    [sealing]
+    key_file = "/var/run/secrets/rsh/api-keys/sealing.keys"
+
+    [credentials]
+    keys_file = "/var/run/secrets/rsh/api-keys/credential-keys.yaml"
+
+    [delivery]
+    # Private, loopback, link-local and other special-purpose addresses are
+    # refused unless listed in allow_networks (the SOC's receivers). Put the
+    # decoy prefixes and anything that must never be sent to in deny_networks.
+    enabled = true
+    allow_networks = []
+    deny_networks = []
+    miss_surge = 20
+    # Live-pin and kill-switch notifications (both or neither).
+    # notification_url = "https://alerts.example.net/rsh"
+    # notification_secret_file = "/var/run/secrets/rsh/api-keys/notification-secret"
+
+    # [detection] rule_export_dir is unset: exported rules are files, and two
+    # replicas with scratch volumes would each keep their own. Set it to a
+    # volume both share to enable export; until then it answers not_configured.
+
+    [evidence]
+    recorder_keys_file = "/etc/rsh/api/recorder-keys.yaml"
+
+  # Public keys of the farm nodes' recording manifests, one per node: rsh-farm
+  # logs its key id and public key at start. Empty: custody records cannot say
+  # which node sealed a recording.
+  recorder-keys.yaml: |
+    []

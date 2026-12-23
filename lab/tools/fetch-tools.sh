@@ -59,11 +59,11 @@ if [[ "$WPDB" == 1 ]]; then
   db="$TOOLS_CACHE/wpscan-db"
   mkdir -p "$db"
   lab_log "updating the wpscan database (data.wpscan.org)"
-  docker run --rm --name "rshlab-tool-wpscan-update-$$" -v "$db:/wpscan/.wpscan/db" "$WPSCAN_IMAGE" --update
+  docker run --rm --ulimit core=1:1 --name "rshlab-tool-wpscan-update-$$" -v "$db:/wpscan/.wpscan/db" "$WPSCAN_IMAGE" --update
   [[ -f "$db/metadata.json" ]] || lab_die "wpscan database update failed"
   # shellcheck disable=SC2094  # find skips SHA256SUMS, the file being written
   (cd "$db" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS)
 fi
 
-docker run --rm --network none "$WEBTOOLS_IMAGE" sh -c 'whatweb --version; nuclei -version 2>&1 | grep -i "engine version"'
+docker run --rm --ulimit core=1:1 --network none "$WEBTOOLS_IMAGE" sh -c 'whatweb --version; nuclei -version 2>&1 | grep -i "engine version"'
 lab_log "tools ready"

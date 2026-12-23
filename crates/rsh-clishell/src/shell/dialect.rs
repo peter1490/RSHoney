@@ -19,12 +19,88 @@ use crate::timefmt::Locale;
 
 /// Names of the built-ins implemented in Rust. A dialect maps its command names to them.
 pub const BUILTINS: &[&str] = &[
-    "cd", "pwd", "echo", "printf", "export", "unset", "env", "true", "false", "exit", "history",
-    "which", "type", "command", "sleep", "ls", "cat", "head", "tail", "wc", "grep", "sort", "uniq",
-    "cut", "tr", "awk", "base64", "touch", "mkdir", "rm", "rmdir", "cp", "mv", "chmod", "ln",
-    "wget", "curl", "tftp", "ftpget", "sh", "source", "busybox", "nohup", "test", "read", "local",
-    "return", "shift", "set", "break", "continue", "eval", "let", "jobs", "wait", "seq", "expr",
+    "cd",
+    "pwd",
+    "echo",
+    "printf",
+    "export",
+    "unset",
+    "env",
+    "true",
+    "false",
+    "exit",
+    "history",
+    "which",
+    "type",
+    "command",
+    "sleep",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "grep",
+    "sort",
+    "uniq",
+    "cut",
+    "tr",
+    "awk",
+    "base64",
+    "touch",
+    "mkdir",
+    "rm",
+    "rmdir",
+    "cp",
+    "mv",
+    "chmod",
+    "ln",
+    "wget",
+    "curl",
+    "tftp",
+    "ftpget",
+    "sh",
+    "source",
+    "busybox",
+    "nohup",
+    "test",
+    "read",
+    "local",
+    "return",
+    "shift",
+    "set",
+    "break",
+    "continue",
+    "eval",
+    "let",
+    "jobs",
+    "wait",
+    "seq",
+    "expr",
     "stat",
+    "trap",
+    "kill",
+    "exec",
+    "declare",
+    "fg",
+    "bg",
+    "readonly",
+    "getopts",
+    "mapfile",
+    "readarray",
+    "dd",
+    "tee",
+    "xargs",
+    "sed",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "od",
+    "hexdump",
+    "umask",
+    "ulimit",
+    "alias",
+    "unalias",
+    "date",
 ];
 
 /// A shell dialect (bash on a distribution, busybox `ash` on an appliance…).
@@ -92,6 +168,28 @@ pub struct ShellDialect {
     /// Static data for templates (`data`).
     #[serde(default)]
     pub data: serde_json::Value,
+    /// Shell variables set at the start and not exported, templates like `env` (`UID`,
+    /// `BASH_VERSION`).
+    #[serde(default)]
+    pub variables: IndexMap<String, String>,
+    /// Names among `variables` that cannot be changed.
+    #[serde(default)]
+    pub readonly_variables: Vec<String>,
+    /// Variables the shell computes itself. One that is not named does not exist.
+    #[serde(default)]
+    pub computed: ComputedVars,
+}
+
+/// Names and limits of the variables a shell computes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ComputedVars {
+    /// A new number at every read (`RANDOM`).
+    pub random: Option<String>,
+    /// The largest number `random` gives.
+    pub random_max: u32,
+    /// An array of the statuses of the last pipeline's commands (`PIPESTATUS`).
+    pub pipeline_status: Option<String>,
 }
 
 /// How a command is answered.
@@ -186,6 +284,8 @@ pub struct EchoSpec {
     pub options: bool,
     /// `\xHH` is understood.
     pub hex_escapes: bool,
+    /// `\NNN` is an octal escape, without the leading `0` of `\0NNN`.
+    pub octal_without_zero: bool,
 }
 
 impl Default for EchoSpec {
@@ -194,6 +294,7 @@ impl Default for EchoSpec {
             escapes_by_default: false,
             options: true,
             hex_escapes: true,
+            octal_without_zero: false,
         }
     }
 }
@@ -264,9 +365,26 @@ impl ShellDialect {
         })
     }
 
+    /// What is missing from a dialect that works without it, but looks less like the shell
+    /// it stands for.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if self.continuation_prompt.is_none() {
+            w.push(
+                "continuation_prompt is absent: an unfinished command is waited for without \
+                 a prompt, which no shell does"
+                    .to_owned(),
+            );
+        }
+        w
+    }
+
     /// Validates and compiles.
     pub fn compile(self, fuel: u64) -> Result<Arc<CompiledShell>, DialectError> {
         self.terminal.validate("terminal")?;
+        for warning in self.warnings() {
+            tracing::warn!(dialect = %self.name, "{warning}");
+        }
         let templates = Templates::new(&self.templates, &self.syntax, fuel, &self.locale)?;
         templates.check_inline(&self.prompt, "prompt")?;
         for (k, t) in [

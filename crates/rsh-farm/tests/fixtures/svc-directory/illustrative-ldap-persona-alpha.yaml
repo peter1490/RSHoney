@@ -154,7 +154,7 @@ extended:
     anonymous_value: ""
     anonymous: true
     response_name: false
-  - { oid: 1.3.6.1.4.1.4203.1.11.1, kind: password_modify, accept: true, anonymous: false, response_name: false }
+  - { oid: 1.3.6.1.4.1.4203.1.11.1, kind: password_modify, accept: true, anonymous: false, response_name: false, generate: { length: 8, alphabet: abcdefghijkmnpqrstuvwxyz } }
 access:
   never_returned: [userPassword, quotedPassword]
   privileged_filter: "(memberOf=cn=admins,ou=groups,{{base_dn}})"
@@ -206,6 +206,7 @@ referrals:
   outside: { mode: no_such_object }
 writes:
   mode: overlay
+  access: { denied: insufficient_access, rules: [ { who: [anyone] } ] }
   anonymous: anonymous_denied
   max_entries_per_principal: 8
   max_bytes_per_principal: 65536

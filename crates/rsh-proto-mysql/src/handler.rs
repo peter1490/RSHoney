@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use rsh_base::{AuthPolicy, BoxFuture, ConnInfo, RejectAll, TlsUpgrader};
 use tokio_util::sync::CancellationToken;
 
+use crate::budget::PreAuthBudget;
 use crate::classify::{Classifier, Heuristics};
 use crate::events::MyEvent;
 use crate::responder::{MissResponder, QueryResponder};
@@ -37,6 +38,18 @@ pub enum Admission {
 pub trait MyHandler: Send + Sync + 'static {
     /// Receives every event, in order. Must not block.
     fn on_event(&self, conn: &ConnInfo, event: &MyEvent);
+    /// A credential event: `false` when it could not be kept. The engine cuts a password out
+    /// of its other events only once a credential event that reports it was kept. Default:
+    /// [`Self::on_event`], kept.
+    fn on_credential(&self, conn: &ConnInfo, event: &MyEvent) -> bool {
+        self.on_event(conn, event);
+        true
+    }
+    /// Resolves when the handler can take more events; awaited before the engine handles the
+    /// next message of the client. It must resolve within a bound. Default: at once.
+    fn wait_for_room(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
     /// TLS upgrader. `None`: the `ssl` capability is withdrawn from the greeting.
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader>;
     /// Verdict on captured credentials; honey passwords for challenge-response methods.
@@ -47,12 +60,23 @@ pub trait MyHandler: Send + Sync + 'static {
     fn classifier(&self) -> &Classifier;
     /// Destination of uploaded data.
     fn upload_sink(&self) -> &dyn UploadSink;
+    /// The memory budget for connections that have not logged in. The default is one budget
+    /// for the whole process.
+    fn pre_auth_budget(&self) -> Arc<PreAuthBudget> {
+        PreAuthBudget::process()
+    }
     /// Admission control (connection counting is the caller's business).
     fn admit(&self, _conn: &ConnInfo) -> Admission {
         Admission::Accept
     }
     /// Connection id for the greeting (`None`: drawn from the persona range).
     fn connection_id(&self, _conn: &ConnInfo) -> Option<u32> {
+        None
+    }
+    /// The next statement id of a server that numbers prepared statements across its
+    /// connections (persona `mariadb.server_statement_ids`). `None`: each connection numbers
+    /// its own.
+    fn statement_id(&self, _conn: &ConnInfo) -> Option<u32> {
         None
     }
     /// Whether the `caching_sha2_password` cache holds `user` (persona `fast_auth: cached`).
@@ -128,9 +152,11 @@ pub struct MyServices {
     responder: Arc<dyn QueryResponder>,
     classifier: Arc<Classifier>,
     sink: Arc<dyn UploadSink>,
+    pre_auth: Arc<PreAuthBudget>,
     admission: Admission,
     conn_id: Option<u32>,
     next_id: Option<Arc<AtomicU32>>,
+    next_statement: Arc<AtomicU32>,
     auth_cache: Option<Arc<AuthCache>>,
     shutdown: CancellationToken,
 }
@@ -159,9 +185,11 @@ impl MyServices {
             responder,
             classifier: default_classifier(),
             sink: Arc::new(NullUploadSink),
+            pre_auth: PreAuthBudget::process(),
             admission: Admission::Accept,
             conn_id: None,
             next_id: None,
+            next_statement: Arc::new(AtomicU32::new(1)),
             auth_cache: None,
             shutdown: CancellationToken::new(),
         }
@@ -194,6 +222,13 @@ impl MyServices {
     /// Sets the upload sink.
     pub fn with_upload_sink(mut self, s: Arc<dyn UploadSink>) -> Self {
         self.sink = s;
+        self
+    }
+
+    /// Gives the connections served with these services their own budget for bytes held
+    /// before login, instead of the process-wide one.
+    pub fn with_pre_auth_budget(mut self, b: Arc<PreAuthBudget>) -> Self {
+        self.pre_auth = b;
         self
     }
 
@@ -252,6 +287,9 @@ impl MyHandler for MyServices {
     fn upload_sink(&self) -> &dyn UploadSink {
         self.sink.as_ref()
     }
+    fn pre_auth_budget(&self) -> Arc<PreAuthBudget> {
+        Arc::clone(&self.pre_auth)
+    }
     fn admit(&self, _conn: &ConnInfo) -> Admission {
         self.admission
     }
@@ -260,6 +298,9 @@ impl MyHandler for MyServices {
             Some(n) => Some(n.fetch_add(1, Ordering::Relaxed)),
             None => self.conn_id,
         }
+    }
+    fn statement_id(&self, _conn: &ConnInfo) -> Option<u32> {
+        Some(self.next_statement.fetch_add(1, Ordering::Relaxed))
     }
     fn auth_cache_contains(&self, user: &str) -> bool {
         self.auth_cache.as_ref().is_some_and(|c| {

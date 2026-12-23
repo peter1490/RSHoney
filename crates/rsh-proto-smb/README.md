@@ -32,10 +32,35 @@ pub trait SmbHandler: Send + Sync + 'static {
     fn token_exchange(&self) -> &dyn TokenExchangeFactory;          // SESSION_SETUP tokens
     fn filesystem(&self, share: &str, session: &SessionPrincipal)
         -> Option<Arc<dyn SmbFilesystem>>;                          // None => bad_network_name
+    // Optional: account_exists(username, domain) (default: unknown),
+    fn caching_scope(&self, conn: &ConnInfo) -> Option<Arc<CachingScope>>;   // default None
+    // the services and registry behind svcctl and winreg (default: a MemHost per connection),
+    fn host(&self, conn: &ConnInfo) -> Option<Arc<dyn SmbHost>>;
+    // and the start of a service: Some(status) answers it, None leaves it to the persona.
+    fn start_service<'a>(&'a self, conn: &'a ConnInfo, start: &'a ServiceStart)
+        -> BoxFuture<'a, Option<u32>>;
 }
+
+pub struct CachingScope;                       // new(), connections(), locked_files(); see below
+
+pub trait SmbHost: Send + Sync + Debug {       // never runs or touches anything
+    fn services(&self) -> Vec<Service>;
+    fn service(&self, name: &str) -> Option<Service>;
+    fn put_service(&self, service: Service) -> Result<(), HostFull>;
+    fn remove_service(&self, name: &str) -> bool;
+    fn key(&self, path: &str) -> Option<KeyInfo>;                   // "HKLM\\SOFTWARE\\..."
+    fn create_key(&self, path: &str, class: &str) -> Result<bool, HostFull>;   // true: existed
+    fn delete_key(&self, path: &str) -> bool;
+    fn set_value(&self, path: &str, value: RegValue) -> Result<(), HostFull>;
+    fn delete_value(&self, path: &str, name: &str) -> bool;
+    fn record_upload(&self, upload: Upload);                        // files clients wrote
+    fn uploads(&self) -> Vec<Upload>;
+}
+MemHost::new(persona.rpc.services.as_ref(), persona.rpc.registry.as_ref(), persona.rpc.host_limits)
 
 // Ready-made handler: one auth factory, one filesystem per share, events to a closure.
 BasicHandler::new(auth).with_share("Public", fs).with_sink(Arc::new(|conn, ev| { .. }));
+// .with_host(Arc::new(MemHost::new(..))): what one client creates stays for the next
 
 pub trait SmbFilesystem: Send + Sync + 'static {   // all methods return BoxFuture
     fn stat(&self, path: &SmbPath) -> Result<FileMeta, FsError>;
@@ -46,7 +71,19 @@ pub trait SmbFilesystem: Send + Sync + 'static {   // all methods return BoxFutu
     // Optional, default Err(ReadOnly): create, write, set_len, delete, rename.
     // Optional with defaults: delete_at / rename_at (with the change time, default: delete /
     // rename), set_basic(path, BasicInfo, now) (default: accepted, not stored).
+
+    // Operations on an open: each takes an OpenId and by default calls the path form above,
+    // ignoring the id. open_as, create_as, stat_open, list_open, read_open, write_open,
+    // set_len_open, set_basic_open, rename_open, delete_open, and:
+    fn close(&self, open: OpenId);            // exactly once per open_as, after FileClose
+
+    // Alternate data streams (default: none, names with a stream are refused).
+    fn has_streams(&self) -> bool;            // default false
+    fn streams(&self, path: &SmbPath) -> Result<Vec<StreamInfo>, FsError>;   // named ones
 }
+
+pub struct OpenId(pub u64);                   // unique within a connection, never reused
+pub struct StreamInfo { pub name: String, pub size: u64, pub allocation_size: u64 }
 
 pub struct BasicInfo {            // FileBasicInformation as set by a client, rules applied
     pub creation_time: Option<u64>, pub last_access_time: Option<u64>,
@@ -54,10 +91,23 @@ pub struct BasicInfo {            // FileBasicInformation as set by a client, ru
     pub attributes: Option<u32>,
 }
 
-let fs = MemFs::new(FileTimes::all(ft), first_file_id).with_writes(max_file_size);
+let fs = MemFs::new(FileTimes::all(ft), first_file_id).with_writes(max_file_size)
+    .with_streams();                                          // optional
 fs.add_dir("Plans", times)?;
 fs.add_file("Procedures\\Ouverture caisse.docx", bytes, times)?;
 ```
+
+**Open identity.** Every `CREATE` of a file or directory gets an `OpenId`. The engine passes
+it to the `*_open` methods for all later work on that open (SMB1 `FID`s included) and puts it
+in `FileOpen`, `FileRead`, `FileWrite`, `FileClose` and (when the change came through an open)
+`FileModify`, so a filesystem keeps one handle per open without matching paths. `close` runs
+for failed creates too, and when the connection ends or its task is dropped.
+
+**Alternate data streams.** With `has_streams()` true, a `CREATE` of `file:stream[:$DATA]`
+reaches the filesystem as a path whose last component is `file:stream`; the filesystem decides
+what exists and what a create or delete of it does. `FILE_STREAM_INFORMATION` lists the
+unnamed stream (files) and then `streams()`; `dir::$DATA` is refused; `:newname` renames a
+stream. `MemFs::with_streams` implements all of it.
 
 `SmbPersona::validate()` runs at the start of every connection and refuses inconsistent personas
 with `SmbError::Persona`. `filetime_from_unix` and `filetime` convert times to FILETIME.
@@ -71,9 +121,16 @@ contexts, selected dialect, raw request bytes for fingerprinting), `Authenticati
 `AuthenticationFailed`, `Logoff`, `TreeConnect`/`TreeDisconnect`, `FileOpen` (path, access,
 disposition, action, status), `FileRead` (offset, requested, returned), `FileWrite` (offset, length,
 accepted, status, first `max_event_bytes` of data), `FileModify` (delete, rename, truncate,
-set-info), `FileClose` (bytes read and written), `DirectoryList` (pattern, info class, entries),
+set-info, sparse, zero data with the offset and length the client gave), `FileClose` (bytes read and written), `DirectoryList` (pattern, info class, entries),
 `QueryInfo`, `PipeOpen`, `RpcBind`, `RpcCall` (interface, opnum, operation, detail, WERROR),
-`Ioctl`, `Anomaly` (kind, command, detail, bounded raw bytes). `SmbSummary` closes the connection
+`ServiceConfig` (create or change: name, display name, type, start type, account, the whole
+command line, uploaded files it names, status), `ServiceControl` (start, stop, control, delete),
+`ServiceCredential` (the password given with a service, a `CapturedCredential`), `RegistryChange`
+(create or delete key, set or delete value, with the data), `RegistrySave` (key and target path),
+`Ioctl`, `Lock` (one per `LOCK` or `LOCKING_ANDX` request on a file: open, path, number of ranges, the first of them
+with offset, length and flags, as many as `max_event_bytes` holds, and the final status; a request
+that waits is reported when it ends, one that still waits when its connection goes as cancelled),
+`Anomaly` (kind, command, detail, bounded raw bytes). `SmbSummary` closes the connection
 with dialect, client GUID, sessions, shares, counters and an `EndReason`.
 
 ## What is implemented
@@ -99,15 +156,47 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   encryption, `RejectUnencryptedAccess` semantics with `session.reject_unencrypted`. Async
   completions and break notifications are encrypted like the open's session requires.
   AES-GMAC signing (signing algorithm 2).
+* SMB 3.1.1 compression, receive side only, and only when the persona has a `compression`
+  negotiate context: chained and unchained transform headers (MS-SMB2 2.2.42), LZNT1, plain
+  LZ77, LZ77+Huffman (MS-XCA) and `Pattern_V1`, also inside an encrypted message. The declared
+  size is checked before anything is decompressed (MS-SMB2 3.3.5.2.1.2, and never above
+  `limits.max_frame_bytes`); no decompressor writes more than that. Refused messages close the
+  connection with a `compressed_message` anomaly. The chained flag is announced only to a
+  client that offered it. Replies are sent uncompressed. LZ4 (5) blocks are decompressed with
+  the safe decoder of `lz4_flex` (MIT).
 * Credits: message-id window enforced when `credits.enforce_sequence_window` (also the
   `CreditCharge` of multi-credit requests); `charge_plus_requested` or clamped grants.
 * Oplocks and leases (`files.oplocks`): levels II, exclusive and batch up to `max_level`; lease
   v1 and v2 (file and directory states per persona, epochs); a conflicting open breaks
-  exclusive and batch oplocks to Level II and write-caching leases, a write or truncation breaks
-  Level II oplocks and read leases of other opens; break notifications (oplock 24-byte, lease
+  exclusive and batch oplocks to Level II and write-caching leases; an open that supersedes or
+  overwrites breaks everything to none; a write breaks every Level II oplock (the writer's own
+  too) and the other read leases; a write that lands while a break is unacknowledged is
+  remembered and breaks what is left afterwards. An attribute-only open disturbs nobody and is
+  granted nothing while another holds write caching. Break notifications (oplock 24-byte, lease
   44-byte) and acknowledgements. Durable handle requests (`files.durable`: DHnQ, DH2Q with
   timeouts) granted with a batch oplock or a handle lease; reconnects answered with a persona
   status.
+* Across connections: those for which `SmbHandler::caching_scope` returns the same
+  `Arc<CachingScope>` break each other's oplocks and leases, see each other's share modes and
+  byte-range locks, and are told of each other's changes
+  (default: none does; `BasicHandler::with_caching_scope`). A lease with the same key from the
+  same `ClientGuid` is the same lease. The reply to the request that caused a break is held
+  until the other connections have written their notifications, at most
+  `limits.break_delivery_ms` (default 500); a connection that does not answer in that time is
+  not waited for again until it takes a break up. A scope names files by share and path, so
+  its connections must see the same files.
+* Share modes (when `status.sharing_violation` is set): an open whose access another open does
+  not share, or that does not share what another open does, is refused (MS-FSA 2.1.5.1.2),
+  before anything is truncated; a holder with a batch oplock or handle lease is told first and
+  may close. SMB1 `DELETE`, `RENAME` and `DELETE_DIRECTORY` by path respect them too.
+* Waiting for acknowledgements (`files.oplocks.ack_timeout_ms` above 0): an SMB2 `CREATE` that
+  is alone or last in its frame and causes a break that must be acknowledged answers
+  `STATUS_PENDING` and completes after the acknowledgement or `CLOSE`, share modes checked
+  again. `CANCEL` ends it, and so do the end of its session, tree and connection: it is
+  answered `STATUS_CANCELLED` before the `LOGOFF` or `TREE_DISCONNECT` response (as Samba
+  4.23.14 does) and reported as a refused `FileOpen`. A break not acknowledged in time takes the
+  caching away. At most `limits.max_waiting_creates` (default 32) wait per connection. Other
+  requests do not wait.
 * A read on an empty pipe pends (interim `STATUS_PENDING`) for `rpc.empty_read_wait_ms`, up to
   `limits.max_pending_reads`; a write to the pipe completes it, CANCEL and CLOSE end it.
 * SMB2/3 commands: NEGOTIATE (2.0.2 to 3.1.1, preauth integrity, encryption, compression, signing
@@ -119,8 +208,10 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   wildcards; restart, single entry, buffer limits), QUERY_INFO (file classes 4–8, 14, 16–18, 21,
   22, 28, 34, 35; fs classes 1, 3, 4, 5, 7, 8, 11; security descriptor filtered by
   `AdditionalInformation`, READ_CONTROL required, SACL refused), SET_INFO (disposition,
-  rename, end of file, basic info stored through `SmbFilesystem::set_basic`), CHANGE_NOTIFY (async interim, then cleanup or cancel), CANCEL,
-  IOCTL (FSCTL_VALIDATE_NEGOTIATE_INFO, FSCTL_PIPE_TRANSCEIVE, persona status for everything else).
+  rename, end of file, basic info stored through `SmbFilesystem::set_basic`), CHANGE_NOTIFY
+  (async interim, then what changed, cleanup or cancel), CANCEL,
+  IOCTL (FSCTL_VALIDATE_NEGOTIATE_INFO, FSCTL_PIPE_TRANSCEIVE, the file and interface codes of
+  `ioctl.files` and `ioctl.network_interface`, a persona status for everything else).
   Compound requests, related operations and chained file ids. Signature verification on signed
   sessions.
 * Named pipes and DCE/RPC (NDR32): bind, alter context, fragmented requests and responses,
@@ -128,15 +219,107 @@ with dialect, client GUID, sessions, shares, counters and an `EndReason`.
   `NetrServerGetInfo` (100, 101); wkssvc `NetrWkstaGetInfo` (100). Admin levels refused per
   persona. Transcript pipes answer from recorded calls with handle translation. Native
   `lsarpc` and `samr` from `rpc.directory`: LsarOpenPolicy/2, LsarQueryInformationPolicy/2
-  (levels 3, 5, 12), LsarLookupSids/2, LsarLookupNames/2, LsarClose; SamrConnect/2/4/5,
+  (levels 3, 5, 12), LsarLookupSids/2, LsarLookupNames/2/3, LsarGetUserName, LsarClose;
+  SamrConnect/2/4/5, SamrOpenGroup, SamrOpenAlias, SamrGetMembersInGroup,
+  SamrGetMembersInAlias, SamrGetGroupsForUser, SamrGetAliasMembership,
   SamrEnumerateDomainsInSamServer, SamrLookupDomainInSamServer, SamrOpenDomain,
   SamrQueryInformationDomain/2 (1, 2, 3, 12), SamrEnumerate{Users,Groups,Aliases}InDomain,
   SamrLookupNamesInDomain, SamrLookupIdsInDomain, SamrOpenUser, SamrQueryInformationUser/2
   (1, 21), SamrQueryDisplayInformation/2/3 (1, 2, 3), SamrGet(User)DomainPasswordInformation,
-  SamrClose.
+  SamrClose. LsarLookupSids3 and LsarLookupNames4 are decoded, reported and refused.
+  Membership, LsarGetUserName, LsarLookupNames3 and the netlogon-only refusal are each off
+  unless `rpc.directory` has them (`membership`, `get_user_name`, `lookup_names3`,
+  `netlogon_lookups`).
+* `svcctl` (MS-SCMR) from `rpc.services` and `winreg` (MS-RRP) from `rpc.registry`, over an
+  `SmbHost`. **Simulated only: nothing is started, run, saved to disk or connected to.**
+  `svcctl`: open manager and service, close, create, start, control, delete, query status (also
+  `Ex`), query and change configuration (also `QueryServiceConfig2` levels 1 and 2), enumerate
+  services and dependents, display and key names (locking the database is not served). `winreg`: the predefined
+  keys, open, create, close, flush, query information and values, enumerate keys and values, set
+  and delete values, delete keys, save a key, get the version. Every other opnum is faulted
+  (`rpc.fault_op_range` above `max_opnum`, else `fault_unimplemented`; `faults` overrides).
+  - Rights: a principal listed in `rpc.administrators` (compared without case with the
+    principal the auth policy accepted) gets the `administrator` masks, another authenticated
+    session `user`, the rest `anonymous`; a call asks for the right MS-SCMR or MS-RRP requires
+    on its handle, and an open that asks beyond the mask is refused.
+  - Passwords of `RCreateServiceW` and `RChangeServiceConfigW` are decrypted with the session's
+    application key (MS-LSAD 5.1.2); what does not decrypt is recorded as it came.
+  - A command line is linked to the files clients wrote (`uploaded`): by the share's
+    `path` (`C:\Windows\x.exe`), a UNC path, or through `path_variables` (`%systemroot%`).
+  - A start is offered to `SmbHandler::start_service` first; else the service's `start_status`,
+    else `start.foreign_status` for a service a client created or changed, else success. A
+    handler that takes longer than `start.handler_wait_ms` answers `codes.request_timeout`.
+  - What clients add is bounded by `rpc.host_limits` (services, keys, values, bytes, uploads),
+    handles per pipe by `max_handles`, buffers a client asks for at 256 KiB.
+* SMB1 names and set-information: `CREATE_DIRECTORY`, `DELETE_DIRECTORY`, `DELETE` (with a
+  pattern in the last component), `RENAME`, `CHECK_DIRECTORY`, `QUERY_INFORMATION`, `FLUSH`,
+  `TRANSACTION2` `SET_PATH_INFORMATION` (basic, allocation, end of file) and
+  `SET_FILE_INFORMATION` (basic, disposition, rename, allocation, end of file).
+* SMB1 message signing (MS-CIFS 3.1.4.1) once an authenticated session asks for it or the
+  persona requires it; a wrong signature is refused with `access_denied` and recorded.
+* SMB1 `AndX` chains (`andx_chains`): each command sees the `UID`, `TID` and `FID` of those
+  before it, the answer is one message that ends at the first error, at most
+  `limits.max_compound` commands, offsets forward only. `ECHO` and `NT_TRANSACT` are not run as
+  follow-ons.
+* SMB1 transactions split over secondary requests (`files.max_transaction_bytes`, which bounds
+  the bytes held for all pending ones; at most `max_mpx_count` and 64 pend). A secondary of
+  another transaction command (as the MS17-010 exploits send) ends the transaction and is
+  recorded.
+* SMB1 `NT_TRANSACT` (`files.nt_transact`): `QUERY_SECURITY_DESC` with the access rules of SMB2,
+  `SET_SECURITY_DESC` refused and recorded, `IOCTL` with the statuses of `ioctl`.
+* SMB1 `LOCKING_ANDX` (`files.locking`): answered, every lock granted and none kept; the ranges
+  are reported as a `Lock` event (flags as in SMB2).
+* File server behaviour, each switched on by its persona section (absent: the earlier, simpler
+  behaviour):
+  - Byte-range locks (`files.byte_range_locks`, with `status.invalid_lock_range`): shared and
+    exclusive locks kept per file, across the connections of a `CachingScope`; every range a
+    request names is taken, or none;
+    `LOCK_NOT_GRANTED`, `FILE_LOCK_CONFLICT` on reads and writes, `RANGE_NOT_LOCKED`; a lock
+    that waits answers `STATUS_PENDING` and can be cancelled. Locks and waiting requests go
+    with their file when it is renamed. Without the section `LOCK` is only checked, when
+    `status.invalid_lock_range` is set, and no range is kept.
+  - `CREATE` checks (`files.create`): impersonation level, reserved options, option
+    combinations, context lengths, delete-on-close, read-only files, stored and echoed
+    attributes, `.` and `..` in names.
+  - `QUERY_INFO` (`files.query`, `files.alternate_name`): access per class, file-system classes
+    2, 6 and 8, file classes 9 and 15, 8.3 names, short-buffer and unknown-type statuses,
+    security descriptors per share root, directory and file.
+  - `CHANGE_NOTIFY` (`files.notify`): changes made by any connection of the scope (create,
+    write, truncate, attributes, rename, move, delete), filtered by the request's filter and
+    tree flag; the watched directory going away; `STATUS_NOTIFY_ENUM_DIR` when the answer does
+    not fit or records were dropped. What is kept is bounded in records and in bytes (names are
+    as long as the client made them): per watched handle (`limits.max_notify_records`,
+    `max_notify_bytes_per_watch`, 256 KiB), per connection (`max_notify_bytes`, 4 MiB) and in
+    what other requests reported that the connection has not taken up yet
+    (`max_notify_backlog_bytes`, 4 MiB). One copy of a name is shared by the watches that see it.
+  - Name lengths (`files.path_limits`, bytes of UTF-8): a last component over `max_name_bytes`
+    is `OBJECT_NAME_INVALID`, a parent path over `max_parent_bytes` is `OBJECT_PATH_NOT_FOUND`,
+    for `CREATE`, rename targets and SMB1 paths. The Samba persona has the reference's 255 and
+    4095, and then those bytes bound the depth too (2,049 names of one letter, as the reference
+    took). Without it only the engine's limits apply (255 UTF-16 units a component, 128
+    components, so up to 97 KB of UTF-8). A filesystem may have a depth limit of its own.
+  - Search patterns (`files.search`): separators refused, `*.*` needing a period, mangled 8.3
+    names matching. `status.empty_search_pattern` refuses an empty pattern.
+  - `SET_INFO` (`files.set_info`): statuses of bad buffers, unserved classes and other
+    information types, rename targets parsed like `CREATE` names.
+  - `IOCTL` (`ioctl.files`): object id, sparse, allocated ranges, zero data, compression state,
+    resume key and server-side copy with its limits; a resume key is good in the session that
+    asked for it. A copy is reported as one `FileRead` and one `FileWrite` event however many
+    pieces it names (first offsets, total lengths, first bytes, the status it ended with). One
+    request zeroes at most `limits.max_zero_bytes` (64 MiB) inside a file.
+    `ioctl.network_interface` lists one interface with the address the client reached.
+  - `tree.bare_share_names`: a tree path may be just a share name, and every bad path is
+    `BAD_NETWORK_NAME`.
+  `status.open_by_file_id` refuses what it names.
+* For every persona, sections or none: the interim answer of a request that waits
+  (`CHANGE_NOTIFY`, a `CREATE` waiting for a break, a pipe `READ`, `LOCK`) carries
+  `rpc.interim_pad` in its error body (0 by default); `QUERY_INFO` reports a handle with
+  delete-on-close as `DeletePending`.
 * Limits (all in `limits`): frame size, idle and total time, requests, compound length, sessions,
   trees, opens, auth legs, directory entries, pipe buffer, event payload bytes, pending notifies,
-  pending pipe reads (`max_pending_reads`); `rpc.directory.max_lookup` and `max_handles`.
+  queued notify records and bytes, bytes zeroed by one request, byte-range locks held and
+  waiting, pending pipe reads (`max_pending_reads`); `rpc.directory.max_lookup` and
+  `max_handles`.
 
 ## Persona reference
 
@@ -148,32 +331,139 @@ the first release default to the earlier behaviour (an absent section turns a fe
 |---|---|
 | `identity` | NetBIOS/DNS names, domain, server GUID, boot time, clock offset, NativeOS/LanMan, srvsvc platform, version, server type, comment |
 | `transport` | NetBIOS session request policy: `accept` (called names, reject code), `reject`, `close` |
-| `smb1` | `upgrade_wildcard`, `upgrade_2002`, `fallback`: `close`, `error` (status), `no_dialect` or `legacy` (dialect, flags, sizes, capabilities, time zone, uid, guest action, `echo_max_count`, `tree` (tid scheme, optional support, extended response, service strings, native file system, bad uid/tid statuses), `command_statuses`, `files` (fid and sid schemes, bad-handle, invalid-level and unsupported-transaction statuses, pipe `ResourceType` and `NMPipeStatus`, search limits, entry / read-data / transaction alignments, empty pipe read status, `SMB_INFO_ALLOCATION` file-system id)) |
+| `smb1` | `upgrade_wildcard`, `upgrade_2002`, `fallback`: `close`, `error` (status), `no_dialect` or `legacy` (dialect, flags, sizes, capabilities, time zone, uid, guest action, `echo_max_count`, `tree` (tid scheme, optional support, extended response, service strings, native file system, bad uid/tid statuses), `command_statuses`, `files` (fid and sid schemes, bad-handle, invalid-level and unsupported-transaction statuses, pipe `ResourceType` and `NMPipeStatus`, search limits, entry / read-data / transaction alignments, empty pipe read status, `SMB_INFO_ALLOCATION` file-system id, `max_transaction_bytes`, `nt_transact`, `locking`), `andx_chains`) |
 | `negotiate` | dialects (capabilities and max sizes per dialect), `selection` (highest_common, persona_order, client_order), security mode, security blob, server start time (`zero` or `boot`), `contexts` (ordered rules) |
 | `session` | `allow_anonymous`, `guest_fallback`, final SPNEGO accept token, session id scheme, lowest dialect that signs the final SESSION_SETUP response, `encryption_nonce`, `encrypt_data`, `reject_unencrypted` |
-| `tree` | tree id scheme, strict server-name checking, accepted server names |
-| `shares` | name, kind, srvsvc type, remark, listed, share flags and capabilities, maximal access for anonymous/guest/authenticated (null refuses), writable, volume (label, serial, file system, sizes, sector info, object id), security descriptor, SHI1005 flags |
-| `files` | file id schemes, dot entries, oplock level (fixed, when `oplocks` is absent), `oplocks` (`max_level`, `file_lease_states`, `directory_lease_states`, `send_breaks`), `durable` (`v1`, `v2`, default and max timeout, `reconnect_status`), which create contexts are answered, default stream name, alignment, mode, named-pipe open attributes |
-| `pipes` | pipe names, service (srvsvc, wkssvc, generic, transcript, lsarpc, samr) and RPC interfaces accepted at bind |
-| `rpc` | fragment sizes, association group, secondary address, bind rejection reasons, fault codes, referent ids, WERROR codes, admin levels, `empty_read_wait_ms`, `directory` (account, primary, DNS and builtin domains with SIDs, accounts with RIDs, kinds, names, times and flags, well-known SIDs, domain password and lockout policy, anonymous and guest access, unmapped-name style, SAMR revision, highest opnums, page size, lookup and handle limits, bad-handle fault, statuses) |
-| `ioctl` | validate-negotiate policy for 3.0.x and 3.1.1 (respond, status, disconnect), per-FSCTL statuses, default status |
+| `tree` | tree id scheme, strict server-name checking, accepted server names, `bare_share_names` |
+| `shares` | name, kind, srvsvc type, remark, listed, share flags and capabilities, maximal access for anonymous/guest/authenticated (null refuses), writable, volume (label, serial, file system, sizes, sector info, object id), security descriptor (`security_descriptor`, `directory_security_descriptor`, `root_security_descriptor`), SHI1005 flags |
+| `files` | file id schemes, dot entries, oplock level (fixed, when `oplocks` is absent), `oplocks` (`max_level`, `file_lease_states`, `directory_lease_states`, `send_breaks`, `ack_timeout_ms`), `durable` (`v1`, `v2`, default and max timeout, `reconnect_status`), which create contexts are answered, default stream name, alignment, mode, named-pipe open attributes, `trim_empty_buffers`, and the sections `byte_range_locks`, `path_limits`, `create`, `query`, `alternate_name`, `notify`, `search`, `set_info` (see above) |
+| `pipes` | pipe names, service (srvsvc, wkssvc, generic, transcript, lsarpc, samr, svcctl, winreg) and RPC interfaces accepted at bind |
+| `rpc` | fragment sizes, association group, secondary address, bind rejection reasons, fault codes, referent ids, WERROR codes, admin levels, `empty_read_wait_ms`, `directory` (account, primary, DNS and builtin domains with SIDs, accounts with RIDs, kinds, names, times and flags, well-known SIDs, domain password and lockout policy, anonymous and guest access, unmapped-name style, SAMR revision, highest opnums, page size, lookup and handle limits, bad-handle fault, statuses, `membership` (group attributes; the members themselves are each account's `members` RIDs or `member_sids`), `get_user_name`, `lookup_names3`, `netlogon_lookups` (a status or a fault)) |
+| `rpc.administrators` | principals with administrator rights in `svcctl` and `winreg` |
+| `rpc.services` | highest opnum and faulted ones, handle attributes, bad-handle fault, handles per pipe, `codes` (`stop_inactive: 0` answers success), `manager_access` and `service_access` per role, database names, default account, whether `pcbBytesNeeded` echoes the buffer size, whether enumeration ignores its filters, `path_variables`, `start` (foreign status, running controls, handler wait), `services` (name, display name, types, start type, error control, command line, account, state, exit code, controls, pid, group, dependencies, description, start status) |
+| `rpc.registry` | highest opnum and faulted ones, handles, bad-handle fault, version, how name lengths count (`max_subkey_length`, `max_value_name_length`), security descriptor length, `codes`, predefined keys that open, `access` per role, `save_status`, `sorted_subkeys`, `keys` (path, class, values, `user_access`) |
+| `rpc.host_limits` | bounds of what clients add (optional, has defaults) |
+| `ioctl` | validate-negotiate policy for 3.0.x and 3.1.1 (respond, status, disconnect), per-FSCTL statuses, default status, `files` (served file codes, object id device, copy limits), `network_interface` |
 | `credits` | grant on negotiate, min and max grant, max outstanding |
-| `status` | NT status for every failure condition the engine can hit (`lease_not_breaking`, `pending_read_closed` optional) |
+| `status` | NT status for every failure condition the engine can hit. Optional: `lease_not_breaking`, `pending_read_closed`, and those that also switch a check on: `sharing_violation`, `invalid_lock_range`, `empty_search_pattern`, `open_by_file_id` |
 | `limits` | see above |
 
 ## Verified against a real system, and what is not
 
-Verified, with `tests/docker_smbclient.rs` and Samba's `smbclient` 4.21.9 (image
-`rsh-proto-smb-smbclient:1`, built from `tests/docker/Dockerfile`):
+Verified with real clients in Docker. All of them are Samba's; the NTLMSSP side is a test
+double (`tests/common/ntlm.rs`), not `rsh-proto-ntlm`.
 
-* Anonymous logon, share enumeration over srvsvc (`smbclient -L`), directory listing, file read.
-* Honey-account logon through SPNEGO/NTLMSSP with signing required by the client, on SMB 3.1.1
-  (AES-CMAC, pre-auth hash KDF), 3.0 (AES-CMAC) and 2.1 (HMAC-SHA256). The client verified the
-  engine's signatures and the engine verified the client's. Rejected credentials give
-  `NT_STATUS_LOGON_FAILURE`.
+* `tests/docker_smbclient.rs`, `smbclient` 4.21.9 (`rsh-proto-smb-smbclient:1`): anonymous
+  logon, share enumeration over srvsvc, listing and read; honey-account logon with signing
+  required on 3.1.1, 3.0 and 2.1. The client verified the engine's signatures and the engine
+  the client's. Rejected credentials give `NT_STATUS_LOGON_FAILURE`.
+* `tests/docker_torture.rs`, `smbclient` 4.22.11 (`rsh-proto-smb-torture:1`): put, list, get
+  (compared byte for byte), rename, mkdir, rmdir and delete at NT1, 2.0.2 and 2.1 (unsigned
+  and signed), 3.0 and 3.0.2 (signed and encrypted) and 3.1.1 (all three).
+* Same file, `smbtorture` 4.22.11: the listed tests (`PASSING`) for connect, read, write,
+  getinfo, compound, create, directory listing, leases (break acknowledgement and timeout
+  included), oplocks, share modes, durable handles (`durable-open.oplock` and `.lease`
+  included), re-authentication, cancellable locks and streams, and
+  `raw.open.chained-ntcreatex` (SMB1 `AndX` chain). These run against the persona overlay
+  `illustrative-caching-smb1-overlay.yaml`, which grants oplocks, leases and durable handles
+  and waits for acknowledgements.
+* Same file, `smbcacls` 4.22.11 over SMB1 with signing: a security descriptor read with
+  `NT_TRANSACT`, and a signed `NT_TRANSACT` split over one secondary request reassembled and
+  verified. That `smbcacls` cannot complete a split `NT_TRANSACT` against Samba's own `smbd`
+  either (it reports `NT_STATUS_INTERNAL_ERROR`), so no real client has taken the answer to
+  one, and more than one secondary request is covered by `tests/conformance.rs` only.
 
-The NTLMSSP side of those tests is a test double, not `rsh-proto-ntlm`. Crypto primitives are
-checked against RFC 4493 (AES-CMAC) and RFC 4231 (HMAC-SHA256) vectors.
+Verified against the lab reference Samba 4.22.11 (captured 2026-12-22):
+
+* `tests/captured_behaviour.rs` replays `behaviour/reference.json` (byte-range locks, `CREATE`,
+  `QUERY_INFO`, security descriptors, short names, `CHANGE_NOTIFY`, search patterns, path
+  lengths, IOCTLs with the copy limits, copies through locks and large zeroing, `SET_INFO`,
+  tree paths, malformed requests) against the captured persona and compares status and body; what varies per run is masked and the differences that remain are listed, with
+  their reason, in `KNOWN_DIFFERENCES`.
+* `tests/captured_samba.rs` replays the lab's 115 SMB probes byte for byte.
+* By hand, against reference and candidate (`examples/lab_candidate.rs`): the same output from
+  an `smbclient` session, from nmap's `smb-protocols` and `smb2-*` scripts (its SMB1 scripts
+  find nothing on either) and from a `netexec` share and user listing.
+
+### `svcctl` and `winreg`
+
+`tests/docker_admin.rs` runs the clients in `rsh-proto-smb-admin:1` with `--network none`, the
+decoy (`examples/admin_decoy.rs`, NTLM from `rsh-proto-ntlm`) inside the same container.
+
+* **Against `smbd`**: Samba's `net rpc service` (list, status, stop, start, pause, resume) and
+  `net rpc registry` (enumerate, getvalue, createkey, setvalue, deletevalue, deletekey, save),
+  as administrator and ordinary user, print the same lines from the captured persona as from
+  `smbd` 4.22.11 (`tests/docker/admin/net_rpc.sh`). The overlay the comparison adds names the
+  administrator and serves `lsarpc` natively (`net` asks it for the domain first; the captured
+  persona's transcript does not hold that request).
+* **Impacket 0.12.0 against the illustrative Windows persona** (how far each gets):
+  - `services.py`: list, status, config, create, start (answered 1053), change with a password
+    (captured in clear), stop, delete all complete; an ordinary user is refused at
+    `ROpenSCManagerW` (recorded);
+  - `reg.py`: query, query `-s`, add, delete, save complete (it reports the file as saved);
+  - `smbexec.py`: creates and starts its service (the whole command line recorded), then fails
+    to read its output file, since nothing ran;
+  - `psexec.py`: finds `ADMIN$`, uploads its binary (stored by the filesystem), creates the
+    service naming it (`uploaded` in the event), starts it, fails to open its pipe, then stops,
+    deletes and removes;
+  - `secretsdump.py`: starts `RemoteRegistry`, reads the boot key from the `Lsa` class names,
+    saves `SAM` and `SECURITY` (target paths recorded), fails to download them, stops the
+    service again. No hash is given out.
+
+The Samba values are captured (`tests/fixtures/captured-samba-4.22.11/PROVENANCE.md`); the
+Windows behaviour is from MS-SCMR and MS-RRP and **unverified**. Captures needed from a
+reference Windows before a Windows persona ships (with Impacket's scripts and `net rpc`):
+
+* the manager's and each service's granted rights for administrator, user and anonymous, and
+  the call at which each is refused;
+* the status of a start of a program that is not a service, and how long it takes (the engine
+  answers at once: Windows waits before 1053);
+* create, change and delete: statuses and their order, `STOP` of a stopped service, the
+  start of a running or disabled one;
+* enumeration into a buffer too small for all (Windows returns what fits and a resume handle;
+  the engine returns all or nothing, as Samba does);
+* the rights of the predefined keys, the name lengths of `BaseRegQueryInfoKey`, the status and
+  effect of `BaseRegSaveKey`, the security descriptor length, `BaseRegGetKeySecurity`;
+* the default service table and registry content of the product being imitated.
+
+Behaviour that `smbtorture` (written against Windows) expects and this engine does not have:
+
+* a lease is broken once per conflicting open, not in the stages Samba uses when several opens
+  wait (`lease.breaking3`, `v2_breaking3`, `breaking4`), nor by `LOCK` (`lease.lock1`), and to
+  read caching at once when share modes conflict (`lease.break_twice`);
+* an open for `READ_CONTROL` breaks a lease (`lease.statopen4`; smbd 4.23.14 breaks batch and
+  exclusive oplocks for it, but no lease), and an attribute-only open is granted what is left
+  beside the others (smbd: no oplock at all, a lease as asked);
+* a rename or deletion breaks no oplock or handle lease and waits for none (`lease.unlink`,
+  `lease.rename_wait`, `oplock.batch12`, `19`, `20`);
+* a rename is not refused because the parent directory is open for `DELETE`
+  (`oplock.exclusive6`); `lease.oplock` also fails;
+* durable reconnect, session binding and `PreviousSessionId` do not cross connections;
+* a delete-pending file can be opened again (`oplock.doc`);
+* byte-range locks are not kept (`LOCK` succeeds): most of `lock.*`, `oplock.brl1` to `brl3`;
+* security descriptors cannot be set and DACLs are not enforced (`compound.related4`,
+  `related7`, `create.aclfile`, `acldir`, `nulldacl`, `delete-on-close-perms.*`);
+* a rename through an open does not look at the share modes of the file's other opens nor at
+  opens below a directory (`rename.share_delete_and_delete_access`,
+  `no_share_delete_no_delete_access`, `rename_dir_openfile`);
+* the file-system quota class, `FILE_NORMALIZED_NAME_INFORMATION` and the EA classes are not
+  served; NTFS's maximum file size is not modelled;
+* `create_options`, `file_attributes` and the impersonation level are not validated;
+* a `CHANGE_NOTIFY` in the middle of a compound pends instead of failing;
+* the last response of a compound is not padded to 8 bytes (`compound-padding` expects it;
+  changing it needs a capture);
+* several credit-granting tests fail; not investigated.
+
+Compression: no client on this machine sends compressed messages (`smbclient` and
+`smbtorture` 4.21/4.22 do not), so the engine has not met a real one. The decompressors are
+checked against the examples of MS-XCA 3, streams made by Samba 4.22.11's own LZ77 and
+LZ77+Huffman compressors (`tests/fixtures/samba-4.22.11-xca`, which holds the script that made
+them), the independent LZNT1 compressor of the `lznt1` crate, and property tests on hostile
+input. LZ4 is checked against blocks written by hand from the block format. The transform
+headers and `Pattern_V1` are checked against MS-SMB2 only. A Huffman stream is read until the
+declared size is reached; what follows is not examined.
+
+Crypto primitives are checked against RFC 4493 (AES-CMAC) and RFC 4231 (HMAC-SHA256) vectors.
 
 **Not verified against a reference Windows server.** The persona fixture is illustrative and
 written from memory (`UNVERIFIED` header). In particular these are assumptions, and they must be
@@ -191,41 +481,90 @@ replaced by captures before a persona is deployed:
 * Encryption: a response is encrypted when its request was, or when the session or tree
   requires it; NEGOTIATE, SESSION_SETUP and TREE_CONNECT responses only when their request
   was. Refusals of unencrypted requests go out in clear. A re-authentication keeps the first
-  keys.
-* Oplocks and leases: conflicts are seen only between opens of one connection; a conflicting
-  CREATE completes at once without waiting for the break acknowledgement; share modes do not
-  break handle caching; a lease epoch moves by one per state change.
+  keys; a failed one ends the session and closes its opens.
+* Oplocks and leases: a break for a share-mode conflict takes handle and write caching in one
+  step (smbd 4.23.14 takes only the handle caching of an RWH lease: 7 to 5, not 7 to 1); a
+  lease epoch moves by one per state change; the acknowledgement timeout (35000 ms in
+  the overlay) is not measured on a server.
 * `lsarpc` / `samr` wire choices not captured: an empty string is sent with a NULL buffer and
   `MaximumLength = Length`; unknown names map to `SidTypeUnknown`, RID 0 and domain index -1;
   enumeration contexts are indexes; display-information indexes count from 1 and the size
-  fields are 0; an empty lookup succeeds; `UserAllInformation` never discloses hashes.
-* SMB1 tree connect: a chained (AndX) command is not executed; `AdditionalInformation` 0 on a
-  security query returns the 20-byte header only.
+  fields are 0; an empty lookup succeeds; `UserAllInformation` never discloses hashes. An
+  empty membership list is a NULL pointer. `SamrGetMembersInGroup` lists the group's `members`
+  only: whether a system also lists primary-group users is for the persona. `LsarGetUserName`
+  answers `access_denied` for a session it has no name for. `lsarpc` and `samr` are checked
+  against Samba's `rpcclient` and Impacket (`LsarLookupNames3`) with an illustrative
+  directory; no directory has been captured.
+* The buffer sizes below which `QUERY_INFO` answers `INFO_LENGTH_MISMATCH` are the fixed
+  sizes of MS-FSCC structures, confirmed by `smbtorture`'s checks only.
+* A security query with `AdditionalInformation` 0 returns the 20-byte header only.
 
 ## Known gaps
 
-* No SMB 3.1.1 compression (a compressed message closes the connection with an anomaly), no
-  multichannel session binding (refused), no persistent handles; durable reconnects always fail
-  (there is nothing to reconnect to across connections).
-* Oplock and lease state is per connection; breaks never wait for acknowledgements (not done in
-  this round) and other connections' opens are invisible. No directory-lease breaks on child changes.
+* Replies are never compressed, also when a READ asks for it (a Windows server compresses
+  what gets smaller).
+* No multichannel session binding (refused), no persistent handles; durable reconnects always
+  fail (there is nothing to reconnect to across connections).
+* Only `CREATE` waits for break acknowledgements (writes, renames, deletions and SMB1 opens do
+  not); SMB1 opens and writes break nothing. No directory-lease breaks on child changes, and
+  nothing breaks handle caching on rename or delete.
+* Differences from the Samba reference that remain (`KNOWN_DIFFERENCES` in
+  `tests/captured_behaviour.rs`):
+  - no oplock or lease is granted by the captured persona, so locks break none there;
+  - `MAXIMUM_ALLOWED` on a read-only file gives the share's maximal access without the write
+    bits (smbd answers from the Unix mode);
+  - `FileNameInformation` in a very short buffer (the length smbd answers there is not captured);
+  - a new directory is notified under its name (smbd tells a temporary name first), and a
+    write time is notified at the write and at close (smbd: again two seconds after the first
+    write);
+  - hard links, extended attributes and descriptors set by a client are not kept, so
+    `SET_INFO` refuses them (smbd accepts);
+  - one status per unserved IOCTL: setting a reparse point on a directory and a short
+    snapshot query get others on smbd;
+  - a new directory with a very long name: smbd refuses it, because it makes the directory
+    under a longer temporary name first. How long a name it takes varied between probes (218
+    bytes at most in one, less in the next); the engine takes it up to `max_name_bytes`.
+* A connection holds at most `limits.max_byte_range_locks` byte-range locks (8,192, 40 bytes
+  each); a `LOCK` that would exceed it answers `INSUFFICIENT_RESOURCES`. The reference's limit
+  was not looked for (200 ranges in one request were probed).
+* Only byte-range locks follow a renamed file to its other opens, and only for those that held
+  or waited for one at the time. The other opens keep the old name for everything else: the
+  path handed to the filesystem, share modes, oplocks and, without a lock then, their locks.
+* The reference zeroes a range of any size; the engine stops at `limits.max_zero_bytes`.
+* Not captured, so assumed or left out: notify records seen from above a renamed or moved
+  directory; changes to named streams (nothing is notified); `FSCTL_SET_COMPRESSION` with
+  input; `FSCTL_SET_ZERO_DATA` over a range another open has locked (answered as a write is,
+  `FILE_LOCK_CONFLICT`); named streams with the Samba persona.
+* SMB1 reads and writes do not respect SMB2 byte-range locks, and SMB1 operations report
+  nothing to `CHANGE_NOTIFY` watches; SMB1 searches keep the Windows pattern rules.
+* A `LOCK` that would wait and is not the last of its compound answers `LOCK_NOT_GRANTED`.
+* The captured Samba persona sets no `sharing_violation`: share modes are not captured.
 * SMB1 files: no captured persona has a `files` section (no SMB1 file traffic captured), so the
-  SMB1 layouts are checked against MS-CIFS only. Not served: AndX chains (the chained command
-  is not executed), transactions split over secondary requests, `NT_TRANSACT`, the extended
-  `NT_CREATE_ANDX` response (MS-SMB), `CAP_LARGE_READX`/`WRITEX` lengths, the
-  `SMB_INFO_STANDARD`, `SMB_INFO_QUERY_EA_SIZE`, `SMB_INFO_VOLUME` and EA-list levels, RAP
-  (`\PIPE\LANMAN`), other pipe subcommands, SET_* information, locks, OEM (non-Unicode) find
-  responses (refused with `invalid_level_status`), oplocks (always level 0) and
+  SMB1 layouts are checked against MS-CIFS and Samba's clients only. Not served: `OPEN_ANDX`
+  and the other obsolete open, read and write commands (most `smbtorture` `raw.*` tests need
+  them), `SET_INFORMATION`, `PROCESS_EXIT`, `NT_RENAME`, `NT_CANCEL` of a transaction,
+  wildcard renames, the `NT_TRANSACT` create, notify and rename functions, transaction
+  responses split over several messages, the extended `NT_CREATE_ANDX` response (MS-SMB),
+  `CAP_LARGE_READX`/`WRITEX` lengths, the `SMB_INFO_STANDARD`, `SMB_INFO_QUERY_EA_SIZE`,
+  `SMB_INFO_VOLUME` and EA-list levels, RAP (`\PIPE\LANMAN`), other pipe subcommands, OEM
+  (non-Unicode) find responses (refused with `invalid_level_status`), streams named in path
+  commands, oplocks (always level 0) and
   `LastTimeModified` on `CLOSE`. FIND resume keys are ignored (the search resumes after the
   named entry or from the last one).
 * `guest_fallback` applies to every rejected non-anonymous credential.
 * Idle, lifetime and pending-read timeouts use the tokio clock, not `Env`.
+* `svcctl` and `winreg`: no `BaseRegGetKeySecurity` / `SetKeySecurity`, load, restore or
+  notify calls; `DeleteService` removes at once (Windows removes when the last handle closes);
+  `QueryServiceConfig2` levels above 2 are refused; a saved hive is never
+  written, so a client that reads it back finds no file; the pipes of the programs those tools
+  upload do not exist; nothing is kept across connections unless the handler returns a shared
+  `SmbHost`.
 * RPC: only NDR32 (NDR64 is refused at bind; negotiating it needs NDR64 marshalling of every
   native service, not done). Native `lsarpc` / `samr` cover the operations
-  listed above; group and alias membership (`SamrGetGroupsForUser`, `SamrGetAliasMembership`,
-  `SamrGetMembersInGroup`/`Alias`), `LsarLookupSids3`/`LookupNames3`/`4`, `LsarGetUserName`
-  and every other opnum fault with `fault_unimplemented`. The captured Samba persona uses
-  transcripts for these pipes instead.
+  listed above and fault every other opnum with `fault_unimplemented` (among them
+  `SamrQueryInformationGroup`/`Alias`, account and policy changes, and the netlogon secure
+  channel). Context handles are not tied to the access they were opened with. The captured
+  Samba persona uses transcripts for these pipes instead.
 * The captured Samba persona has no evidence for oplock/lease grants, durable handles,
   encryption requirements, pending pipe reads or a directory: those sections stay absent
   there (today's behaviour) until captured.
@@ -237,8 +576,9 @@ cd crates/rsh-proto-smb
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-# Optional, once, with network access, for the real-client test:
+# Optional, once, with network access, for the real-client tests:
 docker build -t rsh-proto-smb-smbclient:1 tests/docker
+docker build -t rsh-proto-smb-torture:1 tests/docker/torture
 ```
 
 * `src/**` unit tests: crypto vectors, KDF, pre-auth chain, wire readers, path parsing and
@@ -249,6 +589,23 @@ docker build -t rsh-proto-smb-smbclient:1 tests/docker
 * `tests/proptest.rs`: arbitrary bytes, arbitrary SMB2 bodies after a valid session, mutated
   replays (bit flips, extreme words, truncation, duplication, deletion) of recorded valid
   anonymous and signed sessions, NetBIOS and SMB1 noise. Asserts no panic, termination after the
-  client goes away, and bounded event payloads.
-* `tests/docker_smbclient.rs`: the real-client tests above. Skips with a message when Docker or
-  the image is missing. Containers are named `rsh-proto-smb-e2e-*`, run with `--rm` and 128 MB.
+  client goes away, and bounded event payloads. Also arbitrary requests on open handles with
+  every file-server section on.
+* `tests/conformance.rs`: pending pipe reads, open identity, streams, compound and teardown
+  rules, re-authentication, SMB1 name commands, signing, chains, split transactions,
+  `NT_TRANSACT` and locks (client in `tests/common/smb1.rs`), compressed requests.
+* `src/rpc/directory.rs` unit tests: the optional operations fault unless the persona has
+  them, `LsarGetUserName` per session kind, and a property test calling every opnum with each
+  kind of context handle and arbitrary stubs.
+* `src/rpc/admin_tests.rs`: arbitrary bytes on every `svcctl` and `winreg` opnum with each kind
+  of handle and principal. `src/host.rs` unit tests: upload linking, overlay bounds.
+* `tests/captured_behaviour.rs`, `tests/captured_samba.rs`: replays of what the Samba reference
+  answered (see above); `RSH_SMB_CASE=<prefix>` replays one family of behaviour cases.
+  `tests/captured_fixtures.rs`: the reference's fixtures still load.
+* `tests/admin_pipes.rs`: over SMB2, rights by principal, and a start answered by the handler,
+  the persona or the time limit.
+* `tests/docker_smbclient.rs`, `tests/docker_torture.rs`, `tests/docker_admin.rs` (needs
+  `docker build -t rsh-proto-smb-admin:1 tests/docker/admin` and `cargo build --examples`): the
+  real-client tests above. They skip with a message when Docker or the image is missing. Containers are named
+  `rsh-proto-smb-e2e-*` (128 MB) and `rsh-proto-smb-torture-*` (512 MB) and run with `--rm`.
+  `smbtorture` suites also hold benchmarks: only single functional tests are run.

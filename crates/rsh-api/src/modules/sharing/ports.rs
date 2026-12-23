@@ -20,14 +20,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::guard::{Accepted, FeedRules, GuardPolicy, RejectionCode, check};
+use super::guard::{Accepted, FeedRules, GuardPolicy, RejectionCode, check, scanner_refusal};
 use super::model::{
     AcceptedEntry, AllowEntry, Candidate, DeliveryState, Disclosure, EntryWarning, Feed,
-    ManifestFile, PackageManifest, PublishedEntry, RejectedEntry, SubmitReport, entry_fields,
+    FeedPurpose, ManifestFile, PackageManifest, PublishedEntry, RejectedEntry, SubmitReport,
+    entry_fields,
 };
 use super::opsec::{OpsecFilter, OpsecInventory};
 use crate::ids::FeedId;
 use crate::list::{Filter, ListQuery, PageOut};
+use crate::modules::detection::routing::KnownScanner;
+use crate::modules::shared::Stored;
 use crate::store::{MemoryRepository, Repository, StoreError};
 
 /// Delivery of an external feed.
@@ -76,7 +79,67 @@ pub trait PublicationEngine: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<DeliveryStatus, String>>;
     /// Delivery state of a feed.
     fn delivery(&self, feed: FeedId) -> BoxFuture<'_, Result<DeliveryStatus, String>>;
+    /// One entry and its revision.
+    fn entry<'a>(
+        &'a self,
+        feed: FeedId,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(u64, PublishedEntry)>, String>>;
+    /// Replaces an entry if its revision is still `expected`; `None` when it changed or was
+    /// withdrawn meanwhile. Returns the new revision.
+    fn replace<'a>(
+        &'a self,
+        expected: u64,
+        entry: PublishedEntry,
+    ) -> BoxFuture<'a, Result<Option<u64>, String>>;
+    /// Takes entries out of a feed, keeping a [`Tombstone`] of each so that consumers can be
+    /// told it is revoked.
+    fn withdraw<'a>(
+        &'a self,
+        feed: FeedId,
+        keys: &'a [String],
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<Withdrawn, String>>;
+    /// Drops every entry and tombstone of a feed (the feed is being deleted); returns how many
+    /// entries there were.
+    fn clear(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>>;
+    /// Every entry of a feed, or `None` when there are more than `limit`.
+    fn all(
+        &self,
+        feed: FeedId,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<PublishedEntry>>, String>>;
+    /// The tombstones of a feed whose entries have not passed their expiry at `now`.
+    fn tombstones(
+        &self,
+        feed: FeedId,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<Vec<Tombstone>, String>>;
 }
+
+/// What a withdrawn entry was. It is kept until the entry would have expired anyway.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tombstone {
+    /// The entry as it was.
+    pub entry: PublishedEntry,
+    /// When it was withdrawn (always after the entry's last change).
+    pub withdrawn_at: Timestamp,
+}
+
+/// What a withdrawal did.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Withdrawn {
+    /// Keys taken out of the feed.
+    pub withdrawn: Vec<String>,
+    /// Keys the feed does not hold.
+    pub not_found: Vec<String>,
+    /// Withdrawn keys whose revocation cannot be announced over TAXII, because the tombstone
+    /// store is full. The plain list no longer serves them all the same.
+    pub unannounced: Vec<String>,
+}
+
+/// Most tombstones kept over all feeds.
+pub const MAX_TOMBSTONES: usize = 100_000;
 
 /// Feeds the pipeline writes (the workers' publish stage), read-only through the API.
 ///
@@ -93,6 +156,12 @@ pub trait PipelineFeeds: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<PageOut<PublishedEntry>, String>>;
     /// Number of live entries of a pipeline feed.
     fn count(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>>;
+    /// Every live entry of a pipeline feed, or `None` when there are more than `limit`.
+    fn all(
+        &self,
+        feed: FeedId,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<PublishedEntry>>, String>>;
 }
 
 /// Most allow-list entries read per evaluation.
@@ -102,9 +171,12 @@ pub const MAX_ALLOW_ENTRIES: usize = 100_000;
 /// key, caps by priority. It renders and sends nothing: no destination is configured.
 pub struct MemoryPublicationEngine {
     allow: Arc<dyn Repository<AllowEntry>>,
+    /// The known scanners, which no blocking feed carries.
+    scanners: Option<Arc<dyn Repository<Stored<KnownScanner>>>>,
     inventory: Arc<dyn OpsecInventory>,
     policy: GuardPolicy,
     entries: Arc<dyn Repository<PublishedEntry>>,
+    tombstones: Arc<dyn Repository<Tombstone>>,
     external: RwLock<BTreeMap<FeedId, DeliveryStatus>>,
     sent: AtomicU64,
 }
@@ -120,9 +192,11 @@ impl MemoryPublicationEngine {
     ) -> Self {
         Self {
             allow,
+            scanners: None,
             inventory,
             policy,
             entries: Arc::new(MemoryRepository::new(capacity)),
+            tombstones: Arc::new(MemoryRepository::new(MAX_TOMBSTONES)),
             external: RwLock::new(BTreeMap::new()),
             sent: AtomicU64::new(0),
         }
@@ -138,12 +212,26 @@ impl MemoryPublicationEngine {
     ) -> Self {
         Self {
             allow,
+            scanners: None,
             inventory,
             policy,
             entries,
+            tombstones: Arc::new(MemoryRepository::new(MAX_TOMBSTONES)),
             external: RwLock::new(BTreeMap::new()),
             sent: AtomicU64::new(0),
         }
+    }
+
+    /// Refuses in blocking feeds what the known scanners in `scanners` list.
+    pub fn with_scanners(mut self, scanners: Arc<dyn Repository<Stored<KnownScanner>>>) -> Self {
+        self.scanners = Some(scanners);
+        self
+    }
+
+    /// Keeps the tombstones of withdrawn entries in `tombstones`.
+    pub fn with_tombstones(mut self, tombstones: Arc<dyn Repository<Tombstone>>) -> Self {
+        self.tombstones = tombstones;
+        self
     }
 
     /// Items sent outside the organisation (always 0: this engine has no destination).
@@ -168,8 +256,56 @@ impl MemoryPublicationEngine {
         if key.len() <= 200 {
             format!("{feed}/{key}")
         } else {
-            format!("{feed}/sha256:{}", hex::encode(Sha256::digest(key.as_bytes())))
+            format!(
+                "{feed}/sha256:{}",
+                hex::encode(Sha256::digest(key.as_bytes()))
+            )
         }
+    }
+
+    /// Storage key of a tombstone: the feed, the publication it ends and the entry.
+    fn tombstone_key(entry: &PublishedEntry) -> String {
+        format!(
+            "{}/{}/{}",
+            entry.feed_id,
+            entry.published_at.unix_millis(),
+            hex::encode(Sha256::digest(entry.key.as_bytes()))
+        )
+    }
+
+    /// Removes the tombstones whose entries are past their expiry anyway.
+    async fn purge_tombstones(&self, now: Timestamp) -> Result<(), StoreError> {
+        for (k, v) in self.tombstones.scan(MAX_TOMBSTONES).await? {
+            if v.value.entry.expires <= now {
+                match self.tombstones.delete(&k, v.revision).await {
+                    Ok(()) | Err(StoreError::NotFound | StoreError::Conflict { .. }) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Records the tombstone of `entry`; `false` when no room is left for it.
+    async fn entomb(&self, entry: &PublishedEntry, now: Timestamp) -> Result<bool, StoreError> {
+        let key = Self::tombstone_key(entry);
+        let after_last_change = entry
+            .updated_at
+            .checked_add(Duration::from_millis(1))
+            .unwrap_or(entry.updated_at);
+        let stone = Tombstone {
+            entry: entry.clone(),
+            withdrawn_at: now.max(after_last_change),
+        };
+        for purged in [false, true] {
+            match self.tombstones.insert(&key, stone.clone()).await {
+                Ok(_) | Err(StoreError::AlreadyExists) => return Ok(true),
+                Err(StoreError::Full) if !purged => self.purge_tombstones(now).await?,
+                Err(StoreError::Full) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(false)
     }
 
     fn feed_query(feed: FeedId, limit: usize) -> ListQuery {
@@ -194,6 +330,17 @@ impl MemoryPublicationEngine {
             .into_iter()
             .map(|(_, v)| v.value)
             .collect();
+        // Read for a blocking feed only; a record that cannot be decoded fails the request.
+        let scanners: Vec<(String, KnownScanner)> = match &self.scanners {
+            Some(scanners) if feed.purpose == FeedPurpose::Blocking => scanners
+                .scan(MAX_ALLOW_ENTRIES)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|(id, v)| (id, v.value.spec))
+                .collect(),
+            _ => Vec::new(),
+        };
         let opsec = OpsecFilter::new(&self.inventory.snapshot().await?);
         let rules = FeedRules {
             purpose: feed.purpose,
@@ -207,6 +354,14 @@ impl MemoryPublicationEngine {
         let mut by_key: BTreeMap<String, (Vec<usize>, Accepted)> = BTreeMap::new();
         for (index, c) in candidates.iter().enumerate() {
             match check(c, &rules, &allow, &opsec, &self.policy, now) {
+                Ok(acc) if let Some(why) = scanner_refusal(&acc.canon, &scanners, now) => {
+                    rejected.push(RejectedEntry {
+                        index,
+                        key: Some(acc.canon.key()),
+                        reason: RejectionCode::SourceClassExcluded,
+                        detail: why,
+                    });
+                }
                 Ok(acc) => {
                     warnings.extend(acc.warnings.iter().map(|w| EntryWarning {
                         index,
@@ -515,6 +670,146 @@ impl PublicationEngine for MemoryPublicationEngine {
                     sent: 0,
                     detail: "not delivered outside the organisation".to_owned(),
                 }))
+        })
+    }
+
+    fn entry<'a>(
+        &'a self,
+        feed: FeedId,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<(u64, PublishedEntry)>, String>> {
+        Box::pin(async move {
+            Ok(self
+                .entries
+                .get(&Self::storage_key(feed, key))
+                .await
+                .map_err(|e| e.to_string())?
+                .map(|v| (v.revision, v.value)))
+        })
+    }
+
+    fn replace<'a>(
+        &'a self,
+        expected: u64,
+        entry: PublishedEntry,
+    ) -> BoxFuture<'a, Result<Option<u64>, String>> {
+        Box::pin(async move {
+            let key = Self::storage_key(entry.feed_id, &entry.key);
+            match self.entries.update(&key, expected, entry).await {
+                Ok(v) => Ok(Some(v.revision)),
+                Err(StoreError::NotFound | StoreError::Conflict { .. }) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            }
+        })
+    }
+
+    fn withdraw<'a>(
+        &'a self,
+        feed: FeedId,
+        keys: &'a [String],
+        now: Timestamp,
+    ) -> BoxFuture<'a, Result<Withdrawn, String>> {
+        Box::pin(async move {
+            let mut out = Withdrawn::default();
+            for key in keys {
+                let storage = Self::storage_key(feed, key);
+                // A concurrent publication of the same key is read again and withdrawn too.
+                let mut attempts = 0u8;
+                loop {
+                    attempts = attempts.saturating_add(1);
+                    let Some(v) = self
+                        .entries
+                        .get(&storage)
+                        .await
+                        .map_err(|e| e.to_string())?
+                    else {
+                        out.not_found.push(key.clone());
+                        break;
+                    };
+                    let announced = self
+                        .entomb(&v.value, now)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    match self.entries.delete(&storage, v.revision).await {
+                        Ok(()) | Err(StoreError::NotFound) => {
+                            out.withdrawn.push(key.clone());
+                            if !announced {
+                                out.unannounced.push(key.clone());
+                            }
+                            break;
+                        }
+                        Err(StoreError::Conflict { .. }) if attempts < 5 => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    fn clear(&self, feed: FeedId) -> BoxFuture<'_, Result<u64, String>> {
+        Box::pin(async move {
+            let q = Self::feed_query(feed, usize::MAX);
+            let page = self.entries.list(&q).await.map_err(|e| e.to_string())?;
+            let mut gone = 0u64;
+            for (k, v) in page.items {
+                match self.entries.delete(&k, v.revision).await {
+                    Ok(()) => gone = gone.saturating_add(1),
+                    Err(StoreError::NotFound) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            let prefix = format!("{feed}/");
+            for (k, v) in self
+                .tombstones
+                .scan(MAX_TOMBSTONES)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                if k.starts_with(&prefix) {
+                    match self.tombstones.delete(&k, v.revision).await {
+                        Ok(()) | Err(StoreError::NotFound) => {}
+                        Err(e) => return Err(e.to_string()),
+                    }
+                }
+            }
+            Ok(gone)
+        })
+    }
+
+    fn all(
+        &self,
+        feed: FeedId,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Option<Vec<PublishedEntry>>, String>> {
+        Box::pin(async move {
+            let q = Self::feed_query(feed, limit);
+            let page = self.entries.list(&q).await.map_err(|e| e.to_string())?;
+            let total = page.total.unwrap_or(0);
+            let items: Vec<PublishedEntry> = page.items.into_iter().map(|(_, v)| v.value).collect();
+            if total > u64::try_from(items.len()).unwrap_or(u64::MAX) {
+                return Ok(None);
+            }
+            Ok(Some(items))
+        })
+    }
+
+    fn tombstones(
+        &self,
+        feed: FeedId,
+        now: Timestamp,
+    ) -> BoxFuture<'_, Result<Vec<Tombstone>, String>> {
+        Box::pin(async move {
+            let prefix = format!("{feed}/");
+            Ok(self
+                .tombstones
+                .scan(MAX_TOMBSTONES)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .filter(|(k, v)| k.starts_with(&prefix) && v.value.entry.expires > now)
+                .map(|(_, v)| v.value)
+                .collect())
         })
     }
 }

@@ -417,6 +417,69 @@ async fn a_restart_restores_sessions_and_sources() {
     h.finish().await.unwrap();
 }
 
+/// A class that needs two commands of one session: the feature tracker of the first is in the
+/// checkpoint, so a restart between them changes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn feature_trackers_accumulate_across_a_restart() {
+    let env = support::test_env(12);
+    let decoy = support::decoy_id(&env);
+    let sid = support::session_id(&env);
+    let evs = [
+        ssh_exec("uname -a", &sid, "203.0.113.90", &decoy, 1, 1),
+        ssh_exec("id", &sid, "203.0.113.90", &decoy, 3, 2),
+    ];
+    let classes = |h: &Harness| {
+        findings_of(&h.derived(), "attribute")
+            .into_iter()
+            .filter(|(_, k, _)| k == "source_classified")
+            .map(|(_, _, d)| (d["class"].clone(), d["confidence"].clone()))
+            .collect::<Vec<_>>()
+    };
+    // Without the weight of the interactive stage, one command is not enough and two are.
+    let dir = tempfile::tempdir().unwrap();
+    let classifier = dir.path().join("illustrative-two-commands.yaml");
+    std::fs::write(
+        &classifier,
+        "# UNVERIFIED — not captured from a reference system\n\
+         interactive_min_commands: 2\n\
+         weights:\n  hands_on_interactive_stage: 0.0\n",
+    )
+    .unwrap();
+    let mut cfg = attribute_config();
+    cfg["classifier_file"] = json!(classifier);
+    let run = |state: MemoryStateBackend| builder(cfg.clone()).env(env.clone()).state(state);
+
+    for ev in &evs {
+        let mut h = run(MemoryStateBackend::new()).start().await.unwrap();
+        h.send_event(ev, "farm-1").await.unwrap();
+        h.settle().await.unwrap();
+        assert_eq!(classes(&h), [], "one command alone decides nothing");
+        h.finish().await.unwrap();
+    }
+
+    let mut h = run(MemoryStateBackend::new()).start().await.unwrap();
+    for ev in &evs {
+        h.send_event(ev, "farm-1").await.unwrap();
+        h.settle().await.unwrap();
+    }
+    let reference = classes(&h);
+    h.finish().await.unwrap();
+    assert_eq!(reference.len(), 1, "{reference:?}");
+    assert_eq!(reference[0].0, json!("hands_on_operator"));
+
+    let state = MemoryStateBackend::new();
+    let mut h = run(state.clone()).start().await.unwrap();
+    h.send_event(&evs[0], "farm-1").await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(classes(&h), []);
+    h.finish().await.unwrap();
+    let mut h = run(state).start().await.unwrap();
+    h.send_event(&evs[1], "farm-1").await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(classes(&h), reference);
+    h.finish().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn kill_and_restart_give_the_same_keys_and_records() {
     let env = support::test_env(9);

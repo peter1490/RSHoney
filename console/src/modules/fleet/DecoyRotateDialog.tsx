@@ -1,11 +1,21 @@
 import { useState } from 'react';
+import { isApiError } from '@/api';
 import type { DecoyRotation, ExposureClass, DecoyView } from '@/api/schemas';
 import { Button, ChangeError, Dialog, Field, KeyValues, Select, Textarea } from '@/components';
+import { ApprovalRequest } from '@/components/approval';
 import { formatInt } from '@/lib/format';
-import { useDecoyLookup, usePersonaLookup, useRotateDecoy, useSensorLookup } from './data';
+import { facesInternet } from './addresses';
+import {
+  useDecoyLookup,
+  useInternalRanges,
+  usePersonaLookup,
+  useRotateDecoy,
+  useSensorLookup,
+} from './data';
+import { LeftOutList, StaleCatalogues } from './PublicationResult';
 import { freeAddresses, personaLabel, sensorGroups, unusedPersonas } from './placement';
 import { isStale, parseList, styles } from './ui';
-import { EXPOSURE_CLASS_LABEL, isInternetFacing } from './vocab';
+import { EXPOSURE_CLASS_LABEL } from './vocab';
 
 export interface DecoyRotateDialogProps {
   decoy: DecoyView;
@@ -21,6 +31,7 @@ export interface DecoyRotateDialogProps {
  */
 export function DecoyRotateDialog({ decoy, etag, onClose, onReload }: DecoyRotateDialogProps) {
   const rotate = useRotateDecoy();
+  const ranges = useInternalRanges();
   const personas = usePersonaLookup();
   const sensors = useSensorLookup();
   const decoys = useDecoyLookup();
@@ -40,7 +51,8 @@ export function DecoyRotateDialog({ decoy, etag, onClose, onReload }: DecoyRotat
   const free = freeAddresses(sensors.data?.items ?? [], allDecoys, group, decoy.id).filter(
     (a) => !spec.addresses.includes(a),
   );
-  const internet = isInternetFacing(spec.exposure);
+  // By its class, or by an address that is not internal.
+  const internet = facesInternet(spec, ranges.data?.ranges ?? []);
   const wanted = Math.max(1, spec.addresses.length);
   const list = parseList(addresses);
   const reused = list.filter((a) => spec.addresses.includes(a));
@@ -115,12 +127,20 @@ export function DecoyRotateDialog({ decoy, etag, onClose, onReload }: DecoyRotat
               ],
             ]}
           />
-          {result.publication_error && (
-            <p className={styles.errors} role="alert">
-              Rotation recorded, but publishing failed: <span>{result.publication_error}</span>.
-              Publish the desired state again from the Desired state page.
-            </p>
-          )}
+          <LeftOutList leftOut={result.publication?.left_out ?? []} />
+          <StaleCatalogues nodes={result.publication?.stale_catalogues ?? []} />
+          {result.publication_error &&
+            (result.publication ? (
+              <p className={styles.errors} role="alert">
+                Rotation recorded and generation {formatInt(result.publication.generation)}{' '}
+                published, but the server reports: <span>{result.publication_error}</span>.
+              </p>
+            ) : (
+              <p className={styles.errors} role="alert">
+                Rotation recorded, but publishing failed: <span>{result.publication_error}</span>.
+                Publish the desired state again from the Desired state page.
+              </p>
+            ))}
         </div>
       </Dialog>
     );
@@ -246,6 +266,24 @@ export function DecoyRotateDialog({ decoy, etag, onClose, onReload }: DecoyRotat
           />
         </Field>
         <ChangeError error={rotate.error} label="Rotation refused" />
+        {isApiError(rotate.error) && rotate.error.isApprovalRequired && (
+          <div className={styles.stack}>
+            <p className={styles.notice} style={{ margin: 0 }}>
+              Nothing was rotated. The request below moves the decoy to the chosen addresses and
+              group; the persona is not part of it, so rotate again once it is executed.
+            </p>
+            <ApprovalRequest
+              invalidates={['approvals', 'fleet']}
+              kind="decoy.exposure"
+              objectId={decoy.id}
+              change={{
+                addresses: list,
+                ...(group !== spec.sensor_group ? { sensor_group: group } : {}),
+              }}
+              what="Moving what faces the Internet"
+            />
+          </div>
+        )}
         {isStale(rotate.error) && (
           <div>
             <Button

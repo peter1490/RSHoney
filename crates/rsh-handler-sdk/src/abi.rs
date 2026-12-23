@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use serde::ser::SerializeStruct;
 use serde::{Deserialize, Serialize};
 
 /// Version of the ABI this crate speaks. Bumped on any wire-visible change.
@@ -300,7 +301,7 @@ pub enum HandlerResult {
 }
 
 /// A handler's answer: an optional response, state changes, and annotations.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Reply {
     /// The response to send. `None` lets the route's own template answer, with the mutations
     /// and annotations below still applied.
@@ -310,9 +311,63 @@ pub struct Reply {
     pub annotations: Annotations,
     /// Requests to the profile runtime beyond state and annotations. Not part of the
     /// version 1 body: [`encode_result`] sends them in a version 2 envelope when there are
-    /// any, and [`decode_result`] restores them (other serde formats skip the field).
-    #[serde(skip)]
+    /// any, and [`decode_result`] restores them. Text formats such as JSON carry them as an
+    /// `effects` field; binary serde formats other than the envelope skip them.
     pub effects: Effects,
+}
+
+// The postcard body of a reply is positional and older hosts and modules agree on it, so
+// `effects` must not be in it. Text formats carry the field, so that a logged reply is whole.
+impl Serialize for Reply {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let effects = serializer.is_human_readable() && !self.effects.is_empty();
+        let mut s = serializer.serialize_struct("Reply", 3 + usize::from(effects))?;
+        s.serialize_field("response", &self.response)?;
+        s.serialize_field("mutations", &self.mutations)?;
+        s.serialize_field("annotations", &self.annotations)?;
+        if effects {
+            s.serialize_field("effects", &self.effects)?;
+        }
+        s.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Reply {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "Reply")]
+        struct Body {
+            response: Option<ResponsePlan>,
+            mutations: Vec<StateMutation>,
+            annotations: Annotations,
+        }
+        #[derive(Deserialize)]
+        #[serde(rename = "Reply")]
+        struct Whole {
+            response: Option<ResponsePlan>,
+            mutations: Vec<StateMutation>,
+            annotations: Annotations,
+            #[serde(default)]
+            effects: Effects,
+        }
+        Ok(if deserializer.is_human_readable() {
+            let w = Whole::deserialize(deserializer)?;
+            Reply {
+                response: w.response,
+                mutations: w.mutations,
+                annotations: w.annotations,
+                effects: w.effects,
+            }
+        } else {
+            let b = Body::deserialize(deserializer)?;
+            Reply {
+                response: b.response,
+                mutations: b.mutations,
+                annotations: b.annotations,
+                effects: Effects::default(),
+            }
+        })
+    }
 }
 
 /// What a reply asks of the profile runtime besides state and annotations (result envelope
@@ -741,6 +796,38 @@ mod tests {
         assert_eq!(decode_result(&bytes).unwrap(), r);
     }
 
+    #[test]
+    fn a_reply_is_whole_in_text_and_positional_in_binary() {
+        let mut reply = Reply::default();
+        reply.effects.latency_class = Some("illustrative-slow".into());
+        // Text formats carry the effects and read them back.
+        let text = serde_json::to_string(&reply).unwrap();
+        assert!(
+            text.contains("\"latency_class\":\"illustrative-slow\""),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Reply>(&text).unwrap(), reply);
+        // Without effects the text is as it always was.
+        let plain = serde_json::to_string(&Reply::default()).unwrap();
+        assert!(!plain.contains("effects"), "{plain}");
+        assert_eq!(
+            serde_json::from_str::<Reply>(&plain).unwrap(),
+            Reply::default()
+        );
+        // The postcard body does not change: the envelope adds the effects itself.
+        let binary = postcard::to_allocvec(&reply).unwrap();
+        assert_eq!(binary, postcard::to_allocvec(&Reply::default()).unwrap());
+        assert_eq!(
+            postcard::from_bytes::<Reply>(&binary).unwrap(),
+            Reply::default()
+        );
+        let envelope = encode_result(&HandlerResult::Respond(reply.clone())).unwrap();
+        assert_eq!(
+            decode_result(&envelope).unwrap(),
+            HandlerResult::Respond(reply)
+        );
+    }
+
     /// Golden bytes, hand-derived from `crates/rsh-script/ABI.md` §4–§5. If this test fails,
     /// the wire format changed: bump `ABI_VERSION` and update the document.
     #[test]
@@ -868,6 +955,22 @@ mod tests {
         assert_eq!(
             decode_result(b"RSH"),
             Err(DecodeError::Truncated { len: 3 })
+        );
+        let mut call = encode_call_parts("h", &Invocation::default()).unwrap();
+        call.push(0);
+        assert_eq!(
+            decode_call(&call),
+            Err(DecodeError::TrailingBytes { count: 1 })
+        );
+        let mut manifest = encode_manifest(&Manifest {
+            sdk_version: "1".into(),
+            handlers: vec!["h".into()],
+        })
+        .unwrap();
+        manifest.push(0);
+        assert_eq!(
+            decode_manifest(&manifest),
+            Err(DecodeError::TrailingBytes { count: 1 })
         );
     }
 

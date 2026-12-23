@@ -16,7 +16,7 @@ use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::dns::DnsPolicy;
-use crate::fetch::FetchPolicy;
+use crate::fetch::{FetchPolicy, FetchUpstream};
 use crate::http::HttpPersona;
 use crate::ntp::NtpPersona;
 use crate::smtp::SmtpPersona;
@@ -54,6 +54,9 @@ pub struct FakeNetConfig {
     pub ntp: NtpPersona,
     /// Fetch-proxy policy. Default: deny everything.
     pub fetch: FetchPolicy,
+    /// Way out of payload fetches: a `CONNECT` proxy, or `direct` (development). Default:
+    /// none, so every fetch is refused even with an enabled policy.
+    pub fetch_upstream: FetchUpstream,
     /// Resource limits.
     pub limits: Limits,
 }
@@ -75,6 +78,7 @@ impl FakeNetConfig {
         self.smtp.validate()?;
         self.tls.validate()?;
         self.fetch.validate()?;
+        self.fetch_upstream.validate()?;
         self.limits.validate()?;
         Ok(())
     }
@@ -150,7 +154,8 @@ fn d_gateway_header_bytes() -> usize {
 
 /// A listener for twin gateways (see [`crate::proxy`]). Every connection must start with a
 /// PROXY protocol header (version 1 or 2) and come from a trusted peer; the stream after the
-/// header is served like a catch-all connection from the header's source to its destination.
+/// header is served like a catch-all connection from the header's source to its destination,
+/// unless `datagrams` is set.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayListen {
@@ -164,6 +169,10 @@ pub struct GatewayListen {
     /// Largest header accepted, TLVs included.
     #[serde(default = "d_gateway_header_bytes")]
     pub max_header_bytes: usize,
+    /// The connections here carry the twin's relayed UDP datagrams (see
+    /// [`crate::datagram`]), not a relayed TCP stream. The header's source is the twin.
+    #[serde(default)]
+    pub datagrams: bool,
 }
 
 impl GatewayListen {
@@ -183,7 +192,9 @@ impl GatewayListen {
         Ok(())
     }
 
-    /// Whether `peer` may relay connections here.
+    /// Whether `peer` may relay connections here. A mapped address is the IPv4 peer it
+    /// names; an address that merely embeds one (NAT64, 6to4, Teredo, compatible) is another
+    /// host and is not read as that IPv4 address, which would widen the list.
     pub fn trusts(&self, peer: IpAddr) -> bool {
         let peer = match peer {
             IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(peer),
@@ -696,6 +707,27 @@ impl HeaderSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_allow_list_is_not_opened_by_an_address_that_embeds_a_trusted_one() {
+        let listen = GatewayListen {
+            address: "127.0.0.1:0".parse().unwrap(),
+            trusted_peers: vec!["10.0.0.0/8".parse().unwrap()],
+            header_timeout_ms: 1_000,
+            max_header_bytes: 1_024,
+            datagrams: false,
+        };
+        assert!(listen.trusts("10.1.2.3".parse().unwrap()));
+        assert!(listen.trusts("::ffff:10.1.2.3".parse().unwrap()));
+        for other in [
+            "64:ff9b::10.1.2.3",
+            "2002:a01:203::1",
+            "::10.1.2.3",
+            "2001:0:a01:203::1",
+        ] {
+            assert!(!listen.trusts(other.parse().unwrap()), "{other}");
+        }
+    }
 
     #[test]
     fn port_ranges_parse() {

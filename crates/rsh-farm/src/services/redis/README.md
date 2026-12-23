@@ -41,9 +41,11 @@ keyspace:                             # required
   max_keys: 256                       #   keys per actor
   max_bytes: 65536                    #   bytes per actor
   keep_secs: 86400                    #   how long a saved keyspace lives in the state store
-  max_saved_bytes: 262144             #   largest saved keyspace (larger: not saved, reported)
+  max_saved_bytes: 262144             #   largest saved keyspace (beyond: left out, named)
 capture:                              # node side, not visible to the client (defaults shown)
   event_queue: 1024                   #   events queued to the bus; beyond: dropped and counted
+  credential_wait_ms: 1000            #   longest wait for room in that queue before the next
+                                      #   command (64 more slots are for credential events)
   max_queued_bytes: 33554432          #   captured content waiting to be stored
   max_file_bytes: 16777216            #   would-be dump file kept (also capped by the persona)
 basis: synthetic                      # exact | class | degraded | synthetic (event labelling)
@@ -65,14 +67,25 @@ time come from the persona's `limits` and `timeouts`; keys and bytes per actor f
   attempt. Each attempt is a `rshoney.credential` event; a secret that proves any persona
   account's password is replaced by `redacted` (`secret_redacted: account_password`), the
   check going through `HoneyAuth::decide` (the service never reads a password).
-* **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments
-  with secrets redacted (AUTH, HELLO AUTH, MIGRATE AUTH/AUTH2, CONFIG SET requirepass /
-  masterauth, ACL `>password`, and any argument equal to an account password), outcome and
-  the reply's error.
+  Any other password on a command line (`MIGRATE … AUTH`, `CONFIG SET requirepass`,
+  `ACL SETUSER`, an `AUTH` that was not carried out) is reported by the engine as a credential
+  too: refused (nothing was checked), `via` naming where it was. It is in that event only.
+* **Commands.** Every command is a `rshoney.db` transaction event: name as sent, arguments,
+  outcome and the reply's error. The engine cuts the secrets it reports in credential events,
+  where they stand; the farm cuts only the persona's account passwords.
 * **Keyspace.** One principal key per actor (the source address unless the node names the
   actor); overlapping sessions of one actor share live state; at each session end the
   difference with the seed is saved to the state store, chunked and digested; the overlay
   is dropped from memory when the actor's last session ends.
+* **Saving.** One save of an actor at a time on a node, each of the view as it then is, the
+  record written by compare-and-set. When another writer (another node) saved since these
+  sessions last saw the store, only the keys they changed are applied over what is there:
+  per key the last save wins. After 4 lost races the save is reported as not made. A key
+  that did not load here (overlay bounds) stays in the saved state.
+* **Over `max_saved_bytes`.** The server state and the deletions go in first, then strings,
+  hashes, lists and sets, then sorted sets and streams, each as long as it fits. What is left
+  out is named in the `keyspace_not_saved` anomaly (the first 8 keys, 64 characters of each)
+  and stays unsaved until it fits.
 * **Captured, never carried out.**
   * `CONFIG SET dir/dbfilename` + `SAVE` (or another persistence trigger the engine reports): the engine renders the would-be file into
     the session's sink (bounded); it is stored in the recording, never on the host, and

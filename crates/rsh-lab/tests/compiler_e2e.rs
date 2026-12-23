@@ -51,6 +51,7 @@ pub async fn cap(
 pub fn build_opts(corpus: &Path, out: &Path) -> BuildOptions {
     let mut o = BuildOptions::new(vec![corpus.to_path_buf()], out.to_path_buf());
     o.diff.timing_alpha = 0.001;
+    o.timing = common::timing_enabled();
     o
 }
 
@@ -155,12 +156,18 @@ async fn faithful_round_trip_passes_the_gate() {
     // Every probe byte-identical to the reference, the timing family measured and the verdicts
     // following from it (its own verdict depends on the host's load: `common::gate`).
     assert_bytes_gate(&b);
+    assert_measurement_recorded(&out, &b);
     // One floor, measured through the rig, and one replica capture per repetition; the
     // calibration captures are not left behind.
     let reps = usize::try_from(build_opts(&corpus, root).reps).unwrap();
-    assert_eq!(b.report.floors_us.len(), reps);
     assert_eq!(b.report.sets[0].rep_captures.len(), reps);
     assert!(!root.join("replica-captures").join(".calibration").exists());
+    assert!(!root.join("replica-captures").join(".warmup").exists());
+    if !common::timing_enabled() {
+        eprintln!("skip: latency floors and residuals (RSH_LAB_TIMING is not set)");
+        return;
+    }
+    assert_eq!(b.report.floors_us.len(), reps);
     // Each repetition's floor is corrected by the overhead the replica's own answers showed
     // (warm-up and earlier repetitions); the warm-up capture is discarded.
     assert_eq!(b.report.floor_corrections_us.len(), reps);
@@ -170,7 +177,6 @@ async fn faithful_round_trip_passes_the_gate() {
         "{:?}",
         b.report.residuals_us
     );
-    assert!(!root.join("replica-captures").join(".warmup").exists());
     // Every timing class whose answers were paired reports its residual.
     assert!(!b.report.residuals_by_class_us.is_empty());
     assert!(
@@ -180,6 +186,63 @@ async fn faithful_round_trip_passes_the_gate() {
             .all(|(n, m)| *n > 0 && m.abs() < 20_000),
         "{:?}",
         b.report.residuals_by_class_us
+    );
+}
+
+/// The bundle on disk carries what `build` measured, bound to its content, and what it did
+/// not measure; a loader that requires the gate refuses it for the checks that did not run.
+fn assert_measurement_recorded(bundle: &Path, b: &rsh_lab::compiler::build::BuildOutcome) {
+    use rsh_profile::{Bundle, CheckState, GateCheck, GatePolicy, GateStatus, LoadOptions};
+    let loaded = Bundle::load_dir(bundle, &LoadOptions::default()).unwrap();
+    assert_eq!(loaded.digest(), b.report.bundle_digest);
+    let m = loaded.spec().fidelity_gate.measured.as_ref().unwrap();
+    assert_eq!(m.content_sha256, loaded.content_sha256());
+    assert!(m.by.starts_with("rsh-lab "), "{}", m.by);
+    assert_eq!(m.references.len(), 2, "{:#?}", m.references);
+    let corpus = m.corpus.first().unwrap();
+    assert_eq!(
+        (corpus.replayed, corpus.passed),
+        (corpus.probes, corpus.probes),
+        "{corpus:?}"
+    );
+    let state = |c: GateCheck| m.checks.get(&c).map(|r| r.state);
+    assert_eq!(state(GateCheck::Bytes), Some(CheckState::Passed));
+    // No tool, fingerprint or detector runs inside `build`, so none of them is a pass.
+    for c in [
+        GateCheck::Tools,
+        GateCheck::Fingerprints,
+        GateCheck::Detectors,
+    ] {
+        assert_eq!(state(c), Some(CheckState::NotMeasured), "{c}");
+    }
+    let bytes_only = GatePolicy::requiring([GateCheck::Bytes]);
+    assert!(loaded.gate_verdict(&bytes_only).passed());
+    let release = loaded.gate_verdict(&GatePolicy::default());
+    assert!(!release.passed());
+    if !b.report.timing {
+        assert_eq!(state(GateCheck::Timing), Some(CheckState::NotMeasured));
+        assert_eq!(release.status, GateStatus::NotMeasured, "{release:#?}");
+        assert!(
+            release
+                .reasons()
+                .iter()
+                .any(|r| r.starts_with("timing: not measured")),
+            "{:?}",
+            release.reasons()
+        );
+    }
+    let strict = LoadOptions {
+        require_gate_pass: true,
+        ..LoadOptions::default()
+    };
+    let error = Bundle::load_dir(bundle, &strict).unwrap_err().to_string();
+    assert!(error.contains("fidelity gate not passed"), "{error}");
+    // The provenance sidecar follows the bundle's new digest.
+    assert_eq!(
+        rsh_lab::compiler::load_provenance(bundle)
+            .unwrap()
+            .bundle_digest,
+        b.report.bundle_digest
     );
 }
 
@@ -629,6 +692,15 @@ async fn provenance_covers_every_byte_and_explain_is_correct() {
         .filter_map(|(k, v)| k.strip_prefix("blobs/").map(|s| (s.to_owned(), v.to_vec())))
         .collect();
     verify(&c.provenance, &c.routes, &blobs, &rx_of).unwrap();
+    // As written with the bundle and read back: every served byte still leads to its capture.
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let read = rsh_lab::compiler::load_provenance(&out).unwrap();
+    verify(&read, &c.routes, &blobs, &rx_of).unwrap();
+    let bytes = |p: &rsh_lab::compiler::provenance::Provenance| -> usize {
+        p.routes.iter().flat_map(|r| &r.wire).map(|s| s.len).sum()
+    };
+    assert_eq!(bytes(&read), bytes(&c.provenance));
     for rp in &c.provenance.routes {
         let rx = rx_of(&rp.exemplar).unwrap();
         let total: usize = rp.wire.iter().map(|s| s.len).sum();
@@ -806,8 +878,10 @@ async fn drift_detects_each_change_class() {
     let root = tmp.path.as_path();
     let (corpus, src, s0) = family_reference(root, None).await;
     drop(s0);
+    let timing = common::timing_enabled();
     let opts = rsh_lab::differ::DiffOptions {
         timing_alpha: 0.001,
+        timing,
         ..Default::default()
     };
     let fresh = |mode: FamilyMode, label: &'static str| {
@@ -902,6 +976,40 @@ async fn drift_detects_each_change_class() {
     );
     let md = rsh_lab::compiler::drift::markdown(&behaviour);
     assert!(md.contains("behavioural-change"));
+    // Identified, the report says what was compared with what and survives a round trip.
+    let now = fresh(FamilyMode::HeaderOrder, "named").await;
+    let mut named = DriftReport::default();
+    named.merge(drift(&src, &now, &opts));
+    named.identify(
+        rsh_lab::compiler::drift::DriftProfile {
+            id: "illustrative-family".into(),
+            version: "1.0".into(),
+            content_sha256: "ab".repeat(32),
+            ..Default::default()
+        },
+        &[&src.captures],
+        &[&now],
+        timing,
+        ShiftEnv::new().as_ref(),
+    );
+    assert!(
+        named.drifted && !named.timing_compared || timing,
+        "{named:#?}"
+    );
+    assert!(named.tool.starts_with("rsh-lab "));
+    assert!(!named.generated_at.is_empty());
+    assert!(!named.baseline.is_empty());
+    assert_eq!(named.reference[0].id, "family-named");
+    let text = serde_json::to_string(&named).unwrap();
+    assert_eq!(serde_json::from_str::<DriftReport>(&text).unwrap(), named);
+    let md = rsh_lab::compiler::drift::markdown(&named);
+    assert!(md.contains("Profile illustrative-family"), "{md}");
+    assert!(md.contains("Compared with family-named"), "{md}");
+    if !timing {
+        assert!(same.items.is_empty(), "{:#?}", same.items);
+        eprintln!("skip: timing drift on a slower server (RSH_LAB_TIMING is not set)");
+        return;
+    }
     // Same bytes 30 ms later: no byte change, and the one class with enough samples for a test
     // of its own (`unknown-path`: 16 reference answers, 12 fresh) fails it for each member. The
     // `/docs/` probes are one-probe classes (4 against 3 answers) that only the omnibus test
@@ -1001,6 +1109,84 @@ async fn early_answer_with_ignored_body() {
     early_answer_round_trip(false).await;
 }
 
+const STALLED: &str = r#"  - id: get-root
+    tags: ["class:one"]
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: post-stalled
+    tags: ["class:one"]
+    steps:
+      - send: 'POST / HTTP/1.1\r\nHost: {{target.host}}\r\nContent-Length: 30\r\n\r\na=1'
+      - recv: { until: close, timeout_ms: 8000 }
+"#;
+
+/// An answer that comes only when the reference's own body timer expires is not a response
+/// time and is not an answer on the head: the probe has no runtime form, and its second of
+/// waiting is in no latency class.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_answer_on_a_server_timer_is_no_latency_sample() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "stalled", STALLED);
+    let s = common::start_body_timeout(env.clone()).await;
+    let t = common::write_target(root, "stalled", "A", s.addr, "web-s01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            3,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let mut cfg = config();
+    cfg.partial = true;
+    let c = compile(std::slice::from_ref(&src), &cfg, sys)
+        .await
+        .unwrap();
+    let stalled = c
+        .report
+        .probes
+        .iter()
+        .find(|p| p.probe == "post-stalled")
+        .unwrap();
+    assert_eq!(stalled.tier, "failed", "{stalled:?}");
+    assert!(
+        stalled
+            .errors
+            .iter()
+            .any(|e| e.contains("timer of its own")),
+        "{stalled:?}"
+    );
+    assert!(
+        c.routes.iter().all(|r| r.before_body.is_none()),
+        "no route answers on the head"
+    );
+    let profile: ProfileSpec =
+        rsh_profile::spec::from_yaml("profile.yaml", &c.files["profile.yaml"])
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    let limit = common::BODY_TIMEOUT.as_micros() as u64;
+    for (name, model) in &profile.latency.classes {
+        let slowest = match model {
+            DistributionSpec::QuantilesUs(v) => v.iter().copied().max(),
+            DistributionSpec::FixedUs(v) => Some(*v),
+            _ => None,
+        };
+        assert!(slowest.is_some_and(|v| v < limit), "{name}: {model:?}");
+    }
+}
+
 const TIMED: &str = r#"  - id: plain
     tags: ["class:fast"]
     steps:
@@ -1034,6 +1220,10 @@ fn median(sorted: &[u64]) -> u64 {
 /// either. The timing family's own verdict is not asserted (`common::gate`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn answers_given_at_different_speeds_keep_their_latency() {
+    if !common::timing_enabled() {
+        eprintln!("skip: replayed latencies (RSH_LAB_TIMING is not set)");
+        return;
+    }
     let tmp = tmp();
     let root = tmp.path.as_path();
     let env = ShiftEnv::new();
@@ -1189,17 +1379,17 @@ const MIXED: &str = r#"  - id: miss-a
   - id: miss-b
     tags: ["class:miss"]
     steps:
-      - send: 'GET /gone-b?z=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - send: 'GET /gone-b?y=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
       - recv: { until: close, timeout_ms: 5000 }
   - id: miss-c
     tags: ["class:miss"]
     steps:
-      - send: 'GET /gone-c?z=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - send: 'GET /gone-c?x=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
       - recv: { until: close, timeout_ms: 5000 }
   - id: miss-d
     tags: ["class:miss"]
     steps:
-      - send: 'GET /gone-d?z=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - send: 'GET /gone-d?w=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
       - recv: { until: close, timeout_ms: 5000 }
   - id: mixed-x1
     tags: ["class:mixed"]
@@ -1290,4 +1480,82 @@ async fn a_family_answered_two_ways_is_proposed_per_path() {
     // `/docs/y?k=1` keeps its exact route; the broad rule would answer it with a 404.
     assert_eq!(miss.exceptions, vec!["mixed/docs-y#0".to_owned()]);
     assert!(part.exceptions.is_empty());
+}
+
+const HEADS: &str = r#"  - id: get-root
+    steps:
+      - send: 'GET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: two-empty-lines
+    steps:
+      - send: '\r\n\r\nGET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: twenty-empty-lines
+    steps:
+      - send: 'LINESGET / HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: unfinished-line
+    steps:
+      - send: 'GET /slow HT'
+      - recv: { until: close, timeout_ms: 5000 }
+  - id: unfinished-head
+    steps:
+      - send: 'GET /slow HTTP/1.1\r\nHost: {{target.host}}\r\n'
+      - recv: { until: close, timeout_ms: 5000 }
+"#;
+
+/// The connection policy takes a limit on leading empty lines and an answer to a header
+/// timeout from the captures, and the replica then answers every probe as the server did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn head_limits_and_the_header_timeout_answer_are_derived() {
+    let tmp = tmp();
+    let root = tmp.path.as_path();
+    let env = ShiftEnv::new();
+    let corpus = common::write_set(root, "heads", &HEADS.replace("LINES", &"\\r\\n".repeat(20)));
+    let s = common::start_headed(env.clone()).await;
+    let t = common::write_target(root, "heads", "A", s.addr, "web-h01");
+    let dirs = vec![
+        cap(
+            root,
+            &corpus,
+            &t,
+            ConditionKind::Immediate,
+            "immediate",
+            3,
+            env.clone(),
+        )
+        .await,
+    ];
+    let an = analyze(&Captures::load(&dirs).unwrap(), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let path = root.join("analysis.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&an).unwrap()).unwrap();
+    let src = Source::load(&path, &dirs).unwrap();
+    let sys: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    let c = compile(std::slice::from_ref(&src), &config(), sys.clone())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let profile: ProfileSpec =
+        rsh_profile::spec::from_yaml("profile.yaml", &c.files["profile.yaml"])
+            .unwrap_or_else(|e| panic!("{e:?}"));
+    let policy = &profile.connection_policy;
+    let why = &c.report.warnings;
+    assert_eq!(policy["limits"]["max_leading_empty_lines"], 2, "{why:#?}");
+    let header = &policy["timeouts"]["header"];
+    assert_eq!(header["on_fire"]["type"], "delegate", "{policy:#}");
+    let after = header["after_ms"].as_u64().unwrap();
+    let real = u64::try_from(common::HEADER_TIMEOUT.as_millis()).unwrap();
+    assert!(after.abs_diff(real) < 250, "{after} ms");
+    assert_eq!(
+        policy["timeouts"]["header_before_request_line"]["type"], "close",
+        "{policy:#}"
+    );
+    let out = root.join("bundle");
+    write_bundle(&c, &out).unwrap();
+    let opts = build_opts(&corpus, &root.join("replica"));
+    let b = build(&out, std::slice::from_ref(&src), &opts, sys)
+        .await
+        .unwrap();
+    assert_bytes_gate(&b);
+    assert_eq!(b.report.sets[0].probes, 5, "{:#?}", b.report);
 }

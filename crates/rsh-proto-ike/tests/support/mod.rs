@@ -20,6 +20,10 @@ use rsh_proto_ike::crypto::ikev1::{self, Phase1, V1Keys};
 use rsh_proto_ike::crypto::ikev2::{self, V2Keys, V2Suite};
 use rsh_proto_ike::crypto::{DhGroup, EncrAlg, HashAlg, Integ, KeyPair, cipher, dh};
 use rsh_proto_ike::event::{CredentialEvent, IdentityEvent};
+use rsh_proto_ike::persona::{
+    CfgIdentifier, CfgValue, SecretValue, V1CfgAttribute, V1CfgMessage, V1Element, V1Payload,
+    V1Template, V1Xauth,
+};
 use rsh_proto_ike::{
     Action, AuthRequest, CollectingObserver, Datagram, IkeEvent, IkePersona, Limits, Responder,
     ResponderConfig, VendorIdTable,
@@ -1109,4 +1113,68 @@ pub fn first_notify(m: &Message) -> Notify {
             _ => None,
         })
         .expect("notify")
+}
+
+// ---------------------------------------------------------------------------------------------
+// XAUTH
+// ---------------------------------------------------------------------------------------------
+
+fn cfg_message(cfg_type: u8, attributes: Vec<(u16, CfgValue)>) -> V1CfgMessage {
+    V1CfgMessage {
+        cfg_type,
+        reserved: 0,
+        identifier: CfgIdentifier::Random,
+        attributes: attributes
+            .into_iter()
+            .map(|(attr_type, value)| V1CfgAttribute { attr_type, value })
+            .collect(),
+    }
+}
+
+/// Persona A with XAUTH and mode-config, for pre-shared-key XAUTH initiators (method 65001),
+/// with `default_key` for peers it has no key for.
+pub fn xauth_persona(default_key: &str) -> IkePersona {
+    let mut p = persona("gateway-a");
+    p.ikev1.as_mut().unwrap().psk.default = Some(SecretValue::Text(default_key.into()));
+    let finally = p.reactions.v1.auth_accepted.clone();
+    let v1 = p.ikev1.as_mut().unwrap();
+    for t in &mut v1.transforms {
+        t.auth_method = vec![65001, 1];
+    }
+    let element = |payload| V1Element {
+        payload,
+        when: None,
+    };
+    v1.xauth = Some(V1Xauth {
+        auth_methods: vec![65001],
+        main_final_response: V1Template {
+            version: 0x10,
+            flags: 0,
+            payload_header_byte: 0,
+            payloads: vec![element(V1Payload::Identification), element(V1Payload::Hash)],
+        },
+        version: 0x10,
+        flags: 0,
+        payload_header_byte: 0,
+        request: cfg_message(
+            1,
+            vec![
+                (16521, CfgValue::Hex(vec![])),
+                (16522, CfgValue::Hex(vec![])),
+            ],
+        ),
+        on_reject: cfg_message(3, vec![(16527, CfgValue::Short(0))]),
+        on_accept: cfg_message(3, vec![(16527, CfgValue::Short(1))]),
+        mode_config_reply: Some(cfg_message(
+            2,
+            vec![
+                (1, CfgValue::Hex(vec![10, 99, 0, 7])),
+                (2, CfgValue::Hex(vec![255, 255, 255, 0])),
+            ],
+        )),
+        finally,
+        after_rejected_phase_1: false,
+    });
+    p.validate().expect("xauth persona");
+    p
 }

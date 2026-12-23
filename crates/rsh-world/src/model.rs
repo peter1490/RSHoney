@@ -134,6 +134,9 @@ entity_id!(
 entity_id!(
     /// External organisation (supplier, customer, partner).
     PartnerId, "ptn");
+entity_id!(
+    /// A DNS zone.
+    DnsZoneId, "zone");
 
 /// Role of a host in the organisation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -974,6 +977,68 @@ pub struct Content {
     pub log_streams: Vec<LogStream>,
     /// Log segments (append-only).
     pub log_segments: Vec<LogSegment>,
+    /// DNS zones (`content.dns_zones` in the specification).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dns_zones: Vec<DnsZone>,
+}
+
+/// Which side of the organisation's perimeter is answered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsView {
+    /// What clients inside the organisation see.
+    Internal,
+    /// What the Internet sees.
+    Public,
+}
+
+/// A DNS zone. It holds the records only: serial, refresh and expiry timers and record
+/// lifetimes belong to the persona of the server that answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsZone {
+    /// Identifier.
+    pub id: DnsZoneId,
+    /// Zone name, without a trailing dot.
+    pub name: String,
+    /// Side of the perimeter.
+    pub view: DnsView,
+    /// Server of the organisation answering for it; absent for the public zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostId>,
+    /// Records, in the order they were created.
+    pub records: Vec<DnsRecord>,
+}
+
+/// One record.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsRecord {
+    /// Name relative to the zone; `@` for the zone itself.
+    pub name: String,
+    /// Type and value.
+    pub data: DnsData,
+}
+
+/// Type and value of a record. Names are fully qualified, without a trailing dot.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsData {
+    /// IPv4 address.
+    A(Ipv4Addr),
+    /// IPv6 address.
+    Aaaa(Ipv6Addr),
+    /// Name an address points back to.
+    Ptr(String),
+    /// Mail exchanger.
+    Mx {
+        /// Preference, lowest first.
+        preference: u16,
+        /// Host receiving the mail.
+        exchange: String,
+    },
+    /// Alias.
+    Cname(String),
 }
 
 /// Mail folder kinds; engines map them to each product's folder names.
@@ -1344,6 +1409,24 @@ pub struct AddressObject {
     pub comment: String,
 }
 
+/// A named IPv6 address object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressObject6 {
+    /// Name.
+    pub name: String,
+    /// Network (a /128 for a host).
+    pub network: Ipv6Net,
+    /// Host it stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostId>,
+    /// Subnet it stands for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<SubnetId>,
+    /// Comment.
+    pub comment: String,
+}
+
 /// A group of address objects.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1544,6 +1627,30 @@ pub struct DeviceConfig {
     /// SNMP community (honeytoken slot), location and contact.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub snmp: Option<SnmpConfig>,
+    /// VLANs (routers and switches).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vlans: Vec<DeviceVlan>,
+    /// IPv6 address objects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses6: Vec<AddressObject6>,
+    /// Groups of IPv6 address objects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub address_groups6: Vec<AddressGroup>,
+    /// IPv6 policies, in evaluation order; numbered after the IPv4 ones.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policies6: Vec<Policy>,
+}
+
+/// A VLAN configured on a device.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceVlan {
+    /// VLAN number.
+    pub id: u16,
+    /// Name.
+    pub name: String,
+    /// Subnet carried.
+    pub subnet: SubnetId,
 }
 
 /// SNMP settings.
@@ -2053,7 +2160,7 @@ pub fn for_each_text(w: &World, mut f: impl FnMut(&'static str, &str, &'static s
     }
     for d in w.content.device_configs.iter() {
         let id = d.id.0.clone();
-        for p in d.policies.iter() {
+        for p in d.policies.iter().chain(d.policies6.iter()) {
             f("device_configs", &id, "policies.comment", &p.comment);
         }
         if let Some(s) = d.snmp.as_ref() {
@@ -2167,7 +2274,7 @@ pub fn for_each_text_mut(
     }
     for d in w.content.device_configs.iter_mut() {
         let id = d.id.0.clone();
-        for p in d.policies.iter_mut() {
+        for p in d.policies.iter_mut().chain(d.policies6.iter_mut()) {
             f("device_configs", &id, "policies.comment", &mut p.comment);
         }
         if let Some(s) = d.snmp.as_mut() {

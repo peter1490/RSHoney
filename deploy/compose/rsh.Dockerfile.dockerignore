@@ -1,0 +1,22 @@
+# Build context for deploy/compose/rsh.Dockerfile (BuildKit reads
+# <Dockerfile>.dockerignore next to the Dockerfile instead of the root
+# .dockerignore). Allow-list: only what a cargo build of the workspace needs.
+# If a crate starts embedding files from outside crates/ (include_bytes!),
+# add that directory here.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!rustfmt.toml
+!crates/
+
+# Never send build output, per-agent cargo settings or local secrets.
+crates/*/target/
+crates/*/.cargo/
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+!**/tests/fixtures/**/*.pem
+!**/tests/fixtures/**/*.key
+**/.DS_Store

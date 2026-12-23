@@ -409,6 +409,10 @@ pub struct SnmpAgent {
     /// Local address notifications are sent from.
     notification_source: Option<SocketAddr>,
     notification_counters: NotificationCounters,
+    /// Per scheduled notification, for v3.
+    v3_notify: Vec<Option<V3Notify>>,
+    /// Per scheduled notification, the receiver's engine (v3 informs).
+    receivers: Vec<Option<Receiver>>,
 }
 
 /// An inform waiting for its acknowledgement.
@@ -420,6 +424,75 @@ struct OutstandingInform {
     next: Duration,
     timeout: Duration,
     retries_left: u32,
+    /// v3: what it takes to build the message again.
+    v3: Option<OutstandingV3>,
+}
+
+#[derive(Debug)]
+struct OutstandingV3 {
+    /// Index in `notifications.send`.
+    entry: usize,
+    /// The InformRequest PDU.
+    pdu: Vec<u8>,
+    /// msgIDs of the last sendings.
+    msg_ids: Vec<i32>,
+    /// Sendings made because of a report, at most [`MAX_REPORT_FOLLOWS`].
+    follows: u8,
+}
+
+/// msgIDs an inform is recognised by.
+const KEPT_MSG_IDS: usize = 4;
+/// Discovery, time synchronisation and one more.
+const MAX_REPORT_FOLLOWS: u8 = 3;
+
+/// The keys of a v3 scheduled notification: localised to this engine for a trap, the master
+/// keys for an inform.
+struct V3Notify {
+    user: Vec<u8>,
+    level: SecurityLevel,
+    context: Vec<u8>,
+    auth: Option<(AuthProtocol, Zeroizing<Vec<u8>>)>,
+    privacy: Option<(PrivProtocol, Zeroizing<Vec<u8>>)>,
+    /// The receiver's engine id from the persona (never replaced by a report).
+    configured: bool,
+}
+
+/// What is known of an inform receiver's engine.
+#[derive(Clone, Debug)]
+struct Receiver {
+    engine_id: Vec<u8>,
+    /// 0 and 0 until an authenticated message gave them.
+    boots: u32,
+    time: u32,
+    learned: Duration,
+}
+
+/// What a reply to a v3 inform means.
+enum InformReply {
+    Acknowledged,
+    /// A report taught something: send again.
+    Learned,
+    Ignored,
+}
+
+/// One built notification.
+struct Built {
+    to: SocketAddr,
+    request_id: i32,
+    message: Vec<u8>,
+    v3: Option<OutstandingV3>,
+}
+
+/// The security parameters of an outgoing v3 message.
+struct Seal<'a> {
+    engine_id: &'a [u8],
+    boots: u32,
+    time: u32,
+    user: &'a [u8],
+    level: SecurityLevel,
+    reportable: bool,
+    auth: Option<(AuthProtocol, &'a [u8])>,
+    privacy: Option<(PrivProtocol, &'a [u8])>,
 }
 
 /// What became of the notifications the agent sent on its own.
@@ -608,6 +681,82 @@ impl SnmpAgent {
             }
             _ => None,
         };
+        let mut v3_notify = Vec::new();
+        let mut receivers = Vec::new();
+        for n in &persona.notifications.send {
+            let mut notify = None;
+            let mut receiver = None;
+            if let (Some(m), Some(state), Some(desc)) = (&n.v3, &v3, &persona.v3) {
+                let name = m.user.to_bytes()?;
+                let inform = matches!(n.kind, SendKind::Inform { .. });
+                let (auth, privacy) = if inform {
+                    let user = desc
+                        .users
+                        .iter()
+                        .find(|u| u.name.to_bytes().is_ok_and(|x| x == name));
+                    let lossy = String::from_utf8_lossy(&name).into_owned();
+                    let master =
+                        |proto: AuthProtocol,
+                         k: &KeyDesc|
+                         -> Result<Option<Zeroizing<Vec<u8>>>, AgentError> {
+                            let password = match k {
+                                KeyDesc::Password(p) => Some(p.clone()),
+                                KeyDesc::FromPolicy => auth_policy
+                                    .as_ref()
+                                    .and_then(|p| p.known_password(SERVICE, &lossy, None)),
+                                KeyDesc::Master { hex } => {
+                                    return Ok(Some(Zeroizing::new(parse_hex(hex)?)));
+                                }
+                                KeyDesc::Localized { .. } => None,
+                            };
+                            password
+                                .map(|p| {
+                                    usm::password_to_key(proto, p.as_bytes())
+                                        .map(Zeroizing::new)
+                                        .map_err(|_| AgentError::Key(lossy.clone()))
+                                })
+                                .transpose()
+                        };
+                    let a = user.and_then(|u| u.auth.as_ref());
+                    let auth = match a {
+                        Some(a) => master(a.protocol, &a.key)?.map(|k| (a.protocol, k)),
+                        None => None,
+                    };
+                    let privacy = match (user.and_then(|u| u.privacy.as_ref()), a) {
+                        (Some(p), Some(a)) => master(a.protocol, &p.key)?.map(|k| (p.protocol, k)),
+                        _ => None,
+                    };
+                    (auth, privacy)
+                } else {
+                    let user = state.users.iter().find(|u| u.name == name);
+                    let auth = user
+                        .and_then(|u| u.auth.as_ref())
+                        .and_then(|(p, k)| k.clone().map(|k| (*p, k)));
+                    let privacy = user
+                        .and_then(|u| u.privacy.as_ref())
+                        .and_then(|(p, k)| k.clone().map(|k| (*p, k)));
+                    (auth, privacy)
+                };
+                if let Some(id) = &m.receiver_engine_id {
+                    receiver = Some(Receiver {
+                        engine_id: parse_hex(id)?,
+                        boots: 0,
+                        time: 0,
+                        learned: started,
+                    });
+                }
+                notify = Some(V3Notify {
+                    user: name,
+                    level: m.level,
+                    context: m.context.to_bytes()?,
+                    auth,
+                    privacy,
+                    configured: m.receiver_engine_id.is_some(),
+                });
+            }
+            v3_notify.push(notify);
+            receivers.push(receiver);
+        }
         let now = env.monotonic();
         let s = &persona.safety;
         Ok(SnmpAgent {
@@ -635,6 +784,8 @@ impl SnmpAgent {
             outstanding: std::collections::VecDeque::new(),
             notification_source: None,
             notification_counters: NotificationCounters::default(),
+            v3_notify,
+            receivers,
         })
     }
 
@@ -649,12 +800,8 @@ impl SnmpAgent {
         &self.notification_counters
     }
 
-    /// Encodes scheduled notification `i`: the receiver, request-id and message.
-    fn build_notification(
-        &mut self,
-        i: usize,
-        now: Duration,
-    ) -> Option<(SocketAddr, i32, Vec<u8>)> {
+    /// Encodes scheduled notification `i`.
+    fn build_notification(&mut self, i: usize, now: Duration) -> Option<Built> {
         let p = Arc::clone(&self.persona);
         let n = p.notifications.send.get(i)?;
         let enc = p.encoding;
@@ -681,8 +828,6 @@ impl SnmpAgent {
                 varbinds.push(self.vb(&name, &value));
             }
         }
-        let community = n.community.to_bytes().ok()?;
-        let ver = message::int_tlv(n.version.wire(), enc.integers.version, enc.lengths.field);
         let rid = i32::try_from(self.rand_u64() & 0x7fff_ffff).unwrap_or(1);
         let pdu = match (n.version, &n.v1) {
             (Version::V1, Some(t)) => {
@@ -732,11 +877,423 @@ impl SnmpAgent {
                 )
             }
         };
-        let msg = message::community_message(&ver, &community, &pdu, &enc.lengths);
+        let (msg, v3) = if n.version != Version::V3 {
+            let community = n.community.to_bytes().ok()?;
+            let ver = message::int_tlv(n.version.wire(), enc.integers.version, enc.lengths.field);
+            let msg = message::community_message(&ver, &community, &pdu, &enc.lengths);
+            (msg, None)
+        } else if n.kind == SendKind::Trap {
+            (self.v3_trap(i, &pdu, now)?, None)
+        } else {
+            let mut pending = OutstandingV3 {
+                entry: i,
+                pdu,
+                msg_ids: Vec::new(),
+                follows: 0,
+            };
+            let msg = self.v3_inform(&mut pending, rid, now)?;
+            (msg, Some(pending))
+        };
         if msg.len() > p.limits.max_message_size {
             return None;
         }
-        Some((n.to, rid, msg))
+        Some(Built {
+            to: n.to,
+            request_id: rid,
+            message: msg,
+            v3,
+        })
+    }
+
+    fn new_msg_id(&self) -> i32 {
+        i32::try_from(self.rand_u64() & 0x7fff_ffff).unwrap_or(1)
+    }
+
+    /// A v3 trap: this engine is the authoritative one.
+    fn v3_trap(&mut self, entry: usize, pdu: &[u8], now: Duration) -> Option<Vec<u8>> {
+        let time = self.engine_time(now);
+        let (engine_id, boots) = {
+            let v3 = self.v3.as_ref()?;
+            (v3.engine_id.clone(), v3.boots)
+        };
+        let msg_id = self.new_msg_id();
+        let notify = self.v3_notify.get(entry)?.as_ref()?;
+        let (user, level, context) = (notify.user.clone(), notify.level, notify.context.clone());
+        let auth = notify.auth.clone();
+        let privacy = notify.privacy.clone();
+        let seal = Seal {
+            engine_id: &engine_id,
+            boots,
+            time,
+            user: &user,
+            level,
+            reportable: false,
+            auth: auth.as_ref().map(|(p, k)| (*p, k.as_slice())),
+            privacy: privacy.as_ref().map(|(p, k)| (*p, k.as_slice())),
+        };
+        self.seal(msg_id, &seal, &engine_id, &context, pdu)
+    }
+
+    /// The keys of an inform, localised to the receiver's engine.
+    #[allow(clippy::type_complexity)]
+    fn receiver_keys(
+        &self,
+        entry: usize,
+        engine_id: &[u8],
+    ) -> (
+        Option<(AuthProtocol, Zeroizing<Vec<u8>>)>,
+        Option<(PrivProtocol, Zeroizing<Vec<u8>>)>,
+    ) {
+        let Some(Some(notify)) = self.v3_notify.get(entry) else {
+            return (None, None);
+        };
+        let Some((proto, master)) = &notify.auth else {
+            return (None, None);
+        };
+        let auth = Zeroizing::new(usm::localize_key(*proto, master, engine_id));
+        let privacy = notify.privacy.as_ref().and_then(|(private, master)| {
+            let kul = Zeroizing::new(usm::localize_key(*proto, master, engine_id));
+            usm::priv_key(*proto, *private, &kul, engine_id)
+                .ok()
+                .map(|k| (*private, Zeroizing::new(k)))
+        });
+        (Some((*proto, auth)), privacy)
+    }
+
+    /// The message of a v3 inform in its present state: the discovery probe while the
+    /// receiver's engine is unknown (RFC 3414 §4), the InformRequest afterwards.
+    fn v3_inform(
+        &mut self,
+        pending: &mut OutstandingV3,
+        request_id: i32,
+        now: Duration,
+    ) -> Option<Vec<u8>> {
+        let enc = self.persona.encoding;
+        let msg_id = self.new_msg_id();
+        pending.msg_ids.push(msg_id);
+        if pending.msg_ids.len() > KEPT_MSG_IDS {
+            pending.msg_ids.remove(0);
+        }
+        let Some(receiver) = self.receivers.get(pending.entry)?.clone() else {
+            let rid = message::int_tlv(
+                i64::from(request_id),
+                enc.integers.request_id,
+                enc.lengths.field,
+            );
+            let probe = message::pdu_tlv(
+                PduType::Get.tag(),
+                &rid,
+                &self.int_field(0),
+                &self.int_field(0),
+                &[],
+                &enc.lengths,
+            );
+            let seal = Seal {
+                engine_id: &[],
+                boots: 0,
+                time: 0,
+                user: &[],
+                level: SecurityLevel::NoAuthNoPriv,
+                reportable: true,
+                auth: None,
+                privacy: None,
+            };
+            return self.seal(msg_id, &seal, &[], &[], &probe);
+        };
+        let notify = self.v3_notify.get(pending.entry)?.as_ref()?;
+        let (user, level, context) = (notify.user.clone(), notify.level, notify.context.clone());
+        let (auth, privacy) = self.receiver_keys(pending.entry, &receiver.engine_id);
+        let time = if receiver.boots == 0 && receiver.time == 0 {
+            0
+        } else {
+            let since = now.saturating_sub(receiver.learned).as_secs();
+            receiver
+                .time
+                .saturating_add(u32::try_from(since).unwrap_or(u32::MAX))
+        };
+        let seal = Seal {
+            engine_id: &receiver.engine_id,
+            boots: receiver.boots,
+            time,
+            user: &user,
+            level,
+            reportable: true,
+            auth: auth.as_ref().map(|(p, k)| (*p, k.as_slice())),
+            privacy: privacy.as_ref().map(|(p, k)| (*p, k.as_slice())),
+        };
+        // The data is this engine's: its id is the context engine id (RFC 3413 §3.3).
+        let ours = self.v3.as_ref()?.engine_id.clone();
+        self.seal(msg_id, &seal, &ours, &context, &pending.pdu)
+    }
+
+    /// Wraps a PDU in a v3 message: scoped PDU, encryption and authentication.
+    fn seal(
+        &mut self,
+        msg_id: i32,
+        seal: &Seal<'_>,
+        context_engine_id: &[u8],
+        context_name: &[u8],
+        pdu: &[u8],
+    ) -> Option<Vec<u8>> {
+        let enc = self.persona.encoding;
+        let msg_id_tlv =
+            message::int_tlv(i64::from(msg_id), enc.integers.v3_header, enc.lengths.field);
+        let flags = if seal.reportable {
+            seal.level.flags() | flags::REPORTABLE
+        } else {
+            seal.level.flags()
+        };
+        self.v3_encode(
+            &msg_id_tlv,
+            flags,
+            seal,
+            context_engine_id,
+            context_name,
+            pdu,
+        )
+    }
+
+    fn v3_encode(
+        &mut self,
+        msg_id_tlv: &[u8],
+        msg_flags: u8,
+        seal: &Seal<'_>,
+        context_engine_id: &[u8],
+        context_name: &[u8],
+        pdu: &[u8],
+    ) -> Option<Vec<u8>> {
+        let enc = self.persona.encoding;
+        let max_size = i64::from(
+            self.persona
+                .v3
+                .as_ref()
+                .map(|v| v.max_message_size)
+                .unwrap_or(484),
+        );
+        let v3 = self.v3.as_mut()?;
+        let scoped = message::scoped_pdu_tlv(context_engine_id, context_name, pdu, &enc.lengths);
+        let private = seal.level == SecurityLevel::AuthPriv;
+        let (data, priv_params): (Vec<u8>, Vec<u8>) = if private {
+            let (proto, key) = seal.privacy?;
+            let salt: [u8; 8] = if proto.is_cbc() {
+                v3.salt_des = v3.salt_des.wrapping_add(1);
+                let mut s = [0u8; 8];
+                s[..4].copy_from_slice(&seal.boots.to_be_bytes());
+                s[4..].copy_from_slice(&v3.salt_des.to_be_bytes());
+                s
+            } else {
+                v3.salt_aes = v3.salt_aes.wrapping_add(1);
+                v3.salt_aes.to_be_bytes()
+            };
+            let ct = usm::encrypt(proto, key, seal.boots, seal.time, &salt, &scoped).ok()?;
+            (ct, salt.to_vec())
+        } else {
+            (scoped, Vec::new())
+        };
+        let auth = if seal.level >= SecurityLevel::AuthNoPriv {
+            Some(seal.auth?)
+        } else {
+            None
+        };
+        let usm_params = UsmParams {
+            engine_id: Bytes::copy_from_slice(seal.engine_id),
+            boots: i32::try_from(seal.boots).unwrap_or(i32::MAX),
+            time: i32::try_from(seal.time).unwrap_or(i32::MAX),
+            user: Bytes::copy_from_slice(seal.user),
+            auth_params: auth
+                .map(|(p, _)| vec![0u8; p.mac_len()])
+                .unwrap_or_default()
+                .into(),
+            priv_params: priv_params.into(),
+            auth_params_range: 0..0,
+        };
+        let out = V3Out {
+            msg_id_tlv,
+            msg_max_size: max_size,
+            flags: msg_flags,
+            usm: &usm_params,
+            data: if private {
+                V3Data::Encrypted(&data)
+            } else {
+                V3Data::Plain(&data)
+            },
+        };
+        let (mut msg, off) = message::v3_message(&out, &enc.integers, &enc.lengths);
+        if let Some((proto, key)) = auth {
+            let digest = usm::auth_digest(proto, key, &msg);
+            let slot = msg.get_mut(off..off.checked_add(digest.len())?)?;
+            slot.copy_from_slice(&digest);
+        }
+        Some(msg)
+    }
+
+    /// Takes a message that answers one of the agent's v3 informs: recognised by the
+    /// receiver's address and a msgID the agent drew. Returns whether it was one.
+    fn v3_inform_reply(&mut self, ctx: &mut Ctx, msg: &V3Message, data: &Bytes) -> bool {
+        if ctx.stream {
+            return false;
+        }
+        let Some(k) = self.outstanding.iter().position(|o| {
+            o.to == ctx.peer
+                && o.v3
+                    .as_ref()
+                    .is_some_and(|v| v.msg_ids.contains(&msg.msg_id))
+        }) else {
+            return false;
+        };
+        let Some(mut o) = self.outstanding.remove(k) else {
+            return false;
+        };
+        let Some(mut pending) = o.v3.take() else {
+            return false;
+        };
+        match self.read_inform_reply(&pending, o.request_id, msg, data, ctx.now) {
+            InformReply::Acknowledged => {
+                self.stats.inc(StatCounter::SnmpInGetResponses);
+                self.notification_counters.informs_acknowledged += 1;
+                return true;
+            }
+            InformReply::Learned if pending.follows < MAX_REPORT_FOLLOWS => {
+                pending.follows += 1;
+                if let Some(payload) = self.v3_inform(&mut pending, o.request_id, ctx.now)
+                    && payload.len() <= self.persona.limits.max_message_size
+                {
+                    o.payload = payload.into();
+                    o.next = ctx.now.saturating_add(o.timeout);
+                    ctx.out.push(Transmit {
+                        to: o.to,
+                        from: ctx.local,
+                        payload: o.payload.clone(),
+                    });
+                    self.stats.inc(StatCounter::SnmpOutPkts);
+                }
+            }
+            _ => {
+                self.drops.inc(DropReason::UnexpectedPdu);
+            }
+        }
+        o.v3 = Some(pending);
+        self.outstanding.push_back(o);
+        true
+    }
+
+    /// Checks a reply (RFC 3414 §3.2, the agent being the non-authoritative engine).
+    fn read_inform_reply(
+        &mut self,
+        pending: &OutstandingV3,
+        request_id: i32,
+        msg: &V3Message,
+        data: &Bytes,
+        now: Duration,
+    ) -> InformReply {
+        let Some(usm) = msg.usm.as_ref().filter(|_| msg.security_model == 3) else {
+            return InformReply::Ignored;
+        };
+        let level = SecurityLevel::from_flags(msg.flags);
+        let entry = pending.entry;
+        let Some(Some(notify)) = self.v3_notify.get(entry) else {
+            return InformReply::Ignored;
+        };
+        let (sent_level, configured) = (notify.level, notify.configured);
+        let user_matches = usm.user.as_ref() == notify.user.as_slice();
+        let receiver = self.receivers.get(entry).and_then(Clone::clone);
+        let same_engine = receiver
+            .as_ref()
+            .is_some_and(|r| r.engine_id == usm.engine_id);
+        // The digest, with the key localised to the engine the agent knows.
+        let (auth, privacy) = if same_engine {
+            self.receiver_keys(entry, &usm.engine_id)
+        } else {
+            (None, None)
+        };
+        let authenticated = msg.flags & flags::AUTH != 0
+            && user_matches
+            && auth.as_ref().is_some_and(|(proto, key)| {
+                let mut zeroed = data.to_vec();
+                if let Some(slot) = zeroed.get_mut(usm.auth_params_range.clone()) {
+                    slot.fill(0);
+                }
+                usm::verify_digest(*proto, key, &zeroed, &usm.auth_params)
+            });
+        let scoped = match &msg.data {
+            ScopedData::Plain(s) => s.clone(),
+            ScopedData::Encrypted(ct) => {
+                let Some((proto, key)) = privacy.filter(|_| authenticated) else {
+                    return InformReply::Ignored;
+                };
+                let Ok(plain) = usm::decrypt(
+                    proto,
+                    &key,
+                    usm.boots as u32,
+                    usm.time as u32,
+                    &usm.priv_params,
+                    ct,
+                ) else {
+                    return InformReply::Ignored;
+                };
+                let (r, _, _) = message::decode_scoped_pdu(
+                    &plain.into(),
+                    &self.persona.decoding,
+                    self.persona.limits.max_varbinds,
+                );
+                match r {
+                    Ok(s) => s,
+                    Err(_) => return InformReply::Ignored,
+                }
+            }
+        };
+        let AnyPdu::Standard(pdu) = &scoped.pdu else {
+            return InformReply::Ignored;
+        };
+        let synchronised = Receiver {
+            engine_id: usm.engine_id.to_vec(),
+            boots: u32::try_from(usm.boots).unwrap_or(0),
+            time: u32::try_from(usm.time).unwrap_or(0),
+            learned: now,
+        };
+        match pdu.pdu_type {
+            PduType::Report => {
+                let Some(name) = pdu.varbinds.first().map(|v| v.name.arcs()) else {
+                    return InformReply::Ignored;
+                };
+                if name == StatCounter::UsmStatsUnknownEngineIds.oid().arcs()
+                    && !configured
+                    && !same_engine
+                    && (5..=32).contains(&usm.engine_id.len())
+                {
+                    // Not authenticated: the clock is not taken from it.
+                    if let Some(slot) = self.receivers.get_mut(entry) {
+                        *slot = Some(Receiver {
+                            boots: 0,
+                            time: 0,
+                            ..synchronised
+                        });
+                        return InformReply::Learned;
+                    }
+                } else if name == StatCounter::UsmStatsNotInTimeWindows.oid().arcs()
+                    && authenticated
+                    && let Some(slot) = self.receivers.get_mut(entry)
+                {
+                    *slot = Some(synchronised);
+                    return InformReply::Learned;
+                }
+                InformReply::Ignored
+            }
+            PduType::Response => {
+                let protected = level == sent_level
+                    && (level == SecurityLevel::NoAuthNoPriv || authenticated)
+                    && (level != SecurityLevel::AuthPriv
+                        || matches!(msg.data, ScopedData::Encrypted(_)));
+                if !(protected && same_engine && user_matches && pdu.request_id == request_id) {
+                    return InformReply::Ignored;
+                }
+                if authenticated && let Some(slot) = self.receivers.get_mut(entry) {
+                    *slot = Some(synchronised);
+                }
+                InformReply::Acknowledged
+            }
+            _ => InformReply::Ignored,
+        }
     }
 
     /// Sends the scheduled notifications that are due and resends unacknowledged informs.
@@ -761,13 +1318,19 @@ impl SnmpAgent {
             if let Some(slot) = self.scheduled.get_mut(i) {
                 *slot = next;
             }
-            let (Some(from), Some((to, rid, msg))) =
+            let (Some(from), Some(built)) =
                 (self.notification_source, self.build_notification(i, now))
             else {
                 self.notification_counters.not_sent += 1;
                 continue;
             };
-            let payload = Bytes::from(msg);
+            let Built {
+                to,
+                request_id: rid,
+                message,
+                v3,
+            } = built;
+            let payload = Bytes::from(message);
             out.push(Transmit {
                 to,
                 from,
@@ -796,6 +1359,7 @@ impl SnmpAgent {
                         next: now.saturating_add(timeout),
                         timeout,
                         retries_left: retries,
+                        v3,
                     });
                 }
             }
@@ -812,6 +1376,13 @@ impl SnmpAgent {
             }
             o.retries_left -= 1;
             o.next = now.saturating_add(o.timeout);
+            // A v3 message is built again: new msgID, present time (RFC 3412 §6.2).
+            if let Some(mut pending) = o.v3.take() {
+                if let Some(payload) = self.v3_inform(&mut pending, o.request_id, now) {
+                    o.payload = payload.into();
+                }
+                o.v3 = Some(pending);
+            }
             if let Some(from) = self.notification_source {
                 out.push(Transmit {
                     to: o.to,
@@ -2074,77 +2645,34 @@ impl SnmpAgent {
                 context_name,
             } => {
                 let time = self.engine_time(now);
-                let v3 = self.v3.as_mut()?;
+                let v3 = self.v3.as_ref()?;
                 let boots = v3.boots;
                 let engine_id = v3.engine_id.clone();
-                let scoped =
-                    message::scoped_pdu_tlv(&engine_id, context_name, &pdu_bytes, &enc.lengths);
                 let user = user.and_then(|u| v3.users.get(u));
                 let (auth, privacy) = match user {
                     Some(u) => (u.auth.clone(), u.privacy.clone()),
                     None => (None, None),
                 };
-                let (data, priv_params): (Vec<u8>, Vec<u8>) = if *level == SecurityLevel::AuthPriv {
-                    let (proto, key) = privacy?;
-                    let key = key?;
-                    let salt: [u8; 8] = if proto.is_cbc() {
-                        v3.salt_des = v3.salt_des.wrapping_add(1);
-                        let mut s = [0u8; 8];
-                        s[..4].copy_from_slice(&boots.to_be_bytes());
-                        s[4..].copy_from_slice(&v3.salt_des.to_be_bytes());
-                        s
-                    } else {
-                        v3.salt_aes = v3.salt_aes.wrapping_add(1);
-                        v3.salt_aes.to_be_bytes()
-                    };
-                    let ct = usm::encrypt(proto, &key, boots, time, &salt, &scoped).ok()?;
-                    (ct, salt.to_vec())
-                } else {
-                    (scoped, Vec::new())
+                let auth = auth.and_then(|(p, k)| k.map(|k| (p, k)));
+                let privacy = privacy.and_then(|(p, k)| k.map(|k| (p, k)));
+                let seal = Seal {
+                    engine_id: &engine_id,
+                    boots,
+                    time,
+                    user: user_name,
+                    level: *level,
+                    reportable: false,
+                    auth: auth.as_ref().map(|(p, k)| (*p, k.as_slice())),
+                    privacy: privacy.as_ref().map(|(p, k)| (*p, k.as_slice())),
                 };
-                let auth_key = if *level >= SecurityLevel::AuthNoPriv {
-                    let (proto, key) = auth?;
-                    Some((proto, key?))
-                } else {
-                    None
-                };
-                let usm_params = UsmParams {
-                    engine_id: engine_id.into(),
-                    boots: i32::try_from(boots).unwrap_or(i32::MAX),
-                    time: i32::try_from(time).unwrap_or(i32::MAX),
-                    user: user_name.clone(),
-                    auth_params: auth_key
-                        .as_ref()
-                        .map(|(p, _)| vec![0u8; p.mac_len()])
-                        .unwrap_or_default()
-                        .into(),
-                    priv_params: priv_params.into(),
-                    auth_params_range: 0..0,
-                };
-                let out = V3Out {
+                self.v3_encode(
                     msg_id_tlv,
-                    msg_max_size: i64::from(
-                        self.persona
-                            .v3
-                            .as_ref()
-                            .map(|v| v.max_message_size)
-                            .unwrap_or(484),
-                    ),
-                    flags: level.flags(),
-                    usm: &usm_params,
-                    data: if *level == SecurityLevel::AuthPriv {
-                        V3Data::Encrypted(&data)
-                    } else {
-                        V3Data::Plain(&data)
-                    },
-                };
-                let (mut msg, off) = message::v3_message(&out, &enc.integers, &enc.lengths);
-                if let Some((proto, key)) = auth_key {
-                    let digest = usm::auth_digest(proto, &key, &msg);
-                    let slot = msg.get_mut(off..off + digest.len())?;
-                    slot.copy_from_slice(&digest);
-                }
-                Some(msg)
+                    level.flags(),
+                    &seal,
+                    &engine_id,
+                    context_name,
+                    &pdu_bytes,
+                )
             }
         }
     }
@@ -2973,6 +3501,9 @@ impl SnmpAgent {
     }
 
     fn handle_v3(&mut self, ctx: &mut Ctx, msg: V3Message, data: &Bytes) {
+        if self.v3_inform_reply(ctx, &msg, data) {
+            return;
+        }
         let src = ctx.peer.ip();
         let level = SecurityLevel::from_flags(msg.flags);
         let user_bytes = msg.usm.as_ref().map(|u| u.user.clone());

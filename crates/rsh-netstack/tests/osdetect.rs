@@ -459,7 +459,12 @@ fn computed_lines_agree_with_a_real_nmap_scan_of_the_same_persona() {
                 panic!("{persona}: nmap has no {} line", line.name);
             };
             for (k, v) in &line.fields {
-                if random_isn && line.name == "SEQ" && matches!(k.as_str(), "GCD" | "ISR") {
+                if random_isn && line.name == "SEQ" && matches!(k.as_str(), "SP" | "GCD" | "ISR") {
+                    continue;
+                }
+                // Inputs of the two scans, not measurements: Nmap picked its own closed UDP
+                // port, and scanned a private address where the test decoy is a public one.
+                if line.name == "SCAN" && matches!(k.as_str(), "CU" | "PV") {
                     continue;
                 }
                 if let Some((_, tv)) = theirs.iter().find(|(tk, _)| tk == k) {

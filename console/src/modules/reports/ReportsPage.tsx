@@ -1,11 +1,19 @@
 import { CalendarPlus, FilePlus2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router';
-import type { ReportKind, ReportView } from '@/api/schemas';
+import type { ReportKind, ReportView, ScheduleView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
 import { useOperationAccess } from '@/auth';
-import { Button, ButtonGroup, Page, PageHeader, TabPanel, Tabs, type TabItem } from '@/components';
+import {
+  Button,
+  ButtonGroup,
+  Page,
+  PageHeader,
+  TabPanel,
+  Tabs,
+  type TabItem,
+  NotConfiguredNotice,
+} from '@/components';
 import { ListView, type SortState, useTableUrlState } from '@/investigation';
 import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
@@ -59,7 +67,6 @@ export function ReportsPage() {
 function ReportsList() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { now } = useTimeRange();
   const [params, setSearch] = useSearchParams();
   const [query, setQuery] = useSearchParamState('reports.q', '', { replace: false });
   const [kindParam, setKind] = useSearchParamState('kind', 'all');
@@ -137,7 +144,6 @@ function ReportsList() {
       {open && (
         <NewReportDialog
           prefill={prefill}
-          now={now}
           onClose={close}
           onCreated={(id) => {
             setCreating(false);
@@ -160,12 +166,14 @@ function SchedulesList() {
   const fields = useReportFields('listReportSchedules');
   const canCreate = useOperationAccess('createReportSchedule');
   const [creating, setCreating] = useState(false);
+  const [open, setOpen] = useState<ScheduleView | null>(null);
 
   return (
     <>
+      <NotConfiguredNotice operation="createReportSchedule" />
       <div className={styles.toolbar}>
         <span className={styles.muted}>
-          The API records schedules and their next run; nothing runs them yet.
+          Each schedule shows its next run. Open one to change, pause or delete it.
         </span>
         <Button
           variant="primary"
@@ -190,10 +198,12 @@ function SchedulesList() {
         columns={SCHEDULE_COLUMNS}
         defaultSort={SCHEDULE_SORT}
         rowKey={(s) => s.id}
+        onRowActivate={setOpen}
         emptyTitle="No schedule matches"
         emptyDescription={query ? 'Change the query.' : 'No report is scheduled.'}
       />
       {creating && <NewScheduleDialog onClose={() => setCreating(false)} />}
+      {open && <NewScheduleDialog key={open.id} current={open} onClose={() => setOpen(null)} />}
     </>
   );
 }

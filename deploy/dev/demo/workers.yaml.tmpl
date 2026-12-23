@@ -17,6 +17,9 @@ bus:
         max_deliveries: 20
         dead_letter_subject: rsh.dlq.ingest
         max_ack_pending: 1000
+    kv_buckets:
+      # Attacker state of the farm (state.kind bus_kv); 64 MiB at most.
+      - { bucket: rsh-farm-state-local, per_key_ttl: true, storage: file, max_bytes: 67108864 }
 source:
   consumers: [{ stream: EVENTS, name: ingest }]
 pipeline:

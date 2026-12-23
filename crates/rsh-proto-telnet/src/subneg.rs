@@ -1,5 +1,6 @@
 //! Parsing of client subnegotiations: terminal type, window size, terminal speed, X display,
-//! environment (RFC 1572 and the older RFC 1408), linemode.
+//! environment (RFC 1572 and the older RFC 1408), linemode, authentication (RFC 2941) and
+//! encryption (RFC 2946).
 
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +46,102 @@ pub enum EnvCommand {
     Other(u8),
 }
 
+/// Most type pairs or encryption types kept from one subnegotiation.
+pub const MAX_MECHANISMS: usize = 32;
+/// Longest forward mask (RFC 1184 §2.3).
+const MAX_FORWARDMASK: usize = 32;
+
+/// An authentication command (RFC 2941 §1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthCommand {
+    /// `IS`: the client's choice and its token.
+    Is,
+    /// `SEND` (the server's list: unusual from a client).
+    Send,
+    /// `REPLY`.
+    Reply,
+    /// `NAME`: the remote user.
+    Name,
+    /// Anything else.
+    Other(u8),
+}
+
+/// An authentication type and its modifiers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthPair {
+    /// Type byte.
+    pub kind: u8,
+    /// Name of the type in RFC 2941 (`type-N` for others).
+    pub mechanism: String,
+    /// Modifier byte (direction, mutual, encryption, credential forwarding).
+    pub modifiers: u8,
+}
+
+/// An encryption command (RFC 2946 §1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncryptCommand {
+    /// `IS`.
+    Is,
+    /// `SUPPORT`: the types the sender can use.
+    Support,
+    /// `REPLY`.
+    Reply,
+    /// `START`.
+    Start,
+    /// `END`.
+    End,
+    /// `REQUEST-START`.
+    RequestStart,
+    /// `REQUEST-END`.
+    RequestEnd,
+    /// `ENC_KEYID`.
+    EncKeyid,
+    /// `DEC_KEYID`.
+    DecKeyid,
+    /// Anything else.
+    Other(u8),
+}
+
+/// The name of an authentication type.
+pub fn auth_type_name(kind: u8) -> String {
+    let name = match kind {
+        0 => "null",
+        1 => "kerberos4",
+        2 => "kerberos5",
+        3 => "spx",
+        4 => "mink",
+        5 => "srp",
+        6 => "rsa",
+        7 => "ssl",
+        10 => "loki",
+        11 => "ssa",
+        12 => "kea_sj",
+        13 => "kea_sj_integ",
+        14 => "dss",
+        15 => "ntlm",
+        other => return format!("type-{other}"),
+    };
+    name.to_owned()
+}
+
+fn encrypt_type_name(kind: u8) -> String {
+    let name = match kind {
+        0 => "null",
+        1 => "des_cfb64",
+        2 => "des_ofb64",
+        3 => "des3_cfb64",
+        4 => "des3_ofb64",
+        8 => "cast5_40_cfb64",
+        9 => "cast5_40_ofb64",
+        10 => "cast128_cfb64",
+        11 => "cast128_ofb64",
+        other => return format!("type-{other}"),
+    };
+    name.to_owned()
+}
+
 /// What a subnegotiation said.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -88,8 +185,35 @@ pub enum SubnegInfo {
     },
     /// `LINEMODE` (RFC 1184): the sub-command byte.
     Linemode {
-        /// First payload byte (`MODE` 1, `FORWARDMASK` 2, `SLC` 3, or a `DO`/`WILL`...).
+        /// First payload byte (`MODE` 1, `SLC` 3, or the `DO`/`DONT`/`WILL`/`WONT` of
+        /// `FORWARDMASK`).
         command: u8,
+        /// The mask (at most 32 octets, empty in an answer) when this is about
+        /// `FORWARDMASK`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forwardmask: Option<Vec<u8>>,
+    },
+    /// `AUTHENTICATION` (RFC 2941). The whole payload is in the event.
+    Authentication {
+        /// Command.
+        command: AuthCommand,
+        /// The type pair of `IS` and `REPLY`, the list of `SEND` (at most
+        /// [`MAX_MECHANISMS`]).
+        pairs: Vec<AuthPair>,
+        /// The user of `NAME`.
+        name: Option<String>,
+        /// Bytes of mechanism data after the pair.
+        data_len: usize,
+    },
+    /// `ENCRYPT` (RFC 2946). The whole payload is in the event.
+    Encryption {
+        /// Command.
+        command: EncryptCommand,
+        /// The types of `SUPPORT`, the type of `IS` and `REPLY` (at most
+        /// [`MAX_MECHANISMS`]).
+        types: Vec<String>,
+        /// Bytes after the command and type: initial data or a key identifier.
+        data_len: usize,
     },
     /// Malformed or unknown.
     Other,
@@ -144,11 +268,108 @@ pub fn parse(option: TelnetOption, data: &[u8]) -> SubnegInfo {
             },
             None => SubnegInfo::Other,
         },
-        TelnetOption::LINEMODE => match data.first() {
-            Some(&c) => SubnegInfo::Linemode { command: c },
-            None => SubnegInfo::Other,
+        TelnetOption::LINEMODE => match data {
+            [
+                verb @ crate::option::WILL..=crate::option::DONT,
+                2,
+                mask @ ..,
+            ] => SubnegInfo::Linemode {
+                command: *verb,
+                forwardmask: Some(mask.get(..MAX_FORWARDMASK).unwrap_or(mask).to_vec()),
+            },
+            [c, ..] => SubnegInfo::Linemode {
+                command: *c,
+                forwardmask: None,
+            },
+            [] => SubnegInfo::Other,
         },
+        TelnetOption::AUTHENTICATION => parse_authentication(data),
+        TelnetOption::ENCRYPT => parse_encryption(data),
         _ => SubnegInfo::Other,
+    }
+}
+
+fn parse_authentication(data: &[u8]) -> SubnegInfo {
+    let Some((&byte, rest)) = data.split_first() else {
+        return SubnegInfo::Other;
+    };
+    let command = match byte {
+        0 => AuthCommand::Is,
+        1 => AuthCommand::Send,
+        2 => AuthCommand::Reply,
+        3 => AuthCommand::Name,
+        other => AuthCommand::Other(other),
+    };
+    let pair = |p: &[u8]| match p {
+        [kind, modifiers] => Some(AuthPair {
+            kind: *kind,
+            mechanism: auth_type_name(*kind),
+            modifiers: *modifiers,
+        }),
+        _ => None,
+    };
+    let (pairs, name, data_len) = match command {
+        AuthCommand::Is | AuthCommand::Reply => (
+            rest.get(..2).and_then(pair).into_iter().collect(),
+            None,
+            rest.len().saturating_sub(2),
+        ),
+        AuthCommand::Send => (
+            rest.chunks_exact(2)
+                .take(MAX_MECHANISMS)
+                .filter_map(pair)
+                .collect(),
+            None,
+            0,
+        ),
+        AuthCommand::Name => (Vec::new(), Some(text(rest)), 0),
+        AuthCommand::Other(_) => (Vec::new(), None, rest.len()),
+    };
+    SubnegInfo::Authentication {
+        command,
+        pairs,
+        name,
+        data_len,
+    }
+}
+
+fn parse_encryption(data: &[u8]) -> SubnegInfo {
+    let Some((&byte, rest)) = data.split_first() else {
+        return SubnegInfo::Other;
+    };
+    let command = match byte {
+        0 => EncryptCommand::Is,
+        1 => EncryptCommand::Support,
+        2 => EncryptCommand::Reply,
+        3 => EncryptCommand::Start,
+        4 => EncryptCommand::End,
+        5 => EncryptCommand::RequestStart,
+        6 => EncryptCommand::RequestEnd,
+        7 => EncryptCommand::EncKeyid,
+        8 => EncryptCommand::DecKeyid,
+        other => EncryptCommand::Other(other),
+    };
+    let (types, data_len) = match command {
+        EncryptCommand::Support => (
+            rest.iter()
+                .take(MAX_MECHANISMS)
+                .map(|&t| encrypt_type_name(t))
+                .collect(),
+            0,
+        ),
+        EncryptCommand::Is | EncryptCommand::Reply => (
+            rest.first()
+                .map(|&t| encrypt_type_name(t))
+                .into_iter()
+                .collect(),
+            rest.len().saturating_sub(1),
+        ),
+        _ => (Vec::new(), rest.len()),
+    };
+    SubnegInfo::Encryption {
+        command,
+        types,
+        data_len,
     }
 }
 
@@ -276,6 +497,56 @@ mod tests {
         );
     }
 
+    /// The command and type codes of RFC 2941 §1 and RFC 2946 §1.
+    #[test]
+    fn authentication_and_encryption() {
+        // SEND with two pairs, as in RFC 2941: Kerberos 5 mutual, then Kerberos 4.
+        let SubnegInfo::Authentication { command, pairs, .. } =
+            parse(TelnetOption::AUTHENTICATION, &[1, 2, 2, 1, 0])
+        else {
+            panic!("not authentication");
+        };
+        assert_eq!(command, AuthCommand::Send);
+        let flat: Vec<(&str, u8)> = pairs
+            .iter()
+            .map(|p| (p.mechanism.as_str(), p.modifiers))
+            .collect();
+        assert_eq!(flat, [("kerberos5", 2), ("kerberos4", 0)]);
+        assert_eq!(
+            parse(TelnetOption::AUTHENTICATION, b"\x03joe"),
+            SubnegInfo::Authentication {
+                command: AuthCommand::Name,
+                pairs: Vec::new(),
+                name: Some("joe".into()),
+                data_len: 0,
+            }
+        );
+        assert_eq!(
+            parse(TelnetOption::ENCRYPT, &[1, 1, 2, 9, 200]),
+            SubnegInfo::Encryption {
+                command: EncryptCommand::Support,
+                types: ["des_cfb64", "des_ofb64", "cast5_40_ofb64", "type-200"]
+                    .map(String::from)
+                    .to_vec(),
+                data_len: 0,
+            }
+        );
+        // LINEMODE WILL FORWARDMASK, and a DO with a mask that is cut at 32 octets.
+        assert_eq!(
+            parse(TelnetOption::LINEMODE, &[251, 2]),
+            SubnegInfo::Linemode {
+                command: 251,
+                forwardmask: Some(Vec::new()),
+            }
+        );
+        let mut long = vec![253, 2];
+        long.extend([0xff; 40]);
+        let SubnegInfo::Linemode { forwardmask, .. } = parse(TelnetOption::LINEMODE, &long) else {
+            panic!("not linemode");
+        };
+        assert_eq!(forwardmask.map(|m| m.len()), Some(32));
+    }
+
     #[test]
     fn environment_is_bounded() {
         let mut data = vec![0u8];
@@ -286,5 +557,25 @@ mod tests {
             panic!()
         };
         assert_eq!(vars.len(), MAX_ENV_VARS);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_bytes_parse_within_bounds(option in proptest::prelude::any::<u8>(), data in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..300)) {
+            match parse(TelnetOption(option), &data) {
+                SubnegInfo::Authentication { pairs, data_len, .. } => {
+                    proptest::prop_assert!(pairs.len() <= MAX_MECHANISMS);
+                    proptest::prop_assert!(data_len <= data.len());
+                }
+                SubnegInfo::Encryption { types, data_len, .. } => {
+                    proptest::prop_assert!(types.len() <= MAX_MECHANISMS);
+                    proptest::prop_assert!(data_len <= data.len());
+                }
+                SubnegInfo::Linemode { forwardmask: Some(mask), .. } => {
+                    proptest::prop_assert!(mask.len() <= MAX_FORWARDMASK);
+                }
+                _ => {}
+            }
+        }
     }
 }

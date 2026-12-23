@@ -13,7 +13,13 @@ use proptest::prelude::*;
 use rsh_base::{ConnInfo, Env};
 use rsh_proto_kerberos::crypto::Etype;
 use rsh_proto_kerberos::der::{DecodeLimits, Decoder, Tolerances};
-use rsh_proto_kerberos::msg::decode_message;
+use rsh_proto_kerberos::msg::fast as msg_fast;
+use rsh_proto_kerberos::msg::{
+    AuthDataEntry, Checksum, EncryptedData, KerberosFlags, PaData, decode_message, kpasswd,
+};
+use rsh_proto_kerberos::pac::{
+    MAX_PAC_BUFFERS, PacSubject, build_pac, find_pac, parse_pac, verify_pac,
+};
 use rsh_proto_kerberos::{KdcDatagram, serve_connection, serve_kpasswd_connection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -226,5 +232,130 @@ proptest! {
         }
         check_stream(&input, false);
         check_stream(&mutate(&frame(&seed), &muts), false);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The parsers of the armored structures, the PAC, PKINIT and password change, on their own.
+// Those behind encryption are unreachable from random datagrams.
+// ---------------------------------------------------------------------------------------------
+
+fn parse_all(bytes: &[u8]) {
+    let limits = world().a.persona.decoding.limits.clone();
+    let tol = world().a.persona.decoding.tolerances.clone();
+    let dec = || Decoder::new(&limits, &tol);
+    let _ = msg_fast::decode_fast_request(&mut dec(), bytes).map(|r| r.armor_ap_req(&mut dec()));
+    let _ = msg_fast::decode_fast_reply(&mut dec(), bytes);
+    let _ = msg_fast::FastReq::decode(&mut dec(), bytes);
+    let _ = msg_fast::FastResponse::decode(&mut dec(), bytes);
+    let _ = msg_fast::decode_pk_as_req(&mut dec(), bytes);
+    let _ = kpasswd::parse(bytes);
+    if let Ok(p) = parse_pac(bytes) {
+        assert!(p.buffers.len() <= MAX_PAC_BUFFERS);
+        assert!(
+            p.buffers
+                .iter()
+                .all(|b| b.offset + b.data.len() <= bytes.len())
+        );
+    }
+    let key = user_key(Etype::Aes128Sha1, "k", b"s");
+    let _ = verify_pac(bytes, &key, &key, Some(bytes));
+    let _ = find_pac(
+        &mut dec(),
+        &[AuthDataEntry {
+            ad_type: 1,
+            ad_data: bytes.to_vec(),
+        }],
+    );
+}
+
+/// One well-formed encoding of every structure above.
+fn well_formed() -> &'static [Vec<u8>] {
+    static W: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    W.get_or_init(|| {
+        let w = world();
+        let sealed = EncryptedData {
+            etype: 18,
+            kvno: Some(3),
+            cipher: vec![7; 48],
+            extra: Vec::new(),
+        };
+        let checksum = Checksum {
+            cksumtype: 16,
+            checksum: vec![9; 12],
+            extra: Vec::new(),
+        };
+        let armored = msg_fast::FastArmoredReq {
+            armor: Some(msg_fast::FastArmor {
+                armor_type: 1,
+                armor_value: w.seeds.get(1).cloned().unwrap_or_default(),
+            }),
+            req_checksum: checksum,
+            enc_fast_req: sealed.clone(),
+        };
+        let padata = vec![PaData::new(149, vec![1, 2, 3])];
+        let request = msg_fast::FastReq {
+            options: KerberosFlags::from_u32(0),
+            padata: padata.clone(),
+            body: Req::as_req(HONEY_USER, &[18], w.a.now()).body(),
+        };
+        let response = msg_fast::FastResponse {
+            padata,
+            strengthen_key: None,
+            finished: None,
+            nonce: 7,
+        };
+        let identity = yaml("{ user_rid: 1105, primary_group_rid: 513 }");
+        let key = user_key(Etype::Aes128Sha1, "k", b"s");
+        let pac = build_pac(
+            &pac_config(),
+            &PacSubject {
+                identity: &identity,
+                client_name: HONEY_USER,
+                authtime: 0,
+                requested: None,
+            },
+            &key,
+            &key,
+            Some(b"ticket"),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        vec![
+            armored.encode(),
+            msg_fast::encode_fast_reply(&sealed),
+            request.encode(),
+            response.encode(),
+            kpasswd::frame_request(1, &[0x6e, 0x00], &[0x75, 0x00]).unwrap_or_default(),
+            pac,
+        ]
+    })
+}
+
+#[test]
+fn well_formed_structures_parse() {
+    let w = well_formed();
+    let limits = DecodeLimits::generous();
+    let tol = Tolerances::strict();
+    let dec = || Decoder::new(&limits, &tol);
+    assert!(msg_fast::decode_fast_request(&mut dec(), &w[0]).is_ok());
+    assert!(msg_fast::decode_fast_reply(&mut dec(), &w[1]).is_ok());
+    assert!(msg_fast::FastReq::decode(&mut dec(), &w[2]).is_ok());
+    assert!(msg_fast::FastResponse::decode(&mut dec(), &w[3]).is_ok());
+    assert!(kpasswd::parse(&w[4]).is_ok());
+    assert!(parse_pac(&w[5]).is_ok());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+    #[test]
+    fn inner_parsers_take_arbitrary_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..2000)) {
+        parse_all(&bytes);
+    }
+
+    #[test]
+    fn inner_parsers_take_mutated_structures(which in 0usize..6, muts in proptest::collection::vec(mutation(), 1..6)) {
+        let seed = well_formed().get(which).cloned().unwrap_or_default();
+        parse_all(&mutate(&seed, &muts));
     }
 }

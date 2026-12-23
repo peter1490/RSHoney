@@ -17,25 +17,57 @@
 //! core are bounded too and drop the newest packet when full (counted as `tunnel_send` or
 //! `inject_failed`).
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ipnet::IpNet;
 use rsh_base::Env;
 use serde::{Deserialize, Serialize};
 
 use crate::config::SensorConfig;
 use crate::decoy::DecoySet;
-use crate::event::{CapScope, ConfigSource, DropReason, EdgeEvent, EdgeObserver, SensorCounters};
+use crate::event::{
+    CapScope, ConfigSource, DropReason, EdgeEvent, EdgeObserver, SensorCounters, SensorProblem,
+};
 use crate::frame::{self, Control, Kind, Origin};
 use crate::heartbeat::{HEARTBEAT_VERSION, Heartbeat};
 use crate::keys::PrivateKey;
 use crate::limit::{Admission, CaptureLimiter, ReplyLimiter};
 use crate::packet::{PacketInfo, classify, strip_link_padding};
-use crate::path::{DfMode, InsufficientAction, OuterFamily, PathProbe, PathReport, PathVerdict};
+use crate::path::{
+    DfMode, EVENT_REPROBE_SPACING, INSUFFICIENT_RETRY, InsufficientAction, OuterFamily, PathProbe,
+    PathReport, PathVerdict,
+};
 use crate::select::NodeSelector;
 use crate::tunnel::{Emit, Role, SCRATCH_LEN, SessionOptions, TunnelSession, TunnelState};
+
+/// Longest between heartbeats while an applied change waits for one to be acknowledged.
+const TRIAL_HEARTBEAT: Duration = Duration::from_secs(2);
+
+/// What must not be captured, whatever the configuration says (see [`crate::kill`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Withheld {
+    /// Capture nothing at all, and why.
+    pub dark: Option<String>,
+    /// Single addresses: every decoy entry holding one is withheld.
+    pub addresses: BTreeSet<IpAddr>,
+}
+
+impl Withheld {
+    fn of(&self, decoys: &[IpNet]) -> Vec<IpNet> {
+        if self.dark.is_some() {
+            return Vec::new();
+        }
+        decoys
+            .iter()
+            .filter(|n| !self.addresses.iter().any(|a| n.contains(a)))
+            .copied()
+            .collect()
+    }
+}
 
 /// Why an I/O operation failed (reported by the caller's [`SensorIo`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,15 +136,68 @@ struct Node {
     previous: Option<PathReport>,
     /// When the current verdict was reached (for the periodic re-probe).
     verdict_at: Option<Duration>,
+    /// When the current probe was started.
+    probe_started: Duration,
+    /// The hub reported a roam since the current probe was started.
+    reprobe_wanted: bool,
     pending: VecDeque<(Duration, Vec<u8>)>,
     last_heartbeat: Option<Duration>,
 }
 
+/// An applied change on trial.
 struct PendingApply {
     deadline: Duration,
     version: u64,
+    /// The last configuration that worked, less everything withdrawn since.
     previous: Box<SensorConfig>,
     previous_version: u64,
+    /// Heartbeats with a later number were sent after the change.
+    since: u64,
+    /// One of them was acknowledged: the tunnel works with the change in force.
+    confirmed: bool,
+    grace: Duration,
+}
+
+/// Longest wait before a revision that was rolled back is tried again.
+const MAX_RETRY_WAIT: Duration = Duration::from_secs(3600);
+
+/// A revision that was rolled back.
+struct HeldBack {
+    version: u64,
+    failures: u32,
+    retry_at: Duration,
+    /// Heartbeats with a later number were sent after the rollback.
+    since: u64,
+    /// The last heartbeat acknowledged after a rollback, or the first rollback since which
+    /// none was.
+    heard: Duration,
+    /// A heartbeat was acknowledged since the last rollback.
+    answered: bool,
+    grace: Duration,
+    /// The tunnel was silent for the grace period after the rollback and answers again: the
+    /// farm was away, and the revision is worth trying now.
+    returned: bool,
+}
+
+/// Leaves of `previous` only what `current` still captures: a rollback never brings back an
+/// address that has been withdrawn since.
+fn narrow(previous: &mut SensorConfig, current: &[IpNet]) {
+    let mut kept = Vec::new();
+    for p in &previous.decoys {
+        if current.iter().any(|c| c.contains(p)) {
+            kept.push(*p);
+        } else {
+            kept.extend(current.iter().filter(|c| p.contains(*c)).copied());
+        }
+    }
+    kept.dedup();
+    previous.claim = previous.claim.take().and_then(|mut claim| {
+        claim
+            .addresses
+            .retain(|a| kept.iter().any(|d| d.contains(a)));
+        (!claim.addresses.is_empty()).then_some(claim)
+    });
+    previous.decoys = kept;
 }
 
 /// A configuration change the runtime must mirror in kernel state (nftables, claims).
@@ -130,6 +215,9 @@ pub struct SensorCore {
     farm_addrs: HashSet<IpAddr>,
     selector: NodeSelector,
     nodes: Vec<Node>,
+    held_back: Option<HeldBack>,
+    /// Every pre-shared key read so far, by file.
+    psks: BTreeMap<PathBuf, [u8; 32]>,
     capture: CaptureLimiter,
     replies: ReplyLimiter,
     counters: SensorCounters,
@@ -143,6 +231,8 @@ pub struct SensorCore {
     offload_reported: bool,
     pending_apply: Option<PendingApply>,
     last_sweep: Duration,
+    withheld: Withheld,
+    problems: Vec<SensorProblem>,
 }
 
 impl std::fmt::Debug for SensorCore {
@@ -175,10 +265,19 @@ fn session_options(cfg: &SensorConfig) -> SessionOptions {
     }
 }
 
-fn load_psk(node: &crate::config::FarmNode) -> Result<Option<[u8; 32]>, crate::keys::KeyError> {
-    match &node.preshared_key_file {
-        Some(p) => Ok(Some(*crate::keys::load_preshared_key(p)?)),
-        None => Ok(None),
+/// The pre-shared key of `node` as its file has it now, or as it was when it could last be read:
+/// after the identity switch the file may be out of reach, and no document, a withdrawal least
+/// of all, may be refused for that.
+fn load_psk(
+    node: &crate::config::FarmNode,
+    known: &BTreeMap<PathBuf, [u8; 32]>,
+) -> Result<Option<[u8; 32]>, crate::keys::KeyError> {
+    let Some(path) = &node.preshared_key_file else {
+        return Ok(None);
+    };
+    match crate::keys::load_preshared_key(path) {
+        Ok(key) => Ok(Some(*key)),
+        Err(e) => known.get(path).copied().map(Some).ok_or(e),
     }
 }
 
@@ -259,8 +358,12 @@ impl SensorCore {
         let selector = NodeSelector::new(cfg.selection_seed, &names);
         let opts = session_options(&cfg);
         let mut nodes = Vec::with_capacity(cfg.farm_nodes.len());
+        let mut psks = BTreeMap::new();
         for (i, n) in cfg.farm_nodes.iter().enumerate() {
-            let preshared = load_psk(n)?;
+            let preshared = load_psk(n, &psks)?;
+            if let (Some(path), Some(psk)) = (&n.preshared_key_file, preshared) {
+                psks.insert(path.clone(), psk);
+            }
             nodes.push(Node {
                 name: n.name.clone(),
                 endpoint: n.endpoint,
@@ -278,6 +381,8 @@ impl SensorCore {
                 reported: false,
                 previous: None,
                 verdict_at: None,
+                probe_started: Duration::ZERO,
+                reprobe_wanted: false,
                 pending: VecDeque::new(),
                 last_heartbeat: None,
             });
@@ -290,6 +395,7 @@ impl SensorCore {
             decoys,
             selector,
             nodes,
+            psks,
             counters: SensorCounters::default(),
             env,
             observer,
@@ -301,6 +407,9 @@ impl SensorCore {
             offload_reported: false,
             pending_apply: None,
             last_sweep: now,
+            withheld: Withheld::default(),
+            held_back: None,
+            problems: Vec::new(),
             version: 0,
             cfg,
         })
@@ -316,9 +425,67 @@ impl SensorCore {
         self.version
     }
 
-    /// The decoy set in force.
+    /// The decoy set captured: that of the configuration, less what is withheld.
     pub fn decoys(&self) -> &DecoySet {
         &self.decoys
+    }
+
+    /// The decoy entries captured now.
+    pub fn capturing(&self) -> Vec<IpNet> {
+        self.withheld.of(&self.cfg.decoys)
+    }
+
+    /// What is withheld now.
+    pub fn withheld(&self) -> &Withheld {
+        &self.withheld
+    }
+
+    /// Withholds addresses from capture, or everything; true when this changed. It holds
+    /// across configuration changes and rollbacks until withheld is set again. The caller
+    /// mirrors [`capturing`](Self::capturing) in the kernel tables and claims.
+    pub fn withhold(&mut self, withheld: Withheld) -> bool {
+        if withheld == self.withheld {
+            return false;
+        }
+        let before = self.capturing();
+        self.withheld = withheld;
+        let after = self.capturing();
+        self.decoys = if after.is_empty() {
+            DecoySet::default()
+        } else {
+            // A subset of a set that was built.
+            DecoySet::new(&after, self.cfg.max_decoys).unwrap_or_default()
+        };
+        if before.iter().any(|d| !after.contains(d)) {
+            // Nothing captured before the withdrawal is delivered after it.
+            for n in &mut self.nodes {
+                for _ in n.pending.drain(..) {
+                    self.counters.drops.add(DropReason::Stale);
+                }
+            }
+        }
+        self.observer.on_event(&EdgeEvent::CaptureWithheld {
+            dark: self.withheld.dark.clone(),
+            addresses: self.withheld.addresses.iter().copied().collect(),
+        });
+        true
+    }
+
+    /// The sensor's problems, as its heartbeats report them.
+    pub fn problems(&self) -> &[SensorProblem] {
+        &self.problems
+    }
+
+    /// Replaces the sensor's problems.
+    pub fn set_problems(&mut self, mut problems: Vec<SensorProblem>) {
+        problems.sort();
+        problems.dedup();
+        if problems != self.problems {
+            self.problems = problems;
+            self.observer.on_event(&EdgeEvent::HealthChanged {
+                problems: self.problems.clone(),
+            });
+        }
     }
 
     /// Counters so far.
@@ -542,6 +709,8 @@ impl SensorCore {
             return;
         }
         let endpoint = n.endpoint;
+        let mut path_changed = false;
+        let mut acknowledged = None;
         let Node { session, probe, .. } = n;
         let mut ctx = ReplyCtx {
             decoys: &self.decoys,
@@ -567,7 +736,10 @@ impl SensorCore {
                         pr.on_reply(id, usize::from(received_len), total_len);
                     }
                 }
-                Some(Control::HeartbeatAck { .. }) => {}
+                Some(Control::HeartbeatAck { seq }) => {
+                    acknowledged = acknowledged.max(Some(seq));
+                }
+                Some(Control::PathChanged) => path_changed = true,
                 Some(_) => ctx.counters.drops.add(DropReason::UnexpectedControl),
             },
         });
@@ -580,8 +752,25 @@ impl SensorCore {
                 self.counters.drops.add(DropReason::TunnelAuth);
             }
         }
+        if let (Some(seq), Some(pending)) = (acknowledged, self.pending_apply.as_mut()) {
+            pending.confirmed |= seq > pending.since;
+        }
+        if let (Some(seq), Some(held)) = (acknowledged, self.held_back.as_mut())
+            && seq > held.since
+        {
+            let now = self.env.monotonic();
+            // Heartbeats are this far apart anyway: with a shorter grace period, waiting
+            // for the next one is no silence.
+            let beats = Duration::from_secs(u64::from(self.cfg.heartbeat.interval_secs) * 3);
+            held.returned |= now.saturating_sub(held.heard) >= held.grace.max(beats);
+            held.heard = now;
+            held.answered = true;
+        }
         if let Some(state) = r.changed {
             self.on_state_change(node, state, io);
+        }
+        if path_changed && let Some(n) = self.nodes.get_mut(node) {
+            n.reprobe_wanted = true;
         }
         self.report_probe(node, io);
         self.check_eligibility();
@@ -598,14 +787,10 @@ impl SensorCore {
                     node: n.name.clone(),
                     endpoint: n.endpoint,
                 });
-                if n.probe.is_none() {
-                    let first_id = u32::from_le_bytes(rsh_base::random_array::<4>(&*self.env));
-                    n.probe = Some(PathProbe::new(
-                        &n.name,
-                        self.cfg.path.clone(),
-                        OuterFamily::of(&n.endpoint),
-                        first_id,
-                    ));
+                // On a reconnection the path may be another one, and probes lost to the
+                // outage would have concluded wrongly: probe again.
+                if n.probe.is_none() || self.cfg.path.assume.is_none() {
+                    self.start_probe(node, now);
                 }
                 self.flush_pending(node, now, io);
             }
@@ -615,6 +800,27 @@ impl SensorCore {
             }),
             TunnelState::Idle | TunnelState::Handshaking => {}
         }
+    }
+
+    /// Starts a path probe towards node `i`. The verdict reached last time, if any, stays in
+    /// force until the new one.
+    fn start_probe(&mut self, i: usize, now: Duration) {
+        let first_id = u32::from_le_bytes(rsh_base::random_array::<4>(&*self.env));
+        let Some(n) = self.nodes.get_mut(i) else {
+            return;
+        };
+        let last = n.probe.as_ref().and_then(|p| p.report().cloned());
+        n.previous = last.or_else(|| n.previous.take());
+        n.probe = Some(PathProbe::new(
+            &n.name,
+            self.cfg.path.clone(),
+            OuterFamily::of(&n.endpoint),
+            first_id,
+        ));
+        n.reported = false;
+        n.verdict_at = None;
+        n.probe_started = now;
+        n.reprobe_wanted = false;
     }
 
     fn flush_pending(&mut self, node: usize, now: Duration, io: &mut dyn SensorIo) {
@@ -695,25 +901,23 @@ impl SensorCore {
         if n.session.state() != TunnelState::Up {
             return;
         }
-        let due = interval != 0
-            && !assumed
+        let periodic = interval != 0
             && n.reported
             && n.verdict_at.is_some_and(|at| {
                 now.saturating_sub(at) >= Duration::from_secs(u64::from(interval))
             });
-        if due {
-            // Start over; the verdict reached last time stays in force until the new one.
-            let first_id = u32::from_le_bytes(rsh_base::random_array::<4>(&*self.env));
-            n.previous = n.probe.as_ref().and_then(|p| p.report().cloned());
-            n.probe = Some(PathProbe::new(
-                &n.name,
-                self.cfg.path.clone(),
-                OuterFamily::of(&n.endpoint),
-                first_id,
-            ));
-            n.reported = false;
-            n.verdict_at = None;
+        let roamed =
+            n.reprobe_wanted && now.saturating_sub(n.probe_started) >= EVENT_REPROBE_SPACING;
+        let insufficient = n.reported
+            && n.verdict_at
+                .is_some_and(|at| now.saturating_sub(at) >= INSUFFICIENT_RETRY)
+            && n.probe.as_ref().and_then(|p| p.verdict()) == Some(PathVerdict::Insufficient);
+        if !assumed && (periodic || roamed || insufficient) {
+            self.start_probe(i, now);
         }
+        let Some(n) = self.nodes.get_mut(i) else {
+            return;
+        };
         let Some(probe) = n.probe.as_mut() else {
             return;
         };
@@ -757,11 +961,15 @@ impl SensorCore {
         if n.reported {
             return;
         }
+        // The full-size tests decide the DF mode; the search for the largest size that
+        // follows them only refines the report and can take many timeouts.
+        if let Some(verdict) = n.probe.as_ref().and_then(|p| p.verdict()) {
+            io.set_steady_df(i, verdict.df_mode());
+        }
         if let Some(report) = n.probe.as_ref().and_then(|p| p.report()).cloned() {
             n.reported = true;
             n.verdict_at = Some(self.env.monotonic());
             n.previous = None;
-            io.set_steady_df(i, report.verdict.df_mode());
             self.observer.on_event(&EdgeEvent::PathReport(report));
         }
     }
@@ -782,7 +990,10 @@ impl SensorCore {
     }
 
     fn tick_heartbeat(&mut self, i: usize, now: Duration, io: &mut dyn SensorIo) {
-        let interval = Duration::from_secs(u64::from(self.cfg.heartbeat.interval_secs));
+        let mut interval = Duration::from_secs(u64::from(self.cfg.heartbeat.interval_secs));
+        if self.pending_apply.is_some() {
+            interval = interval.min(TRIAL_HEARTBEAT);
+        }
         let depth = u32::try_from(self.queue_depth()).unwrap_or(u32::MAX);
         let Some(n) = self.nodes.get_mut(i) else {
             return;
@@ -811,6 +1022,7 @@ impl SensorCore {
             injected: self.counters.injected,
             drops: self.counters.drops.clone(),
             queue_depth: depth,
+            problems: self.problems.clone(),
         };
         if frame::encode(
             Origin::Sensor,
@@ -827,7 +1039,20 @@ impl SensorCore {
 
     /// Validates `candidate` and builds what it needs, without changing anything.
     pub fn check(&self, candidate: &SensorConfig) -> Result<(), Vec<String>> {
-        candidate.validate()?;
+        self.check_with(candidate, false)
+    }
+
+    /// [`check`](Self::check) for a control-plane change, which may capture nothing.
+    pub fn check_change(&self, candidate: &SensorConfig) -> Result<(), Vec<String>> {
+        self.check_with(candidate, true)
+    }
+
+    fn check_with(
+        &self,
+        candidate: &SensorConfig,
+        may_capture_nothing: bool,
+    ) -> Result<(), Vec<String>> {
+        candidate.validate_with(may_capture_nothing)?;
         if candidate.private_key_file != self.cfg.private_key_file {
             return Err(vec![
                 "private_key_file cannot change at run time".to_owned(),
@@ -839,7 +1064,7 @@ impl SensorCore {
             ]);
         }
         for n in &candidate.farm_nodes {
-            if let Err(e) = load_psk(n) {
+            if let Err(e) = load_psk(n, &self.psks) {
                 return Err(vec![format!("farm node {}: {e}", n.name)]);
             }
         }
@@ -848,7 +1073,8 @@ impl SensorCore {
 
     /// Applies `candidate` atomically: either everything changes or nothing does. Nodes whose
     /// name, endpoint and keys are unchanged keep their tunnel (no reconnection). With
-    /// `grace`, the change is reverted unless a node is up within that time.
+    /// `grace`, the change is reverted unless a heartbeat sent after it is acknowledged
+    /// within that time; the revert does not bring back anything withdrawn since.
     pub fn apply(
         &mut self,
         candidate: SensorConfig,
@@ -856,7 +1082,29 @@ impl SensorCore {
         source: ConfigSource,
         grace: Option<Duration>,
     ) -> Result<(), Vec<String>> {
-        if let Err(reasons) = self.check(&candidate) {
+        self.apply_with(candidate, version, source, grace, false)
+    }
+
+    /// Applies what a control document asks for ([`crate::control::Change`]): as
+    /// [`apply`](Self::apply), but the document may withdraw every decoy.
+    pub fn apply_change(
+        &mut self,
+        candidate: SensorConfig,
+        version: u64,
+        grace: Option<Duration>,
+    ) -> Result<(), Vec<String>> {
+        self.apply_with(candidate, version, ConfigSource::ControlPlane, grace, true)
+    }
+
+    fn apply_with(
+        &mut self,
+        candidate: SensorConfig,
+        version: u64,
+        source: ConfigSource,
+        grace: Option<Duration>,
+        may_capture_nothing: bool,
+    ) -> Result<(), Vec<String>> {
+        if let Err(reasons) = self.check_with(&candidate, may_capture_nothing) {
             self.observer.on_event(&EdgeEvent::ConfigRejected {
                 version,
                 source,
@@ -878,25 +1126,65 @@ impl SensorCore {
         self.check_eligibility();
         self.observer
             .on_event(&EdgeEvent::ConfigApplied { version, source });
-        self.pending_apply = grace.map(|g| PendingApply {
-            deadline: self.env.monotonic().saturating_add(g),
-            version,
-            previous: Box::new(previous),
-            previous_version,
-        });
+        // A change still on trial keeps what it would go back to.
+        let mut trial = self.pending_apply.take();
+        if trial.is_none() && grace.is_some() {
+            trial = Some(PendingApply {
+                deadline: Duration::ZERO,
+                version,
+                previous: Box::new(previous),
+                previous_version,
+                since: 0,
+                confirmed: false,
+                grace: Duration::ZERO,
+            });
+        }
+        // What was rolled back is superseded by another revision.
+        if self
+            .held_back
+            .as_ref()
+            .is_some_and(|h| h.version != version)
+        {
+            self.held_back = None;
+        }
+        if let Some(trial) = trial.as_mut() {
+            narrow(&mut trial.previous, &self.cfg.decoys);
+            // Whatever is applied during a trial is part of what may be rolled back.
+            trial.version = version;
+            if let Some(g) = grace {
+                trial.deadline = self.env.monotonic().saturating_add(g);
+                trial.grace = g;
+                trial.since = self.hb_seq;
+                trial.confirmed = false;
+                // A heartbeat goes out on the next tick.
+                for n in &mut self.nodes {
+                    n.last_heartbeat = None;
+                }
+            }
+        }
+        self.pending_apply = trial;
         Ok(())
     }
 
     fn install(&mut self, cfg: SensorConfig) -> Result<(), Vec<String>> {
         let now = self.env.monotonic();
-        let decoys = DecoySet::new(&cfg.decoys, cfg.max_decoys).map_err(|e| vec![e.to_string()])?;
+        // Only a control-plane change, already checked, can hold no decoy at all.
+        let captured = self.withheld.of(&cfg.decoys);
+        let decoys = if captured.is_empty() {
+            DecoySet::default()
+        } else {
+            DecoySet::new(&captured, cfg.max_decoys).map_err(|e| vec![e.to_string()])?
+        };
         let names: Vec<&str> = cfg.farm_nodes.iter().map(|n| n.name.as_str()).collect();
         let selector = NodeSelector::new(cfg.selection_seed, &names);
         let opts = session_options(&cfg);
         let mut old: Vec<Option<Node>> = self.nodes.drain(..).map(Some).collect();
         let mut nodes = Vec::with_capacity(cfg.farm_nodes.len());
         for (i, fnode) in cfg.farm_nodes.iter().enumerate() {
-            let preshared = load_psk(fnode).map_err(|e| vec![e.to_string()])?;
+            let preshared = load_psk(fnode, &self.psks).map_err(|e| vec![e.to_string()])?;
+            if let (Some(path), Some(psk)) = (&fnode.preshared_key_file, preshared) {
+                self.psks.insert(path.clone(), psk);
+            }
             let reuse = old.iter_mut().find_map(|slot| {
                 let keep = slot.as_ref().is_some_and(|n| {
                     n.name == fnode.name
@@ -925,6 +1213,8 @@ impl SensorCore {
                     reported: false,
                     previous: None,
                     verdict_at: None,
+                    probe_started: Duration::ZERO,
+                    reprobe_wanted: false,
                     pending: VecDeque::new(),
                     last_heartbeat: None,
                 },
@@ -947,12 +1237,10 @@ impl SensorCore {
 
     fn check_apply(&mut self, now: Duration) -> Option<Rollback> {
         let pending = self.pending_apply.as_ref()?;
-        if self
-            .nodes
-            .iter()
-            .any(|n| n.session.state() == TunnelState::Up)
-        {
+        // A tunnel that still counts as up proves nothing: the change may just have cut it.
+        if pending.confirmed {
             self.pending_apply = None;
+            self.held_back = None;
             return None;
         }
         if now < pending.deadline {
@@ -960,18 +1248,60 @@ impl SensorCore {
         }
         let pending = self.pending_apply.take()?;
         let failed = pending.version;
+        let failures = self
+            .held_back
+            .as_ref()
+            .filter(|h| h.version == failed)
+            .map_or(1, |h| h.failures.saturating_add(1));
+        let wait = pending
+            .grace
+            .max(Duration::from_secs(10))
+            .saturating_mul(1u32 << failures.saturating_sub(1).min(16))
+            .min(MAX_RETRY_WAIT);
         if self.install(*pending.previous).is_err() {
             return None;
         }
         self.version = pending.previous_version;
+        // A silence that goes on from one try to the next is one silence.
+        let heard = self
+            .held_back
+            .as_ref()
+            .filter(|h| h.version == failed && !h.answered)
+            .map_or(now, |h| h.heard);
+        self.held_back = Some(HeldBack {
+            version: failed,
+            failures,
+            retry_at: now.saturating_add(wait),
+            since: self.hb_seq,
+            heard,
+            answered: false,
+            grace: pending.grace,
+            returned: false,
+        });
         self.observer.on_event(&EdgeEvent::ConfigRolledBack {
             version: failed,
             restored: pending.previous_version,
-            reason: "no farm node came up within the grace period".to_owned(),
+            reason: "no heartbeat was acknowledged within the grace period".to_owned(),
         });
         Some(Rollback {
             restored: self.cfg.clone(),
         })
+    }
+
+    /// The revision that was rolled back and has not been applied successfully since.
+    pub fn rolled_back(&self) -> Option<u64> {
+        self.held_back.as_ref().map(|h| h.version)
+    }
+
+    /// Revision `version` was rolled back and it is too soon to try it again: the wait
+    /// starts at the grace period and doubles with each failure, up to an hour, and ends at
+    /// once when the tunnel returns after being silent. Ask this only of a change that
+    /// widens what is captured: a withdrawal is never held back.
+    pub fn holds_back(&self, version: u64) -> bool {
+        let now = self.env.monotonic();
+        self.held_back
+            .as_ref()
+            .is_some_and(|h| h.version == version && !h.returned && now < h.retry_at)
     }
 
     /// Forces a fresh handshake on every node with a tunnel up (rekey on demand).

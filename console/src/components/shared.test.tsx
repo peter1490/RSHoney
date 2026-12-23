@@ -9,6 +9,8 @@ import {
   Banner,
   ChangeError,
   ConfirmDialog,
+  describeError,
+  failureTitle,
   FieldErrors,
   KeyValues,
   ListEditor,
@@ -66,6 +68,46 @@ describe('field errors', () => {
     );
     rerender(<FieldErrors errors={[]} />);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+});
+
+describe('an answer that was lost', () => {
+  const lost = (operationId: string, status = 0) =>
+    new ApiError({
+      status,
+      code: status === 0 ? 'network' : status === 422 ? 'validation_failed' : 'internal',
+      title: 'The API could not be reached',
+      detail: 'Check the connection.',
+      operationId,
+    });
+
+  it.each([
+    ['createCase', 0],
+    ['deleteDecoy', 500],
+    ['revokeApiKey', 0],
+  ])('of a change (%s, %i) is an unknown outcome, never a refusal', (operationId, status) => {
+    const error = lost(operationId, status);
+    render(<ChangeError error={error} label="Creation refused" />);
+    const alert = screen.getByRole('alert', { name: 'Outcome unknown' });
+    expect(alert).toHaveTextContent(
+      'Outcome unknown. Check the connection. It may have been done: check before you try again.',
+    );
+    expect(failureTitle(error, 'Creation failed')).toBe('Outcome unknown');
+    expect(describeError(error)).toContain('It may have been done');
+  });
+
+  it.each([
+    ['of a read', 'getCase', 0],
+    ['of a POST that only reads', 'checkPersona', 0],
+    ['that was a refusal', 'createCase', 422],
+  ])('%s is not', (_, operationId, status) => {
+    const error = lost(operationId, status);
+    render(<ChangeError error={error} label="Creation refused" />);
+    expect(screen.getByRole('alert', { name: 'Creation refused' })).not.toHaveTextContent(
+      'may have been done',
+    );
+    expect(failureTitle(error, 'Creation failed')).toBe('Creation failed');
+    expect(describeError(error)).not.toContain('may have been done');
   });
 });
 

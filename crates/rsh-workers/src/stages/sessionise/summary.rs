@@ -130,7 +130,13 @@ pub fn protocols_of(ev: &Event) -> Vec<String> {
 
 /// Folds `ev` (with the annotations of earlier stages) into `s`. `at` is the event's activity
 /// time. Counters saturate.
-pub fn apply(s: &mut SessionSummary, ev: &Event, ann: &Annotations, at: Timestamp, lim: ListLimits) {
+pub fn apply(
+    s: &mut SessionSummary,
+    ev: &Event,
+    ann: &Annotations,
+    at: Timestamp,
+    lim: ListLimits,
+) {
     if at < s.first_seen {
         s.first_seen = at;
     }
@@ -157,7 +163,8 @@ pub fn apply(s: &mut SessionSummary, ev: &Event, ann: &Annotations, at: Timestam
     match ds {
         Dataset::Credential => {
             c.credentials = c.credentials.saturating_add(1);
-            if r.credential.as_ref().and_then(|x| x.result.as_ref()) == Some(&AuthResult::Accepted) {
+            if r.credential.as_ref().and_then(|x| x.result.as_ref()) == Some(&AuthResult::Accepted)
+            {
                 c.credentials_accepted = c.credentials_accepted.saturating_add(1);
             }
             if let Some(u) = ev.user.as_ref().and_then(|u| u.name.as_deref()) {
@@ -169,7 +176,9 @@ pub fn apply(s: &mut SessionSummary, ev: &Event, ann: &Annotations, at: Timestam
             if s.files.len() < lim.samples {
                 let f = ev.file.as_ref();
                 let fr = FileRef {
-                    sha256: f.and_then(|f| f.hash.as_ref()).and_then(|h| h.sha256.clone()),
+                    sha256: f
+                        .and_then(|f| f.hash.as_ref())
+                        .and_then(|h| h.sha256.clone()),
                     name: f
                         .and_then(|f| f.name.as_deref())
                         .map(|n| clip(n, lim.sample_chars)),
@@ -299,7 +308,10 @@ pub fn apply(s: &mut SessionSummary, ev: &Event, ann: &Annotations, at: Timestam
             .and_then(|u| u.original.as_deref())
             .map(|u| clip(u, lim.sample_chars));
     }
-    first(&mut fp.http_headers, r.http.as_ref().and_then(|h| h.ja4h.as_ref()));
+    first(
+        &mut fp.http_headers,
+        r.http.as_ref().and_then(|h| h.ja4h.as_ref()),
+    );
     for f in &ann.fingerprints {
         let v = Some(&f.value);
         match f.kind {

@@ -1,0 +1,108 @@
+# Alert rules of the single-host deployment (deploy/compose), for rsh-workers' alert stage.
+#
+# A starting point, not tuned on real traffic. The local demo's pack
+# (deploy/dev/demo/workers/illustrative-demo-rules.yaml) raises an alert for every touch,
+# login attempt and file. That suits decoys inside a network, where nothing legitimate
+# ever arrives; on an internet-facing host, where scanners and bots arrive every minute,
+# it buries the few alerts that matter. So:
+#   - internal (and lab) decoys keep the demo's rules: any activity is worth an alert;
+#   - internet-facing decoys (exposure external_unattributed or external_branded) raise
+#     alerts only for what scanners and bots do not explain on their own: a honeytoken
+#     used, a file never seen before, a tool seen for the first time.
+# Nothing is lost either way: sessions, credentials, files and commands are recorded and
+# searchable in the console whatever the rules say. Deduplication keys use pipeline- or
+# farm-controlled fields only.
+format: 1
+pack: compose
+version: 1
+description: "deploy/compose: every touch of an internal decoy; only new or tell-tale activity on internet-facing ones."
+rules:
+  # --- every exposure ------------------------------------------------------------------------
+  - id: high.honeytoken-trip
+    version: 1
+    severity: high
+    title: "Honeytoken presented to decoy {{rshoney.decoy.id}} by {{source.ip}}"
+    when:
+      all:
+        - { field: rshoney.pipeline.token_trip_count, gte: 1 }
+        - { field: event.dataset, ne: rshoney.honeytoken }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: high.new-tool
+    version: 1
+    severity: high
+    title: "Tool {{$values}} seen for the first time"
+    when: { field: rshoney.attribution.tool, exists: true }
+    first_seen: { value: rshoney.attribution.tool }
+
+  # --- internet-facing decoys ----------------------------------------------------------------
+  - id: med.new-file
+    version: 1
+    severity: medium
+    title: "File {{file.hash.sha256}} seen for the first time, on decoy {{rshoney.decoy.id}}"
+    summary: "First written by {{source.ip}}; later copies of the same file raise nothing."
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, in: [external_unattributed, external_branded] }
+        - { field: event.dataset, eq: rshoney.file }
+        - { field: file.hash.sha256, exists: true }
+    first_seen: { value: file.hash.sha256 }
+
+  # --- internal and lab decoys: the demo's rules ---------------------------------------------
+  - id: crit.internal-decoy
+    version: 1
+    severity: critical
+    title: "Internal decoy {{rshoney.decoy.id}} touched by {{source.ip}}"
+    summary: "{{$count}} firing(s); sessions {{$entities.session}}"
+    tags: [internal]
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, eq: internal }
+        - { field: source.ip, exists: true }
+        - field: event.dataset
+          not_in: [rshoney.honeytoken, rshoney.alert, pipeline.session, pipeline.finding, pipeline.link]
+        - not: { field: rshoney.attribution.source_class, eq: own_tooling }
+    dedup: { by: [rshoney.decoy.id, source.ip] }
+
+  - id: low.bruteforce
+    version: 1
+    severity: low
+    title: "Brute force from {{source.ip}} on {{rshoney.decoy.id}}: {{$count}} attempts in {{$window}}"
+    # Attempts that carry a secret: an SSH client's `none` method probe is not a guess.
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, in: [internal, lab] }
+        - { field: event.dataset, eq: rshoney.credential }
+        - not: { field: rshoney.credential.secret_kind, eq: none }
+    threshold: { window: 10m, by: [source.ip, rshoney.decoy.id], gte: 5 }
+
+  - id: low.credential-attempt
+    version: 1
+    severity: low
+    title: "Credential attempt as {{user.name}} on {{rshoney.decoy.id}}"
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, in: [internal, lab] }
+        - { field: event.dataset, eq: rshoney.credential }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: med.file-dropped
+    version: 1
+    severity: medium
+    title: "File written on decoy {{rshoney.decoy.id}} by {{source.ip}}"
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, in: [internal, lab] }
+        - { field: event.dataset, eq: rshoney.file }
+    dedup: { by: [source.ip, rshoney.decoy.id] }
+
+  - id: med.session-credentials
+    version: 1
+    severity: medium
+    title: "Session {{rshoney.session.id}} closed after {{session.counts.credentials}} credential attempts"
+    when:
+      all:
+        - { field: rshoney.decoy.exposure, in: [internal, lab] }
+        - { field: event.dataset, eq: pipeline.session }
+        - { field: session.counts.credentials, gte: 3 }
+    dedup: { by: [rshoney.session.id] }

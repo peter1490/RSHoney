@@ -23,6 +23,7 @@
 //! [`common`] also holds the building blocks of the RDP service.
 
 pub mod descriptor;
+mod scopes;
 mod shares;
 mod telemetry;
 
@@ -34,7 +35,8 @@ use rsh_proto_smb::persona::{ShareKind, SharePersona};
 use rsh_proto_smb::{SmbHandler, SmbPersona};
 use rsh_vfs::Actor;
 
-use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, SmbDescriptor};
+use self::descriptor::{MANIFEST_KIND, PERSONA_KIND, ShareSpec, SmbDescriptor};
+use self::scopes::Scopes;
 use self::shares::{OpenFiles, Router, ShareWorld, TokenHits};
 use self::telemetry::{QUEUE, SessionHandler, Shares, Telemetry, TelemetryDeps, Work};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
@@ -80,6 +82,7 @@ pub struct SmbInstance {
     ntlm: Arc<dyn TokenExchangeFactory>,
     deps: TelemetryDeps,
     router: Arc<Router>,
+    scopes: Scopes,
     warnings: Vec<String>,
 }
 
@@ -95,6 +98,24 @@ impl std::fmt::Debug for SmbInstance {
 /// Whether some session kind may connect to the share.
 fn reachable(s: &SharePersona) -> bool {
     s.access.anonymous.is_some() || s.access.guest.is_some() || s.access.authenticated.is_some()
+}
+
+/// What `--check` should know about the filesystem behind share `name`.
+fn share_warnings(
+    name: &str,
+    spec: &ShareSpec,
+    world: &ShareWorld,
+    writable: bool,
+    warnings: &mut Vec<String>,
+) {
+    let what = format!("share {name}");
+    warnings.extend(externalised_warning(&what, &spec.config));
+    warnings.extend(actor_quota_warning(&what, &spec.config));
+    if writable && world.vfs().config().read_only {
+        warnings.push(format!(
+            "share {name} is writable in the persona but its filesystem is read-only: writes fail with the descriptor's read-only status"
+        ));
+    }
 }
 
 impl SmbInstance {
@@ -129,6 +150,26 @@ impl SmbInstance {
         }
         let router = Arc::new(Router::default());
         let mut shares: Shares = BTreeMap::new();
+        let build = |name: &str, spec: &ShareSpec| {
+            let manifest = ctx
+                .catalog
+                .descriptor(MANIFEST_KIND, &spec.manifest)
+                .map_err(|e| e.to_string())?;
+            ShareWorld::build(
+                name,
+                spec,
+                &manifest,
+                desc.errors,
+                ctx.shared.env.clone(),
+                router.clone(),
+                Some(Arc::new(StateOverlayStore::for_config(
+                    ctx.shared.state.clone(),
+                    &ctx.decoy.id.to_string(),
+                    &spec.config,
+                ))),
+                persona.files.path_limits.as_ref(),
+            )
+        };
         for s in persona.shares.iter().filter(|s| s.kind == ShareKind::Disk) {
             let spec = desc
                 .shares
@@ -144,36 +185,46 @@ impl SmbInstance {
                 }
                 continue;
             };
-            let manifest = ctx
-                .catalog
-                .descriptor(MANIFEST_KIND, &spec.manifest)
-                .map_err(|e| e.to_string())?;
-            let world = ShareWorld::build(
-                &s.name,
-                spec,
-                &manifest,
-                desc.errors,
-                ctx.shared.env.clone(),
-                router.clone(),
-                Some(Arc::new(StateOverlayStore::for_config(
-                    ctx.shared.state.clone(),
-                    &ctx.decoy.id.to_string(),
-                    &spec.config,
-                ))),
-            )?;
-            if let Some(w) = externalised_warning(&format!("share {}", s.name), &spec.config) {
-                warnings.push(w);
+            let world = build(&s.name, spec)?;
+            share_warnings(&s.name, spec, &world, s.writable, &mut warnings);
+            shares.insert(s.name.to_uppercase(), Arc::new(world));
+        }
+
+        match (&desc.homes, &persona.homes) {
+            (Some(spec), Some(homes)) => {
+                let mut names: Vec<&str> = ctx
+                    .persona
+                    .persona
+                    .accounts_for(ENGINE)
+                    .map(|a| a.username.as_str())
+                    .collect();
+                if homes.access.anonymous.is_some() || homes.access.guest.is_some() {
+                    names.push(&homes.guest_name);
+                }
+                for name in names {
+                    // A listed share of the same name wins, as in the engine.
+                    let key = name.to_uppercase();
+                    if shares.contains_key(&key) {
+                        continue;
+                    }
+                    let mut spec = spec.clone();
+                    spec.config.fs_id = format!("{}-{}", spec.config.fs_id, name.to_lowercase());
+                    let world = build(name, &spec)?;
+                    share_warnings(name, &spec, &world, homes.writable, &mut warnings);
+                    shares.insert(key, Arc::new(world));
+                }
             }
-            if let Some(w) = actor_quota_warning(&format!("share {}", s.name), &spec.config) {
-                warnings.push(w);
-            }
-            if s.writable && world.vfs().config().read_only {
-                warnings.push(format!(
-                    "share {} is writable in the persona but its filesystem is read-only: writes fail with the descriptor's read-only status",
-                    s.name
+            (Some(_), None) => {
+                return Err(format!(
+                    "SMB descriptor {profile}: homes given but persona {} has no home shares",
+                    desc.persona
                 ));
             }
-            shares.insert(s.name.to_uppercase(), Arc::new(world));
+            (None, Some(_)) => warnings.push(format!(
+                "SMB persona {} has home shares but the descriptor gives them no filesystem (homes): connecting one fails",
+                desc.persona
+            )),
+            (None, None) => {}
         }
 
         let s = &persona.session;
@@ -197,7 +248,12 @@ impl SmbInstance {
             ));
         }
         let profile_ref = ctx.binding.profile.to_string();
+        let shared = !shares.is_empty()
+            && shares
+                .values()
+                .all(|w| w.vfs().config().world_mode == rsh_vfs::WorldMode::Shared);
         Ok(Self {
+            scopes: Scopes::new(shared),
             persona: Arc::new(persona),
             ntlm,
             deps: TelemetryDeps {
@@ -245,6 +301,7 @@ impl SmbInstance {
             hits,
             bridge: bridge.clone(),
             open_files: open_files.clone(),
+            scope: self.scopes.of(&actor.id),
         });
         let engine = rsh_proto_smb::serve_connection(
             io,

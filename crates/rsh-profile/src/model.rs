@@ -212,6 +212,7 @@ pub(crate) enum FramingTemplate {
     Chunked {
         sizes: Vec<usize>,
         rest: usize,
+        tail: Vec<usize>,
         upper: bool,
         width: usize,
         trailers: Vec<HeaderTemplate>,
@@ -248,6 +249,8 @@ pub(crate) struct CompiledRoute {
     pub layer: usize,
     pub key: RouteKey,
     pub when: Option<Cond>,
+    /// The request forms it answers; empty: any.
+    pub forms: Vec<crate::form::FormSpec>,
     pub priority: i32,
     pub response: CompiledResponse,
     pub connection: ConnectionDisposition,
@@ -507,6 +510,7 @@ pub(crate) struct CompiledProfile {
     /// Name → (template, stateful vars).
     pub texts: IndexMap<String, (Template, Vec<VarId>)>,
     pub miss_fallback: Option<usize>,
+    pub head_as_get: bool,
     pub fact_refs: Vec<FactRef>,
     pub limits: Limits,
     /// Scopes some `request_count` condition reads.

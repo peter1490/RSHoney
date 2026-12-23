@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc ccc61fe19a4787081787124dab15f4e08d9352c64d2fb721adcd17a99aa8ac2e # shrinks to ops = [Merge(6, 2, None), Merge(217, 18, None), Merge(7, 8, None), Merge(74, 187, None), Split(0, 46), Split(89, 3)], keys = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+cc 865a5cc8dfb59d5b5996ec56ddc030aa2c98721cd04d05be087f28b35534ef1e # shrinks to ops = [Merge(4, 224, Some(111)), Split(37, 146), Merge(200, 14, None), Merge(38, 125, None), Split(79, 70), Merge(5, 59, None), Split(39, 145), Merge(20, 8, Some(33))], keys = [0, 0, 0, 0, 0, 0, 1355117315, 0, 0, 0, 0, 0]

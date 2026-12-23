@@ -3,6 +3,8 @@ import { Card, EmptyState, StatTile } from '@/components';
 import { formatInt, formatPercent, formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { ChannelBadge, GateBadge, LayerStateBadge, SignatureBadge, VerdictBadge } from './badges';
+import { DriftCheck, MeasureRequest } from './LabMeasure';
+import { LabSource } from './LabSource';
 import styles from './profiles.module.css';
 
 function versionOf(ref: string): string {
@@ -15,7 +17,7 @@ function formatValue(v: number | null | undefined): string {
   return v <= 1 ? formatPercent(v) : formatInt(v);
 }
 
-function Layers({ version }: { version: S.VersionScore }) {
+function Layers({ name, version }: { name: string; version: S.VersionScore }) {
   const card = version.scorecard;
   return (
     <Card
@@ -30,7 +32,7 @@ function Layers({ version }: { version: S.VersionScore }) {
       <div className={styles.panel}>
         {(version.gate?.reasons ?? []).length > 0 && (
           <div className={styles.warning}>
-            <p>Why the gate failed:</p>
+            <p>Why the registry’s gate failed:</p>
             <ul className={styles.list}>
               {(version.gate?.reasons ?? []).map((r) => (
                 <li key={r}>{r}</li>
@@ -40,6 +42,7 @@ function Layers({ version }: { version: S.VersionScore }) {
         )}
         {card ? (
           <>
+            {card.detail && <p className={styles.notice}>Lab note: {card.detail}</p>}
             <table className={styles.table} aria-label="Fidelity layers">
               <thead>
                 <tr>
@@ -79,6 +82,7 @@ function Layers({ version }: { version: S.VersionScore }) {
                     <tr key={s.set}>
                       <th scope="row" className="mono">
                         {s.set}
+                        {s.held_out && <span className={styles.muted}> (held out)</span>}
                       </th>
                       <td className="num">{formatInt(s.probes)}</td>
                       <td className="num">{formatPercent(s.byte_parity)}</td>
@@ -95,9 +99,12 @@ function Layers({ version }: { version: S.VersionScore }) {
           <EmptyState
             compact
             title="No scorecard for this version"
-            description="The lab has not measured it. The gate cannot pass until it does."
+            description="The lab has not measured it."
           />
         )}
+        {card && <LabSource provenance={card.provenance} worker={card.worker} job={card.job} />}
+        <DriftCheck drift={version.drift} />
+        <MeasureRequest name={name} version={versionOf(version.profile)} />
       </div>
     </Card>
   );
@@ -113,13 +120,14 @@ export function ScorecardTab({ scorecard }: { scorecard: S.ProfileScorecard }) {
     <div className={styles.panel}>
       <section className={styles.tiles} aria-label="Misses of this profile">
         <StatTile label="Open misses" value={m.open} attentionWhenNonZero />
-        <StatTile label="In the lab" value={m.in_lab} />
+        <StatTile label="Replay pending or done" value={m.in_lab} />
         <StatTile label="Closed misses" value={m.closed} />
         <StatTile label="Requests without an exact answer" value={m.requests} />
         <StatTile
           label="Median hours to close"
-          value={m.median_hours_to_close ?? null}
+          value={m.median_hours_to_close}
           format={(n) => n.toFixed(1)}
+          {...(m.median_hours_to_close === undefined && { hint: 'No miss has been closed' })}
         />
       </section>
       <table className={styles.table} aria-label="Versions">
@@ -167,7 +175,7 @@ export function ScorecardTab({ scorecard }: { scorecard: S.ProfileScorecard }) {
           })}
         </tbody>
       </table>
-      {current && <Layers version={current} />}
+      {current && <Layers key={current.profile} name={scorecard.profile} version={current} />}
     </div>
   );
 }

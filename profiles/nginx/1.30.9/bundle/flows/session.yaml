@@ -4,22 +4,12 @@ initial: start
 vars: {}
 states:
   start: {}
-  after-http-core-keepalive-default-11-0: {}
   after-http-core-keepalive-two-0: {}
-  after-http-core-pipeline-three-1: {}
   after-http-core-pipeline-two-0: {}
 transitions:
-- on: enter-http-core-keepalive-default-11-0
-  from: []
-  to: after-http-core-keepalive-default-11-0
-  actions: []
 - on: enter-http-core-keepalive-two-0
   from: []
   to: after-http-core-keepalive-two-0
-  actions: []
-- on: enter-http-core-pipeline-three-1
-  from: []
-  to: after-http-core-pipeline-three-1
   actions: []
 - on: enter-http-core-pipeline-two-0
   from: []

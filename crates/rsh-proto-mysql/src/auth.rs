@@ -42,6 +42,82 @@ pub fn caching_sha2_response(password: &[u8], scramble: &[u8]) -> Vec<u8> {
     h1.iter().zip(h3.iter()).map(|(a, b)| a ^ b).collect()
 }
 
+/// Length of the salt MariaDB keeps per `parsec` account.
+pub const PARSEC_SALT_LEN: usize = 18;
+/// Length of the `parsec` server and client nonces.
+pub const PARSEC_NONCE_LEN: usize = 32;
+/// Most PBKDF2 doublings a `parsec` persona may ask for (MariaDB's salt packet names the
+/// factor; 1024 << 6 iterations is some ten milliseconds).
+pub const PARSEC_MAX_FACTOR: u8 = 6;
+
+/// The salt of a `parsec` account: the same for a user as long as the seed is.
+pub fn parsec_salt(seed: &[u8], user: &str) -> [u8; PARSEC_SALT_LEN] {
+    let mut s = sha2::Sha256::new();
+    s.update(seed);
+    s.update([0]);
+    s.update(user.as_bytes());
+    let digest = s.finalize();
+    let mut salt = [0u8; PARSEC_SALT_LEN];
+    for (to, from) in salt.iter_mut().zip(digest.iter()) {
+        *to = *from;
+    }
+    salt
+}
+
+/// The Ed25519 public key of a `parsec` password: the key whose seed is
+/// PBKDF2-HMAC-SHA512(password, salt, 1024 << factor).
+pub fn parsec_public_key(password: &[u8], salt: &[u8], factor: u8) -> Option<[u8; 32]> {
+    use hmac::{KeyInit as _, Mac as _};
+    let factor = factor.min(PARSEC_MAX_FACTOR);
+    let keyed = hmac::Hmac::<sha2::Sha512>::new_from_slice(password).ok()?;
+    // One block is enough: 32 of its 64 bytes are the seed.
+    let mut first = keyed.clone();
+    first.update(salt);
+    first.update(&1u32.to_be_bytes());
+    let mut u = first.finalize().into_bytes();
+    let mut out = u;
+    for _ in 1..(1024u32 << factor) {
+        let mut m = keyed.clone();
+        m.update(&u);
+        u = m.finalize().into_bytes();
+        for (o, x) in out.iter_mut().zip(u.iter()) {
+            *o ^= *x;
+        }
+    }
+    let seed: [u8; 32] = out.first_chunk::<32>().copied()?;
+    Some(
+        ed25519_dalek::SigningKey::from_bytes(&seed)
+            .verifying_key()
+            .to_bytes(),
+    )
+}
+
+/// Whether a `parsec` answer (client nonce, then signature) signs `server ‖ client` for
+/// `password`.
+pub fn parsec_verify(
+    password: &[u8],
+    salt: &[u8],
+    factor: u8,
+    server_nonce: &[u8],
+    answer: &[u8],
+) -> bool {
+    use ed25519_dalek::Verifier as _;
+    let Some((client, signature)) = answer.split_at_checked(PARSEC_NONCE_LEN) else {
+        return false;
+    };
+    let Ok(sig) = <[u8; ED25519_SIGNATURE_LEN]>::try_from(signature) else {
+        return false;
+    };
+    let Some(Ok(vk)) = parsec_public_key(password, salt, factor)
+        .map(|k| ed25519_dalek::VerifyingKey::from_bytes(&k))
+    else {
+        return false;
+    };
+    let signed = [server_nonce, client].concat();
+    vk.verify(&signed, &ed25519_dalek::Signature::from_bytes(&sig))
+        .is_ok()
+}
+
 /// Length of the `client_ed25519` nonce and signature (MariaDB `plugin/auth_ed25519`:
 /// `NONCE_BYTES`, `CRYPTO_BYTES`).
 pub const ED25519_NONCE_LEN: usize = 32;
@@ -197,6 +273,29 @@ mod tests {
 
     // Vectors computed independently with Python's hashlib (see the crate README).
     const SCRAMBLE: &[u8; 20] = b"abcdefghijklmnopqrst";
+
+    #[test]
+    fn ed25519_accepts_the_password_and_no_other() {
+        use ed25519_dalek::hazmat::{ExpandedSecretKey, raw_sign};
+        // `SELECT ed25519_password('secret')` on MariaDB 11.8.
+        assert_eq!(
+            ed25519_password_hash(b"secret"),
+            "ZIgUREUg5PVgQ6LskhXmO+eZLS0nC8be6HPjYWR4YJY"
+        );
+        let nonce = [7u8; ED25519_NONCE_LEN];
+        let digest: [u8; 64] = sha2::Sha512::digest(b"secret").into();
+        let key = ExpandedSecretKey::from_bytes(&digest);
+        let public = ed25519_dalek::VerifyingKey::from(&key);
+        let signed = raw_sign::<sha2::Sha512>(&key, &nonce, &public).to_bytes();
+        assert!(ed25519_verify(b"secret", &nonce, &signed));
+        assert!(!ed25519_verify(b"guess", &nonce, &signed));
+        assert!(!ed25519_verify(
+            b"secret",
+            &[8u8; ED25519_NONCE_LEN],
+            &signed
+        ));
+        assert!(!ed25519_verify(b"secret", &nonce, &signed[..63]));
+    }
 
     #[test]
     fn native_known_answer() {

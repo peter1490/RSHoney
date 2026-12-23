@@ -1,5 +1,6 @@
 //! `IOCTL`: validate-negotiate, named-pipe transceive, and persona statuses for the rest.
 
+use super::fsctl::FSCTL_NETWORK_INTERFACE_INFO;
 use super::{Conn, Reply, Request, Target, nt};
 use crate::events::{AnomalyKind, EndReason, SmbEvent};
 use crate::persona::{TransceiveInterim, ValidateNegotiatePolicy};
@@ -8,11 +9,20 @@ use crate::wire::{Put, Reader};
 
 const FSCTL_VALIDATE_NEGOTIATE_INFO: u32 = 0x0014_0204;
 const FSCTL_PIPE_TRANSCEIVE: u32 = 0x0011_C017;
+/// The control codes that name no file and carry an all-ones `FileId` (MS-SMB2 3.3.5.15):
+/// DFS referrals (two forms), pipe wait, validate negotiate and network interface query.
+const HANDLELESS: [u32; 5] = [
+    0x0006_0194,
+    0x0006_01B0,
+    0x0011_0018,
+    FSCTL_VALIDATE_NEGOTIATE_INFO,
+    0x0014_01FC,
+];
 /// `SMB2_0_IOCTL_IS_FSCTL`.
 const IOCTL_IS_FSCTL: u32 = 0x0000_0001;
 
 impl Conn {
-    pub(crate) fn ioctl(&mut self, req: &Request<'_>) -> Reply {
+    pub(crate) async fn ioctl(&mut self, req: &Request<'_>) -> Reply {
         let st = self.persona.status;
         let Some(io) = msg::parse_ioctl(req.msg) else {
             self.anomaly(
@@ -31,17 +41,36 @@ impl Conn {
                 FSCTL_VALIDATE_NEGOTIATE_INFO => {
                     (self.validate_negotiate(&io.input, io.file_id), None)
                 }
-                FSCTL_PIPE_TRANSCEIVE => self.transceive(req, file_id, &io.input, io.max_output),
+                FSCTL_PIPE_TRANSCEIVE => {
+                    self.transceive(req, file_id, &io.input, io.max_output)
+                        .await
+                }
+                FSCTL_NETWORK_INTERFACE_INFO if self.persona.ioctl.network_interface.is_some() => {
+                    match self.network_interfaces(io.file_id, io.max_output) {
+                        Some(reply) => (reply, None),
+                        None => (Reply::err(self.persona.ioctl.default_status), None),
+                    }
+                }
                 code => {
-                    let status = self
-                        .persona
-                        .ioctl
-                        .statuses
-                        .iter()
-                        .find(|s| s.ctl_code == code)
-                        .map(|s| s.status)
-                        .unwrap_or(self.persona.ioctl.default_status);
-                    (Reply::err(status), None)
+                    // A code that acts on a file fails on its handle before anything else.
+                    if !HANDLELESS.contains(&code) && self.open_for(req, file_id).is_none() {
+                        (Reply::err(st.file_closed), None)
+                    } else if let Some(served) = self
+                        .file_code(req, file_id, code, &io.input, io.max_output)
+                        .await
+                    {
+                        served
+                    } else {
+                        let status = self
+                            .persona
+                            .ioctl
+                            .statuses
+                            .iter()
+                            .find(|s| s.ctl_code == code)
+                            .map(|s| s.status)
+                            .unwrap_or(self.persona.ioctl.default_status);
+                        (Reply::err(status), None)
+                    }
                 }
             }
         };
@@ -137,7 +166,7 @@ impl Conn {
         ))
     }
 
-    fn transceive(
+    async fn transceive(
         &mut self,
         req: &Request<'_>,
         file_id: FileId,
@@ -155,7 +184,7 @@ impl Conn {
         if input.len() > self.persona.limits.max_pipe_buffer as usize {
             return (Reply::err(st.invalid_parameter), Some(name));
         }
-        self.pipe_write(v, input);
+        self.pipe_write(v, input).await;
         let reply = match self.pipe_read(v, max_output as usize) {
             Some((data, more)) => Reply::with_status(
                 if more {

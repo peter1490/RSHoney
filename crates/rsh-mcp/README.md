@@ -44,6 +44,9 @@ Opt-in tools (not offered unless `tools.enabled` or `RSH_MCP_TOOLS` names them; 
   `captured_bytes: { captured_hostile_content: true, untrusted_hex, shown_bytes,
   served_bytes, response_length, truncated }`. They are the first thing dropped when the result
   exceeds its size cap.
+* Both say `withheld`, with the API's reason, for bytes the API does not give the caller (they
+  may hold a credential): a withheld answer or artifact is not an empty one, and the summary
+  counts them. This is not verified against a running API.
 * `hunt_query` returns the indicators (addresses and hashes validated; accounts, domains and
   URLs untrusted) and the KQL, Lucene and `kind,value` texts as untrusted text bounded by
   `limits.max_query_text_chars`. Escaping doubles backslashes and defangs links, so those texts

@@ -4,13 +4,14 @@
 //! |---|---|---|
 //! | [`CaseDirectory`](super::CaseDirectory) | [`RepoCaseDirectory`](super::RepoCaseDirectory) (over the case repository) | same, or the case-tool adapter |
 //! | [`CaseToolSync`] | [`MemoryCaseTool`] | an adapter of the organisation's case tool (integration crate) |
-//! | [`EvidencePackager`] | [`MemoryEvidencePackager`] (JSON documents, SHA-256 manifest, custody) | `rsh-publish` (`EvidencePackageBuilder`) over `rsh-recorder` manifests and the object store |
+//! | [`EvidencePackager`] | [`MemoryEvidencePackager`] (JSON documents, SHA-256 manifest, custody) | [`super::archive::StoreEvidencePackager`] (`rsh-publish`'s tar archive in the object store), injected by the binary |
+//! | [`ArtifactNames`] | none: artifacts are named by their SHA-256 only | [`crate::backend::artifact_names::EventArtifactNames`] (the events store) |
 
 use std::collections::BTreeMap;
 
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
-use rsh_core::Timestamp;
+use rsh_core::{Sha256Digest, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +22,15 @@ use crate::macros::api_enum;
 use crate::modules::sharing::model::PackageManifest;
 use crate::modules::sharing::opsec::{OpsecFilter, OpsecSnapshot};
 use crate::modules::sharing::ports::manifest_of;
+
+/// What a farm event means by an `art_` identifier.
+pub trait ArtifactNames: Send + Sync + 'static {
+    /// The digest of the file a stored event names `id`, `None` when none does.
+    fn digest_of(
+        &self,
+        id: rsh_core::ids::ArtifactId,
+    ) -> BoxFuture<'_, Result<Option<Sha256Digest>, String>>;
+}
 
 /// The state of a case in the external case tool.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -52,6 +62,19 @@ pub trait CaseToolSync: Send + Sync + 'static {
     ) -> BoxFuture<'a, Result<RemoteCase, String>>;
     /// The remote case, if it exists.
     fn pull<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<RemoteCase>, String>>;
+    /// Whether the tool takes comments.
+    fn comments(&self) -> bool {
+        false
+    }
+    /// Adds the text of one item to the remote case. `Ok(false)`: the tool takes none.
+    fn comment<'a>(
+        &'a self,
+        key: &'a str,
+        item: &'a CaseItem,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        let _ = (key, item);
+        Box::pin(async { Ok(false) })
+    }
 }
 
 /// Most cases kept by [`MemoryCaseTool`].
@@ -62,6 +85,7 @@ pub const MAX_REMOTE: usize = 100_000;
 #[derive(Default)]
 pub struct MemoryCaseTool {
     cases: RwLock<BTreeMap<String, (Case, RemoteCase)>>,
+    comments: RwLock<Vec<(String, String)>>,
 }
 
 impl MemoryCaseTool {
@@ -87,6 +111,16 @@ impl MemoryCaseTool {
     /// The last snapshot pushed under `key`.
     pub fn pushed(&self, key: &str) -> Option<Case> {
         self.cases.read().get(key).map(|(c, _)| c.clone())
+    }
+
+    /// The comments added to `key`, in order.
+    pub fn comment_texts(&self, key: &str) -> Vec<String> {
+        self.comments
+            .read()
+            .iter()
+            .filter(|(k, _)| k == key)
+            .map(|(_, t)| t.clone())
+            .collect()
     }
 }
 
@@ -125,6 +159,25 @@ impl CaseToolSync for MemoryCaseTool {
 
     fn pull<'a>(&'a self, key: &'a str) -> BoxFuture<'a, Result<Option<RemoteCase>, String>> {
         Box::pin(async move { Ok(self.cases.read().get(key).map(|(_, r)| r.clone())) })
+    }
+
+    fn comments(&self) -> bool {
+        true
+    }
+
+    fn comment<'a>(
+        &'a self,
+        key: &'a str,
+        item: &'a CaseItem,
+    ) -> BoxFuture<'a, Result<bool, String>> {
+        Box::pin(async move {
+            let mut comments = self.comments.write();
+            if comments.len() >= MAX_REMOTE {
+                return Err("the case tool is full".to_owned());
+            }
+            comments.push((key.to_owned(), item.text.clone().unwrap_or_default()));
+            Ok(true)
+        })
     }
 }
 
@@ -185,6 +238,13 @@ pub struct EvidenceJob {
     /// Completion time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
+    /// SHA-256 of the stored archive: `downloadObject` serves it. Absent when the packager
+    /// keeps no archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_sha256: Option<Sha256Digest>,
+    /// Size of the archive, bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archive_size: Option<u64>,
 }
 
 /// Packages case evidence (a long job).
@@ -218,6 +278,47 @@ impl MemoryEvidencePackager {
     }
 }
 
+/// One entry of the custody record of an evidence package.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custody {
+    /// When.
+    pub at: Timestamp,
+    /// Who.
+    pub actor: String,
+    /// What (`opened`, `exported`, `redacted`).
+    pub action: &'static str,
+    /// Why, or what was done.
+    pub note: String,
+}
+
+/// The custody record of a request: who opened the case, who exported it and why, and whether
+/// the documents were scrubbed.
+pub fn custody_of(req: &EvidenceRequest) -> Vec<Custody> {
+    let mut custody = vec![
+        Custody {
+            at: req.case.created_at,
+            actor: req.case.created_by.clone(),
+            action: "opened",
+            note: String::new(),
+        },
+        Custody {
+            at: req.requested_at,
+            actor: req.requested_by.clone(),
+            action: "exported",
+            note: req.reason.clone(),
+        },
+    ];
+    if req.redact.is_some() {
+        custody.push(Custody {
+            at: req.requested_at,
+            actor: req.requested_by.clone(),
+            action: "redacted",
+            note: "operational-security filter applied to the documents".to_owned(),
+        });
+    }
+    custody
+}
+
 /// Builds the files of an evidence package (pure).
 pub fn evidence_files(req: &EvidenceRequest) -> Vec<(String, String, Vec<u8>, bool)> {
     let filter = req.redact.as_ref().map(OpsecFilter::new);
@@ -246,21 +347,10 @@ pub fn evidence_files(req: &EvidenceRequest) -> Vec<(String, String, Vec<u8>, bo
             redacted,
         ));
     }
-    let mut custody: Vec<Value> = vec![json!({
-        "at": req.case.created_at, "actor": req.case.created_by, "action": "opened", "note": ""
-    })];
-    custody.push(json!({
-        "at": req.requested_at,
-        "actor": req.requested_by,
-        "action": "exported",
-        "note": req.reason,
-    }));
-    if redacted {
-        custody.push(json!({
-            "at": req.requested_at, "actor": req.requested_by, "action": "redacted",
-            "note": "operational-security filter applied to the documents"
-        }));
-    }
+    let custody: Vec<Value> = custody_of(req)
+        .into_iter()
+        .map(|c| json!({"at": c.at, "actor": c.actor, "action": c.action, "note": c.note}))
+        .collect();
     files.push((
         "custody.json".to_owned(),
         "application/json".to_owned(),
@@ -287,6 +377,8 @@ impl EvidencePackager for MemoryEvidencePackager {
                 manifest: Some(manifest),
                 detail: None,
                 finished_at: Some(req.requested_at),
+                archive_sha256: None,
+                archive_size: None,
             };
             let mut jobs = self.jobs.write();
             if jobs.len() >= MAX_EXPORTS {

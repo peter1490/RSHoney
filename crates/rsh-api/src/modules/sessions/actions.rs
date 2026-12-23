@@ -11,7 +11,7 @@
 //! | `open_case` | `cases.write` | [`CaseOpener`] (cases) |
 //! | `block_source` | `feeds.publish` | guard rails, then [`BlockingFeed`] (`rsh-publish`) |
 //! | `watch` | `data.read` | a pin of the live module |
-//! | `end_session` | `killswitch.trigger` | [`SessionControl`] (farm and sensor control) |
+//! | `end_session` | `killswitch.trigger` | a session kill switch (the signed kill list), and [`SessionControl`] when configured |
 //! | `hand_over_to_twin` | `deception.manage` + the decoy's approved twin policy | [`SessionControl`] (`rsh-twin`) |
 //!
 //! Blocking goes through guard rails that the caller cannot override: built-in protected
@@ -30,25 +30,32 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
+use rsh_core::event::Event;
 use rsh_core::fleet::Decoy;
-use rsh_core::{AttackStage, CaseId, SessionId, Timestamp, TransactionId};
+use rsh_core::{AttackStage, CaseId, SessionId, Sha256Digest, Timestamp, TransactionId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::SessionAction;
-use super::model::{SessionRecord, SessionStore};
+use super::model::{SessionRecord, SessionStore, TransactionRecord};
 use crate::app::{ApiJson, ApiPath, Ctx};
 use crate::audit::AuditEvent;
 use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::{FeedEntryId, LabReplayId, PinId, RuleDraftId};
+use crate::inventory::LAB_REPLAY;
 use crate::macros::api_enum;
+use crate::modules::cases::{cover, shield};
 use crate::modules::detection::drafts::{DraftFormat, DraftSource, DraftSpec, create_draft};
 use crate::modules::detection::routing::{Cidr, KnownScanner, cidr_contains, parse_cidr};
-use crate::modules::live::pins::{Pin, PinTargetKind, create_pin};
+use crate::modules::fleet::model::{KillSwitch, KillSwitchScope, KillSwitchState};
+use crate::modules::fleet::state::{self, EngageKillSwitch};
+use crate::modules::live::pins::{Pin, PinNotifier, PinTargetKind, create_pin};
+use crate::modules::profiles::lab::model::{LabPresence, LabRequest, MAX_JOB_REQUESTS};
 use crate::modules::shared::Stored;
-use crate::modules::sharing::model::{AllowEntry, AllowKind};
+use crate::modules::sharing::guard::{Canon, allow_match, allow_unreadable};
+use crate::modules::sharing::model::AllowEntry;
 use crate::store::Repository;
 
 /// Default lifetime of a blocking entry.
@@ -97,6 +104,58 @@ api_enum! {
     }
 }
 
+/// A transaction the lab is not given.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedReplay {
+    /// Transaction.
+    pub transaction: TransactionId,
+    /// Why its request cannot be replayed.
+    pub reason: String,
+}
+
+/// The digest of the whole request of an event, as the client sent it: the only thing the lab
+/// replays. The body alone is not a request.
+pub(super) fn whole_request(event: &Event) -> Result<Sha256Digest, String> {
+    let extra = event.rshoney.capture.as_ref().map(|c| &c.extra);
+    let get = |k: &str| extra.and_then(|e| e.get(k));
+    let Some(sha) = get("request_sha256")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Sha256Digest>().ok())
+    else {
+        let why = get("request_not_kept")
+            .or_else(|| get("request_body_not_kept"))
+            .and_then(Value::as_str)
+            .and_then(|w| match w {
+                "limit" => Some("it was past the recording's limit"),
+                "budget" => Some("the sensor had no room to store it"),
+                "storage" => Some("the storage failed"),
+                "stopped" => Some("the session was stopped before it was stored"),
+                _ => None,
+            });
+        return Err(match why {
+            Some(why) => format!("no complete request was kept: {why}"),
+            None => "no complete request was kept".into(),
+        });
+    };
+    match get("request_form").and_then(Value::as_str) {
+        Some("exact") => {}
+        Some("rebuilt") => {
+            return Err(
+                "the kept request was rebuilt (HTTP/2 has no such bytes on the wire): \
+                        it is not the client's request"
+                    .into(),
+            );
+        }
+        _ => return Err("the kept request is not marked as the client's exact bytes".into()),
+    }
+    if get("request_truncated").and_then(Value::as_bool) != Some(false) {
+        return Err(
+            "the kept request is truncated: a replay would not be the client's request".into(),
+        );
+    }
+    Ok(sha)
+}
+
 /// The result of an action.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionActionResult {
@@ -109,6 +168,13 @@ pub struct SessionActionResult {
     /// `replay_in_lab`: the queued replay.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab_replay: Option<LabReplayId>,
+    /// `replay_in_lab`: whether a lab worker is there to take it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lab: Option<LabPresence>,
+    /// `replay_in_lab`: chosen transactions that are not replayed, each with why. When none
+    /// can be replayed the call is refused instead (`conflict`, the detail gives the reason).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedReplay>,
     /// `draft_rule`: the draft (see `getRuleDraft`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<RuleDraftId>,
@@ -121,7 +187,8 @@ pub struct SessionActionResult {
     /// `watch`: the pin (see `getPin`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<PinId>,
-    /// `end_session`, `hand_over_to_twin`: the control command reference.
+    /// `end_session`: the session kill switch (`getKillSwitch` shows which nodes applied it);
+    /// `hand_over_to_twin`: the control command reference.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
 }
@@ -133,6 +200,8 @@ impl SessionActionResult {
             session,
             status,
             lab_replay: None,
+            lab: None,
+            refused: Vec::new(),
             draft: None,
             case_id: None,
             feed_entry: None,
@@ -169,6 +238,9 @@ pub struct LabReplayRequest {
     /// Why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The requests recorded for those transactions, for the lab to read by digest.
+    #[serde(default)]
+    pub requests: Vec<LabRequest>,
 }
 
 /// Queue of lab replays (production: `rsh-lab`, which replays against the reference system
@@ -185,6 +257,14 @@ pub trait LabReplayQueue: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Vec<LabReplayRequest>, String>> {
         let _ = (session, max);
         Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Whether a queued replay would be taken by anything. `false` refuses the request.
+    fn available(&self) -> BoxFuture<'_, Result<bool, String>> {
+        Box::pin(async { Ok(true) })
+    }
+    /// When a lab worker last called; `None`: never, or this queue cannot say.
+    fn worker_last_seen(&self) -> BoxFuture<'_, Result<Option<Timestamp>, String>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -429,7 +509,12 @@ impl BlockingFeed for PublicationBlockingFeed {
             };
             let report = self
                 .engine
-                .publish(&feed, std::slice::from_ref(&candidate), &entry.added_by, now)
+                .publish(
+                    &feed,
+                    std::slice::from_ref(&candidate),
+                    &entry.added_by,
+                    now,
+                )
                 .await?;
             if let Some(r) = report.rejected.first() {
                 return Ok(Err(BlockRefusal {
@@ -507,6 +592,9 @@ pub struct AllowHit {
     pub reference: String,
     /// Entry name.
     pub name: String,
+    /// The entry cannot be read: it might cover the address, so it is not blocked.
+    #[serde(default)]
+    pub unreadable: bool,
 }
 
 /// Addresses never to block: the sharing module's allow-list (its `network` entries) plus the
@@ -580,29 +668,34 @@ impl AllowList for MemoryAllowList {
                     list: "allow_list".into(),
                     reference: r.clone(),
                     name: n.clone(),
+                    unreadable: false,
                 }));
             }
+            // The entries are read as the workers read them, by the feed guard's own two
+            // questions; one that cannot be read refuses what it might cover.
+            let canon = Canon::Address(ip.to_canonical());
             if let Some(shared) = &self.shared {
-                let entries = shared
+                let entries: Vec<AllowEntry> = shared
                     .scan(MAX_GUARD_SCAN)
                     .await
-                    .map_err(|e| e.to_string())?;
-                for (_, v) in entries {
-                    let e = &v.value;
-                    if e.kind != AllowKind::Network {
-                        continue;
-                    }
-                    if parse_cidr(&e.value).is_some_and(|net| cidr_contains(net, ip)) {
-                        return Ok(Some(AllowHit {
-                            list: "allow_list".into(),
-                            reference: e.id.to_string(),
-                            name: if e.note.is_empty() {
-                                e.category.as_str().to_owned()
-                            } else {
-                                crate::error::clip(&e.note, 200)
-                            },
-                        }));
-                    }
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|(_, v)| v.value)
+                    .collect();
+                let hit = allow_match(&canon, &entries)
+                    .map(|e| (e, false))
+                    .or_else(|| allow_unreadable(&canon, &entries).map(|e| (e, true)));
+                if let Some((e, unreadable)) = hit {
+                    return Ok(Some(AllowHit {
+                        list: "allow_list".into(),
+                        reference: e.id.to_string(),
+                        name: if e.note.is_empty() {
+                            e.category.as_str().to_owned()
+                        } else {
+                            crate::error::clip(&e.note, 200)
+                        },
+                        unreadable,
+                    }));
                 }
             }
             let scanners = self
@@ -610,6 +703,7 @@ impl AllowList for MemoryAllowList {
                 .scan(MAX_GUARD_SCAN)
                 .await
                 .map_err(|e| e.to_string())?;
+            let mut unreadable = None;
             for (key, v) in scanners {
                 let s = &v.value.spec;
                 if s.expires_at.is_some_and(|e| e <= now) {
@@ -620,10 +714,19 @@ impl AllowList for MemoryAllowList {
                         list: "known_scanner".into(),
                         reference: key,
                         name: s.name.clone(),
+                        unreadable: false,
                     }));
                 }
+                if unreadable.is_none() && s.unreadable() {
+                    unreadable = Some(AllowHit {
+                        list: "known_scanner".into(),
+                        reference: key,
+                        name: s.name.clone(),
+                        unreadable: true,
+                    });
+                }
             }
-            Ok(None)
+            Ok(unreadable)
         })
     }
 }
@@ -780,13 +883,17 @@ pub async fn guard_block(ctx: &Ctx, ip: IpAddr) -> Result<(), ApiError> {
         .await
         .map_err(port_down)?;
     if let Some(h) = hit {
+        let list = h.list.replace('_', " ");
         return Err(refused(
             "allow_listed",
-            format!(
-                "the address is on the {} ({})",
-                h.list.replace('_', " "),
-                h.reference
-            ),
+            if h.unreadable {
+                format!(
+                    "the {list} entry {} cannot be read: no address it might cover is blocked",
+                    h.reference
+                )
+            } else {
+                format!("the address is on the {list} ({})", h.reference)
+            },
         ));
     }
     Ok(())
@@ -930,6 +1037,7 @@ async fn replay_in_lab(
             format!("{t} is not a transaction of this session"),
         ));
     }
+    let (requests, refused) = lab_requests(&rec, &transactions);
     let req = LabReplayRequest {
         id: LabReplayId::generate(ctx.env()),
         session: id,
@@ -939,7 +1047,19 @@ async fn replay_in_lab(
         requested_by: ctx.principal().id.clone(),
         requested_at: ctx.now(),
         reason,
+        requests,
     };
+    let queue = ctx.port::<dyn LabReplayQueue>()?;
+    if !queue.available().await.map_err(port_down)? {
+        return Err(ApiError::not_configured(LAB_REPLAY));
+    }
+    // Nothing to send: say why rather than queue a job that can do nothing.
+    if req.requests.iter().all(|r| r.request_sha256.is_none()) {
+        let why = refused
+            .first()
+            .map_or("the session has no request", |r| r.reason.as_str());
+        return Err(ApiError::new(ErrorCode::Conflict).detail(why));
+    }
     ctx.audit(audit_for(
         action,
         id,
@@ -947,13 +1067,61 @@ async fn replay_in_lab(
     ))
     .await?;
     let rid = req.id;
-    ctx.port::<dyn LabReplayQueue>()?
-        .enqueue(req)
-        .await
-        .map_err(port_down)?;
+    queue.enqueue(req).await.map_err(port_down)?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
     out.lab_replay = Some(rid);
+    out.refused = refused;
+    out.lab = Some(LabPresence {
+        worker_last_seen: queue.worker_last_seen().await.map_err(port_down)?,
+    });
     Ok(out)
+}
+
+/// What the lab is given of the chosen transactions (empty: all): at most
+/// [`MAX_JOB_REQUESTS`], those that can be replayed first; and why the others cannot.
+fn lab_requests(
+    rec: &SessionRecord,
+    chosen: &[TransactionId],
+) -> (Vec<LabRequest>, Vec<RefusedReplay>) {
+    let wanted: BTreeSet<TransactionId> = chosen.iter().copied().collect();
+    let mut all: Vec<&TransactionRecord> = rec
+        .transactions
+        .iter()
+        .filter(|t| wanted.is_empty() || wanted.contains(&t.id))
+        .collect();
+    if all.len() > MAX_JOB_REQUESTS {
+        all.sort_by_key(|t| whole_request(&t.event).is_err());
+        all.truncate(MAX_JOB_REQUESTS);
+        all.sort_by_key(|t| (t.at, t.id));
+    }
+    let mut refused = Vec::new();
+    let requests = all
+        .into_iter()
+        .map(|t| {
+            let request_sha256 = match whole_request(&t.event) {
+                Ok(sha) => Some(sha),
+                Err(reason) => {
+                    refused.push(RefusedReplay {
+                        transaction: t.id,
+                        reason,
+                    });
+                    None
+                }
+            };
+            let plain = rec.summary.protocol.clone().unwrap_or_default();
+            LabRequest {
+                transaction: t.id,
+                protocol: if plain == "http" && t.event.tls.is_some() {
+                    "https".to_owned()
+                } else {
+                    plain
+                },
+                request_sha256,
+                decoy_response_sha256: t.response_sha256,
+            }
+        })
+        .collect();
+    (requests, refused)
 }
 
 async fn draft_rule(
@@ -1008,6 +1176,8 @@ async fn open_case(
         at: ctx.now(),
         reason,
     };
+    // The case is opened on this session: its events are evidence before it is stored.
+    let shielded = shield(ctx).await?;
     // Staged: committed with the case on a transactional store.
     ctx.audit_write(audit_for(action, id, json!({ "case": case })))
         .await?;
@@ -1016,6 +1186,7 @@ async fn open_case(
         .open(req, case)
         .await
         .map_err(port_down)?;
+    cover(shielded, case).await?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Done);
     out.case_id = Some(case);
     Ok(out)
@@ -1101,6 +1272,7 @@ async fn watch(
     text("reason", body.reason.as_ref(), 500, false)?;
     let note = text("note", body.note.as_ref(), 500, false)?;
     session(ctx, id).await?;
+    ctx.port::<dyn PinNotifier>()?;
     ctx.audit(audit_for(action, id, json!({}))).await?;
     let pin = create_pin(
         ctx,
@@ -1155,20 +1327,17 @@ async fn control(
         }
         cmd.twin_pool = policy.pool.clone();
         cmd.max_session_seconds = Some(policy.max_session_seconds);
+    } else {
+        return end_session(ctx, cmd).await;
     }
+    let port = ctx.port::<dyn SessionControl>()?;
     ctx.audit(audit_for(
         action,
         id,
         json!({ "decoy": cmd.decoy_id, "twin_pool": cmd.twin_pool }),
     ))
     .await?;
-    let port = ctx.port::<dyn SessionControl>()?;
-    let outcome = if action == SessionAction::EndSession {
-        port.end(cmd).await
-    } else {
-        port.hand_over(cmd).await
-    }
-    .map_err(port_down)?;
+    let outcome = port.hand_over(cmd).await.map_err(port_down)?;
     match outcome {
         ControlOutcome::Sent(reference) => {
             let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
@@ -1178,6 +1347,58 @@ async fn control(
         ControlOutcome::NotLive => Err(ApiError::new(ErrorCode::Conflict)
             .detail("the session is not running (ended or already handed over)")),
     }
+}
+
+/// `end_session`. What ends a running session is a session kill switch: the signed kill list
+/// carries it to the sensors and farm nodes, which close the session within one poll. A
+/// configured control channel is told as well, which can only be sooner.
+async fn end_session(ctx: &Ctx, cmd: ControlCommand) -> Result<SessionActionResult, ApiError> {
+    let action = SessionAction::EndSession;
+    let id = cmd.session;
+    let target = id.to_string();
+    let switches = ctx.port::<dyn Repository<KillSwitch>>()?;
+    let ending = switches
+        .scan(MAX_GUARD_SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, k)| k.value)
+        .find(|k| {
+            k.state == KillSwitchState::Engaged
+                && k.scope == KillSwitchScope::Session
+                && k.target.as_deref() == Some(target.as_str())
+        });
+    if let Some(k) = ending {
+        return Err(ApiError::new(ErrorCode::Conflict).detail(format!(
+            "the session is already being ended (kill switch {})",
+            k.id
+        )));
+    }
+    ctx.audit(audit_for(action, id, json!({ "decoy": cmd.decoy_id })))
+        .await?;
+    let switch = state::engage(
+        ctx,
+        EngageKillSwitch {
+            scope: KillSwitchScope::Session,
+            target: Some(target),
+            reason: cmd.reason.clone(),
+        },
+    )
+    .await?;
+    if let Ok(port) = ctx.port::<dyn SessionControl>()
+        && let Err(e) = port.end(cmd).await
+    {
+        tracing::warn!(error = %e, "session control channel did not take the command");
+    }
+    if let Some(e) = &switch.publication_error {
+        // Not `queued`: no node has been told.
+        return Err(ApiError::unavailable().detail(format!(
+            "kill switch {} is recorded, but the kill list could not be published: {e}",
+            switch.id
+        )));
+    }
+    let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
+    out.command = Some(switch.id.to_string());
+    Ok(out)
 }
 
 #[cfg(test)]

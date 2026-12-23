@@ -67,7 +67,8 @@ The `codec` module is public for tools and tests:
 ## Connection flow
 
 1. **Optional strict mode.** With `tls.strict` set to `accept` or `require`, a first byte of
-   0x16 means TLS first. The stream is upgraded through `TlsUpgrader` before pre-login.
+   0x16 means TLS first. The stream is upgraded before pre-login, through the handler's
+   `strict_tls_upgrader()`.
 2. **Pre-login.** The client's options are kept raw, with irregularities reported. The answer
    is built from `prelogin.response`, in that order; `when: client_sent` options appear only if
    the client sent them. The encryption byte comes from `encryption.answers`.
@@ -101,13 +102,31 @@ The `codec` module is public for tools and tests:
    - Bulk-load data is decoded (`COLMETADATA`, `ROW`/`NBCROW`, `DONE`) and handed to
      `on_bulk_load`, then answered by `bulk_load.response` (`{rows}`: rows received) or, without
      it, as a miss.
-   - MARS (`mars` set): after login, a first byte 0x53 switches the connection to SMP. SYN,
+   - MARS (`mars` set, and offered in the pre-login answer): after login, a first byte 0x53
+     switches the connection to SMP; to a client that was not offered it, it is a framing
+     error. FreeTDS uses SMP whenever the answer says on, also when it asked for off. SYN,
      ACK, FIN and DATA are handled per session; each session reassembles its own messages;
      answers go back as DATA on the session they came from, within the client's window
      (waiting for its ACKs); the server grants `mars.window` packets and ACKs when the client
      has used them.
    - Also handled: the reset-connection bit (with `reset_ack`), the ignore bit, attention, and
      unexpected packet types (`session.unexpected`).
+
+## A client that leaves
+
+A failed write or a broken transport means the client is gone. What it had sent is read within
+`limits.close_grace_*` and recorded: an `unanswered` event, then the `login`, `credential`,
+`batch`, `rpc`, `transaction_manager` and `attention` events as usual, with the answer source
+`unanswered`. No responder, relay or builtin is asked, nothing is written and no close reaction
+is applied, so what follows a refused login is recorded too. A message the stream ended inside
+is said in an anomaly, and a SQL batch is recorded as far as it goes (`truncated`). A login
+behind in-protocol TLS cannot be read once the client is gone: the handshake needs it. The end
+reason is what the client was lost to.
+
+The same holds when the server closes on a client that is still there (a refused login, a
+reaction that closes): what has already arrived behind the message it closes on is recorded in
+the same way, a further login among it as a credential, and nothing is waited for. The end
+reason is the close (`login_failed`, `policy_close`). What arrives afterwards is in no event.
 
 ## Persona reference
 
@@ -123,7 +142,7 @@ Unknown fields are rejected, and `validate()` checks consistency. Sections:
 | `tls` | `handshake_packet_type`, `handshake_packet_size`, `strict` (`disabled`/`accept`/`require`), `strict_violation`, `accept_raw_records` (optional, default `false`) |
 | `login` | `malformed`, version rules, `login_ack`, `success` token list, databases, language, `packet_size` rule, `feature_acks`, `failures.*` `{tokens, delay, close, logged_state}`, `lockout`, `sspi`, `fedauth` |
 | `session` | token lists for `use_database`, `use_unknown_database`, `set_batch`, begin/commit/rollback, `tm_*`, `attention`, `reset_ack`, `miss`; reactions `malformed`, `unexpected` |
-| `limits` | packet length, message bytes, messages, input bytes, RPC calls, params, value bytes, headers, features, event text |
+| `limits` | packet length, message bytes, messages, input bytes, RPC calls, params, value bytes, headers, features, event text, `close_grace_ms` (2,000) and `close_grace_bytes` (256 KiB): how long and how much is still read from a client that can no longer be answered; `max_answer_bytes` (16 MiB): once an RPC message's answer is this long its further calls are recorded, not answered (anomaly `limit_reached`) |
 | `timeouts` | `login_secs`, `idle_secs` (0 = none), `session_secs`, `write_secs`, `tls_handshake_secs` |
 | `pacing` | `prelogin`, `login`, `batch`, `miss` delays `{min_ms, max_ms}` |
 | `mars` (optional) | `window`, `answer_fin`, `max_sessions` (16), `max_backlog` (64). Absent: no SMP |
@@ -140,7 +159,9 @@ Token lists (`TokenSpec`), each written as a single-key map:
   `flt8`, `money`, `smallmoney`, `datetime`, `smalldatetime`, `intn`, `bitn`, `fltn`, `moneyn`,
   `datetimn`, `guid`, `decimal`/`numeric {precision, scale}`, `date`, `time`/`datetime2`/
   `datetimeoffset {scale}`, `nvarchar`, `nchar`, `varchar`, `char`, the `_max` types,
-  `varbinary`, `binary`, `text`/`ntext`/`image {len}` (no table name), `xml`, `variant`, `raw`.
+  `varbinary`, `binary`, `text`/`ntext`/`image {len}`, `xml`, `variant`, `raw`. A column of the
+  three long types may name its base table, `table_name: [database, schema, table]` (templates):
+  sent as counted parts from TDS 7.2, joined with `.` into one string before.
   Row text converts to each type (`12.34`, `2024-01-02 03:04:05.1234567 +01:00`, GUIDs);
 - `raw` (hex plus typed substitutions at offsets).
 
@@ -184,8 +205,8 @@ is followed to `max_depth`.
 `session_start`, `pre_login` (raw options), `encryption_negotiated`, `tls`, `login` (parsed
 record and redacted raw bytes; the password is never included), `credential`, `sspi_leg`,
 `fed_auth`, `login_result` (true reason and logged state), `batch`/`rpc` (text, normalised text,
-headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `anomaly`,
-`session_end`.
+headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `unanswered`,
+`anomaly`, `session_end`.
 
 ## Evidence: verified vs assumed
 
@@ -197,7 +218,23 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `ano
   - login-only and full encryption;
   - strict (TLS-first, ALPN `tds/8.0`) mode;
   - recorded rows over batch and `sp_executesql` RPC;
-  - server errors and a failed login.
+  - server errors and a failed login;
+  - a 2,000-row bulk load (`bulk_insert`), decoded and counted;
+  - an Entra access token (`FEDAUTH`, security-token library), accepted and refused.
+- **Interop with python-tds 1.16** (`tests/docker_clients.rs`, Docker): MARS with interleaved
+  results, more than twelve SMP sessions, an answer of about thirty packets within the SMP
+  window, a bulk load (`copy_to`), TLS 1.2 full and login-only with certificate and host name
+  checked. pytds goes no higher than TLS 1.2.
+- **Interop with FreeTDS 1.3.17 through unixODBC** (same file): `text`, `ntext` and `image`
+  rows from columns with and without a table name, at TDS 7.1 and 7.4, with a further request
+  after them. FreeTDS reads past the table name but the test does not compare its value; the
+  value is checked against the [MS-TDS] layout in the unit tests.
+- **MARS with FreeTDS**, over TLS 1.2. Offered TLS
+  1.3 inside pre-login, FreeTDS sends its change-cipher-spec record and then the encrypted
+  login but never its Finished, so the handshake fails whatever the server does.
+- **Interop with impacket's `mssqlclient.py`** (`tests/docker_impacket.rs`): a TDS 7.1 login
+  over login-only TLS, a query and a refused password. It sends no MARS option and waits for
+  ever if answered one: list options a client did not send with `when: client_sent`.
 - **Byte-exact checks against an independent encoder written in the tests:** pre-login and
   login replies for two different personas.
 - **Codec layouts** follow the protocol definition: LOGIN7 offsets, obfuscation, token formats.
@@ -208,26 +245,34 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `ano
 - how real products order and word their tokens;
 - the TLS 1.3 tolerance (`accept_raw_records`);
 - the transaction-manager request layout beyond begin, commit and rollback;
-- the shape of the `FEDAUTHINFO` and federated token messages (no federated client was
-  available);
+- the shape of the `FEDAUTHINFO` and `FEDAUTH_TOKEN` messages of the MSAL workflow (tiberius
+  sends the token in LOGIN7 only);
 - integrated authentication: tested only with a scripted token exchange, because tiberius
-  integrated auth needs Windows or GSSAPI.
+  integrated auth needs Windows or GSSAPI;
+- the text pointer and timestamp of a `text`/`ntext`/`image` value: 16 and 8 zero bytes, which
+  clients accept; a real server's differ, and no capture supplies them yet.
 
 ## Known gaps
 
-- MARS is implemented from [MC-SMP] only: no capture of a real server's SMP behaviour (window
-  value, FIN answer, ACK timing, whether SMP may start before login) exists yet; the
+- A client that stays but never reads may see the connection close up to 2 s later (the
+  grace runs before the close). Not compared with a capture.
+- A client that leaves: input not delivered when a reset arrives is lost, and a partial RPC or
+  login is only said in an anomaly (the recording has its bytes). No real server was compared:
+  the grace bounds the honeypot and changes nothing a client sees.
+- MARS follows [MC-SMP] and works with two open clients, but no capture of a real server's SMP
+  behaviour (window value, FIN answer, ACK timing, whether SMP may start before login) exists
+  yet; the
   illustrative personas leave `mars` unset. SMP is recognised only after login.
 - Bulk-load rows are reported through `on_bulk_load` (typed callback), not as a `TdsEvent`
-  kind; `text`/`ntext`/`image` columns in descriptors carry no table name (use `raw`); `udt`
-  and `xml` with a schema collection still go through `raw`.
+  kind; `udt` and `xml` with a schema collection still go through `raw`; the text pointer of a
+  long value cannot be declared in a descriptor.
 - The relay passes whole messages: one RPC message with several calls is relayed as a unit,
   and the relay sees the engine's session view, not the twin's.
-- Federated tokens are captured as `CapturedSecret::Hash { scheme: "fedauth-…" }` until
-  `rsh-base` offers a bearer-token variant (wanted: `CapturedSecret::BearerToken { scheme,
-  token, claims }`); the JWT signature is not checked.
-- In-protocol TLS with TLS 1.3 needs `accept_raw_records` (observed with tiberius). Deployments
-  that want strict fidelity should give the in-band path a TLS 1.2 upgrader.
+- Federated tokens are captured as `CapturedSecret::Hash { scheme: "fedauth-…" }`; the JWT
+  signature is not checked.
+- In-protocol TLS with TLS 1.3 needs `accept_raw_records` (observed with tiberius) and breaks
+  FreeTDS. Give the in-band path a TLS 1.2 upgrader (`TdsHandler::tls_upgrader`) and strict
+  mode, which wants TLS 1.3, one of its own (`strict_tls_upgrader`, by default the same).
 
 ## Tests
 
@@ -242,4 +287,9 @@ Run `cargo test` in this directory. The suites are:
 - `robustness`: end-to-end proptests;
 - `tls`: strict mode;
 - `interop_tiberius`;
+- `docker_clients`: pytds and FreeTDS in Docker. Skips without Docker or the image; build it
+  once with `docker build -t rsh-proto-tds-clients:1 tests/docker`. Containers are named
+  `rsh-proto-tds-clients-*`, run with `--rm` and 256 MB;
+- `docker_impacket`: `mssqlclient.py`. Skips without Docker or the image
+  `rsh-proto-ldap-impacket:1` (built from `crates/rsh-proto-ldap/tests/docker`);
 - `classify`: the heuristics table.

@@ -25,8 +25,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::CampaignRule;
 use crate::events::Change;
 use crate::evidence::{Activity, Stage};
-use crate::ids::{ActorId, CampaignId, SourceId, Timestamp, ValueDigest, map_vec};
+use crate::ids::{ActorId, CampaignId, OpId, SourceId, Timestamp, ValueDigest, map_vec};
 use crate::source::bounded_insert;
+use crate::strands::Strands;
 
 /// What a campaign is about.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -77,6 +78,34 @@ pub struct Participation {
     pub max_stage: Option<Stage>,
     /// Activities.
     pub events: u64,
+    /// What this source's activity contributed (at most `max_participant_entries` of each),
+    /// so that a campaign can be taken apart again.
+    #[serde(default = "Facts::unknown")]
+    pub facts: Facts,
+}
+
+/// What one participant's activity said about a campaign.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Facts {
+    /// Themes it gave the campaign.
+    pub themes: BTreeSet<Theme>,
+    /// Products targeted.
+    pub products: BTreeSet<String>,
+    /// Vulnerabilities targeted (upper case).
+    pub vulns: BTreeSet<String>,
+    /// Decoy groups touched.
+    pub decoy_groups: BTreeSet<String>,
+    /// Techniques seen.
+    pub techniques: BTreeSet<String>,
+    /// Tools seen (lower case).
+    pub tools: BTreeSet<String>,
+    /// Payload and callback digests seen.
+    pub artifacts: BTreeSet<ValueDigest>,
+    /// Tools or artifacts are missing: there were more than are kept, or the participant was
+    /// recorded before contributions were. What is missing is unknown, not withdrawn.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
 }
 
 /// A quiet period that ended.
@@ -119,6 +148,9 @@ pub struct CampaignRecord {
     pub participants: BTreeMap<SourceId, Participation>,
     /// Participants not tracked because of the cap.
     pub participants_dropped: u64,
+    /// Sources of the strands that the cap keeps out of `participants`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub over_cap: u64,
     /// First participant.
     pub originator: Option<SourceId>,
     /// Pauses that ended.
@@ -130,6 +162,9 @@ pub struct CampaignRecord {
     /// Campaigns merged into this one (at most 64 kept).
     #[serde(default)]
     pub merged_from: BTreeSet<CampaignId>,
+    /// What the campaign was made of before it absorbed others; empty until it does.
+    #[serde(default)]
+    pub strands: Strands,
 }
 
 /// The activity of one observation, ready for campaign matching.
@@ -151,10 +186,61 @@ pub(crate) struct Campaigns {
     /// Identifiers of merged campaigns, to the campaign that absorbed them.
     #[serde(default)]
     pub merged: BTreeMap<CampaignId, CampaignId>,
+    /// What the caps have refused so far.
+    #[serde(default)]
+    pub drops: CapDrops,
+}
+
+/// What the campaign caps have refused, for [`crate::Counters`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct CapDrops {
+    /// Values beyond `max_entries` or `max_participant_entries`.
+    pub values: u64,
+    /// Participants beyond `max_participants` (counted each time they are turned away).
+    pub participants: u64,
+    /// Campaigns forgotten for room (`max_campaigns`).
+    pub campaigns: u64,
+}
+
+impl CapDrops {
+    /// Counts one refused value unless `kept`; returns `kept`.
+    fn value(&mut self, kept: bool) -> bool {
+        if !kept {
+            self.values = self.values.saturating_add(1);
+        }
+        kept
+    }
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Most campaigns recorded in [`CampaignRecord::merged_from`].
-const MAX_MERGED_FROM: usize = 64;
+pub(crate) const MAX_MERGED_FROM: usize = 64;
+
+/// Two groups of sources whose campaigns an analyst keeps apart.
+pub(crate) type Apart = (OpId, BTreeSet<SourceId>, BTreeSet<SourceId>);
+
+fn separated(apart: &[Apart], a: &CampaignRecord, b: &BTreeSet<&SourceId>) -> Option<OpId> {
+    apart
+        .iter()
+        .find(|(_, left, right)| {
+            let in_a =
+                |set: &BTreeSet<SourceId>| set.iter().any(|s| a.participants.contains_key(s));
+            let in_b = |set: &BTreeSet<SourceId>| set.iter().any(|s| b.contains(s));
+            (in_a(left) && in_b(right)) || (in_a(right) && in_b(left))
+        })
+        .map(|(op, _, _)| op.clone())
+}
+
+impl CampaignRecord {
+    /// The analyst split that keeps this campaign apart from `other`, if one does.
+    pub(crate) fn kept_apart(&self, other: &CampaignRecord, apart: &[Apart]) -> Option<OpId> {
+        separated(apart, self, &other.participants.keys().collect())
+    }
+}
 
 fn periods_close(a: &CampaignRecord, b: &CampaignRecord, gap_ms: u64) -> bool {
     let start = a.started.max(b.started);
@@ -198,6 +284,7 @@ impl Campaigns {
         rule: &CampaignRule,
         actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
         identifying_tool: &dyn Fn(&str) -> bool,
+        apart: &[Apart],
         prefix: &str,
     ) -> (Vec<Change>, Vec<CampaignId>) {
         let themes = themes_of(input);
@@ -228,7 +315,7 @@ impl Campaigns {
                 continue;
             };
             let gap = input.at.since(rec.last_seen);
-            if gap > horizon {
+            if gap > horizon || separated(apart, rec, &BTreeSet::from([input.source])).is_some() {
                 continue;
             }
             let mut evidence = u32::from(rec.participants.contains_key(input.source))
@@ -272,29 +359,9 @@ impl Campaigns {
             let Ok(id) = CampaignId::new(format!("{prefix}{:06}", self.next)) else {
                 return (changes, Vec::new());
             };
-            self.records.insert(
-                id.clone(),
-                CampaignRecord {
-                    id: id.clone(),
-                    started: input.at,
-                    last_seen: input.at,
-                    ended: None,
-                    themes: BTreeSet::new(),
-                    products: BTreeSet::new(),
-                    vulns: BTreeSet::new(),
-                    decoy_groups: BTreeSet::new(),
-                    techniques: BTreeSet::new(),
-                    tools: BTreeSet::new(),
-                    artifacts: BTreeSet::new(),
-                    participants: BTreeMap::new(),
-                    participants_dropped: 0,
-                    originator: Some(input.source.clone()),
-                    resumptions: Vec::new(),
-                    announced: BTreeSet::new(),
-                    activities: 0,
-                    merged_from: BTreeSet::new(),
-                },
-            );
+            let mut record = CampaignRecord::empty(id.clone(), input.at);
+            record.originator = Some(input.source.clone());
+            self.records.insert(id.clone(), record);
             changes.push(Change::CampaignStarted {
                 campaign: id.clone(),
                 themes: themes.iter().cloned().collect(),
@@ -360,6 +427,7 @@ impl Campaigns {
         changes: &mut Vec<Change>,
     ) {
         let max = rule.max_entries;
+        let drops = &mut self.drops;
         let Some(rec) = self.records.get_mut(id) else {
             return;
         };
@@ -375,7 +443,9 @@ impl Campaigns {
         let mut new_themes = Vec::new();
         if add_themes {
             for t in themes {
-                if !rec.themes.contains(t) && bounded_insert(&mut rec.themes, t.clone(), max) {
+                if !rec.themes.contains(t)
+                    && drops.value(bounded_insert(&mut rec.themes, t.clone(), max))
+                {
                     new_themes.push(t.clone());
                 }
             }
@@ -384,7 +454,7 @@ impl Campaigns {
         for v in &a.vulns {
             let v = v.trim().to_ascii_uppercase();
             if !v.is_empty() {
-                bounded_insert(&mut rec.vulns, v, max);
+                drops.value(bounded_insert(&mut rec.vulns, v, max));
             }
         }
         for (set, vals) in [
@@ -393,36 +463,92 @@ impl Campaigns {
             (&mut rec.techniques, &a.techniques),
         ] {
             for v in vals {
-                bounded_insert(set, v.clone(), max);
+                drops.value(bounded_insert(set, v.clone(), max));
             }
         }
         for t in tools {
-            bounded_insert(&mut rec.tools, t.clone(), max);
+            drops.value(bounded_insert(&mut rec.tools, t.clone(), max));
         }
         for d in &input.artifacts {
-            bounded_insert(&mut rec.artifacts, *d, max);
+            drops.value(bounded_insert(&mut rec.artifacts, *d, max));
         }
         let cap = usize::try_from(rule.max_participants).unwrap_or(usize::MAX);
         let room = rec.participants.len() < cap;
-        match rec.participants.get_mut(input.source) {
+        let fresh = Participation {
+            first: input.at,
+            last: input.at,
+            max_stage: a.stage,
+            events: 1,
+            facts: Facts {
+                themes: if add_themes {
+                    themes.clone()
+                } else {
+                    BTreeSet::new()
+                },
+                products: a.products.iter().cloned().collect(),
+                vulns: a
+                    .vulns
+                    .iter()
+                    .map(|v| v.trim().to_ascii_uppercase())
+                    .filter(|v| !v.is_empty())
+                    .collect(),
+                decoy_groups: a.decoy_groups.iter().cloned().collect(),
+                techniques: a.techniques.iter().cloned().collect(),
+                tools: tools.clone(),
+                artifacts: input.artifacts.iter().copied().collect(),
+                partial: false,
+            },
+        };
+        let per = rule.max_participant_entries;
+        let tracked = match rec.participants.get_mut(input.source) {
             Some(p) => {
-                p.first = p.first.min(input.at);
-                p.last = p.last.max(input.at);
-                p.max_stage = p.max_stage.max(a.stage);
-                p.events = p.events.saturating_add(1);
+                drops.values = drops.values.saturating_add(p.combine(&fresh, per));
+                true
             }
             None if room => {
-                rec.participants.insert(
-                    input.source.clone(),
-                    Participation {
-                        first: input.at,
-                        last: input.at,
-                        max_stage: a.stage,
-                        events: 1,
-                    },
-                );
+                let mut p = Participation {
+                    facts: Facts::default(),
+                    ..fresh.clone()
+                };
+                drops.values = drops
+                    .values
+                    .saturating_add(p.facts.combine(&fresh.facts, per));
+                rec.participants.insert(input.source.clone(), p);
+                true
             }
-            None => rec.participants_dropped = rec.participants_dropped.saturating_add(1),
+            None => {
+                rec.participants_dropped = rec.participants_dropped.saturating_add(1);
+                drops.participants = drops.participants.saturating_add(1);
+                false
+            }
+        };
+        // In a merged campaign, the activity also belongs to one of its strands: the
+        // source's own, else one about the same thing.
+        if tracked && !rec.strands.is_empty() {
+            let key = rec
+                .strands
+                .iter()
+                .find(|(_, p)| p.contains_key(input.source))
+                .or_else(|| {
+                    rec.strands
+                        .iter()
+                        .find(|(_, p)| p.values().any(|p| !p.facts.themes.is_disjoint(themes)))
+                })
+                .map_or_else(|| id.clone(), |(k, _)| k.clone());
+            let strand = rec.strands.entry(key).or_default();
+            match strand.get_mut(input.source) {
+                Some(p) => {
+                    p.combine(&fresh, per);
+                }
+                None => {
+                    let mut p = Participation {
+                        facts: Facts::default(),
+                        ..fresh.clone()
+                    };
+                    p.facts.combine(&fresh.facts, per);
+                    strand.insert(input.source.clone(), p);
+                }
+            }
         }
         if let Some(actor) = &input.actor
             && !rec.announced.contains(actor)
@@ -484,6 +610,7 @@ impl Campaigns {
         rule: &CampaignRule,
         actor_of: &dyn Fn(&SourceId) -> Option<ActorId>,
         identifying_tool: &dyn Fn(&str) -> bool,
+        apart: &[Apart],
     ) -> Vec<Change> {
         if rule.merge_min_evidence == 0 {
             return Vec::new();
@@ -529,7 +656,10 @@ impl Campaigns {
             let (Some(a), Some(b)) = (self.records.get(&x), self.records.get(&y)) else {
                 continue;
             };
-            if a.themes.is_disjoint(&b.themes) || !periods_close(a, b, gap) {
+            if a.themes.is_disjoint(&b.themes)
+                || !periods_close(a, b, gap)
+                || a.kept_apart(b, apart).is_some()
+            {
                 continue;
             }
             if Self::merge_evidence(a, b, actor_of, identifying_tool) < rule.merge_min_evidence {
@@ -546,7 +676,7 @@ impl Campaigns {
     }
 
     /// Merges campaign `absorbed` into `survivor`.
-    fn absorb(
+    pub(crate) fn absorb(
         &mut self,
         survivor: &CampaignId,
         absorbed: &CampaignId,
@@ -568,10 +698,39 @@ impl Campaigns {
             }
         }
         let max = rule.max_entries;
-        let cap = usize::try_from(rule.max_participants).unwrap_or(usize::MAX);
         let mut new_themes = Vec::new();
         let mut changes = Vec::new();
+        let drops = &mut self.drops;
         if let Some(a) = self.records.get_mut(survivor) {
+            // Remember both as they were, so that the merge can be taken apart.
+            if a.strands.is_empty() {
+                a.strands.insert(a.id.clone(), a.participants.clone());
+            }
+            let incoming = if b.strands.is_empty() {
+                Strands::from([(b.id.clone(), b.participants.clone())])
+            } else {
+                b.strands.clone()
+            };
+            for (name, participants) in incoming {
+                // Beyond the bound a campaign joins the survivor's own strand, and can no
+                // longer be taken out.
+                let key = if a.strands.contains_key(&name) || a.strands.len() <= MAX_MERGED_FROM {
+                    name
+                } else {
+                    a.id.clone()
+                };
+                let into = a.strands.entry(key).or_default();
+                for (s, p) in participants {
+                    match into.get_mut(&s) {
+                        Some(q) => {
+                            q.combine(&p, rule.max_participant_entries);
+                        }
+                        None => {
+                            into.insert(s, p);
+                        }
+                    }
+                }
+            }
             a.started = a.started.min(b.started);
             a.last_seen = a.last_seen.max(b.last_seen);
             a.ended = match (a.ended, b.ended) {
@@ -579,7 +738,9 @@ impl Campaigns {
                 _ => None,
             };
             for t in &b.themes {
-                if !a.themes.contains(t) && bounded_insert(&mut a.themes, t.clone(), max) {
+                if !a.themes.contains(t)
+                    && drops.value(bounded_insert(&mut a.themes, t.clone(), max))
+                {
                     new_themes.push(t.clone());
                 }
             }
@@ -591,27 +752,17 @@ impl Campaigns {
                 (&mut a.tools, &b.tools),
             ] {
                 for v in vals {
-                    bounded_insert(set, v.clone(), max);
+                    drops.value(bounded_insert(set, v.clone(), max));
                 }
             }
             for d in &b.artifacts {
-                bounded_insert(&mut a.artifacts, *d, max);
+                drops.value(bounded_insert(&mut a.artifacts, *d, max));
             }
-            for (s, p) in &b.participants {
-                let room = a.participants.len() < cap;
-                match a.participants.get_mut(s) {
-                    Some(q) => {
-                        q.first = q.first.min(p.first);
-                        q.last = q.last.max(p.last);
-                        q.max_stage = q.max_stage.max(p.max_stage);
-                        q.events = q.events.saturating_add(p.events);
-                    }
-                    None if room => {
-                        a.participants.insert(s.clone(), p.clone());
-                    }
-                    None => a.participants_dropped = a.participants_dropped.saturating_add(1),
-                }
-            }
+            let left_out_before = a.over_cap.saturating_add(b.over_cap);
+            a.refresh_participants(rule);
+            drops.participants = drops
+                .participants
+                .saturating_add(a.over_cap.saturating_sub(left_out_before));
             a.participants_dropped = a
                 .participants_dropped
                 .saturating_add(b.participants_dropped);
@@ -697,6 +848,7 @@ impl Campaigns {
                 })
                 .map(|r| r.id.clone());
             let Some(v) = victim else { break };
+            self.drops.campaigns = self.drops.campaigns.saturating_add(1);
             self.merged.retain(|k, t| *t != v && *k != v);
             if let Some(rec) = self.records.remove(&v) {
                 for t in &rec.themes {
@@ -819,7 +971,7 @@ impl CampaignRecord {
             tools: self.tools.iter().cloned().collect(),
             actors,
             resumptions: self.resumptions.clone(),
-            participants_dropped: self.participants_dropped,
+            participants_dropped: self.participants_dropped.saturating_add(self.over_cap),
             merged_from: self.merged_from.iter().cloned().collect(),
         }
     }

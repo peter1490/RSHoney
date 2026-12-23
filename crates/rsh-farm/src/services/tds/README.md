@@ -99,7 +99,7 @@ parameters, value size, login/idle/session timeouts all come from the persona.
 | `Tls` | (the upgrader's `rshoney.tls`); failures: anomaly `tls_failed` / `tls_unavailable` |
 | `Login` | `rshoney.db` `Login7` (record stored) |
 | `Credential` | `rshoney.credential` (account passwords redacted) |
-| `SspiLeg`, `FedAuth`, `LoginResult` | `rshoney.db` `SSPI`, `FedAuth`, `LoginResult` |
+| `SspiLeg`, `FedAuth`, `LoginResult` | `rshoney.db` `SSPI`, `FedAuth`, `LoginResult` (an `SSPI` event whose token is more than an NTLM negotiate says `access: credential`: the token can be cracked) |
 | `Batch`, `Rpc`, `TransactionManager` | `rshoney.db` (transaction) `SQLBatch`, `RPC`, `TransactionManager` |
 | host-category facts | stored statement, `rshoney.command`, anomaly `host_statement` |
 | `outbound_connection` targets | anomaly `outbound_target`, `rshoney.outbound` (denied) |

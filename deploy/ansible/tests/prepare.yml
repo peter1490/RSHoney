@@ -23,12 +23,30 @@
         curve: secp256r1
       loop: [ca, leaf]
 
+    # openssl_csr_pipe is a module, not a lookup: request first, then sign it.
+    - name: Test CA request
+      community.crypto.openssl_csr_pipe:
+        privatekey_path: "{{ dir }}/work/ca.key"
+        common_name: rsh-test-ca
+        basic_constraints: ["CA:TRUE"]
+        basic_constraints_critical: true
+        key_usage: [keyCertSign]
+        use_common_name_for_san: false
+      register: ca_request
+
     - name: Test CA certificate
       community.crypto.x509_certificate:
         path: "{{ dir }}/work/ca.pem"
         privatekey_path: "{{ dir }}/work/ca.key"
         provider: selfsigned
-        csr_content: "{{ lookup('community.crypto.openssl_csr_pipe', privatekey_path=dir ~ '/work/ca.key', common_name='rsh-test-ca', basic_constraints=['CA:TRUE'], basic_constraints_critical=true, key_usage=['keyCertSign'], use_common_name_for_san=false) }}"
+        csr_content: "{{ ca_request.csr }}"
+
+    - name: Test leaf request
+      community.crypto.openssl_csr_pipe:
+        privatekey_path: "{{ dir }}/work/leaf.key"
+        common_name: test.rsh.internal.example
+        subject_alt_name: ["DNS:test.rsh.internal.example"]
+      register: leaf_request
 
     - name: Test leaf certificate
       community.crypto.x509_certificate:
@@ -37,7 +55,7 @@
         provider: ownca
         ownca_path: "{{ dir }}/work/ca.pem"
         ownca_privatekey_path: "{{ dir }}/work/ca.key"
-        csr_content: "{{ lookup('community.crypto.openssl_csr_pipe', privatekey_path=dir ~ '/work/leaf.key', common_name='test.rsh.internal.example', subject_alt_name=['DNS:test.rsh.internal.example']) }}"
+        csr_content: "{{ leaf_request.csr }}"
 
     - name: Reference directories
       ansible.builtin.file:
@@ -52,12 +70,22 @@
         dest: "{{ dir }}/{{ item.ref }}"
         mode: "0600"
       loop: >-
-        {{ [{'src': 'ca.pem', 'ref': 'pki/log-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/bus-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/sensor-ca-cert'}]
+        {{ [{'src': 'ca.pem', 'ref': 'pki/log-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/bus-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/sensor-ca-cert'}, {'src': 'ca.pem', 'ref': 'pki/control-ca-cert'}]
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.pem", "ref": "hosts/\1/log-client-cert"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "hosts/\1/log-client-key"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.pem", "ref": "farm/\1/log-relay-cert"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/log-relay-key"}') | map('from_json') | list)
            + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/hub-key"}') | map('from_json') | list)
-           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/nats-publish-creds"}') | map('from_json') | list) }}
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/nats-publish-creds"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/node-token"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/s3-access-key-id"}') | map('from_json') | list)
+           + (hosts_under_test | map('regex_replace', '^(.*)$', '{"src": "leaf.key", "ref": "farm/\1/s3-secret-access-key"}') | map('from_json') | list) }}
       loop_control:
         label: "{{ item.ref }}"
+
+    - name: Recording signing seed, 64 hex digits as role farm requires
+      ansible.builtin.copy:
+        content: "{{ '07' * 32 }}\n"
+        dest: "{{ dir }}/farm/{{ item }}/recorder-key"
+        mode: "0600"
+      loop: "{{ hosts_under_test }}"

@@ -195,6 +195,10 @@ pub struct Observation {
     pub raw: Bytes,
     /// Caller context.
     pub context: ObservationContext,
+    /// The caller left part of the request out of `raw` (its own size cap). The request
+    /// counts as not analysed in full.
+    #[serde(default)]
+    pub cut: bool,
 }
 
 impl Observation {
@@ -212,6 +216,7 @@ impl Observation {
             protocol: protocol.into(),
             raw: raw.into(),
             context,
+            cut: false,
         }
     }
 

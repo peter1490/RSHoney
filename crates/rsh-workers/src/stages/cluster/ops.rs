@@ -11,7 +11,9 @@
 //! ```
 //!
 //! `action` is the serde form of [`rsh_cluster::AnalystAction`]. The lane polls the namespace
-//! on its tick (bounded: keys listed, documents read and operations applied per poll), applies
+//! on its tick (bounded: keys listed, documents read and operations applied per poll; a
+//! namespace holding more is walked page by page, in key order, one poll after the other, and
+//! requests are ordered by `requested_at` within a poll), applies
 //! each `pending` request it owns with [`Clusterer::apply_expecting`] (or
 //! [`Clusterer::apply`] when `expected_revision` is null; an `undo` goes through
 //! [`Clusterer::undo`] after the same revision check), and writes the document back with
@@ -45,7 +47,8 @@ use bytes::Bytes;
 use rsh_cluster::{
     ActorId, AnalystAction, AnalystOp, ChangeEvent, Clusterer, OpError, OpId, OpOutcome,
 };
-use rsh_core::ports::{ActorStateStore, PortError, SwapOutcome};
+use rsh_core::ports::{PortError, SwapOutcome};
+use rsh_store::actor_state::CasActorStateStore;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -55,9 +58,9 @@ use crate::stage::LaneInfo;
 /// The store holding the operation queue, handed to the cluster stage through
 /// [`crate::stage::Services`]. The binary inserts rsh-store's keyed documents when the store
 /// is in use; the store must support revisions
-/// ([`ActorStateStore::supports_revisions`]).
+/// ([`rsh_core::ports::ActorStateStore::supports_revisions`]).
 #[derive(Clone)]
-pub struct ClusterOpsStore(pub Arc<dyn ActorStateStore>);
+pub struct ClusterOpsStore(pub Arc<dyn CasActorStateStore>);
 
 impl std::fmt::Debug for ClusterOpsStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -80,7 +83,7 @@ pub struct OpsQueueConfig {
     pub namespace: String,
     /// Time between polls (lane ticks in between do nothing).
     pub poll_interval_ms: u64,
-    /// Keys listed per poll (the store lists them in key order).
+    /// Keys listed per poll, in key order; the next poll goes on after them.
     pub max_keys_per_poll: usize,
     /// Documents read per poll.
     pub max_reads_per_poll: usize,
@@ -121,8 +124,18 @@ impl OpsQueueConfig {
         }
         let ranges: [(&str, u64, u64, u64); 7] = [
             ("poll_interval_ms", self.poll_interval_ms, 100, 3_600_000),
-            ("max_keys_per_poll", self.max_keys_per_poll as u64, 1, 1_000_000),
-            ("max_reads_per_poll", self.max_reads_per_poll as u64, 1, 100_000),
+            (
+                "max_keys_per_poll",
+                self.max_keys_per_poll as u64,
+                1,
+                1_000_000,
+            ),
+            (
+                "max_reads_per_poll",
+                self.max_reads_per_poll as u64,
+                1,
+                100_000,
+            ),
             ("max_ops_per_poll", self.max_ops_per_poll as u64, 1, 10_000),
             ("max_doc_bytes", self.max_doc_bytes as u64, 256, 1 << 20),
             ("max_tracked", self.max_tracked as u64, 1, 10_000_000),
@@ -175,6 +188,9 @@ pub struct OpResult {
     /// A committed checkpoint holds it.
     #[serde(skip)]
     covered: bool,
+    /// Failed write-backs since start: those that failed are tried after the others.
+    #[serde(skip)]
+    failures: u32,
 }
 
 /// A request document, validated.
@@ -225,14 +241,19 @@ pub(super) struct OpsTally {
 /// The lane's queue state.
 pub(super) struct OpsQueue {
     cfg: OpsQueueConfig,
-    store: Arc<dyn ActorStateStore>,
+    store: Arc<dyn CasActorStateStore>,
     lane: LaneInfo,
     /// Outcomes not yet written back, by document key (persisted).
     done: BTreeMap<String, OpResult>,
     /// Keys known settled (not read again), oldest first.
     settled: VecDeque<String>,
     settled_set: BTreeSet<String>,
+    /// Where the next poll lists from (`None`: the first key).
+    cursor: Option<String>,
     last_poll_ms: Option<i64>,
+    /// Counts of the write-backs made where nothing can be reported (after a checkpoint), for
+    /// the next tick.
+    pub(super) carried: OpsTally,
 }
 
 fn invalid(what: &str) -> String {
@@ -259,13 +280,13 @@ fn request_of(key: &str, o: &serde_json::Map<String, Value>) -> Result<Request, 
     if id.is_empty() || id.len() > 256 {
         return Err(invalid("`id` must be 1 to 256 bytes"));
     }
-    let actor = ActorId::new(str_field(o, "actor")?).map_err(|e| invalid(&format!("`actor`: {e}")))?;
+    let actor =
+        ActorId::new(str_field(o, "actor")?).map_err(|e| invalid(&format!("`actor`: {e}")))?;
     let expected_revision = match o.get("expected_revision") {
         None | Some(Value::Null) => None,
-        Some(v) => Some(
-            v.as_u64()
-                .ok_or_else(|| invalid("`expected_revision` must be a non-negative integer or null"))?,
-        ),
+        Some(v) => Some(v.as_u64().ok_or_else(|| {
+            invalid("`expected_revision` must be a non-negative integer or null")
+        })?),
     };
     let action: AnalystAction = o
         .get("action")
@@ -325,7 +346,11 @@ fn run(engine: &mut Clusterer, r: &Request) -> Result<OpOutcome, OpError> {
 }
 
 impl OpsQueue {
-    pub(super) fn new(cfg: OpsQueueConfig, store: Arc<dyn ActorStateStore>, lane: LaneInfo) -> Self {
+    pub(super) fn new(
+        cfg: OpsQueueConfig,
+        store: Arc<dyn CasActorStateStore>,
+        lane: LaneInfo,
+    ) -> Self {
         Self {
             cfg,
             store,
@@ -333,7 +358,9 @@ impl OpsQueue {
             done: BTreeMap::new(),
             settled: VecDeque::new(),
             settled_set: BTreeSet::new(),
+            cursor: None,
             last_poll_ms: None,
+            carried: OpsTally::default(),
         }
     }
 
@@ -378,7 +405,8 @@ impl OpsQueue {
     fn owns(&self, actor: &ActorId) -> bool {
         self.lane.lanes <= 1
             || usize::try_from(
-                stable_hash(0, actor.as_str().as_bytes()) % u64::try_from(self.lane.lanes).unwrap_or(1),
+                stable_hash(0, actor.as_str().as_bytes())
+                    % u64::try_from(self.lane.lanes).unwrap_or(1),
             )
             .ok()
                 == Some(self.lane.lane)
@@ -394,6 +422,13 @@ impl OpsQueue {
             if let Some(old) = self.settled.pop_front() {
                 self.settled_set.remove(&old);
             }
+        }
+    }
+
+    /// Counts a failed write-back of the outcome under `key`.
+    fn failed(&mut self, key: &str) {
+        if let Some(r) = self.done.get_mut(key) {
+            r.failures = r.failures.saturating_add(1);
         }
     }
 
@@ -423,7 +458,8 @@ impl OpsQueue {
         let ns = self.cfg.namespace.clone();
         let keys = match tokio::time::timeout(
             self.timeout(),
-            self.store.keys(&ns, self.cfg.max_keys_per_poll),
+            self.store
+                .keys_after(&ns, self.cursor.as_deref(), self.cfg.max_keys_per_poll),
         )
         .await
         {
@@ -435,18 +471,30 @@ impl OpsQueue {
             }
             Err(_) => {
                 t.store_errors += 1;
-                tracing::warn!(stage = super::NAME, "analyst operation queue: listing timed out");
+                tracing::warn!(
+                    stage = super::NAME,
+                    "analyst operation queue: listing timed out"
+                );
                 return out;
             }
         };
-        t.listing_truncated = keys.len() >= self.cfg.max_keys_per_poll;
+        let page = self
+            .cfg
+            .max_keys_per_poll
+            .min(self.store.limits().max_entries);
+        t.listing_truncated = keys.len() >= page;
         let mut reads = 0usize;
+        let mut stopped = false;
         for key in keys {
             if out.requests.len() + out.refused.len() >= self.cfg.max_ops_per_poll
                 || reads >= self.cfg.max_reads_per_poll
             {
+                stopped = true;
                 break;
             }
+            // The cursor passes a key that cannot be read, so that it holds up no other; only
+            // a store that does not answer keeps it where it was.
+            let before = self.cursor.replace(key.clone());
             if self.settled_set.contains(&key) || self.done.contains_key(&key) {
                 continue;
             }
@@ -457,18 +505,21 @@ impl OpsQueue {
                 Ok(Err(e)) => {
                     t.store_errors += 1;
                     tracing::warn!(stage = super::NAME, error = %e, "analyst operation queue: read failed");
-                    break;
+                    if matches!(e, PortError::Unavailable(_)) {
+                        self.cursor = before;
+                        stopped = true;
+                        break;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     t.store_errors += 1;
+                    self.cursor = before;
+                    stopped = true;
                     break;
                 }
             };
-            if doc.len() > self.cfg.max_doc_bytes {
-                // Too large to trust: refuse it if it is a pending request, at write-back.
-                out.refused.push(self.refusal(&key, "", invalid("document too large")));
-                continue;
-            }
+            // The store bounds a value, so parsing one is bounded work.
             let Ok(Value::Object(o)) = serde_json::from_slice::<Value>(&doc) else {
                 // Not a request document at all: nothing to write back into.
                 t.malformed += 1;
@@ -477,6 +528,14 @@ impl OpsQueue {
             };
             if o.get("status").and_then(Value::as_str) != Some("pending") {
                 self.settle(&key);
+                continue;
+            }
+            if doc.len() > self.cfg.max_doc_bytes {
+                // Too large to trust: refused at write-back, under its own `id`.
+                let id = o.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                t.malformed += 1;
+                out.refused
+                    .push(self.refusal(&key, &id, invalid("document too large")));
                 continue;
             }
             match request_of(&key, &o) {
@@ -511,6 +570,10 @@ impl OpsQueue {
                 }
             }
         }
+        // The end of the namespace: the next poll starts over.
+        if !stopped && !t.listing_truncated {
+            self.cursor = None;
+        }
         out.requests
             .sort_by(|a, b| (a.requested_at, &a.id, &a.key).cmp(&(b.requested_at, &b.id, &b.key)));
         out
@@ -534,7 +597,8 @@ impl OpsQueue {
                  undo it by the engine operation id"
             )),
         };
-        let refused = || UndoRef::Refuse(format!("request {reference} was refused: nothing to undo"));
+        let refused =
+            || UndoRef::Refuse(format!("request {reference} was refused: nothing to undo"));
         // Outcomes this lane holds and has not written back yet.
         if let Some(d) = self.done.values().find(|d| d.id == reference) {
             return match d.status {
@@ -542,8 +606,7 @@ impl OpsQueue {
                 OpStatus::Refused => refused(),
             };
         }
-        let doc = match tokio::time::timeout(self.timeout(), self.store.get(ns, reference)).await
-        {
+        let doc = match tokio::time::timeout(self.timeout(), self.store.get(ns, reference)).await {
             Ok(Ok(Some(d))) => d,
             Ok(Ok(None)) => return UndoRef::Unresolved,
             // Not a usable key at all: not a request of the queue.
@@ -586,6 +649,7 @@ impl OpsQueue {
             new_actors: Vec::new(),
             barrier: None,
             covered: false,
+            failures: 0,
         }
     }
 
@@ -628,6 +692,7 @@ impl OpsQueue {
                         new_actors,
                         barrier: None,
                         covered: false,
+                        failures: 0,
                     }
                 }
                 Err(e) => {
@@ -647,14 +712,22 @@ impl OpsQueue {
     /// Writes back the outcomes a committed checkpoint covers (bounded per call).
     pub(super) async fn write_back(&mut self, t: &mut OpsTally) {
         let ns = self.cfg.namespace.clone();
-        let ttl = (self.cfg.settled_ttl_secs > 0)
-            .then(|| Duration::from_secs(self.cfg.settled_ttl_secs));
-        let ready: Vec<String> = self
+        let ttl =
+            (self.cfg.settled_ttl_secs > 0).then(|| Duration::from_secs(self.cfg.settled_ttl_secs));
+        // Those that failed before go last, so that one the store keeps refusing does not
+        // hold up the others. It is kept: dropping its outcome would let the request be
+        // applied a second time.
+        let mut order: Vec<(u32, &String)> = self
             .done
             .values()
             .filter(|r| r.covered)
+            .map(|r| (r.failures, &r.key))
+            .collect();
+        order.sort_unstable();
+        let ready: Vec<String> = order
+            .into_iter()
             .take(self.cfg.max_ops_per_poll)
-            .map(|r| r.key.clone())
+            .map(|(_, k)| k.clone())
             .collect();
         for key in ready {
             let Some(result) = self.done.get(&key).cloned() else {
@@ -670,10 +743,15 @@ impl OpsQueue {
                 Ok(Err(e)) => {
                     t.store_errors += 1;
                     tracing::warn!(stage = super::NAME, error = %e, "analyst operation queue: read before write-back failed");
-                    return;
+                    self.failed(&key);
+                    if matches!(e, PortError::Unavailable(_)) {
+                        return;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     t.store_errors += 1;
+                    self.failed(&key);
                     return;
                 }
             };
@@ -729,13 +807,20 @@ impl OpsQueue {
                 Ok(Err(e)) => {
                     t.store_errors += 1;
                     tracing::warn!(stage = super::NAME, error = %e, "analyst operation queue: write-back failed");
-                    return;
+                    self.failed(&key);
+                    if matches!(e, PortError::Unavailable(_)) {
+                        return;
+                    }
                 }
                 Err(_) => {
                     t.store_errors += 1;
+                    self.failed(&key);
                     return;
                 }
             }
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

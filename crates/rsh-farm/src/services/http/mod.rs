@@ -19,6 +19,7 @@
 //! * misses are answered degraded or handed to a twin ([`session`], [`relay`]).
 
 pub mod plan;
+mod publish;
 pub mod relay;
 pub mod session;
 pub mod verdict;
@@ -32,15 +33,17 @@ use std::sync::Arc;
 use rsh_base::{BoxFuture, BoxedIo, TlsUpgrader, Transport};
 use rsh_http::ConnPolicy;
 use rsh_http2::H2Persona;
+use rsh_profile::spec::FieldSourceSpec;
 use rsh_profile::{Bundle, DecoyConfig, Runtime, RuntimeDeps, StateTtls};
-use rsh_recorder::{BodyMeta, BodyRole};
 use rsh_tls::{PersonaUpgrader, ServerIdentity, TlsPersona};
 use serde_json::Value;
 
+use crate::catalog::DocRef;
 use crate::config::HttpSection;
 use crate::metrics::Metrics;
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::redact::PasswordField;
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
 use crate::twin::{DecoyTwin, TwinManager};
 
@@ -96,8 +99,12 @@ pub struct HttpInstance {
     pub(crate) http: HttpSection,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) honeytokens: Arc<crate::shared::honeytokens::NodeHoneytokens>,
-    /// NTLM/Negotiate verdicts the runtime's auth policy reads.
-    pub(crate) verdicts: Arc<verdict::NtlmVerdicts>,
+    /// Where the profile reads a password, besides the authorization.
+    pub(crate) password_fields: Vec<PasswordField>,
+    /// Where the profile reads a login, for the requests it is never shown.
+    pub(crate) login_fields: Vec<session::LoginField>,
+    /// Profile mechanisms that take the session's NTLM/Negotiate verdict.
+    pub(crate) verdicts: verdict::VerdictMechanisms,
     /// Warnings found while building (reported by `--check`).
     pub warnings: Vec<String>,
 }
@@ -160,6 +167,24 @@ fn h2_persona_name(bundle: &Bundle, ctx: &DecoyContext<'_>) -> Option<String> {
         })
 }
 
+/// Why the measurement of a profile does not speak for the TLS persona a surface serves; `None`
+/// when it does, or when the profile was never measured (its gate says that already).
+fn tls_not_measured(
+    measured: Option<&rsh_profile::spec::GateMeasurement>,
+    name: &str,
+    served: &str,
+) -> Option<String> {
+    match measured?.tls_personas.iter().find(|p| p.name == name) {
+        Some(p) if p.sha256.eq_ignore_ascii_case(served) => None,
+        Some(_) => Some(format!(
+            "TLS persona {name} is not the document its fidelity gate was measured with"
+        )),
+        None => Some(format!(
+            "its fidelity gate was not measured with the TLS persona {name}"
+        )),
+    }
+}
+
 impl HttpInstance {
     /// Builds the instance for one surface.
     pub fn build(ctx: &DecoyContext<'_>) -> Result<Self, String> {
@@ -168,10 +193,6 @@ impl HttpInstance {
         let mut warnings = Vec::new();
         let bundle = ctx.catalog.bundle(profile).map_err(|e| e.to_string())?;
         let auth = Arc::new(ctx.auth.clone());
-        let verdicts = Arc::new(verdict::NtlmVerdicts::new(
-            &shared.http.ntlm_verdict_mechanisms,
-        ));
-        let profile_auth = verdict::ProfileAuth::new(auth.clone(), verdicts.clone());
         let ntlm = {
             let by = &ctx.catalog.config().ntlm_by_profile;
             match by
@@ -203,8 +224,66 @@ impl HttpInstance {
                  (ntlm_by_profile): they extract nothing"
             ));
         }
+        // The runtime runs the exchange itself for `token_exchange` extractors: no verdict
+        // is then handed to it, which would take the place of its own.
+        let verdicts = if runtime_exchange {
+            verdict::VerdictMechanisms::default()
+        } else {
+            verdict::VerdictMechanisms::new(&shared.http.ntlm_verdict_mechanisms)
+        };
+        let configured = shared.http.ntlm_verdict_mechanisms.len();
+        if runtime_exchange && configured > 0 {
+            warnings.push(format!(
+                "profile {profile} declares token_exchange extractors: \
+                 http.ntlm_verdict_mechanisms is ignored for it"
+            ));
+        } else if configured > rsh_profile::MAX_EXTERNAL_VERDICTS {
+            warnings.push(format!(
+                "http.ntlm_verdict_mechanisms names more than {} mechanisms: the rest get no \
+                 verdict",
+                rsh_profile::MAX_EXTERNAL_VERDICTS
+            ));
+        }
+        let password_fields = bundle
+            .spec()
+            .credentials
+            .iter()
+            .filter_map(|c| match c.password.as_ref()? {
+                FieldSourceSpec::Header(name) => Some(PasswordField::Header(name.clone())),
+                FieldSourceSpec::Query(name) => Some(PasswordField::Query(name.clone())),
+                FieldSourceSpec::Cookie(name) => Some(PasswordField::Cookie(name.clone())),
+                _ => None,
+            })
+            .collect();
+        let login_fields = bundle
+            .spec()
+            .credentials
+            .iter()
+            .filter_map(|c| {
+                Some(session::LoginField {
+                    mechanism: c.mechanism.clone(),
+                    username: c.username.clone(),
+                    password: c.password.clone()?,
+                    domain: c.domain.clone(),
+                    split_domain: c.split_domain,
+                })
+            })
+            .collect();
+        for c in &bundle.spec().credentials {
+            if let Some(rsh_profile::spec::AuthSchemeSpec::External(e)) = &c.scheme {
+                let m = e.mechanism.as_deref().unwrap_or(&c.mechanism);
+                if ntlm.is_none() || !verdicts.contains(m) {
+                    warnings.push(format!(
+                        "profile {profile}: extractor {} waits for a {m} verdict, which needs \
+                         an NTLM persona (ntlm_by_profile) and the mechanism in \
+                         http.ntlm_verdict_mechanisms: it extracts nothing",
+                        c.id
+                    ));
+                }
+            }
+        }
         let mut deps = RuntimeDeps::new(shared.env.clone(), shared.state.clone())
-            .with_auth(Arc::new(profile_auth) as Arc<dyn rsh_base::AuthPolicy>)
+            .with_auth(auth.clone() as Arc<dyn rsh_base::AuthPolicy>)
             .with_honeytokens(shared.honeytokens.clone());
         if let Some(f) = &ntlm {
             deps = deps.with_token_exchange(f.clone());
@@ -218,7 +297,7 @@ impl HttpInstance {
             bundle.clone(),
             DecoyConfig {
                 decoy_id: ctx.decoy.id.to_string(),
-                facts: ctx.facts.clone(),
+                facts: profile_facts(ctx.facts, &ctx.decoy.addresses),
                 enabled_packs: ctx.binding.vuln_packs.clone(),
                 state_ttls: StateTtls::default(),
             },
@@ -233,6 +312,16 @@ impl HttpInstance {
                     .catalog
                     .tls_persona(&t.tls_persona)
                     .map_err(|e| e.to_string())?;
+                let served = ctx
+                    .catalog
+                    .document_digest(&DocRef::TlsPersona(t.tls_persona.clone()));
+                let measured = bundle.spec().fidelity_gate.measured.as_ref();
+                if let Some(why) = tls_not_measured(measured, &t.tls_persona, &served) {
+                    if ctx.catalog.requires_gate() {
+                        return Err(format!("profile {profile}: {why}"));
+                    }
+                    warnings.push(format!("profile {profile}: {why}"));
+                }
                 let identity = ctx
                     .catalog
                     .identity(&ctx.decoy.id, &ctx.persona.persona, &t.certificate)
@@ -270,6 +359,8 @@ impl HttpInstance {
             ntlm,
             runtime_exchange,
             auth,
+            password_fields,
+            login_fields,
             verdicts,
             twin: ctx.twin.clone(),
             twins: shared.twins.clone(),
@@ -284,6 +375,7 @@ impl HttpInstance {
         tls: &TlsSetup,
         io: BoxedIo,
         ctx: &SessionCtx,
+        session: &session::HttpSession,
     ) -> Result<(BoxedIo, Option<String>), SessionEnd> {
         let capture = HandshakeCapture::new();
         let upgrader =
@@ -302,27 +394,10 @@ impl HttpInstance {
                     client_hello_raw, ..
                 } => client_hello_raw.clone(),
             };
-            let reference = match raw {
-                Some(raw) if !raw.is_empty() => {
-                    let mut meta = BodyMeta::new(BodyRole::Other);
-                    meta.label = Some("tls-client-hello".into());
-                    meta.media_type = Some("application/octet-stream".into());
-                    match ctx.recorder.store_body(meta, &raw).await {
-                        Ok(entry) => Some(rsh_core::event::ObjectRef {
-                            sha256: Some(entry.sha256.to_hex()),
-                            size: Some(entry.size),
-                            ..Default::default()
-                        }),
-                        Err(e) => {
-                            tracing::debug!(error = %e, "client hello not stored");
-                            None
-                        }
-                    }
-                }
-                _ => None,
-            };
-            let event = ctx.emitter.event(tls_payload(&captured, reference));
-            ctx.emitter.emit(event).await;
+            let event = ctx.emitter.event(tls_payload(&captured, None));
+            // The hello is stored and the event published behind the handshake: the
+            // client's first request does not wait for the recording.
+            session.hello(event, raw.unwrap_or_default());
         }
         match result {
             None => Err(SessionEnd::reason("cancelled")),
@@ -342,17 +417,20 @@ impl HttpInstance {
 
     async fn serve_session(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> SessionEnd {
         let mut tls_upgraded = false;
+        let session = Arc::new(session::HttpSession::new(self.clone(), ctx.clone()));
         let (io, alpn) = match &self.tls {
             None => (io, None),
-            Some(tls) => match self.handshake(tls, io, &ctx).await {
+            Some(tls) => match self.handshake(tls, io, &ctx, &session).await {
                 Ok(v) => {
                     tls_upgraded = true;
                     v
                 }
-                Err(end) => return end,
+                Err(end) => {
+                    session.finish().await;
+                    return end;
+                }
             },
         };
-        let session = Arc::new(session::HttpSession::new(self.clone(), ctx.clone()));
         let conn = ctx.emitter.conn();
         let mut end = match (alpn.as_deref(), &self.h2) {
             (Some("h2"), Some(persona)) => {
@@ -379,5 +457,143 @@ impl ServiceInstance for HttpInstance {
 
     fn serve(self: Arc<Self>, io: BoxedIo, ctx: SessionCtx) -> BoxFuture<'static, SessionEnd> {
         Box::pin(self.serve_session(io, ctx))
+    }
+}
+
+/// The fact tree as a profile reads it: the persona's, with `addresses.server`, the address a
+/// server without a configured name shows as its own (nginx redirects a request without `Host`
+/// there). It is the persona's first interface address or, when the persona lists none, the
+/// decoy's first address. The persona's list keeps its paths (`addresses.0.ip`).
+fn profile_facts(facts: &Value, decoy: &[std::net::IpAddr]) -> Value {
+    let mut tree = facts.clone();
+    let Some(root) = tree.as_object_mut() else {
+        return tree;
+    };
+    let mut addresses = match root.remove("addresses") {
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if !addresses.contains_key("server") {
+        let own = addresses.get("0").and_then(|a| a.get("ip")).cloned();
+        let server = own.or_else(|| decoy.first().map(|ip| Value::String(ip.to_string())));
+        if let Some(server) = server {
+            addresses.insert("server".into(), server);
+        }
+    }
+    root.insert("addresses".into(), Value::Object(addresses));
+    tree
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_measurement_speaks_for_the_tls_persona_it_was_made_with() {
+        let m: rsh_profile::spec::GateMeasurement = serde_json::from_value(serde_json::json!({
+            "at": "2026-12-23T00:00:00Z",
+            "by": "test",
+            "content_sha256": "00",
+            "tls_personas": [{"name": "nginx/1", "sha256": "AB"}]
+        }))
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(tls_not_measured(None, "nginx/1", "ab"), None);
+        assert_eq!(tls_not_measured(Some(&m), "nginx/1", "ab"), None);
+        assert!(
+            tls_not_measured(Some(&m), "nginx/1", "cd")
+                .is_some_and(|w| w.contains("not the document"))
+        );
+        assert!(tls_not_measured(Some(&m), "other/1", "ab").is_some());
+    }
+
+    const PERSONA: &str = r#"
+persona: gw-edge-01
+host: { hostname: gw-edge-01 }
+os: { family: other, name: Demo, version: "1" }
+timezone: UTC
+install_date: 2025-01-01T00:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+"#;
+
+    /// The fact tree a decoy builds from a persona written as `yaml`.
+    fn tree(yaml: &str) -> Value {
+        let p = rsh_core::persona::Persona::from_yaml_str(yaml).unwrap_or_else(|e| panic!("{e}"));
+        crate::catalog::runtime_facts(&p)
+    }
+
+    #[test]
+    fn a_profile_reads_the_servers_own_address() {
+        let decoy: Vec<std::net::IpAddr> = ["192.0.2.10", "192.0.2.11"]
+            .map(|a| a.parse().unwrap_or_else(|e| panic!("{e}")))
+            .to_vec();
+        let facts = profile_facts(&tree(PERSONA), &decoy);
+        assert_eq!(facts["addresses"]["server"], "192.0.2.10");
+        assert_eq!(facts["host"]["hostname"], "gw-edge-01");
+
+        let own = format!("{PERSONA}addresses: [{{ ip: 10.0.0.5, interface: eth0 }}]\n");
+        let facts = profile_facts(&tree(&own), &decoy);
+        assert_eq!(facts["addresses"]["server"], "10.0.0.5");
+        assert_eq!(
+            rsh_core::persona::lookup(&facts, "addresses.0.interface"),
+            Some(&Value::String("eth0".into()))
+        );
+    }
+
+    /// A persona the platform accepts, with the values a published profile was compiled with as
+    /// its free facts, serves that profile: no name the compiler gave a fact is one the
+    /// persona's typed fields hide.
+    #[test]
+    fn every_published_profile_is_served_with_a_platform_persona() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+        let dirs = |p: &std::path::Path| -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(p)
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect()
+        };
+        let bundles: Vec<_> = dirs(&root)
+            .iter()
+            .flat_map(|p| dirs(p))
+            .map(|v| v.join("bundle"))
+            .filter(|b| b.join("manifest.yaml").is_file())
+            .collect();
+        assert!(bundles.len() >= 4, "{bundles:?}");
+        let decoy = ["192.0.2.10".parse().unwrap_or_else(|e| panic!("{e}"))];
+        std::thread::scope(|scope| {
+            for dir in &bundles {
+                scope.spawn(move || {
+                    let lab = std::fs::read_to_string(dir.join(".lab/persona-illustrative.yaml"))
+                        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    // The lab's own address is not something an operator would write.
+                    let lab: String = lab
+                        .lines()
+                        .filter(|l| *l != "addresses:" && !l.starts_with("  server: "))
+                        .map(|l| format!("  {l}\n"))
+                        .collect();
+                    let facts = profile_facts(&tree(&format!("{PERSONA}facts:\n{lab}")), &decoy);
+                    let bundle = Bundle::load_dir(dir, &rsh_profile::LoadOptions::default())
+                        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::TestEnv::default());
+                    let state = Arc::new(rsh_profile::MemoryStateStore::new(env.clone(), 100));
+                    Runtime::new(
+                        Arc::new(bundle),
+                        DecoyConfig {
+                            decoy_id: "dcy_1".into(),
+                            facts,
+                            enabled_packs: Default::default(),
+                            state_ttls: StateTtls::default(),
+                        },
+                        RuntimeDeps::new(env, state),
+                    )
+                    .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                });
+            }
+        });
     }
 }

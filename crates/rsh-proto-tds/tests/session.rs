@@ -519,3 +519,46 @@ async fn malformed_batch_follows_the_persona() {
         }
     )));
 }
+
+#[tokio::test]
+async fn an_rpc_answer_past_its_limit_is_cut_short() {
+    let (s, log) = services();
+    let persona = persona_replacing(
+        "alpha",
+        "max_event_text: 4096",
+        "max_event_text: 4096\n  max_answer_bytes: 1",
+    );
+    let (mut c, h) = spawn(std::sync::Arc::new(persona), s);
+    let _ = logged_in(&mut c, "sa", "alpha-pass").await;
+    let call = [int4("@id", 1)];
+    let mut payload = rpc(
+        ProcRef::Name {
+            name: "dbo.a".into(),
+        },
+        &call,
+    );
+    for name in ["dbo.b", "dbo.c"] {
+        payload.push(0xFF);
+        payload.extend(encode_rpc_call(&ProcRef::Name { name: name.into() }, 0, &call).unwrap());
+    }
+    c.send(ptype::RPC, &payload).await;
+    let t = c.expect().await.tokens(V74);
+    // One miss answer, for the first call.
+    let errors = t.iter().filter(|t| matches!(t, Token::Error(_))).count();
+    assert_eq!(errors, 1);
+    c.close().await;
+    h.await.unwrap().unwrap();
+    let ev = kinds(&log);
+    let calls = ev.iter().find_map(|k| match k {
+        TdsEventKind::Rpc { calls, .. } => Some(calls.len()),
+        _ => None,
+    });
+    assert_eq!(calls, Some(3), "every call is recorded");
+    assert!(ev.iter().any(|k| matches!(
+        k,
+        TdsEventKind::Anomaly {
+            kind: AnomalyKind::LimitReached,
+            ..
+        }
+    )));
+}

@@ -123,6 +123,14 @@ pub trait Repository<V>: Send + Sync + 'static {
     fn delete<'a>(&'a self, id: &'a str, expected: u64) -> BoxFuture<'a, Result<(), StoreError>>;
     /// Up to `limit` values in identifier order (internal scans: desired-state assembly).
     fn scan<'a>(&'a self, limit: usize) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>>;
+    /// [`scan`](Self::scan) without the values that cannot be read, which are logged. For work
+    /// that must go on for the others; not where a missing value changes the answer.
+    fn scan_readable<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
+        self.scan(limit)
+    }
 }
 
 struct Entry<V> {

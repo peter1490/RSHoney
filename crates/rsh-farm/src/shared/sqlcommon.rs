@@ -47,6 +47,10 @@ pub struct BridgeLimits {
     /// How long a cancelled session may take to send the persona's shutdown answer before
     /// the connection is dropped, in milliseconds.
     pub cancel_grace_ms: u64,
+    /// How long a session waits for room in that queue before it reads more, so that a flood
+    /// does not drop its credentials, in milliseconds.
+    #[serde(default = "crate::shared::pump::default_credential_wait_ms")]
+    pub credential_wait_ms: u64,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -64,7 +68,7 @@ pub fn command_event(
     ctx: &SessionCtx,
     sequence: u64,
     command_line: String,
-    basis: Basis,
+    basis: Option<Basis>,
     route: Option<&str>,
     extra: Map<String, Value>,
 ) -> Event {
@@ -80,7 +84,7 @@ pub fn command_event(
     let mut detail = CommandDetail {
         interface: Some("sql".into()),
         sequence: Some(sequence),
-        synthetic: Some(matches!(basis, Basis::Synthetic)),
+        synthetic: Some(matches!(basis, Some(Basis::Synthetic))),
         ..CommandDetail::default()
     };
     detail.extra.extend(extra);
@@ -90,7 +94,10 @@ pub fn command_event(
             process,
             detail: Some(detail),
         }));
-    annotate_response(&mut event, basis, route);
+    // Nothing was sent for a command that was not run.
+    if let Some(basis) = basis {
+        annotate_response(&mut event, basis, route);
+    }
     event
 }
 

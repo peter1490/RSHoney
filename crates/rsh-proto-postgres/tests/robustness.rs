@@ -170,9 +170,23 @@ proptest! {
     }
 
     #[test]
+    fn oauth_initial_response_parsing(token in "[^\u{1}]{0,64}", junk in prop::collection::vec(any::<u8>(), 0..128)) {
+        let _ = codec::parse_oauth_initial(&junk);
+        let message = format!("n,,\u{1}auth=Bearer {token}\u{1}host=db\u{1}\u{1}");
+        let auth = format!("Bearer {token}");
+        prop_assert_eq!(codec::parse_oauth_initial(message.as_bytes()), Some(auth.as_bytes()));
+        // Cut anywhere, it is never read as a longer value.
+        for end in 0..message.len() {
+            let got = codec::parse_oauth_initial(&message.as_bytes()[..end]);
+            prop_assert!(got.is_none_or(|v| v.len() <= auth.len()));
+        }
+    }
+
+    #[test]
     fn codec_never_panics(tag in any::<u8>(), body in prop::collection::vec(any::<u8>(), 0..256)) {
         let _ = codec::parse_frontend(tag, &body, 16);
         let _ = codec::parse_startup(&body, 16);
+        let _ = codec::parse_oauth_initial(&body);
         let _ = codec::parse_sasl_initial(&body);
     }
 

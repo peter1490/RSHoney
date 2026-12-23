@@ -9,9 +9,13 @@ import {
   useApiMutation,
   useApiQuery,
   useExport,
+  mayHaveBeenDone,
   useInvalidateModules,
   useSecretMutation,
 } from '@/api';
+import type { OperationId } from '@/api/contract';
+import { useAuth } from '@/auth';
+import { quoteValue } from '@/lib/query';
 import type {
   AdminChange,
   IntegrationSpec,
@@ -20,6 +24,7 @@ import type {
   NewApproval,
   NewBackup,
   NewGrant,
+  RebuildRollups,
   RetentionSettings,
 } from '@/api/schemas';
 
@@ -38,6 +43,14 @@ const listQuery = ({ q, sort, range }: ListArgs) => ({
   ...(range ? rangeParams(range) : {}),
 });
 
+/**
+ * The arguments of a list the caller's roles may read, otherwise null: it is not asked for (the
+ * page says why, behind its `Gate`) rather than asked and refused.
+ */
+function useReadable<A>(operation: OperationId, args: A): A | null {
+  return useAuth().decideOperation(operation).allowed ? args : null;
+}
+
 // --- Approvals (two-person changes) --------------------------------------------------------
 
 export function useApprovals(args: ListArgs, enabled = true) {
@@ -52,6 +65,24 @@ export function useApproval(id: string) {
   return useApiQuery('getApproval', id ? { path: { id } } : null);
 }
 
+/**
+ * A request read again now, whatever is cached, and followed until its execution has ended: for
+ * when something else says that it moved on.
+ */
+export function useApprovalAgain(id: string) {
+  return useApiQuery(
+    'getApproval',
+    { path: { id } },
+    {
+      refetchOnMount: 'always',
+      refetchInterval: (query) => {
+        const status = query.state.data?.body.effective_status;
+        return status === 'executed' || status === 'failed' ? false : 5_000;
+      },
+    },
+  );
+}
+
 export function useCreateApproval() {
   const m = useApiMutation('createApproval');
   return { ...m, run: (body: NewApproval) => m.mutateAsync({ body }) };
@@ -62,7 +93,8 @@ export function useApprovalDecisions(id: string) {
   const approve = useApiMutation('approveApproval');
   const reject = useApiMutation('rejectApproval');
   const cancel = useApiMutation('cancelApproval');
-  const execute = useApiMutation('executeApproval');
+  // A lifted legal hold changes a case, which belongs to another module's reads.
+  const execute = useApiMutation('executeApproval', { invalidates: ['approvals', 'cases'] });
   return {
     pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
     approve: (comment?: string) =>
@@ -83,6 +115,11 @@ export function useAdminChanges(args: ListArgs, enabled = true) {
   );
 }
 
+/** The case a legal hold release is about. */
+export function useCaseOfChange(id: string) {
+  return useApiQuery('getCase', id ? { path: { id } } : null);
+}
+
 export function useAdminChange(id: string) {
   return useApiQuery('getAdminChange', id ? { path: { id } } : null);
 }
@@ -100,7 +137,8 @@ export function useAdminChangeDecisions(id: string) {
   const approve = useApiMutation('approveAdminChange');
   const reject = useApiMutation('rejectAdminChange');
   const cancel = useApiMutation('cancelAdminChange');
-  const execute = useApiMutation('executeAdminChange');
+  // A release changes a case, which belongs to another module's reads.
+  const execute = useApiMutation('executeAdminChange', { invalidates: ['admin', 'cases'] });
   return {
     pending: approve.isPending || reject.isPending || cancel.isPending || execute.isPending,
     approve: (comment?: string) =>
@@ -114,7 +152,8 @@ export function useAdminChangeDecisions(id: string) {
 // --- API keys ----------------------------------------------------------------------------------
 
 export function useApiKeys(args: ListArgs) {
-  return useApiInfiniteList('listApiKeys', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listApiKeys', { query: listQuery(args) });
+  return useApiInfiniteList('listApiKeys', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useApiKey(id: string) {
@@ -174,7 +213,8 @@ export function useAuditExport() {
 // --- Named grants ------------------------------------------------------------------------------
 
 export function useGrants(args: ListArgs) {
-  return useApiInfiniteList('listGrants', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listGrants', { query: listQuery(args) });
+  return useApiInfiniteList('listGrants', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useGrant(id: string) {
@@ -197,11 +237,8 @@ export function useRevokeGrant() {
 // --- Integrations ------------------------------------------------------------------------------
 
 export function useIntegrations(args: ListArgs) {
-  return useApiInfiniteList(
-    'listIntegrations',
-    { query: listQuery(args) },
-    { limit: ADMIN_PAGE_SIZE },
-  );
+  const readable = useReadable('listIntegrations', { query: listQuery(args) });
+  return useApiInfiniteList('listIntegrations', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useIntegration(id: string) {
@@ -231,10 +268,60 @@ export function useDeleteIntegration() {
   };
 }
 
+/** Sends the audit log to one destination again from its first record. */
+export function useResetAuditForwarding() {
+  const invalidate = useInvalidateModules();
+  const m = useApiMutation('resetAuditForwarding', {
+    // The reset may have been made although the answer was a failure: read the status again.
+    onError: (error) => {
+      if (mayHaveBeenDone(error)) void invalidate(['admin']);
+    },
+  });
+  return {
+    ...m,
+    run: (id: string, reason: string, acceptBreakAt: number | null) =>
+      m.mutateAsync({ path: { id }, body: { reason, accept_break_at: acceptBreakAt } }),
+  };
+}
+
+/** The audit records of the resets of one destination: who accepted a break, when and why. */
+export function useBreakRecords(id: string, enabled: boolean) {
+  return useApiQuery(
+    'listAuditRecords',
+    {
+      query: {
+        q: `action:"integrations.audit_forwarding.reset" AND object_id:${quoteValue(id)}`,
+        limit: 200,
+      },
+    },
+    { enabled },
+  );
+}
+
 // --- Retention and single sign-on ----------------------------------------------------------
 
 export function useRetention(enabled = true) {
   return useApiQuery('getRetention', undefined, { enabled });
+}
+
+/** What a pass under `settings` would delete now; `null` asks nothing. Never from a cache. */
+export function useRetentionPreview(settings: RetentionSettings | null) {
+  return useApiQuery(
+    'previewRetention',
+    settings
+      ? {
+          query: {
+            events_total_days: settings.events_total_days,
+            // Absent keeps the one in force: the server cannot count "not set".
+            internal_events_days: settings.internal_events_days ?? undefined,
+            credentials_days: settings.credentials_days,
+            captures_days: settings.captures_days,
+            case_legal_days: settings.case_legal_days,
+          },
+        }
+      : null,
+    { staleTime: 0, gcTime: 0 },
+  );
 }
 
 export function useReplaceRetention() {
@@ -252,7 +339,8 @@ export function useSsoSettings(enabled = true) {
 // --- Licence register --------------------------------------------------------------------------
 
 export function useLicences(args: ListArgs) {
-  return useApiInfiniteList('listLicences', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listLicences', { query: listQuery(args) });
+  return useApiInfiniteList('listLicences', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useLicence(id: string) {
@@ -284,7 +372,8 @@ export function useDeleteLicence() {
 // --- Backups -----------------------------------------------------------------------------------
 
 export function useBackups(args: ListArgs) {
-  return useApiInfiniteList('listBackups', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listBackups', { query: listQuery(args) });
+  return useApiInfiniteList('listBackups', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useBackup(id: string) {
@@ -295,4 +384,33 @@ export function useBackup(id: string) {
 export function useStartBackup() {
   const m = useApiMutation('startBackup');
   return { ...m, run: (body: NewBackup) => m.mutateAsync({ body }) };
+}
+
+// --- Role matrix and maintenance ---------------------------------------------------------------
+
+/** The role matrix as the server applies it. */
+export function useRoleMatrix() {
+  return useApiQuery('getRoleMatrix', {});
+}
+
+/** Quarantined events asked for in one page (the API answers no more pages). */
+export const QUARANTINE_SHOWN = 100;
+
+export function useQuarantines(code: string, enabled = true) {
+  return useApiQuery(
+    'listQuarantines',
+    enabled ? { query: { code: code || undefined, limit: QUARANTINE_SHOWN } } : null,
+    // Keeps the reason codes on screen while another reason loads.
+    { keepPrevious: true },
+  );
+}
+
+export function useRebuildRollups() {
+  const m = useApiMutation('rebuildRollups');
+  return { ...m, run: (body: RebuildRollups) => m.mutateAsync({ body }) };
+}
+
+export function useResealSecrets() {
+  const m = useApiMutation('resealSecrets');
+  return { ...m, run: () => m.mutateAsync({}) };
 }

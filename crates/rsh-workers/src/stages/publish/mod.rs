@@ -20,6 +20,7 @@
 
 mod bounded;
 mod config;
+mod console;
 mod ledger;
 mod observe;
 mod outbox;
@@ -35,9 +36,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use rsh_base::{BoxFuture, Env};
 use rsh_publish::delivery::{
-    DeadLetterStore, DeliveryEngine, DeliveryLog, DestinationSpec, FileDeadLetterConfig,
-    FileDeadLetters, FileDeliveryLog, FileLogConfig, MemoryDeadLetters, MemoryDeliveryLog,
-    Outcome,
+    DeadLetterStore, DeliveryEngine, DeliveryLog, DeliveryRecord, DestinationSpec,
+    FileDeadLetterConfig, FileDeadLetters, FileDeliveryLog, FileLogConfig, MemoryDeadLetters,
+    MemoryDeliveryLog, Outcome,
 };
 use rsh_publish::opsec::OpsecPolicy;
 use rsh_publish::sink::ItemKind;
@@ -53,11 +54,13 @@ pub use self::ledger::{DeliveryLedger, LedgerStats, StoreDeliveryLedger};
 pub use self::package::{PackageConfig, load_signer};
 use config::ItemClass;
 use observe::Observations;
-use outbox::{Delivery, Entry, Gate, GatedSink, OutboxState, Tracker};
+use outbox::{Delivery, Entry, Gate, GatedSink, Indicator, OutboxState, Tracker};
 use policy::{Global, Proposal};
 
 use bounded::Bounded;
+pub use console::{Screen, Verdict};
 
+use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
 use crate::item::WorkItem;
 use crate::partition::{Partition, PartitionHints};
@@ -117,6 +120,17 @@ struct Shared {
     env: Arc<dyn Env>,
     /// Destinations exist and this is not a configuration check.
     live: bool,
+    /// The console's lists, when the store is in use.
+    console: Option<ConsoleFeed>,
+}
+
+/// The publication ids `records` show delivered.
+fn delivered_items(records: Vec<DeliveryRecord>) -> BTreeSet<String> {
+    records
+        .into_iter()
+        .filter(|r| r.outcome == Outcome::Delivered)
+        .flat_map(|r| r.items)
+        .collect()
 }
 
 /// Resolves `SecretRef("name")` from the environment variable `<prefix><NAME>`.
@@ -221,13 +235,16 @@ pub fn registration() -> StageRegistration {
             if let (true, config::SinkConfig::File(file), Some(pk), Some(signer)) =
                 (p.cfg.package, &p.cfg.sink, &cfg.packages, &signer)
             {
-                sink = Arc::new(package::PackagedFileSink::new(
+                let packaged = package::PackagedFileSink::new(
                     sink,
                     file,
                     pk,
                     signer.clone(),
                     setup.env.clone(),
-                ));
+                );
+                sink = Arc::new(
+                    packaged.map_err(|e| WorkerError::setup(NAME, format!("{}: {e}", p.name)))?,
+                );
             }
             let mut opsec = p.cfg.opsec.clone();
             opsec.sensor_networks.extend(
@@ -248,6 +265,17 @@ pub fn registration() -> StageRegistration {
             });
         }
         let live = !dests.is_empty() && !setup.check_only;
+        // The engine's reports say where alerts can be delivered, so that the console
+        // refuses a route to anywhere else.
+        if live && let Some(console) = setup.services.get::<ConsoleFeed>() {
+            console.set_channels(
+                dests
+                    .iter()
+                    .filter(|d| d.cfg.items.contains(&ItemClass::Alerts))
+                    .filter_map(|d| Some((d.name.clone(), d.cfg.sink.channel()?.to_owned())))
+                    .collect(),
+            );
+        }
         let (file_log, file_dead) = match (&cfg.delivery.state_dir, live) {
             (Some(dir), true) => {
                 let d = &cfg.delivery;
@@ -301,6 +329,7 @@ pub fn registration() -> StageRegistration {
             log,
             env: setup.env.clone(),
             live,
+            console: setup.services.get::<ConsoleFeed>(),
         });
         Ok(Arc::new(
             move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
@@ -337,8 +366,13 @@ struct Publish {
     /// Lane time: the latest event or session time seen, ms.
     clock_ms: i64,
     delivery: Option<Delivery>,
-    /// Restored publications wait for the durable ledger before any is submitted.
+    /// Restored publications wait for the delivery records that outlive a checkpoint (the
+    /// durable ledger, the delivery log on disk) before any is submitted.
     ledger_check: bool,
+    /// The allow-list every indicator is held against.
+    screen: Arc<Screen>,
+    /// The version of the lists the outbox was last judged by.
+    judged: u64,
 }
 
 fn hash_id(parts: &[&str]) -> String {
@@ -381,7 +415,15 @@ fn reason_counter(reason: &str) -> String {
 /// What one item asks the stage to decide.
 enum Ask {
     Indicator(Parked, usize),
-    Alert(Box<AlertRecord>, usize),
+    /// The record, its position and its key.
+    Alert(Box<AlertRecord>, usize, String),
+}
+
+/// Where an alert record came from: its own key, the item's, and when to date what is made.
+struct Origin {
+    record: String,
+    item: String,
+    now_ms: i64,
 }
 
 /// A decision before it becomes a record.
@@ -400,8 +442,48 @@ impl Publish {
             clock_ms: 0,
             delivery: None,
             ledger_check: false,
+            screen: Arc::new(Screen::new(
+                shared.console.clone(),
+                shared
+                    .dests
+                    .iter()
+                    .filter_map(|d| Some((d.name.clone(), d.compiler.clone()?)))
+                    .collect(),
+                shared.env.clone(),
+            )),
+            judged: 0,
             shared,
         }
+    }
+
+    /// Takes the lists up when they changed, and withdraws what they now forbid.
+    fn sync_console(&mut self, cx: &StageContext<'_>) -> Vec<Decision> {
+        let version = self.screen.version();
+        if version == self.judged {
+            return Vec::new();
+        }
+        self.judged = version;
+        let screen = self.screen.clone();
+        let taken = self.outbox.withdraw(|e| {
+            e.value()
+                .is_some_and(|v| screen.verdict(&e.dest, &v) == Verdict::Forbidden)
+        });
+        if !taken.is_empty() {
+            cx.count("withdrawn_allow_listed", taken.len() as u64);
+        }
+        taken.iter().filter_map(|e| self.withdrawal(e)).collect()
+    }
+
+    /// The record of an accepted publication taken back because the lists now forbid it.
+    fn withdrawal(&self, e: &Entry) -> Option<Decision> {
+        let value = e.value()?.value_string();
+        self.refusal(
+            &format!("withdrawn:{}", e.id),
+            Some(&e.dest),
+            &value,
+            "indicator",
+            "feed_allow_listed",
+        )
     }
 
     fn cfg(&self) -> &PublishStageConfig {
@@ -423,7 +505,12 @@ impl Publish {
                 continue;
             };
             let spec = DestinationSpec {
-                sink: Arc::new(GatedSink::new(sink.clone(), gate.clone())),
+                sink: Arc::new(GatedSink::new(
+                    sink.clone(),
+                    gate.clone(),
+                    self.screen.clone(),
+                    tracker.clone(),
+                )),
                 opsec: d.opsec.clone(),
                 policy: d.cfg.lane.clone(),
                 min_severity: None,
@@ -441,6 +528,7 @@ impl Publish {
             engines,
             gate,
             tracker,
+            self.screen.clone(),
             self.shared.env.clone(),
             self.shared.cfg.delivery.clone(),
         ));
@@ -560,15 +648,25 @@ impl Publish {
             if !dest.cfg.items.contains(&ItemClass::Indicators) {
                 continue;
             }
-            let Some(compiler) = dest.compiler.as_ref() else {
+            if dest.compiler.is_none() {
                 continue;
-            };
+            }
             let name = dest.name.as_str();
             if e.tlp > dest.cfg.max_tlp {
                 cx.count("refused_tlp_exceeds", 1);
                 out.extend(self.refusal(origin, Some(name), &subject, "indicator", "tlp_exceeds"));
                 continue;
             }
+            // One view of the lists for both questions asked of it below.
+            let lists = self.screen.view();
+            let compiler = match lists.compiler(name) {
+                Ok(with_lists) => with_lists.clone(),
+                Err(code) => {
+                    cx.count(&reason_counter(code), 1);
+                    out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));
+                    continue;
+                }
+            };
             let cand = IndicatorCandidate {
                 indicator: e.value.clone(),
                 confidence: e.confidence,
@@ -588,6 +686,12 @@ impl Publish {
                     let code = format!("feed_{}", r.reason.code());
                     cx.count(&reason_counter(&code), 1);
                     out.extend(self.refusal(origin, Some(name), &subject, "indicator", &code));
+                    continue;
+                }
+                (None, Some(_)) if lists.holds_back(&e.value, now_ms) => {
+                    let code = console::UNAVAILABLE;
+                    cx.count(&reason_counter(code), 1);
+                    out.extend(self.refusal(origin, Some(name), &subject, "indicator", code));
                     continue;
                 }
                 (None, Some(entry)) => entry,
@@ -628,7 +732,7 @@ impl Publish {
             }
             let expires = entry.expires.unix_millis();
             let id = format!("pub-{}", hash_id(&[name, &key, &expires.to_string()]));
-            self.outbox.published.insert(cursor, expires);
+            self.outbox.published.insert(cursor.clone(), expires);
             let feed_id = compiler.policy().feed_id.clone();
             let body = json!({
                 "type": "indicator",
@@ -646,6 +750,10 @@ impl Publish {
                     severity: None,
                     body,
                 },
+                Some(Indicator {
+                    value: e.value.clone(),
+                    cursor,
+                }),
             );
             cx.count("accepted", 1);
             let mut body = PublicationRecord::new(PublicationDecision::Accepted);
@@ -672,15 +780,14 @@ impl Publish {
     fn alert(
         &mut self,
         a: &AlertRecord,
-        origin: &str,
-        now_ms: i64,
+        from: &Origin,
         event: Option<&rsh_core::Event>,
         out: &mut Vec<Decision>,
         cx: &StageContext<'_>,
     ) {
         let shared = self.shared.clone();
+        let (origin, now_ms) = (from.item.as_str(), from.now_ms);
         let cfg = &shared.cfg;
-        let subject = format!("alert:{}", a.dedup_key);
         let tlp = if a.sessions.is_empty() {
             cfg.policy.tlp.unknown
         } else {
@@ -699,6 +806,27 @@ impl Publish {
                 continue;
             }
             let name = dest.name.as_str();
+            let listed = |l: &[String]| l.iter().any(|d| d == name);
+            let routed = a.routing.as_ref().is_some_and(|r| listed(&r.to));
+            // A destination with a console route gets each notification the engine addresses
+            // to it once; another gets an alert once.
+            let subject = if routed {
+                from.record.clone()
+            } else {
+                format!("alert:{}", a.dedup_key)
+            };
+            if let Some(r) = &a.routing
+                && (listed(&r.skip) || (r.only && !routed))
+            {
+                cx.count("refused_not_routed", 1);
+                out.extend(self.refusal(origin, Some(name), &subject, "alert", "not_routed"));
+                continue;
+            }
+            if a.muted {
+                cx.count("refused_muted", 1);
+                out.extend(self.refusal(origin, Some(name), &subject, "alert", "muted"));
+                continue;
+            }
             if tlp > dest.cfg.max_tlp {
                 cx.count("refused_tlp_exceeds", 1);
                 out.extend(self.refusal(origin, Some(name), &subject, "alert", "tlp_exceeds"));
@@ -748,7 +876,7 @@ impl Publish {
                 indicators: Vec::new(),
             };
             self.outbox
-                .stage(id.clone(), name.to_owned(), envelope.to_item());
+                .stage(id.clone(), name.to_owned(), envelope.to_item(), None);
             cx.count("accepted", 1);
             let mut body = PublicationRecord::new(PublicationDecision::Accepted);
             body.publication_id = Some(id.clone());
@@ -765,34 +893,57 @@ impl Publish {
         }
     }
 
-    /// After a restore: drops the restored publications the durable ledger shows delivered.
-    /// Until the ledger answers, nothing restored is submitted.
+    /// After a restore: drops the restored publications that the delivery log on disk or the
+    /// durable ledger shows delivered. Until the ledger answers, nothing restored is
+    /// submitted.
     async fn check_ledger(&mut self) {
         if !self.ledger_check {
             return;
         }
-        let Some(ledger) = self.shared.durable.clone() else {
+        if let Some(log) = self.shared.file_log.clone() {
+            // What the log cannot tell is sent again, under the same publication id.
+            let read =
+                tokio::task::spawn_blocking(move || log.read_records(ledger::MAX_LOOKUP)).await;
+            match read {
+                Ok(Ok(records)) => {
+                    let done = delivered_items(records);
+                    self.drop_delivered(&done);
+                }
+                Ok(Err(e)) => {
+                    tracing::warn!(stage = NAME, error = %e.kind(), "delivery log could not be read back");
+                }
+                Err(e) => {
+                    tracing::warn!(stage = NAME, error = %e, "delivery log could not be read back");
+                }
+            }
+        }
+        let Some(durable) = self.shared.durable.clone() else {
             self.ledger_check = false;
             return;
         };
         let ids: Vec<String> = self.outbox.committed.iter().map(|e| e.id.clone()).collect();
-        match ledger.lookup(&ids).await {
+        match durable.lookup(&ids).await {
             Ok(done) => {
-                let mut keep = std::collections::VecDeque::new();
-                for e in std::mem::take(&mut self.outbox.committed) {
-                    if done.contains(&e.id) {
-                        self.outbox.delivered.insert(e.id, ());
-                    } else {
-                        keep.push_back(e);
-                    }
-                }
-                self.outbox.committed = keep;
+                self.drop_delivered(&done);
                 self.ledger_check = false;
             }
             Err(e) => {
                 tracing::warn!(stage = NAME, error = %e, "delivery ledger unavailable; restored publications wait");
             }
         }
+    }
+
+    /// Takes the restored publications in `done` as delivered.
+    fn drop_delivered(&mut self, done: &BTreeSet<String>) {
+        let mut keep = std::collections::VecDeque::new();
+        for e in std::mem::take(&mut self.outbox.committed) {
+            if done.contains(&e.id) {
+                self.outbox.delivered.insert(e.id, ());
+            } else {
+                keep.push_back(e);
+            }
+        }
+        self.outbox.committed = keep;
     }
 
     fn settle(&mut self, cx: &mut StageContext<'_>) {
@@ -803,6 +954,16 @@ impl Publish {
             return;
         };
         let settled = d.pump(&mut self.outbox, false);
+        for e in &settled.withdrawn {
+            cx.count("withdrawn_allow_listed", 1);
+            if let Some(d) = self.withdrawal(e) {
+                cx.emit(
+                    d.key.clone(),
+                    PartitionHints::default(),
+                    vec![Derived::stored(d.key, DerivedRecord::Publication(d.body))],
+                );
+            }
+        }
         for (e, what) in settled
             .delivered
             .into_iter()
@@ -872,6 +1033,7 @@ impl Stage for Publish {
         }
         self.ensure_started();
         self.check_ledger().await;
+        let withdrawn = self.sync_console(cx);
         let shared = self.shared.clone();
         let cfg = &shared.cfg;
         if let Some(ev) = item.event.as_ref() {
@@ -907,7 +1069,9 @@ impl Stage for Publish {
             }
             match &d.record {
                 DerivedRecord::Indicator(r) => asks.push(Ask::Indicator(parked(r), i)),
-                DerivedRecord::Alert(a) => asks.push(Ask::Alert(Box::new(a.clone()), i)),
+                DerivedRecord::Alert(a) => {
+                    asks.push(Ask::Alert(Box::new(a.clone()), i, d.key.clone()));
+                }
                 DerivedRecord::Session(s)
                     if s.phase == SessionPhase::Closed && cfg.policy.session_addresses =>
                 {
@@ -929,7 +1093,7 @@ impl Stage for Publish {
         // Decisions are made at the item's own time, so that they do not depend on the order
         // in which items from different upstream lanes reach this one.
         let now_ms = item_time(item).unwrap_or(self.clock_ms);
-        let mut out = Vec::new();
+        let mut out = withdrawn;
         let key = item.key.clone();
         for p in released {
             let origin = format!("{key}#released#{}:{}", p.indicator_type, p.value);
@@ -952,14 +1116,14 @@ impl Stage for Publish {
                 Ask::Indicator(p, i) => {
                     self.indicator(p, &format!("{key}#{i}"), now_ms, &mut out, cx)
                 }
-                Ask::Alert(a, i) => self.alert(
-                    &a,
-                    &format!("{key}#{i}"),
-                    now_ms,
-                    event.as_ref(),
-                    &mut out,
-                    cx,
-                ),
+                Ask::Alert(a, i, record) => {
+                    let origin = Origin {
+                        record,
+                        item: format!("{key}#{i}"),
+                        now_ms,
+                    };
+                    self.alert(&a, &origin, event.as_ref(), &mut out, cx);
+                }
             }
         }
         let mut seen = BTreeSet::new();
@@ -980,7 +1144,18 @@ impl Stage for Publish {
         }
         self.ensure_started();
         self.check_ledger().await;
+        for d in self.sync_console(cx) {
+            cx.emit(
+                d.key.clone(),
+                PartitionHints::default(),
+                vec![Derived::stored(d.key, DerivedRecord::Publication(d.body))],
+            );
+        }
         self.settle(cx);
+        cx.gauge(
+            "console_lists_unavailable",
+            f64::from(u8::from(self.screen.unavailable())),
+        );
         cx.gauge("dead_letters", self.shared.dead.len() as f64);
         if let Some(l) = &self.shared.file_log {
             cx.gauge("delivery_log_write_errors", l.write_errors() as f64);
@@ -1064,20 +1239,14 @@ impl Stage for Publish {
         self.awaiting.set_cap(limits.max_awaiting);
         // A ledger shared with the previous run closes the window between a delivery and
         // the next checkpoint: what it shows delivered is not sent again.
-        let delivered_elsewhere: BTreeSet<String> = self
+        let delivered_elsewhere = self
             .shared
             .ledger
             .as_ref()
-            .map(|l| {
-                l.records()
-                    .into_iter()
-                    .filter(|r| r.outcome == Outcome::Delivered)
-                    .flat_map(|r| r.items)
-                    .collect()
-            })
+            .map(|l| delivered_items(l.records()))
             .unwrap_or_default();
         self.outbox.restored(&delivered_elsewhere);
-        self.ledger_check = self.shared.durable.is_some();
+        self.ledger_check = self.shared.durable.is_some() || self.shared.file_log.is_some();
         Ok(())
     }
 

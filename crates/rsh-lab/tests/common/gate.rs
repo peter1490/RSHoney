@@ -12,9 +12,13 @@
 //! replica's reproduction of captured latencies in `compiler_e2e.rs`
 //! (`answers_given_at_different_speeds_keep_their_latency`), with margins no scheduling noise
 //! reaches.
+//!
+//! All of that runs only when `RSH_LAB_TIMING` is set (`common::timing_enabled`). Without it a
+//! build compares no response times, and these assertions require it to say so.
 
 use rsh_lab::compiler::build::BuildOutcome;
 use rsh_lab::score::{ComponentState, GateVerdict};
+use rsh_profile::{CheckState, GateCheck};
 
 /// Tiers a probe can be compiled to and replayed at.
 const TIERS: [&str; 4] = ["exact", "parametric", "class", "policy"];
@@ -28,6 +32,10 @@ const TIERS: [&str; 4] = ["exact", "parametric", "class", "policy"];
 ///   procedure); no component other than `bytes` and `timing` was anything but waived.
 /// - Verdicts: they follow from the components. A set passes exactly when its timing family
 ///   passed and fails otherwise; the build passes exactly when every set does.
+///
+/// A build that did not time anything (`report.timing` false) must say so: the family is
+/// `not measured` in every set, no set or build passes, the bundle records `timing: not
+/// measured` and the release gate is not passed. Returns true then.
 pub fn assert_bytes_gate(b: &BuildOutcome) -> bool {
     let r = &b.report;
     assert!(!r.sets.is_empty(), "nothing replayed: {r:#?}");
@@ -59,15 +67,28 @@ pub fn assert_bytes_gate(b: &BuildOutcome) -> bool {
             sc.components
         );
         let timing = state("timing");
-        assert!(
-            matches!(
-                timing,
-                Some(ComponentState::Passed | ComponentState::Failed)
-            ) && d.timing_procedure.is_some(),
-            "{}: timing family not measured: {:#?}",
-            set.set,
-            d.timing
-        );
+        if r.timing {
+            assert!(
+                matches!(
+                    timing,
+                    Some(ComponentState::Passed | ComponentState::Failed)
+                ) && d.timing_procedure.is_some(),
+                "{}: timing family not measured: {:#?}",
+                set.set,
+                d.timing
+            );
+        } else {
+            assert!(
+                timing == Some(ComponentState::NotMeasured)
+                    && d.timing_skipped
+                    && d.timing_passed.is_none()
+                    && d.timing.is_empty()
+                    && d.timing_procedure.is_none(),
+                "{}: timing reported without being measured: {:#?}",
+                set.set,
+                sc.components
+            );
+        }
         for c in &sc.components {
             if c.name != "bytes" && c.name != "timing" {
                 assert_eq!(c.state, ComponentState::Waived, "{}: {c:#?}", set.set);
@@ -76,15 +97,15 @@ pub fn assert_bytes_gate(b: &BuildOutcome) -> bool {
         let passed = timing == Some(ComponentState::Passed);
         assert_eq!(
             d.timing_passed,
-            Some(passed),
+            r.timing.then_some(passed),
             "{}: {:#?}",
             set.set,
             d.timing
         );
-        let expected = if passed {
-            GateVerdict::Pass
-        } else {
-            GateVerdict::Fail
+        let expected = match (r.timing, passed) {
+            (false, _) => GateVerdict::Incomplete,
+            (true, true) => GateVerdict::Pass,
+            (true, false) => GateVerdict::Fail,
         };
         assert_eq!(sc.verdict, expected, "{}: {:#?}", set.set, sc.components);
         assert_eq!(set.verdict, expected, "{set:#?}");
@@ -98,11 +119,34 @@ pub fn assert_bytes_gate(b: &BuildOutcome) -> bool {
             "{p:#?}"
         );
     }
-    let expected = if timing_passed {
-        GateVerdict::Pass
-    } else {
-        GateVerdict::Fail
+    let expected = match (r.timing, timing_passed) {
+        (false, _) => GateVerdict::Incomplete,
+        (true, true) => GateVerdict::Pass,
+        (true, false) => GateVerdict::Fail,
     };
     assert_eq!(r.verdict, expected, "{r:#?}");
-    timing_passed
+    let recorded = |c: GateCheck| {
+        r.checks
+            .iter()
+            .find(|(k, _, _)| *k == c)
+            .map(|(_, s, _)| *s)
+    };
+    assert_eq!(
+        recorded(GateCheck::Bytes),
+        Some(CheckState::Passed),
+        "{r:#?}"
+    );
+    if !r.timing {
+        assert!(
+            r.floors_us.is_empty() && r.residuals_us.is_empty(),
+            "{r:#?}"
+        );
+        assert_eq!(
+            recorded(GateCheck::Timing),
+            Some(CheckState::NotMeasured),
+            "{r:#?}"
+        );
+        assert_ne!(r.release_gate, "passed", "{r:#?}");
+    }
+    !r.timing || timing_passed
 }

@@ -64,6 +64,12 @@ pub enum EndReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "anomaly", rename_all = "snake_case")]
 pub enum AnomalyKind {
+    /// A statement writes more passwords than are reported as credentials from one
+    /// statement: these have no credential event.
+    PasswordsNotReported {
+        /// How many.
+        count: u32,
+    },
     /// A message failed to decode.
     Malformed {
         /// `handshake`, `auth`, `command`, `execute`, `compression`.
@@ -75,6 +81,14 @@ pub enum AnomalyKind {
     Oversized {
         /// Declared length so far.
         length: u64,
+    },
+    /// A connection that had not logged in declared more than the shared budget for such
+    /// connections had room for; it was refused like an oversized packet.
+    PreAuthBudget {
+        /// Declared length so far.
+        length: u64,
+        /// The budget's limit in bytes.
+        limit: u64,
     },
     /// A packet sequence number other than the expected one.
     SequenceMismatch {
@@ -211,6 +225,9 @@ pub enum StatementOutcome {
         /// Persona error key.
         error: String,
     },
+    /// Received and not run: the client was gone, or an earlier statement of the same query
+    /// stopped it.
+    NotRun,
 }
 
 /// Kind of a file request.
@@ -235,12 +252,21 @@ pub enum PasswordPath {
         /// Padding that decrypted it.
         padding: RsaPadding,
     },
+    /// Written in a statement (`IDENTIFIED BY`, `SET PASSWORD`, `…_PASSWORD=`): no login was
+    /// attempted with it.
+    Statement,
 }
 
 /// What happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum MyEventKind {
+    /// What follows was received and is not served: a reply could not be written, or the
+    /// session is over. Nothing behind this is answered or run.
+    Unanswered {
+        /// Why.
+        reason: EndReason,
+    },
     /// The engine took the connection.
     SessionStart {
         /// The connection was already TLS.

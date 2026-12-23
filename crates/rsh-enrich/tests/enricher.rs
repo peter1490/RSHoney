@@ -19,6 +19,8 @@ fn providers_on() -> EnrichConfig {
     EnrichConfig {
         providers: ProvidersConfig {
             enabled: true,
+            // The documentation addresses stand in for public sources here.
+            send_documentation: true,
             ..ProvidersConfig::default()
         },
         ..EnrichConfig::default()
@@ -625,4 +627,54 @@ async fn huge_deadline_does_not_overflow() {
         ctx.provider_status[0].state,
         ProviderState::NotFound { .. }
     ));
+}
+
+#[tokio::test]
+async fn addresses_that_embed_or_denote_internal_ones_never_reach_providers() {
+    let env = Arc::new(TestEnv::default());
+    let m = Arc::new(MockProvider::new("rep"));
+    m.set_default(Ok(ProviderAnswer::NotFound));
+    let mut cfg = providers_on();
+    cfg.providers.send_documentation = false;
+    let e = Enricher::builder(cfg, env.clone())
+        .provider(
+            m.clone(),
+            ProviderPolicy {
+                enabled: true,
+                burst: 1_000,
+                rate_per_sec: 1_000.0,
+                ..ProviderPolicy::default()
+            },
+        )
+        .build()
+        .expect("build");
+    for a in [
+        "10.1.2.3",
+        "::ffff:10.0.0.1",
+        "::10.0.0.1",
+        "::ffff:0:10.0.0.1",
+        "64:ff9b::a00:1",
+        "64:ff9b::808:808",
+        "64:ff9b:1::a00:1",
+        "2002:a00:1::1",
+        "2002:808:808::1",
+        "2001:0:a00:1::1",
+        "fec0::1",
+        "fd00::1",
+        "198.18.0.1",
+        "2001:2::1",
+        "192.0.2.1",
+        "198.51.100.1",
+        "203.0.113.1",
+        "2001:db8::1",
+        "3fff::1",
+    ] {
+        let context = e.enrich_full(ip(a), None).await;
+        assert!(context.provider_facts.is_empty(), "{a}");
+    }
+    assert_eq!(m.seen(), Vec::<std::net::IpAddr>::new());
+    for a in ["8.8.8.8", "::ffff:9.9.9.9", "2a00:1450::1"] {
+        e.enrich_full(ip(a), None).await;
+    }
+    assert_eq!(m.seen(), ["8.8.8.8", "9.9.9.9", "2a00:1450::1"].map(ip));
 }

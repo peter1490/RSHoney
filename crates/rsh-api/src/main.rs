@@ -20,6 +20,11 @@
 //!   mint an API key at start-up and write its token to `<path>`, owner-only
 //!   ([`rsh_api::dev`]).
 //!
+//! What has no adapter is never faked ([`rsh_api::inventory`]): unless the server runs on
+//! in-memory stores, a capability nothing real stands behind answers `not_configured`, and
+//! each is logged at start. Outside development the server also needs `[sealing] key_file` and
+//! `[signing] key_file`, and refuses to start on any other in-memory stand-in.
+//!
 //! `/healthz` is liveness; `/readyz` reports the identity provider keys, the audit log and the
 //! `health()` of every store. SIGTERM or Ctrl-C stop accepting, then drain in-flight requests.
 
@@ -33,7 +38,9 @@ use rsh_api::auth::fetch::ReqwestFetcher;
 use rsh_api::auth::oidc::{OidcConfig, OidcVerifier, parse_role_map};
 use rsh_api::backend::StoreBackend;
 use rsh_api::deploy::{DeployConfig, OpenStores};
+use rsh_api::inventory::{PortClass, StandInPolicy};
 use rsh_base::{Env, SystemEnv};
+use tokio_util::sync::CancellationToken;
 
 /// Command line (the variables of `rsh_api::deploy::ENV_VARS` override the file; flags
 /// override both).
@@ -77,6 +84,11 @@ fn init_logs(format: &str) {
         builder.json().flatten_event(true).init();
     }
 }
+
+/// How long the process waits for retention once the server has returned: a little more than a
+/// pass allows itself, and below the grace period of compose (10 s) when no request is in
+/// flight.
+const RETENTION_STOP: std::time::Duration = std::time::Duration::from_secs(9);
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -234,6 +246,46 @@ async fn check(cfg: &DeployConfig) -> Result<(), String> {
         cfg.redacted()
     );
     let mut failed = Vec::new();
+    match cfg.delivery.delivery(env.clone()) {
+        Ok(Some(_)) => println!("ok   delivery"),
+        Ok(None) => println!("ok   delivery: switched off"),
+        Err(e) => {
+            println!("FAIL delivery: {e}");
+            failed.push("delivery".into());
+        }
+    }
+    match cfg.detection.repository() {
+        Ok(Some(_)) => println!("ok   rule export directory"),
+        Ok(None) => println!("ok   rule export directory: none (rules cannot be exported)"),
+        Err(e) => {
+            println!("FAIL rule export directory: {e}");
+            failed.push("detection".into());
+        }
+    }
+    let keys = [
+        (
+            "sealing key file",
+            cfg.sealing.secret_box(env.clone()).map(|k| k.is_some()),
+        ),
+        (
+            "signing key file",
+            cfg.signing.signer().map(|k| k.is_some()),
+        ),
+    ];
+    for (name, key) in keys {
+        match key {
+            Ok(true) => println!("ok   {name}"),
+            Ok(false) if cfg.dev.stand_ins() == StandInPolicy::Production => {
+                println!("FAIL {name}: not configured");
+                failed.push(name.into());
+            }
+            Ok(false) => println!("ok   {name}: none (development)"),
+            Err(e) => {
+                println!("FAIL {name}: {e}");
+                failed.push(name.into());
+            }
+        }
+    }
     if let Some(stores) = open(cfg, env.clone())? {
         for (name, h) in stores.health().await {
             let ok = h.is_healthy();
@@ -280,6 +332,26 @@ async fn migrate(cfg: &DeployConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Says at start what only has an in-memory stand-in, and what that means.
+fn log_inventory(app: &rsh_api::App) {
+    for port in app.state().inventory().iter().filter(|p| p.is_stand_in()) {
+        match (port.unconfigured, port.class) {
+            (Some(c), _) => tracing::warn!(
+                capability = c.name,
+                port = port.port,
+                "not configured: answers not_configured"
+            ),
+            (None, Some(PortClass::Reviewed(why))) => {
+                tracing::info!(port = port.port, why, "reviewed stand-in")
+            }
+            (None, _) => tracing::warn!(
+                port = port.port,
+                "in-memory stand-in: what it holds is lost on exit"
+            ),
+        }
+    }
+}
+
 async fn serve(cfg: DeployConfig) -> Result<(), String> {
     let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
     let config = cfg.api_config();
@@ -308,12 +380,42 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
     };
     let mut builder =
         backend.install_engines(backend.install(ApiBuilder::new(env.clone(), config.clone())));
+    let stand_ins = cfg.dev.stand_ins();
+    match cfg
+        .sealing
+        .secret_box(env.clone())
+        .map_err(|e| e.to_string())?
+    {
+        Some(sbox) => {
+            tracing::info!(keys = %sbox.key_ids().join(", "), "stored secrets are sealed with the keys of the key file");
+            builder = builder.with_port::<dyn rsh_core::ports::SecretBox>(Arc::new(sbox));
+        }
+        None if stand_ins == StandInPolicy::Production => {
+            return Err(
+                "no sealing key: set [sealing] key_file (or RSH_API_SEALING_KEY_FILE); \
+                 without it, stored honeytoken values, webhook and integration secrets could not \
+                 be read after a restart"
+                    .into(),
+            );
+        }
+        None => tracing::warn!(
+            "no [sealing] key_file: stored secrets are sealed with a key drawn now and cannot be \
+             read once this process ends"
+        ),
+    }
     match cfg.signing.signer().map_err(|e| e.to_string())? {
         Some(signer) => {
             use rsh_api::modules::fleet::model::Signer as _;
             tracing::info!(key_id = %signer.key_id(), "desired-state signing key loaded from its file");
             builder = builder.with_port::<dyn rsh_api::modules::fleet::model::Signer>(
                 std::sync::Arc::new(signer),
+            );
+        }
+        None if stand_ins == StandInPolicy::Production => {
+            return Err(
+                "no signing key: set [signing] key_file (or RSH_API_SIGNING_KEY_FILE); nodes \
+                 pin the key that signs what they pull"
+                    .into(),
             );
         }
         None => tracing::warn!(
@@ -336,6 +438,61 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             "no [honeytokens] keyring_file and kinds_file: honeytokens get synthetic development \
              values the pipeline never recognises"
         ),
+    }
+    match cfg
+        .delivery
+        .delivery(env.clone())
+        .map_err(|e| e.to_string())?
+    {
+        Some(delivery) => {
+            if delivery.notifications.is_none() {
+                tracing::warn!(
+                    "no [delivery] notification_url: pins and kill switches notify nobody"
+                );
+            }
+            builder = builder.with_delivery(delivery);
+        }
+        None => tracing::warn!("[delivery] enabled = false: webhooks are not sent"),
+    }
+    // The audit log goes to the integrations that ask for it, under the same rules.
+    let forwarder = cfg
+        .delivery
+        .audit_destinations(env.clone())
+        .map_err(|e| e.to_string())?
+        .map(|out| {
+            std::sync::Arc::new(rsh_api::backend::audit_forward::StoreAuditForwarder::new(
+                backend.audit_log().clone(),
+                out,
+                env.clone(),
+            ))
+        });
+    if let Some(f) = &forwarder {
+        builder = builder
+            .with_port::<dyn rsh_api::modules::admin::integrations::AuditForwarder>(f.clone());
+    }
+    // `syncCase` and the poller talk to the organisation's case tool.
+    if let Some(tool) = cfg.case_tool.build().map_err(|e| e.to_string())? {
+        builder =
+            builder.with_port::<dyn rsh_api::modules::cases::ports::CaseToolSync>(Arc::new(tool));
+    }
+    // Shared artifacts go to the configured TAXII and MISP partners.
+    let cti = cfg
+        .cti
+        .build(&cfg.sharing)
+        .map_err(|e| e.to_string())?
+        .map(Arc::new);
+    if let Some(c) = &cti {
+        builder = builder.with_port::<dyn rsh_api::modules::artifacts::model::CtiSink>(c.clone());
+    }
+    // Exposure correlation reads the operator's export of the organisation's assets.
+    let inventory = cfg
+        .inventory
+        .build(env.clone())
+        .map_err(|e| e.to_string())?
+        .map(Arc::new);
+    if let Some(i) = &inventory {
+        builder = builder
+            .with_port::<dyn rsh_api::modules::exploits::exposure::ExposureCorrelator>(i.clone());
     }
     if let Some(path) = &cfg.credentials.keys_file {
         let opener = rsh_api::modules::credentials::seals::CredintelOpener::from_key_file(path)?;
@@ -362,6 +519,40 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             );
         }
     }
+    if let Some(repository) = cfg.detection.repository().map_err(|e| e.to_string())? {
+        builder = builder.with_port::<dyn rsh_api::modules::detection::jobs::RuleRepository>(
+            std::sync::Arc::new(repository),
+        );
+    }
+    // What cases refer to is kept whether or not retention is applied.
+    let retention = backend.retention(
+        cfg.stores
+            .as_ref()
+            .map(|s| s.retention.clone())
+            .unwrap_or_default(),
+        Duration::from_secs(cfg.retention.interval_secs),
+        cfg.retention.rebuild_days,
+    );
+    builder = builder
+        .with_port::<dyn rsh_api::modules::admin::settings::RetentionGuard>(retention.clone());
+    if cfg.retention.apply {
+        tracing::info!(
+            every_secs = cfg.retention.interval_secs,
+            "retention is applied: a pass under new or shorter periods only counts, later ones \
+             delete what is past its period and no case refers to"
+        );
+        builder = builder.with_port::<dyn rsh_api::modules::admin::settings::RetentionApplier>(
+            retention.clone(),
+        );
+    } else {
+        tracing::warn!(
+            "[retention] apply = false: nothing is deleted by age (delete rules left on the \
+             stores are removed at start), retention settings cannot be changed here; legal \
+             holds are recorded and enforced"
+        );
+    }
+    let scheduler = std::sync::Arc::new(rsh_api::modules::reports::schedule::ReportScheduler);
+    builder = builder.with_port::<dyn rsh_api::modules::reports::ScheduleRunner>(scheduler.clone());
     let mut builder = builder
         .with_port::<rsh_api::modules::artifacts::model::ShareSettings>(Arc::new(
             cfg.sharing.clone(),
@@ -377,7 +568,7 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
         .mount(config.max_body_bytes)
         .map_err(|e| e.to_string())?
     {
-        tracing::info!("TAXII 2.1 mounted under /taxii2/ (in-memory store)");
+        tracing::info!("TAXII 2.1 mounted under /taxii2/");
         builder =
             builder.with_port::<rsh_api::modules::sharing::taxii::TaxiiMount>(Arc::new(taxii));
     }
@@ -393,7 +584,16 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
              tokens authenticate"
         ),
     }
-    let app = builder.build().map_err(|e| e.0)?;
+    let app = builder.with_stand_ins(stand_ins).build().map_err(|e| e.0)?;
+    log_inventory(&app);
+    // What the partners' connector may not let out is what the sharing module knows.
+    if let Some(c) = &cti
+        && let Some(opsec) = app.port::<dyn rsh_api::modules::sharing::opsec::OpsecInventory>()
+        && let Some(allow) = app
+            .port::<dyn rsh_api::store::Repository<rsh_api::modules::sharing::model::AllowEntry>>()
+    {
+        c.protect(opsec, allow);
+    }
     if let Some(key) = cfg.dev.dev_key() {
         let id = rsh_api::dev::mint_dev_key(&app, cfg.dev.is_development(), &key)
             .await
@@ -413,16 +613,117 @@ async fn serve(cfg: DeployConfig) -> Result<(), String> {
             ))
         })
         .map(|t| tokio::spawn(t.run(Duration::from_secs(1), std::future::pending())));
+    // The outbound queue and the watcher that feeds it (stopped when the server returns).
+    let delivering = app.port::<rsh_api::outbound::Outbound>().map(|o| {
+        tokio::spawn(o.run(
+            app.state().clone(),
+            cfg.delivery.poll(),
+            std::future::pending(),
+        ))
+    });
+    let forwarding = forwarder.map(|f| {
+        tokio::spawn(f.run(
+            app.state().clone(),
+            cfg.delivery.poll(),
+            std::future::pending(),
+        ))
+    });
+    // The asset inventory: imported now and every interval, by each process for itself.
+    let importing = inventory.map(|i| {
+        let refresher = Arc::new(rsh_api::backend::estate::InventoryRefresher::new(
+            i,
+            backend.actor_state(),
+            env.clone(),
+        ));
+        tokio::spawn(refresher.run(
+            app.state().clone(),
+            cfg.inventory.interval(),
+            std::future::pending(),
+        ))
+    });
+    // Linked cases are looked at again (stopped when the server returns).
+    let polling = cfg.case_tool.poll().map(|every| {
+        tokio::spawn(rsh_api::modules::cases::sync::run(
+            app.state().clone(),
+            every,
+            std::future::pending(),
+        ))
+    });
+    // The signal to stop, for what has to be told rather than dropped.
+    let stopping = CancellationToken::new();
+    tokio::spawn({
+        let stopping = stopping.clone();
+        async move {
+            shutdown_signal().await;
+            stopping.cancel();
+        }
+    });
+    // Expiry passes (one process at a time runs them), or, without retention, the start-up
+    // that takes every delete rule off the stores. A pass is told to stop and waited for: it
+    // stops its delete, records and audits what went.
+    let retaining = if cfg.retention.apply {
+        tokio::spawn(retention.run(app.state().clone(), stopping.clone().cancelled_owned()))
+    } else {
+        tokio::spawn(retention.keep_everything())
+    };
+    // Report schedules; several processes may run them (stopped when the server returns).
+    let reporting = tokio::spawn(scheduler.run(
+        app.state().clone(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    ));
+    // Lab jobs no worker takes: expired, or put back when a lease lapsed.
+    let sweeping = tokio::spawn(rsh_api::modules::profiles::lab::run_sweep(
+        app.state().clone(),
+        Duration::from_secs(30),
+        std::future::pending(),
+    ));
+    // Queued back-tests, over the events store.
+    let backtesting = tokio::spawn(
+        rsh_api::modules::detection::backtest::BacktestScheduler::default().run(
+            app.state().clone(),
+            Duration::from_secs(5),
+            std::future::pending(),
+        ),
+    );
     let listener = tokio::net::TcpListener::bind(cfg.api.listen)
         .await
         .map_err(|e| format!("bind {}: {e}", cfg.api.listen))?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     tracing::info!(listen = %local, "rsh-api listening");
-    let served = rsh_api::server::serve(listener, app.router(), &config, shutdown_signal())
+    let told = stopping.clone().cancelled_owned();
+    let served = rsh_api::server::serve(listener, app.router(), &config, told)
         .await
         .map_err(|e| e.to_string());
+    stopping.cancel();
     if let Some(t) = tail {
         t.abort();
+    }
+    if let Some(t) = delivering {
+        t.abort();
+    }
+    reporting.abort();
+    backtesting.abort();
+    if let Some(t) = forwarding {
+        t.abort();
+    }
+    if let Some(t) = importing {
+        t.abort();
+    }
+    if let Some(t) = polling {
+        t.abort();
+    }
+    sweeping.abort();
+    // Last, with the state store still open: the pass has its own limit, this is the backstop.
+    if cfg.retention.apply {
+        if tokio::time::timeout(RETENTION_STOP, retaining)
+            .await
+            .is_err()
+        {
+            tracing::error!("a retention pass did not stop in time");
+        }
+    } else {
+        retaining.abort();
     }
     served
 }

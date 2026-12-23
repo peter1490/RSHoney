@@ -1,5 +1,6 @@
-//! Key exchange: ephemeral ECDH (X25519, P-256, P-384), finite-field Diffie–Hellman (the RFC
-//! 7919 groups and explicit TLS ≤ 1.2 parameters) and the ML-KEM hybrid groups of TLS 1.3
+//! Key exchange: ephemeral ECDH (X25519, X448, P-256, P-384, P-521), finite-field
+//! Diffie–Hellman (the RFC 7919 groups and explicit TLS ≤ 1.2 parameters) and the ML-KEM
+//! hybrid groups of TLS 1.3
 //! (`X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`).
 //!
 //! Group facts here (share layouts, lengths, primes) are registry and specification
@@ -13,7 +14,9 @@ use crate::ffdhe;
 
 pub(crate) const GROUP_P256: u16 = 23;
 pub(crate) const GROUP_P384: u16 = 24;
+pub(crate) const GROUP_P521: u16 = 25;
 pub(crate) const GROUP_X25519: u16 = 29;
+pub(crate) const GROUP_X448: u16 = 30;
 pub(crate) const GROUP_FFDHE2048: u16 = 256;
 pub(crate) const GROUP_FFDHE3072: u16 = 257;
 pub(crate) const GROUP_FFDHE4096: u16 = 258;
@@ -24,7 +27,8 @@ pub(crate) const GROUP_X25519_MLKEM768: u16 = 0x11ec;
 pub(crate) const GROUP_SECP384R1_MLKEM1024: u16 = 0x11ed;
 
 /// Elliptic-curve groups: TLS ≤ 1.2 ECDHE and TLS 1.3.
-pub(crate) const EC_GROUPS: &[u16] = &[GROUP_X25519, GROUP_P256, GROUP_P384];
+pub(crate) const EC_GROUPS: &[u16] =
+    &[GROUP_X25519, GROUP_P256, GROUP_P384, GROUP_X448, GROUP_P521];
 
 /// RFC 7919 groups: TLS ≤ 1.2 DHE (when negotiated) and TLS 1.3.
 pub(crate) const FFDHE_GROUPS: &[u16] = &[
@@ -40,6 +44,8 @@ pub(crate) const IMPLEMENTED_GROUPS: &[u16] = &[
     GROUP_X25519,
     GROUP_P256,
     GROUP_P384,
+    GROUP_X448,
+    GROUP_P521,
     GROUP_X25519_MLKEM768,
     GROUP_SECP256R1_MLKEM768,
     GROUP_SECP384R1_MLKEM1024,
@@ -79,13 +85,16 @@ enum Secret {
     X25519(x25519_dalek::StaticSecret),
     P256(p256::SecretKey),
     P384(p384::SecretKey),
+    P521(p521::SecretKey),
+    X448([u8; X448_LEN]),
 }
 
 /// One ephemeral elliptic-curve key pair (the server sends its share first in TLS ≤ 1.2).
 pub(crate) struct Ephemeral {
     pub group: u16,
     secret: Secret,
-    /// Public share in TLS encoding (raw X25519 bytes or an uncompressed SEC1 point).
+    /// Public share in TLS encoding (raw X25519 or X448 bytes, or an uncompressed SEC1
+    /// point).
     pub public: Vec<u8>,
 }
 
@@ -132,12 +141,33 @@ impl Ephemeral {
                     public,
                 })
             }
+            GROUP_P521 => {
+                use p521::elliptic_curve::Generate;
+                let s = p521::SecretKey::generate_from_rng(&mut crate::crypto::EnvRng(env));
+                let public = s.public_key().to_sec1_bytes().to_vec();
+                Some(Self {
+                    group,
+                    secret: Secret::P521(s),
+                    public,
+                })
+            }
+            GROUP_X448 => {
+                let mut scalar = [0u8; X448_LEN];
+                env.fill_random(&mut scalar);
+                // The function clamps the scalar (RFC 7748 §5).
+                let public = x448::x448_unchecked(scalar, x448::X448_BASEPOINT_BYTES).to_vec();
+                Some(Self {
+                    group,
+                    secret: Secret::X448(scalar),
+                    public,
+                })
+            }
             _ => None,
         }
     }
 
     /// Computes the shared secret with the peer's share. Rejects malformed points, compressed
-    /// points (TLS requires the uncompressed form) and the all-zero X25519 output.
+    /// points (TLS requires the uncompressed form) and the all-zero X25519 or X448 output.
     pub(crate) fn agree(&self, peer: &[u8]) -> Result<Vec<u8>, KxError> {
         match &self.secret {
             Secret::X25519(s) => {
@@ -161,6 +191,22 @@ impl Ephemeral {
                 }
                 let pk = p384::PublicKey::from_sec1_bytes(peer).map_err(|_| KxError)?;
                 Ok(s.diffie_hellman(&pk).raw_secret_bytes().to_vec())
+            }
+            Secret::P521(s) => {
+                if peer.len() != P521_LEN || peer.first() != Some(&4) {
+                    return Err(KxError);
+                }
+                let pk = p521::PublicKey::from_sec1_bytes(peer).map_err(|_| KxError)?;
+                Ok(s.diffie_hellman(&pk).raw_secret_bytes().to_vec())
+            }
+            Secret::X448(scalar) => {
+                let point: [u8; X448_LEN] = peer.try_into().map_err(|_| KxError)?;
+                let shared = x448::x448_unchecked(*scalar, point);
+                // RFC 7748 §6.2: a small-order point gives the all-zero output.
+                if shared.iter().all(|b| *b == 0) {
+                    return Err(KxError);
+                }
+                Ok(shared.to_vec())
             }
         }
     }
@@ -389,6 +435,8 @@ pub(crate) fn dh_public_encoding(public: &[u8], padded: bool) -> Vec<u8> {
 const X25519_LEN: usize = 32;
 const P256_LEN: usize = 65;
 const P384_LEN: usize = 97;
+const P521_LEN: usize = 133;
+const X448_LEN: usize = 56;
 const MLKEM768_EK_LEN: usize = 1184;
 const MLKEM1024_EK_LEN: usize = 1568;
 
@@ -406,7 +454,7 @@ pub(crate) fn respond13(
     env: &dyn Env,
 ) -> Result<(Vec<u8>, Vec<u8>), KxError> {
     match group {
-        GROUP_X25519 | GROUP_P256 | GROUP_P384 => {
+        GROUP_X25519 | GROUP_P256 | GROUP_P384 | GROUP_X448 | GROUP_P521 => {
             let eph = Ephemeral::generate(group, env).ok_or(KxError)?;
             let shared = eph.agree(peer)?;
             Ok((eph.public, shared))
@@ -490,6 +538,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_public_value_is_padded_or_minimal() {
+        assert_eq!(dh_public_encoding(&[0, 0, 1, 0], true), [0, 0, 1, 0]);
+        assert_eq!(dh_public_encoding(&[0, 0, 1, 0], false), [1, 0]);
+        assert_eq!(dh_public_encoding(&[0, 0], false), [0]);
+    }
+
+    #[test]
     fn every_group_agrees_with_itself() {
         let env = rsh_base::TestEnv::default();
         for g in EC_GROUPS {
@@ -499,6 +554,71 @@ mod tests {
             let s2 = b.agree(&a.public).expect("valid point");
             assert_eq!(s1, s2);
         }
+    }
+
+    /// RFC 7748 §6.2.
+    #[test]
+    fn x448_matches_the_rfc_vectors() {
+        let key = |hex_key: &str| <[u8; X448_LEN]>::try_from(hex::decode(hex_key).expect("hex"));
+        let alice = key("9a8f4925d1519f5775cf46b04b5800d4ee9ee8bae8bc5565d498c28d\
+             d9c9baf574a9419744897391006382a6f127ab1d9ac2d8c0a598726b")
+        .expect("length");
+        let bob_public = key("3eb7a829b0cd20f5bcfc0b599b6feccf6da4627107bdb0d4f345b430\
+             27d8b972fc3e34fb4232a13ca706dcb57aec3dae07bdc1c67bf33609")
+        .expect("length");
+        let alice_public = key("9b08f7cc31b7e3e67d22d5aea121074a273bd2b83de09c63faa73d2c\
+             22c5d9bbc836647241d953d40c5b12da88120d53177f80e532c41fa0")
+        .expect("length");
+        assert_eq!(
+            x448::x448_unchecked(alice, x448::X448_BASEPOINT_BYTES),
+            alice_public
+        );
+        let ours = Ephemeral {
+            group: GROUP_X448,
+            secret: Secret::X448(alice),
+            public: alice_public.to_vec(),
+        };
+        assert_eq!(
+            hex::encode(ours.agree(&bob_public).expect("point")),
+            "07fff4181ac6cc95ec1c16a94a0f74d12da232ce40a77552281d282b\
+             b60c0b56fd2464c335543936521c24403085d59a449a5037514a879d"
+        );
+    }
+
+    /// RFC 7748 §5.2, the first X448 vector: a scalar and a point that are not a key pair.
+    #[test]
+    fn x448_multiplies_an_arbitrary_point() {
+        let bytes = |h: &str| <[u8; X448_LEN]>::try_from(hex::decode(h).expect("hex")).expect("56");
+        let scalar = bytes(
+            "3d262fddf9ec8e88495266fea19a34d28882acef045104d0d1aae121\
+             700a779c984c24f8cdd78fbff44943eba368f54b29259a4f1c600ad3",
+        );
+        let point = bytes(
+            "06fce640fa3487bfda5f6cf2d5263f8aad88334cbd07437f020f08f9\
+             814dc031ddbdc38c19c6da2583fa5429db94ada18aa7a7fb4ef8a086",
+        );
+        assert_eq!(
+            x448::x448_unchecked(scalar, point),
+            bytes(
+                "ce3e4ff95a60dc6697da1db1d85e6afbdf79b50a2412d7546d5f239f\
+                 e14fbaadeb445fc66a01b0779d98223961111e21766282f73dd96b6f"
+            )
+        );
+    }
+
+    #[test]
+    fn small_order_and_misshapen_points_are_refused() {
+        let env = rsh_base::TestEnv::default();
+        let x = Ephemeral::generate(GROUP_X448, &env).expect("implemented");
+        assert!(x.agree(&[0u8; X448_LEN]).is_err());
+        assert!(x.agree(&[1u8; X448_LEN - 1]).is_err());
+        let p = Ephemeral::generate(GROUP_P521, &env).expect("implemented");
+        assert_eq!(p.public.len(), P521_LEN);
+        assert!(p.agree(&[4u8; P521_LEN]).is_err());
+        let mut compressed = p.public.clone();
+        compressed.truncate(67);
+        compressed[0] = 2;
+        assert!(p.agree(&compressed).is_err());
     }
 
     #[test]

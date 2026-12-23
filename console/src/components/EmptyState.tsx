@@ -1,6 +1,6 @@
 import { AlertOctagon, Construction, Inbox } from 'lucide-react';
 import type { ReactNode } from 'react';
-import { ApiError } from '@/api/errors';
+import { ApiError, errorSentence, outcomeUnknown } from '@/api/errors';
 import { Button, cx } from './Button';
 import styles from './State.module.css';
 
@@ -42,6 +42,12 @@ export function describeApiError(error: unknown): {
   if (error instanceof ApiError) {
     const detail = error.detail ?? '';
     const base = { unavailable: false };
+    if (error.isNotConfigured)
+      return {
+        title: 'Not configured on this server',
+        message: detail || error.title,
+        unavailable: true,
+      };
     if (error.isUnavailable)
       return {
         title: 'Not available yet',
@@ -85,6 +91,13 @@ export function describeApiError(error: unknown): {
             ? `Try again in ${error.retryAfterSeconds} s.`
             : 'Try again in a moment.',
       };
+    // A change whose answer says neither that it was made nor that it was refused.
+    if (outcomeUnknown(error))
+      return {
+        ...base,
+        title: 'Outcome unknown',
+        message: `${errorSentence(error)} It may have been done: check before you try again.`,
+      };
     if (error.code === 'network')
       return { ...base, title: 'The API could not be reached', message: detail || error.title };
     return {
@@ -102,6 +115,14 @@ export function describeApiError(error: unknown): {
 export function describeError(error: unknown): string {
   const d = describeApiError(error);
   return `${d.title}. ${d.message}`.trim();
+}
+
+/**
+ * The title or name of the notice of a failed change: `failed` when nothing was changed, never
+ * when it may have been.
+ */
+export function failureTitle(error: unknown, failed: string, unknown = 'Outcome unknown'): string {
+  return outcomeUnknown(error) ? unknown : failed;
 }
 
 /** A failed load, with the reason and a retry. */

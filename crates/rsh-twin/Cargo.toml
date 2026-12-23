@@ -20,8 +20,10 @@ tokio = { workspace = true }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 
-# Linux only: pidfd and signals to find and kill VMM processes left by an earlier run.
+# Linux only: pidfd and signals to find and kill VMM processes left by an earlier run, and the
+# transparent sockets of the egress agent's UDP relay (`src/udp_relay.rs`). Both MIT.
 [target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.32", features = ["socket", "net", "uio"] }
 rustix = { version = "1.1.6", features = ["process"] }
 
 [dev-dependencies]

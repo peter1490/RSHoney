@@ -6,6 +6,8 @@ use std::sync::{Arc, LazyLock};
 
 use axum::response::Response;
 use http::StatusCode;
+use rsh_alert::console::{MatchField, MatchTest, Matcher};
+use rsh_base::BoxFuture;
 use rsh_core::vocab::Severity;
 use rsh_core::{ActorId, AlertId, CaseId, SessionId, Timestamp};
 use schemars::JsonSchema;
@@ -17,10 +19,15 @@ use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::SuppressionId;
 use crate::list::FieldSet;
+use crate::list::filter::{Filter, FilterLimits, Predicate, Term};
 use crate::macros::api_enum;
+use crate::modules::admin::settings::AlertSessionCoverage;
 use crate::modules::cases::CaseDirectory;
+use crate::modules::cases::{cover, kept_evidence, session_coverage, shield};
 use crate::modules::shared::{Resource, Stored, repo_source};
 use crate::store::{Repository, Versioned};
+
+use super::live::{LiveAlertConfig, refusal};
 
 api_enum! {
     /// Triage state of an alert.
@@ -70,6 +77,12 @@ pub struct Alert {
     /// Sessions.
     #[serde(default)]
     pub sessions: Vec<SessionId>,
+    /// How many sessions the alert has, at least, when `sessions` lists only some of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_total: Option<u64>,
+    /// Set when `sessions` lists only some of the alert's sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_cut: Option<bool>,
     /// Decoy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoy_id: Option<String>,
@@ -127,6 +140,10 @@ pub struct AlertView {
     pub revision: u64,
     /// Entity tag.
     pub etag: String,
+    /// In the answer of `linkAlertToCase` for an alert that lists only some of its sessions: what
+    /// the case keeps of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sessions: Option<AlertSessionCoverage>,
 }
 
 impl AlertView {
@@ -134,6 +151,7 @@ impl AlertView {
     pub fn of(v: Versioned<Alert>) -> Self {
         let id = v.value.id.to_string();
         Self {
+            evidence_sessions: None,
             etag: etag("alert", &id, v.revision),
             revision: v.revision,
             alert: v.value,
@@ -213,6 +231,17 @@ async fn change(
     action: &str,
     f: impl FnOnce(&mut Alert) -> Result<(), ApiError>,
 ) -> Result<Response, ApiError> {
+    let v = changed_view(ctx, id, if_match, action, f).await?;
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+async fn changed_view(
+    ctx: &Ctx,
+    id: AlertId,
+    if_match: &IfMatch,
+    action: &str,
+    f: impl FnOnce(&mut Alert) -> Result<(), ApiError>,
+) -> Result<AlertView, ApiError> {
     let cur = load(ctx, id).await?;
     let key = id.to_string();
     if_match.check(&etag("alert", &key, cur.revision))?;
@@ -232,7 +261,7 @@ async fn change(
         &v.alert,
     )
     .await;
-    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+    Ok(v)
 }
 
 pub(super) async fn ack(
@@ -351,11 +380,28 @@ pub(super) async fn link_case(
     {
         return Err(ApiError::invalid_field("case_id", "no such case"));
     }
-    change(&ctx, id, &if_match, "detection.alert.link_case", |a| {
+    // The alert's sessions become the case's evidence: before the link is stored.
+    let shielded = shield(&ctx).await?;
+    // The link is what a case knows its alert by. One person moving it would take evidence
+    // out of a case that keeps it: a hold needs two to lift, and a legal period nobody ends.
+    // Read under the shield, as holds are set.
+    if let Some(from) = load(&ctx, id).await?.value.case_id
+        && from != body.case_id
+        && let Some(why) = kept_evidence(&ctx, from).await?
+    {
+        return Err(ApiError::new(ErrorCode::Conflict).detail(format!(
+            "the alert is evidence of a case {why} and stays linked to it; attach it to the \
+             other case as an item"
+        )));
+    }
+    let mut v = changed_view(&ctx, id, &if_match, "detection.alert.link_case", |a| {
         a.case_id = Some(body.case_id);
         Ok(())
     })
-    .await
+    .await?;
+    cover(shielded, body.case_id).await?;
+    v.evidence_sessions = session_coverage(&ctx, &v.alert).await;
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 
 api_enum! {
@@ -396,6 +442,13 @@ fn yes() -> bool {
 
 impl Resource for Suppression {
     const KIND: &'static str = "suppression";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
+    const MAY_BE_NOT_CONFIGURED: bool = true;
+    fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
+        ctx.port::<dyn LiveAlertConfig>().map(drop)
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }
@@ -449,16 +502,131 @@ impl Resource for Suppression {
                 ),
             ));
         }
-        match crate::list::filter::parse(&self.filter, alert_fields(), ctx.config().list.filter) {
-            Ok(Some(_)) => Ok(()),
-            Ok(None) => Err(ApiError::invalid_field(
-                "filter",
-                "an empty filter would match every alert",
-            )),
-            Err(p) => Err(crate::list::filter::body_problems_to_error("filter", p)),
-        }
+        suppression_matcher(&self.filter, ctx.config().list.filter).map(drop)
     }
+}
+
+/// What a suppression can test: what is known when a rule fires.
+const SUPPRESSIBLE: &str = "rule, severity, source.ip, decoy, session or actor";
+
+/// The filter of a suppression in the form the alert engine applies. Refused: an expression
+/// that does not parse, and one testing what the engine cannot know when it decides.
+pub(crate) fn suppression_matcher(filter: &str, limits: FilterLimits) -> Result<Matcher, ApiError> {
+    let parsed = crate::list::filter::parse(filter, alert_fields(), limits)
+        .map_err(|p| crate::list::filter::body_problems_to_error("filter", p))?
+        .ok_or_else(|| {
+            ApiError::invalid_field("filter", "an empty filter would match every alert")
+        })?;
+    let matcher = matcher_of(&parsed).map_err(|e| ApiError::invalid_field("filter", e))?;
+    if !matcher.within_bounds() {
+        return Err(ApiError::invalid_field("filter", "nested too deeply"));
+    }
+    Ok(matcher)
+}
+
+fn matcher_of(filter: &Filter) -> Result<Matcher, String> {
+    let all = |children: &[Filter]| {
+        children
+            .iter()
+            .map(matcher_of)
+            .collect::<Result<Vec<_>, _>>()
+    };
+    match filter {
+        Filter::And(children) => all(children).map(Matcher::All),
+        Filter::Or(children) => all(children).map(Matcher::Any),
+        Filter::Not(child) => matcher_of(child).map(|m| Matcher::Not(Box::new(m))),
+        Filter::Term(term) => term_of(term),
+    }
+}
+
+fn term_of(term: &Term) -> Result<Matcher, String> {
+    let name = term
+        .field
+        .and_then(|i| alert_fields().at(i))
+        .map(|f| f.name.as_str())
+        .ok_or_else(|| format!("bare words cannot be applied; test {SUPPRESSIBLE}"))?;
+    let field = match name {
+        "rule" => MatchField::Rule,
+        "severity" => MatchField::Severity,
+        "source.ip" => MatchField::SourceIp,
+        "decoy" => MatchField::Decoy,
+        "session" => MatchField::Session,
+        "actor" => MatchField::Actor,
+        other => {
+            return Err(format!(
+                "`{other}` is not known when a rule fires; test {SUPPRESSIBLE}"
+            ));
+        }
+    };
+    let test = match &term.predicate {
+        Predicate::Exists => MatchTest::Exists,
+        Predicate::Equals(v) => MatchTest::Equals(v.clone()),
+        Predicate::Ip(ip) => MatchTest::Equals(ip.to_string()),
+        Predicate::Cidr(ip, len) => MatchTest::Cidr(format!("{ip}/{len}")),
+        Predicate::Glob(g) if g.anchored => MatchTest::Glob(g.pattern.clone()),
+        Predicate::Glob(g) => MatchTest::Glob(format!("*{}*", g.pattern)),
+        Predicate::Contains(v) => MatchTest::Glob(format!("*{v}*")),
+        Predicate::Number(..) | Predicate::Date(..) | Predicate::Bool(_) => {
+            return Err(format!("`{name}` cannot be compared this way"));
+        }
+    };
+    Ok(Matcher::Term { field, test })
 }
 
 /// A stored suppression (for ports).
 pub type StoredSuppression = Stored<Suppression>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn matcher(filter: &str) -> Result<Matcher, ApiError> {
+        suppression_matcher(filter, FilterLimits::default())
+    }
+
+    fn term(field: MatchField, test: MatchTest) -> Matcher {
+        Matcher::Term { field, test }
+    }
+
+    #[test]
+    fn a_filter_becomes_the_engines_matcher() {
+        let got =
+            matcher("rule:auth.* AND (severity:low OR source.ip:203.0.113.0/24) AND NOT actor:*")
+                .expect("compiles");
+        assert_eq!(
+            got,
+            Matcher::All(vec![
+                term(MatchField::Rule, MatchTest::Glob("auth.*".into())),
+                Matcher::Any(vec![
+                    term(MatchField::Severity, MatchTest::Equals("low".into())),
+                    term(
+                        MatchField::SourceIp,
+                        MatchTest::Cidr("203.0.113.0/24".into())
+                    ),
+                ]),
+                Matcher::Not(Box::new(term(MatchField::Actor, MatchTest::Exists))),
+            ])
+        );
+        assert_eq!(
+            matcher("source.ip:203.0.113.9").expect("an address"),
+            term(
+                MatchField::SourceIp,
+                MatchTest::Equals("203.0.113.9".into())
+            )
+        );
+    }
+
+    #[test]
+    fn a_filter_the_engine_cannot_apply_is_refused() {
+        for filter in [
+            "status:open",
+            "title:scan",
+            "scan",
+            "raised_at>2026-01-01",
+            "rule:a AND assignee:someone",
+            "",
+        ] {
+            assert!(matcher(filter).is_err(), "{filter}");
+        }
+    }
+}

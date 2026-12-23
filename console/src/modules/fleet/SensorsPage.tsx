@@ -1,8 +1,9 @@
-import { useContext, useState } from 'react';
+import { useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
-import type { NodeState, Sensor, SensorView } from '@/api/schemas';
+import { isApiError, type ApiError } from '@/api';
+import type { NodeState, Sensor, SensorView, SensorWritten } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { ClockContext } from '@/app/time';
+import { useClock } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
@@ -35,6 +36,8 @@ import {
   useSensor,
   useSensors,
 } from './data';
+import { CoveringSwitches, useCovering } from './CoveringSwitches';
+import { needsAttention, PublicationResult } from './PublicationResult';
 import { FleetListView, useFleetListState } from './FleetList';
 import { CredentialList, IssueSensorCredential } from './NodeCredentials';
 import {
@@ -172,7 +175,7 @@ export function SensorDialog({
   onClose: () => void;
   onSaved?: (s: SensorView) => void;
 }) {
-  const now = useContext(ClockContext);
+  const clock = useClock();
   const create = useCreateSensor();
   const replace = useReplaceSensor();
   const toast = useToast();
@@ -184,13 +187,14 @@ export function SensorDialog({
   const [state, setState] = useState<NodeState>(spec?.state ?? 'provisioning');
   const [key, setKey] = useState(spec?.tunnel_public_key ?? '');
   const [addresses, setAddresses] = useState((spec?.addresses ?? []).join('\n'));
+  const [written, setWritten] = useState<SensorWritten | null>(null);
   const m = current ? replace : create;
   const ready = name.trim() && group.trim() && key.trim();
 
   const submit = async () => {
     if (!ready) return;
     const body: Sensor = {
-      id: spec?.id ?? newTypedId('sns', now()),
+      id: spec?.id ?? newTypedId('sns', clock()),
       name: name.trim(),
       group: group.trim(),
       region: region.trim() || null,
@@ -200,17 +204,46 @@ export function SensorDialog({
       addresses: parseList(addresses),
     };
     try {
-      const res =
-        current && etag
-          ? await replace.mutateAsync({ path: { id: current.id }, body, ifMatch: etag })
-          : await create.mutateAsync({ body });
-      toast.show({ title: `${body.name} saved`, tone: 'success' });
-      onClose();
-      onSaved?.(res.body);
+      if (current && etag) {
+        const res = await replace.mutateAsync({ path: { id: current.id }, body, ifMatch: etag });
+        // Kept on screen when the nodes do not have (all of) the change.
+        if (needsAttention(res.body)) return setWritten(res.body);
+        toast.show({
+          title: `${body.name} saved`,
+          ...(res.body.publication
+            ? { description: `Published as generation ${res.body.publication.generation}.` }
+            : {}),
+          tone: 'success',
+        });
+        onClose();
+        onSaved?.(res.body);
+      } else {
+        const res = await create.mutateAsync({ body });
+        toast.show({ title: `${body.name} saved`, tone: 'success' });
+        onClose();
+        onSaved?.(res.body);
+      }
     } catch {
       // Shown from the mutation's error.
     }
   };
+
+  if (written)
+    return (
+      <Dialog
+        key="written"
+        open
+        onClose={onClose}
+        title={`${name.trim()} saved`}
+        footer={
+          <Button variant="primary" onClick={onClose}>
+            Close
+          </Button>
+        }
+      >
+        <PublicationResult result={written} recorded="Sensor saved" />
+      </Dialog>
+    );
 
   return (
     <Dialog
@@ -298,6 +331,17 @@ export function SensorPage() {
   const [open, setOpen] = useState<'edit' | 'delete' | null>(null);
   const sensor = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? sensor?.meta.etag ?? '';
+  const engageAccess = useOperationAccess('engageKillSwitch');
+  const covering = useCovering(
+    'sensor',
+    id,
+    {
+      decoys: new Map(),
+      sensors: new Map(sensor ? [[sensor.id, sensor.spec]] : []),
+      allSensors: false,
+    },
+    !sensor,
+  );
   const decoys = useDecoyLookup(sensor ? `sensor_group:${quoteValue(sensor.spec.group)}` : '');
   const link = (to: string) => withGlobalParams(to, location.search);
   const crumbs = [
@@ -337,6 +381,14 @@ export function SensorPage() {
         actions={
           <div className={styles.row}>
             <Button
+              variant="danger"
+              disabled={!engageAccess.allowed}
+              title={engageAccess.allowed ? undefined : engageAccess.reason}
+              onClick={() => navigate(link(paths.engageKillSwitch('sensor', sensor.id)))}
+            >
+              Kill switch
+            </Button>
+            <Button
               disabled={!replaceAccess.allowed}
               title={replaceAccess.allowed ? undefined : replaceAccess.reason}
               onClick={() => setOpen('edit')}
@@ -358,6 +410,20 @@ export function SensorPage() {
         }
       />
       <FleetNav />
+      {s.state === 'retired' && (
+        <div role="status" aria-label="Retired sensor" className={styles.notice}>
+          <p style={{ margin: 0 }}>
+            <strong>Retired.</strong> The kill list names it and it is served a state with no decoy.
+            Its credential is revoked once it has fetched that state and reports having applied it:
+            until then it can still be running.
+          </p>
+        </div>
+      )}
+      <CoveringSwitches
+        state={covering}
+        marked={s.killed === true}
+        effect="Its record withdraws the sensor’s authorisation; what the nodes apply is said for each switch."
+      />
       <div className={styles.grid2}>
         <Card title="Sensor">
           <KeyValues
@@ -452,11 +518,21 @@ export function SensorPage() {
       {open === 'delete' && (
         <ConfirmDialog
           title={`Delete ${s.name}`}
-          description="Decoys on its addresses lose their sensor: the desired state no longer validates (address_not_owned) until they move."
+          description="Decoys on its addresses lose their sensor: a publication leaves them out (address_not_owned) until they move. A sensor that still holds a credential is told to stop before the credential is revoked."
           confirmLabel="Delete"
           onConfirm={async () => {
-            await remove.mutateAsync({ path: { id: sensor.id }, ifMatch: etag });
-            toast.show({ title: `${s.name} deleted`, tone: 'success' });
+            try {
+              await remove.mutateAsync({ path: { id: sensor.id }, ifMatch: etag });
+              toast.show({ title: `${s.name} deleted`, tone: 'success' });
+            } catch (e) {
+              // The record is gone and the publication failed: the server says both.
+              if (!isDeletedNotPublished(e)) throw e;
+              toast.show({
+                title: `${s.name} deleted, not published`,
+                description: e.detail ?? e.title,
+                tone: 'danger',
+              });
+            }
             navigate(link(paths.sensors));
           }}
           onClose={() => setOpen(null)}
@@ -465,4 +541,12 @@ export function SensorPage() {
       )}
     </Page>
   );
+}
+
+/**
+ * `deleteSensor` answers `503` "the sensor is deleted, but nodes do not know it yet" after the
+ * record is gone. Another wording is read as an unknown outcome, which is the safe side.
+ */
+function isDeletedNotPublished(e: unknown): e is ApiError {
+  return isApiError(e) && e.status === 503 && !!e.detail?.startsWith('the sensor is deleted');
 }

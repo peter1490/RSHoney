@@ -26,7 +26,7 @@ defined here.
 | `names` | User-name normalisation and UTS #39 confusable skeletons |
 | `directory` | `DirectorySnapshot` (names only), `DirectoryMatcher` (atomic, versioned swaps) |
 | `honey` | `HoneyRegistry`: planted credentials, full and partial matches, watch list |
-| `detect` | Brute force, spraying, stuffing (burst / low-and-slow / distributed), default credentials, reuse, shared word lists |
+| `detect` | Brute force, spraying, stuffing (burst / low-and-slow / distributed) of passwords and of offered public keys, default credentials, reuse, shared word lists |
 | `validity` | D7 gate: `ValidityChecker` trait, approval, per-account caps, global rate limit, audit; `MockValidityChecker` |
 | `store` | `CredStore` trait, `InMemoryCredStore` (Space-Saving top-k, bounded buckets) |
 | `finding` | `Finding` envelope, `SeverityPolicy` |
@@ -89,7 +89,8 @@ trait ValidityChecker { fn check(&self, &NormalizedName, &SecretBytes) -> BoxFut
   live in `Zeroizing` buffers sized up front so they never reallocate.
 * **What is sealed**: clear passwords (UTF-8 or not), hashes sent as such, and
   challenge–response exchanges (scheme, challenge, response, crackable line). Public keys
-  are not secret: only their fingerprint and a keyed hash are kept.
+  are not secret: only their fingerprint and keyed hashes (key, and user name with key) are
+  kept.
 * **No clear secret** in `Debug`, `Display`, logs, errors, records, findings, audit records
   or exports' `Debug`. Enforced by types (`SecretBytes`, redacted `Observation`/`Revealed`
   `Debug`, no `Serialize`) and tested by searching every rendering for the secrets
@@ -128,6 +129,7 @@ trait ValidityChecker { fn check(&self, &NormalizedName, &SecretBytes) -> BoxFut
 | `detection.long.*` | bf 30, spray 15, stuffing 30, rest as short | `Thresholds` |
 | `detection.low_and_slow` | true | |
 | `detection.distributed` | enabled, `min_sources` 3, `max_events` 65536 | All-sources window |
+| `detection.public_keys` | enabled; `short` and `long` thresholds with the password defaults | Offered public keys through the volume detectors, see below |
 | `detection.reuse` | enabled, 2 decoys or 2 products, 30 days, 100000 pairs (FIFO), 16 values per pair | |
 | `detection.wordlist` | enabled, 128 hashes, 32 bands, ≥ 20 distinct secrets, similarity ≥ 0.5, 4096 sources (LRU), 4096 counted per source | |
 | `detection.per_subject_realert_secs` | 86400 | Directory, default-credential, partial-honey de-duplication |
@@ -146,6 +148,27 @@ trait ValidityChecker { fn check(&self, &NormalizedName, &SecretBytes) -> BoxFut
 
 `StoreLimits`: `bucket_secs` 3600, `max_buckets` 336, `max_aggregates` 20000,
 `max_values_per_bucket` 1024, `top_k_capacity` 32, `max_key_bytes` 128.
+
+### Public keys
+
+A key is the same secret at every offer, so `CapturedSecret::PublicKey` attempts go through
+the detectors like passwords: many keys against one name (`brute_force`), one key against
+many names (`password_spraying`), many (name, key) pairs (`credential_stuffing`), reuse of a
+pair across decoys (`credential_reuse`) and sources that try the same set of keys
+(`shared_wordlist`). The default-credential list and directory passwords do not apply.
+
+* The volume windows of keys are **separate** from those of passwords. A client that offers
+  its keys before each password therefore does not lower the ratios of password patterns,
+  and the two alert independently. Window lengths, event caps, `low_and_slow` and
+  `distributed` are shared settings; thresholds are `detection.public_keys.short`/`long`.
+* A pattern finding of keys has `detail.secret_kind: "public_key"` (absent otherwise) and
+  `entities.public_key_fingerprints`: the sprayed key, or the keys of the evidence (at most
+  `max_evidence`).
+* An offer and the signed request that follows it are two attempts with one secret; with the
+  default `stuffing_max_attempts_per_pair` of 2 the pair still counts as tried once.
+* If `public_key` is listed in `detection.attempts.kinds`, offers are only counted by the
+  attempt-count detector, not by distinct key.
+* Records stored before key records carried a pair hash are not counted when replayed.
 
 ### Directory snapshot (`DirectorySnapshot`)
 
@@ -231,10 +254,11 @@ account):
 | `entities.decoys` / `products` / `services` / `sessions` | [string] | Context of the evidence |
 | `entities.accounts` | [string] | Directory account ids (directory matches) |
 | `entities.honey_credentials` | [string] | Honey credential ids |
+| `entities.public_key_fingerprints` | [string] | Fingerprints of offered public keys |
 | `counts` | map string → integer | Kind-specific: `attempts`, `distinct_users`, `distinct_secrets`, `distinct_pairs`, `users_for_secret`, `distinct_secrets_for_user`, `attempts_for_user`, `pairs_tried_at_most_limit`, `email_shaped_users`, `sources_for_user`, `sources_for_secret`, `distinct_sources`, `distinct_decoys`, `distinct_products`, `a_distinct_secrets`, `b_distinct_secrets` |
 | `evidence` | [`{record_id, session_id, observed_at}`] | Records to open in the console; most recent last |
 | `detail.type` | enum | `none`, `pattern`, `directory`, `honey`, `default_credential`, `wordlist`, `validity` |
-| `detail` (`pattern`) | | `thresholds` applied; `real_accounts_targeted`, `privileged_targeted` within the window |
+| `detail` (`pattern`) | | `thresholds` applied; `real_accounts_targeted`, `privileged_targeted` within the window; `secret_kind` (`public_key` for patterns of keys, else absent) |
 | `detail` (`directory`) | | `class`, `strength`, `flags`, `snapshot_version` |
 | `detail` (`honey`) | | `matched` (`full`, `name_only`, `secret_only`), `planted_at`, `planted_on`, `campaign`, `secret_presented` |
 | `detail` (`default_credential`) | | `descriptor_id`, `descriptor_product`, `product_matched` |
@@ -250,15 +274,29 @@ per long window; directory, default-credential and partial-honey findings once p
 (source, subject) per `per_subject_realert_secs`; full honey matches and valid credentials
 every time.
 
+## What counts as one source
+
+The volume detectors, the distributed window's `min_sources`, the word lists and the
+per-source de-duplication count an IPv4 address (or an IPv4-mapped one) as itself and an
+IPv6 address by its /64, which one host is commonly given whole. Entities of pattern, reuse
+and single-record findings name the addresses actually used; `shared_wordlist` findings and
+`similarity_links()` name the /64 by its first address. State restored from a snapshot
+written before this grouping is merged by /64 (events already in a window keep the whole
+address until they leave it).
+
+`detector_stats()` reports `evicted_sources` and `evicted_wordlist_sources`: sources
+forgotten since the process started to stay within the caps below. They are for the caller
+to export; this crate logs nothing when a cap bites.
+
 ## Memory bounds
 
 | Structure | Bound | Eviction |
 |---|---|---|
-| Per-source windows | `max_events_short` + `max_events_long` per source, `max_total_events` overall, `max_scopes` sources | Oldest event; least recently seen source |
-| All-sources window | `distributed.max_events` | Oldest event |
+| Per-source windows | `max_events_short` + `max_events_long` per source for passwords, the same again for public keys, `max_total_events` overall, `max_scopes` sources | Oldest event; least recently seen source (lowest address on a tie); counted in `DetectorStats::evicted_sources` |
+| All-sources window | `distributed.max_events` for passwords, the same again for public keys | Oldest event |
 | Fired / de-dup maps | 512 per scope; `max_dedup_entries` | Expired first, then oldest (or emit without remembering) |
 | Reuse | `reuse.max_pairs` × `max_values_per_pair` | FIFO by first sight; idle pairs expire |
-| Word lists | `max_sources` × (`num_hashes` u64 + `max_counted_per_source` u64) | Least recently seen source |
+| Word lists | `max_sources` × (`num_hashes` u64 + `max_counted_per_source` u64) | Least recently seen source; counted in `DetectorStats::evicted_wordlist_sources` |
 | Store | `max_aggregates` × 2 × `top_k_capacity` | Oldest bucket; `(other)` overflow per type; late records older than every bucket dropped |
 | Validity budget | `max_tracked_accounts` × `max_checks_per_account` | Expired only; full ⇒ refuse (fail closed) |
 
@@ -267,9 +305,13 @@ every time.
 Verified by tests in this crate: AEAD round trip and binding, tamper and wrong-key failure,
 rotation, keyed-hash grouping, absence of clear secrets in every rendering and in captured
 logs, reveal gate and audit-failure behaviour, every detector (positive, negative, just under
-threshold), normalisation table, directory classes, honey matches, validity caps under any
+threshold), public keys through the volume detectors, reuse, word lists, a pepper rotation
+and checkpoints (`tests/public_keys.rs`, with a property test that a restored engine behaves
+like one that never stopped), normalisation table, directory classes, honey matches, validity caps under any
 interleaving (proptest) and under concurrency, store caps under a flood, arbitrary-byte
-property tests (invalid UTF-8, 70 KB values).
+property tests (invalid UTF-8, 70 KB values), grouping of sources by IPv6 /64, the eviction
+counters, key and password firings kept apart (`tests/caps.rs`), and that ties in eviction
+and in forgotten firings do not depend on map order (unit tests in `src/detect/mod.rs`).
 
 Assumed, not verified against a real system:
 
@@ -288,7 +330,9 @@ Assumed, not verified against a real system:
 
 * Challenge–response and hash attempts feed an attempt-count brute-force detector
   (`DetectionConfig.attempts`); they still do not feed the distinct-secret detectors (their
-  keyed hashes are per exchange). Public-key attempts feed neither.
+  keyed hashes are per exchange).
+* A partial `detection.long` (or `public_keys.long`) override takes the omitted values from
+  the short-window defaults, not from the long-window ones: give all of them.
 * Pepper rotation is dual-hash (`PepperRotation`: `next` before the switch, `previous` for a
   grace period after): records carry `alt_hashes`, honey matching and the detectors follow
   both, and detector state is re-keyed when records under the new pepper arrive. The

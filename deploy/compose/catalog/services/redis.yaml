@@ -1,0 +1,16 @@
+# UNVERIFIED — not captured from a reference system
+#
+# db-01: the captured Redis 8.12.2, engine and seed. The farm generates the run id of the
+# decoy. Every bound is the deployment's, not observed.
+persona: captured-redis-8.12.2
+seed: captured-redis-8.12.2
+keyspace:
+  max_actors: 64
+  max_keys: 10000
+  max_bytes: 8388608
+  max_saved_bytes: 8388608
+capture:
+  event_queue: 4096
+  max_queued_bytes: 33554432
+  max_file_bytes: 1048576
+basis: exact

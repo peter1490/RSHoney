@@ -328,11 +328,19 @@ entity! {
             case_id: Option<String>,
             /// Suppression rule that matched.
             suppressed_by: Option<String>,
+            /// Sessions of the alert, when known: more than `sessions` lists when the list
+            /// was cut. With `sessions_cut` it is a lower bound.
+            sessions_total: Option<i64>,
+            /// The list of sessions does not hold every session of the alert (`None`: written
+            /// before this was recorded).
+            sessions_cut: Option<bool>,
         },
         unique: [],
         references: [],
         checks: [],
         indexes: [["raised_at"], ["status"], ["rule"], ["source_ip"], ["assignee"], ["case_id"]],
+        later_indexes: [["created_at", "id"]],
+        later_columns: ["sessions_total", "sessions_cut"],
         soft_delete: false,
         history: true,
     }

@@ -392,6 +392,39 @@ pub enum TokenStep {
 pub trait TokenExchange: Send {
     /// Feed the next client token (possibly empty for the first leg).
     fn step(&mut self, client_token: &[u8]) -> TokenStep;
+
+    /// The protection negotiated for the messages that follow a successful exchange (GSS wrap
+    /// tokens, SASL security layers). `None` before success, when neither signing nor sealing
+    /// was negotiated, or when the implementation has no session key. The first `Some` hands the
+    /// context over: sequence numbers and cipher state start there, so ask once.
+    fn security_context(&mut self) -> Option<Box<dyn SecurityContext>> {
+        None
+    }
+}
+
+/// What a [`TokenExchange`] negotiated to protect later messages.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageProtection {
+    /// Integrity only: the content stays readable.
+    Sign,
+    /// Integrity and confidentiality.
+    Seal,
+}
+
+/// Per-message protection after a [`TokenExchange`], from the server's side. Messages are
+/// numbered, so wrap and unwrap each one exactly once and in order. Framing (such as the
+/// length prefix of a SASL buffer) belongs to the protocol engine.
+pub trait SecurityContext: Send {
+    /// What was negotiated, and therefore what [`wrap`](Self::wrap) does.
+    fn protection(&self) -> MessageProtection;
+
+    /// Protects one outgoing message. `None`: the context cannot be used any more.
+    fn wrap(&mut self, plain: &[u8]) -> Option<Vec<u8>>;
+
+    /// Checks one incoming token and returns its content. `None`: malformed, altered or out of
+    /// sequence. The caller still holds the raw bytes for the record.
+    fn unwrap(&mut self, token: &[u8]) -> Option<Vec<u8>>;
 }
 
 /// Starts token exchanges. Implemented by the NTLM crate, wired in by the farm.
@@ -404,6 +437,18 @@ pub trait TokenExchangeFactory: Send + Sync + 'static {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_exchange_offers_no_protection_by_default() {
+        struct Plain;
+        impl TokenExchange for Plain {
+            fn step(&mut self, _: &[u8]) -> TokenStep {
+                unreachable!("not stepped")
+            }
+        }
+        let mut exchange: Box<dyn TokenExchange> = Box::new(Plain);
+        assert!(exchange.security_context().is_none());
+    }
 
     #[test]
     fn test_env_is_deterministic_and_advances() {

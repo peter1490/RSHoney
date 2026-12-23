@@ -10,8 +10,9 @@
 //! `{ …; }`, `( … )`), function definitions `name() …`, here-documents `<<` and `<<-`,
 //! arithmetic expansion `$((…))`, the `${name<op>word}` operators (`:-`, `:=`, `:?`, `:+`,
 //! with or without the colon, `#`, `##`, `%`, `%%`, `${#name}`), `<&N`, `N>&-`, `<>`.
-//! Bash extensions have their own switches in [`Grammar`]. Everything that is not enabled,
-//! or not implemented (`select`, `[[ … ]]`, arrays, process substitution, `|&`), is
+//! Bash extensions have their own switches in [`Grammar`] (among them `[[ … ]]`, arrays and
+//! process substitution). Everything that is not enabled, or not implemented (`select`,
+//! `coproc`, `|&`), is
 //! reported as [`ParseError::Unsupported`] so the caller can treat it as a miss rather than
 //! guess. Nesting is bounded by [`ParseOptions::max_depth`].
 
@@ -31,10 +32,13 @@ pub enum Part {
     /// Arithmetic expansion `$((…))`: the expression, whose parameters and substitutions
     /// are expanded before it is evaluated.
     Arith { expr: Word, quoted: bool },
+    /// `<(command)` (`input`) or `>(command)` (bash): a path that reads or feeds it.
+    ProcSubst { src: Vec<u8>, input: bool },
     /// `${name<op>arg}`. `arg2` is the replacement of `${name/pat/rep}` or the length of
-    /// `${name:off:len}`.
+    /// `${name:off:len}`; `index` is the subscript of `${name[…]}` (bash).
     Expand {
         name: String,
+        index: Option<Box<Subscript>>,
         op: ParamOp,
         arg: Option<Word>,
         arg2: Option<Word>,
@@ -68,6 +72,86 @@ pub enum ParamOp {
     Case { upper: bool, all: bool },
     /// `${!name}` (bash).
     Indirect,
+    /// `${name[sub]}`: no operator.
+    Value,
+    /// `${!name[@]}` (bash).
+    Keys,
+}
+
+/// The subscript of `${name[…]}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Subscript {
+    /// `[@]`
+    All,
+    /// `[*]`
+    Star,
+    /// `[expression]` (indexed array) or `[key]` (associative).
+    At(Word),
+}
+
+/// `name=value`, `name+=value`, `name[sub]=value` or `name=(…)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Assign {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<Word>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub append: bool,
+    pub value: AssignValue,
+}
+
+/// The right-hand side of an assignment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssignValue {
+    Word(Word),
+    Array(Vec<ArrayItem>),
+}
+
+/// One element of `name=(…)`: `word` or `[sub]=word`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArrayItem {
+    pub index: Option<Word>,
+    pub value: Word,
+}
+
+impl Assign {
+    /// Source form, for events and job reports.
+    pub fn display(&self) -> String {
+        let index = self
+            .index
+            .as_ref()
+            .map(|w| format!("[{}]", w.display()))
+            .unwrap_or_default();
+        let op = if self.append { "+=" } else { "=" };
+        let value = match &self.value {
+            AssignValue::Word(w) => w.display(),
+            AssignValue::Array(items) => {
+                let items: Vec<String> = items
+                    .iter()
+                    .map(|i| match &i.index {
+                        Some(k) => format!("[{}]={}", k.display(), i.value.display()),
+                        None => i.value.display(),
+                    })
+                    .collect();
+                format!("({})", items.join(" "))
+            }
+        };
+        format!("{}{index}{op}{value}", self.name)
+    }
+}
+
+/// The expression of `[[ … ]]` (bash).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cond {
+    Not(Box<Cond>),
+    And(Box<Cond>, Box<Cond>),
+    Or(Box<Cond>, Box<Cond>),
+    /// `-f word` and the other one-operand tests.
+    Unary(String, Word),
+    /// `word op word`.
+    Binary(Word, String, Word),
+    /// A word on its own: true when not empty.
+    Word(Word),
 }
 
 /// Where the pattern of `${name/pat/rep}` must match.
@@ -102,6 +186,17 @@ impl Word {
     /// Source text, lossy.
     pub fn display(&self) -> String {
         String::from_utf8_lossy(&self.raw).into_owned()
+    }
+
+    /// An unquoted literal word.
+    pub fn literal_unquoted(bytes: &[u8]) -> Word {
+        Word {
+            parts: vec![Part::Lit {
+                bytes: bytes.to_vec(),
+                quoted: false,
+            }],
+            raw: bytes.to_vec(),
+        }
     }
 
     /// A quoted literal word.
@@ -190,7 +285,7 @@ fn fd_prefix(fd: u8, default: u8) -> String {
 /// A simple command, or a compound command with its redirections.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SimpleCmd {
-    pub assigns: Vec<(String, Word)>,
+    pub assigns: Vec<Assign>,
     pub words: Vec<Word>,
     pub redirs: Vec<Redir>,
     /// Set for compound commands and function definitions; `assigns` and `words` are then
@@ -230,12 +325,20 @@ pub enum Compound {
         step: Word,
         body: Script,
     },
+    /// `select var [in words]; do b; done` (bash).
+    Select {
+        var: String,
+        words: Option<Vec<Word>>,
+        body: Script,
+    },
     /// `case word in pat|pat) list;; … esac`
     Case { word: Word, arms: Vec<CaseArm> },
     /// `name() compound-command`
     Function { name: String, body: Box<SimpleCmd> },
     /// `(( expression ))` (bash).
     Arith(Word),
+    /// `[[ expression ]]` (bash).
+    Cond(Box<Cond>),
 }
 
 /// One arm of a `case`.
@@ -329,6 +432,17 @@ pub struct Grammar {
     /// Interpreter switch: `cmd &` runs as a background job with job-control reporting
     /// (`[1] 1234`, `jobs`, `wait`, `$!`) instead of in the foreground.
     pub background_jobs: bool,
+    /// `[[ … ]]` conditional commands (bash).
+    pub double_bracket: bool,
+    /// Indexed and associative arrays: `a=(…)`, `a[i]=v`, `${a[@]}`, `declare -a` (bash).
+    pub arrays: bool,
+    /// `<(command)` and `>(command)` (bash).
+    pub process_substitution: bool,
+    /// `select` menus (bash).
+    pub select: bool,
+    /// `&>file`, `&>>file` and `>&file` (bash, some ash builds). Without it `&>` is `&`
+    /// followed by `>`, as in dash.
+    pub amp_redirect: bool,
 }
 
 /// Parser options besides the size limits.
@@ -369,6 +483,8 @@ enum Tok {
     Newline,
     AndIf,
     OrIf,
+    /// `|&` (bash): the error output goes into the pipe too.
+    PipeBoth,
     Pipe,
     Redir(u8, RedirOp),
     HereDoc {
@@ -384,6 +500,10 @@ enum Tok {
     SemiAmp,
     DSemiAmp,
     ArithCmd(Vec<u8>),
+    /// `[[ … ]]`, already parsed.
+    Cond(Box<Cond>),
+    /// `name=(…)`.
+    ArrayAssign(Box<Assign>),
 }
 
 impl Tok {
@@ -396,6 +516,7 @@ impl Tok {
             Tok::AndIf => "&&".into(),
             Tok::OrIf => "||".into(),
             Tok::Pipe => "|".into(),
+            Tok::PipeBoth => "|&".into(),
             Tok::Redir(fd, op) => Redir {
                 fd: *fd,
                 op: *op,
@@ -410,6 +531,8 @@ impl Tok {
             Tok::SemiAmp => ";&".into(),
             Tok::DSemiAmp => ";;&".into(),
             Tok::ArithCmd(_) => "((".into(),
+            Tok::Cond(_) => "[[".into(),
+            Tok::ArrayAssign(a) => a.display(),
         }
     }
 }
@@ -420,7 +543,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// Reserved words that stay unsupported even with the POSIX grammar.
-const NEVER: &[&str] = &["select", "[[", "]]"];
+const NEVER: &[&str] = &["[[", "]]"];
 
 /// Limits for parsing.
 #[derive(Clone, Copy, Debug)]
@@ -511,6 +634,8 @@ enum Mode {
 
 struct PendingDoc {
     index: usize,
+    /// Where the line of its operator begins.
+    line: usize,
     delim: Vec<u8>,
     strip: bool,
     expand: bool,
@@ -524,10 +649,16 @@ struct Lexer<'a> {
     max_depth: usize,
     /// Blanks and operators are literal (sub-words).
     literal_meta: bool,
+    /// Lexing the right-hand side of `=~`: `|` and balanced parentheses belong to the word.
+    regex_word: bool,
     pending: Vec<PendingDoc>,
     bodies: Vec<Option<Word>>,
     eof: Option<&'static str>,
     heredoc_eof: Vec<String>,
+    /// Where the line begins that opened the first here-document left unfinished.
+    open_line: Option<usize>,
+    /// Where each line after the first begins.
+    line_starts: Vec<usize>,
 }
 
 fn sub_word(
@@ -561,6 +692,7 @@ fn command_position(out: &[Tok]) -> bool {
             | Tok::AndIf
             | Tok::OrIf
             | Tok::Pipe
+            | Tok::PipeBoth
             | Tok::LParen
             | Tok::DSemi
             | Tok::SemiAmp
@@ -594,10 +726,13 @@ impl<'a> Lexer<'a> {
             depth: 0,
             max_depth,
             literal_meta: false,
+            regex_word: false,
             pending: Vec::new(),
             bodies: Vec::new(),
             eof: None,
             heredoc_eof: Vec::new(),
+            open_line: None,
+            line_starts: Vec::new(),
         }
     }
 
@@ -615,8 +750,8 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn tokens(&mut self, max: usize) -> Result<Vec<Tok>, ParseError> {
-        let mut out = Vec::new();
+    /// Reads the tokens into `out`, which on an error holds those read before it.
+    fn tokens(&mut self, max: usize, out: &mut Vec<Tok>) -> Result<(), ParseError> {
         loop {
             if out.len() > max {
                 return Err(ParseError::TooComplex);
@@ -625,7 +760,7 @@ impl<'a> Lexer<'a> {
                 if !self.pending.is_empty() {
                     self.read_heredocs()?;
                 }
-                return Ok(out);
+                return Ok(());
             };
             match b {
                 b' ' | b'\t' | b'\r' => self.i += 1,
@@ -644,6 +779,7 @@ impl<'a> Lexer<'a> {
                     if !self.pending.is_empty() {
                         self.read_heredocs()?;
                     }
+                    self.line_starts.push(self.i);
                 }
                 b';' => {
                     if self.peek_at(1) == Some(b';') {
@@ -673,7 +809,7 @@ impl<'a> Lexer<'a> {
                         self.i += 2;
                         out.push(Tok::AndIf);
                     }
-                    Some(b'>') => {
+                    Some(b'>') if self.g.amp_redirect => {
                         self.i += 2;
                         let op = if self.peek() == Some(b'>') {
                             self.i += 1;
@@ -693,6 +829,10 @@ impl<'a> Lexer<'a> {
                         self.i += 2;
                         out.push(Tok::OrIf);
                     }
+                    Some(b'&') if self.g.amp_redirect => {
+                        self.i += 2;
+                        out.push(Tok::PipeBoth);
+                    }
                     Some(b'&') => return Err(ParseError::Unsupported("|&".into())),
                     _ => {
                         self.i += 1;
@@ -707,11 +847,31 @@ impl<'a> Lexer<'a> {
                         && self.s.get(self.i - 1) == Some(&b'=')
                         && self.prev_is_word_char()
                     {
-                        return Err(ParseError::Unsupported("array assignment".into()));
+                        if !self.g.arrays {
+                            return Err(ParseError::Unsupported("array assignment".into()));
+                        }
+                        let target = match out.last() {
+                            Some(Tok::Word(w)) => array_target(w),
+                            _ => None,
+                        };
+                        if let Some((name, index, append)) = target {
+                            if index.is_some() {
+                                return Err(ParseError::Unexpected("(".into()));
+                            }
+                            out.pop();
+                            let items = self.array_items(max)?;
+                            out.push(Tok::ArrayAssign(Box::new(Assign {
+                                name,
+                                index: None,
+                                append,
+                                value: AssignValue::Array(items),
+                            })));
+                            continue;
+                        }
                     }
                     if self.peek_at(1) == Some(b'(')
                         && self.g.arith_command
-                        && command_position(&out)
+                        && command_position(out)
                     {
                         match self.arith_end(self.i + 2) {
                             Ok(Some(end)) => {
@@ -734,6 +894,9 @@ impl<'a> Lexer<'a> {
                     self.i += 1;
                     out.push(Tok::RParen);
                 }
+                b'<' | b'>' if self.g.process_substitution && self.peek_at(1) == Some(b'(') => {
+                    out.push(Tok::Word(self.word()?));
+                }
                 b'<' | b'>' => out.push(self.redir(None)?),
                 b'0'..=b'9'
                     if matches!(self.peek_at(1), Some(b'<' | b'>'))
@@ -742,7 +905,154 @@ impl<'a> Lexer<'a> {
                     self.i += 1;
                     out.push(self.redir(Some(b - b'0'))?);
                 }
+                b'[' if self.g.double_bracket
+                    && self.peek_at(1) == Some(b'[')
+                    && matches!(self.peek_at(2), None | Some(b' ' | b'\t' | b'\r' | b'\n'))
+                    && command_position(out) =>
+                {
+                    self.i += 2;
+                    let cond = self.conditional(max)?;
+                    out.push(Tok::Cond(Box::new(cond)));
+                }
                 _ => out.push(Tok::Word(self.word()?)),
+            }
+        }
+    }
+
+    /// The items of `name=(…)`, from the `(`.
+    fn array_items(&mut self, max: usize) -> Result<Vec<ArrayItem>, ParseError> {
+        self.i += 1;
+        let mut items = Vec::new();
+        loop {
+            if items.len() > max {
+                return Err(ParseError::TooComplex);
+            }
+            match self.peek() {
+                None => {
+                    self.at_eof(")");
+                    return Err(ParseError::UnexpectedEof {
+                        expecting: ")".into(),
+                    });
+                }
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.i += 1,
+                Some(b'#') => {
+                    while self.peek().is_some_and(|c| c != b'\n') {
+                        self.i += 1;
+                    }
+                }
+                Some(b')') => {
+                    self.i += 1;
+                    return Ok(items);
+                }
+                Some(b'<' | b'>')
+                    if self.g.process_substitution && self.peek_at(1) == Some(b'(') =>
+                {
+                    let value = self.word()?;
+                    items.push(ArrayItem { index: None, value });
+                }
+                Some(c) if is_meta(c) => {
+                    return Err(ParseError::Unexpected((c as char).to_string()));
+                }
+                Some(_) => {
+                    let w = self.word()?;
+                    items.push(match split_index(&w) {
+                        Some((index, false, value)) => ArrayItem {
+                            index: Some(index),
+                            value,
+                        },
+                        _ => ArrayItem {
+                            index: None,
+                            value: w,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    /// The expression of `[[ … ]]`, after the `[[`.
+    fn conditional(&mut self, max: usize) -> Result<Cond, ParseError> {
+        let mut toks: Vec<CondTok> = Vec::new();
+        loop {
+            if toks.len() > max {
+                return Err(ParseError::TooComplex);
+            }
+            let regex = matches!(
+                toks.last(),
+                Some(CondTok::Word(w)) if w.plain() == Some(b"=~".as_slice())
+            );
+            match self.peek() {
+                None => {
+                    self.at_eof("]]");
+                    return Err(ParseError::UnexpectedEof {
+                        expecting: "]]".into(),
+                    });
+                }
+                Some(b' ' | b'\t' | b'\r' | b'\n') => self.i += 1,
+                Some(b']')
+                    if self.peek_at(1) == Some(b']')
+                        && self.peek_at(2).is_none_or(|c| is_meta(c) || c == b'\r') =>
+                {
+                    self.i += 2;
+                    break;
+                }
+                Some(_) if regex => {
+                    self.regex_word = true;
+                    let w = self.word();
+                    self.regex_word = false;
+                    toks.push(CondTok::Word(w?));
+                }
+                Some(b'&') if self.peek_at(1) == Some(b'&') => {
+                    self.i += 2;
+                    toks.push(CondTok::And);
+                }
+                Some(b'|') if self.peek_at(1) == Some(b'|') => {
+                    self.i += 2;
+                    toks.push(CondTok::Or);
+                }
+                Some(b'(') => {
+                    self.i += 1;
+                    toks.push(CondTok::Open);
+                }
+                Some(b')') => {
+                    self.i += 1;
+                    toks.push(CondTok::Close);
+                }
+                Some(c @ (b'<' | b'>')) if self.peek_at(1) != Some(b'(') => {
+                    self.i += 1;
+                    toks.push(CondTok::Word(Word::literal_unquoted(&[c])));
+                }
+                Some(c @ (b';' | b'&' | b'|')) => {
+                    return Err(ParseError::Unexpected((c as char).to_string()));
+                }
+                Some(_) => toks.push(CondTok::Word(self.word()?)),
+            }
+        }
+        let mut p = CondParser {
+            toks,
+            i: 0,
+            depth: 0,
+            max_depth: self.max_depth,
+        };
+        let (c, _) = p.or()?;
+        match p.toks.get(p.i) {
+            None => Ok(c),
+            Some(t) => Err(ParseError::Unexpected(t.display())),
+        }
+    }
+
+    /// The command text of `$(`, `<(` or `>(`, from just past the `(`, up to its `)`.
+    fn paren_body(&mut self) -> Result<Vec<u8>, ParseError> {
+        match substitution_end(self.s, self.i) {
+            Some(end) => {
+                let src = self.s.get(self.i..end).unwrap_or_default().to_vec();
+                self.i = end + 1;
+                Ok(src)
+            }
+            None => {
+                self.i = self.s.len();
+                self.at_eof("command substitution");
+                Err(ParseError::Unterminated("command substitution"))
             }
         }
     }
@@ -828,7 +1138,8 @@ impl<'a> Lexer<'a> {
                     }
                     Some(b'-') => Err(ParseError::Unsupported(">&-".into())),
                     // `>&file` is `&>file` in bash.
-                    _ => Ok(Tok::Redir(fd, RedirOp::Both)),
+                    _ if self.g.amp_redirect => Ok(Tok::Redir(fd, RedirOp::Both)),
+                    _ => Err(ParseError::Unsupported(">&".into())),
                 }
             }
             _ => Ok(Tok::Redir(fd, RedirOp::Out)),
@@ -850,6 +1161,7 @@ impl<'a> Lexer<'a> {
         self.bodies.push(None);
         self.pending.push(PendingDoc {
             index,
+            line: self.line_starts.last().copied().unwrap_or(0),
             delim: unquote(&delim.raw),
             strip,
             expand: !quoted,
@@ -892,6 +1204,7 @@ impl<'a> Lexer<'a> {
             }
             if !closed {
                 self.at_eof("here-document");
+                self.open_line.get_or_insert(d.line);
                 self.heredoc_eof.push(lossy(&d.delim));
             }
             let word = if d.expand {
@@ -938,8 +1251,32 @@ impl<'a> Lexer<'a> {
                 self.i = j;
             }
         }
+        if self.g.process_substitution
+            && matches!(self.peek(), Some(b'<' | b'>'))
+            && self.peek_at(1) == Some(b'(')
+        {
+            let input = self.peek() == Some(b'<');
+            self.i += 2;
+            let src = self.paren_body()?;
+            parts.push(Part::ProcSubst { src, input });
+        }
+        let mut open = 0usize;
         while let Some(b) = self.peek() {
-            if !self.literal_meta && (is_meta(b) || b == b'\r') {
+            if self.regex_word && (matches!(b, b'|' | b'(') || (open > 0 && b != b')')) {
+                if b == b'(' {
+                    open += 1;
+                }
+                if matches!(b, b'|' | b'(') || is_meta(b) {
+                    lit.push(b);
+                    self.i += 1;
+                    continue;
+                }
+            } else if self.regex_word && b == b')' && open > 0 {
+                open -= 1;
+                lit.push(b);
+                self.i += 1;
+                continue;
+            } else if !self.literal_meta && (is_meta(b) || b == b'\r') {
                 break;
             }
             match b {
@@ -994,7 +1331,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'`' => {
                     flush(&mut lit, &mut parts, false);
-                    let src = self.backquote()?;
+                    let src = self.backquote(false)?;
                     parts.push(Part::Subst { src, quoted: false });
                 }
                 _ => {
@@ -1054,7 +1391,7 @@ impl<'a> Lexer<'a> {
                 }
                 b'`' => {
                     flush(&mut lit, &mut parts);
-                    let src = self.backquote()?;
+                    let src = self.backquote(mode == Mode::Quoted)?;
                     parts.push(Part::Subst { src, quoted: true });
                 }
                 b'"' if mode == Mode::Arith => self.i += 1,
@@ -1123,7 +1460,7 @@ impl<'a> Lexer<'a> {
                             quoted: true,
                         });
                     }
-                    let src = self.backquote()?;
+                    let src = self.backquote(true)?;
                     parts.push(Part::Subst { src, quoted: true });
                     any = true;
                 }
@@ -1142,7 +1479,7 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    fn backquote(&mut self) -> Result<Vec<u8>, ParseError> {
+    fn backquote(&mut self, in_double_quotes: bool) -> Result<Vec<u8>, ParseError> {
         self.i += 1;
         let mut src = Vec::new();
         loop {
@@ -1158,7 +1495,7 @@ impl<'a> Lexer<'a> {
                 Some(b'\\') => {
                     self.i += 1;
                     if let Some(c) = self.peek() {
-                        if !matches!(c, b'$' | b'`' | b'\\') {
+                        if !(matches!(c, b'$' | b'`' | b'\\') || in_double_quotes && c == b'"') {
                             src.push(b'\\');
                         }
                         src.push(c);
@@ -1209,17 +1546,7 @@ impl<'a> Lexer<'a> {
                         j += 1;
                     }
                 }
-                b'"' => {
-                    j += 1;
-                    while let Some(&x) = self.s.get(j) {
-                        if x == b'\\' {
-                            j += 1;
-                        } else if x == b'"' {
-                            break;
-                        }
-                        j += 1;
-                    }
-                }
+                b'"' => j = dquote_end(self.s, j + 1, 0)?,
                 b'`' => {
                     j += 1;
                     while let Some(&x) = self.s.get(j) {
@@ -1236,22 +1563,7 @@ impl<'a> Lexer<'a> {
                     j += 1;
                 }
                 b'$' if self.s.get(j + 1) == Some(&b'(') => {
-                    j += 2;
-                    let mut d = 1usize;
-                    while let Some(&x) = self.s.get(j) {
-                        match x {
-                            b'\\' => j += 1,
-                            b'(' => d += 1,
-                            b')' => {
-                                d -= 1;
-                                if d == 0 {
-                                    break;
-                                }
-                            }
-                            _ => {}
-                        }
-                        j += 1;
-                    }
+                    j = substitution_end(self.s, j + 2)?;
                 }
                 b'}' => {
                     if depth == 0 {
@@ -1291,32 +1603,9 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 self.i += 1;
-                let start = self.i;
-                let mut depth = 1usize;
-                let mut in_sq = false;
-                let mut in_dq = false;
-                while let Some(c) = self.peek() {
-                    self.i += 1;
-                    match c {
-                        b'\\' if !in_sq => self.i += 1,
-                        b'\'' if !in_dq => in_sq = !in_sq,
-                        b'"' if !in_sq => in_dq = !in_dq,
-                        b'(' if !in_sq && !in_dq => depth += 1,
-                        b')' if !in_sq && !in_dq => {
-                            depth -= 1;
-                            if depth == 0 {
-                                let src =
-                                    self.s.get(start..self.i - 1).unwrap_or_default().to_vec();
-                                parts.push(Part::Subst { src, quoted });
-                                return Ok(());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                self.i = self.i.min(self.s.len());
-                self.at_eof("command substitution");
-                Err(ParseError::Unterminated("command substitution"))
+                let src = self.paren_body()?;
+                parts.push(Part::Subst { src, quoted });
+                Ok(())
             }
             Some(b'{') if self.g.posix => {
                 self.i += 1;
@@ -1491,26 +1780,69 @@ impl<'a> Lexer<'a> {
         }
         let (g, max_depth) = (self.g, self.max_depth);
         let word = |src: &[u8], mode: Mode| sub_word(src, mode, g, depth, max_depth);
-        let expand =
-            |name: String, op: ParamOp, arg: Option<Word>, arg2: Option<Word>| Part::Expand {
-                name,
-                op,
-                arg,
-                arg2,
-                quoted,
+        // `[subscript]` after a name: the subscript and what follows it.
+        let arrays = self.g.arrays;
+        let subscript = |after: &[u8]| -> Result<Option<(Subscript, usize)>, ParseError> {
+            if !arrays || after.first() != Some(&b'[') {
+                return Ok(None);
+            }
+            let Some(close) = subscript_end(after) else {
+                return Err(unsupported());
             };
+            let inner = after.get(1..close).unwrap_or_default();
+            let sub = match inner {
+                b"@" => Subscript::All,
+                b"*" => Subscript::Star,
+                b"" => return Err(unsupported()),
+                _ => Subscript::At(word(inner, Mode::Quoted)?),
+            };
+            Ok(Some((sub, close + 1)))
+        };
+        let expand = |name: String,
+                      index: Option<Subscript>,
+                      op: ParamOp,
+                      arg: Option<Word>,
+                      arg2: Option<Word>| Part::Expand {
+            name,
+            index: index.map(Box::new),
+            op,
+            arg,
+            arg2,
+            quoted,
+        };
         if let [b'#', n @ ..] = body
             && !n.is_empty()
-            && param_name_len(n) == n.len()
         {
-            parts.push(expand(lossy(n), ParamOp::Length, None, None));
-            return Ok(());
+            let len = param_name_len(n);
+            let tail = n.get(len..).unwrap_or_default();
+            let name = lossy(n.get(..len).unwrap_or_default());
+            if len > 0 && tail.is_empty() {
+                parts.push(expand(name, None, ParamOp::Length, None, None));
+                return Ok(());
+            }
+            if len > 0
+                && let Some((sub, used)) = subscript(tail)?
+                && used == tail.len()
+            {
+                parts.push(expand(name, Some(sub), ParamOp::Length, None, None));
+                return Ok(());
+            }
         }
         if let [b'!', n @ ..] = body
             && !n.is_empty()
         {
             if self.g.bash_parameter_ops && valid_name(n) {
-                parts.push(expand(lossy(n), ParamOp::Indirect, None, None));
+                parts.push(expand(lossy(n), None, ParamOp::Indirect, None, None));
+                return Ok(());
+            }
+            let len = param_name_len(n);
+            let tail = n.get(len..).unwrap_or_default();
+            if len > 0
+                && let Some((sub @ (Subscript::All | Subscript::Star), used)) = subscript(tail)?
+                && used == tail.len()
+            {
+                let name = lossy(n.get(..len).unwrap_or_default());
+                parts.push(expand(name, Some(sub), ParamOp::Keys, None, None));
                 return Ok(());
             }
             return Err(unsupported());
@@ -1520,9 +1852,19 @@ impl<'a> Lexer<'a> {
             return Err(unsupported());
         }
         let name = lossy(body.get(..name_len).unwrap_or_default());
-        let rest = body.get(name_len..).unwrap_or_default();
+        let mut rest = body.get(name_len..).unwrap_or_default();
+        let mut index = None;
+        if valid_name(name.as_bytes())
+            && let Some((sub, used)) = subscript(rest)?
+        {
+            index = Some(sub);
+            rest = rest.get(used..).unwrap_or_default();
+        }
         if rest.is_empty() {
-            parts.push(Part::Param { name, quoted });
+            parts.push(match index {
+                None => Part::Param { name, quoted },
+                Some(sub) => expand(name, Some(sub), ParamOp::Value, None, None),
+            });
             return Ok(());
         }
         let arg_mode = if quoted { Mode::Quoted } else { Mode::Unquoted };
@@ -1537,32 +1879,36 @@ impl<'a> Lexer<'a> {
         let part = match rest {
             [b':', c, tail @ ..] if simple(true, *c).is_some() => {
                 let op = simple(true, *c).ok_or_else(unsupported)?;
-                expand(name, op, Some(word(tail, arg_mode)?), None)
+                expand(name, index, op, Some(word(tail, arg_mode)?), None)
             }
             [c, tail @ ..] if simple(false, *c).is_some() => {
                 let op = simple(false, *c).ok_or_else(unsupported)?;
-                expand(name, op, Some(word(tail, arg_mode)?), None)
+                expand(name, index, op, Some(word(tail, arg_mode)?), None)
             }
             [b'#', b'#', tail @ ..] => expand(
                 name,
+                index,
                 ParamOp::TrimPrefix { longest: true },
                 Some(word(tail, Mode::Unquoted)?),
                 None,
             ),
             [b'#', tail @ ..] => expand(
                 name,
+                index,
                 ParamOp::TrimPrefix { longest: false },
                 Some(word(tail, Mode::Unquoted)?),
                 None,
             ),
             [b'%', b'%', tail @ ..] => expand(
                 name,
+                index,
                 ParamOp::TrimSuffix { longest: true },
                 Some(word(tail, Mode::Unquoted)?),
                 None,
             ),
             [b'%', tail @ ..] => expand(
                 name,
+                index,
                 ParamOp::TrimSuffix { longest: false },
                 Some(word(tail, Mode::Unquoted)?),
                 None,
@@ -1588,6 +1934,7 @@ impl<'a> Lexer<'a> {
                 };
                 expand(
                     name,
+                    index,
                     ParamOp::Replace { all, anchor },
                     Some(word(pat, Mode::Unquoted)?),
                     rep,
@@ -1605,10 +1952,17 @@ impl<'a> Lexer<'a> {
                     Some(l) => Some(word(l, Mode::Arith)?),
                     None => None,
                 };
-                expand(name, ParamOp::Substring, Some(word(off, Mode::Arith)?), len)
+                expand(
+                    name,
+                    index,
+                    ParamOp::Substring,
+                    Some(word(off, Mode::Arith)?),
+                    len,
+                )
             }
             [b'^', b'^', tail @ ..] | [b',', b',', tail @ ..] if bash => expand(
                 name,
+                index,
                 ParamOp::Case {
                     upper: rest.first() == Some(&b'^'),
                     all: true,
@@ -1620,6 +1974,7 @@ impl<'a> Lexer<'a> {
             ),
             [c @ (b'^' | b','), tail @ ..] if bash => expand(
                 name,
+                index,
                 ParamOp::Case {
                     upper: *c == b'^',
                     all: false,
@@ -1671,7 +2026,7 @@ fn split_unquoted(s: &[u8], sep: u8) -> Option<usize> {
 /// Keywords the parser recognises in command position or inside compounds.
 const KEYWORDS: &[&str] = &[
     "if", "then", "else", "elif", "fi", "for", "in", "while", "until", "do", "done", "case",
-    "esac", "{", "}", "function",
+    "esac", "{", "}", "function", "select",
 ];
 
 #[derive(Clone, Copy)]
@@ -1685,7 +2040,9 @@ enum Head {
     Subshell,
     FunctionKw,
     FunctionDef,
+    Select,
     Arith,
+    Cond,
     Simple,
 }
 
@@ -1771,22 +2128,47 @@ impl Parser {
         }
     }
 
-    fn script(&mut self) -> Result<Script, ParseError> {
-        let mut items = Vec::new();
-        loop {
-            while matches!(self.peek(), Some(Tok::Newline | Tok::Semi)) {
-                if self.peek() == Some(&Tok::Semi) && items.is_empty() {
-                    return Err(ParseError::Unexpected(";".into()));
+    /// The and-or lists of the whole input. With an error: those of the lines read whole
+    /// before the failing one, and how many tokens those lines took.
+    fn script(&mut self) -> (Script, usize, Option<ParseError>) {
+        let mut done = Vec::new();
+        let mut line = Vec::new();
+        let mut committed = 0;
+        let error = loop {
+            match self.peek() {
+                Some(Tok::Newline) => {
+                    self.i += 1;
+                    done.append(&mut line);
+                    committed = self.i;
+                    continue;
                 }
-                self.i += 1;
+                Some(Tok::Semi) if line.is_empty() => break ParseError::Unexpected(";".into()),
+                Some(Tok::Semi) => {
+                    self.i += 1;
+                    continue;
+                }
+                None => {
+                    done.append(&mut line);
+                    return (Script { items: done }, self.i, None);
+                }
+                Some(_) => {}
             }
-            if self.peek().is_none() {
-                return Ok(Script { items });
+            let ao = match self.and_or() {
+                Ok(ao) => ao,
+                Err(e) => break e,
+            };
+            let newline = self.peek() == Some(&Tok::Newline);
+            let bg = match self.separator(&[]) {
+                Ok(bg) => bg,
+                Err(e) => break e,
+            };
+            line.push((ao, bg));
+            if newline {
+                done.append(&mut line);
+                committed = self.i;
             }
-            let ao = self.and_or()?;
-            let bg = self.separator(&[])?;
-            items.push((ao, bg));
-        }
+        };
+        (Script { items: done }, committed, Some(error))
     }
 
     fn at_terminator(&self, terms: &[&str]) -> bool {
@@ -1871,7 +2253,18 @@ impl Parser {
             self.i += 1;
         }
         let mut cmds = vec![self.command()?];
-        while self.peek() == Some(&Tok::Pipe) {
+        while matches!(self.peek(), Some(Tok::Pipe | Tok::PipeBoth)) {
+            // `a |& b` is `a 2>&1 | b`, the redirection coming after `a`'s own.
+            if self.peek() == Some(&Tok::PipeBoth)
+                && let Some(c) = cmds.last_mut()
+            {
+                c.redirs.push(Redir {
+                    fd: 2,
+                    op: RedirOp::Dup(1),
+                    target: None,
+                    body: None,
+                });
+            }
             self.i += 1;
             self.skip_newlines();
             if self.peek().is_none() {
@@ -1889,11 +2282,13 @@ impl Parser {
         match self.peek() {
             Some(Tok::LParen) => Head::Subshell,
             Some(Tok::ArithCmd(_)) => Head::Arith,
+            Some(Tok::Cond(_)) => Head::Cond,
             Some(Tok::Word(w)) => match self.peek_kw() {
                 Some("if") => Head::If,
                 Some("while") => Head::While,
                 Some("until") => Head::Until,
                 Some("for") => Head::For,
+                Some("select") if self.g.select => Head::Select,
                 Some("case") => Head::Case,
                 Some("{") => Head::Group,
                 Some("function") if self.g.function_keyword => Head::FunctionKw,
@@ -1928,6 +2323,7 @@ impl Parser {
             Head::While => self.loop_clause(false)?,
             Head::Until => self.loop_clause(true)?,
             Head::For => self.for_clause()?,
+            Head::Select => self.select_clause()?,
             Head::Case => self.case_clause()?,
             Head::Group => {
                 self.i += 1;
@@ -1977,6 +2373,14 @@ impl Parser {
                     self.depth,
                     self.max_depth,
                 )?)
+            }
+            Head::Cond => {
+                let c = match self.peek() {
+                    Some(Tok::Cond(c)) => c.clone(),
+                    _ => return Err(self.unexpected_here("]]")),
+                };
+                self.i += 1;
+                Compound::Cond(c)
             }
             Head::Simple => return self.simple(),
         };
@@ -2130,6 +2534,14 @@ impl Parser {
         Ok(Compound::For { var, words, body })
     }
 
+    /// `select` is written like `for var in words`.
+    fn select_clause(&mut self) -> Result<Compound, ParseError> {
+        match self.for_clause()? {
+            Compound::For { var, words, body } => Ok(Compound::Select { var, words, body }),
+            _ => Err(ParseError::Unexpected("select".into())),
+        }
+    }
+
     fn case_clause(&mut self) -> Result<Compound, ParseError> {
         self.i += 1;
         let word = match self.peek() {
@@ -2249,43 +2661,42 @@ impl Parser {
             match self.peek().cloned() {
                 Some(Tok::Word(w)) => {
                     if cmd.words.is_empty() {
-                        if let Some(p) = w.plain() {
-                            if let Ok(s) = std::str::from_utf8(p)
-                                && RESERVED.contains(&s)
+                        if let Some(p) = w.plain()
+                            && let Ok(s) = std::str::from_utf8(p)
+                            && RESERVED.contains(&s)
+                        {
+                            if !self.g.posix
+                                || NEVER.contains(&s)
+                                || (s == "function" && !self.g.function_keyword)
+                                || (s == "select" && !self.g.select)
                             {
-                                if !self.g.posix
-                                    || NEVER.contains(&s)
-                                    || (s == "function" && !self.g.function_keyword)
-                                {
-                                    return Err(ParseError::Unsupported(s.to_owned()));
-                                }
-                                return Err(ParseError::Unexpected(s.to_owned()));
+                                return Err(ParseError::Unsupported(s.to_owned()));
                             }
-                            if let Some(eq) = p.iter().position(|c| *c == b'=')
-                                && eq > 0
-                                && p.first().is_some_and(|c| is_name_start(*c))
-                                && p.get(..eq).is_some_and(|n| n.iter().all(|c| is_name(*c)))
-                            {
-                                let name = lossy(p.get(..eq).unwrap_or_default());
-                                let value = Word {
-                                    parts: vec![Part::Lit {
-                                        bytes: p.get(eq + 1..).unwrap_or_default().to_vec(),
-                                        quoted: false,
-                                    }],
-                                    raw: p.get(eq + 1..).unwrap_or_default().to_vec(),
-                                };
-                                cmd.assigns.push((name, value));
-                                self.i += 1;
-                                continue;
-                            }
+                            return Err(ParseError::Unexpected(s.to_owned()));
                         }
-                        if let Some(a) = split_assignment(&w) {
+                        if let Some(a) = split_assignment(&w, self.g.arrays) {
                             cmd.assigns.push(a);
                             self.i += 1;
                             continue;
                         }
                     }
                     cmd.words.push(w);
+                    self.i += 1;
+                }
+                Some(Tok::ArrayAssign(a)) => {
+                    // Before the command, or among the arguments of a declaration.
+                    let declaration = cmd.words.first().is_some_and(|w| {
+                        matches!(
+                            w.plain(),
+                            Some(b"declare" | b"typeset" | b"local" | b"export" | b"readonly")
+                        )
+                    });
+                    if declaration {
+                        cmd.words.push(Word::literal_unquoted(a.name.as_bytes()));
+                    } else if !cmd.words.is_empty() {
+                        return Err(ParseError::Unexpected("(".into()));
+                    }
+                    cmd.assigns.push(*a);
                     self.i += 1;
                 }
                 Some(Tok::Redir(..) | Tok::HereDoc { .. }) => self.redirection(&mut cmd)?,
@@ -2306,25 +2717,21 @@ impl Parser {
     }
 }
 
-/// `NAME=value` where the value part contains quotes or expansions.
-fn split_assignment(w: &Word) -> Option<(String, Word)> {
-    let Some(Part::Lit {
-        bytes,
-        quoted: false,
-    }) = w.parts.first()
-    else {
-        return None;
-    };
-    let eq = bytes.iter().position(|c| *c == b'=')?;
-    let name = bytes.get(..eq)?;
-    if name.is_empty()
-        || !name.first().is_some_and(|c| is_name_start(*c))
-        || !name.iter().all(|c| is_name(*c))
-    {
-        return None;
+/// The leading unquoted literal of a word.
+fn head_literal(w: &Word) -> Option<&[u8]> {
+    match w.parts.first()? {
+        Part::Lit {
+            bytes,
+            quoted: false,
+        } => Some(bytes),
+        _ => None,
     }
+}
+
+/// The word without its first `n` literal bytes (`n` within the leading literal).
+fn without_prefix(w: &Word, bytes: &[u8], n: usize, raw_skip: usize) -> Word {
     let mut parts = Vec::new();
-    let rest = bytes.get(eq + 1..).unwrap_or_default();
+    let rest = bytes.get(n..).unwrap_or_default();
     if !rest.is_empty() {
         parts.push(Part::Lit {
             bytes: rest.to_vec(),
@@ -2332,8 +2739,420 @@ fn split_assignment(w: &Word) -> Option<(String, Word)> {
         });
     }
     parts.extend(w.parts.iter().skip(1).cloned());
-    let raw = w.raw.get(eq + 1..).unwrap_or_default().to_vec();
-    Some((lossy(name), Word { parts, raw }))
+    Word {
+        parts,
+        raw: w.raw.get(raw_skip..).unwrap_or_default().to_vec(),
+    }
+}
+
+/// Splits `[sub]=value` or `[sub]+=value` into subscript, append and value. The subscript
+/// may hold expansions.
+fn split_index(w: &Word) -> Option<(Word, bool, Word)> {
+    let first = head_literal(w)?;
+    if first.first() != Some(&b'[') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut sub: Vec<Part> = Vec::new();
+    for (k, part) in w.parts.iter().enumerate() {
+        let Part::Lit {
+            bytes,
+            quoted: false,
+        } = part
+        else {
+            sub.push(part.clone());
+            continue;
+        };
+        let from = usize::from(k == 0);
+        for (i, c) in bytes.iter().enumerate().skip(from) {
+            match c {
+                b'[' => depth += 1,
+                b']' if depth > 0 => depth -= 1,
+                b']' => {
+                    let after = bytes.get(i + 1..).unwrap_or_default();
+                    let (append, skip) = if after.starts_with(b"+=") {
+                        (true, 2)
+                    } else if after.starts_with(b"=") {
+                        (false, 1)
+                    } else {
+                        return None;
+                    };
+                    if i > from {
+                        sub.push(Part::Lit {
+                            bytes: bytes.get(from..i).unwrap_or_default().to_vec(),
+                            quoted: false,
+                        });
+                    }
+                    let mut value = Vec::new();
+                    let tail = bytes.get(i + 1 + skip..).unwrap_or_default();
+                    if !tail.is_empty() {
+                        value.push(Part::Lit {
+                            bytes: tail.to_vec(),
+                            quoted: false,
+                        });
+                    }
+                    value.extend(w.parts.iter().skip(k + 1).cloned());
+                    let close = subscript_end(&w.raw).unwrap_or(0);
+                    let sub_raw = w.raw.get(1..close).unwrap_or_default().to_vec();
+                    let value_raw = w.raw.get(close + 1 + skip..).unwrap_or_default().to_vec();
+                    return Some((
+                        Word {
+                            parts: sub,
+                            raw: sub_raw,
+                        },
+                        append,
+                        Word {
+                            parts: value,
+                            raw: value_raw,
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if from < bytes.len() {
+            sub.push(Part::Lit {
+                bytes: bytes.get(from..).unwrap_or_default().to_vec(),
+                quoted: false,
+            });
+        }
+    }
+    None
+}
+
+/// `NAME=value`, `NAME+=value` and, with arrays, `NAME[sub]=value`.
+fn split_assignment(w: &Word, arrays: bool) -> Option<Assign> {
+    let bytes = head_literal(w)?;
+    let len = bytes.iter().take_while(|c| is_name(**c)).count();
+    if len == 0 || !bytes.first().is_some_and(|c| is_name_start(*c)) {
+        return None;
+    }
+    let name = lossy(bytes.get(..len).unwrap_or_default());
+    let rest = bytes.get(len..).unwrap_or_default();
+    let (append, skip) = match rest {
+        [b'=', ..] => (false, 1),
+        [b'+', b'=', ..] if arrays => (true, 2),
+        [b'[', ..] if arrays => {
+            let tail = without_prefix(w, bytes, len, len);
+            let (index, append, value) = split_index(&tail)?;
+            return Some(Assign {
+                name,
+                index: Some(index),
+                append,
+                value: AssignValue::Word(value),
+            });
+        }
+        _ => return None,
+    };
+    Some(Assign {
+        name,
+        index: None,
+        append,
+        value: AssignValue::Word(without_prefix(w, bytes, len + skip, len + skip)),
+    })
+}
+
+/// A word ending in `name=` or `name+=` with nothing else: the target of `name=(…)`.
+fn array_target(w: &Word) -> Option<(String, Option<Word>, bool)> {
+    let a = split_assignment(w, true)?;
+    match &a.value {
+        AssignValue::Word(v) if v.parts.is_empty() => Some((a.name, a.index, a.append)),
+        _ => None,
+    }
+}
+
+/// Offset of the `]` closing the `[` at the start of `s`.
+fn subscript_end(s: &[u8]) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut sq = false;
+    let mut dq = false;
+    let mut i = 0usize;
+    while let Some(&c) = s.get(i) {
+        match c {
+            b'\\' if !sq => i += 1,
+            b'\'' if !dq => sq = !sq,
+            b'"' if !sq => dq = !dq,
+            b'[' if !sq && !dq => depth += 1,
+            b']' if !sq && !dq => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Substitutions within double quotes within substitutions that are told apart.
+const MAX_QUOTE_NESTING: usize = 8;
+
+/// Offset of the `"` that closes a string whose text starts at `from`. A `$(…)` in it has
+/// quotes of its own.
+fn dquote_end(s: &[u8], from: usize, depth: usize) -> Option<usize> {
+    let mut i = from;
+    loop {
+        match *s.get(i)? {
+            b'"' => return Some(i),
+            b'\\' => i += 1,
+            b'$' if s.get(i + 1) == Some(&b'(') && depth < MAX_QUOTE_NESTING => {
+                i = substitution_end_at(s, i + 2, depth + 1)?;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Offset of the `)` that closes a command substitution whose text starts at `from`: quotes,
+/// comments, nested parentheses and the pattern parentheses of `case` are skipped. One pass,
+/// so the cost is linear in the input.
+fn substitution_end(s: &[u8], from: usize) -> Option<usize> {
+    substitution_end_at(s, from, 0)
+}
+
+fn substitution_end_at(s: &[u8], from: usize, depth: usize) -> Option<usize> {
+    #[derive(PartialEq)]
+    enum Open {
+        Paren,
+        /// `case`, before its `in`.
+        Case,
+        /// Among the patterns of a `case` arm.
+        Pattern,
+        /// In the commands of a `case` arm.
+        Arm,
+    }
+    let mut stack: Vec<Open> = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    // Whether the next word would be in command position.
+    let mut command = true;
+    let mut i = from;
+    loop {
+        let c = s.get(i).copied();
+        let ends_word = c.is_none_or(|c| is_meta(c) || c == b'\r');
+        if ends_word && !word.is_empty() {
+            match word.as_slice() {
+                b"case" if command => stack.push(Open::Case),
+                b"in" if stack.last() == Some(&Open::Case) => {
+                    stack.pop();
+                    stack.push(Open::Pattern);
+                }
+                b"esac"
+                    if matches!(stack.last(), Some(Open::Pattern))
+                        || command && stack.last() == Some(&Open::Arm) =>
+                {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            command = matches!(
+                word.as_slice(),
+                b"then" | b"do" | b"else" | b"elif" | b"if" | b"while" | b"until" | b"{" | b"!"
+            );
+            word.clear();
+        }
+        match c? {
+            b'\\' => {
+                i += 1;
+                word.push(b'\\');
+            }
+            b'\'' => {
+                i += 1;
+                while *s.get(i)? != b'\'' {
+                    i += 1;
+                }
+                word.push(b'\'');
+            }
+            b'"' => {
+                i = dquote_end(s, i + 1, depth)?;
+                word.push(b'"');
+            }
+            b'#' if word.is_empty() => {
+                while s.get(i + 1).is_some_and(|c| *c != b'\n') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                if stack.last() != Some(&Open::Pattern) {
+                    stack.push(Open::Paren);
+                }
+                command = true;
+            }
+            b')' => match stack.last() {
+                None => return Some(i),
+                Some(Open::Pattern) => {
+                    stack.pop();
+                    stack.push(Open::Arm);
+                    command = true;
+                }
+                Some(Open::Paren) => {
+                    stack.pop();
+                    command = false;
+                }
+                Some(Open::Case | Open::Arm) => return None,
+            },
+            b';' => {
+                command = true;
+                if stack.last() == Some(&Open::Arm) && matches!(s.get(i + 1), Some(b';' | b'&')) {
+                    stack.pop();
+                    stack.push(Open::Pattern);
+                    i += 1;
+                    if s.get(i + 1) == Some(&b'&') {
+                        i += 1;
+                    }
+                }
+            }
+            b'&' | b'\n' => command = true,
+            // Between patterns `|` separates alternatives; elsewhere it starts a command.
+            b'|' => command = stack.last() != Some(&Open::Pattern),
+            b' ' | b'\t' | b'\r' | b'<' | b'>' => {}
+            other => word.push(other),
+        }
+        i += 1;
+    }
+}
+
+/// Tokens inside `[[ … ]]`.
+enum CondTok {
+    Word(Word),
+    And,
+    Or,
+    Open,
+    Close,
+}
+
+impl CondTok {
+    fn display(&self) -> String {
+        match self {
+            Self::Word(w) => w.display(),
+            Self::And => "&&".into(),
+            Self::Or => "||".into(),
+            Self::Open => "(".into(),
+            Self::Close => ")".into(),
+        }
+    }
+}
+
+struct CondParser {
+    toks: Vec<CondTok>,
+    i: usize,
+    depth: usize,
+    max_depth: usize,
+}
+
+/// A condition and the height of its tree.
+type Sized = (Cond, usize);
+
+impl CondParser {
+    fn or(&mut self) -> Result<Sized, ParseError> {
+        let mut c = self.and()?;
+        while matches!(self.toks.get(self.i), Some(CondTok::Or)) {
+            self.i += 1;
+            let r = self.and()?;
+            c = self.node(Cond::Or(Box::new(c.0), Box::new(r.0)), c.1.max(r.1))?;
+        }
+        Ok(c)
+    }
+
+    fn and(&mut self) -> Result<Sized, ParseError> {
+        let mut c = self.not()?;
+        while matches!(self.toks.get(self.i), Some(CondTok::And)) {
+            self.i += 1;
+            let r = self.not()?;
+            c = self.node(Cond::And(Box::new(c.0), Box::new(r.0)), c.1.max(r.1))?;
+        }
+        Ok(c)
+    }
+
+    /// A node over children of height `below`. The height of the whole tree is bounded,
+    /// however its levels come about, and with it every walk over the tree: copies and
+    /// drops are recursive.
+    fn node(&self, c: Cond, below: usize) -> Result<Sized, ParseError> {
+        if below >= self.max_depth.saturating_mul(4) {
+            return Err(ParseError::TooComplex);
+        }
+        Ok((c, below + 1))
+    }
+
+    fn not(&mut self) -> Result<Sized, ParseError> {
+        self.depth += 1;
+        if self.depth > self.max_depth {
+            return Err(ParseError::TooComplex);
+        }
+        let negate = matches!(
+            self.toks.get(self.i),
+            Some(CondTok::Word(w)) if w.plain() == Some(b"!".as_slice())
+        );
+        let c = if negate {
+            self.i += 1;
+            let (inner, height) = self.not()?;
+            self.node(Cond::Not(Box::new(inner)), height)?
+        } else {
+            self.primary()?
+        };
+        self.depth -= 1;
+        Ok(c)
+    }
+
+    fn word_at(&self, i: usize) -> Option<&Word> {
+        match self.toks.get(i) {
+            Some(CondTok::Word(w)) => Some(w),
+            _ => None,
+        }
+    }
+
+    fn primary(&mut self) -> Result<Sized, ParseError> {
+        const UNARY: &[&str] = &[
+            "-a", "-b", "-c", "-d", "-e", "-f", "-g", "-h", "-k", "-p", "-r", "-s", "-t", "-u",
+            "-w", "-x", "-G", "-L", "-N", "-O", "-S", "-o", "-v", "-R", "-z", "-n",
+        ];
+        const BINARY: &[&str] = &[
+            "=", "==", "!=", "<", ">", "=~", "-nt", "-ot", "-ef", "-eq", "-ne", "-lt", "-le",
+            "-gt", "-ge",
+        ];
+        match self.toks.get(self.i) {
+            Some(CondTok::Open) => {
+                self.i += 1;
+                let c = self.or()?;
+                match self.toks.get(self.i) {
+                    Some(CondTok::Close) => {
+                        self.i += 1;
+                        Ok(c)
+                    }
+                    _ => Err(ParseError::Unexpected("]]".into())),
+                }
+            }
+            Some(CondTok::Word(w)) => {
+                let w = w.clone();
+                let binary = self
+                    .word_at(self.i + 1)
+                    .and_then(Word::plain)
+                    .and_then(|op| BINARY.iter().find(|b| b.as_bytes() == op));
+                if let Some(op) = binary {
+                    let rhs = self
+                        .word_at(self.i + 2)
+                        .cloned()
+                        .ok_or_else(|| ParseError::Unexpected("]]".into()))?;
+                    self.i += 3;
+                    return Ok((Cond::Binary(w, (*op).to_owned(), rhs), 1));
+                }
+                if let Some(op) = w
+                    .plain()
+                    .and_then(|p| UNARY.iter().find(|u| u.as_bytes() == p))
+                    && let Some(arg) = self.word_at(self.i + 1).cloned()
+                {
+                    self.i += 2;
+                    return Ok((Cond::Unary((*op).to_owned(), arg), 1));
+                }
+                self.i += 1;
+                Ok((Cond::Word(w), 1))
+            }
+            Some(t) => Err(ParseError::Unexpected(t.display())),
+            None => Err(ParseError::Unexpected("]]".into())),
+        }
+    }
 }
 
 /// Parses a command line or script with the default grammar (simple commands only).
@@ -2350,22 +3169,39 @@ pub fn parse_with(
     parse_report(src, limits, opts).result
 }
 
-/// Parses and also reports whether the input is an unfinished prefix (for continuation
-/// lines) and which here-documents ran to the end of the input.
-pub fn parse_report(src: &[u8], limits: ParseLimits, opts: &ParseOptions) -> Parsed {
+/// A script read as far as it can be: what a shell that reads one complete command at a
+/// time gets to run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Program {
+    /// The commands of every line read whole.
+    pub script: Script,
+    /// Why reading stopped before the end.
+    pub error: Option<ParseError>,
+    /// See [`Parsed::incomplete`].
+    pub incomplete: Option<&'static str>,
+    /// See [`Parsed::heredoc_eof`].
+    pub heredoc_eof: Vec<String>,
+    /// Offset in the source of the first line that is not in `script`.
+    pub rest: usize,
+    /// Where the line begins that opened a here-document still unfinished (0: none, or the
+    /// first line).
+    pub heredoc_line: usize,
+}
+
+/// Parses a script line by line: an error keeps the commands of the lines before it.
+pub fn parse_program(src: &[u8], limits: ParseLimits, opts: &ParseOptions) -> Program {
     let mut lx = Lexer::new(src, opts.grammar, opts.max_depth);
-    let toks = lx.tokens(limits.max_tokens);
+    let mut toks = Vec::new();
+    let lexed = lx.tokens(limits.max_tokens, &mut toks);
     let heredoc_eof = std::mem::take(&mut lx.heredoc_eof);
-    let toks = match toks {
-        Ok(t) => t,
-        Err(e) => {
-            return Parsed {
-                result: Err(e),
-                incomplete: lx.eof,
-                heredoc_eof,
-            };
-        }
-    };
+    if lexed.is_err() {
+        // The line that could not be read is not parsed at all.
+        let end = toks
+            .iter()
+            .rposition(|t| *t == Tok::Newline)
+            .map_or(0, |n| n + 1);
+        toks.truncate(end);
+    }
     let mut p = Parser {
         toks,
         bodies: std::mem::take(&mut lx.bodies),
@@ -2377,18 +3213,54 @@ pub fn parse_report(src: &[u8], limits: ParseLimits, opts: &ParseOptions) -> Par
         g: opts.grammar,
         eof: None,
     };
-    let result = p.script();
-    // A here-document still open makes the line incomplete even if it parsed.
-    let incomplete = match &result {
-        Ok(_) => lx
-            .eof
-            .filter(|w| *w == "here-document" || *w == "backslash"),
-        Err(_) => lx.eof.or(p.eof),
+    let (script, committed, parse_error) = p.script();
+    let lines = p
+        .toks
+        .iter()
+        .take(committed)
+        .filter(|t| **t == Tok::Newline)
+        .count();
+    let rest = match (&parse_error, &lexed) {
+        (None, Ok(())) => src.len(),
+        _ => lines
+            .checked_sub(1)
+            .and_then(|n| lx.line_starts.get(n))
+            .copied()
+            .unwrap_or(0),
     };
-    Parsed {
-        result,
+    let (error, incomplete) = match (lexed, parse_error) {
+        // A compound command cut off by the unreadable line fails for that line's reason.
+        (Err(e), None | Some(ParseError::UnexpectedEof { .. })) => (Some(e), lx.eof),
+        (Err(_), Some(e)) => (Some(e), None),
+        (Ok(()), Some(e)) => (Some(e), lx.eof.or(p.eof)),
+        // A here-document still open makes the line incomplete even if it parsed.
+        (Ok(()), None) => (
+            None,
+            lx.eof
+                .filter(|w| *w == "here-document" || *w == "backslash"),
+        ),
+    };
+    Program {
+        script,
+        error,
         incomplete,
         heredoc_eof,
+        rest,
+        heredoc_line: lx.open_line.unwrap_or(0),
+    }
+}
+
+/// Parses and also reports whether the input is an unfinished prefix (for continuation
+/// lines) and which here-documents ran to the end of the input.
+pub fn parse_report(src: &[u8], limits: ParseLimits, opts: &ParseOptions) -> Parsed {
+    let p = parse_program(src, limits, opts);
+    Parsed {
+        result: match p.error {
+            None => Ok(p.script),
+            Some(e) => Err(e),
+        },
+        incomplete: p.incomplete,
+        heredoc_eof: p.heredoc_eof,
     }
 }
 
@@ -2466,7 +3338,7 @@ mod tests {
         let s = parse(b"A=1 B=\"x y\" cmd $(echo \"(\" `id`) ${X}y", L).unwrap();
         let c = &s.items[0].0.first.cmds[0];
         assert_eq!(c.assigns.len(), 2);
-        assert_eq!(c.assigns[0].0, "A");
+        assert_eq!(c.assigns[0].name, "A");
         assert!(
             matches!(&c.words[1].parts[0], Part::Subst { src, .. } if src == b"echo \"(\" `id`")
         );

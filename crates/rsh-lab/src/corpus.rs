@@ -180,6 +180,112 @@ pub struct Probe {
     pub fresh_server: bool,
 }
 
+/// Request headers no server decides a status, a body or the connection on: two requests that
+/// differ only by them are the same request.
+const UNDECIDING_HEADERS: [&str; 6] = [
+    "accept",
+    "accept-language",
+    "cookie",
+    "referer",
+    "user-agent",
+    "x-forwarded-for",
+];
+
+/// What a probe asks of a server: what it sends, without the differences no server reads.
+/// Header names and the order of headers, the casing of `Host`, `Connection` and `Expect`,
+/// the default port of `Host` and the headers of [`UNDECIDING_HEADERS`] are left out; `hosts`
+/// are the host names of the targets, written out or as `{{target.host}}`. A held-out probe
+/// whose essence a compiled probe has measures what the compiler remembers.
+pub fn essence(probe: &Probe, hosts: &[String]) -> Vec<Vec<u8>> {
+    use crate::placeholder::TemplatePart;
+    probe
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Send(t) => {
+                let mut bytes = Vec::new();
+                for part in &t.parts {
+                    match part {
+                        TemplatePart::Lit(b) => bytes.extend_from_slice(b),
+                        TemplatePart::Ph { expr, .. } => {
+                            // A name ties occurrences together and changes nothing sent.
+                            let expr = expr.split('#').next().unwrap_or(expr);
+                            bytes.extend_from_slice(format!("{{{{{expr}}}}}").as_bytes());
+                        }
+                    }
+                }
+                Some(essence_of(&bytes, hosts))
+            }
+            Step::SendBytes(b) => Some(essence_of(b, hosts)),
+            Step::StartTls { .. } => Some(b"starttls".to_vec()),
+            Step::Shutdown => Some(b"shutdown".to_vec()),
+            Step::Recv(_) | Step::SleepMs(_) | Step::Close(_) => None,
+        })
+        .collect()
+}
+
+/// [`essence`] of the bytes of one send: of an HTTP/1 request head and its body, else as they
+/// are.
+fn essence_of(bytes: &[u8], hosts: &[String]) -> Vec<u8> {
+    let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return bytes.to_vec();
+    };
+    let (Some(head), Some(body)) = (bytes.get(..end), bytes.get(end + 4..)) else {
+        return bytes.to_vec();
+    };
+    let mut lines = head
+        .split(|&b| b == b'\n')
+        .map(|l| l.strip_suffix(b"\r").unwrap_or(l));
+    let Some(first) = lines.next().filter(|l| {
+        l.rsplit(|&b| b == b' ')
+            .next()
+            .is_some_and(|v| v.starts_with(b"HTTP/"))
+    }) else {
+        return bytes.to_vec();
+    };
+    let mut headers: Vec<Vec<u8>> = lines
+        .filter_map(|line| {
+            let Some(colon) = line.iter().position(|&b| b == b':') else {
+                return Some(line.to_vec());
+            };
+            let name = line.get(..colon)?.to_ascii_lowercase();
+            if UNDECIDING_HEADERS.iter().any(|u| u.as_bytes() == name) {
+                return None;
+            }
+            let mut value = line.get(colon + 1..)?.trim_ascii().to_vec();
+            match name.as_slice() {
+                b"connection" | b"expect" => value.make_ascii_lowercase(),
+                b"host" => {
+                    value.make_ascii_lowercase();
+                    for port in [&b":80"[..], b":443"] {
+                        if let Some(v) = value.strip_suffix(port) {
+                            value = v.to_vec();
+                        }
+                    }
+                    if value == b"{{target.host}}"
+                        || hosts
+                            .iter()
+                            .any(|h| h.as_bytes().eq_ignore_ascii_case(&value))
+                    {
+                        value = b"{host}".to_vec();
+                    }
+                }
+                _ => {}
+            }
+            Some([name, value].join(&b':'))
+        })
+        .collect();
+    headers.sort();
+    let mut out = first.to_vec();
+    for h in headers {
+        out.push(b'\n');
+        out.extend(h);
+    }
+    out.extend_from_slice(b"\n\n");
+    out.extend_from_slice(body);
+    out
+}
+
 impl Probe {
     /// Route class for timing and class rules: the first `class:<x>` tag, else the probe id.
     pub fn route_class(&self) -> String {
@@ -216,6 +322,8 @@ pub struct ProbeSet {
     /// Corpus format of the set's files (1 or 2).
     pub format: u32,
     pub description: Option<String>,
+    /// The set is held out from the compiler: only the gate replays it (`held_out: true`).
+    pub held_out: bool,
     pub probes: Vec<Probe>,
     pub files: Vec<CorpusFile>,
     /// SHA-256 over the file names and bytes of the set, in load order.
@@ -300,6 +408,7 @@ struct ParsedFile {
     set: String,
     version: u32,
     format: u32,
+    held_out: bool,
     description: Option<String>,
     probes: Vec<Probe>,
 }
@@ -332,7 +441,7 @@ fn parse_file(path: &Path, text: &str, d: &mut Diags<'_>) -> Option<ParsedFile> 
     for (k, _) in map {
         let known = matches!(
             k.as_str(),
-            Some("set" | "version" | "format" | "description" | "defaults" | "probes")
+            Some("set" | "version" | "format" | "description" | "held_out" | "defaults" | "probes")
         );
         if !known {
             d.warn(None, None, format!("unknown top-level key {k:?} (ignored)"));
@@ -390,6 +499,15 @@ fn parse_file(path: &Path, text: &str, d: &mut Diags<'_>) -> Option<ParsedFile> 
         .as_ref()
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let held_out = match str_field(map, "held_out") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => {
+            // A set that meant to be held out must never reach the compiler by mistake.
+            d.err(None, None, "`held_out` must be true or false");
+            true
+        }
+    };
     let mut def_transport = TransportKind::Tcp;
     let mut def_service: Option<String> = None;
     if let Some(defs) = str_field(map, "defaults") {
@@ -446,6 +564,7 @@ fn parse_file(path: &Path, text: &str, d: &mut Diags<'_>) -> Option<ParsedFile> 
         version,
         format,
         description,
+        held_out,
         probes,
     })
 }
@@ -1207,6 +1326,7 @@ pub fn load_set_with_diagnostics(path: &Path) -> (Option<ProbeSet>, Vec<Diagnost
     let mut set_name: Option<String> = None;
     let mut version: Option<u32> = None;
     let mut format: Option<u32> = None;
+    let mut held_out: Option<bool> = None;
     let mut description = None;
     let mut probes: Vec<Probe> = Vec::new();
     let mut seen = HashSet::new();
@@ -1292,6 +1412,17 @@ pub fn load_set_with_diagnostics(path: &Path) -> (Option<ProbeSet>, Vec<Diagnost
             }
             Some(_) => {}
         }
+        match held_out {
+            None => held_out = Some(pf.held_out),
+            Some(h) if h != pf.held_out => {
+                d.err(
+                    None,
+                    None,
+                    "`held_out` differs from another file of the set",
+                );
+            }
+            Some(_) => {}
+        }
         if description.is_none() {
             description = pf.description;
         }
@@ -1310,6 +1441,7 @@ pub fn load_set_with_diagnostics(path: &Path) -> (Option<ProbeSet>, Vec<Diagnost
             version: version.unwrap_or(1),
             format: format.unwrap_or(1),
             description,
+            held_out: held_out.unwrap_or(false),
             probes,
             files: cfiles,
             sha256: sha256_hex(&hash_input),

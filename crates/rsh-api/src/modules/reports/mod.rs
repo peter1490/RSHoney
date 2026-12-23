@@ -5,20 +5,23 @@
 //! [`ReportRenderer`] port, answering `202` with the job reference; `getReport` reads the job's
 //! state from the renderer. Whatever a report carries passes the operational-security filter
 //! (docs/07 §5) unless the request sets `include_internals` and the caller holds
-//! `deception.manage`. Scheduled reports go to principals of the organisation only.
+//! `deception.manage`. Scheduled reports are run by [`schedule`] and go to principals of the
+//! organisation only.
 
+pub mod access;
 pub mod content;
 pub mod model;
 pub mod pdf;
 pub mod render;
+pub mod schedule;
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use rsh_base::BoxFuture;
-use rsh_core::ActorId;
+use rsh_core::{ActorId, Timestamp};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::json;
@@ -26,18 +29,22 @@ use serde_json::json;
 use crate::app::{ApiJson, ApiPath, Ctx, ListReq, Registrar, tagged};
 use crate::audit::AuditEvent;
 use crate::authz::{Access, Permission};
-use crate::contract::{ModuleInfo, ModuleStatus, Op};
-use crate::error::ApiError;
-use crate::etag::etag;
+use crate::contract::openapi::WebhookSpec as HookDoc;
+use crate::contract::{ModuleInfo, ModuleStatus, Op, schema_of};
+use crate::error::{ApiError, ErrorCode};
+use crate::etag::{IfMatch, etag};
 use crate::ids::{ReportId, ReportScheduleId};
 use crate::list::export::ListSource;
+use crate::list::filter::{Filter, Predicate, Term};
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
 use crate::modules::shared::repo_source;
 use crate::modules::sharing::check_text;
-use crate::modules::sharing::opsec::{OpsecInventory, authorise_internals};
+use crate::modules::sharing::opsec::{INTERNALS_PERMISSION, OpsecInventory, authorise_internals};
 use crate::store::{Repository, Versioned};
 use model::*;
 use render::{JobStatus, MemoryReportRenderer, RenderJob, RenderState, ReportRenderer, next_run};
+use schedule::{MemoryReportNotifier, ReportEventPayload, ReportNotifier, ReportRun};
+pub use schedule::{MemoryScheduleRunner, ScheduleRunner};
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
@@ -88,10 +95,26 @@ impl ScheduleView {
     }
 }
 
+/// Most reports kept.
+pub(crate) const MAX_REPORTS: usize = 100_000;
+
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
-    r.repository::<Report>("report", 100_000);
+    r.repository::<Report>("report", MAX_REPORTS);
     r.repository::<ReportSchedule>("report_schedule", 1_000);
+    r.repository::<ReportRun>("report_run", 10_000);
+    r.repository::<access::AuthorStanding>(access::AUTHORS, 10_000);
+    r.repository::<access::RestrictedObject>(access::RESTRICTED, 100_000);
+    r.port(|| Arc::new(MemoryScheduleRunner) as Arc<dyn ScheduleRunner>);
+    r.port(|| Arc::new(MemoryReportNotifier::default()) as Arc<dyn ReportNotifier>);
+    r.webhook(HookDoc {
+        name: "report.ready",
+        summary: "A scheduled report is ready",
+        description: "Sent to subscriptions of `report.ready`, and to the notification receiver \
+                      when the schedule has recipients.",
+        schema: schema_of::<ReportEventPayload>,
+        example: None,
+    });
     r.port(|| Arc::new(MemoryReportRenderer::default()) as Arc<dyn ReportRenderer>);
     r.add(
         Op::get("/api/v1/reports", "listReports", READ)
@@ -138,7 +161,8 @@ pub fn register(r: &mut Registrar) {
             .summary("Schedule a report")
             .describe(
                 "Recipients are principals of the organisation (`user:<subject>`, \
-                 `group:<name>`); outside addresses are refused.",
+                 `group:<name>`); outside addresses are refused. They are told through the \
+                 notification receiver when a report is ready.",
             )
             .body::<NewReportSchedule>()
             .body_example(json!({
@@ -146,8 +170,38 @@ pub fn register(r: &mut Registrar) {
                 "weekday": "monday", "hour_utc": 7, "recipients": ["group:soc"]
             }))
             .ok::<ScheduleView>(201, "The schedule.")
-            .etag(),
+            .etag()
+            .error(ErrorCode::NotConfigured),
         create_schedule,
+    );
+    r.add(
+        Op::put(
+            "/api/v1/report-schedules/{id}",
+            "replaceReportSchedule",
+            WRITE,
+        )
+        .summary("Change a report schedule")
+        .describe("Also how one is paused (`enabled: false`). The next run is computed again.")
+        .path_param::<ReportScheduleId>("id", "Schedule identifier.")
+        .if_match()
+        .body::<NewReportSchedule>()
+        .ok::<ScheduleView>(200, "The schedule.")
+        .etag()
+        .error(ErrorCode::NotConfigured),
+        replace_schedule,
+    );
+    r.add(
+        Op::delete(
+            "/api/v1/report-schedules/{id}",
+            "deleteReportSchedule",
+            WRITE,
+        )
+        .summary("Delete a report schedule")
+        .describe("Reports it produced stay.")
+        .path_param::<ReportScheduleId>("id", "Schedule identifier.")
+        .if_match()
+        .no_content("Deleted."),
+        delete_schedule,
     );
 }
 
@@ -183,13 +237,31 @@ fn view(v: Versioned<Report>, status: JobStatus) -> ReportView {
     }
 }
 
+/// Reports with internals are not listed to a caller who may not read them; the count and the
+/// pages leave them out too.
+fn without_internals() -> Option<Filter> {
+    report_fields().get("include_internals").map(|(field, _)| {
+        Filter::Term(Term {
+            field: Some(field),
+            predicate: Predicate::Bool(false),
+        })
+    })
+}
+
 async fn list_reports(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
+    access::note_standing(&ctx).await;
     let repo = reports(&ctx)?;
     let renderer = ctx.port::<dyn ReportRenderer>()?;
+    let hidden = if ctx.holds(INTERNALS_PERMISSION) {
+        None
+    } else {
+        Some(without_internals().ok_or_else(ApiError::internal)?)
+    };
     let source: Arc<dyn ListSource<ReportView>> = Arc::new(
         move |q: ListQuery| -> BoxFuture<'static, Result<PageOut<ReportView>, ApiError>> {
             let repo = repo.clone();
             let renderer = renderer.clone();
+            let q = q.and(hidden.clone());
             Box::pin(async move {
                 let page = repo.list(&q).await?;
                 let mut items = Vec::with_capacity(page.items.len());
@@ -264,8 +336,7 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
         check_text("title", t, 1, 300)?;
     }
     check_subject(body.kind, body.subject.as_deref())?;
-    let now = ctx.now();
-    let to = body.to.unwrap_or(now);
+    let to = body.to.unwrap_or_else(|| ctx.now());
     let from = match body.from {
         Some(f) => f,
         None => to
@@ -282,8 +353,53 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
             ));
         }
     }
+    access::note_standing(&ctx).await;
     authorise_internals(&ctx, body.include_internals).await?;
-    let snapshot = if body.include_internals {
+    let renderer = ctx.port::<dyn ReportRenderer>()?;
+    let order = Order {
+        id: ReportId::generate(ctx.env()),
+        action: None,
+        kind: body.kind,
+        title: body
+            .title
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(default_title(body.kind))
+            .to_owned(),
+        period: ReportPeriod { from, to },
+        subject: body.subject,
+        format: body.format,
+        include_internals: body.include_internals,
+        schedule_id: None,
+        requested_by: ctx.principal().id.clone(),
+        internals_dropped: None,
+    };
+    let v = produce(&ctx, order).await?;
+    let status = status_of(renderer.as_ref(), &v.value.job).await?;
+    let out = view(v, status);
+    Ok(tagged(StatusCode::ACCEPTED, &out.etag.clone(), &out))
+}
+
+/// A report to make, once whoever asks for it has been allowed to.
+struct Order {
+    id: ReportId,
+    /// Audit action, when it is not the operation's own.
+    action: Option<&'static str>,
+    kind: ReportKind,
+    title: String,
+    period: ReportPeriod,
+    subject: Option<String>,
+    format: ReportFormat,
+    include_internals: bool,
+    schedule_id: Option<ReportScheduleId>,
+    requested_by: String,
+    /// Why internals the schedule asks for are left out of this run.
+    internals_dropped: Option<&'static str>,
+}
+
+/// Filters, gathers, audits, queues and records a report.
+async fn produce(ctx: &Ctx, order: Order) -> Result<Versioned<Report>, ApiError> {
+    let snapshot = if order.include_internals {
         None
     } else {
         Some(
@@ -305,73 +421,74 @@ async fn create_report(ctx: Ctx, ApiJson(body): ApiJson<NewReport>) -> Result<Re
         }
         None => s.to_owned(),
     };
-    let title = clean(
-        body.title
-            .as_deref()
-            .map(str::trim)
-            .unwrap_or(default_title(body.kind)),
-    );
-    let subject = body.subject.as_deref().map(&mut clean);
-    let id = ReportId::generate(ctx.env());
-    let period = ReportPeriod { from, to };
+    let title = clean(&order.title);
+    let subject = order.subject.as_deref().map(&mut clean);
+    let now = ctx.now();
     let content = content::gather(
-        &ctx,
-        body.kind,
-        period,
-        body.subject.as_deref(),
-        body.include_internals,
+        ctx,
+        order.kind,
+        order.period,
+        order.subject.as_deref(),
+        order.include_internals,
     )
     .await;
     let job = RenderJob {
-        report_id: id,
-        kind: body.kind,
+        report_id: order.id,
+        kind: order.kind,
         title: title.clone(),
-        period,
+        period: order.period,
         subject: subject.clone(),
-        format: body.format,
+        format: order.format,
         opsec: snapshot,
-        requested_by: ctx.principal().id.clone(),
+        requested_by: order.requested_by.clone(),
         requested_at: now,
         content,
     };
     let renderer = ctx.port::<dyn ReportRenderer>()?;
     let mut report = Report {
-        id,
-        kind: body.kind,
+        id: order.id,
+        kind: order.kind,
         title,
-        period,
+        period: order.period,
         subject,
-        format: body.format,
-        include_internals: body.include_internals,
+        format: order.format,
+        include_internals: order.include_internals,
         redactions,
-        schedule_id: None,
+        schedule_id: order.schedule_id,
         job: String::new(),
-        requested_by: ctx.principal().id.clone(),
+        requested_by: order.requested_by,
         requested_at: now,
     };
-    let key = id.to_string();
-    ctx.audit(
-        AuditEvent::object("report", &key)
-            .after(&report)
-            .detail(json!({
-                "kind": report.kind.as_str(),
-                "include_internals": report.include_internals,
-                "redactions": redactions,
-            })),
-    )
-    .await?;
+    let key = order.id.to_string();
+    let mut event = AuditEvent::object("report", &key)
+        .after(&report)
+        .detail(json!({
+            "kind": report.kind.as_str(),
+            "include_internals": report.include_internals,
+            "redactions": redactions,
+            "schedule": order.schedule_id,
+            "readers": if report.include_internals {
+                access::RESTRICTED_READERS
+            } else {
+                access::OPEN_READERS
+            },
+            "internals_dropped": order.internals_dropped,
+        }));
+    if let Some(action) = order.action {
+        event = event.action(action);
+    }
+    ctx.audit(event).await?;
     report.job = renderer.enqueue(job).await.map_err(renderer_down)?;
-    let v = reports(&ctx)?.insert(&key, report).await?;
-    let status = status_of(renderer.as_ref(), &v.value.job).await?;
-    let out = view(v, status);
-    Ok(tagged(StatusCode::ACCEPTED, &out.etag.clone(), &out))
+    Ok(reports(ctx)?.insert(&key, report).await?)
 }
 
 async fn get_report(ctx: Ctx, ApiPath(id): ApiPath<ReportId>) -> Result<Response, ApiError> {
+    access::note_standing(&ctx).await;
     let v = reports(&ctx)?
         .get(&id.to_string())
         .await?
         .ok_or_else(|| ApiError::not_found("report"))?;
+    authorise_internals(&ctx, v.value.include_internals).await?;
     let renderer = ctx.port::<dyn ReportRenderer>()?;
     let status = status_of(renderer.as_ref(), &v.value.job).await?;
     let out = view(v, status);
@@ -402,10 +519,8 @@ fn check_recipient(r: &str) -> Result<(), ApiError> {
     }
 }
 
-async fn create_schedule(
-    ctx: Ctx,
-    ApiJson(body): ApiJson<NewReportSchedule>,
-) -> Result<Response, ApiError> {
+/// Checks a schedule as written and what the caller may put in it.
+async fn checked(ctx: &Ctx, body: &NewReportSchedule) -> Result<Timestamp, ApiError> {
     check_text("name", &body.name, 1, 200)?;
     check_subject(body.kind, body.subject.as_deref())?;
     if body.hour_utc > 23 {
@@ -442,16 +557,28 @@ async fn create_schedule(
     for r in &body.recipients {
         check_recipient(r)?;
     }
-    authorise_internals(&ctx, body.include_internals).await?;
-    let now = ctx.now();
-    let next_run_at = next_run(
-        now,
+    access::note_standing(ctx).await;
+    authorise_internals(ctx, body.include_internals).await?;
+    // Without a runner nothing would be produced, and without a receiver nobody told.
+    ctx.port::<dyn ScheduleRunner>()?;
+    if !body.recipients.is_empty() {
+        ctx.port::<dyn ReportNotifier>()?;
+    }
+    next_run(
+        ctx.now(),
         body.cadence,
         body.hour_utc,
         body.weekday,
         body.day_of_month,
     )
-    .ok_or_else(ApiError::internal)?;
+    .ok_or_else(ApiError::internal)
+}
+
+async fn create_schedule(
+    ctx: Ctx,
+    ApiJson(body): ApiJson<NewReportSchedule>,
+) -> Result<Response, ApiError> {
+    let next_run_at = checked(&ctx, &body).await?;
     let schedule = ReportSchedule {
         id: ReportScheduleId::generate(ctx.env()),
         name: body.name.trim().to_owned(),
@@ -467,13 +594,73 @@ async fn create_schedule(
         include_internals: body.include_internals,
         next_run_at,
         created_by: ctx.principal().id.clone(),
-        created_at: now,
+        created_at: ctx.now(),
     };
     let key = schedule.id.to_string();
     ctx.audit_write(AuditEvent::object("report_schedule", &key).after(&schedule))
         .await?;
     let v = ScheduleView::of(schedules(&ctx)?.insert(&key, schedule).await?);
     Ok(tagged(StatusCode::CREATED, &v.etag.clone(), &v))
+}
+
+async fn held_schedule(
+    ctx: &Ctx,
+    id: ReportScheduleId,
+    if_match: &IfMatch,
+) -> Result<Versioned<ReportSchedule>, ApiError> {
+    let cur = schedules(ctx)?
+        .get(&id.to_string())
+        .await?
+        .ok_or_else(|| ApiError::not_found("report schedule"))?;
+    if_match.check(&etag("report_schedule", &id.to_string(), cur.revision))?;
+    Ok(cur)
+}
+
+async fn replace_schedule(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<ReportScheduleId>,
+    ApiJson(body): ApiJson<NewReportSchedule>,
+) -> Result<Response, ApiError> {
+    let cur = held_schedule(&ctx, id, &if_match).await?;
+    let next_run_at = checked(&ctx, &body).await?;
+    let next = ReportSchedule {
+        name: body.name.trim().to_owned(),
+        kind: body.kind,
+        cadence: body.cadence,
+        weekday: body.weekday,
+        day_of_month: body.day_of_month,
+        hour_utc: body.hour_utc,
+        format: body.format,
+        subject: body.subject,
+        recipients: body.recipients,
+        enabled: body.enabled,
+        include_internals: body.include_internals,
+        next_run_at,
+        ..cur.value.clone()
+    };
+    let key = id.to_string();
+    ctx.audit_write(
+        AuditEvent::object("report_schedule", &key)
+            .before(&cur.value)
+            .after(&next),
+    )
+    .await?;
+    let v = ScheduleView::of(schedules(&ctx)?.update(&key, cur.revision, next).await?);
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+async fn delete_schedule(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(id): ApiPath<ReportScheduleId>,
+) -> Result<Response, ApiError> {
+    let cur = held_schedule(&ctx, id, &if_match).await?;
+    let key = id.to_string();
+    ctx.audit_write(AuditEvent::object("report_schedule", &key).before(&cur.value))
+        .await?;
+    schedules(&ctx)?.delete(&key, cur.revision).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[cfg(test)]

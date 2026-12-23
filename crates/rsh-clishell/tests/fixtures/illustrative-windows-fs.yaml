@@ -1,0 +1,32 @@
+# UNVERIFIED — not captured from a reference system
+#
+# A small invented Windows-style tree for the `cmd` tests. Drive C: is the directory /c.
+default_mtime: 1767225600
+entries:
+  - {path: /c}
+  - {path: /c/Windows}
+  - {path: /c/Windows/system32}
+  - {path: /c/Windows/system32/cmd.exe, size: 289792, mode: "0755"}
+  - {path: /c/Windows/system32/whoami.exe, size: 73728, mode: "0755"}
+  - {path: /c/Windows/system32/findstr.exe, size: 36352, mode: "0755"}
+  - {path: /c/Windows/Temp}
+  - {path: /c/Users}
+  - {path: /c/Users/Public}
+  - {path: /c/inetpub}
+  - {path: /c/inetpub/wwwroot}
+  - path: /c/inetpub/wwwroot/index.html
+    content: "<html><body>Illustrative</body></html>\r\n"
+  - path: /c/inetpub/wwwroot/web.config
+    content: "<configuration>\r\n  <add name=\"db\" connectionString=\"Server=SQL01;Password=illustrative\" />\r\n</configuration>\r\n"
+  - {path: /c/inetpub/wwwroot/images}
+  - {path: /c/inetpub/wwwroot/images/logo.png, size: 1234}
+  - {path: "/c/Program Files"}
+  - {path: "/c/Program Files/App One"}
+  - path: "/c/Program Files/App One/read me.txt"
+    content: "one\r\n"
+  - {path: /c/Data}
+  - path: /c/Data/notes.txt
+    content: "alpha 1\r\nbeta 2\r\nGamma 3\r\n"
+  - path: /c/Data/servers.csv
+    content: "# comment\r\nweb01,10.0.0.5,web\r\nsql01,10.0.0.9,db\r\n"
+  - {path: /c/Data/secret.ini, content: "k=v\r\n", attributes: hs}

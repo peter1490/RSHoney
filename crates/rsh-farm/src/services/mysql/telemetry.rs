@@ -40,10 +40,19 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::access;
+use crate::shared::redact::{SQL_TOKENS, Written, mark_left_in};
+use crate::shared::text::bounded_json;
+
+fn read_written(text: &[u8]) -> Written {
+    Written::in_statement(&Dialect::MYSQL, text, SQL_TOKENS)
+}
 
 /// `system` of the database events and service of the credential events (the engine's
 /// [`rsh_proto_mysql::SERVICE`]: persona accounts list it).
 pub const SYSTEM: &str = rsh_proto_mysql::SERVICE;
+/// Longest JSON of how a password arrived, in an event.
+const MAX_PATH_JSON: usize = 256;
 
 /// Stored uploads waiting for the engine event that reports them, by upload index.
 #[derive(Debug, Default)]
@@ -90,7 +99,7 @@ impl UploadSink for RecorderSink {
                 label(&meta.origin, "origin"),
                 meta.label.as_deref().unwrap_or("")
             );
-            let body = BodyCapture::open(&self.ctx, &name).await;
+            let body = BodyCapture::open(&self.ctx, &access::escaped(&name)).await;
             Ok(Box::new(RecorderWriter {
                 body,
                 index: meta.index,
@@ -141,7 +150,7 @@ fn command_name(engine: &str) -> String {
 
 fn basis_of(outcome: &StatementOutcome) -> (Basis, Option<String>) {
     match outcome {
-        StatementOutcome::Miss => (Basis::Degraded, None),
+        StatementOutcome::Miss | StatementOutcome::NotRun => (Basis::Degraded, None),
         StatementOutcome::Refused { error } => (Basis::Class, Some(cap(error, 256))),
         StatementOutcome::Answered { source, .. } => {
             let basis = if source.starts_with(SOURCE_CAPTURED) || source == SOURCE_LIMIT {
@@ -161,6 +170,8 @@ pub struct Translator {
     slots: Arc<UploadSlots>,
     auth: Map<String, Value>,
     sequence: u64,
+    /// The engine said that what follows is not served.
+    unanswered: bool,
 }
 
 impl Translator {
@@ -172,6 +183,7 @@ impl Translator {
             slots,
             auth: Map::new(),
             sequence: 0,
+            unanswered: false,
         }
     }
 
@@ -231,8 +243,15 @@ impl Translator {
         self.ctx.emitter.emit(e).await;
     }
 
+    fn mark_unanswered(&self, extra: &mut Map<String, Value>) {
+        if self.unanswered {
+            extra.insert("answered".into(), json!(false));
+        }
+    }
+
     async fn handle(&mut self, e: MyEvent) {
         match e.kind {
+            MyEventKind::Unanswered { .. } => self.unanswered = true,
             MyEventKind::SslRequest {
                 capabilities,
                 max_packet,
@@ -301,16 +320,18 @@ impl Translator {
                 if let Some(s) = store_bytes(
                     &self.ctx,
                     BodyRole::Other,
-                    "mysql-handshake-response",
+                    // It holds the client's answer to the challenge.
+                    &access::label("mysql-handshake-response", true),
                     "application/octet-stream",
                     &raw,
                 )
                 .await
                 {
-                    d.extra.insert(
-                        "handshake_packet".into(),
-                        serde_json::to_value(s.object_ref()).unwrap_or(Value::Null),
-                    );
+                    let mut object = serde_json::to_value(s.object_ref()).unwrap_or(Value::Null);
+                    if let Some(o) = object.as_object_mut() {
+                        o.insert("access".into(), "credential".into());
+                    }
+                    d.extra.insert("handshake_packet".into(), object);
                 }
                 self.emit_db(d).await;
             }
@@ -346,17 +367,30 @@ impl Translator {
                     extra.insert("verified".into(), json!(v));
                 }
                 if let Some(p) = path {
-                    extra.insert("password_path".into(), json!(json_text(&p)));
+                    extra.insert("password_path".into(), bounded_json(&p, MAX_PATH_JSON));
+                }
+                // A login that was not served was not judged either.
+                let decision = (!self.unanswered).then_some(&decision);
+                if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
                 }
                 let ev = self
                     .guard
-                    .event_with(&self.ctx, &credential, Some(&decision), extra);
+                    .event_with(&self.ctx, &credential, decision, extra);
                 self.ctx.emitter.emit(ev).await;
             }
             MyEventKind::Command { command, raw } => {
                 let mut d = db(&command_name(&command));
                 let text = self.guard.text(&lossy(&raw));
-                d.statement = Some(cap(&text, 1024));
+                let statement = cap(&text, 1024);
+                self.mark_unanswered(&mut d.extra);
+                mark_left_in(
+                    &mut d.extra,
+                    &statement,
+                    read_written,
+                    self.ctx.emitter.reported(),
+                );
+                d.statement = Some(statement);
                 self.emit_db(d).await;
             }
             MyEventKind::ChangeUser {
@@ -374,6 +408,7 @@ impl Translator {
                 }
                 d.extra
                     .insert("attributes".into(), self.attributes_json(&attributes));
+                self.mark_unanswered(&mut d.extra);
                 self.emit_db(d).await;
             }
             MyEventKind::Statement {
@@ -386,6 +421,7 @@ impl Translator {
             } => {
                 count_request(&self.ctx);
                 let (basis, route) = basis_of(&outcome);
+                let basis = (!matches!(outcome, StatementOutcome::NotRun)).then_some(basis);
                 let raw = self.scrub(lossy(&raw));
                 let normalized = self.scrub(normalized);
                 let mut extra = Map::new();
@@ -430,7 +466,12 @@ impl Translator {
                         extra.insert("outcome".into(), json!("answered"));
                         extra.insert("error".into(), json!(error));
                     }
+                    StatementOutcome::NotRun => {
+                        extra.insert("outcome".into(), json!("not_run"));
+                        extra.insert("answered".into(), json!(false));
+                    }
                 }
+                mark_left_in(&mut extra, &raw, read_written, self.ctx.emitter.reported());
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,

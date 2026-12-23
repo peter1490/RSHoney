@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
-import type { Persona, PersonaFinding, PersonaView } from '@/api/schemas';
+import type { Persona, PersonaFinding, PersonaView, PersonaWritten } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
 import {
@@ -20,7 +20,7 @@ import {
   useToast,
 } from '@/components';
 import type { ColumnDef, SortState } from '@/investigation';
-import { formatTimestamp } from '@/lib/format';
+import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
 import {
   useCheckPersona,
@@ -32,6 +32,7 @@ import {
   useReplacePersona,
 } from './data';
 import { FleetListView, useFleetListState } from './FleetList';
+import { needsAttention, PublicationResult } from './PublicationResult';
 import { FleetNav, LifecycleBadge, isStale, styles } from './ui';
 import { paths } from '@/app/paths';
 
@@ -167,24 +168,52 @@ function PersonaDialog({
   );
   const parsed = parsePersona(text);
   const m = current ? replace : create;
+  const [written, setWritten] = useState<PersonaWritten | null>(null);
   const submit = async () => {
     if (!parsed.persona) return;
     try {
-      const res =
-        current && etag
-          ? await replace.mutateAsync({
-              path: { id: current.id },
-              body: { ...parsed.persona, id: current.id },
-              ifMatch: etag,
-            })
-          : await create.mutateAsync({ body: parsed.persona });
-      toast.show({ title: `${res.body.spec.persona} saved`, tone: 'success' });
+      if (current && etag) {
+        const res = await replace.mutateAsync({
+          path: { id: current.id },
+          body: { ...parsed.persona, id: current.id },
+          ifMatch: etag,
+        });
+        onSaved?.(res.body);
+        if (needsAttention(res.body)) return setWritten(res.body);
+        const publication = res.body.publication;
+        toast.show({
+          title: `${res.body.spec.persona} saved`,
+          description: publication
+            ? `Published as generation ${formatInt(publication.generation)}. Fleet health shows what farm nodes report.`
+            : 'No deployed decoy uses it: nothing to publish.',
+          tone: 'success',
+        });
+      } else {
+        const res = await create.mutateAsync({ body: parsed.persona });
+        onSaved?.(res.body);
+        toast.show({ title: `${res.body.spec.persona} saved`, tone: 'success' });
+      }
       onClose();
-      onSaved?.(res.body);
     } catch {
       // Shown from the mutation's error.
     }
   };
+  if (written)
+    return (
+      <Dialog
+        open
+        onClose={onClose}
+        title="Persona saved"
+        size="md"
+        footer={
+          <Button variant="primary" onClick={onClose}>
+            Close
+          </Button>
+        }
+      >
+        <PublicationResult result={written} recorded="Persona saved" retry="It is tried again." />
+      </Dialog>
+    );
   return (
     <Dialog
       open

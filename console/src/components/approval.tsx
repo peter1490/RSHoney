@@ -37,6 +37,7 @@ export const APPROVAL_KIND_LABEL: Readonly<Record<ApprovalKind, string>> = {
   'admin.sso_change': 'Change single sign-on',
   'admin.retention_below_floor': 'Retention below its floor',
   'admin.audit_forwarding_off': 'Stop forwarding the audit log',
+  'admin.legal_hold_release': 'Lift a legal hold',
 };
 
 /** A kind's label, or the kind itself when the contract adds one the console does not know. */
@@ -61,11 +62,15 @@ export const APPROVAL_KIND_PERMISSION: Readonly<Record<ApprovalKind, Permission>
   'admin.sso_change': 'admin.manage',
   'admin.retention_below_floor': 'admin.manage',
   'admin.audit_forwarding_off': 'admin.manage',
+  'admin.legal_hold_release': 'admin.manage',
 };
 
-/** Whether the caller may file a request of this kind: `createApproval` and the kind's permission. */
+/**
+ * Whether the caller may file a request of this kind: `createApproval`, the kind's permission,
+ * and whether the server said it cannot carry out requests of this kind.
+ */
 export function useApprovalAccess(kind: ApprovalKind) {
-  const operation = useOperationAccess('createApproval');
+  const operation = useOperationAccess('createApproval', kind);
   const permission = usePermission(APPROVAL_KIND_PERMISSION[kind]);
   return operation.allowed ? permission : operation;
 }
@@ -218,7 +223,9 @@ export function ApprovalRequest({
       </p>
       {!access.allowed && (
         <p className={`${styles.small} ${styles.errorText}`}>
-          You cannot file this request: {access.reason}. Ask someone who holds it.
+          {access.notConfigured
+            ? `Not configured on this server: ${access.reason}`
+            : `You cannot file this request: ${access.reason}. Ask someone who holds it.`}
         </p>
       )}
       <Field label="Reason for the request (recorded in the audit log)">

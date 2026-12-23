@@ -12,7 +12,9 @@ use rsh_proto_ldap::ber::{self, DecodeCtx, DecodeLimits, Tolerance};
 use rsh_proto_ldap::dn::Dn;
 use rsh_proto_ldap::eval::{EntryView, Evaluator};
 use rsh_proto_ldap::filter::{Ava, Extensible, SubstringPart, Substrings};
-use rsh_proto_ldap::msg::{LdapMessage, decode_message, encode_minimal};
+use rsh_proto_ldap::msg::{
+    Control, LdapMessage, SearchRequest, Surplus, SurplusSite, decode_message, encode_minimal,
+};
 use rsh_proto_ldap::schema::{SchemaDescriptor, Syntax};
 use rsh_proto_ldap::{CldapAction, CldapResponder, DirectoryStore, Filter, MemDirectory, Octets};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -299,8 +301,13 @@ fn filter() -> impl Strategy<Value = Filter> {
                 })
             }
         ),
-        (rule(), proptest::option::of(attr()), value(), any::<bool>()).prop_map(
-            |(rule, attribute, value, dn_attributes)| {
+        (
+            rule(),
+            proptest::option::of(attr()),
+            value(),
+            proptest::option::of(any::<bool>())
+        )
+            .prop_map(|(rule, attribute, value, dn_attributes)| {
                 // RFC 4511: without a matching rule the type must be present.
                 let attribute = if rule.is_none() && attribute.is_none() {
                     Some(Octets::from("cn"))
@@ -313,8 +320,7 @@ fn filter() -> impl Strategy<Value = Filter> {
                     value,
                     dn_attributes,
                 })
-            }
-        ),
+            }),
     ];
     leaf.prop_recursive(5, 64, 6, |inner| {
         prop_oneof![
@@ -323,6 +329,37 @@ fn filter() -> impl Strategy<Value = Filter> {
             inner.prop_map(|f| Filter::Not(Box::new(f))),
         ]
     })
+}
+
+/// The nodes of `f` in pre-order: whether each one can carry surplus elements.
+fn nodes(f: &Filter, out: &mut Vec<bool>) {
+    match f {
+        Filter::And(items) | Filter::Or(items) => {
+            out.push(false);
+            for i in items {
+                nodes(i, out);
+            }
+        }
+        Filter::Not(inner) => {
+            out.push(true);
+            nodes(inner, out);
+        }
+        Filter::Present(_) | Filter::Unknown { .. } => out.push(false),
+        _ => out.push(true),
+    }
+}
+
+/// Elements no grammar of the protocol has a place for (private class), so the decoder
+/// cannot take them for an optional field.
+fn surplus_elements() -> impl Strategy<Value = Vec<Octets>> {
+    proptest::collection::vec(
+        (0u8..31, proptest::collection::vec(any::<u8>(), 0..12)).prop_map(|(n, v)| {
+            let mut e = vec![0xc0 | n, v.len() as u8];
+            e.extend_from_slice(&v);
+            Octets(e)
+        }),
+        1..4,
+    )
 }
 
 /// `default` cases, or the count in `PROPTEST_CASES` (which proptest itself only applies to
@@ -436,6 +473,49 @@ proptest! {
         }));
         let d = decode_message(&encode_minimal(&m), DecodeLimits::default(), Tolerance::default());
         prop_assert_eq!(d.map(|x| x.message).ok(), Some(m));
+    }
+
+    #[test]
+    fn surplus_elements_round_trip(
+        f in filter(),
+        picks in proptest::collection::vec((any::<prop::sample::Index>(), surplus_elements()), 1..6),
+    ) {
+        let mut can = Vec::new();
+        nodes(&f, &mut can);
+        let mut sites: Vec<SurplusSite> = can
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c)
+            .map(|(i, _)| SurplusSite::Filter(i as u32))
+            .collect();
+        sites.extend([SurplusSite::Operation, SurplusSite::Control(0)]);
+        let mut m = LdapMessage::new(1, rsh_proto_ldap::ProtocolOp::SearchRequest(SearchRequest {
+            base: Octets::default(),
+            scope: 2,
+            deref: 0,
+            size_limit: 0,
+            time_limit: 0,
+            types_only: false,
+            filter: f,
+            attributes: Vec::new(),
+        }));
+        m.controls = Some(vec![Control { oid: Octets::from("1.2.3"), criticality: None, value: None }]);
+        let mut chosen = std::collections::BTreeMap::new();
+        for (at, elements) in picks {
+            chosen.insert(at.index(sites.len()), elements);
+        }
+        // In the order the decoder reports them: filter nodes as they end (children before
+        // their parent), then the operation, then the controls.
+        for (at, elements) in chosen {
+            m.surplus.push(Surplus { site: sites[at], elements });
+        }
+        let wire = encode_minimal(&m);
+        let d = decode_message(&wire, DecodeLimits::default(), Tolerance::lenient());
+        prop_assert!(d.is_ok(), "{d:?}");
+        let mut got = d.map(|x| x.message).expect("checked");
+        prop_assert_eq!(encode_minimal(&got), wire);
+        got.surplus.sort_by_key(|s| sites.iter().position(|x| *x == s.site));
+        prop_assert_eq!(got, m);
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { QueryClient } from '@tanstack/react-query';
+import { ApiError } from '@/api/errors';
 import { render, type RenderResult } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { createMemoryRouter, RouterProvider, type RouteObject } from 'react-router';
@@ -7,6 +8,8 @@ import {
   createMockTransportFrom,
   createWorld,
   discoverModuleMocks,
+  type MockCapability,
+  type MockFault,
   type MockModule,
   type MockTransport,
   type World,
@@ -75,6 +78,12 @@ export interface RuntimeOptions {
   storage?: Storage;
   modules?: readonly MockModule[];
   world?: World;
+  /** Capabilities the mocked server does not have. */
+  unconfigured?: readonly MockCapability[];
+  /** What goes wrong inside the mocked server. */
+  faults?: readonly MockFault[];
+  /** The capability list cannot be read: the console learns each refusal from its first `501`. */
+  noCapabilityList?: boolean;
 }
 
 /** A mock runtime as the development build makes it, with a signed-in test user. */
@@ -85,6 +94,9 @@ export function testRuntime({
   storage = memoryStorage(),
   modules,
   world = testWorld(),
+  unconfigured,
+  faults,
+  noCapabilityList = false,
 }: RuntimeOptions = {}): TestRuntime {
   const session = createSessionSignal();
   const dev = createDevAdapter(storage);
@@ -104,7 +116,24 @@ export function testRuntime({
     latencyMs: 0,
     onUnauthenticated: session.report,
     report: (message) => violations.push(message),
+    ...(unconfigured ? { unconfigured } : {}),
+    ...(faults ? { faults } : {}),
   });
+  if (noCapabilityList) {
+    const real = transport.call.bind(transport) as (...a: unknown[]) => Promise<unknown>;
+    transport.call = ((...a: unknown[]) =>
+      a[0] === 'listCapabilities'
+        ? Promise.reject(
+            new ApiError({
+              status: 503,
+              code: 'unavailable',
+              title: 'Service unavailable',
+              operationId: 'listCapabilities',
+              module: 'capabilities',
+            }),
+          )
+        : real(...a)) as unknown as typeof transport.call;
+  }
   return {
     transport,
     auth,
@@ -118,8 +147,9 @@ export function testRuntime({
 export function testQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: {
-      queries: { retry: false, staleTime: Infinity, gcTime: Infinity },
-      mutations: { retry: false },
+      // As in the application (`createQueryClient`): nothing is held back while offline.
+      queries: { retry: false, staleTime: Infinity, gcTime: Infinity, networkMode: 'always' },
+      mutations: { retry: false, networkMode: 'always' },
     },
   });
 }
@@ -129,6 +159,8 @@ export interface RenderOptions extends RuntimeOptions {
   runtime?: TestRuntime;
   routes?: RouteObject[];
   queryClient?: QueryClient;
+  /** The console's clock (default: fixed at `TEST_NOW`), for tests where time passes. */
+  clock?: () => number;
 }
 
 export type AppRender = RenderResult & {
@@ -143,12 +175,13 @@ export function renderApp({
   runtime,
   routes,
   queryClient = testQueryClient(),
+  clock = () => TEST_NOW,
   ...runtimeOptions
 }: RenderOptions = {}): AppRender {
   const rt = runtime ?? testRuntime(runtimeOptions);
   const router = createMemoryRouter(routes ?? buildRoutes(), { initialEntries: [path] });
   const result = render(
-    <AppProviders runtime={rt} queryClient={queryClient} clock={() => TEST_NOW}>
+    <AppProviders runtime={rt} queryClient={queryClient} clock={clock}>
       <RouterProvider router={router} />
     </AppProviders>,
   );

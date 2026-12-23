@@ -38,10 +38,15 @@ use super::sqlcommon::{
 };
 use crate::events::Basis;
 use crate::services::SessionCtx;
+use crate::shared::access;
+use crate::shared::redact::{SQL_TOKENS, Written, mark_left_in};
+use crate::shared::text::bounded_json;
 
 /// `system` of the database events and service of the credential events (the engine's
 /// [`rsh_proto_postgres::SERVICE`]: persona accounts list it).
 pub const SYSTEM: &str = rsh_proto_postgres::SERVICE;
+/// Longest JSON of a SCRAM channel-binding flag (the binding name is client input).
+const MAX_FLAG_JSON: usize = 256;
 
 /// Stored uploads waiting for the engine event that reports them, by upload index.
 #[derive(Debug, Default)]
@@ -92,7 +97,7 @@ impl UploadSink for RecorderSink {
                 origin_label(&meta.origin),
                 meta.label.as_deref().unwrap_or("")
             );
-            let body = BodyCapture::open(&self.ctx, &name).await;
+            let body = BodyCapture::open(&self.ctx, &access::escaped(&name)).await;
             Ok(Box::new(RecorderWriter {
                 body,
                 index: meta.index,
@@ -131,6 +136,8 @@ pub struct Translator {
     method: Option<String>,
     sasl: Map<String, Value>,
     sequence: u64,
+    /// The engine said that what follows is not served.
+    unanswered: bool,
 }
 
 fn db(command: &str) -> DatabaseDetail {
@@ -156,7 +163,7 @@ fn params_json(guard: &SecretGuard, params: &[ParamValue]) -> Value {
 
 fn basis_of(outcome: &StatementOutcome) -> (Basis, Option<String>) {
     match outcome {
-        StatementOutcome::Miss => (Basis::Degraded, None),
+        StatementOutcome::Miss | StatementOutcome::NotRun => (Basis::Degraded, None),
         StatementOutcome::Answered { source, .. } => {
             let basis = if source.starts_with(SOURCE_CAPTURED) || source == SOURCE_LIMIT {
                 Basis::Class
@@ -180,6 +187,7 @@ impl Translator {
             method: None,
             sasl: Map::new(),
             sequence: 0,
+            unanswered: false,
         }
     }
 
@@ -322,8 +330,10 @@ impl Translator {
                 self.sasl
                     .insert("sasl_mechanism".into(), json!(cap(&chosen, 64)));
                 if let Some(c) = cbind {
-                    self.sasl
-                        .insert("channel_binding_flag".into(), json!(json_text(&c)));
+                    self.sasl.insert(
+                        "channel_binding_flag".into(),
+                        bounded_json(&c, MAX_FLAG_JSON),
+                    );
                 }
                 if let Some(b) = binding_data {
                     self.sasl
@@ -346,11 +356,17 @@ impl Translator {
                 if let Some(v) = verified {
                     extra.insert("verified".into(), json!(v));
                 }
+                // A login that was not served was not judged either.
+                let decision = (!self.unanswered).then_some(&decision);
+                if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                }
                 let ev = self
                     .guard
-                    .event_with(&self.ctx, &credential, Some(&decision), extra);
+                    .event_with(&self.ctx, &credential, decision, extra);
                 self.ctx.emitter.emit(ev).await;
             }
+            PgEventKind::Unanswered { .. } => self.unanswered = true,
             PgEventKind::Statement {
                 path,
                 raw,
@@ -360,6 +376,7 @@ impl Translator {
             } => {
                 count_request(&self.ctx);
                 let (basis, route) = basis_of(&outcome);
+                let basis = (!matches!(outcome, StatementOutcome::NotRun)).then_some(basis);
                 let raw = lossy(&raw);
                 let raw = self.scrub(raw);
                 let normalized = self.scrub(normalized);
@@ -398,7 +415,20 @@ impl Translator {
                         extra.insert("outcome".into(), json!("answered"));
                         extra.insert("error".into(), json!(error));
                     }
+                    StatementOutcome::NotRun => {
+                        extra.insert("outcome".into(), json!("not_run"));
+                        extra.insert("answered".into(), json!(false));
+                    }
                 }
+                mark_left_in(
+                    &mut extra,
+                    &raw,
+                    |text| {
+                        let dialect = &rsh_proto_mysql::sqltok::Dialect::POSTGRES;
+                        Written::in_statement(dialect, text, SQL_TOKENS)
+                    },
+                    self.ctx.emitter.reported(),
+                );
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,
@@ -420,6 +450,9 @@ impl Translator {
                     return;
                 }
                 let mut d = db("Bind");
+                if self.unanswered {
+                    d.extra.insert("answered".into(), json!(false));
+                }
                 d.extra.insert("portal".into(), json!(cap(&portal, 256)));
                 d.extra
                     .insert("prepared".into(), json!(cap(&statement, 256)));
@@ -447,15 +480,15 @@ impl Translator {
                 extra.insert("path".into(), json!("function_call"));
                 extra.insert("oid".into(), json!(oid));
                 extra.insert("args".into(), params_json(&self.guard, &args));
-                extra.insert(
-                    "outcome".into(),
-                    json!(if answered { "answered" } else { "miss" }),
-                );
-                let basis = if answered {
-                    Basis::Exact
+                let (outcome, basis) = if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                    ("not_run", None)
+                } else if answered {
+                    ("answered", Some(Basis::Exact))
                 } else {
-                    Basis::Degraded
+                    ("miss", Some(Basis::Degraded))
                 };
+                extra.insert("outcome".into(), json!(outcome));
                 let ev = command_event(
                     &self.ctx,
                     self.sequence,

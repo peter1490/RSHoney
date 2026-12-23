@@ -181,6 +181,11 @@ pub struct ColumnSpec {
     pub flags: u16,
     /// Type.
     pub sql_type: SqlType,
+    /// Base table of a `text`, `ntext` or `image` column, as name parts from the outermost
+    /// (database, schema, table). Sent as separate parts from TDS 7.2 and joined with `.`
+    /// before. Empty sends an empty name; other types take none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_name: Vec<Template>,
 }
 
 /// Column types the descriptor can declare (YAML keys are the lower-case names, with
@@ -325,21 +330,21 @@ pub enum SqlType {
     },
     /// `xml` without a schema collection.
     Xml,
-    /// `text`; the column carries no table name.
+    /// `text` (see [`ColumnSpec::table_name`]).
     Text {
         /// Declared maximum length.
         len: u32,
         /// Collation.
         collation: Collation,
     },
-    /// `ntext`; the column carries no table name.
+    /// `ntext`.
     NText {
         /// Declared maximum length.
         len: u32,
         /// Collation.
         collation: Collation,
     },
-    /// `image`; the column carries no table name.
+    /// `image`.
     Image {
         /// Declared maximum length.
         len: u32,
@@ -771,11 +776,18 @@ fn columns(spec: &ColMetadataSpec, vars: &Vars, env: &dyn Env) -> Result<Vec<Col
     spec.columns
         .iter()
         .map(|c| {
+            let type_info = c.sql_type.type_info().map_err(|e| e.to_string())?;
+            let table_name = type_info.has_table_name().then(|| {
+                c.table_name
+                    .iter()
+                    .map(|part| part.render(vars, env))
+                    .collect()
+            });
             Ok(ColumnDef {
                 user_type: c.user_type,
                 flags: c.flags,
-                type_info: c.sql_type.type_info().map_err(|e| e.to_string())?,
-                table_name: None,
+                type_info,
+                table_name,
                 name: c.name.render(vars, env),
             })
         })
@@ -914,9 +926,18 @@ pub fn check(specs: &[TokenSpec]) -> Result<(), String> {
         match s {
             TokenSpec::ColMetadata(c) => {
                 for col in &c.columns {
-                    col.sql_type
+                    let type_info = col
+                        .sql_type
                         .type_info()
                         .map_err(|e| format!("token {i}: {e}"))?;
+                    if !col.table_name.is_empty() && !type_info.has_table_name() {
+                        return Err(format!(
+                            "token {i}: table_name on a column that is not text, ntext or image"
+                        ));
+                    }
+                    if col.table_name.len() > usize::from(u8::MAX) {
+                        return Err(format!("token {i}: more than 255 table name parts"));
+                    }
                 }
                 ncols = Some(c.columns.len());
             }
@@ -996,6 +1017,57 @@ mod tests {
         assert!(render(&[TokenSpec::LoginAck], &ctx).is_err());
     }
 
+    /// MS-TDS `COLMETADATA`: `NumParts 1*PartName` from 7.2, one `US_VARCHAR` before.
+    #[test]
+    fn table_names_follow_the_protocol_version() {
+        let specs: Vec<TokenSpec> = crate::yaml::from_str(
+            r#"
+- col_metadata:
+    columns:
+      - { name: "n", flags: 9, sql_type: { image: { len: 16 } }, table_name: ["{database}", t] }
+"#,
+        )
+        .expect("parses");
+        check(&specs).expect("valid");
+        let vars = Vars {
+            database: "d".into(),
+            ..Vars::default()
+        };
+        let env = TestEnv::default();
+        for (version, user_type, table) in [
+            // Two parts: "d" and "t".
+            (
+                0x7400_0004u32,
+                &[0u8; 4][..],
+                &[2, 1, 0, b'd', 0, 1, 0, b't', 0][..],
+            ),
+            // One string: "d.t".
+            (
+                0x7100_0001,
+                &[0; 2][..],
+                &[3, 0, b'd', 0, b'.', 0, b't', 0][..],
+            ),
+        ] {
+            let ctx = RenderCtx {
+                vars: &vars,
+                env: &env,
+                tds_version: version,
+                login_ack: None,
+                feature_acks: &[],
+                fed_auth_info: None,
+                transaction: None,
+            };
+            let bytes = render(&specs, &ctx).expect("renders");
+            let mut expected = vec![0x81, 1, 0];
+            expected.extend_from_slice(user_type);
+            expected.extend_from_slice(&[9, 0, 0x22, 16, 0, 0, 0]);
+            expected.extend_from_slice(table);
+            expected.extend_from_slice(&[1, b'n', 0]);
+            assert_eq!(bytes, expected, "{version:#x}");
+            assert_eq!(decode_stream(&bytes, version, 8).error, None);
+        }
+    }
+
     #[test]
     fn check_catches_mistakes() {
         let bad: Vec<TokenSpec> = crate::yaml::from_str("- row: [1]").expect("parses");
@@ -1003,6 +1075,11 @@ mod tests {
         let bad: Vec<TokenSpec> =
             crate::yaml::from_str("- raw: { hex: \"00\", substitutions: [ { offset: 0, encoding: u32_le, value: \"1\" } ] }")
                 .expect("parses");
+        assert!(check(&bad).is_err());
+        let bad: Vec<TokenSpec> = crate::yaml::from_str(
+            "- col_metadata: { columns: [ { name: a, flags: 1, sql_type: int4, table_name: [t] } ] }",
+        )
+        .expect("parses");
         assert!(check(&bad).is_err());
         assert!(crate::yaml::from_str::<Vec<TokenSpec>>("- bogus: 1").is_err());
     }

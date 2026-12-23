@@ -247,6 +247,8 @@ pub enum AnomalyKind {
     SynData,
     /// IPv6 extension headers present.
     Ipv6Extensions,
+    /// An IPv6 option, or the place of a Hop-by-Hop header, made the host drop the packet.
+    Ipv6OptionRefused,
     /// IPv6 routing header with segments left (not for this host; dropped).
     Ipv6Routing,
     /// A neighbour solicitation that does not follow RFC 4861 (dropped).

@@ -3,10 +3,147 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::*;
 use proptest::prelude::*;
-use rsh_proto_telnet::{AnomalyKind, EndReason, TelnetEvent, TelnetPersona, TelnetSummary};
+use rsh_base::{BoxFuture, BoxedIo, ConnInfo, TlsSummary, TlsUpgrader, UpgradeError};
+use rsh_proto_telnet::{
+    AnomalyKind, CharsetRules, EndReason, EventLog, LinemodeRules, SlcAnswer, StartTlsRules,
+    TelnetEvent, TelnetOption, TelnetPersona, TelnetServices, TelnetSummary, Terminator,
+    serve_connection,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// An "upgrade" that hands the stream back: what follows FOLLOWS is parsed again as Telnet.
+struct PassThrough;
+
+impl TlsUpgrader for PassThrough {
+    fn upgrade<'a>(
+        &'a self,
+        io: BoxedIo,
+        _conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
+        Box::pin(async move {
+            let summary = TlsSummary {
+                version: "none".into(),
+                cipher_suite: "none".into(),
+                sni: None,
+                alpn: None,
+            };
+            Ok((io, summary))
+        })
+    }
+}
+
+/// [`start`] with a TLS upgrader present; only personas that turn START_TLS on use it.
+fn start_hostile(persona: TelnetPersona) -> Harness {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    let log = EventLog::new(100_000);
+    let auth = Arc::new(TestAuth::default());
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let backend = shell();
+    let services = TelnetServices::new()
+        .with_observer(Arc::new(log.clone()))
+        .with_auth_policy(auth.clone())
+        .with_backend(Arc::new(backend.clone()))
+        .with_tls_upgrader(Arc::new(PassThrough))
+        .with_shutdown(shutdown.clone());
+    let task = tokio::spawn(serve_connection(
+        server,
+        ConnInfo::for_test(),
+        Arc::new(persona),
+        Arc::new(services),
+        Arc::new(TokioEnv::new()),
+    ));
+    Harness {
+        client: Client {
+            io: client,
+            buf: Vec::new(),
+        },
+        log,
+        auth,
+        backend,
+        shutdown,
+        task,
+    }
+}
+
+/// Heron without waits, with BINARY, CHARSET, LINEMODE, START_TLS, AUTHENTICATION and
+/// ENCRYPT all turned on.
+fn all_options() -> TelnetPersona {
+    let mut p = quick_heron();
+    for option in [
+        TelnetOption::BINARY,
+        TelnetOption::CHARSET,
+        TelnetOption::LINEMODE,
+        TelnetOption::START_TLS,
+        TelnetOption::AUTHENTICATION,
+        TelnetOption::ENCRYPT,
+    ] {
+        p.negotiation.options.insert(
+            option,
+            serde_yaml_ng::from_str("{ local: accept, remote: accept }").expect("policy"),
+        );
+    }
+    p.negotiation.opening.push(
+        serde_yaml_ng::from_str(
+            "send: [ { do: linemode }, { do: start_tls }, { do: charset }, { do: binary }, { do: authentication }, { do: encrypt } ]",
+        )
+        .expect("step"),
+    );
+    p.negotiation.authentication = Some(rsh_proto_telnet::AuthenticationRules {
+        reply: rsh_proto_telnet::HexBytes(vec![1]),
+        max_answers: 64,
+    });
+    p.negotiation.linemode = Some(LinemodeRules {
+        mode_mask: Some(0x1b),
+        slc: SlcAnswer::Ack,
+        max_answers: 64,
+    });
+    p.negotiation.charset = Some(CharsetRules {
+        accept: vec!["UTF-8".into()],
+        max_answers: 64,
+    });
+    p.negotiation.start_tls = Some(StartTlsRules {
+        require_server_follows: false,
+        reset_options: true,
+        after_handshake: Vec::new(),
+        only_before_login: false,
+        handshake_timeout_secs: 5,
+    });
+    p.input.binary_line_endings = Some(vec![Terminator::Lf, Terminator::Cr]);
+    p.output.binary_unconverted = true;
+    p.validate().expect("persona");
+    p
+}
+
+/// Negotiations and subnegotiations of the options [`all_options`] turns on.
+fn option_noise() -> impl Strategy<Value = Vec<u8>> {
+    let option = prop_oneof![Just(0u8), Just(34), Just(37), Just(38), Just(42), Just(46)];
+    let piece = prop_oneof![
+        (251u8..=254, option.clone()).prop_map(|(v, o)| vec![IAC, v, o]),
+        (
+            option,
+            0u8..=8,
+            prop::collection::vec(
+                prop_oneof![Just(b' '), Just(b';'), Just(IAC), Just(0u8), any::<u8>()],
+                0..120
+            )
+        )
+            .prop_map(|(o, command, d)| {
+                let mut v = vec![IAC, SB, o, command];
+                v.extend_from_slice(&d);
+                v.extend_from_slice(&[IAC, SE]);
+                v
+            }),
+        Just(vec![IAC, SB, 46, 1, IAC, SE]),
+        Just(b"id\n".to_vec()),
+        Just(b"id\r".to_vec()),
+        prop::collection::vec(any::<u8>(), 0..20),
+    ];
+    prop::collection::vec(piece, 0..30).prop_map(|v| v.concat())
+}
 
 /// Sends `chunks` (with a short pause between them) while draining output, then closes.
 fn run_case(
@@ -21,7 +158,7 @@ fn run_case(
         .expect("runtime");
     let prefix = prefix.to_vec();
     rt.block_on(async move {
-        let h = start(persona);
+        let h = start_hostile(persona);
         let (mut rd, mut wr) = tokio::io::split(h.client.io);
         let reader = tokio::spawn(async move {
             let mut sink = Vec::new();
@@ -53,6 +190,18 @@ fn check_bounds(p: &TelnetPersona, s: &TelnetSummary, events: &[TelnetEvent]) {
         .filter(|e| matches!(e.kind, rsh_proto_telnet::TelnetEventKind::Anomaly { .. }))
         .count();
     assert!(anomaly_events as u32 <= p.limits.max_anomaly_events);
+    // AUTHENTICATION tokens kept per connection.
+    let tokens = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                &e.kind,
+                rsh_proto_telnet::TelnetEventKind::Credential { credential, .. }
+                    if matches!(credential.secret, rsh_base::CapturedSecret::ChallengeResponse { .. })
+            )
+        })
+        .count();
+    assert!(tokens <= 8, "{tokens}");
     assert!(s.fingerprint.negotiation.len() <= rsh_proto_telnet::FP_MAX_NEGOTIATIONS);
     assert!(s.fingerprint.terminal_types.len() <= rsh_proto_telnet::FP_MAX_TTYPES);
     assert!(s.fingerprint.environment.len() <= rsh_proto_telnet::FP_MAX_ENV);
@@ -106,6 +255,19 @@ proptest! {
         let p = if wren_p { wren() } else { quick_heron() };
         let (s, events) = run_case(p.clone(), b"", chunks);
         check_bounds(&p, &s, &events);
+    }
+
+    #[test]
+    fn option_noise_never_panics(chunks in prop::collection::vec(option_noise(), 0..6), login in any::<bool>()) {
+        let p = all_options();
+        let prefix: &[u8] = if login { b"admin\rhunter2\r" } else { b"" };
+        let (s, events) = run_case(p.clone(), prefix, chunks);
+        check_bounds(&p, &s, &events);
+        let answered = events
+            .iter()
+            .filter(|e| matches!(e.kind, rsh_proto_telnet::TelnetEventKind::SubnegAnswered { .. }))
+            .count();
+        prop_assert!(answered <= 128, "{}", answered);
     }
 
     #[test]

@@ -24,6 +24,8 @@ observe, or that the reference never reached, are marked as such.
 | `persona.yaml` | The engine persona | Written from the observations below |
 | `fs.yaml` | 118 paths of the reference's filesystem: `/`, `/etc` (text files), the two homes, `/home/jsmith/reports`, the top-level directories | `docker exec rshlab-vsftpd-3-0-5-ftp-1 find <paths> -printf '%y\|%m\|%n\|%U\|%G\|%u\|%g\|%s\|%T@\|%p\|%l\n'`, file bodies with `cat`; per-directory `order:` from `ls -fa <dir>` (the order `readdir` returns). `/etc/resolv.conf` (Docker's resolver), `/etc/ld.so.cache` and one library are size-only, not content |
 | `scenarios.yaml` | 57 client conversations | Written for this capture |
+| `persona-writable.yaml` | The persona of the same server with `write_enable=YES` | `persona.yaml` with the values observed below |
+| `scenarios-writable.yaml`, `transcripts-writable.json` | 16 write conversations and what the reference answered | See "The write-enabled variant" |
 | `transcripts.json` | What the client observed in each scenario on the reference, normalised (client address → `{own_ip}`, passive ports → `{p1},{p2}`/`{port}`, the container-start times of `/dev`, `/etc`, `/run`, `/proc`, `/sys` → `{boot}`); timings kept as observed (`ms`) | `cargo run --example lab_scenarios -- run --target 127.0.0.1:18140 --own-ip 10.231.9.2 --sni ftp.northwind-trading.example --scenarios scenarios.yaml --out ref.json [--slow] [--only ID]`, merged with `lab_scenarios merge` |
 
 Repetitions: the 55 quick scenarios were captured twice (06:04 and 06:49 UTC) and were identical
@@ -49,6 +51,8 @@ Other evidence (raw files under `lab/out/rsh-proto-ftp/`, not committed):
   was left unread (the rest of a 5000- or 8000-byte line, the blank line after `GET`), a RST
   follows the FIN: polled every 0.16 ms, 20 closes saw it after 1–3 polls (about 0.16–0.5 ms,
   median 0.3 ms). Without unread input there is no RST until the client sends more.
+  The engine differs after `GET`: it has read the blank line already (it reads in chunks), so
+  it sends the FIN only (`README.md`, known gaps).
 - **K**: curl 8.7.1 (macOS, LibreSSL 3.3.6), 24 cases (`curl-ref/`).
 - **P**: Python 3.14.6 `ftplib`, 10 cases (`ftplib-ref.json`).
 
@@ -108,8 +112,8 @@ Scenario ids refer to `transcripts.json`; `C:` to corpus probes; T, K, P as abov
 | `fs.yaml` `order:` | `readdir` order | `list-flags` (`-at`/`-art` keep it for equal times) |
 | `passive.pasv`, `epsv`, `epsv_*`, `after_epsv_all`, `epsv_all_allows_eprt` | | `passive-extended`, `data-setup-reset` |
 | `passive.announce` `control_local`, `port_range` 18141–18144 | | **lab deployment values** (`pasv_address`, `pasv_min_port`/`pasv_max_port`), not product defaults: set them for each deployment |
-| `passive.check_peer` false | | **not observable in the lab** (every connection comes from the gateway). Stock vsftpd checks the data peer (`pasv_promiscuous=NO`); the engine does not with this persona (gap) |
-| `passive.pasv_on_ipv6`, `unavailable`, `bad_peer` | | unobservable here (IPv4 lab, gateway) |
+| `passive.check_peer`, `bad_peer`, default `foreign_peers` (refuse) | `425 Security: Bad IP connecting.`, listener closed | probe of 2026-12-22: control connection from the lab host to the server's own address, data through the gateway; the client's own later connection was refused or reset (`tests/vsftpd_parity.rs`) |
+| `passive.pasv_on_ipv6`, `unavailable` | | unobservable here (IPv4 lab) |
 | `active.*` | lenient EPRT, setup cleared first | `active-mode`, `data-setup-reset`, P:active (`500 Illegal PORT command.` for a foreign address) |
 | `transfer.list`, `transfer.retr` | 150 texts (RETR always says BINARY), 226 | `list-*`, `retr`, `retr-etc`, `tls-session` |
 | `transfer.mark_before_connect` false | 150 after the data connection | `order-preliminary` |
@@ -123,7 +127,8 @@ Scenario ids refer to `transcripts.json`; `C:` to corpus probes; T, K, P as abov
 | `commands.pwd`, `cwd`, `cdup`, aliases `X*` | | `cwd-paths`, `write-refused` |
 | `commands.size`, `mdtm` | | `size-mdtm` |
 | `commands.rest` (`lenient_max_digits` 15) | | `rest-parse`, K:retr-rest |
-| `commands.type`, `mode`, `stru` | | `type-mode-stru` |
+| `commands.type`, `mode`, `stru` | | `type-mode-stru`; probe of 2026-12-22: `TYPE E N`, `E T`, `L 7`, `L 16`, `L`, `MODE C`, `Z`, `S x`, `STRU P`, `r`, `F x` get the same replies, so no `values` are needed; `LANG` is unknown |
+| `commands.stat.during_transfer` absent | | probe of 2026-12-22: `STAT` sent while a download was stalled was answered only after its `226` |
 | `commands.abor` (`idle_keeps_data`) | | `data-setup-kept`, `post-login-commands` |
 | `commands.opts` (`utf8_exact`) | | `post-login-commands` |
 | `custom_commands` (GET POST HEAD OPTIONS CONNECT) | 500 `HTTP protocol commands not allowed.`, close | `http-*`, `C:http-get`, `C:nmap-getrequest` |
@@ -134,3 +139,33 @@ Scenario ids refer to `transcripts.json`; `C:` to corpus probes; T, K, P as abov
 The lab accounts, their passwords and their Unix identities (jsmith 1000:1000, upload 1001:1001,
 user private groups from `useradd -m`) are supplied by the test harness
 (`tests/parity/engine.rs`), not by the persona.
+
+## The write-enabled variant
+
+`persona-writable.yaml` is the same reference with `write_enable=YES`. Captured 2026-12-22 on
+Linux x86_64 (the image built there from the same lab files): the line was appended to
+`/etc/vsftpd.conf` in the running container, vsftpd reloaded it on `SIGHUP`, and root made
+`/tmp/w-root` (10 bytes, 0644). Then `lab_scenarios run` with `scenarios-writable.yaml`
+(`--own-ip 10.231.9.2`) and `lab_scenarios merge`. Two captures, each from a fresh container,
+were identical after normalisation. `tests/vsftpd_parity.rs` replays them (the engine's tree
+is `fs.yaml` plus `/tmp/w-root`); `lab_candidate --writable` serves the persona.
+
+| Field(s) | Observed | Scenarios |
+|---|---|---|
+| `transfer.stor`, `appe` | `150 Ok to send data.`, `226 Transfer complete.` | `w-store`, `w-appe` |
+| `transfer.stou`, `stou_name`, `stou_naming` | `150 FILE: name`: `STOU.1`, `STOU.2` without argument (never a bare `STOU`); with one, the name or path as given, then `.1`, `.2` | `w-stou`, `w-stou-path` |
+| `transfer.upload_denied` | `553 Could not create file.` | `w-store-errors`, `w-other-owner` |
+| `transfer.rest_stor_keeps_tail` | `REST 4` + `STOR ab` over `0123456789` gives `0123ab6789`; `APPE` ignores `REST` | `w-rest-stor` |
+| `transfer.ascii_upload` none | a `TYPE A` upload is stored as sent | `w-store-ascii` |
+| `commands.mkd`, `rmd`, `dele`, `rnfr`, `rnto` | their success and failure texts; `503 RNFR required first.` | `w-mkd`, `w-dele`, `w-rename` |
+| `commands.rnfr_persists` | `RNFR`, `NOOP`, `RNTO` renames; a failed `RNTO` forgets the name | `w-rename` |
+| `commands.site` | `SITE HELP` → `214 CHMOD UMASK HELP`; `CHMOD` texts; the mode is the leading octal digits (`abc` and `8` are 0, `75x` is 75); set-id bits are dropped | `w-chmod` |
+| `unix_writes` | files 0666 and directories 0777 less the umask (077 at login), owned by the user; an overwritten file keeps its mode; no write where the directory or file forbids it; in `/tmp` another's file is neither removed, renamed, written nor chmod-ed, while `RNFR` accepts it | `w-umask`, `w-other-owner`, `w-store-errors` |
+| `login.writable` true | uploads work | all |
+| `transfer.upload_aborted` | `426 Failure reading network stream.` after a reset of the data connection; the bytes received stay in the file | by hand, 2026-12-22 (no scenario) |
+
+Also observed, and matched by the engine: after a refused `STOR` or `RETR` the passive setup
+is kept, so the next transfer command uses the data connection already made
+(`w-after-refusal`). Not modelled: the link counts of directories, which are those of the
+lab's overlay filesystem and are masked for `..`; `MDTM` with a time and a file, which sets
+the file's time on the reference.

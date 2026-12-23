@@ -9,7 +9,18 @@ argument_specs:
       fetch_proxy_listen: {type: str, required: true, description: Private address to listen on.}
       fetch_proxy_port: {type: int, default: 3128, description: Port (zone model service fetch_proxy).}
       fetch_proxy_allow: {type: list, elements: str, required: true, description: Twin host private addresses allowed to connect.}
-      fetch_proxy_connect_ports: {type: list, elements: int, default: [443], description: "CONNECT destination ports (subset of 80, 443)."}
+      fetch_proxy_connect_ports:
+        type: list
+        elements: int
+        default: [80, 443]
+        description: >-
+          CONNECT destination ports (subset of 80, 443). rsh-fakenet needs both.
+      fetch_proxy_deny_cidrs:
+        type: list
+        elements: str
+        default: []
+        description: >-
+          More networks never to reach, IPv4 and IPv6 (the platform's own public ranges).
       fetch_proxy_max_clients: {type: int, default: 64, description: Concurrent clients.}
       fetch_proxy_timeout: {type: int, default: 30, description: Idle timeout in seconds.}
       fetch_proxy_disable_via: {type: bool, default: true, description: Do not add a Via header.}

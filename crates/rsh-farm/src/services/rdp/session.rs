@@ -19,6 +19,7 @@ use tokio::sync::mpsc;
 use crate::metrics::Metrics;
 use crate::services::SessionCtx;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::boxed::{self, boxed};
 use crate::shared::text::bounded_json;
 use crate::shared::tls::{
     Captured, DEFAULT_SESSION_CACHE, HandshakeCapture, TlsChannelBindings, tls_payload,
@@ -224,8 +225,8 @@ impl CaptureUpgrader {
                 }
                 None => None,
             };
-            let event = ctx.emitter.event(tls_payload(&captured, reference));
-            self.bridge.push(Work::Ready(Box::new(event)));
+            let event = boxed::event(&ctx.emitter, tls_payload(&captured, reference));
+            self.bridge.push(Work::Ready(event));
         }
         match result {
             Ok((io, summary)) => {
@@ -372,6 +373,8 @@ pub struct Telemetry {
     actor: String,
     remember: Option<Arc<Authenticated>>,
     budget: Budget,
+    /// The engine said that the client can no longer be answered.
+    unanswered: bool,
 }
 
 impl std::fmt::Debug for Telemetry {
@@ -390,13 +393,15 @@ impl Telemetry {
         actor: String,
         remember: Option<Arc<Authenticated>>,
         max_events: u64,
+        kept_events: Option<u64>,
     ) -> Self {
         Self {
             ctx,
             auth,
             actor,
             remember,
-            budget: Budget::new(max_events, BUDGET),
+            budget: Budget::new(max_events, kept_events, BUDGET),
+            unanswered: false,
         }
     }
 
@@ -406,19 +411,22 @@ impl Telemetry {
             match w {
                 Work::Rdp(e) => self.rdp(*e).await,
                 Work::Extension(e) => self.extension(*e).await,
-                Work::Ready(e) => self.emit(*e).await,
+                Work::Ready(e) => self.emit(e).await,
             }
         }
         self
     }
 
-    async fn emit(&mut self, event: Event) {
+    async fn emit(&mut self, event: Box<Event>) {
         let ctx = self.ctx.clone();
         self.budget.emit(&ctx, event).await;
     }
 
-    async fn emit_rdp(&mut self, d: RdpDetail) {
-        let e = self.ctx.emitter.event(Payload::Rdp(d));
+    async fn emit_rdp(&mut self, mut d: RdpDetail) {
+        if self.unanswered {
+            d.extra.insert("answered".into(), json!(false));
+        }
+        let e = boxed::event(&self.ctx.emitter, Payload::Rdp(d));
         self.emit(e).await;
     }
 
@@ -429,7 +437,10 @@ impl Telemetry {
     }
 
     async fn rdp(&mut self, event: RdpEvent) {
-        if !matches!(event, RdpEvent::Anomaly { .. }) {
+        if !matches!(
+            event,
+            RdpEvent::Anomaly { .. } | RdpEvent::Unanswered { .. }
+        ) {
             count_request(&self.ctx);
         }
         match event {
@@ -588,6 +599,7 @@ impl Telemetry {
                     .insert("password_present".into(), json!(info.password_present));
                 self.emit_rdp(d).await;
             }
+            RdpEvent::Unanswered { .. } => self.unanswered = true,
             RdpEvent::Credential {
                 source,
                 credential,
@@ -595,19 +607,24 @@ impl Telemetry {
             } => {
                 let mut extra = Map::new();
                 extra.insert("source".into(), json!(label(&source)));
+                if self.unanswered {
+                    extra.insert("answered".into(), json!(false));
+                }
                 if matches!(decision, Some(rsh_base::AuthDecision::Accept { .. }))
                     && let Some(r) = &self.remember
                 {
                     r.insert(&self.actor);
                 }
-                let e = credential_event(
-                    &self.ctx,
-                    &self.auth,
-                    SERVICE,
-                    &credential,
-                    decision.as_ref(),
-                    extra,
-                );
+                let e = boxed(|| {
+                    credential_event(
+                        &self.ctx,
+                        &self.auth,
+                        SERVICE,
+                        &credential,
+                        decision.as_ref(),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
             RdpEvent::Anomaly {
@@ -618,7 +635,10 @@ impl Telemetry {
             } => {
                 let mut extra = Map::new();
                 extra.insert("stage".into(), json!(label(&stage)));
-                let e = anomaly_event(&self.ctx, SERVICE, &kind, &detail, Some(&excerpt), extra);
+                let shown = self.ctx.emitter.reported().cut_anywhere(&excerpt);
+                let e = boxed(|| {
+                    anomaly_event(&self.ctx, SERVICE, &kind, &detail, Some(&shown), extra)
+                });
                 self.emit(e).await;
             }
             RdpEvent::Disconnect { stage, reason } => {
@@ -638,6 +658,25 @@ impl Telemetry {
             d
         };
         let d = match event {
+            RdpExtensionEvent::AutoReconnectCookieIssued { logon_id } => {
+                let mut d = stage("auto_reconnect", "cookie_issued");
+                d.extra.insert("logon_id".into(), json!(logon_id));
+                d
+            }
+            RdpExtensionEvent::AutoReconnectChecked {
+                logon_id,
+                outcome,
+                principal,
+            } => {
+                let mut d = stage("auto_reconnect", "checked");
+                d.extra.insert("logon_id".into(), json!(logon_id));
+                d.extra.insert("outcome".into(), json!(outcome));
+                d.extra.insert(
+                    "principal".into(),
+                    json!(principal.as_deref().map(capped_str)),
+                );
+                d
+            }
             RdpExtensionEvent::StandardSecuritySelected {
                 client_methods,
                 client_ext_methods,
@@ -679,14 +718,16 @@ impl Telemetry {
                 let mut extra = Map::new();
                 extra.insert("flags".into(), json!(flags));
                 extra.insert("length".into(), json!(length));
-                let e = anomaly_event(
-                    &self.ctx,
-                    SERVICE,
-                    "mac_mismatch",
-                    "a protected client PDU whose MAC did not verify",
-                    None,
-                    extra,
-                );
+                let e = boxed(|| {
+                    anomaly_event(
+                        &self.ctx,
+                        SERVICE,
+                        "mac_mismatch",
+                        "a protected client PDU whose MAC did not verify",
+                        None,
+                        extra,
+                    )
+                });
                 self.emit(e).await;
                 return;
             }

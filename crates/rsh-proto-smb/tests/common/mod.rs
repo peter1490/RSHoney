@@ -2,6 +2,9 @@
 //! SMB2 client that builds requests byte by byte (independently of the engine's encoders).
 #![allow(dead_code)]
 
+pub mod ntlm;
+pub mod smb1;
+
 use std::sync::Arc;
 
 use aes::Aes128;
@@ -27,6 +30,62 @@ pub const HONEY_KEY: [u8; 16] = [0x42; 16];
 
 pub fn persona() -> SmbPersona {
     serde_yaml_ng::from_str(FIXTURE).unwrap_or_else(|e| panic!("fixture: {e}"))
+}
+
+/// Overlay that switches on what the base fixture leaves off (see the file).
+pub const OVERLAY: &str = include_str!("../fixtures/illustrative-caching-smb1-overlay.yaml");
+
+/// Native `lsarpc` and `samr` pipes with an account database (see the file).
+pub const DIRECTORY: &str = include_str!("../fixtures/illustrative-directory-overlay.yaml");
+
+/// Administrative shares and the `svcctl` and `winreg` pipes (see the file).
+pub const ADMIN: &str = include_str!("../fixtures/illustrative-admin-overlay.yaml");
+
+/// The base fixture with [`ADMIN`] merged over it.
+pub fn admin_persona() -> SmbPersona {
+    merged(ADMIN)
+}
+
+/// The base fixture with [`OVERLAY`] merged over it, key by key.
+pub fn overlay_persona() -> SmbPersona {
+    merged(OVERLAY)
+}
+
+/// The base fixture with [`DIRECTORY`] merged over it.
+pub fn directory_persona() -> SmbPersona {
+    merged(DIRECTORY)
+}
+
+fn merged(overlay: &str) -> SmbPersona {
+    let parse = |s: &str| -> serde_yaml_ng::Value {
+        serde_yaml_ng::from_str(s).unwrap_or_else(|e| panic!("fixture: {e}"))
+    };
+    let mut v = parse(FIXTURE);
+    merge(&mut v, parse(overlay));
+    let p: SmbPersona =
+        serde_yaml_ng::from_value(v).unwrap_or_else(|e| panic!("merged persona: {e}"));
+    p.validate()
+        .unwrap_or_else(|e| panic!("merged persona: {e}"));
+    p
+}
+
+fn merge(base: &mut serde_yaml_ng::Value, over: serde_yaml_ng::Value) {
+    use serde_yaml_ng::Value;
+    match (base, over) {
+        (Value::Mapping(b), Value::Mapping(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    // A tagged enum (`smb1.fallback`) is replaced whole.
+                    Some(slot) if v.get("action").is_none() => merge(slot, v),
+                    Some(slot) => *slot = v,
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -150,9 +209,13 @@ pub struct Running {
 }
 
 pub fn start_with(persona: SmbPersona) -> Running {
+    start_with_share(persona, public_fs())
+}
+
+/// The engine with `public` behind the share `Public`.
+pub fn start_with_share(persona: SmbPersona, public: Arc<dyn SmbFilesystem>) -> Running {
     let events: Events = Arc::new(Mutex::new(Vec::new()));
     let sink = events.clone();
-    let public: Arc<dyn SmbFilesystem> = public_fs();
     let finance: Arc<dyn SmbFilesystem> = finance_fs();
     let handler = BasicHandler::new(Arc::new(FakeAuth))
         .with_share("Public", public)
@@ -269,6 +332,7 @@ pub mod cmd {
     pub const CLOSE: u16 = 6;
     pub const READ: u16 = 8;
     pub const WRITE: u16 = 9;
+    pub const LOCK: u16 = 10;
     pub const IOCTL: u16 = 11;
     pub const CANCEL: u16 = 12;
     pub const ECHO: u16 = 13;
@@ -358,6 +422,8 @@ pub struct Client {
     pub tree_id: u32,
     pub sign: Option<(Algo, [u8; 16])>,
     pub dialect: u16,
+    /// Session pre-authentication hash of the last successful 3.1.1 login.
+    pub session_preauth: Option<[u8; 64]>,
 }
 
 pub const ANY_FILE: [u8; 16] = [0xFF; 16];
@@ -372,6 +438,7 @@ impl Client {
             tree_id: 0,
             sign: None,
             dialect: 0,
+            session_preauth: None,
         }
     }
 
@@ -779,6 +846,7 @@ impl Client {
         self.send_frame(&m2).await;
         let r2 = self.recv().await.remove(0);
         if r2.status() == 0 {
+            self.session_preauth = h;
             let key = match (self.dialect, h) {
                 (0x0311, Some(h)) => (Algo::Cmac, kdf(&HONEY_KEY, b"SMBSigningKey\0", &h)),
                 (d, _) if d >= 0x0300 => {

@@ -115,6 +115,10 @@ pub struct ScoringConfig {
     pub features: BTreeMap<FeatureKind, WeightCap>,
     /// Cap of all feature terms together (scaled proportionally above it).
     pub features_cap: f64,
+    /// What the feature terms of a request that was not analysed in full are raised to. At
+    /// `features_cap` (the default) padding a payload out of the analysed part can never
+    /// lower its score; below it, it can.
+    pub unscanned_floor: f64,
     /// Points for a never-seen template.
     pub rarity: f64,
     /// Count at which a template is no longer rare at all (log scale).
@@ -178,6 +182,7 @@ impl Default for ScoringConfig {
             no_signature: 6.0,
             features,
             features_cap: 36.0,
+            unscanned_floor: 36.0,
             rarity: 8.0,
             rarity_saturation: 1_000,
             few_sources: 6.0,
@@ -220,6 +225,9 @@ impl ScoringConfig {
                 return bad("discounts must be within 0..=1");
             }
         }
+        if !(self.unscanned_floor.is_finite() && self.unscanned_floor >= 0.0) {
+            return bad("unscanned_floor must be zero or more");
+        }
         if self.feature_prior_min > self.feature_prior_max || self.feature_prior_min < 0.0 {
             return bad("feature prior bounds");
         }
@@ -261,6 +269,9 @@ pub struct ScoreInputs {
     pub features: Vec<FeatureResult>,
     /// Matching analyst suppression.
     pub suppression: Option<SuppressionHit>,
+    /// Some of the request was not analysed: it went over a size or count limit.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// The inputs that change over time.
@@ -296,6 +307,8 @@ pub enum Signal {
     NoSignature,
     /// An exploit-like trait.
     Feature(FeatureKind),
+    /// Part of the request was not analysed, and may hold what the other terms miss.
+    Unscanned,
     /// Template rarity on the product.
     Rarity,
     /// Few distinct sources sent it.
@@ -474,6 +487,19 @@ pub fn score(cfg: &ScoringConfig, si: &ScoreInputs, dy: &DynamicInputs) -> Novel
             pts * scale,
             detail,
             ev,
+        );
+    }
+
+    // What was not analysed counts for as much as traits can: padding must not pay.
+    let found = if fsum > 0.0 { fsum * scale } else { 0.0 };
+    if si.truncated && cfg.unscanned_floor > found {
+        add(
+            &mut terms,
+            Signal::Unscanned,
+            1.0,
+            cfg.unscanned_floor - found,
+            "part of the request was not analysed (size or count limits)".into(),
+            vec![],
         );
     }
 
@@ -780,6 +806,7 @@ mod tests {
                 feature(FeatureKind::Injection, 0.9),
             ],
             suppression: None,
+            truncated: false,
         }
     }
 

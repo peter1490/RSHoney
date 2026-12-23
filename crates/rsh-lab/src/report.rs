@@ -154,6 +154,7 @@ pub fn diff_markdown(d: &DiffReport) -> String {
         match d.timing_passed {
             Some(true) => "passed",
             Some(false) => "FAILED",
+            None if d.timing_skipped => "not measured (not compared)",
             None => "not measured",
         },
         if d.reference_ok {
@@ -234,6 +235,10 @@ pub fn diff_markdown(d: &DiffReport) -> String {
 /// route class with what was tested and with how many samples.
 fn timing_markdown(o: &mut String, d: &DiffReport) {
     let _ = writeln!(o, "## Timing per route class\n");
+    if d.timing_skipped {
+        let _ = writeln!(o, "Response times were not compared.\n");
+        return;
+    }
     if let Some(tp) = &d.timing_procedure {
         let _ = writeln!(
             o,

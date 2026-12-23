@@ -95,6 +95,13 @@ pub enum ReadKind {
     Auth,
     /// Everything until the server closes (or the timeout).
     Close,
+    /// Everything until the server has been silent for a moment (cursor answers, whose
+    /// shape is what is being recorded).
+    Idle,
+}
+
+fn bulk_send_types() -> u16 {
+    128
 }
 
 /// One step.
@@ -141,6 +148,13 @@ pub enum Step {
         #[serde(default)]
         read: ReadKind,
     },
+    /// MariaDB `COM_STMT_BULK_EXECUTE` of the last prepared statement: every parameter is
+    /// sent as a string; `null`, `"$default"` and `"$ignore"` use their indicator bytes.
+    Bulk {
+        #[serde(default = "bulk_send_types")]
+        flags: u16,
+        rows: Vec<Vec<Option<String>>>,
+    },
     /// `COM_STMT_PREPARE`; the statement id is kept for the next steps.
     Prepare(String),
     /// `COM_STMT_EXECUTE` of the last prepared statement with text parameters.
@@ -148,7 +162,23 @@ pub enum Step {
         /// Parameters (`null` for NULL), sent as `VAR_STRING`.
         #[serde(default)]
         params: Vec<Option<String>>,
+        /// Ask for a read-only server-side cursor.
+        #[serde(default)]
+        cursor: bool,
+        /// Read until the server is silent (replies whose definitions may be left out).
+        #[serde(default)]
+        idle: bool,
+        /// Name the statement `0xFFFFFFFF` (MariaDB: the last one prepared).
+        #[serde(default)]
+        last: bool,
     },
+    /// `COM_STMT_FETCH` of rows from the last prepared statement's cursor.
+    Fetch {
+        /// Most rows asked for.
+        rows: u32,
+    },
+    /// `COM_STMT_RESET` of the last prepared statement.
+    StmtReset {},
     /// `COM_STMT_CLOSE` of the last prepared statement (no answer).
     StmtClose {},
     /// `COM_CHANGE_USER`, then the authentication exchange.
@@ -182,6 +212,10 @@ pub struct Login {
     /// Capability names (default [`DEFAULT_CAPS`]).
     #[serde(default)]
     pub caps: Option<Vec<String>>,
+    /// MariaDB extended capability names. Given (even empty), `long_password`
+    /// (`CLIENT_MYSQL`) is cleared and the bits follow the collation byte.
+    #[serde(default)]
+    pub ext: Option<Vec<String>>,
     /// Raw initial auth data instead of the computed one (hex).
     #[serde(default)]
     pub auth_hex: Option<String>,
@@ -355,6 +389,7 @@ pub const CAPS: &[(&str, u32)] = &[
 ];
 
 const PROTOCOL_41: u32 = 1 << 9;
+const LONG_PASSWORD: u32 = 1;
 const SSL: u32 = 1 << 11;
 const SECURE_CONNECTION: u32 = 1 << 15;
 const CONNECT_WITH_DB: u32 = 1 << 3;
@@ -362,6 +397,7 @@ const PLUGIN_AUTH: u32 = 1 << 19;
 const CONNECT_ATTRS: u32 = 1 << 20;
 const LENENC_DATA: u32 = 1 << 21;
 const DEPRECATE_EOF: u32 = 1 << 24;
+const OPTIONAL_RESULTSET_METADATA: u32 = 1 << 25;
 const QUERY_ATTRIBUTES: u32 = 1 << 27;
 const MORE_RESULTS: u16 = 1 << 3;
 
@@ -806,6 +842,16 @@ async fn read_response(c: &mut Client, kind: ReadKind, rec: &mut Rec<'_>) -> Res
                 return Ok(());
             }
         },
+        ReadKind::Idle => {
+            let saved = c.timeout;
+            c.timeout = Duration::from_millis(400);
+            while next(c, rec).await?.is_some() {}
+            c.timeout = saved;
+            if rec.r.end == "timeout" {
+                rec.r.end = "open".into();
+            }
+            Ok(())
+        }
         ReadKind::FieldList => loop {
             let Some(p) = next(c, rec).await? else {
                 return Ok(());
@@ -825,11 +871,14 @@ async fn read_response(c: &mut Client, kind: ReadKind, rec: &mut Rec<'_>) -> Res
             let cols = usize::from(u16::from_le_bytes([p[5], p[6]]));
             let params = usize::from(u16::from_le_bytes([p[7], p[8]]));
             c.stmt_params = params;
+            // With optional result-set metadata the reply ends with `metadata_follows`; at
+            // zero the definitions are left out (their EOF is not).
+            let skipped = c.caps & OPTIONAL_RESULTSET_METADATA != 0 && p.get(12) == Some(&0);
             for n in [params, cols] {
                 if n == 0 {
                     continue;
                 }
-                for _ in 0..n {
+                for _ in 0..if skipped { 0 } else { n } {
                     if next(c, rec).await?.is_none() {
                         return Ok(());
                     }
@@ -962,16 +1011,36 @@ async fn auth_exchange(
     Ok(())
 }
 
+/// The fixed part of the handshake response (also the whole SSL request).
+fn response_head(caps: u32, charset: u8, ext: u32) -> Vec<u8> {
+    let mut p = caps.to_le_bytes().to_vec();
+    p.extend_from_slice(&16_777_216u32.to_le_bytes());
+    p.push(charset);
+    p.extend_from_slice(&[0u8; 19]);
+    p.extend_from_slice(&ext.to_le_bytes());
+    p
+}
+
+/// The bits of MariaDB extended capability names.
+fn ext_of(names: &[String]) -> u32 {
+    names
+        .iter()
+        .filter_map(|n| {
+            rsh_proto_mysql::codec::ext_caps::NAMES
+                .iter()
+                .find(|(x, _)| x == n)
+        })
+        .fold(0, |acc, (_, bit)| acc | bit)
+}
+
 async fn ssl_request(
     c: &mut Client,
     connector: &dyn Connector,
     caps: u32,
     charset: u8,
+    ext: u32,
 ) -> Result<(), String> {
-    let mut p = caps.to_le_bytes().to_vec();
-    p.extend_from_slice(&16_777_216u32.to_le_bytes());
-    p.push(charset);
-    p.extend_from_slice(&[0u8; 23]);
+    let p = response_head(caps, charset, ext);
     c.write(&p).await?;
     let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
     let s = std::mem::replace(&mut c.s, placeholder);
@@ -999,7 +1068,7 @@ async fn run_step(
         }
         Step::Tls { caps } => match caps {
             None => c.want_tls = true,
-            Some(names) => ssl_request(c, connector, caps_of(names) | SSL, 255).await?,
+            Some(names) => ssl_request(c, connector, caps_of(names) | SSL, 255, 0).await?,
         },
         Step::Login(l) => {
             let names = l
@@ -1010,9 +1079,14 @@ async fn run_step(
             if l.db.is_some() {
                 caps |= CONNECT_WITH_DB;
             }
+            let ext = l.ext.as_deref().map(ext_of);
+            if ext.is_some() {
+                caps &= !LONG_PASSWORD;
+            }
+            let ext = ext.unwrap_or(0);
             if c.want_tls {
                 c.want_tls = false;
-                ssl_request(c, connector, caps | SSL, l.charset).await?;
+                ssl_request(c, connector, caps | SSL, l.charset, ext).await?;
             }
             if c.tls {
                 caps |= SSL;
@@ -1026,10 +1100,7 @@ async fn run_step(
                     &c.greeting.scramble,
                 ),
             };
-            let mut p = caps.to_le_bytes().to_vec();
-            p.extend_from_slice(&16_777_216u32.to_le_bytes());
-            p.push(l.charset);
-            p.extend_from_slice(&[0u8; 23]);
+            let mut p = response_head(caps, l.charset, ext);
             p.extend_from_slice(l.user.as_bytes());
             p.push(0);
             if caps & LENENC_DATA != 0 {
@@ -1095,11 +1166,17 @@ async fn run_step(
             c.write(&p).await?;
             read_response(c, ReadKind::Prepare, rec).await?;
         }
-        Step::Execute { params } => {
+        Step::Execute {
+            params,
+            cursor,
+            idle,
+            last,
+        } => {
             c.seq = 0;
             let mut p = vec![0x17];
-            p.extend_from_slice(&c.stmt.to_le_bytes());
-            p.push(0); // no cursor
+            let id = if *last { u32::MAX } else { c.stmt };
+            p.extend_from_slice(&id.to_le_bytes());
+            p.push(u8::from(*cursor)); // CURSOR_TYPE_READ_ONLY
             p.extend_from_slice(&1u32.to_le_bytes());
             let n = params.len();
             if c.caps & QUERY_ATTRIBUTES != 0 {
@@ -1126,7 +1203,53 @@ async fn run_step(
                 }
             }
             c.write(&p).await?;
-            read_response(c, ReadKind::Binary, rec).await?;
+            let read = if *cursor || *idle {
+                ReadKind::Idle
+            } else {
+                ReadKind::Binary
+            };
+            read_response(c, read, rec).await?;
+        }
+        Step::Fetch { rows } => {
+            c.seq = 0;
+            let mut p = vec![0x1c];
+            p.extend_from_slice(&c.stmt.to_le_bytes());
+            p.extend_from_slice(&rows.to_le_bytes());
+            c.write(&p).await?;
+            read_response(c, ReadKind::Idle, rec).await?;
+        }
+        Step::Bulk { flags, rows } => {
+            c.seq = 0;
+            let mut p = vec![0xfa];
+            p.extend_from_slice(&c.stmt.to_le_bytes());
+            p.extend_from_slice(&flags.to_le_bytes());
+            if flags & 128 != 0 {
+                for _ in 0..c.stmt_params {
+                    p.extend_from_slice(&[0xfd, 0x00]);
+                }
+            }
+            for row in rows {
+                for v in row {
+                    match v.as_deref() {
+                        None => p.push(1),
+                        Some("$default") => p.push(2),
+                        Some("$ignore") => p.push(3),
+                        Some(v) => {
+                            p.push(0);
+                            lenenc_str(&mut p, v.as_bytes());
+                        }
+                    }
+                }
+            }
+            c.write(&p).await?;
+            read_response(c, ReadKind::Idle, rec).await?;
+        }
+        Step::StmtReset {} => {
+            c.seq = 0;
+            let mut p = vec![0x1a];
+            p.extend_from_slice(&c.stmt.to_le_bytes());
+            c.write(&p).await?;
+            read_response(c, ReadKind::One, rec).await?;
         }
         Step::StmtClose {} => {
             c.seq = 0;
@@ -1189,6 +1312,9 @@ fn step_kind(s: &Step) -> &'static str {
         Step::Raw { .. } => "raw",
         Step::Prepare(_) => "prepare",
         Step::Execute { .. } => "execute",
+        Step::Fetch { .. } => "fetch",
+        Step::Bulk { .. } => "bulk",
+        Step::StmtReset {} => "stmt_reset",
         Step::StmtClose {} => "stmt_close",
         Step::ChangeUser(_) => "change_user",
         Step::Read(_) => "read",

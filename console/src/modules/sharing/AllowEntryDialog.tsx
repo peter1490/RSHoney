@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import type { AllowCategory, AllowKind, HashAlgorithm } from '@/api/schemas';
+import type { AllowCategory, AllowKind, AllowPatch, AllowView, HashAlgorithm } from '@/api/schemas';
+import { useOperationAccess } from '@/auth';
 import {
   Banner,
   Button,
+  ConfirmDialog,
   describeError,
   Dialog,
   Field,
@@ -11,7 +13,12 @@ import {
   TextInput,
   useToast,
 } from '@/components';
-import { useCreateAllowEntry } from './data';
+import {
+  useCreateAllowEntry,
+  useDeleteAllowEntry,
+  useListsRefusal,
+  useUpdateAllowEntry,
+} from './data';
 import { ALLOW_CATEGORY_LABEL, ALLOW_KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
 import { fieldErrorsOf } from '@/api';
@@ -27,53 +34,122 @@ const CATEGORIES: readonly AllowCategory[] = [
 const KINDS: readonly AllowKind[] = ['network', 'domain', 'hash', 'fingerprint'];
 const ALGORITHMS: readonly HashAlgorithm[] = ['sha256', 'sha1', 'md5', 'sha512'];
 
-/** Adds an allow-list entry (`createAllowEntry`): allow-listed values are never published. */
-export function AllowEntryDialog({ onClose }: { onClose: () => void }) {
+/**
+ * Adds an allow-list entry (`createAllowEntry`), or changes or removes one
+ * (`updateAllowEntry`, `deleteAllowEntry`, If-Match): allow-listed values are never published.
+ */
+export function AllowEntryDialog({
+  current,
+  onClose,
+}: {
+  current?: AllowView;
+  onClose: () => void;
+}) {
   const create = useCreateAllowEntry();
+  const update = useUpdateAllowEntry();
+  const remove = useDeleteAllowEntry();
+  const canUpdate = useOperationAccess('updateAllowEntry');
+  const canDelete = useOperationAccess('deleteAllowEntry');
   const toast = useToast();
-  const [category, setCategory] = useState<AllowCategory>('research_scanner');
-  const [kind, setKind] = useState<AllowKind>('network');
-  const [value, setValue] = useState('');
-  const [algorithm, setAlgorithm] = useState<HashAlgorithm>('sha256');
-  const [method, setMethod] = useState('ja3');
-  const [note, setNote] = useState('');
+  const held = useListsRefusal();
+  /** While the workers cannot read the lists, a change to them is no plain success. */
+  const done = (title: string, refused: string | null | undefined = held) =>
+    toast.show(
+      refused
+        ? {
+            title,
+            description:
+              'The workers were unable to read part of the lists and hold values back from their feeds: they may not have taken this change.',
+            tone: 'warning',
+            durationMs: 0,
+          }
+        : { title, tone: 'success' },
+    );
+  const [category, setCategory] = useState<AllowCategory>(current?.category ?? 'research_scanner');
+  const [kind, setKind] = useState<AllowKind>(current?.kind ?? 'network');
+  const [value, setValue] = useState(current?.value ?? '');
+  const [algorithm, setAlgorithm] = useState<HashAlgorithm>(current?.algorithm ?? 'sha256');
+  const [method, setMethod] = useState(current?.method ?? 'ja3');
+  const [note, setNote] = useState(current?.note ?? '');
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const errors = fieldErrorsOf(error);
   const submit = async () => {
     setError(null);
     try {
-      await create.create({
-        category,
-        kind,
-        value: value.trim(),
-        note: note.trim(),
-        algorithm: kind === 'hash' ? algorithm : null,
-        method: kind === 'fingerprint' ? method.trim() || null : null,
-      });
-      toast.show({ title: 'Added to the allow-list', tone: 'success' });
+      if (current) {
+        const patch: AllowPatch = {
+          category,
+          value: value.trim(),
+          note: note.trim(),
+          ...(kind === 'hash' ? { algorithm } : {}),
+          ...(kind === 'fingerprint' ? { method: method.trim() } : {}),
+        };
+        const res = await update.save(current, patch);
+        done('Allow-list entry saved', res.body.refused ?? held);
+      } else {
+        const res = await create.create({
+          category,
+          kind,
+          value: value.trim(),
+          note: note.trim(),
+          algorithm: kind === 'hash' ? algorithm : null,
+          method: kind === 'fingerprint' ? method.trim() || null : null,
+        });
+        done('Added to the allow-list', res.body.refused ?? held);
+      }
       onClose();
     } catch (err) {
       setError(err);
     }
   };
+  if (current && confirming)
+    return (
+      <ConfirmDialog
+        title={`Remove ${current.value}`}
+        description="Feed entries this kept from being served are served again from the next poll."
+        confirmLabel="Remove from the allow-list"
+        error={remove.error}
+        onClose={() => setConfirming(false)}
+        onConfirm={async () => {
+          await remove.remove(current);
+          done('Removed from the allow-list');
+          onClose();
+        }}
+      />
+    );
   return (
     <Dialog
       open
       onClose={onClose}
-      title="Add to the allow-list"
+      title={current ? 'Allow-list entry' : 'Add to the allow-list'}
       description="Feeds refuse every value the allow-list matches: research scanners, content-delivery networks, shared egress, our own and partner addresses and names."
       footer={
         <>
+          {current && (
+            <Button
+              variant="danger"
+              disabled={!canDelete.allowed}
+              title={canDelete.allowed ? undefined : canDelete.reason}
+              onClick={() => {
+                remove.reset();
+                setConfirming(true);
+              }}
+            >
+              Remove
+            </Button>
+          )}
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
           <Button
             variant="primary"
-            loading={create.isPending}
-            disabled={value.trim() === ''}
+            loading={create.isPending || update.isPending}
+            disabled={value.trim() === '' || (!!current && !canUpdate.allowed)}
+            title={current && !canUpdate.allowed ? canUpdate.reason : undefined}
             onClick={() => void submit()}
           >
-            Add
+            {current ? 'Save' : 'Add'}
           </Button>
         </>
       }
@@ -100,6 +176,7 @@ export function AllowEntryDialog({ onClose }: { onClose: () => void }) {
             <Select<AllowKind>
               value={kind}
               onChange={setKind}
+              disabled={!!current}
               options={KINDS.map((k) => ({ value: k, label: ALLOW_KIND_LABEL[k] }))}
             />
           </Field>

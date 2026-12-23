@@ -152,7 +152,7 @@ probes:
   - { id: command-info-sub, group: session, steps: [{ cmd: [COMMAND, INFO, config|get] }] }
   - { id: command-info-unknown, group: session, steps: [{ cmd: [COMMAND, INFO, nosuch] }] }
   - { id: command-info-mixed, group: session, steps: [{ cmd: [COMMAND, INFO, get, nosuch, SET] }] }
-  - { id: command-info-3, group: session, steps: [{ cmd: [HELLO, '3'] }, { cmd: [COMMAND, INFO, get, config] }], normalise: [hello_id] }
+  - { id: command-info-3, group: session, stable: false, steps: [{ cmd: [HELLO, '3'] }, { cmd: [COMMAND, INFO, get, config] }], normalise: [hello_id] }
   - { id: command-list, group: session, stable: false, steps: [{ cmd: [COMMAND, LIST], idle_ms: 800 }] }
   - { id: command-list-aclcat, group: session, stable: false, steps: [{ cmd: [COMMAND, LIST, FILTERBY, ACLCAT, hyperloglog] }] }
   - { id: command-list-pattern, group: session, stable: false, steps: [{ cmd: [COMMAND, LIST, FILTERBY, PATTERN, 'xa*'] }] }

@@ -32,7 +32,17 @@ import type {
 } from '../contract';
 import type { Operations } from '../generated/operations';
 import type { StreamOperationId } from '../stream';
-import type { ErrorCode, FieldCatalog, FieldProblem, Permission, Role } from '../schemas';
+import type {
+  AlertSessionCoverage,
+  ApprovalKind,
+  ErrorCode,
+  FieldCatalog,
+  FieldProblem,
+  KillSwitch,
+  Permission,
+  Role,
+} from '../schemas';
+import type { MockCapability } from './capabilities';
 import type { MockObjects } from './objects';
 import type { World } from './world';
 
@@ -78,6 +88,59 @@ export type MockHandler<I extends OperationId> = (
 
 export type MockHandlers = { [I in OperationId]?: MockHandler<I> };
 
+/**
+ * Something that goes wrong inside a mocked server that has the capability: `publication`, the
+ * signer of kill lists and desired states cannot be reached, so writes are recorded and not
+ * published; `publication_queue`, too many publications wait, so a change is published later;
+ * `alert_config`, the alert engines refuse the console's configuration; `lists_unreadable`, the
+ * workers cannot read part of the known-scanner and allow lists; `node_trouble`, farm-2 refuses
+ * its kill list and its catalogue could not be built, farm-3 refuses its desired state and was
+ * set to take development releases.
+ */
+export type MockFault =
+  | 'publication'
+  | 'publication_queue'
+  | 'alert_config'
+  | 'lists_unreadable'
+  | 'node_trouble'
+  /** The stored audit log no longer continues at one record. */
+  | 'audit_log_broken';
+
+/**
+ * What executing an approved request does to the objects it is about, registered by the module
+ * that holds them and run by the approvals mock. It refuses with `problem()`, which leaves the
+ * request failed, as the server's executors do.
+ */
+export type MockExecutor = (
+  request: { id: string; object_id: string; change: Record<string, unknown> },
+  executedBy: string,
+) => void;
+
+/**
+ * Ends a running session as the server does, with a session kill switch. It refuses with
+ * `problem()` when one is already engaged for the session. The switch carries
+ * `publication_error` when no node was told.
+ */
+export type MockSessionEnder = (session: string, reason: string, by: string) => KillSwitch;
+
+/** The legal holds of the mocked cases. */
+export interface MockCaseHolds {
+  /** The hold's revision, the millisecond it was set; null when the case has no hold. */
+  revision(caseId: string): number | null;
+  /** Lifts the hold; the caller has had it approved. */
+  lift(caseId: string, by: string): void;
+  /** Why the case keeps its evidence whatever one person says, when it does. */
+  kept(caseId: string): 'on legal hold' | 'closed and inside its legal period' | null;
+}
+
+/** What the mocked alerts say of an alert whose list of sessions was cut. */
+export interface MockAlertSessions {
+  /** The alert's `sessions_total`. */
+  total: number;
+  /** What a case that refers to the alert keeps of them. */
+  coverage: AlertSessionCoverage;
+}
+
 export interface MockContext {
   /** The mock's fixed "now", epoch milliseconds. Never read the clock. */
   now: number;
@@ -93,6 +156,28 @@ export interface MockContext {
    * file a module produces (evidence packages, report outputs, archives) under its digest.
    */
   objects: MockObjects;
+  /**
+   * Whether the server being mocked has a capability (`./capabilities.ts`): for what a read says
+   * of it (`enforced`). The calls that need a missing one are refused before their handler.
+   */
+  hasCapability(name: MockCapability): boolean;
+  /**
+   * Refuses, as the server does, a call that needs a missing capability for a part only the
+   * handler reads: the kind of the approval or administrative change being executed.
+   */
+  requireFor(id: OperationId, variant: string): void;
+  /** Whether the server being mocked suffers this fault (a test says so). */
+  hasFault(fault: MockFault): boolean;
+  /** Executors of two-person requests (`MockExecutor`). */
+  executors: Map<ApprovalKind, MockExecutor>;
+  /** Set by the module that holds the kill switches: ending a session engages one. */
+  endSession?: MockSessionEnder;
+  /** Set by the module that holds the cases: their legal holds, for the two-person release. */
+  caseHolds?: MockCaseHolds;
+  /** Set by the module that holds the retention settings: `case_legal_days` in force. */
+  caseLegalDays?: () => number;
+  /** Set by the module that holds the alerts: null for one that lists all its sessions. */
+  alertSessions?: (alertId: string) => MockAlertSessions | null;
 }
 
 /**
@@ -187,6 +272,7 @@ export const PROBLEM_STATUS: Record<ErrorCode, number> = {
   internal: 500,
   audit_missing: 500,
   not_implemented: 501,
+  not_configured: 501,
   unavailable: 503,
   audit_unavailable: 503,
   overloaded: 503,
@@ -202,6 +288,7 @@ export class MockProblem extends Error {
   readonly retryAfterSeconds: number | null;
   readonly approvalId: string | null;
   readonly requiredPermission: Permission | null;
+  readonly capability: string | null;
   constructor(
     code: ErrorCode,
     detail?: string | null,
@@ -210,6 +297,7 @@ export class MockProblem extends Error {
       retryAfterSeconds?: number;
       approvalId?: string;
       requiredPermission?: Permission;
+      capability?: string;
     } = {},
   ) {
     super(detail ?? code);
@@ -221,6 +309,7 @@ export class MockProblem extends Error {
     this.retryAfterSeconds = extra.retryAfterSeconds ?? null;
     this.approvalId = extra.approvalId ?? null;
     this.requiredPermission = extra.requiredPermission ?? null;
+    this.capability = extra.capability ?? null;
   }
 }
 
@@ -419,6 +508,10 @@ export function listPage<I extends ListOperationId>(
     offset = c.o;
   }
   const limit = query.limit ?? 50;
+  if (limit < 1 || limit > 500)
+    problem('invalid_parameter', 'limit: expects 1 to 500', {
+      errors: [{ location: 'query', field: 'limit', message: 'expects 1 to 500' }],
+    });
   const items = matched.slice(offset, offset + limit);
   const next =
     offset + limit < matched.length ? encodeCursor({ o: offset + limit, f: fingerprint }) : null;

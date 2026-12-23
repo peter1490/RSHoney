@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use crate::events::Emitter;
 use crate::events::{Basis, annotate_response};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::boxed;
 use crate::shared::datagram::{Item, Summary, summary_value, variant_name};
 
 /// Varbinds listed in a set or notification event.
@@ -132,7 +133,7 @@ impl Mapper {
                     x.insert("context_name".into(), json!(text(c)));
                 }
                 x.insert("engine_session".into(), json!(r.session_id));
-                let mut e = emitter.event(Payload::Snmp(d));
+                let mut e = boxed::event(emitter, Payload::Snmp(d));
                 e.event.action = Some("snmp-request".into());
                 if answered {
                     annotate_response(&mut e, self.basis, None);
@@ -181,7 +182,7 @@ impl Mapper {
                     cred.username.as_deref().unwrap_or(""),
                     cred.domain.as_deref().unwrap_or("")
                 );
-                let mut e = emitter.event(Payload::Credential(attempt));
+                let mut e = boxed::event(emitter, Payload::Credential(attempt));
                 e.event.action = Some("snmp-credential".into());
                 vec![Item {
                     source: c.conn.peer.ip(),
@@ -216,7 +217,7 @@ impl Mapper {
                         .collect::<Vec<_>>()
                         .join(",")
                 );
-                let mut e = emitter.event(Payload::Snmp(d));
+                let mut e = boxed::event(emitter, Payload::Snmp(d));
                 e.event.action = Some("snmp-set".into());
                 vec![Item {
                     source: s.peer.ip(),
@@ -247,7 +248,7 @@ impl Mapper {
                     }),
                 );
                 let category = format!("notification:{}", variant_name(&n.pdu_type));
-                let mut e = emitter.event(Payload::Snmp(d));
+                let mut e = boxed::event(emitter, Payload::Snmp(d));
                 e.event.action = Some("snmp-notification".into());
                 vec![Item {
                     source: n.peer.ip(),
@@ -293,7 +294,7 @@ impl Mapper {
                     source: a.peer.ip(),
                     category,
                     dedup,
-                    event: Some(emitter.event(Payload::Anomaly(d))),
+                    event: Some(boxed::event(emitter, Payload::Anomaly(d))),
                 }]
             }
             SnmpEvent::Amplification(a) => {
@@ -315,7 +316,7 @@ impl Mapper {
                     source: a.peer.ip(),
                     dedup: category.clone(),
                     category,
-                    event: Some(emitter.event(Payload::Anomaly(d))),
+                    event: Some(boxed::event(emitter, Payload::Anomaly(d))),
                 }]
             }
             SnmpEvent::Walk(w) => {
@@ -334,7 +335,7 @@ impl Mapper {
                     d.user = Some(text(u));
                 }
                 d.extra.insert("walk".into(), v);
-                let mut e = emitter.event(Payload::Snmp(d));
+                let mut e = boxed::event(emitter, Payload::Snmp(d));
                 e.event.action = Some("snmp-walk-summary".into());
                 vec![Item {
                     source: w.peer,

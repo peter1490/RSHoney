@@ -5,7 +5,7 @@
 # place); the TLS persona, the certificate and every bound below are the farm's, not observed.
 persona: captured-vsftpd-3.0.5
 tls:
-  tls_persona: illustrative-modern
+  tls_persona: captured-vsftpd-3.0.5
   certificate: ftp
 filesystem:
   seed: captured-vsftpd-3.0.5
@@ -17,7 +17,8 @@ filesystem:
 data:
   any_peer: false
   wait_ms: 30000
-  max_listeners: 2
+  # Over the whole session: the longest replayed conversation (`list-jsmith`) opens 28.
+  max_listeners: 64
 capture:
   max_upload_bytes: 262144
   event_queue: 1024

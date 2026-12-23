@@ -1,0 +1,80 @@
+---
+# The farm's account, directories, secrets and configuration. Imported by
+# main.yml, and run by deploy/tests/config so that the configuration is checked
+# with the owners and modes the node will really have.
+- name: Create the rsh-farm account
+  ansible.builtin.user:
+    name: "{{ farm_user }}"
+    uid: "{{ farm_uid }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    password: "!"
+
+- name: Storage
+  ansible.builtin.import_tasks: storage.yml
+
+- name: Create the configuration and catalogue directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0750"
+  loop:
+    - "{{ farm_config_dir }}"
+    - "{{ farm_config_dir }}/catalog"
+    - "{{ farm_config_dir }}/catalog/personas"
+    - "{{ farm_config_dir }}/catalog/bundles"
+    - "{{ farm_config_dir }}/catalog/descriptors"
+    - "{{ farm_config_dir }}/catalog/tls"
+    - "{{ farm_config_dir }}/catalog/certificates"
+
+- name: Install the catalogue from the controller
+  when: farm_catalog_src | length > 0
+  ansible.builtin.copy:
+    src: "{{ farm_catalog_src }}/"
+    dest: "{{ farm_config_dir }}/catalog/"
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0640"
+    directory_mode: "0750"
+  notify: Restart rsh-farm
+
+- name: Install secrets from the secret store
+  no_log: true
+  ansible.builtin.copy:
+    dest: "{{ farm_config_dir }}/{{ item.file }}"
+    content: "{{ lookup('rsh_secret', item.ref) }}\n"
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0440"
+  loop:
+    - { file: bus.creds, ref: "{{ farm_bus_creds_ref }}" }
+    - { file: bus-ca.pem, ref: "{{ farm_bus_ca_ref }}" }
+    - { file: control-ca.pem, ref: "{{ farm_control_ca_ref }}" }
+    - { file: node-token, ref: "{{ farm_node_token_ref }}" }
+    - { file: s3-access-key-id, ref: "{{ farm_s3_access_key_id_ref }}" }
+    - { file: s3-secret-access-key, ref: "{{ farm_s3_secret_access_key_ref }}" }
+    - { file: recorder.key, ref: "{{ farm_recorder_key_ref }}" }
+  notify: Restart rsh-farm
+
+# The hub refuses a private key that its group can read: owned by the service.
+- name: Install the tunnel hub key
+  no_log: true
+  ansible.builtin.copy:
+    dest: "{{ farm_config_dir }}/hub.key"
+    content: "{{ lookup('rsh_secret', farm_hub_key_ref) }}\n"
+    owner: "{{ farm_user }}"
+    group: "{{ farm_user }}"
+    mode: "0400"
+  notify: Restart rsh-farm
+
+- name: Write the rsh-farm configuration
+  ansible.builtin.template:
+    src: farm.yaml.j2
+    dest: "{{ farm_config_dir }}/farm.yaml"
+    owner: root
+    group: "{{ farm_user }}"
+    mode: "0640"
+  notify: Restart rsh-farm

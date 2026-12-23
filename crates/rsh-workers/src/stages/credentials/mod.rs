@@ -44,9 +44,9 @@ use serde::{Deserialize, Serialize};
 
 pub use sources::{
     CredentialSources, DefaultsSource, DirectorySource, FileDefaultsSource, FileDirectorySource,
-    FileHoneySource, HoneyEntry, HoneySource, KeyFile, KeyFileEntry, MAX_KEY_FILE_BYTES, MAX_KEY_FILE_KEYS, MAX_KEY_ID_BYTES,
-    MemoryDefaultsSource, MemoryDirectorySource, MemoryHoneySource, load_encryption_keys,
-    load_key_file,
+    FileHoneySource, HoneyEntry, HoneySource, KeyFile, KeyFileEntry, MAX_KEY_FILE_BYTES,
+    MAX_KEY_FILE_KEYS, MAX_KEY_ID_BYTES, MemoryDefaultsSource, MemoryDirectorySource,
+    MemoryHoneySource, load_encryption_keys, load_key_file,
 };
 
 use crate::annotations::CredentialAnnotation;
@@ -152,7 +152,10 @@ struct Shared {
 pub fn registration() -> StageRegistration {
     StageRegistration::new(SPEC, |setup| {
         let cfg: CredentialsConfig = setup.parse_config()?;
-        let given = setup.services.get::<CredentialSources>().unwrap_or_default();
+        let given = setup
+            .services
+            .get::<CredentialSources>()
+            .unwrap_or_default();
         let setup_err = |m: String| WorkerError::setup(NAME, m);
 
         let mut ephemeral = false;
@@ -161,7 +164,9 @@ pub fn registration() -> StageRegistration {
             (None, Some(p)) => Arc::new(load_key_file(p).map_err(setup_err)?),
             (None, None) if cfg.allow_ephemeral_keys => {
                 ephemeral = true;
-                Arc::new(rsh_credintel::InMemoryKeyProvider::generate(setup.env.as_ref()))
+                Arc::new(rsh_credintel::InMemoryKeyProvider::generate(
+                    setup.env.as_ref(),
+                ))
             }
             (None, None) => {
                 return Err(setup_err(
@@ -193,7 +198,9 @@ pub fn registration() -> StageRegistration {
                     .clone()
                     .map(|p| Arc::new(FileDirectorySource::new(p)) as Arc<dyn DirectorySource>)
             });
-        if let Some(d) = &directory && let Some(snap) = d.snapshot().map_err(setup_err)? {
+        if let Some(d) = &directory
+            && let Some(snap) = d.snapshot().map_err(setup_err)?
+        {
             intel
                 .directory()
                 .install(&snap)
@@ -430,7 +437,9 @@ impl Credentials {
         if let Some(h) = ev.rshoney.http.as_mut() {
             for f in h.request_headers.iter_mut().flatten() {
                 let hit = f.name.as_deref().is_some_and(|n| {
-                    cfg.redact_headers.iter().any(|r| r.eq_ignore_ascii_case(n.trim()))
+                    cfg.redact_headers
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(n.trim()))
                 });
                 if let (true, Some(v)) = (hit, f.value.as_mut()) {
                     let old = std::mem::replace(v, scrub::redact_auth_value(v));
@@ -441,7 +450,9 @@ impl Credentials {
         }
         if let Some(l) = ev.rshoney.line.as_mut() {
             let hit = l.verb.as_deref().is_some_and(|v| {
-                cfg.redact_line_verbs.iter().any(|r| r.eq_ignore_ascii_case(v.trim()))
+                cfg.redact_line_verbs
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(v.trim()))
             });
             if hit {
                 if let Some(a) = l.argument.as_mut() {
@@ -450,10 +461,7 @@ impl Credentials {
                 }
                 if let Some(r) = l.raw.as_mut() {
                     let verb = l.verb.clone().unwrap_or_default();
-                    scrub::wipe(std::mem::replace(
-                        r,
-                        format!("{verb} {}", scrub::REDACTED),
-                    ));
+                    scrub::wipe(std::mem::replace(r, format!("{verb} {}", scrub::REDACTED)));
                     count += 1;
                 }
             }
@@ -490,7 +498,9 @@ impl Credentials {
         let every = i64::try_from(self.shared.cfg.directory_reload_secs.max(1))
             .unwrap_or(i64::MAX)
             .saturating_mul(1000);
-        if let Some(last) = self.last_directory_poll && now.unix_millis().saturating_sub(last.unix_millis()) < every {
+        if let Some(last) = self.last_directory_poll
+            && now.unix_millis().saturating_sub(last.unix_millis()) < every
+        {
             return;
         }
         self.last_directory_poll = Some(now);
@@ -500,7 +510,11 @@ impl Credentials {
             let Some(snap) = src.snapshot()? else {
                 return Ok(None);
             };
-            if intel.directory().version().is_some_and(|v| v >= snap.version) {
+            if intel
+                .directory()
+                .version()
+                .is_some_and(|v| v >= snap.version)
+            {
                 return Ok(None);
             }
             intel
@@ -539,7 +553,11 @@ impl Stage for Credentials {
         let needles = scrub::Needles::of(&captured);
         let obs_ctx = context(ev);
         let subject = FindingSubject {
-            source_ip: ev.source.as_ref().and_then(|s| s.ip).map(|ip| ip.to_string()),
+            source_ip: ev
+                .source
+                .as_ref()
+                .and_then(|s| s.ip)
+                .map(|ip| ip.to_string()),
             session_id: Some(obs_ctx.session_id.clone()).filter(|s| !s.is_empty()),
             decoy_id: Some(obs_ctx.decoy_id.clone()).filter(|d| d != "unknown"),
             event_key: Some(item.key.clone()),
@@ -587,7 +605,10 @@ impl Stage for Credentials {
             }
             Err(e) => {
                 // Fail closed: no protected copy, so no copy at all.
-                if let Some(c) = item.event.as_mut().and_then(|ev| ev.rshoney.credential.as_mut())
+                if let Some(c) = item
+                    .event
+                    .as_mut()
+                    .and_then(|ev| ev.rshoney.credential.as_mut())
                 {
                     capture::wipe_clear(c);
                     c.redact_clear_secret();
@@ -616,7 +637,9 @@ impl Stage for Credentials {
         if every == 0 {
             return Ok(());
         }
-        let every_ms = i64::try_from(every).unwrap_or(i64::MAX).saturating_mul(1000);
+        let every_ms = i64::try_from(every)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(1000);
         let due = self
             .last_sweep
             .is_none_or(|l| now.unix_millis().saturating_sub(l.unix_millis()) >= every_ms);

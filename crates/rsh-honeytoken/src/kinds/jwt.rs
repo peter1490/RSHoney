@@ -1,5 +1,5 @@
-//! JSON web tokens signed with a decoy key: HS256/384/512, RS256/384/512 (RSASSA-PKCS1-v1_5)
-//! and ES256/ES384 (ECDSA, deterministic nonces per RFC 6979).
+//! JSON web tokens signed with a decoy key: HS256/384/512, RS256/384/512 (RSASSA-PKCS1-v1_5),
+//! ES256/ES384 (ECDSA, deterministic nonces per RFC 6979) and EdDSA over Ed25519 (RFC 8037).
 //!
 //! The envelope lives in the `jti` claim (any text format the product uses for it); header
 //! and claims, their order and literal values come from the descriptor. Recognition needs no
@@ -26,7 +26,7 @@ use crate::kind::{
     AssembleContext, Assembled, Carrier, CarrierDomain, DecoyKeyPair, TokenKind, check_ident,
 };
 use crate::kinds::der;
-use crate::kinds::pem::{p256_pkcs8_der, p256_public, p256_spki_der};
+use crate::kinds::pem::{ED25519_PKCS8_PREFIX, p256_pkcs8_der, p256_public, p256_spki_der};
 use crate::kinds::rsa::{self, RsaHash, RsaKey};
 use crate::spec::FormatSpec;
 use crate::types::KindClass;
@@ -53,6 +53,8 @@ pub enum JwtAlgorithm {
     ES256,
     /// ECDSA P-384 with SHA-384.
     ES384,
+    /// Ed25519, under the JOSE name `EdDSA` (RFC 8037).
+    EdDSA,
 }
 
 impl JwtAlgorithm {
@@ -66,6 +68,7 @@ impl JwtAlgorithm {
             JwtAlgorithm::RS512 => "RS512",
             JwtAlgorithm::ES256 => "ES256",
             JwtAlgorithm::ES384 => "ES384",
+            JwtAlgorithm::EdDSA => "EdDSA",
         }
     }
 
@@ -104,6 +107,8 @@ enum AsymKey {
     Rsa(RsaKey),
     P256(Zeroizing<Vec<u8>>),
     P384(Zeroizing<Vec<u8>>),
+    /// The seed.
+    Ed25519(Zeroizing<[u8; 32]>),
 }
 
 fn derive_asym(
@@ -137,6 +142,12 @@ fn derive_asym(
             })
             .map(AsymKey::P384)
             .ok_or_else(|| fail("no P-384 scalar")),
+        JwtAlgorithm::EdDSA => {
+            let drawn = Zeroizing::new(secret(&format!("{ASYM_LABEL}/ed25519"), 32));
+            <[u8; 32]>::try_from(drawn.as_slice())
+                .map(|seed| AsymKey::Ed25519(Zeroizing::new(seed)))
+                .map_err(|_| fail("Ed25519 seed"))
+        }
         _ => Err(fail("not an asymmetric algorithm")),
     }
 }
@@ -163,6 +174,10 @@ fn sign_asym(algorithm: JwtAlgorithm, key: &AsymKey, data: &[u8]) -> Result<Vec<
             let sk = p384::ecdsa::SigningKey::from_slice(d).map_err(|_| fail("P-384 key"))?;
             let sig: p384::ecdsa::Signature = sk.sign(data);
             Ok(sig.to_bytes().to_vec())
+        }
+        AsymKey::Ed25519(seed) => {
+            let sk = ed25519_dalek::SigningKey::from_bytes(seed);
+            Ok(ed25519_dalek::Signer::sign(&sk, data).to_bytes().to_vec())
         }
     }
 }
@@ -227,6 +242,26 @@ fn key_pair(algorithm: JwtAlgorithm, key: &AsymKey) -> Result<DecoyKeyPair> {
                     "use": "sig",
                     "x": b64u(x.unwrap_or_default()),
                     "y": b64u(y.unwrap_or_default()),
+                }),
+            )
+        }
+        AsymKey::Ed25519(seed) => {
+            let public = ed25519_dalek::SigningKey::from_bytes(seed)
+                .verifying_key()
+                .to_bytes();
+            let mut private = ED25519_PKCS8_PREFIX.to_vec();
+            private.extend_from_slice(seed.as_slice());
+            // id-Ed25519, 1.3.101.112 (RFC 8410).
+            let alg = der::sequence(&[&der::oid(&[0x2b, 0x65, 0x70])]);
+            (
+                private,
+                der::sequence(&[&alg, &der::bit_string(&public)]),
+                serde_json::json!({
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "alg": algorithm.name(),
+                    "use": "sig",
+                    "x": b64u(&public),
                 }),
             )
         }

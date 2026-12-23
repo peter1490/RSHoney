@@ -1,0 +1,293 @@
+name: nginx-1.28.3
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-22T15:52:48Z.
+versions:
+- TLSv1.3
+- TLSv1.2
+cipher_suites:
+- TLS_AES_128_GCM_SHA256
+- TLS_AES_256_GCM_SHA384
+- TLS_CHACHA20_POLY1305_SHA256
+- TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+- TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+- TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256
+- TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA
+- TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA
+- TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA256
+- TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA384
+- TLS_RSA_WITH_AES_128_GCM_SHA256
+- TLS_RSA_WITH_AES_256_GCM_SHA384
+- TLS_RSA_WITH_AES_128_CBC_SHA
+- TLS_RSA_WITH_AES_256_CBC_SHA
+- TLS_RSA_WITH_AES_128_CBC_SHA256
+- TLS_RSA_WITH_AES_256_CBC_SHA256
+- TLS_RSA_WITH_AES_128_CCM
+- TLS_RSA_WITH_AES_256_CCM
+- TLS_RSA_WITH_CAMELLIA_128_CBC_SHA
+- TLS_RSA_WITH_CAMELLIA_256_CBC_SHA
+- TLS_RSA_WITH_ARIA_128_GCM_SHA256
+- TLS_RSA_WITH_ARIA_256_GCM_SHA384
+- TLS_ECDHE_RSA_WITH_ARIA_128_GCM_SHA256
+- TLS_ECDHE_RSA_WITH_ARIA_256_GCM_SHA384
+- TLS_ECDHE_RSA_WITH_CAMELLIA_128_CBC_SHA256
+- TLS_ECDHE_RSA_WITH_CAMELLIA_256_CBC_SHA384
+- TLS_RSA_WITH_CAMELLIA_128_CBC_SHA256
+- TLS_RSA_WITH_CAMELLIA_256_CBC_SHA256
+cipher_preference: client
+tls13_without_common_suite: fail
+groups:
+- X25519MLKEM768
+- x25519
+- secp256r1
+- secp384r1
+- secp521r1
+- x448
+- ffdhe2048
+- ffdhe3072
+group_preference: server
+signature_schemes:
+- rsa_pss_rsae_sha256
+- rsa_pss_rsae_sha384
+- rsa_pss_rsae_sha512
+- rsa_pkcs1_sha256
+- rsa_pkcs1_sha384
+- rsa_pkcs1_sha512
+signature_preference: client
+tls12_missing_signature_algorithms: refuse
+dhe: null
+server_hello:
+  tls12_extensions:
+  - type: renegotiation_info
+    when: if_offered
+  - type: server_name
+    when: if_offered
+  - type: max_fragment_length
+    when: if_offered
+  - type: ec_point_formats
+    when: if_offered
+    data: '03000102'
+  - type: session_ticket
+    when: if_offered
+  - type: application_layer_protocol_negotiation
+    when: if_offered
+  - type: extended_master_secret
+    when: if_offered
+  tls13_extensions:
+  - type: supported_versions
+    when: if_offered
+  - type: key_share
+    when: if_offered
+  - type: pre_shared_key
+    when: if_offered
+  random: random
+  session_id:
+    mode: random
+    length: 32
+  session_id_with_ticket:
+    mode: empty
+  empty_extensions_block: omit
+  tls12_resumption_extensions: null
+encrypted_extensions:
+- type: server_name
+  when: if_offered
+- type: supported_groups
+  when: if_offered
+  data: 001011ec001d0017001e0018001901000101
+- type: application_layer_protocol_negotiation
+  when: if_offered
+encrypted_extensions_resumption: null
+hello_retry:
+  enabled: true
+  prefer_server_group: true
+  cookie_len: 0
+  extensions:
+  - type: supported_versions
+    when: if_offered
+  - type: key_share
+    when: if_offered
+alpn:
+  protocols:
+  - h2
+  - http/1.1
+  - http/1.0
+  - http/0.9
+  preference: server
+  on_no_overlap:
+    action: alert
+    level: 2
+    description: no_application_protocol
+    linger_ms: 0
+sni:
+  on_unknown:
+    action: continue
+  ack: any
+sessions:
+  tls12_tickets: true
+  tls12_ticket_lifetime_hint: 300
+  tls13_ticket_count: 2
+  tls13_ticket_lifetime: 300
+  tls13_ticket_nonce_len: 8
+  ticket_len: 256
+  tls12_session_id_resumption: false
+  tls12_ticket_resumption: true
+  tls12_renew_ticket_on_resumption: false
+  tls12_session_lifetime: 300
+  ems_mismatch:
+    action: continue
+  tls13_psk_resumption: true
+  tls13_ticket_use: reusable
+  tls13_ticket_age_tolerance_ms: null
+  tls13_ticket_count_on_resumption: 1
+  tls13_session_lifetime: null
+  tls12_resume_under_other_name: true
+  tls13_resume_under_other_name: true
+records:
+  max_fragment: 16384
+  handshake_fragment: 16384
+  coalesce_handshake: false
+  single_write_flight: true
+  initial_record_version:
+    mode: negotiated
+  gcm_explicit_nonce: sequence
+  tls13_compat_ccs: always
+downgrade:
+  sentinel: true
+  honor_fallback_scsv: true
+post_handshake:
+  renegotiation:
+    action: alert
+    level: 1
+    description: no_renegotiation
+    linger_ms: 0
+  client_renegotiation: refuse
+  heartbeat: ignore
+  reply_close_notify: true
+  hello_request: null
+reactions:
+  not_tls:
+    action: respond
+    data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e32382e330d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203135370d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302042616420526571756573743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e32382e333c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
+    linger_ms: 0
+  sslv2_hello:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  malformed_hello:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  unsupported_version:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  no_common_cipher:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  no_common_group:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  no_common_signature:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  no_null_compression:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  inappropriate_fallback:
+    action: alert
+    level: 2
+    description: inappropriate_fallback
+    linger_ms: 0
+  missing_extension:
+    action: alert
+    level: 2
+    description: missing_extension
+    linger_ms: 0
+  unexpected_message:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  bad_record:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  record_overflow:
+    action: alert
+    level: 2
+    description: record_overflow
+    linger_ms: 0
+  bad_record_mac:
+    action: alert
+    level: 2
+    description: bad_record_mac
+    linger_ms: 0
+  bad_key_exchange:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  bad_finished:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  bad_psk:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  bad_psk_binder:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  unimplemented:
+    action: alert
+    level: 2
+    description: internal_error
+    linger_ms: 0
+  timeout:
+    action: close
+  renegotiation_info_mismatch:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  not_tls_prefixed:
+  - prefixes:
+    - 'GET '
+    - 'POST '
+    - OPTIO
+    reaction:
+      action: respond
+      data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e32382e330d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203235350d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302054686520706c61696e20485454502072657175657374207761732073656e7420746f20485454505320706f72743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c63656e7465723e54686520706c61696e20485454502072657175657374207761732073656e7420746f20485454505320706f72743c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e32382e333c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
+      linger_ms: 0
+  - prefixes:
+    - 'HEAD '
+    reaction:
+      action: respond
+      data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e32382e330d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203235350d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a
+      linger_ms: 0
+limits:
+  handshake_timeout_ms: 15000
+  max_record_len: 18432
+  max_handshake_message: 65536
+  max_handshake_records: 512
+  max_empty_records: 32
+  max_warning_alerts: 32
+  max_captured_bytes: 65536
+  max_early_data: 65536
+  max_hang_ms: 120000
+  max_renegotiations: 16
+  max_queued_output: 65536

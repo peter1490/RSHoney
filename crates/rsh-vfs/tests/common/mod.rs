@@ -10,6 +10,48 @@ use rsh_vfs::*;
 
 pub const UNIX: &str = include_str!("../fixtures/illustrative-unix.yaml");
 pub const WINDOWS: &str = include_str!("../fixtures/illustrative-windows.yaml");
+/// A Windows tree with alternate data streams.
+pub const ADS: &str = r#"
+# UNVERIFIED — not captured from a reference system
+rules:
+  flavor: windows
+  case_sensitive: false
+  dotdot: lexical
+  max_component_len: 255
+  max_path_len: 260
+  max_depth: 64
+  max_symlink_hops: 31
+  drives: [C]
+  alternate_streams: true
+  strip_default_stream: true
+  short_names: true
+  dir_link_count: one
+  block_size: 4096
+defaults:
+  file_mode: "0644"
+  dir_mode: "0755"
+  symlink_mode: "0777"
+  uid: 0
+  gid: 0
+  file_attributes: [archive]
+  mtime: "2023-06-01T10:00:00Z"
+  dir_size: 0
+  first_inode: 5
+entries:
+  - path: 'C:\data\download.exe'
+    type: file
+    content: { inline: "MZmain" }
+    streams:
+      - { name: Zone.Identifier, content: { inline: "[ZoneTransfer]\r\nZoneId=3\r\n" } }
+  - { path: 'C:\data\plain.txt', type: file, content: { inline: "plain" } }
+  - { path: 'C:\data\readonly.txt', type: file, attributes: [readonly], content: { inline: "ro" } }
+  - { path: 'C:\temp', type: dir }
+  - path: 'C:\shared'
+    type: dir
+    attributes: [readonly]
+    streams:
+      - { name: meta, content: { inline: "dirmeta" } }
+"#;
 /// Content of the blob the Unix fixture references.
 pub const BLOB: &[u8] =
     b"-- MySQL dump 10.13  Distrib 5.7.42\n-- Host: localhost    Database: wordpress\n";
@@ -60,7 +102,10 @@ pub fn config(fs_id: &str, mode: WorldMode) -> VfsConfig {
             max_resident_worlds: 64,
             max_symlink_target_len: 4096,
             max_security_len: 64 * 1024,
+            max_security_bytes: 1024 * 1024,
+            max_security_bytes_per_actor: None,
             max_open_handles: 1024,
+            max_open_handles_per_actor: None,
             max_streams_per_file: 64,
         },
         atime: Default::default(),

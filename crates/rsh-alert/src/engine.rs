@@ -1,6 +1,10 @@
 //! The alert engine: evaluates rules over events, deduplicates firings into alerts,
 //! suppresses declared noise, re-notifies, auto-closes, and routes.
 
+mod reload;
+
+pub use reload::{ConfigDocument, MAX_DOCUMENT_BYTES, ReloadReport};
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -96,6 +100,18 @@ pub struct EngineStats {
     /// the same activity.
     #[serde(default)]
     pub superseded_closed: u64,
+    /// Notifications dropped by `overflow: drop`, over all destinations.
+    #[serde(default)]
+    pub notifications_dropped: u64,
+    /// Alerts left out of a digest because it was full, over all destinations.
+    #[serde(default)]
+    pub digest_alerts_omitted: u64,
+    /// Rule groups forgotten or refused for room, over all rules.
+    #[serde(default)]
+    pub groups_dropped: u64,
+    /// Reports of retired suppressions forgotten to keep within `max_suppression_reports`.
+    #[serde(default)]
+    pub suppression_reports_dropped: u64,
     /// Digests released to destinations.
     #[serde(default)]
     pub digests: u64,
@@ -145,6 +161,9 @@ pub struct EngineSnapshot {
     suppression: Vec<SuppressionReport>,
     stats: EngineStats,
     seq: u64,
+    /// Version of the configuration document in force when taken.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     state_store: Option<crate::state::MemoryStateExport>,
     #[serde(default)]
@@ -253,6 +272,10 @@ fn join_capped<'a>(it: impl Iterator<Item = &'a String>, total: usize) -> String
 /// The alert engine.
 pub struct Engine {
     env: Arc<dyn Env>,
+    /// Version of the configuration document in force.
+    active_version: Option<String>,
+    /// A restore brought back alerts of rules that are gone: the next tick closes them.
+    orphans: bool,
     pack: RulePack,
     rule_index: BTreeMap<String, usize>,
     config: EngineConfig,
@@ -313,6 +336,8 @@ impl Engine {
     fn empty(env: Arc<dyn Env>) -> Engine {
         Engine {
             env,
+            active_version: None,
+            orphans: false,
             pack: RulePack::default(),
             rule_index: BTreeMap::new(),
             config: EngineConfig::default(),
@@ -359,9 +384,13 @@ impl Engine {
             }
         }
         for (i, m) in config.mutes.iter().enumerate() {
-            if let Err(e) =
-                suppressor.add_mute(m.clone(), now, config.max_mute, &format!("mutes[{i}]"))
-            {
+            if let Err(e) = suppressor.add_mute(
+                m.clone(),
+                now,
+                config.max_mute,
+                config.mute_clock_tolerance,
+                &format!("mutes[{i}]"),
+            ) {
                 issues.push(e);
             }
         }
@@ -381,6 +410,8 @@ impl Engine {
         let lim = &config.limits;
         let mut engine = Engine {
             env,
+            active_version: None,
+            orphans: false,
             rule_index: BTreeMap::new(),
             entity_fields,
             time_path,
@@ -482,6 +513,10 @@ impl Engine {
             .zip(&self.rule_stats)
             .map(|(r, st)| (r.id.clone(), st.clone()))
             .collect();
+        for d in self.throttle.dests.values() {
+            s.notifications_dropped = s.notifications_dropped.saturating_add(d.stats.dropped);
+            s.digest_alerts_omitted = s.digest_alerts_omitted.saturating_add(d.stats.omitted);
+        }
         s
     }
 
@@ -545,10 +580,23 @@ impl Engine {
     /// further than `max_mute`.
     pub fn add_mute(&mut self, mute: MuteSpec) -> Result<(), ConfigError> {
         let now = self.now();
-        let max = self.config.max_mute;
+        let (max, tolerance) = (self.config.max_mute, self.config.mute_clock_tolerance);
         self.suppressor
-            .add_mute(mute, now, max, "mute")
-            .map_err(|e| ConfigError::Rejected(e.to_string()))
+            .add_mute(mute, now, max, tolerance, "mute")
+            .map_err(|e| ConfigError::Rejected(e.to_string()))?;
+        self.trim_reports();
+        Ok(())
+    }
+
+    /// Keeps the suppression reports within their cap.
+    fn trim_reports(&mut self) {
+        let forgotten = self
+            .suppressor
+            .trim(self.config.limits.max_suppression_reports);
+        self.stats.suppression_reports_dropped = self
+            .stats
+            .suppression_reports_dropped
+            .saturating_add(forgotten);
     }
 
     /// Ends a mute early (its report stays queryable).
@@ -582,6 +630,9 @@ impl Engine {
 
     /// Routes, then applies each destination's digest schedule and rate limit.
     fn deliver(&mut self, alert: &Alert, reason: NotifyReason, now: Timestamp) -> Vec<RoutedAlert> {
+        if alert.silenced {
+            return Vec::new();
+        }
         let routes = self.router.route(alert, reason, &self.ctx(Timestamp(0)));
         if routes.is_empty() {
             return routes;
@@ -685,6 +736,12 @@ impl Engine {
             carry.insert((r.id.clone(), r.version, r.kind.name().to_owned()), (s, st));
         }
         self.install_rules(pack, carry, now);
+        self.close_orphans(now)
+    }
+
+    /// Closes the open alerts of rules that are not in the pack.
+    fn close_orphans(&mut self, now: Timestamp) -> Vec<AlertAction> {
+        self.orphans = false;
         let gone: Vec<String> = self
             .open
             .iter()
@@ -723,6 +780,7 @@ impl Engine {
         alert.superseded_by = superseded_by;
         self.closed_index.insert(key.to_owned(), alert.id.clone());
         self.stats.closed += 1;
+        closing(&mut alert);
         let routes = self.deliver(&alert, NotifyReason::Closed, now);
         Some(AlertAction::Closed { alert, routes })
     }
@@ -908,6 +966,7 @@ impl Engine {
                     let obs = st.observe(spec, parts.join("\u{1f}"), entry, now, wl);
                     rs.late_events += u64::from(obs.late);
                     rs.groups_evicted += u64::from(obs.group_evicted);
+                    self.stats.groups_dropped += u64::from(obs.group_evicted);
                     rs.entries_evicted += obs.entries_evicted;
                     if let Some(hit) = obs.hit {
                         firings.push(Firing {
@@ -967,6 +1026,7 @@ impl Engine {
                     );
                     rs.late_events += u64::from(obs.late);
                     rs.groups_evicted += u64::from(obs.group_evicted);
+                    self.stats.groups_dropped += u64::from(obs.group_evicted);
                     rs.entries_evicted += obs.entries_evicted;
                     if let Some(chain) = obs.chain {
                         let mut entities = Entities::default();
@@ -1006,6 +1066,7 @@ impl Engine {
                         && !st.observe(render_parts(&spec.by), now)
                     {
                         rs.groups_refused += 1;
+                        self.stats.groups_dropped += 1;
                     }
                 }
                 RuleKind::FirstSeen(spec) => {
@@ -1087,7 +1148,14 @@ impl Engine {
     /// Advances the engine clock: absence rules, window expiry, re-notifications due,
     /// auto-close, mute and maintenance expiry.
     pub fn tick(&mut self, now: SystemTime) -> Vec<AlertAction> {
-        self.tick_at(Timestamp::from_system(now))
+        let now = Timestamp::from_system(now);
+        let mut actions = if self.orphans {
+            self.close_orphans(now)
+        } else {
+            Vec::new()
+        };
+        actions.extend(self.tick_at(now));
+        actions
     }
 
     fn tick_at(&mut self, now: Timestamp) -> Vec<AlertAction> {
@@ -1157,7 +1225,8 @@ impl Engine {
                 }
                 continue;
             }
-            if alert.pending_firings == 0 {
+            // A silent mute covering the latest firing hides that one, not those before it.
+            if alert.pending_firings == 0 || (alert.silenced && !alert.notify_pending) {
                 continue;
             }
             let intervals = rule
@@ -1174,6 +1243,8 @@ impl Engine {
             alert.notifications = alert.notifications.saturating_add(1);
             alert.last_notified_at = now;
             alert.pending_firings = 0;
+            alert.notify_pending = false;
+            alert.silenced = false;
             let alert = alert.clone();
             self.stats.renotified += 1;
             let routes = self.deliver(&alert, NotifyReason::Renotified, now);
@@ -1221,7 +1292,7 @@ impl Engine {
 
     fn dispatch(&mut self, firings: Vec<Firing<'_>>, now: Timestamp) -> Vec<AlertAction> {
         let mut actions = Vec::new();
-        let mut survivors: Vec<(Firing<'_>, String, Vec<String>)> = Vec::new();
+        let mut survivors: Vec<(Firing<'_>, String, Vec<String>, bool)> = Vec::new();
         let lim = self.config.limits.clone();
         for f in firings {
             let Some(rule) = self.pack.rules.get(f.rule) else {
@@ -1237,7 +1308,10 @@ impl Engine {
                 .suppressor
                 .matches(&rule.id, rule.severity, &f.doc, &ctx, now);
             if by.is_empty() {
-                survivors.push((f, key, parts));
+                let silenced = self
+                    .suppressor
+                    .silences(&rule.id, rule.severity, &f.doc, &ctx, now);
+                survivors.push((f, key, parts, silenced));
                 continue;
             }
             let vars = RenderVars {
@@ -1257,27 +1331,42 @@ impl Engine {
                 entities: f.entities.clone(),
                 by,
             };
-            self.suppressor.record(
+            let forgotten = self.suppressor.record(
                 &firing,
                 lim.max_suppressed_samples,
                 lim.max_suppression_reports,
             );
+            self.stats.suppression_reports_dropped += forgotten;
             self.stats.suppressed += 1;
             if let Some(rs) = self.rule_stats.get_mut(f.rule) {
                 rs.suppressed += 1;
             }
             actions.push(AlertAction::Suppressed { firing });
         }
+        // The most severe of each group, of all firings and of those that will be told: a
+        // silently muted one takes nothing from one that is told, so that a mute hides only
+        // what it matches.
         let mut best: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
-        for (f, _, _) in &survivors {
+        let mut best_told: BTreeMap<String, crate::alert::Severity> = BTreeMap::new();
+        for (f, _, _, silenced) in &survivors {
             if let Some(rule) = self.pack.rules.get(f.rule)
                 && let Some(x) = &rule.exclusive
             {
                 let e = best.entry(x.clone()).or_insert(rule.severity);
                 *e = (*e).max(rule.severity);
+                if !silenced {
+                    let e = best_told.entry(x.clone()).or_insert(rule.severity);
+                    *e = (*e).max(rule.severity);
+                }
             }
         }
-        for (f, key, parts) in survivors {
+        // The alerts this event fires, and whether mutes cover all of each one's firings: an
+        // alert of a group is judged as this event leaves it, whatever the order of the rules.
+        let mut fired: BTreeMap<String, bool> = BTreeMap::new();
+        for (_, key, _, silenced) in &survivors {
+            *fired.entry(key.clone()).or_insert(true) &= *silenced;
+        }
+        for (f, key, parts, silenced) in survivors {
             let Some(rule) = self.pack.rules.get(f.rule) else {
                 continue;
             };
@@ -1285,7 +1374,7 @@ impl Engine {
             let mut superseded = rule
                 .exclusive
                 .as_ref()
-                .and_then(|x| best.get(x))
+                .and_then(|x| if silenced { &best } else { &best_told }.get(x))
                 .is_some_and(|b| severity < *b);
             let activity = self.activity_of(rule, &f, &parts);
             let slot = match (&rule.exclusive, &activity) {
@@ -1305,9 +1394,10 @@ impl Engine {
                         continue;
                     }
                     if let Some(a) = self.open.peek(k) {
-                        if a.severity > severity {
+                        let muted = fired.get(k).copied().unwrap_or(a.silenced);
+                        if a.severity > severity && (silenced || self.still_heard(a, muted, now)) {
                             superseded = true;
-                        } else if a.severity < severity {
+                        } else if a.severity < severity && (!silenced || muted) {
                             lower.push(k.clone());
                         }
                     }
@@ -1320,7 +1410,7 @@ impl Engine {
                 }
                 continue;
             }
-            let out = self.upsert(f, key.clone(), parts, activity, now);
+            let out = self.upsert(f, key.clone(), parts, activity, silenced, now);
             actions.extend(out);
             if !lower.is_empty() {
                 let by = self.open.peek(&key).map(|a| a.id.clone());
@@ -1337,6 +1427,27 @@ impl Engine {
         actions
     }
 
+    /// Whether `alert` still speaks for its activity to those who are told: its latest
+    /// firing is one no silent mute covers (`muted` is false), or such a firing is recent,
+    /// within the interval after which the alert is notified again (always, for one that
+    /// never is). With a mute on some sources only, the latest firing alone would change the
+    /// answer at each event.
+    fn still_heard(&self, alert: &Alert, muted: bool, now: Timestamp) -> bool {
+        if !muted {
+            return true;
+        }
+        let Some(heard) = alert.unmuted_at else {
+            return false;
+        };
+        let intervals = self
+            .rule_index
+            .get(&alert.rule_id)
+            .and_then(|i| self.pack.rules.get(*i))
+            .and_then(|r| r.renotify.as_deref())
+            .unwrap_or(&self.config.renotify);
+        renotify_due(intervals, alert.notifications).is_none_or(|d| now.since(heard) < d)
+    }
+
     fn new_id(&self) -> String {
         let mut b = [0u8; 16];
         self.env.fill_random(&mut b);
@@ -1349,6 +1460,7 @@ impl Engine {
         key: String,
         parts: Vec<String>,
         activity: Option<String>,
+        silenced: bool,
         now: Timestamp,
     ) -> Vec<AlertAction> {
         let mut out = Vec::new();
@@ -1365,8 +1477,13 @@ impl Engine {
             alert.entities.merge(&f.entities, lim.max_entities_per_kind);
             alert.rule_version = rule.version;
             alert.severity = rule.severity;
+            alert.silenced = silenced;
             alert.updated_at = now;
             alert.pending_firings = alert.pending_firings.saturating_add(1);
+            alert.notify_pending |= !silenced;
+            if !silenced {
+                alert.unmuted_at = Some(now);
+            }
             let vars = RenderVars {
                 rule,
                 vars: &f.vars,
@@ -1375,18 +1492,31 @@ impl Engine {
             };
             alert.summary = rule.summary.render(&f.doc, &vars, lim.max_summary_bytes);
             let intervals = rule.renotify.as_deref().unwrap_or(&self.config.renotify);
-            let due = renotify_due(intervals, alert.notifications)
-                .is_some_and(|d| now.since(alert.last_notified_at) >= d);
+            // A silenced firing notifies nobody and counts for nothing in the schedule. The
+            // first one no mute covers is the alert's first notification when there was
+            // none, whatever the schedule says.
+            let first = alert.notifications == 0;
+            let due = !silenced
+                && (first
+                    || renotify_due(intervals, alert.notifications)
+                        .is_some_and(|d| now.since(alert.last_notified_at) >= d));
             if due {
                 alert.notifications = alert.notifications.saturating_add(1);
                 alert.last_notified_at = now;
                 alert.pending_firings = 0;
+                alert.notify_pending = false;
             }
             let alert = alert.clone();
+            self.open.set_rank(&key, alert.severity as u8);
             self.stats.updated += 1;
             if due {
                 self.stats.renotified += 1;
-                let routes = self.deliver(&alert, NotifyReason::Renotified, now);
+                let reason = if first {
+                    NotifyReason::Opened
+                } else {
+                    NotifyReason::Renotified
+                };
+                let routes = self.deliver(&alert, reason, now);
                 out.push(AlertAction::Updated {
                     alert,
                     renotified: true,
@@ -1431,13 +1561,16 @@ impl Engine {
             dedup_key: key.clone(),
             dedup_values: parts,
             status: AlertStatus::Open,
+            silenced,
             opened_at: now,
             updated_at: now,
             closed_at: None,
             close_reason: None,
-            notifications: 1,
+            notifications: u32::from(!silenced),
             last_notified_at: now,
             pending_firings: 0,
+            notify_pending: false,
+            unmuted_at: (!silenced).then_some(now),
             previous_alert: self.closed_index.peek(&key).cloned(),
             exclusive_group: activity.as_ref().and(rule.exclusive.clone()),
             activity,
@@ -1449,7 +1582,20 @@ impl Engine {
         self.stats.opened += 1;
         self.ids.insert(alert.id.clone(), key.clone());
         self.index_add(&alert);
-        if let Some((old_key, mut old)) = self.open.insert(key, alert.clone()) {
+        let evicted = self
+            .open
+            .insert_ranked(key, alert.clone(), alert.severity as u8);
+        // With everything open more severe than it, the new alert is the one without room:
+        // it is announced, then closed.
+        let no_room = evicted.as_ref().is_some_and(|(_, old)| old.id == alert.id);
+        if no_room {
+            let routes = self.deliver(&alert, NotifyReason::Opened, now);
+            out.push(AlertAction::Opened {
+                alert: alert.clone(),
+                routes,
+            });
+        }
+        if let Some((old_key, mut old)) = evicted {
             self.ids.remove(&old.id);
             self.index_remove(&old);
             old.status = AlertStatus::Closed;
@@ -1458,11 +1604,14 @@ impl Engine {
             self.closed_index.insert(old_key, old.id.clone());
             self.stats.closed += 1;
             self.stats.open_alerts_evicted += 1;
+            closing(&mut old);
             let routes = self.deliver(&old, NotifyReason::Closed, now);
             out.push(AlertAction::Closed { alert: old, routes });
         }
-        let routes = self.deliver(&alert, NotifyReason::Opened, now);
-        out.push(AlertAction::Opened { alert, routes });
+        if !no_room {
+            let routes = self.deliver(&alert, NotifyReason::Opened, now);
+            out.push(AlertAction::Opened { alert, routes });
+        }
         out
     }
 
@@ -1499,6 +1648,7 @@ impl Engine {
             suppression: self.suppressor.reports.values().cloned().collect(),
             stats: self.stats.clone(),
             seq: self.seq,
+            config_version: self.active_version.clone(),
             state_store: self.store.snapshot_entries(),
             throttle: self.throttle.clone(),
         }
@@ -1538,7 +1688,10 @@ impl Engine {
                     }
                     RuleState::Stateless => {}
                 }
-                enabled.insert(r.id.clone(), r.enabled);
+                // A configuration document says which rules are enabled.
+                if self.active_version.is_none() {
+                    enabled.insert(r.id.clone(), r.enabled);
+                }
                 carry.insert((r.id, r.version, r.kind), (state, r.stats));
                 report.restored_rules.push(label);
             } else {
@@ -1551,13 +1704,18 @@ impl Engine {
             self.pack.set_enabled(&id, en);
         }
         let mut open = snap.open_alerts;
-        open.set_cap(lim.max_open_alerts);
+        open.rerank(|a| a.severity as u8);
+        let evicted = open.set_cap(lim.max_open_alerts);
         self.ids = open
             .iter()
             .map(|(k, a)| (a.id.clone(), k.clone()))
             .collect();
         report.open_alerts = open.len();
         self.open = open;
+        self.orphans = self
+            .open
+            .iter()
+            .any(|(_, a)| !self.rule_index.contains_key(&a.rule_id));
         self.rebuild_index();
         self.throttle = snap.throttle;
         let mut closed = snap.closed_index;
@@ -1568,17 +1726,28 @@ impl Engine {
                 .reports
                 .insert((r.kind.clone(), r.id.clone()), r);
         }
-        let max = self.config.max_mute;
-        for m in snap.mutes {
+        let (max, tolerance) = (self.config.max_mute, self.config.mute_clock_tolerance);
+        // Under a configuration document, mutes and windows are its own: one removed from it
+        // must not come back from a snapshot.
+        let (mutes, maintenance) = if self.active_version.is_none() {
+            (snap.mutes, snap.maintenance)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        for m in mutes {
             if self.suppressor.mutes().iter().any(|x| x.id == m.id) {
                 continue;
             }
             let id = m.id.clone();
-            if self.suppressor.add_mute(m, now, max, "mute").is_err() {
+            if self
+                .suppressor
+                .add_mute(m, now, max, tolerance, "mute")
+                .is_err()
+            {
                 report.rejected_suppressions.push(format!("mute {id}"));
             }
         }
-        for w in snap.maintenance {
+        for w in maintenance {
             if self.suppressor.maintenance().iter().any(|x| x.id == w.id) {
                 continue;
             }
@@ -1593,6 +1762,7 @@ impl Engine {
                     .push(format!("maintenance {id}"));
             }
         }
+        self.suppressor.refresh_active();
         if let Some(entries) = snap.state_store
             && let Err(e) = self.store.restore_entries(entries)
         {
@@ -1600,6 +1770,11 @@ impl Engine {
             report.warnings.push(format!("state store: {e}"));
         }
         self.stats = snap.stats;
+        self.stats.open_alerts_evicted = self
+            .stats
+            .open_alerts_evicted
+            .saturating_add(u64::try_from(evicted).unwrap_or(u64::MAX));
+        self.trim_reports();
         self.seq = self.seq.max(snap.seq);
         Ok(report)
     }
@@ -1642,6 +1817,14 @@ pub(crate) fn process_with_clock(
 /// Engine tick helper for back-testing.
 pub(crate) fn tick_with_clock(engine: &mut Engine, now: Timestamp) -> Vec<AlertAction> {
     engine.tick_at(now)
+}
+
+/// Who was told an alert opened is told it closed: a silent mute covers firings, and the
+/// latest one being covered hides nothing else.
+fn closing(alert: &mut Alert) {
+    if alert.notifications > 0 {
+        alert.silenced = false;
+    }
 }
 
 #[cfg(test)]

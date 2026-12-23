@@ -24,22 +24,35 @@ Record keys (deterministic; sinks deduplicate by key):
 | closed | `alert:<alr_id>:closed` |
 | rate-cap notice | `alert:rate-cap:<rule>:<window start ms>` |
 
+`<alr_id>` is the engine's, with one exception: an alert raised by a session record and
+deduplicated on that session takes its id from a digest of its dedup key. A session closed a
+second time after a crash is then the same alert, not a new one. Such an alert has no
+`previous_alert` line.
+
 `AlertRecord` has no identifier or status field: the first reason line is `alert_id: alr_…`,
 the second `action: opened|renotified|updated|closed`, then `rule`, `count`, `seen`, `summary`,
 entity lists (`sources`, `decoys`, `vulnerabilities`, `tokens`, `users`, `artifacts`, `sensors`),
 `previous_alert`, `evidence` (event ids or digests). `sessions` and `actors` carry the alert's
 entities; `dedup_key` is rsh-alert's (`<rule>/<hash>`).
 
+`sessions` holds at most `text.max_listed` of them. `sessions_total` says how many the alert has,
+at least, and `sessions_cut` that the list does not hold every one (also when the engine's own
+bounded sets overflowed). The alert rows keep both, so that the API can say the list is cut and
+look the others up (rsh-store `Jobs::alert_sessions`, by the grouping the `dedup_key` stands
+for; `stage_alert` checks that both compute the same digest).
+
 ## Partition: `Single`
 
 The default model needs a global view: first-seen values (`high.new-tool` style), sequences keyed
 by actor across addresses, deduplication across decoys and the global rate cap. One engine
 instance sees every item in the pipeline's global order (the merger restores it before a
-single-lane segment), so a replay or a restart rebuilds the same state and the same identifiers.
+single-lane segment), so a restart, or a replay that brings the items in the same order,
+rebuilds the same state and the same identifiers.
 
 **Clock.** The engine runs on a lane clock, not on the wall clock: the largest activity time seen
 (event time, or ingest time when the event's clock was flagged), advanced on ticks to at least
-`now - tick_lag_secs`. Alert identifiers come from the item's deterministic environment
+the tick floor less `tick_lag_secs`: the bus time the lane is known to have reached (see the
+crate README), never the wall clock while older messages still wait. Engine alert identifiers come from the item's deterministic environment
 (`StageContext::item_env`; tick actions from an environment seeded by the tick number), so the
 same input gives the same `alr_…` ids and keys after a kill and a restart
 (`tests/it/stage_alert.rs`, `kill_and_restart_give_the_same_alert_ids_and_keys`).
@@ -53,7 +66,7 @@ every error below (registration is side-effect free, so `check_only` changes not
 |---|---|---|
 | `rules_file` | none | rsh-alert rule pack (YAML, `crates/rsh-alert/RULES.md`). Absent: no rule, pass-through. |
 | `engine_file` | none | rsh-alert `EngineConfig` (YAML): lateness, auto-close, re-notification, suppression lists, mutes, maintenance, destinations, limits. Absent: rsh-alert's defaults. Requires `rules_file`. |
-| `emit.opened` / `renotified` / `updated` / `closed` | true / true / false / true | Engine actions that become records. |
+| `emit.opened` / `renotified` / `updated` / `closed` | true / true / false / true | Engine actions that become records. One addressed to a console route becomes a record too, for that destination alone. |
 | `rate_caps.window_secs` | 60 | Tumbling window, lane time, aligned on multiples. 1..=86400. |
 | `rate_caps.per_rule` | 30 | Records per rule per window. 1..=1 000 000. |
 | `rate_caps.global` | 200 | Records per window, all rules. 1..=1 000 000. |
@@ -67,7 +80,7 @@ every error below (registration is side-effect free, so `check_only` changes not
 | `inputs.links` | true | Evaluate other stages' links. |
 | `inputs.max_documents_per_item` | 64 | Documents per item (the rest are counted and skipped). 1..=4096. |
 | `text.max_title_chars` / `max_reason_chars` / `max_reasons` / `max_listed` | 256 / 512 / 16 / 32 | Record text bounds. |
-| `tick_lag_secs` | 60 | On a tick the lane clock advances to at least `now - tick_lag_secs`. |
+| `tick_lag_secs` | 60 | On a tick the lane clock advances to at least the tick floor less this. |
 
 Registration errors: unreadable files, rule packs or engine configurations rsh-alert rejects
 (parse and semantic checks: windows, mutes, suppression lists, destinations), out-of-range caps
@@ -150,21 +163,25 @@ characters with spaces and bounds every text (`text.*`). Tests:
 * **Engine state** (rule windows, open alerts, closed index, suppression reports): bounded by
   rsh-alert's `limits` (`max_groups_per_rule`, `max_entries_per_group`, `max_open_alerts`,
   `max_closed_index`, …), expired by event time and on ticks (`Engine::tick`).
-* **Rate caps**: every record (opened, re-notified, updated, closed) passes the per-rule and the
+* **Rate caps**: every record (opened, re-notified, updated, closed) of an unmuted alert passes the per-rule and the
   global cap of the current window. A record over a cap is **deferred**, not dropped: the queue
   is released most severe first, then oldest, as windows roll (on the next item or tick). A
   notice record (`rate_caps.notice_rule`) is published the first time a rule is capped in a
   window. Beyond `max_deferred` the lowest-priority records are dropped (`rate_cap_dropped`).
+  The record of a muted alert notifies nobody: it takes no room, waits only behind an earlier
+  record of its own alert, and is the first dropped from a full queue.
   So a flood of low alerts cannot hold back a critical one
   (`a_flood_of_lower_alerts_cannot_hold_back_a_critical_one`).
 * **Snapshot** (lane 0, JSON, format 1): lane clock, tick counter, `rsh_alert::EngineSnapshot`,
-  cap windows and queue. Restore checks the format; rules removed since the snapshot are dropped
-  with a warning. Size stays flat once the limits are reached
-  (`state_stays_bounded_under_a_flood_of_distinct_keys`).
+  cap windows and queue, and the console's last accepted set (no secret). Restore checks the
+  format, runs that set again before the engine's state (crate README, "Restarts"), and drops
+  rules removed since the snapshot with a warning. Size stays flat once the limits are reached
+  (`state_stays_bounded_under_a_flood_of_distinct_keys`); the console's set is bounded by
+  `store.console.max_records` per collection.
 
 Metrics (`rsh_workers_stage_counter_total{stage="alert",name=…}` and the stage gauge family): `documents`, `documents_skipped`,
 `alerts_opened`, `firings_suppressed`, `records_emitted`, `rate_capped_rule`,
-`rate_capped_global`, `rate_cap_released`, `rate_cap_dropped`; gauges `open_alerts`,
+`rate_capped_global`, `rate_cap_released`, `rate_cap_dropped`, `digests_held_back`; gauges `open_alerts`,
 `rate_cap_queue`. Labels never carry input values.
 
 ## Late, out-of-order events and closed sessions
@@ -182,11 +199,14 @@ Metrics (`rsh_workers_stage_counter_total{stage="alert",name=…}` and the stage
 
 ## Verified and assumed
 
-Verified by tests (`tests/it/stage_alert.rs`, run with `cargo test --test it stage_alert::`, 15 tests): publication and severities, deduplication,
+Verified by tests (`tests/it/stage_alert.rs`, run with `cargo test --test it stage_alert::`, 17 tests): publication and severities, deduplication,
 every document shape, suppression lists, producer claims ignored, windows across events and a
 session close, rate caps and priority release, crafted keys and values, no secret in alerts,
 logs, metrics or snapshots, bounded state, snapshot and restore across a restart, identical ids
-and keys after kills, pass-through without rules, registration errors.
+and keys after kills, pass-through without rules, registration errors, digests (released once,
+also across a restart) and the warm reload of engine state from the store. `persist/tests.rs`
+covers writing that state back: retries, refused writes, size limits. These run against
+rsh-store's in-memory store.
 
 Assumed, not verified against a real system: the illustrative rule pack and engine settings
 (written from docs/05 §6, not calibrated on traffic); the meaning of directory classes other
@@ -209,4 +229,5 @@ than `no_match`; the tick lag (60 s) as a sensible bound on how far event time m
   `rsh-workers/alert-state/<name>/…`) after each committed checkpoint and is reloaded in the
   background at start. Items processed before the reload arrives (after `warm_wait_ms`)
   see an empty memory; the late state is merged. `ClearNamespace` deletes at most 64 000
-  keys. No test covers persistence or digests yet.
+  keys. A write the store refuses (a namespace at its entry limit) is counted
+  (`state_writes_rejected`) and stays in the checkpoints only.

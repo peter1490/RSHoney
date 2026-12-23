@@ -2,7 +2,8 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-core, file negotiation.yaml: Content negotiation, upgrades and informational headers.
 set: http-core
-version: 1
+version: 2
+format: 2
 description: "Content negotiation, upgrades and informational headers"
 defaults: { transport: "tcp", service: "http" }
 probes:

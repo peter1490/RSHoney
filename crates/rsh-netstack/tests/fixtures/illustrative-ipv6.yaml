@@ -1,0 +1,26 @@
+# UNVERIFIED — not captured from a reference system
+#
+# The `ipv6` section used by the tests (parsed as `Ipv6Behaviour`, then attached to one of the
+# illustrative personas). Values are written from memory to exercise the engine; they are not
+# any system's behaviour. Never deploy.
+hop_limit: 64
+traffic_class: zero
+flow_label: per_flow
+mss: 1440
+echo:
+  respond: true
+  respond_to_nonzero_code: true
+  code: zero
+  payload: echo
+errors:
+  max_reply_len: 1280
+unknown_next_header: true
+neighbor:
+  router: false
+  override_flag: true
+  link_address: "020000000001"
+  answer_dad: false
+fragments:
+  timeout_ms: 2000
+  overlap: discard
+  time_exceeded: true

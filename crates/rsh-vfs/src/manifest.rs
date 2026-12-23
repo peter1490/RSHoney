@@ -17,7 +17,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::meta::{Attributes, Mode};
+use crate::meta::{Attributes, Mode, SecurityFormat};
 use crate::path::PathRules;
 use crate::store::Sha256;
 use crate::timestamp::Timestamp;
@@ -147,6 +147,22 @@ pub struct EntrySpec {
     /// for example a `Zone.Identifier`. Content must be `inline` or `inline_base64`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub streams: Vec<StreamSpec>,
+    /// Access-control data the entry starts with, returned by [`crate::Vfs::security`].
+    /// The filesystem stores it without interpreting it: permission checks use `mode` and
+    /// `attributes`, and entries actors create below have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<SecuritySpec>,
+}
+
+/// Access-control data of a manifest entry.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SecuritySpec {
+    /// Encoding of the bytes.
+    pub format: SecurityFormat,
+    /// The bytes (base64, standard alphabet, padded). They must pass
+    /// [`crate::SecurityDescriptor::well_formed`] and be at most 64 KiB.
+    pub data_base64: String,
 }
 
 /// A named alternate data stream of a base file.

@@ -224,3 +224,89 @@ fn parsing_is_bounded_and_round_trips() {
         assert_eq!(Filter::parse_str(&f.to_string()).unwrap(), f, "{s}");
     }
 }
+
+/// What an entry costs grows with the filter's own octets, wherever they are.
+#[test]
+fn the_budget_sees_every_part_of_a_filter() {
+    let dir = directory();
+    let p = persona("alpha");
+    let none = |_: &str| false;
+    let id = dir.lookup(ALICE).expect("alice");
+    let entry = dir.entry(id).expect("alice");
+    let long = "a".repeat(100_000);
+    for f in [
+        format!("({long}=x)"),
+        format!("({long}=*)"),
+        format!("({long}>=x)"),
+        format!("({long}=x*)"),
+        format!("(cn={long})"),
+        format!("(cn<={long})"),
+        format!("(cn=*{long}*)"),
+        format!("(objectClass={long})"),
+        format!("(member={long})"),
+        format!("(member:inChain:={long})"),
+        format!("(cn:{long}:=x)"),
+        format!("(accountFlags:bitAnd:={long})"),
+        format!("(accountFlags>={long})"),
+        format!("(ou:dn:={long})"),
+    ] {
+        let filter = Filter::parse_str(&f).expect("filter");
+        let ev = Evaluator::new(&*dir, &p.matching, &none, SystemTime::now(), 1_000_000);
+        let view = EntryView {
+            entry,
+            id: Some(id),
+        };
+        assert!(ev.eval(&filter, view).is_ok());
+        let shown: String = f.chars().filter(|c| *c != 'a').collect();
+        assert!(ev.steps() >= 390, "{shown}: {} steps", ev.steps());
+    }
+    // And with the octets of the values compared.
+    let mut long_name = entry.clone();
+    let cn = long_name.get_mut("cn").expect("cn");
+    cn.values = vec![rsh_proto_ldap::store::Value {
+        bytes: long.into_bytes().into(),
+        token: None,
+    }];
+    let filter = Filter::parse_str("(cn=x)").expect("filter");
+    let ev = Evaluator::new(&*dir, &p.matching, &none, SystemTime::now(), 1_000_000);
+    let view = EntryView {
+        entry: &long_name,
+        id: None,
+    };
+    assert_eq!(ev.eval(&filter, view), Ok(Tri::False));
+    assert!(ev.steps() >= 390, "{} steps", ev.steps());
+}
+
+/// Where options make attribute variants, each item of a filter is compared with the
+/// entry's attribute names: that work is charged.
+#[test]
+fn comparing_variant_names_is_charged() {
+    use rsh_proto_ldap::eval::AttributeOptions;
+
+    let dir = directory();
+    let mut policy = persona("alpha").matching.clone();
+    policy.attribute_options = AttributeOptions::Distinct;
+    let none = |_: &str| false;
+    let mut wide = dir
+        .entry(dir.lookup(ALICE).expect("alice"))
+        .expect("alice")
+        .clone();
+    for i in 0..300 {
+        wide.attributes.push(rsh_proto_ldap::store::Attribute {
+            name: format!("x-attr{i}").into(),
+            key: format!("x-attr{i}").into(),
+            values: Vec::new(),
+        });
+    }
+    let items: String = (0..200).map(|_| "(cn;lang-fr=x)").collect();
+    let filter = Filter::parse_str(&format!("(|{items})")).expect("filter");
+    let view = EntryView {
+        entry: &wide,
+        id: None,
+    };
+    let ev = Evaluator::new(&*dir, &policy, &none, SystemTime::now(), 1_000_000);
+    assert_eq!(ev.eval(&filter, view), Ok(Tri::False));
+    assert!(ev.steps() >= 200 * 300, "{} steps", ev.steps());
+    let ev = Evaluator::new(&*dir, &policy, &none, SystemTime::now(), 5_000);
+    assert!(ev.eval(&filter, view).is_err());
+}

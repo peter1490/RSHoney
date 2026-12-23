@@ -592,3 +592,93 @@ async fn facts_fire_for_enumeration_and_bulk_tgs() {
     );
     let _ = padata::PA_ENC_TIMESTAMP;
 }
+
+#[tokio::test]
+async fn the_changepw_ticket_follows_its_persona_rules() {
+    use rsh_proto_kerberos::Outcome;
+    let changepw = || name(2, &["kadmin", "changepw"]);
+    for rules in [false, true] {
+        let mut persona = persona_b();
+        persona.served.kpasswd = true;
+        if rules {
+            persona.kpasswd.ticket =
+                yaml("{ tgs: policy, expired_password: true, lifetime_secs: 300 }");
+        }
+        let mut directory = directory_descriptor();
+        directory.principals.push(yaml(
+            "{ name: [stale.honey], name_type: 1, kind: user, state: password_expired, \
+               preauth_required: true, etypes: [18, 17], kvno: 1, \
+               bait: { role: honey_account, honeytoken_id: ht-stale, password: Stale-Pw-1 } }",
+        ));
+        let d = Decoy::over(
+            store_of(&directory),
+            persona,
+            Arc::new(TestPolicy::default()),
+            5,
+        );
+        let ask = |user: &str, password: &str| {
+            let key = user_key(Etype::Aes256Sha1, password, &salt_of(user));
+            let mut req = Req::as_req(user, &[18, 17], d.now());
+            req.sname = Some(changepw());
+            req.padata.push(enc_ts(&key, d.now(), d.env.as_ref()));
+            (key, req.encode())
+        };
+        let life =
+            |part: &rsh_proto_kerberos::msg::EncKdcRepPart| part.endtime.unix - part.authtime.unix;
+
+        let (key, req) = ask(HONEY_USER, HONEY_PW);
+        let rep = parse(&d.udp(&req).await.unwrap()).rep();
+        let part = decrypt_part(&rep, &key, 3).unwrap();
+        let configured = i64::from(d.persona.tickets.service_lifetime_secs).min(36_000);
+        assert_eq!(life(&part), if rules { 300 } else { configured });
+
+        let (key, req) = ask("stale.honey", "Stale-Pw-1");
+        let reply = parse(&d.udp(&req).await.unwrap());
+        if rules {
+            let rep = reply.rep();
+            assert_eq!(life(&decrypt_part(&rep, &key, 3).unwrap()), 300);
+        } else {
+            assert_eq!(reply.error_code(), Some(23));
+        }
+        // Only the password-change ticket is exempt.
+        let key = user_key(Etype::Aes256Sha1, "Stale-Pw-1", &salt_of("stale.honey"));
+        let mut req = Req::as_req("stale.honey", &[18, 17], d.now());
+        req.padata.push(enc_ts(&key, d.now() + 1, d.env.as_ref()));
+        let reply = parse(&d.udp(&req.encode()).await.unwrap());
+        assert_eq!(reply.error_code(), Some(23));
+        // And it still takes the password.
+        let (_, req) = ask("stale.honey", "not-the-password");
+        let reply = parse(&d.udp(&req).await.unwrap());
+        assert_eq!(reply.error_code(), Some(24));
+
+        let tgt = honey_tgt(&d, &[18, 17]).await;
+        let req = tgs_req(
+            &tgt,
+            changepw(),
+            &[18, 17],
+            d.now() + 2,
+            d.env.as_ref(),
+            TgsOpts::default(),
+        );
+        let reply = parse(&d.udp(&req.encode()).await.unwrap());
+        assert_eq!(reply.error_code(), rules.then_some(12));
+        // Other services keep their own lifetime.
+        let req = tgs_req(
+            &tgt,
+            spn(),
+            &[18, 17],
+            d.now() + 3,
+            d.env.as_ref(),
+            TgsOpts::default(),
+        );
+        let rep = parse(&d.udp(&req.encode()).await.unwrap()).rep();
+        let part = decrypt_part(&rep, &tgt.session, 8).unwrap();
+        assert!(life(&part) > 3_000);
+        assert!(
+            d.kinds().iter().any(|k| matches!(
+                k,
+                KdcEventKind::Reply(r) if r.outcome == Some(Outcome::Policy)
+            )) == rules
+        );
+    }
+}

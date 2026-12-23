@@ -11,8 +11,8 @@ use crate::calendar::{DAY, HOUR, MINUTE};
 use crate::catalog::ProductDescriptor;
 use crate::error::WorldError;
 use crate::model::{
-    GroupKind, Host, HostAddress, HostId, HostRole, PatchState, Person, PersonId, Principal,
-    Privileges, Zone, next_number,
+    GroupKind, Host, HostAddress, HostId, HostRole, Mailbox, MailboxId, PatchState, Person,
+    PersonId, Principal, Privileges, World, Zone, next_number,
 };
 use crate::naming::NameValues;
 use crate::net::Mac;
@@ -23,7 +23,7 @@ use crate::text::Slots;
 
 use super::hosts::{Allocator, pick_ip6, software, subnet_of};
 use super::people::{ALL_DEPARTMENTS_CODE, extension, unique_name};
-use super::{Ctx, secs, ts};
+use super::{Ctx, hosts_of_role, secs, ts};
 
 /// People who left and joined during a refresh.
 #[derive(Debug, Default)]
@@ -282,6 +282,109 @@ pub(crate) fn staff(
     }
     logons(ctx, from, to, label)?;
     Ok(changes)
+}
+
+/// How many of the colleagues of one standing have something, among those who were there
+/// before this window: the share in which new hires get it too.
+pub(crate) struct Share {
+    with: [u64; 2],
+    of: [u64; 2],
+}
+
+impl Share {
+    /// `has` says who holds the thing, `key` who counts as key staff.
+    pub(crate) fn among_veterans(
+        w: &World,
+        hired: &[PersonId],
+        has: impl Fn(&Person) -> bool,
+        key: impl Fn(&Person) -> bool,
+    ) -> Self {
+        let new: BTreeSet<&PersonId> = hired.iter().collect();
+        let mut share = Share {
+            with: [0; 2],
+            of: [0; 2],
+        };
+        for p in &w.people {
+            if p.disabled || p.left.is_some() || new.contains(&p.id) {
+                continue;
+            }
+            let class = usize::from(key(p));
+            if let (Some(of), Some(with)) = (share.of.get_mut(class), share.with.get_mut(class)) {
+                *of += 1;
+                *with += u64::from(has(p));
+            }
+        }
+        share
+    }
+
+    /// Draws whether a hire of standing `key` gets it.
+    pub(crate) fn draw(&self, rng: &mut Rng, key: bool) -> bool {
+        let class = usize::from(key);
+        let of = self.of.get(class).copied().unwrap_or(0);
+        let with = self.with.get(class).copied().unwrap_or(0);
+        of > 0 && rng.below(of) < with
+    }
+}
+
+/// Mailboxes for the people hired in the window, on the organisation's mail server, in the
+/// share their colleagues of the same standing have one. They exist before the window's
+/// threads are written, so the new colleagues receive and send mail.
+pub(crate) fn hire_mailboxes(
+    ctx: &mut Ctx<'_>,
+    hired: &[PersonId],
+    to: i64,
+    label: &str,
+) -> Result<(), WorldError> {
+    let w = ctx.w()?;
+    if ctx.spec.content.mailboxes == 0 {
+        return Ok(());
+    }
+    let servers = hosts_of_role(w, HostRole::MailServer);
+    let Some(host) = servers.first().and_then(|&i| w.hosts.get(i)) else {
+        return Ok(());
+    };
+    let mut next_id = next_number(w.content.mailboxes.iter().map(|m| m.id.number()));
+    let mut new = Vec::new();
+    let owners: BTreeSet<&PersonId> = w.content.mailboxes.iter().map(|m| &m.owner).collect();
+    let heads: BTreeSet<&PersonId> = w
+        .departments
+        .iter()
+        .filter_map(|d| d.head.as_ref())
+        .collect();
+    let key = |p: &Person| {
+        p.privileges.executive
+            || p.privileges.server_admin
+            || p.privileges.network_admin
+            || heads.contains(&p.id)
+    };
+    let share = Share::among_veterans(w, hired, |p| owners.contains(&p.id), key);
+    for pid in hired {
+        let Some(p) = w.people.iter().find(|x| &x.id == pid) else {
+            continue;
+        };
+        let mut rng = ctx.stream(&format!("{label}:mailbox:{pid}"));
+        if !share.draw(&mut rng, key(p)) {
+            continue;
+        }
+        let earliest = secs(p.account_created).max(secs(host.installed));
+        let created = (earliest + rng.range_i64(10, 600) * MINUTE)
+            .min(to - MINUTE)
+            .max(earliest);
+        if created >= to {
+            continue;
+        }
+        new.push(Mailbox {
+            id: MailboxId::new(next_id),
+            owner: p.id.clone(),
+            address: p.email.clone(),
+            custom_folders: Vec::new(),
+            created: ts(created),
+            host: host.id.clone(),
+        });
+        next_id += 1;
+    }
+    ctx.wm()?.content.mailboxes.extend(new);
+    Ok(())
 }
 
 /// Removes the people who left from every group and adds the new hires to the groups of

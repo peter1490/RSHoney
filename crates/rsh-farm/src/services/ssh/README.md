@@ -15,6 +15,8 @@ The code that both services share lives here, in `services/ssh/`. `services/teln
 | `descriptor.rs` | The service descriptor (serde, `deny_unknown_fields`) and the catalogue kinds it names |
 | `hostkeys.rs` | SSH host keys: supplied keys (OpenSSH format) or keys generated once per decoy and kept with `catalog.persistent` |
 | `shell.rs` | `CommandLine` (dialect, facts, world, honeytoken hook, capture observer), `ConnRuntime` (interactive and exec runs, cancellation, save at the end) |
+| `input.rs`, `refused.rs` | What the client sent to `exec` commands: what they read, and what nobody read |
+| `departed.rs` | The command lines that go on after their client left |
 | `actorfs.rs` | The per-actor world: rsh-vfs over `shared::overlay::StateOverlayStore` (the node's `StateStore`, shared with FTP and SMB), rsh-clishell's `ShellFs` over a session copy, and the save step that writes changes back |
 | `telemetry.rs` | A bounded queue of notes from the engines and the command line, and the pump that turns them into `rsh_core` events and stored bodies |
 
@@ -98,6 +100,7 @@ capture:                        # not visible to the attacker; all optional
   queue: 4096
   max_queued_bytes: 33554432
 cancel_grace_ms: 2000           # time a cancelled session gets to save the actor's world
+client_gone_ms: 30000           # time a command line has once its client has left
 ```
 
 Catalogue kinds: `ssh-persona`, `telnet-persona`, `ssh-hostkey`, `shell-dialect`, `cli-dialect`,
@@ -124,12 +127,41 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Sessions.** An SSH `shell` or `exec` request, or a Telnet login, runs an `rsh_clishell` session.
   SFTP and SCP are served (when the SSH persona has `sftp`/`scp`) over the actor's shell world by
   `files::ActorFiles`: permissions from the world's `/etc/passwd` and `/etc/group`, uploads stored
-  in the recording and kept in the world. Forwarding follows the descriptor's `forwarding` section
+  in the recording and kept in the world. Files and directories that the shell, SFTP or SCP
+  create lose the bits of the umask of the account the session runs as: what the SSH persona
+  states in `account_umasks` for that name (002 for `jsmith`, the account captured on
+  OpenSSH), else the descriptor's `command_line.umask`. Forwarding follows the descriptor's `forwarding` section
   (`forward::ConnForward`): persona, refuse, discard, close or the decoy's twin service, never the
   requested host. A Telnet terminal is a pty only in the engine's raw input mode.
-  Window changes are passed on. Exit codes are clamped to 0..=255. A command line that fails
+  Window changes are passed on. An `exec` with a pty (`ssh -t host command`) sends both streams to
+  the terminal with the dialect's line endings. Exit codes are clamped to 0..=255. A command line that fails
   internally gives exit status 1 and a `command_line_unavailable` anomaly. A cancelled run gives no
   exit status.
+- **A client that leaves.** Without a terminal (`exec`, or a shell reading commands from the
+  client), what was started is finished, as on the reference: the command line goes on, sleeps
+  nothing and writes nothing, works on the input already received, and the connection waits for
+  it before it saves the world. `client_gone_ms` (30 s) bounds that time; one cut there gives a
+  `command_outlived_its_client` anomaly. With a terminal it is stopped (`SIGHUP`). One
+  difference: on the reference a builtin that writes after the client left kills the shell
+  (`SIGPIPE`); here the rest runs. Telnet always has a terminal.
+- **Standard input of `exec`.** The command reads it as it arrives (`cat > x`, `sh < script`,
+  see `rsh-clishell`), with a terminal's line discipline when the client asked for one. What
+  the command read is one `rshoney.ssh` event a channel when the connection ends:
+  `input_bytes`, `input_truncated`, and the raw bytes as the object `input_data`. What it did
+  not read, or what came after it ended, is the channel's refused data (`refused_bytes`,
+  `refused_truncated`, `refused_data`): every byte is counted in one of the two, once. Over
+  all channels, the first `capture.max_file_bytes` of `exec` input are kept, read or not, as
+  far as the upload budget allows (below). Past it, the counts go on and the `*_truncated`
+  flag is set; what is kept of a channel is always the start of what it was sent. The same
+  flag says that an object was refused over `capture.max_session_bytes`. A file the command
+  wrote has its own `rshoney.file` event, and the same bytes are stored once (objects are kept
+  by hash).
+- **A secret in raw input.** The `input_data` and `refused_data` objects are not cut: a
+  password typed to a command that asks for one is in them. The connection's recording of an
+  SSH session is ciphertext, so these objects are the one place where such a password is in
+  clear. They are raw captured bytes, as sensitive as uploads and recordings, and no event,
+  log or error text holds their content. The recorder has no access class to mark them with
+  yet; when it has one, `ssh-exec-input` and `ssh-refused-data` need it.
 - **Per-actor world.** The world is keyed by `ctx.actor` and falls back to `session:<id>`. It is
   saved through the node's `StateStore` (profile `rsh-farm/vfs`, decoy scope) as a JSON snapshot cut
   into 45 000-byte base64 chunks. A corrupt or oversized saved world is ignored and the base tree is
@@ -141,7 +173,11 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Telemetry.** Commands go to `rshoney.command`, with the output hash and the stored output body.
   Each file a command creates or changes produces one `rshoney.file` event per path, carrying the
   final content and its stored body. SSH identification, the raw KEXINIT (stored), the negotiated
-  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Telnet
+  algorithms, HASSH, channel, forwarding, global and channel requests go to `rshoney.ssh`. Input
+  that no program reads (`ssh host true < payload`, data for a channel that is not open) is one
+  `rshoney.ssh` event a channel when the connection ends: `refused_bytes`, `refused_messages`,
+  and the first `capture.max_forward_bytes` as the object `refused_data` (`exec` input: see
+  above). Telnet
   login-stage lines and the negotiation fingerprint go to `rshoney.line`. Engine anomalies go to
   `rshoney.anomaly`. A read of a honeytoken path or a served honeytoken goes to `rshoney.honeytoken`.
   Download attempts go to `rshoney.outbound`, as denied or simulated (nothing is fetched). The
@@ -157,12 +193,32 @@ Worked, illustrative examples: `tests/fixtures/svc-shell/illustrative-*.yaml`.
 - **Hostile input.** No input-derived panics. All buffers, queues, captures and copies are bounded.
   Each command line runs on its own task, so a panic there ends only that session (with an anomaly).
 
+## What one source can make a node hold
+
+With the defaults, one connection holds at most:
+
+- 64 MiB of upload budget (the engine persona's `limits.max_buffered_uploads`): SFTP and SCP
+  captures, the `exec` input kept, and the input that command lines hold (a file being
+  written by `cat`, a script read from the input). A command line that would hold more than is
+  left is killed. SFTP and SCP uploads over it are accepted and left out of the capture;
+- 32 MiB of file content in the telemetry queue (`capture.max_queued_bytes`);
+- its copy of the actor's world (`filesystem.load.max_bytes`, plus what it writes, within the
+  filesystem's quota);
+- the memory budget of each command line that is running (`command_line.limits.max_line_memory`,
+  64 MiB), one a session channel, at most `max_channels` (10) of them.
+
+A source may have `limits.max_sessions_per_source` (64) connections, each with budgets of its
+own: 4 GiB of upload budget alone, if it fills them all. There is no budget over the node.
+On a small node, lower that limit, the persona's `max_buffered_uploads` or both.
+
 ## Verified against a real system, and what is not
 
 Verified with the system OpenSSH client (OpenSSH_10.5p1, LibreSSL 3.3.6) in `tests/it/svc_shell.rs`:
 
 - password login with a honey account, and a refused wrong password;
 - `exec` output that comes from the dialect;
+- `cat > file < payload` (binary bytes kept, the file there in the next session), a script
+  piped to `sh`, and input no command reads;
 - a file written with a redirection, captured as an event and a stored body;
 - a strict host-key check that passes after a node restart (private `known_hosts`, `-F /dev/null`);
 - an interactive `-tt` session that ends when the decoy is killed.
@@ -173,23 +229,35 @@ the `cli` engine is exercised end to end. Every persona, dialect, manifest and d
 the tests is illustrative (`UNVERIFIED — not captured from a reference system`). None was captured
 from a reference device.
 
+## Verified against OpenSSH 10.0p1
+
+`tests/it/svc_ssh_captured.rs` serves the captured persona of `rsh-proto-ssh`
+(`captured-openssh-10.0p1`) through the farm and replays the reference's recordings over TCP: the
+engine's scripted client (42 scenarios: authentication, channels, sessions, transport) and 59 raw
+identification and key-exchange probes. All match.
+The two probes that wait out the 120 s login grace time run only in the engine's own test. The
+host keys, command line and filesystem are the test's, not the reference's: what the reference's
+shell prints for real commands is not verified here.
+
 ## Known gaps
 
 - No twin hand-over. `ctx.twin` relays HTTP requests and has no way to hand over a stream session.
-- SFTP `statvfs` and hard links are not supported (the engine's defaults answer). Uploads of
-  unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
+- SFTP `statvfs` is not supported (the engine's default answers), although the captured OpenSSH
+  persona advertises it: the numbers would be invented. Uploads of unknown users are refused. SFTP over a world without a filesystem is refused (build warning).
 - rsh-core has no Telnet section. The negotiation fingerprint is sent as `Payload::Line` with verb
   `negotiation` and a `client_fingerprint` extra.
 - The state store cannot list keys, so `OverlayStore::list` returns nothing. Superseded chunks are
   overwritten with a 1-second TTL instead of being deleted.
 - A rename is saved as a delete followed by a create. Inode numbers are not kept across sessions.
-- Hard links in the shell need rsh-clishell's `MemFs` to implement `ShellFs::link` and
-  `supports_links`; today it keeps the trait defaults (no links), so `ln` without `-s` stays a miss
-  and linked world files load and save as separate files. The farm side (forwarding, link-aware load
-  and save) is in place. A broken link group is saved by rewriting its names as separate files.
+- Hard links persist through the shell (`ln`) and SFTP (`hardlink@openssh.com`); a broken link
+  group is saved by rewriting its names as separate files.
 - The `cmd` engine reports POSIX paths of the world copy (`/c/...`) in its file events, and no `cmd`
   dialect exists in the repository other than rsh-clishell's illustrative test fixture, which the
   farm never loads.
 - A command event is emitted when the command completes, not when it starts.
+- A client that vanishes without its FIN or RST reaching the node (a network cut; on macOS also a
+  reset lost over loopback) leaves its connection open until the persona's idle timeout (none in
+  the captured persona, as on the reference) or until the node stops. The input of an `exec` is
+  reported, and the actor's world saved, only then; a node that dies meanwhile loses both.
 - Credential events carry the secret in clear, as rsh-core and the HTTP service do.
 - `rsh-world` is not used at runtime. Facts come from the persona fact tree and the descriptor.

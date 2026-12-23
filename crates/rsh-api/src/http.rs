@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use rsh_base::Env;
 
 use crate::app::AppState;
-use crate::error::{ApiError, ErrorCode, REQUEST_ID};
+use crate::error::{ApiError, ErrorCode, NEUTRAL_PROBLEM, REQUEST_ID};
 use crate::ids::RequestId;
 
 /// Header carrying the request identifier (accepted from the client when well-formed).
@@ -23,6 +23,19 @@ fn acceptable_request_id(v: &str) -> bool {
     (8..=64).contains(&v.len())
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Whether feed consumers use this path: the plain list of a feed and the TAXII server. Every
+/// answer on it, the router's own included, leaves the product unnamed.
+fn partner_path(path: &str) -> bool {
+    let taxii = path
+        .strip_prefix(crate::modules::sharing::taxii::MOUNT)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let feed_list = path
+        .strip_prefix("/api/v1/feeds/")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(_, rest)| rest == "list" || rest.starts_with("list/"));
+    taxii || feed_list
 }
 
 /// What the operation middleware tells the access log (set on the response).
@@ -62,17 +75,17 @@ pub async fn edge(State(state): State<AppState>, req: Request, next: Next) -> Re
         .map(|(k, v)| k.as_str().len().saturating_add(v.len()).saturating_add(4))
         .fold(0usize, usize::saturating_add);
     let rid = id.clone();
-    let mut resp = REQUEST_ID
-        .scope(id.clone(), async move {
-            if uri_len > cfg.max_uri_bytes {
-                return ApiError::new(ErrorCode::UriTooLong).into_response();
-            }
-            if header_bytes > cfg.max_header_bytes || req.headers().len() > cfg.max_headers {
-                return ApiError::new(ErrorCode::HeadersTooLarge).into_response();
-            }
-            next.run(req).await
-        })
-        .await;
+    let neutral = partner_path(req.uri().path());
+    let served = NEUTRAL_PROBLEM.scope(neutral, async move {
+        if uri_len > cfg.max_uri_bytes {
+            return ApiError::new(ErrorCode::UriTooLong).into_response();
+        }
+        if header_bytes > cfg.max_header_bytes || req.headers().len() > cfg.max_headers {
+            return ApiError::new(ErrorCode::HeadersTooLarge).into_response();
+        }
+        next.run(req).await
+    });
+    let mut resp = REQUEST_ID.scope(id.clone(), served).await;
     let h = resp.headers_mut();
     if let Ok(v) = HeaderValue::from_str(&rid) {
         h.insert(REQUEST_ID_HEADER, v);

@@ -38,6 +38,7 @@ pub mod error;
 pub mod event;
 pub mod hooks;
 pub mod limits;
+pub mod meter;
 pub mod raw;
 pub mod session;
 pub mod shell;

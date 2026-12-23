@@ -23,6 +23,8 @@ enum Engine {
     ImapBPipelined,
     /// Persona B, processing bytes pipelined after STLS.
     Pop3BPipelined,
+    /// Persona A with every extension.
+    ImapExt,
 }
 
 /// Largest input buffering any fixture allows: IMAP A's `command_max` plus one line.
@@ -44,6 +46,7 @@ fn run(engine: Engine, input: Vec<u8>, chunk: usize) -> (MailboxSummary, usize) 
             Engine::ImapB => start_imap(imap_b(), &rig, tls, ConnInfo::for_test()),
             Engine::Pop3A => start_pop3(pop3_a(), &rig, tls, ConnInfo::for_test()),
             Engine::Pop3B => start_pop3(pop3_b(), &rig, tls, ConnInfo::for_test()),
+            Engine::ImapExt => start_imap(imap_ext(), &rig, tls, ConnInfo::for_test()),
             Engine::ImapBPipelined => {
                 let mut p = imap_b();
                 p.starttls.pipelined_input = StartTlsPipelined::Process;
@@ -90,7 +93,8 @@ fn engine() -> impl Strategy<Value = Engine> {
         Just(Engine::Pop3A),
         Just(Engine::Pop3B),
         Just(Engine::ImapBPipelined),
-        Just(Engine::Pop3BPipelined)
+        Just(Engine::Pop3BPipelined),
+        Just(Engine::ImapExt)
     ]
 }
 
@@ -108,6 +112,11 @@ fn imap_token() -> impl Strategy<Value = String> {
         Just("&AMk-quipe".to_owned()),
         Just("&Jjo!".to_owned()),
         Just("\"\"".to_owned()),
+        Just("SET STATUS (selected (MessageNew (UID BODY[HEADER]) MessageExpunge))".to_owned()),
+        Just("(subtree (INBOX Drafts) (MessageNew MessageExpunge FlagChange))".to_owned()),
+        Just("(personal NONE)".to_owned()),
+        Just("NONE".to_owned()),
+        Just("SET".to_owned()),
         Just("NIL".to_owned()),
         Just("(".to_owned()),
         Just(")".to_owned()),
@@ -127,6 +136,36 @@ fn imap_token() -> impl Strategy<Value = String> {
         Just("{99999999}\r\n".to_owned()),
         Just("{5-}".to_owned()),
         Just("\"quoted \\\" string\"".to_owned()),
+        Just("(CONDSTORE)".to_owned()),
+        Just("(QRESYNC (1714000001 1 1:* (1,2 1,4)))".to_owned()),
+        Just("(QRESYNC (1714000001 18446744073709551615))".to_owned()),
+        Just("(CHANGEDSINCE 1 VANISHED)".to_owned()),
+        Just("(UNCHANGEDSINCE 0)".to_owned()),
+        Just("MODSEQ \"/flags/\\\\draft\" all 1".to_owned()),
+        Just("RETURN (MIN MAX COUNT)".to_owned()),
+        Just("BINARY.PEEK[2]<4294967295.4294967295>".to_owned()),
+        Just("BINARY.SIZE[1.1.1.1]".to_owned()),
+        Just("~{3+}\r\na\u{0}c".to_owned()),
+        Just("UTF8 (~{3+}\r\nabc)".to_owned()),
+        Just("{0+}\r\n".to_owned()),
+        Just("(MESSAGES SIZE DELETED DELETED-STORAGE HIGHESTMODSEQ)".to_owned()),
+        Just("(STORAGE 18446744073709551615)".to_owned()),
+        Just("CONDSTORE QRESYNC UTF8=ACCEPT IMAP4rev2".to_owned()),
+        Just("DEFLATE".to_owned()),
+        Just("INBOX".to_owned()),
+        Just("alice".to_owned()),
+        Just("-anyone".to_owned()),
+        Just("+cda".to_owned()),
+        Just("(MAXSIZE 18446744073709551615 DEPTH infinity)".to_owned()),
+        Just("(/shared/comment /private/comment)".to_owned()),
+        Just("(/private/comment NIL /shared/x {3+}\r\nabc)".to_owned()),
+        Just("\"\"".to_owned()),
+        Just("-lrswipkxtea".to_owned()),
+        Just("$".to_owned()),
+        Just("RETURN (SAVE MIN)".to_owned()),
+        Just("(REVERSE DATE SUBJECT) UTF-8 ALL".to_owned()),
+        Just("REFERENCES UTF-8 ALL".to_owned()),
+        Just("ORDEREDSUBJECT US-ASCII $".to_owned()),
         "[ -~]{0,12}",
     ]
 }
@@ -169,7 +208,22 @@ fn imap_verb() -> impl Strategy<Value = &'static str> {
         "UID COPY",
         "UID MOVE",
         "UID EXPUNGE",
+        "SORT",
+        "THREAD",
+        "UID SORT",
+        "UID THREAD",
         "DONE",
+        "GETQUOTA",
+        "GETQUOTAROOT",
+        "SETQUOTA",
+        "GETACL",
+        "SETACL",
+        "DELETEACL",
+        "LISTRIGHTS",
+        "MYRIGHTS",
+        "GETMETADATA",
+        "SETMETADATA",
+        "NOTIFY",
         "XYZZY",
     ])
 }
@@ -279,6 +333,34 @@ proptest! {
         prop_assert!(s.peak_buffered <= BUFFER_BOUND, "peak {}", s.peak_buffered);
         prop_assert!(out > 0);
         prop_assert_eq!(s.authenticated_as.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn extension_command_sequences(
+        cmds in prop::collection::vec(imap_command(), 0..24),
+        chunk in 1usize..4096,
+    ) {
+        let mut input = String::from(
+            "l LOGIN alice s3cret\r\ne ENABLE QRESYNC CONDSTORE\r\ns SELECT INBOX\r\n",
+        );
+        for c in &cmds {
+            input.push_str(c);
+        }
+        let (s, out) = run(Engine::ImapExt, input.into_bytes(), chunk);
+        prop_assert!(s.peak_buffered <= BUFFER_BOUND, "peak {}", s.peak_buffered);
+        prop_assert!(out > 0);
+        prop_assert_eq!(s.authenticated_as.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn arbitrary_bytes_as_a_deflate_stream(
+        tail in prop::collection::vec(any::<u8>(), 0..2048),
+        chunk in 1usize..512,
+    ) {
+        let mut input = b"l LOGIN alice s3cret\r\nz COMPRESS DEFLATE\r\n".to_vec();
+        input.extend_from_slice(&tail);
+        let (s, _) = run(Engine::ImapExt, input, chunk);
+        prop_assert!(s.peak_buffered <= BUFFER_BOUND, "peak {}", s.peak_buffered);
     }
 
     #[test]

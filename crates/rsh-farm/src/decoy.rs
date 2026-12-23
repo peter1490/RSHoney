@@ -69,9 +69,34 @@ pub struct BuiltDecoy {
     /// The persona's credential policy; its emitters redact the persona's passwords from
     /// every event ([`HoneyAuth::redact`]).
     pub auth: Arc<HoneyAuth>,
-    parent: CancellationToken,
-    sessions: Mutex<CancellationToken>,
-    killed: Mutex<Option<String>>,
+    life: Arc<Lifetime>,
+}
+
+/// What every version of one decoy shares, so that a kill or a removal reaches a session
+/// opened before the decoy was edited.
+#[derive(Debug)]
+struct Lifetime {
+    node: CancellationToken,
+    state: Mutex<Sessions>,
+}
+
+#[derive(Debug)]
+struct Sessions {
+    /// Parent of the session tokens; cancelled for as long as the decoy is killed.
+    token: CancellationToken,
+    killed: Option<String>,
+}
+
+impl Lifetime {
+    fn new(node: &CancellationToken) -> Arc<Self> {
+        Arc::new(Self {
+            node: node.clone(),
+            state: Mutex::new(Sessions {
+                token: node.child_token(),
+                killed: None,
+            }),
+        })
+    }
 }
 
 impl std::fmt::Debug for BuiltDecoy {
@@ -86,32 +111,38 @@ impl std::fmt::Debug for BuiltDecoy {
 }
 
 impl BuiltDecoy {
-    /// A token for a new session: cancelled when this version is stopped or killed, or when
-    /// the node stops.
+    /// A token for a new session: cancelled when the decoy is removed or killed, or when the
+    /// node stops; already cancelled while the decoy is killed.
     pub fn session_token(&self) -> CancellationToken {
-        self.sessions.lock().child_token()
+        self.life.state.lock().token.child_token()
     }
 
-    /// Stops every session of this version (removal, replacement with cancellation).
+    /// Stops every session of the decoy, of this version and earlier ones (removal).
     pub fn stop(&self) {
-        self.sessions.lock().cancel();
+        self.life.state.lock().token.cancel();
     }
 
     /// Engages (`Some(reason)`) or releases (`None`) this decoy's kill switch. Engaging
     /// cancels its sessions; releasing lets new sessions in.
     pub fn set_killed(&self, reason: Option<String>) {
-        let mut k = self.killed.lock();
-        if k.is_none() && reason.is_some() {
-            let mut s = self.sessions.lock();
-            s.cancel();
-            *s = self.parent.child_token();
+        let mut s = self.life.state.lock();
+        match (s.killed.is_some(), reason.is_some()) {
+            (false, true) => s.token.cancel(),
+            (true, false) => s.token = self.life.node.child_token(),
+            _ => {}
         }
-        *k = reason;
+        s.killed = reason;
     }
 
     /// The kill reason, when the decoy's kill switch is engaged.
     pub fn killed(&self) -> Option<String> {
-        self.killed.lock().clone()
+        self.life.state.lock().killed.clone()
+    }
+
+    /// Makes this version the successor of `previous`: one kill state and one parent token
+    /// for the sessions of both.
+    pub(crate) fn succeed(&mut self, previous: &BuiltDecoy) {
+        self.life = previous.life.clone();
     }
 }
 
@@ -300,8 +331,6 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
     }
     let documents = reads.finish();
     let fingerprint = fingerprint(decoy, &persona, &bundle_digests, &documents);
-    let parent = inputs.parent.clone();
-    let sessions = parent.child_token();
     Ok(BuiltDecoy {
         id,
         decoy: decoy.clone(),
@@ -313,8 +342,6 @@ pub fn build(decoy: &Decoy, inputs: &BuildInputs<'_>) -> Result<BuiltDecoy, Farm
         unsupported,
         session_cap: None,
         auth: Arc::new(auth),
-        parent,
-        sessions: Mutex::new(sessions),
-        killed: Mutex::new(None),
+        life: Lifetime::new(inputs.parent),
     })
 }

@@ -13,8 +13,8 @@ use std::collections::BTreeMap;
 
 use rsh_http::{
     ByteClass, ByteSet, ConnPolicy, HalfClosePolicy, HeaderTimerStart, LingerOnClose, LingerPolicy,
-    OnHalfClose, Parsed, RequestLineRules, ResponseContext, ResponseLimits, ResponseParse,
-    TimeoutRule, VersionSyntax, parse_request, parse_response,
+    OnHalfClose, OnTimeout, Parsed, RequestLineRules, ResponseContext, ResponseLimits,
+    ResponseParse, SignatureAction, TimeoutRule, VersionSyntax, parse_request, parse_response,
 };
 use serde::Serialize;
 
@@ -126,8 +126,16 @@ impl RunFacts<'_> {
     /// the server then closed. Refusals: the statuses HTTP defines for a request the server
     /// will not read (400 Bad Request, 413 Content Too Large, 414 URI Too Long, RFC 9110;
     /// 431 Request Header Fields Too Large, RFC 6585); a 404 or 405 answers a request read.
+    /// A 413 to a request that declares a body refuses the body (RFC 9110 §15.5.14), not its
+    /// head: it says nothing about the size of heads.
     fn closing_reject(&self, k: usize) -> bool {
-        self.server_closed
+        let refuses_body = self.resp.get(k).and_then(|r| r.status) == Some(413)
+            && self
+                .ex
+                .get(k)
+                .is_some_and(|e| declares_body(&e.view.headers));
+        !refuses_body
+            && self.server_closed
             && k + 1 == self.resp.len()
             && self
                 .resp
@@ -135,6 +143,14 @@ impl RunFacts<'_> {
                 .and_then(|r| r.status)
                 .is_some_and(|s| matches!(s, 400 | 413 | 414 | 431))
     }
+}
+
+/// Whether the header lines declare a request body.
+fn declares_body(headers: &[(bytes::Bytes, bytes::Bytes)]) -> bool {
+    headers.iter().any(|(n, v)| {
+        n.eq_ignore_ascii_case(b"transfer-encoding")
+            || (n.eq_ignore_ascii_case(b"content-length") && v.as_ref() != b"0")
+    })
 }
 
 /// Final responses in `rx`, in order (interim ones belong to the response after them).
@@ -934,6 +950,86 @@ fn derive_version(
     syn
 }
 
+/// Empty lines (CRLF or bare LF) at the start of a request.
+fn leading_lines(mut b: &[u8]) -> usize {
+    let mut n = 0usize;
+    while let Some(rest) = b.strip_prefix(b"\r\n").or_else(|| b.strip_prefix(b"\n")) {
+        b = rest;
+        n = n.saturating_add(1);
+    }
+    n
+}
+
+/// The most empty lines the reference skips before a request line: derived when it answered a
+/// request preceded by some, and refused (and closed) one preceded by more. Refusing any at
+/// all is a matter of the request-line grammar, not of this limit.
+fn derive_leading_lines(
+    runs: &[RunFacts<'_>],
+    limits: &mut rsh_http::Limits,
+    out: &mut Vec<FlowReport>,
+) {
+    // (empty lines, refused, probe, status line) of every answered first request that had some.
+    let obs: Vec<(usize, bool, &str, &[u8])> = runs
+        .iter()
+        .filter(|f| f.requests() > 0)
+        .filter_map(|f| {
+            let n = leading_lines(f.request_bytes(0));
+            let answer = f.resp.first()?;
+            (n > 0).then_some((
+                n,
+                f.closing_reject(0),
+                f.label.as_str(),
+                answer.status_line.as_slice(),
+            ))
+        })
+        .collect();
+    if obs.is_empty() {
+        return;
+    }
+    let accepted = obs.iter().filter(|o| !o.1).map(|o| o.0).max().unwrap_or(0);
+    let refused = obs
+        .iter()
+        .filter(|o| o.1 && o.0 > accepted)
+        .min_by_key(|o| o.0);
+    let Some(refused) = refused.filter(|_| accepted > 0) else {
+        out.push(report(
+            NOT_DERIVED,
+            format!(
+                "limits.max_leading_empty_lines: {} (largest number of empty lines accepted {accepted}); engine default, no limit",
+                if accepted == 0 {
+                    "no request with leading empty lines was accepted"
+                } else {
+                    "no refusal after more empty lines than were accepted"
+                }
+            ),
+        ));
+        return;
+    };
+    limits.max_leading_empty_lines = Some(accepted);
+    out.push(report(
+        DERIVED,
+        format!(
+            "limits.max_leading_empty_lines = {accepted} (largest accepted {accepted}, smallest refused {}: {} from {}); the answer is the route of the limit anomaly",
+            refused.0,
+            String::from_utf8_lossy(refused.3).trim_end(),
+            refused.2
+        ),
+    ));
+}
+
+/// A connection the reference ended on an incomplete head.
+struct HeadCut {
+    /// From the first byte sent, and from the accept, to the answer or the close (µs).
+    from_first_us: u64,
+    from_accept_us: u64,
+    /// From the accept to the first byte sent.
+    wait_us: u64,
+    /// Answered 408 (else closed without a byte).
+    answered: bool,
+    /// The request line had ended (leading empty lines do not count).
+    line_ended: bool,
+}
+
 /// Initial-idle and header timeouts from runs that sent no complete request.
 fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec<FlowReport>) {
     // Runs that sent nothing.
@@ -982,28 +1078,45 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
                 .into(),
         ));
     }
-    // Runs that sent an incomplete head and got nothing back.
-    let partial: Vec<&RunFacts<'_>> = runs
+    // Runs that sent an incomplete head the reference closed: without a byte, or after a
+    // 408 (Request Timeout, RFC 9110).
+    let closing: Vec<HeadCut> = runs
         .iter()
         .filter(|f| {
             !f.run.tx.is_empty()
                 && f.ex.is_empty()
                 && f.tail.as_ref().is_some_and(|t| t.incomplete)
-                && f.resp.is_empty()
                 && !f.client_ended_first()
         })
-        .collect();
-    let closing: Vec<(u64, u64, u64)> = partial
-        .iter()
-        .filter(|f| f.fin && f.run.rx.is_empty())
         .filter_map(|f| {
-            let end = f.run.run.outcome.t_us;
+            let answered = f.server_closed && f.resp.first().is_some_and(|r| r.status == Some(408));
+            let silent = f.resp.is_empty() && f.fin && f.run.rx.is_empty();
+            let end = if answered {
+                f.run
+                    .run
+                    .events
+                    .iter()
+                    .filter(|e| e.dir == Dir::Rx)
+                    .map(|e| e.t_us)
+                    .min()?
+            } else if silent {
+                f.run.run.outcome.t_us
+            } else {
+                return None;
+            };
             let first = f.first_tx_us()?;
-            Some((
-                end.saturating_sub(first),
-                end.saturating_sub(f.connect_us()),
-                first.saturating_sub(f.connect_us()),
-            ))
+            let bytes = f.request_bytes(0);
+            let start = bytes
+                .iter()
+                .take_while(|b| matches!(b, b'\r' | b'\n'))
+                .count();
+            Some(HeadCut {
+                from_first_us: end.saturating_sub(first),
+                from_accept_us: end.saturating_sub(f.connect_us()),
+                wait_us: first.saturating_sub(f.connect_us()),
+                answered,
+                line_ended: bytes.get(start..).is_some_and(|b| b.contains(&b'\n')),
+            })
         })
         .collect();
     if closing.is_empty() {
@@ -1013,14 +1126,24 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
         ));
         return;
     }
+    let answered = closing.iter().filter(|c| c.answered).count();
+    let silent = closing.len() - answered;
+    // The engine tells the two answers apart by the end of the request line only.
+    if answered > 0 && silent > 0 && closing.iter().any(|c| c.answered != c.line_ended) {
+        out.push(report(
+            NOT_DERIVED,
+            "timeouts.header: some incomplete heads were answered 408 and some closed silently, not according to whether the request line had ended".into(),
+        ));
+        return;
+    }
     let spread = |v: &[u64]| {
         let lo = v.iter().min().copied().unwrap_or(0);
         let hi = v.iter().max().copied().unwrap_or(0);
         hi.saturating_sub(lo)
     };
-    let from_first: Vec<u64> = closing.iter().map(|c| c.0).collect();
-    let from_accept: Vec<u64> = closing.iter().map(|c| c.1).collect();
-    let late_first = closing.iter().any(|c| c.2 > 50_000);
+    let from_first: Vec<u64> = closing.iter().map(|c| c.from_first_us).collect();
+    let from_accept: Vec<u64> = closing.iter().map(|c| c.from_accept_us).collect();
+    let late_first = closing.iter().any(|c| c.wait_us > 50_000);
     let start = if late_first && spread(&from_accept) < spread(&from_first) {
         HeaderTimerStart::Accept
     } else {
@@ -1073,7 +1196,37 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
         ));
         return;
     }
-    policy.timeouts.header = Some(TimeoutRule::close_after(ms));
+    // One duration for both answers: the engine has a single header timer.
+    let shortest = |answered: bool| {
+        closing
+            .iter()
+            .zip(basis.iter())
+            .filter(|(c, _)| c.answered == answered)
+            .map(|(_, t)| *t / 1000)
+            .min()
+    };
+    if let (Some(a), Some(b)) = (shortest(true), shortest(false))
+        && a.abs_diff(b) > 1_000
+    {
+        out.push(report(
+            NOT_DERIVED,
+            format!(
+                "timeouts.header: a 408 came after {a} ms and a silent close after {b} ms; the engine has one header timer"
+            ),
+        ));
+        return;
+    }
+    policy.timeouts.header = Some(TimeoutRule {
+        after_ms: ms,
+        on_fire: if answered > 0 {
+            OnTimeout::Delegate
+        } else {
+            OnTimeout::Close
+        },
+    });
+    if answered > 0 && silent > 0 {
+        policy.timeouts.header_before_request_line = Some(OnTimeout::Close);
+    }
     policy.timeouts.header_start = start;
     let start_text = if late_first {
         format!("{start:?}")
@@ -1082,12 +1235,80 @@ fn derive_timeouts(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec
             "{start:?} (every incomplete head was sent at once: first byte and accept are not told apart)"
         )
     };
+    let consequence = match (answered, silent) {
+        (0, _) => "close without an answer".to_owned(),
+        (_, 0) => "answered by the route of the timeout anomaly (408)".to_owned(),
+        _ => "answered by the route of the timeout anomaly (408) once the request line has ended, closed without an answer before".to_owned(),
+    };
     out.push(report(
         DERIVED,
         format!(
-            "timeouts.header = {ms} ms, close without an answer, from {start_text} (shortest of {} incomplete head(s) the reference closed{})",
+            "timeouts.header = {ms} ms, {consequence}, from {start_text} (shortest of {} incomplete head(s) the reference closed{})",
             closing.len(),
             initial.map_or_else(String::new, |i| format!("; initial idle {i} ms"))
+        ),
+    ));
+}
+
+/// How long after the first byte an answer or a close still counts as made on reading it.
+pub(crate) const AT_ONCE_US: u64 = 1_000_000;
+
+/// What one connection says about bytes that cannot start an HTTP request (a binary protocol,
+/// an SSH banner): `Some(true)`, the reference went on reading them; `Some(false)`, it answered
+/// or closed before a line had ended; `None`, nothing either way.
+fn junk_evidence(tx: &[u8], silent: bool, closed: bool, after_us: u64) -> Option<bool> {
+    let first = *tx.first()?;
+    let token = first.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&first);
+    let junk = tx.starts_with(b"SSH-") || !(token || b"\r\n \t".contains(&first));
+    if !junk {
+        None
+    } else if silent && !closed {
+        Some(true)
+    } else {
+        (!tx.contains(&b'\n') && after_us < AT_ONCE_US).then_some(false)
+    }
+}
+
+/// Whether the reference reads junk as the start of a request. The engine hands bytes with a
+/// foreign signature over at once; a server that only reads lines waits for one.
+fn derive_sniffing(runs: &[RunFacts<'_>], policy: &mut ConnPolicy, out: &mut Vec<FlowReport>) {
+    let (mut waited, mut acted): (Vec<String>, Vec<String>) = Default::default();
+    for f in runs.iter().filter(|f| !f.client_ended_first()) {
+        let after = f
+            .run
+            .run
+            .outcome
+            .t_us
+            .saturating_sub(f.first_tx_us().unwrap_or(0));
+        let into = match junk_evidence(&f.run.tx, f.run.rx.is_empty(), f.server_closed, after) {
+            Some(true) => &mut waited,
+            Some(false) => &mut acted,
+            None => continue,
+        };
+        if !into.contains(&f.label) {
+            into.push(f.label.clone());
+        }
+    }
+    if waited.is_empty() {
+        return;
+    }
+    if !acted.is_empty() {
+        out.push(report(
+            NOT_DERIVED,
+            format!(
+                "non_http.on_signature: the reference went on reading {} and acted before a line ended on {}",
+                names(&waited),
+                names(&acted)
+            ),
+        ));
+        return;
+    }
+    policy.non_http.on_signature = SignatureAction::ParseAsHttp;
+    out.push(report(
+        DERIVED,
+        format!(
+            "non_http.on_signature = parse_as_http: bytes that cannot start a request were read on, without an answer or a close ({})",
+            names(&waited)
         ),
     ));
 }
@@ -1440,6 +1661,7 @@ pub fn derive(sources: &[Source], idle_close_us: u64) -> Derived {
     let mut policy = default.clone();
     let runs = facts(sources, &default);
     derive_limits(&runs, &mut policy.limits, &mut reports);
+    derive_leading_lines(&runs, &mut policy.limits, &mut reports);
     // The grammar is judged on the requests as the engine reads them with those limits.
     let limited = facts(sources, &policy);
     if let Some(r) = derive_rules(&limited, &policy, &mut reports) {
@@ -1453,6 +1675,7 @@ pub fn derive(sources: &[Source], idle_close_us: u64) -> Derived {
     derive_max_requests(&parsed, &mut policy, &mut reports);
     derive_half_close(&parsed, &mut policy, &mut reports);
     derive_eof(&parsed, &mut policy, &mut reports);
+    derive_sniffing(&parsed, &mut policy, &mut reports);
     let mut json = serde_json::Map::new();
     for (k, (new, old)) in [
         (
@@ -1539,5 +1762,38 @@ pub fn merge(base: &mut serde_json::Value, extra: serde_json::Map<String, serde_
                 obj.insert(k, v);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn junk_says_whether_the_reference_reads_on() {
+        // Bytes no request starts with, no answer, no close: read on.
+        assert_eq!(
+            junk_evidence(b"\x00\x00", true, false, 8_000_000),
+            Some(true)
+        );
+        assert_eq!(
+            junk_evidence(b"SSH-2.0-x\r\n", true, false, 8_000_000),
+            Some(true)
+        );
+        // Closed or answered at once, before a line ended: acted on the first bytes.
+        assert_eq!(
+            junk_evidence(b"\x16\x03\x01", false, true, 900),
+            Some(false)
+        );
+        // Answered after a line had ended, or closed by a timeout: says nothing.
+        assert_eq!(junk_evidence(b"\x00\n", false, true, 900), None);
+        assert_eq!(junk_evidence(b"\x00", true, true, 20_000_000), None);
+        // A request is not junk.
+        assert_eq!(
+            junk_evidence(b"GET / HTTP/1.1", true, false, 8_000_000),
+            None
+        );
+        assert_eq!(junk_evidence(b"\r\n", true, false, 8_000_000), None);
+        assert_eq!(junk_evidence(b"", true, false, 0), None);
     }
 }

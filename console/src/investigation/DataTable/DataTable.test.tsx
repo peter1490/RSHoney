@@ -4,6 +4,7 @@ import { MemoryRouter, useLocation } from 'react-router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DataTable, sortRows, type ColumnDef } from '@/investigation';
 import { formatSortParam, parseSortParam } from './useTableUrlState';
+import { expectWithin } from '@/test/timing';
 
 interface Row {
   id: string;
@@ -67,7 +68,7 @@ describe('DataTable', () => {
     const rendered = within(grid).getAllByRole('row');
     expect(rendered.length).toBeLessThan(60);
     expect(screen.getByText(/100,000 rows/)).toBeInTheDocument();
-    expect(elapsed).toBeLessThan(3000);
+    expectWithin(elapsed, 3000);
   });
 
   it('sorts on header click and keeps the sort in the URL', async () => {

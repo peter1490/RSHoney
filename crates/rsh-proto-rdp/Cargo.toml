@@ -23,6 +23,8 @@ sha2 = { workspace = true }
 # client random (pure Rust, MIT OR Apache-2.0).
 sha1 = { workspace = true }
 num-bigint = "0.5"
+# FIPS standard security: Triple DES (pure Rust, MIT OR Apache-2.0).
+des = "0.9"
 
 [dev-dependencies]
 proptest = { workspace = true }

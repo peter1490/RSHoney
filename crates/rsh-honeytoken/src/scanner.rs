@@ -22,7 +22,8 @@
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rsh_base::{CapturedCredential, CapturedSecret, Env, unix_seconds};
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use crate::envelope::{reconstruct_week, week_of};
 use crate::format::{ByteSet, SecretFormat};
 use crate::minter::{Engine, Opened, disc_code, disc_hash};
-use crate::registry::ActiveSet;
+use crate::registry::{ActiveSet, RegistryRecord};
 use crate::transform::{base64_decode, hex_decode, json_unescape, percent_decode};
 use crate::types::{
     DetectionMethod, DiscriminatorCode, KindClass, Location, PlacementId, TokenTrip, Transformation,
@@ -129,6 +130,58 @@ struct Group {
     min_len: usize,
 }
 
+/// The trips of one captured credential, and whether the search was complete.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialReport {
+    /// Trips, as [`Scanner::check_credential`] returns them.
+    pub trips: Vec<TokenTrip>,
+    /// Something that could have matched was not tried: a budget ran out, or the
+    /// challenge–response exchange has a shape, size or parameter that cannot be computed.
+    /// The absence of a trip then means "not found among what was tried", never "no match".
+    pub not_all_tried: bool,
+}
+
+/// A token bucket of key-derivation rounds, shared by a scanner and its clones.
+#[derive(Debug)]
+struct SharedRounds {
+    burst: u64,
+    per_second: u64,
+    /// Rounds left, and the monotonic time up to which they were refilled.
+    state: Mutex<(u64, Duration)>,
+}
+
+impl SharedRounds {
+    fn new(burst: u64, per_second: u64, now: Duration) -> Self {
+        Self {
+            burst,
+            per_second,
+            state: Mutex::new((burst, now)),
+        }
+    }
+
+    /// Takes `rounds` out of the bucket, if they are there.
+    fn take(&self, now: Duration, rounds: u64) -> bool {
+        // The pair is always whole, so a poisoned lock holds a usable one.
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (left, at) = &mut *state;
+        let elapsed = now.saturating_sub(*at).as_micros();
+        let added = u128::from(self.per_second).saturating_mul(elapsed) / 1_000_000;
+        // `at` moves only once something was added, so short intervals add up.
+        if added > 0 {
+            let added = u64::try_from(added).unwrap_or(u64::MAX);
+            *left = left.saturating_add(added).min(self.burst);
+            *at = now;
+        }
+        match left.checked_sub(rounds) {
+            Some(rest) => {
+                *left = rest;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
 /// Finds honeytokens. Cheap to clone (shared state behind `Arc`), `Send + Sync`.
 #[derive(Clone)]
 pub struct Scanner {
@@ -139,6 +192,8 @@ pub struct Scanner {
     groups: Arc<Vec<Group>>,
     classes: Option<Arc<Vec<KindClass>>>,
     challenge_budget: usize,
+    derivation_budget: u64,
+    shared_rounds: Arc<SharedRounds>,
 }
 
 impl fmt::Debug for Scanner {
@@ -153,6 +208,14 @@ impl fmt::Debug for Scanner {
             .finish()
     }
 }
+
+/// Default bound on the key-derivation rounds of one challenge–response exchange: some
+/// 480 candidates of SCRAM or Kerberos at their usual 4096 rounds.
+const DERIVATION_BUDGET: u64 = 2_000_000;
+/// Default bound on the key-derivation rounds of all exchanges together: ten exchanges of the
+/// default budget at once, and one more for every second that passes.
+const SHARED_BURST: u64 = 20_000_000;
+const SHARED_PER_SECOND: u64 = 2_000_000;
 
 type TripKey = (String, String, PlacementId, Option<DiscriminatorCode>);
 
@@ -203,7 +266,13 @@ impl Scanner {
                 }
             }
         }
+        let shared_rounds = Arc::new(SharedRounds::new(
+            SHARED_BURST,
+            SHARED_PER_SECOND,
+            env.monotonic(),
+        ));
         Self {
+            shared_rounds,
             engine,
             active,
             env,
@@ -211,6 +280,7 @@ impl Scanner {
             groups: Arc::new(groups),
             classes: None,
             challenge_budget: 4096,
+            derivation_budget: DERIVATION_BUDGET,
         }
     }
 
@@ -282,7 +352,33 @@ impl Scanner {
     ///   from a honey user name of the same kind found in this credential — at most
     ///   [`Scanner::with_challenge_budget`] candidates. A match is reported with the
     ///   [`Transformation::ChallengeResponse`] transformation.
+    ///
+    /// This returns the trips only. Where a person reads "no match" from an empty result, use
+    /// [`Scanner::check_credential_report`], which says whether everything was tried. A
+    /// challenge–response check computes hashes for up to seconds: from asynchronous code use
+    /// [`Scanner::check_credential_async`].
     pub fn check_credential(&self, cred: &CapturedCredential) -> Vec<TokenTrip> {
+        self.check_credential_report(cred).trips
+    }
+
+    /// [`Scanner::check_credential_report`] on a blocking thread of the Tokio runtime this is
+    /// called in. A check that dies there reports that nothing was tried.
+    pub async fn check_credential_async(&self, cred: CapturedCredential) -> CredentialReport {
+        let scanner = self.clone();
+        tokio::task::spawn_blocking(move || scanner.check_credential_report(&cred))
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(error = %e, "credential check did not finish");
+                CredentialReport {
+                    trips: Vec::new(),
+                    not_all_tried: true,
+                }
+            })
+    }
+
+    /// [`Scanner::check_credential`], with whether everything was tried.
+    pub fn check_credential_report(&self, cred: &CapturedCredential) -> CredentialReport {
+        let mut not_all_tried = false;
         let mut fields: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
         if let Some(u) = &cred.username {
             fields.push(("username", Cow::Borrowed(u.as_bytes())));
@@ -318,7 +414,9 @@ impl Scanner {
         }
         let mut out: Vec<TokenTrip> = Vec::new();
         for (name, bytes) in fields {
-            for mut t in self.scan(&bytes).trips {
+            let report = self.scan(&bytes);
+            not_all_tried |= report.stats.truncated;
+            for mut t in report.trips {
                 t.field = Some(name.to_owned());
                 if !out.iter().any(|o| same_token(o, &t)) {
                     out.push(t);
@@ -332,16 +430,37 @@ impl Scanner {
             ..
         } = &cred.secret
         {
-            let proven = self.check_challenge(cred, scheme, challenge, response, &out);
+            let (proven, skipped) = self.check_challenge(cred, scheme, challenge, response, &out);
             out.extend(proven);
+            not_all_tried |= skipped;
         }
-        out
+        CredentialReport {
+            trips: out,
+            not_all_tried,
+        }
     }
 
     /// Sets how many candidate passwords [`Scanner::check_credential`] tries against one
     /// challenge–response exchange (default 4096).
     pub fn with_challenge_budget(mut self, candidates: usize) -> Self {
         self.challenge_budget = candidates;
+        self
+    }
+
+    /// Bounds the key-derivation rounds one challenge–response exchange may cost (default
+    /// 2 000 000). SCRAM and Kerberos AES run thousands of hash rounds for each candidate
+    /// password; the other schemes count one.
+    pub fn with_derivation_budget(mut self, rounds: u64) -> Self {
+        self.derivation_budget = rounds;
+        self
+    }
+
+    /// Bounds the key-derivation rounds of all exchanges together: `burst` at once, refilled
+    /// at `per_second` (default 20 000 000 and 2 000 000). This scanner and the clones made
+    /// from it afterwards draw on the same rounds, from any thread. Exchanges whose candidates
+    /// cost a single round do not draw on them, so a flood of costly ones leaves them checked.
+    pub fn with_shared_derivation_budget(mut self, burst: u64, per_second: u64) -> Self {
+        self.shared_rounds = Arc::new(SharedRounds::new(burst, per_second, self.env.monotonic()));
         self
     }
 
@@ -352,21 +471,41 @@ impl Scanner {
         challenge: &[u8],
         response: &[u8],
         seen: &[TokenTrip],
-    ) -> Vec<TokenTrip> {
+    ) -> (Vec<TokenTrip>, bool) {
         let mut out = Vec::new();
-        if !crate::challenge::supported(scheme) || response.len() > 64 * 1024 {
-            return out;
+        if !crate::challenge::supported(scheme)
+            || response.len() > 64 * 1024
+            || challenge.len() > 64 * 1024
+        {
+            return (out, true);
         }
         let mut budget = self.challenge_budget;
+        let mut rounds = self.derivation_budget;
+        let plan = crate::challenge::plan(scheme, cred, challenge);
+        let cost = plan.cost;
+        // Takes one candidate out of every budget; false when one is spent.
+        let mut afford = move || {
+            let own = budget.checked_sub(1).zip(rounds.checked_sub(cost));
+            let shared = || cost <= 1 || self.shared_rounds.take(self.env.monotonic(), cost);
+            match own {
+                Some(left) if shared() => {
+                    (budget, rounds) = left;
+                    true
+                }
+                _ => {
+                    tracing::debug!(scheme, "challenge candidates left untried: budget spent");
+                    false
+                }
+            }
+        };
         let now = unix_seconds(self.env.as_ref());
         // Passwords re-sealed from MAC trips on the identity fields.
         if let Some(engine) = &self.engine {
             for trip in seen.iter().filter(|t| t.method == DetectionMethod::Mac) {
                 for (role, password) in engine.reseal_siblings(trip) {
-                    if budget == 0 {
-                        return out;
+                    if !afford() {
+                        return (out, true);
                     }
-                    budget -= 1;
                     if !crate::challenge::verify(scheme, &password, cred, challenge, response) {
                         continue;
                     }
@@ -390,7 +529,17 @@ impl Scanner {
         }
         // Passwords named by the active set.
         if let Some(active) = &self.active {
-            for rec in active.records() {
+            let user = cred.username.as_deref().filter(|u| !u.is_empty());
+            let names_user = |rec: &RegistryRecord| {
+                user.is_some_and(|u| {
+                    rec.exact_values
+                        .iter()
+                        .any(|v| v.value.eq_ignore_ascii_case(u))
+                })
+            };
+            let theirs = active.records().iter().filter(|r| names_user(r));
+            let others = active.records().iter().filter(|r| !names_user(r));
+            for rec in theirs.chain(others) {
                 if !self.class_allowed(rec.class) {
                     continue;
                 }
@@ -405,10 +554,9 @@ impl Scanner {
                     if !is_password {
                         continue;
                     }
-                    if budget == 0 {
-                        return out;
+                    if !afford() {
+                        return (out, true);
                     }
-                    budget -= 1;
                     if !crate::challenge::verify(scheme, &v.value, cred, challenge, response) {
                         continue;
                     }
@@ -444,7 +592,7 @@ impl Scanner {
                 }
             }
         }
-        out
+        (out, !plan.complete)
     }
 
     /// Decodes which token a canary hit used. `hit` is whatever the canary endpoint saw: a

@@ -27,10 +27,13 @@ import {
   httpFramesByTransaction,
   type HttpView,
 } from '@/investigation';
+import { useNowTicking } from '@/app/time';
+import { labWorkerText } from '@/domain/lab';
+import { withheldText } from '@/domain/withheld';
 import { formatBytes, fromBase64 } from '@/lib/bytes';
 import { formatInt, formatTimestamp, truncateMiddle } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
-import { useSessionLabEvidence, useSessionReplay } from '../data';
+import { useLabPresence, useSessionLabEvidence, useSessionReplay } from '../data';
 import type { TxView } from './model';
 import styles from './session.module.css';
 
@@ -51,7 +54,7 @@ const COMPARISON_TONE: Record<LabComparison, BadgeTone> = {
 };
 
 const REPLAY_LABEL: Record<LabReplayStatus, string> = {
-  queued: 'Queued',
+  queued: 'Waiting for the lab',
   running: 'Running',
   completed: 'Completed',
   failed: 'Failed',
@@ -73,7 +76,8 @@ const REF_VIEW_LABEL: Record<RefView, string> = {
 };
 
 function ComparisonBadge({ value }: { value: LabComparison | null | undefined }) {
-  if (!value) return <span className={styles.txMeta}>—</span>;
+  // Absent: the decoy's answer was not kept, so nothing was compared.
+  if (!value) return <span className={styles.txMeta}>Not compared</span>;
   return <Badge tone={COMPARISON_TONE[value]}>{COMPARISON_LABEL[value]}</Badge>;
 }
 
@@ -147,8 +151,25 @@ function Replay({
             ),
           ],
           ...(r.detail ? [['Lab report', r.detail] as const] : []),
+          ...(r.worker ? [['Worker', r.worker.name] as const] : []),
+          ...(r.provenance
+            ? [
+                [
+                  'Measured against',
+                  <span>
+                    <span className={styles.mono}>{r.provenance.reference}</span>, image{' '}
+                    <span className={styles.mono}>{r.provenance.image_digest}</span>
+                  </span>,
+                ] as const,
+              ]
+            : []),
         ]}
       />
+      {txs.some((t) => !t.comparison) && (
+        <p className={styles.txMeta}>
+          “Not compared”: the decoy’s answer to that request was not kept.
+        </p>
+      )}
       {txs.length > 0 && (
         <table className={styles.table} aria-label={`Comparisons of replay ${r.id}`}>
           <thead>
@@ -256,7 +277,11 @@ function ReferenceDetail({
           Only the first part of the response is served (64 KiB at most).
         </p>
       )}
-      {!bytes ? (
+      {r.withheld ? (
+        <p className={styles.txMeta} role="note">
+          {withheldText(r.withheld)}
+        </p>
+      ) : !bytes ? (
         <p className={styles.txMeta}>The reference bytes could not be decoded.</p>
       ) : (
         <>
@@ -326,6 +351,8 @@ export function LabTab({
   onShowTransaction: (id: string) => void;
 }) {
   const q = useSessionLabEvidence(detail.id);
+  const presence = useLabPresence();
+  const now = useNowTicking();
   const [refParam] = useSearchParamState('ref', '');
   const setParams = useSetSearchParams();
   const bySeq = useMemo(() => new Map(transactions.map((t) => [t.id, t])), [transactions]);
@@ -362,6 +389,11 @@ export function LabTab({
         title="Lab replays"
         subtitle="Newest first: results the lab recorded, then requests still queued"
       >
+        {presence.data && (
+          <p className={styles.txMeta} role="note" aria-label="Lab worker">
+            {labWorkerText(presence.data, now)}
+          </p>
+        )}
         {lab.replays.length === 0 ? (
           <EmptyState
             compact

@@ -1,0 +1,10 @@
+# Tests CI does not run: they time or load the code, and no performance test
+# decides a build. One test name (substring) per line, then why. The workflow
+# passes each as `--skip`. Also not run: rsh-store's ClickHouse "load" step (the
+# workflow leaves it out of RSH_STORE_STEPS) and every timing gate behind
+# RSH_LAB_TIMING or an unset RSH_EDGE_DOCKER_NO_TIMING.
+thousands_of_rules	scale: evaluates thousands of rules against a time budget
+throughput_floor	throughput measurement
+throughput_through_the_store_doubles	throughput measurement
+large_world_is_bounded	scale: builds a large world under a time bound
+hundred_thousand_entries	scale: a hundred thousand entries

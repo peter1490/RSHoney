@@ -31,9 +31,12 @@ its subject names the session or address when the change is about one source.
 A link joins any two units whatever their address, session, decoy or producer, so no
 partition key can keep both ends on one lane. rsh-cluster is single-threaded and its results
 (actor identifiers, sequence numbers, which change comes first) depend on input order; one lane
-sees every item in the pipeline's global order, so a replay or a restart produces the same
-records (`kill_and_restart_give_the_same_links_and_findings`). The engine runs on a lane clock
-(event time, never backwards, advanced on ticks to `now - tick_lag_secs`); it draws no
+sees every item in the pipeline's global order, so a restart, or a replay that brings the
+items in the same order, produces the same records
+(`kill_and_restart_give_the_same_links_and_findings`; after a crash with several farms the order
+may differ, see "Known gaps" in the crate README). The engine runs on a lane clock
+(bus time: when items reached the bus, never backwards, advanced on ticks to the tick floor
+less `tick_lag_secs`, see the crate README); observations keep their event times. It draws no
 randomness.
 
 ## Configuration: `stages.cluster`
@@ -46,15 +49,15 @@ changes nothing else: registration has no side effect).
 | `descriptor_file` | none | Descriptor (below). Absent: pass-through. |
 | `source_unit` | `session` | `session`: a source is a session (`session:<id>`); `address`: a source address (`source:<ip>`). |
 | `ingest` | `on_close` | `on_close`: one observation per unit when it closes (closed session record; closed visit for addresses); `per_event`: one observation per event, at once. |
-| `max_pending` | 10 000 | Open windows; beyond, the oldest (by last event) is ingested early (`windows_evicted`). 1..=1 000 000 |
+| `max_pending` | 10 000 | Open windows; beyond, the oldest (by last arrival) is ingested early (`windows_evicted`). 1..=1 000 000 |
 | `max_items_per_window` | 128 | Evidence values per window, 1..=4096 (more are dropped and counted in `items_dropped`, with those rsh-cluster drops itself). |
 | `max_value_bytes` | 1024 | Longest evidence value; longer ones are skipped (`values_too_long`). |
 | `max_activity_strings` | 32 | Strings per activity set. |
-| `pending_ttl_secs` | 86 400 | A window without events for this long (lane time) is ingested on a tick (`windows_expired`). |
+| `pending_ttl_secs` | 86 400 | A window to which nothing arrived for this long (lane time) is ingested on a tick (`windows_expired`). |
 | `max_recent` | 100 000 | Units already ingested, remembered so their late events are ingested at once. |
 | `settle_budget` | 512 | Sources re-clustered per tick (rsh-cluster `settle`). |
 | `maintain_every_secs` | 3600 | Weak-evidence expiry (rsh-cluster `maintain`), lane time, on ticks. |
-| `tick_lag_secs` | 60 | Lane clock floor on ticks. |
+| `tick_lag_secs` | 60 | On a tick the lane clock advances to at least the tick floor less this. |
 | `max_listed` | 32 | Evidence references per link, list entries per finding detail. |
 | `publish_links` / `publish_findings` | true / true | Publish on the live feed (always stored). |
 
@@ -151,12 +154,15 @@ Metrics (`rsh_workers_stage_counter_total{stage="cluster",name=…}`): `observat
 
 ## Verified and assumed
 
-Verified by tests (`tests/it/stage_cluster.rs`, run with `cargo test --test it stage_cluster::`, 9 tests): links between sessions sharing a
+Verified by tests (`tests/it/stage_cluster.rs`, run with `cargo test --test it stage_cluster::`, 10 tests): links between sessions sharing a
 honeytoken (emission or placement), a rare credential and two fingerprint kinds; no link on the
 address alone or on one fingerprint kind (rsh-cluster's caps); late events; findings with
 configured severities; windows and engine state across a restart; identical records after
 kills; bounded state under a flood; hostile values (proptest); no secret in records, logs,
-metrics or state; pass-through without a descriptor; registration errors.
+metrics or state; pass-through without a descriptor; registration errors; a queued analyst
+operation applied and written back once, also across a restart. `ops/tests.rs` covers the
+queue's paging, restarts, write-back failures and malformed documents against rsh-store's
+in-memory store.
 
 Assumed, not verified against a real system: the illustrative evidence mapping (in particular
 using the keyed secret hash as `webshell_secret`-class evidence, which relies on rsh-cluster's
@@ -193,9 +199,9 @@ rsh-cluster behaviour, worth calibrating on traffic.
 * Actor rows carry `cluster_revision:<n>` (one tag, the highest seen), from the
   `actor_revisions` the stage adds to its finding details. Only change types the descriptor
   gives a finding severity write rows, so the tag can lag behind the engine; a request built
-  on a lagging revision is refused as stale, with the current revision in `detail`. The listing has no
-  cursor (first `max_keys_per_poll` keys); settled documents expire after
-  `settled_ttl_secs`. The store must support revisions (both rsh-store stores do). No test
-  covers the queue yet.
+  on a lagging revision is refused as stale, with the current revision in `detail`. A poll
+  lists one page of `max_keys_per_poll` keys and the next goes on after it; settled documents
+  expire after `settled_ttl_secs`. The store must support revisions (both rsh-store stores
+  do).
 * `maintain()` is followed by `expire()` (sources, links, actors); expiry continues on later
   ticks while work remains.

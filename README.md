@@ -12,18 +12,25 @@ Two rules drive every decision (the full plan is in [`docs/`](docs/README.md)):
 
 ## Status
 
-Development build, not deployed anywhere. Everything binds to loopback in development.
+Development build of 23 December 2026. Everything binds to loopback in development; read
+[Safety](#safety) before exposing a decoy. No performance or load test has been run on this
+state of the code, and nothing here has been run on production infrastructure.
 
 | Area | State |
 |---|---|
 | Protocol engines | 17 services attached to the farm: HTTP (1.x and 2, with TLS), SSH, Telnet, FTP, SMTP, IMAP, POP3, SMB, RDP, LDAP, Kerberos, MySQL, PostgreSQL, TDS, Redis, IKE, SNMP. Each is tested with unit, integration and property tests on hostile input |
-| Verified against a real system | **nginx 1.30.9 and 1.28.3**: byte-exact on the 157 plain-TCP probes of the core HTTP set, with a statistical timing gate ([results](profiles/README.md)). **vsftpd 3.0.5**: byte-exact on 73 lab probes, 57 scripted conversations, curl and Python `ftplib`. **MySQL 8.4.13**: 48 of 50 lab probes byte-exact (the per-installation key differs by nature), Oracle's client 18 of 19 actions. **Redis 8.12.2**: 75 of 85 lab probes byte-exact, every difference explained (no replication emulation yet). For these three, timing is not yet comparable and each crate's README lists what is still assumed. In progress: Apache httpd, WordPress, OpenSSH, Postfix, PostgreSQL, OpenLDAP, Samba, and TLS for all of them |
-| Not verified | Every other persona in the tree is marked `illustrative-*` and `UNVERIFIED`. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have yet |
+| HTTP profiles | Compiled from captures of the real servers and replayed against them, TLS included ([results](profiles/README.md)): **nginx 1.30.9 and 1.28.3**, **Apache httpd 2.4.72**, **WordPress 7.2.0**. Nearly every captured answer is byte-exact (1796 of 1796 for nginx 1.30.9, 1791 of 1796 for Apache, 3158 of 3160 for WordPress). **No profile passes its release gate**: requests nobody captured are often answered differently (35 of 53 held-out requests right for nginx, 26 of 53 for Apache, 7 of 18 for WordPress), one of JARM's ten hellos differs, and timing, scanner tools and honeypot detectors are not measured. A farm that requires the gate refuses these profiles |
+| Engines with a captured persona | Compared byte for byte with recordings of the real server; the differences that remain are listed in each crate's tests or README: **OpenSSH 10.0p1, Postfix 3.10.13, OpenLDAP 2.6.10, Samba 4.22.11, Redis 8.12.2, vsftpd 3.0.5, PostgreSQL 18.7, MySQL 8.4.13**. The farm serves all eight |
+| Not verified | Telnet, IMAP, POP3, RDP, Kerberos, TDS, IKE and SNMP have no captured persona: every persona named `illustrative-*` is written from memory and marked `UNVERIFIED`. **Timing** of every service. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have |
 | Farm | Desired state from the API, listeners, session pipeline, replica and twin hand-over, kill switches, tunnel front end for edge sensors, default-deny egress |
+| Captured passwords | A password an attacker sends is kept in credential events only; other events carry a cut text, and raw objects that still hold it are marked. The packet capture of a session with a credential is served only to a threat-intelligence analyst or administrator with a named, time-limited grant. [What is not covered yet](crates/rsh-farm/README.md) |
+| Misses | A web request no route of the profile answers becomes a record that the lab can replay (HTTP only, [limits](crates/rsh-workers/README.md)) |
 | Data pipeline | Farm → NATS JetStream → workers → ClickHouse, PostgreSQL and S3 → API. Proven end to end on real back ends by an integration test |
-| Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server |
-| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services, a scripted attack and 26 checks through the API ([how to run](deploy/dev/README.md)) |
-| Deployment | Development stack in `deploy/dev`. Container images, Kubernetes, OpenTofu and Ansible material in `deploy/` is written and linted, not yet run against real infrastructure |
+| Retention | Personal data is deleted by class and day across the stores, with legal holds and an audit record ([settings](crates/rsh-api/README.md)). It only reports until `[retention] apply` is set, and every farm node and worker has to be upgraded before that. Personal data is kept 365 days (attempted credentials 90, recordings 30), longer only while a case needs it; the audit log is kept at least 13 months |
+| Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server. The console's tests run on a mock of the contract. On 23 December 2026 two scripts also drove it in a browser against the demo's API: 772 page openings over four roles without an error, and ten analyst flows. Thirteen detail pages had no demo data and were not opened ([scripts](console/README.md)) |
+| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services and a scripted attack. From empty volumes, 33 checks pass through the API and none fails; one known gap is left (a MySQL login that switches plugin counts as two attempts) ([how to run](deploy/dev/README.md)) |
+| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained and only signed profiles served. From empty volumes the eight checks of `check.py` pass (sign-in, capture, kill switch, signature, containment …), on Docker Desktop (arm64) only, not yet on a Linux host ([limits](deploy/compose/README.md)). Kubernetes, OpenTofu and Ansible material for the zoned deployment passes [`deploy/validate.sh`](deploy/README.md) (27 checks, 1 skipped); the Ansible roles converge on stand-in containers, and nothing of it has run on real infrastructure |
+| CI | GitHub Actions on every push: rustfmt, clippy, tests on x86_64 and aarch64, console, dependency audit and licences, SBOM, images. Performance tests are left out |
 
 ## Layout
 

@@ -6,19 +6,20 @@
   tasks:
     - name: The zone table is loaded with policy drop
       ansible.builtin.command: nft list chain inet rsh_zone input
-      register: v
+      register: base_verify
       changed_when: false
-      failed_when: "'policy drop' not in v.stdout"
+      failed_when: "'policy drop' not in base_verify.stdout"
     - name: The kill table exists and is empty of kills
       ansible.builtin.command: nft list table inet rsh_kill
       changed_when: false
-    - name: sshd refuses passwords and plain keys
+    - name: The SSH server refuses passwords and plain keys
       ansible.builtin.command: sshd -T
-      register: v
+      register: base_verify
       changed_when: false
-      failed_when: "'passwordauthentication no' not in v.stdout or 'authorizedkeysfile none' not in v.stdout"
+      failed_when: "'passwordauthentication no' not in base_verify.stdout or 'authorizedkeysfile none' not in base_verify.stdout"
     - name: Nothing flushes the ruleset
-      ansible.builtin.command: grep -q "flush ruleset" /etc/nftables.conf
-      register: v
+      # A rule, not the comment that says not to add one.
+      ansible.builtin.command: grep -Eq "^[^#]*flush ruleset" /etc/nftables.conf
+      register: base_verify
       changed_when: false
-      failed_when: v.rc == 0
+      failed_when: base_verify.rc == 0

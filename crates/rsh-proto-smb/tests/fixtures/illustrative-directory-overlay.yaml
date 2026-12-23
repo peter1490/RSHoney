@@ -1,0 +1,76 @@
+# UNVERIFIED — not captured from a reference system.
+#
+# Overlay on `illustrative-windows-file-server.yaml`: native `lsarpc` and `samr` pipes with a
+# small account database, every optional operation on. Written from MS-SAMR, MS-LSAD and
+# MS-LSAT to exercise the engine with real clients; none of these values is a product's.
+
+pipes:
+  - name: srvsvc
+    service: srvsvc
+    interfaces: [{ uuid: 4b324fc8-1670-01d3-1278-5a47bf6ee188, version_major: 3, version_minor: 0 }]
+  - name: wkssvc
+    service: wkssvc
+    interfaces: [{ uuid: 6bffd098-a112-3610-9833-46c3f87e345a, version_major: 1, version_minor: 0 }]
+  - name: lsarpc
+    service: lsarpc
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ab, version_major: 0, version_minor: 0 }]
+  - name: samr
+    service: samr
+    interfaces: [{ uuid: 12345778-1234-abcd-ef00-0123456789ac, version_major: 1, version_minor: 0 }]
+
+rpc:
+  directory:
+    account_domain: { name: FS-EXAMPLE, sid: S-1-5-21-1111111111-222222222-333333333 }
+    primary_domain: { name: RETAIL }
+    builtin_domain: { name: Builtin, sid: S-1-5-32 }
+    accounts:
+      - { name: Administrator, rid: 500, kind: user, account_control: 0x10, primary_group: 513 }
+      - { name: Guest, rid: 501, kind: user, account_control: 0x11 }
+      - { name: honey, rid: 1001, kind: user, account_control: 0x10 }
+      - { name: "None", rid: 513, kind: group, members: [500, 501, 1001] }
+      - { name: Cashiers, rid: 1002, kind: group, members: [1001] }
+      - name: Till Operators
+        rid: 1003
+        kind: alias
+        member_sids: [S-1-5-21-1111111111-222222222-333333333-1001]
+    builtin_aliases:
+      - name: Administrators
+        rid: 544
+        kind: alias
+        member_sids:
+          - S-1-5-21-1111111111-222222222-333333333-500
+          - S-1-5-21-1111111111-222222222-333333333-1001
+      - { name: Users, rid: 545, kind: alias }
+    well_known:
+      - sid: S-1-5-7
+        name: ANONYMOUS LOGON
+        sid_type: 5
+        domain: NT AUTHORITY
+        domain_sid: S-1-5
+    domain_info:
+      min_password_length: 7
+      password_history_length: 24
+      password_properties: 1
+      max_password_age: -36288000000000
+      min_password_age: -864000000000
+      force_logoff: -9223372036854775808
+      modified_count: 42
+      server_state: 1
+      server_role: 3
+      uas_compatibility_required: false
+      lockout_duration: -18000000000
+      lockout_observation_window: -18000000000
+      lockout_threshold: 0
+    default_primary_group: 513
+    allow_anonymous: false
+    allow_guest: false
+    samr_revision: 3
+    samr_supported_features: 0
+    logon_units_per_week: 168
+    lsarpc_max_opnum: 130
+    samr_max_opnum: 77
+    enum_page: 100
+    membership: { group_attributes: 7 }
+    get_user_name: true
+    lookup_names3: true
+    netlogon_lookups: { answer: status, status: 0xC0000022 }

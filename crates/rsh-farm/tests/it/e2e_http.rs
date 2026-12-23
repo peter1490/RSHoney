@@ -118,6 +118,12 @@ async fn tls_http1_matches_golden_and_reports_the_handshake() {
     let key = farm.node().manifest_key();
     rsh_recorder::verify_manifest_json(&bytes, std::slice::from_ref(&key))
         .unwrap_or_else(|e| panic!("manifest: {e}"));
+    // What the workers read to know that this node marks the bytes it offers again.
+    assert_eq!(
+        summary.pointer("/rshoney/capture/marks_reoffers"),
+        Some(&serde_json::Value::Bool(true)),
+        "{summary}"
+    );
     farm.stop().await;
 }
 
@@ -180,6 +186,44 @@ async fn tls_http2_serves_the_profile() {
         "{http:?}"
     );
     farm.stop().await;
+}
+
+/// A `Basic` credential written with a tab after the scheme over HTTP/2: neither the engine
+/// nor the profile reads it, and its password still goes in a credential event only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_http2_basic_after_a_tab_is_a_credential() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let tls = tls_connect(farm.https_addr(), &[b"h2"]).await;
+    let (client, conn) = h2::client::handshake(tls)
+        .await
+        .unwrap_or_else(|e| panic!("h2 handshake: {e}"));
+    let driver = tokio::spawn(conn);
+    let mut client = client.ready().await.unwrap_or_else(|e| panic!("{e}"));
+    // "tab:Atk-H2-Tab"
+    let basic = "dGFiOkF0ay1IMi1UYWI=";
+    let req = http::Request::builder()
+        .method("GET")
+        .uri(format!("https://{HOST}/favicon.ico"))
+        .header("authorization", format!("Basic\t{basic}"))
+        .body(())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let (resp, _) = client
+        .send_request(req, true)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _ = resp.await.unwrap_or_else(|e| panic!("{e}"));
+    drop(client);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), driver).await;
+    let events = farm.wait_summaries(1).await;
+    farm.stop().await;
+    let reporting = of_dataset(&events, "rshoney.credential")
+        .iter()
+        .filter(|c| c.to_string().contains("Atk-H2-Tab"))
+        .count();
+    assert_eq!(reporting, 1, "{events:?}");
+    for e in of_dataset(&events, "rshoney.http") {
+        let e = e.to_string();
+        assert!(!e.contains(basic) && !e.contains("Atk-H2-Tab"), "{e}");
+    }
 }
 
 /// Runs curl (blocking) and returns (exit code, stdout, stderr).
@@ -454,4 +498,79 @@ async fn the_honey_password_never_reaches_an_event_or_a_log_line() {
         "nothing was redacted"
     );
     assert_secrets_absent(&farm, &logs, &["correct-horse"]);
+}
+
+/// A password is cut where it was read (the authorization, a URL's user part, the field the
+/// profile names). The same text anywhere else is what the client sent as something else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_presented_password_is_cut_where_it_was_read() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let addr = farm.http_addr();
+    let body = "username=eve&password=Atk-Form-1";
+    let form = format!(
+        "POST /api/login?again=Atk-Form-1 HTTP/1.1\r\nHost: {HOST}\r\nReferer: http://{HOST}/?last=Atk-Form-1\r\nCookie: kept=Atk-Form-1; theme=dark\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = http_once(addr, form.as_bytes()).await;
+    // "eve:Atk-Basic-2"
+    let basic = "ZXZlOkF0ay1CYXNpYy0y";
+    let request = format!(
+        "GET http://eve:Atk%40Url-3@{HOST}/admin HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    // A password that is also the command being sent: "root:id".
+    let request = format!(
+        "GET /sh.php?user=id&cmd=id HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic cm9vdDppZA==\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    // "CORP\\bob:Atk-Dom-4": the profile splits the domain off, the engine does not.
+    let request = format!(
+        "GET /admin HTTP/1.1\r\nHost: {HOST}\r\nAuthorization: Basic Q09SUFxib2I6QXRrLURvbS00\r\nConnection: close\r\n\r\n"
+    );
+    let _ = http_once(addr, request.as_bytes()).await;
+    let events = farm.wait_summaries(4).await;
+    farm.stop().await;
+    assert_events_valid(&events);
+    let shown = of_dataset(&events, "rshoney.http");
+    assert_eq!(shown.len(), 4, "{shown:?}");
+    let of_path = |path: &str| {
+        shown
+            .iter()
+            .map(|e| e.to_string())
+            .find(|e| e.contains(path))
+            .unwrap_or_else(|| panic!("no event for {path}: {shown:?}"))
+    };
+    let form = of_path("/api/login");
+    for kept in [
+        "again=Atk-Form-1",
+        "last=Atk-Form-1",
+        "kept=Atk-Form-1",
+        "theme=dark",
+    ] {
+        assert!(form.contains(kept), "{kept}: {form}");
+    }
+    for e in &shown {
+        let e = e.to_string();
+        for secret in [
+            basic,
+            "Atk%40Url-3",
+            "cm9vdDppZA==",
+            "Q09SUFxib2I6QXRrLURvbS00",
+        ] {
+            assert!(!e.contains(secret), "{secret}: {e}");
+        }
+    }
+    let command = of_path("/sh.php");
+    assert!(command.contains("user=id&cmd=id"), "{command}");
+    let credentials: Vec<String> = of_dataset(&events, "rshoney.credential")
+        .iter()
+        .map(|c| c.to_string())
+        .collect();
+    for password in ["Atk-Form-1", "Atk-Basic-2", "Atk@Url-3", "Atk-Dom-4"] {
+        assert_eq!(
+            credentials.iter().filter(|c| c.contains(password)).count(),
+            1,
+            "{password}: {credentials:?}"
+        );
+    }
 }

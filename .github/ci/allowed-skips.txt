@@ -1,0 +1,28 @@
+# Tests that may skip themselves in CI, and why. Every other skip fails the job
+# (skips.py). Fields, tab-separated: job ("*" for all), pattern (Python regular
+# expression searched in the line the test printed), reason.
+# The container jobs (netns, edge-docker, twin-docker) allow none.
+
+test	(?i)(docker|container).*\bimage\b|\bimage\b.*(not present|not available|unavailable|missing)|no docker image|store images are not all present|no local (\S+ )?image|Docker or the NATS image|neither .* is present	tests do not pull images; the container tests that must run have jobs of their own
+test	could not build 	a test image whose base is not on the runner
+test	RSH_LAB_TIMING	timing checks: no performance test decides a build
+test	pre-existing rows skipped	a report about data, not a test that returned early
+test	^skip load$	rsh-store's load step is a performance test
+store	^skip load$	rsh-store's load step is a performance test
+test	RSH_[A-Z_]*(LIVE|REFERENCE|LAB_TARGET)|lab reference|lab/up\.sh|reference \S+ unreachable|no server at |does not answer|rsh-lab not built|reference is not running|RSH_LAB_BIN	needs a reference system from the lab, which CI does not run
+test	RSH_SMB_TORTURE	exploration runs name their smbtorture tests by hand
+test	RSH_API_DOCKER_CLICKHOUSE	opt-in: a ClickHouse server of about 1 GB
+test	tests/netns\.sh	run by the netns job
+test	set RSH_EDGE_DOCKER=1	run by the edge-docker job
+test	net-snmp	the net-snmp tools are not on the hosted runner
+test	ldapsearch|OpenLDAP	the OpenLDAP client tools are not on the hosted runner
+test	sqlcmd or tsql	no SQL Server client on the hosted runner
+test	smbutil	smbutil is a macOS tool
+test	GNU inetutils telnet	GNU telnet is not on the hosted runner
+test	OS-detection run	needs nmap and privileges
+test	linux_stack	needs CAP_NET_ADMIN and a TUN device
+test	not in this client build	the runner's OpenSSH lacks some key exchanges
+test	no modp_2048 parameters	depends on the runner's OpenSSL build
+test	needs Docker with the (nginx|httpd) \S+ and (relay|gateway) images|the httpd \S+ reference is already in use	the lab references are built from sources, which CI does not do
+test	RSH_LAB_E2E_MEASURE	opt-in: a score and drift run of minutes against a lab reference
+test	strace cannot run here	strace may be missing on the hosted runner

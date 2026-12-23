@@ -471,6 +471,9 @@ pub struct Limits {
     pub max_mech_types: usize,
     /// Largest number of name components decoded from a Kerberos principal name.
     pub max_name_components: usize,
+    /// Largest number of messages decoded from a NegoEx token, and of entries from each of
+    /// their lists.
+    pub max_negoex_items: usize,
 }
 
 impl Default for Limits {
@@ -481,6 +484,7 @@ impl Default for Limits {
             max_legs: 8,
             max_mech_types: 32,
             max_name_components: 16,
+            max_negoex_items: 16,
         }
     }
 }

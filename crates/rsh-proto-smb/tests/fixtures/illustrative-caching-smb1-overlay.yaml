@@ -1,0 +1,80 @@
+# UNVERIFIED — not captured from a reference system.
+#
+# Overlay on `illustrative-windows-file-server.yaml`, merged key by key, that switches on what
+# the base fixture leaves off: oplock and lease grants with breaks, durable handles, and an
+# SMB1 `NT LM 0.12` session with the file commands. Written from protocol documentation to
+# exercise the engine with real clients; none of these values is a product's.
+
+smb1:
+  fallback:
+    action: legacy
+    dialect: "NT LM 0.12"
+    flags: 0x88
+    flags2: 0xC803
+    security_mode: 0x07
+    max_mpx_count: 50
+    max_number_vcs: 1
+    max_buffer_size: 16644
+    max_raw_size: 65536
+    session_key: 0
+    capabilities: 0x8001E3FC
+    server_time_zone: 0
+    uid: 2048
+    guest_action: 1
+    unsupported_status: 0xC0000002
+    echo_max_count: 4
+    andx_chains: true
+    tree:
+      tid: { start: 2048, step: 1 }
+      optional_support: 0x0001
+      extended_response: true
+      disk_service: "A:"
+      ipc_service: "IPC"
+      print_service: "LPT1:"
+      native_file_system: NTFS
+      align_native_file_system: true
+      bad_uid_status: 0x005B0002
+      bad_tid_status: 0x00050002
+    files:
+      fid: { start: 0x4000, step: 1 }
+      sid: { start: 1, step: 1 }
+      bad_fid_status: 0xC0000008
+      invalid_level_status: 0xC0000148
+      unsupported_transaction_status: 0xC0000002
+      pipe_resource_type: 2
+      pipe_status: 0x05FF
+      max_search_entries: 512
+      max_searches: 32
+      find_entry_alignment: 8
+      read_data_alignment: 4
+      transaction_alignment: 4
+      max_transaction_bytes: 65536
+      nt_transact: true
+      locking: true
+
+status:
+  # MS-SMB2 3.3.5.22.2 names STATUS_UNSUCCESSFUL for a lease that is not breaking.
+  lease_not_breaking: 0xC0000001
+
+files:
+  oplocks:
+    max_level: 9
+    file_lease_states: 7
+    directory_lease_states: 3
+    send_breaks: true
+    ack_timeout_ms: 35000
+  durable:
+    v1: true
+    v2: true
+    default_timeout_ms: 60000
+    max_timeout_ms: 300000
+
+negotiate:
+  dialects:
+    - { dialect: 0x02FF, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0202, capabilities: 0x00000001, max_transact_size: 65536, max_read_size: 65536, max_write_size: 65536 }
+    - { dialect: 0x0210, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    # 0x40 (SMB2_GLOBAL_CAP_ENCRYPTION) is how 3.0 and 3.0.2 offer encryption.
+    - { dialect: 0x0300, capabilities: 0x00000007, echo_client_capabilities: 0x00000068, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0302, capabilities: 0x00000007, echo_client_capabilities: 0x00000068, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0311, capabilities: 0x00000007, echo_client_capabilities: 0x00000028, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }

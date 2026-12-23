@@ -1,0 +1,104 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Fleet of the single-host deployment (deploy/compose): the local demo's five decoys
+# (deploy/dev/demo/fleet.yaml.tmpl). Rendered by the `seed` job (bootstrap/seed.sh,
+# render.py): ${NAME} comes from the job's environment, `@include` inlines the persona
+# documents of catalog/personas/. web-01 binds the captured Apache httpd bundle, over HTTP and
+# HTTPS; the profile of the others names their service descriptors (catalog/services/).
+#
+# Addresses. The platform gives every decoy an address of its own, and one host has
+# one address that clients see: RSH_DECOY_ADDRESS. files-01 (FTP) takes it, because
+# FTP passive mode tells the client which address to open its data connection to.
+# The other decoys keep the demo's documentation addresses (198.51.100.0/24), which
+# no client connects to: compose.yaml publishes their ports on the host. The farm
+# binds every one of these addresses to all its container's interfaces
+# (config/farm.yaml.tmpl, frontend.bind_map) and tells decoys apart by port.
+#
+# Exposure and lifecycle. Each decoy's `exposure` is ${EXPOSURE_<id>} and its `lifecycle`
+# ${LIFECYCLE_<id>}: the seed job sets them (bootstrap/seed.sh). Normally they are
+# RSH_DECOY_EXPOSURE and `active`. While a decoy waits for a two-person exposure approval,
+# seed keeps its current exposure and holds it back (an existing decoy is paused, a new
+# one stays a draft), because only people can request and approve that change.
+#
+# Ports are the farm container's; compose.yaml maps the host ports onto them.
+version: 1
+sensors:
+  - id: sns_01m9ytw73beeya5y5bgwyh8dzb
+    name: compose-host
+    group: demo
+    addresses: [198.51.100.10, 198.51.100.11, ${RSH_DECOY_ADDRESS}, 198.51.100.13, 198.51.100.14]
+    # Placeholder: no sensor here; the farm listens on the Docker host itself.
+    tunnel_public_key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+    state: active
+farm_nodes:
+  - name: ${RSH_FARM_NODE}
+    max_sessions: 64
+    state: active
+personas:
+  - id: prs_01m9ytw742e02bn58ysdvb3sc2
+    @include ${RSH_CATALOG}/personas/prs_01m9ytw742e02bn58ysdvb3sc2.yaml
+  - id: prs_01m9ytw74repp9msrw7c1m1g11
+    @include ${RSH_CATALOG}/personas/prs_01m9ytw74repp9msrw7c1m1g11.yaml
+  - id: prs_01m9ytw75fewevyrssmzwjatd3
+    @include ${RSH_CATALOG}/personas/prs_01m9ytw75fewevyrssmzwjatd3.yaml
+  - id: prs_01m9ytw765ex6rh8wfkfr0xf1v
+    @include ${RSH_CATALOG}/personas/prs_01m9ytw765ex6rh8wfkfr0xf1v.yaml
+  - id: prs_01m9ytw76xeatajp326v8bxkyh
+    @include ${RSH_CATALOG}/personas/prs_01m9ytw76xeatajp326v8bxkyh.yaml
+decoys:
+  - id: dcy_01m9ytw77he23s75kdrpbnnnv8
+    name: web-01
+    persona: prs_01m9ytw742e02bn58ysdvb3sc2
+    profiles:
+      - profile: apache-httpd-2.4.72@2.4.72
+        surfaces: [{port: 28080, protocol: http, transport: tcp}, {port: 28443, protocol: https, transport: tcp, tls: {tls_persona: apache-httpd/2.4.72, certificate: web}}]
+    addresses: [198.51.100.10]
+    sensor_group: demo
+    exposure: ${EXPOSURE_dcy_01m9ytw77he23s75kdrpbnnnv8}
+    lifecycle: ${LIFECYCLE_dcy_01m9ytw77he23s75kdrpbnnnv8}
+    labels: {campaign: compose}
+  - id: dcy_01m9ytw788expt7g9p249vvfjf
+    name: jump-01
+    persona: prs_01m9ytw74repp9msrw7c1m1g11
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: 22222, protocol: ssh, transport: tcp}]
+    addresses: [198.51.100.11]
+    sensor_group: demo
+    exposure: ${EXPOSURE_dcy_01m9ytw788expt7g9p249vvfjf}
+    lifecycle: ${LIFECYCLE_dcy_01m9ytw788expt7g9p249vvfjf}
+    labels: {campaign: compose}
+  - id: dcy_01m9ytw78zenjbgsckjev70yfq
+    name: files-01
+    persona: prs_01m9ytw75fewevyrssmzwjatd3
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: 22121, protocol: ftp, transport: tcp}]
+    # The host's address: FTP passive mode announces it.
+    addresses: [${RSH_DECOY_ADDRESS}]
+    sensor_group: demo
+    exposure: ${EXPOSURE_dcy_01m9ytw78zenjbgsckjev70yfq}
+    lifecycle: ${LIFECYCLE_dcy_01m9ytw78zenjbgsckjev70yfq}
+    labels: {campaign: compose}
+  - id: dcy_01m9ytw79nehjtjt04s679ff3t
+    name: mail-01
+    persona: prs_01m9ytw765ex6rh8wfkfr0xf1v
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: 22525, protocol: smtp, transport: tcp}]
+    addresses: [198.51.100.13]
+    sensor_group: demo
+    exposure: ${EXPOSURE_dcy_01m9ytw79nehjtjt04s679ff3t}
+    lifecycle: ${LIFECYCLE_dcy_01m9ytw79nehjtjt04s679ff3t}
+    labels: {campaign: compose}
+  - id: dcy_01m9ytw7adefs9jmw8cdxqsss2
+    name: db-01
+    persona: prs_01m9ytw76xeatajp326v8bxkyh
+    profiles:
+      - profile: illustrative-gateway@4.2.1
+        surfaces: [{port: 26379, protocol: redis, transport: tcp}, {port: 25432, protocol: postgresql, transport: tcp}, {port: 23306, protocol: mysql, transport: tcp}]
+    addresses: [198.51.100.14]
+    sensor_group: demo
+    exposure: ${EXPOSURE_dcy_01m9ytw7adefs9jmw8cdxqsss2}
+    lifecycle: ${LIFECYCLE_dcy_01m9ytw7adefs9jmw8cdxqsss2}
+    labels: {campaign: compose}

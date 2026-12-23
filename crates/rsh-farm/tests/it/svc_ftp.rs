@@ -467,10 +467,12 @@ async fn passive_transfers_work_and_uploads_are_stored_never_run() {
             .any(|e| str_at(e, "/rshoney/artifact/mode") == "unique")
     );
     // The data connections are part of the session's recording.
+    // The two sessions end side by side: take the one that uploaded.
+    let uploader = str_at(stor, "/rshoney/session/id");
     let first = summaries(&v)
         .into_iter()
-        .find(|s| s.pointer("/rshoney/capture/manifest_sha256").is_some())
-        .unwrap_or_else(|| panic!("no manifest"));
+        .find(|s| str_at(s, "/rshoney/session/id") == uploader)
+        .unwrap_or_else(|| panic!("no summary"));
     let m = manifest_of(&farm, first);
     let data_streams = m
         .streams
@@ -1180,4 +1182,40 @@ fn arbitrary_bytes_on_the_ftp_surfaces_never_panic() {
     let mut farm = farm;
     let report = rt.block_on(farm.stop());
     assert!(report.drained, "{report:?}");
+}
+
+/// A password line the server finds fault with (here: no CR) is quoted in an anomaly without
+/// the password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anomaly_excerpt_shows_no_password_an_attacker_sent() {
+    let mut farm = ftp_farm(Variant::Kestrel).await;
+    let mut c = Ftp::tcp(farm.addr(DECOY_IP, 21)).await;
+    let _ = c.reply().await;
+    c.send_line("USER eve").await;
+    let _ = c.reply().await;
+    c.send(b"PASS Atk-Ftp-1\n").await;
+    let _ = c.try_reply().await;
+    c.send_line("QUIT").await;
+    let _ = c.try_reply().await;
+    drop(c);
+    let _ = farm.wait_summaries(1).await;
+    farm.stop().await;
+
+    let (credentials, outside): (Vec<String>, Vec<String>) = farm
+        .publisher
+        .messages()
+        .iter()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned())
+        .partition(|p| p.contains("\"rshoney.credential\""));
+    assert!(
+        credentials.iter().any(|p| p.contains("Atk-Ftp-1")),
+        "no credential: {credentials:?}"
+    );
+    assert!(
+        outside.iter().any(|p| p.contains("\"excerpt\"")),
+        "no anomaly with an excerpt: {outside:?}"
+    );
+    for p in &outside {
+        assert!(!p.contains("Atk-Ftp-1"), "{p}");
+    }
 }

@@ -118,6 +118,9 @@ pub enum Dir {
     Server,
 }
 
+/// How long the end of a connection is waited for after a write to it has failed.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// What happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -486,16 +489,19 @@ impl Probe {
         );
     }
 
-    /// Writes raw bytes.
+    /// Writes raw bytes. When the server has closed meanwhile, what it sent before that and
+    /// the close are recorded all the same: whether a write or a read notices first is chance.
     pub async fn send_raw(&mut self, bytes: &[u8]) -> ProbeResult<()> {
-        self.io
-            .write_all(bytes)
-            .await
-            .map_err(|e| ProbeError::Io(e.to_string()))?;
-        self.io
-            .flush()
-            .await
-            .map_err(|e| ProbeError::Io(e.to_string()))
+        let written = match self.io.write_all(bytes).await {
+            Ok(()) => self.io.flush().await,
+            Err(e) => Err(e),
+        };
+        let Err(e) = written else { return Ok(()) };
+        if !self.v_s.is_empty() {
+            let deadline = Instant::now() + CLOSE_WAIT;
+            while let Ok(Some(_)) = self.next_packet(deadline).await {}
+        }
+        Err(ProbeError::Io(e.to_string()))
     }
 
     /// Sends one message as a packet (encrypted once keys are in place).
@@ -1449,6 +1455,114 @@ async fn open_session(p: &mut Probe) -> Option<u32> {
     r.u32().ok()
 }
 
+/// Opens a session channel numbered `peer` on the probe's side; the server's number is in
+/// the confirmation, which the transcript keeps.
+async fn open_numbered(p: &mut Probe, peer: u32) -> Option<u32> {
+    let open = build::open_session(peer, 2_097_152, 32_768);
+    p.send(&open).await.ok()?;
+    let conf = p
+        .recv_until(
+            &[msg::CHANNEL_OPEN_CONFIRMATION, msg::CHANNEL_OPEN_FAILURE],
+            LONG,
+        )
+        .await?;
+    if conf.first() != Some(&msg::CHANNEL_OPEN_CONFIRMATION) {
+        return None;
+    }
+    let mut r = Reader::new(conf.get(1..).unwrap_or(&[]));
+    let _ = r.u32();
+    r.u32().ok()
+}
+
+/// Sends a GLOBAL_REQUEST that wants a reply and returns the reply.
+async fn ask_global(p: &mut Probe, m: &[u8]) -> Option<Vec<u8>> {
+    p.send(m).await.ok()?;
+    p.recv_until(&[msg::REQUEST_SUCCESS, msg::REQUEST_FAILURE], LONG)
+        .await
+}
+
+/// The port a `tcpip-forward` reply assigned.
+fn assigned_port(reply: Option<Vec<u8>>) -> Option<u32> {
+    let reply = reply?;
+    let mut r = Reader::new(reply.get(1..).unwrap_or(&[]));
+    r.u32().ok()
+}
+
+/// A global request with these bytes, a reply wanted, then a session to see whether the
+/// connection is still there and which number it gets.
+async fn global_then_session(p: &mut Probe, a: &ScenarioParams, name: &str, rest: &[u8]) {
+    if !authed(p, a).await {
+        return;
+    }
+    ask_global(p, &build::global_request(name, true, rest)).await;
+    open_numbered(p, 7).await;
+    p.recv_idle(SHORT, LONG).await;
+}
+
+/// A message with one byte after its last field.
+fn overlong(mut m: Vec<u8>) -> Vec<u8> {
+    m.push(0);
+    m
+}
+
+/// After authentication, a message the server may answer or close on.
+async fn after_login(p: &mut Probe, a: &ScenarioParams, m: Vec<u8>) {
+    if authed(p, a).await {
+        let _ = p.send(&m).await;
+        p.recv_idle(SHORT, LONG).await;
+    }
+}
+
+/// A channel request on a new session channel; `rest` follows the want-reply flag.
+async fn on_session(p: &mut Probe, a: &ScenarioParams, name: &str, rest: &[u8]) {
+    if authed(p, a).await
+        && let Some(c) = open_session(p).await
+    {
+        let _ = p.send(&build::channel_request(c, name, true, rest)).await;
+        p.recv_idle(SHORT, LONG).await;
+    }
+}
+
+/// A message on a session channel that is running `cat`.
+async fn while_running(p: &mut Probe, a: &ScenarioParams, make: fn(u32) -> Vec<u8>) {
+    if !authed(p, a).await {
+        return;
+    }
+    let Some(c) = open_session(p).await else {
+        return;
+    };
+    let _ = p.send(&build::exec(c, "cat")).await;
+    let _ = p
+        .recv_until(&[msg::CHANNEL_SUCCESS, msg::CHANNEL_FAILURE], LONG)
+        .await;
+    let _ = p.send(&make(c)).await;
+    p.recv_idle(SHORT, LONG).await;
+}
+
+/// The fields of a `pty-req` with these encoded terminal modes.
+fn pty_fields(modes: &[u8]) -> Vec<u8> {
+    let mut w = Writer::new();
+    w.str("xterm").u32(80).u32(24).u32(0).u32(0).string(modes);
+    w.into_vec()
+}
+
+/// A CHANNEL_WINDOW_ADJUST.
+fn window_adjust(peer: u32, bytes: u32) -> Vec<u8> {
+    let mut w = Writer::message(msg::CHANNEL_WINDOW_ADJUST);
+    w.u32(peer).u32(bytes);
+    w.into_vec()
+}
+
+/// An EXT_INFO that announces `count` extensions and holds `held` of them.
+fn counted_ext_info(count: u32, held: u32) -> Vec<u8> {
+    let mut w = Writer::message(msg::EXT_INFO);
+    w.u32(count);
+    for _ in 0..held {
+        w.str("a").str("b");
+    }
+    w.into_vec()
+}
+
 /// After authentication, one channel message for a channel that does not exist.
 async fn unknown_channel(p: &mut Probe, a: &ScenarioParams, m: Vec<u8>) {
     if authed(p, a).await {
@@ -2158,6 +2272,541 @@ pub fn scenarios() -> Vec<Scenario> {
                             break;
                         }
                     }
+                    p.recv_idle(SHORT, LONG).await;
+                }
+            }
+        ),
+        scenario!(
+            "channel-numbers",
+            "Which number the server gives each channel: reuse after CLOSE, and the numbers \
+             taken by agent forwarding, remote forwards and a refused direct-tcpip",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let first = open_numbered(p, 7).await;
+                open_numbered(p, 8).await;
+                if let Some(first) = first {
+                    let _ = p.send(&build::close(first)).await;
+                    let _ = p.recv_until(&[msg::CHANNEL_CLOSE], LONG).await;
+                }
+                if let Some(c) = open_numbered(p, 9).await {
+                    let agent = "auth-agent-req@openssh.com";
+                    let _ = p.send(&build::channel_request(c, agent, true, &[])).await;
+                    let _ = p
+                        .recv_until(&[msg::CHANNEL_SUCCESS, msg::CHANNEL_FAILURE], LONG)
+                        .await;
+                }
+                open_numbered(p, 10).await;
+                let one = build::tcpip_forward("tcpip-forward", "127.0.0.1", 0);
+                let port = assigned_port(ask_global(p, &one).await);
+                open_numbered(p, 11).await;
+                let both = build::tcpip_forward("tcpip-forward", "localhost", 0);
+                ask_global(p, &both).await;
+                open_numbered(p, 12).await;
+                if let Some(port) = port {
+                    let cancel = build::tcpip_forward("cancel-tcpip-forward", "127.0.0.1", port);
+                    ask_global(p, &cancel).await;
+                }
+                open_numbered(p, 13).await;
+                let _ = p.send(&build::open_direct_tcpip(14, "127.0.0.1", 9)).await;
+                let _ = p
+                    .recv_until(
+                        &[msg::CHANNEL_OPEN_CONFIRMATION, msg::CHANNEL_OPEN_FAILURE],
+                        LONG,
+                    )
+                    .await;
+                if let Some(c) = open_numbered(p, 15).await {
+                    let _ = p.send(&build::exec(c, "echo rsh-probe")).await;
+                    finish_channel(p, c).await;
+                }
+                open_numbered(p, 16).await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "forward-listeners",
+            "How many channel numbers a remote forward takes, by the address asked for",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                for (i, address) in ["::1", "", "0.0.0.0", "*", "10.99.99.99"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let request = build::tcpip_forward("tcpip-forward", address, 0);
+                    ask_global(p, &request).await;
+                    let peer = 20u32.saturating_add(u32::try_from(i).unwrap_or(0));
+                    open_numbered(p, peer).await;
+                }
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "agent-listener",
+            "Whether the number agent forwarding takes is given back with its session",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                if let Some(c) = open_numbered(p, 7).await {
+                    let agent = "auth-agent-req@openssh.com";
+                    let _ = p.send(&build::channel_request(c, agent, true, &[])).await;
+                    let _ = p
+                        .recv_until(&[msg::CHANNEL_SUCCESS, msg::CHANNEL_FAILURE], LONG)
+                        .await;
+                    let _ = p.send(&build::close(c)).await;
+                    let _ = p.recv_until(&[msg::CHANNEL_CLOSE], LONG).await;
+                }
+                open_numbered(p, 8).await;
+                open_numbered(p, 9).await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "sessions-and-forwards",
+            "A direct-tcpip open beside ten sessions, and a session beside direct-tcpip opens",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                for peer in 30..41u32 {
+                    open_numbered(p, peer).await;
+                }
+                let _ = p.send(&build::open_direct_tcpip(41, "127.0.0.1", 9)).await;
+                let _ = p
+                    .recv_until(
+                        &[msg::CHANNEL_OPEN_CONFIRMATION, msg::CHANNEL_OPEN_FAILURE],
+                        LONG,
+                    )
+                    .await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "trailing-open",
+            "A session CHANNEL_OPEN with a byte too many",
+            |p, a| {
+                after_login(p, a, overlong(build::open_session(7, 2_097_152, 32_768))).await;
+            }
+        ),
+        scenario!(
+            "trailing-direct-tcpip",
+            "A direct-tcpip open with a byte too many",
+            |p, a| {
+                after_login(p, a, overlong(build::open_direct_tcpip(9, "127.0.0.1", 9))).await;
+            }
+        ),
+        scenario!(
+            "trailing-shell",
+            "A shell request with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.u8(0);
+                on_session(p, a, "shell", w.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "trailing-exec",
+            "An exec request with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.str("echo hi").u8(0);
+                on_session(p, a, "exec", w.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "trailing-subsystem",
+            "A subsystem request with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.str("sftp").u8(0);
+                on_session(p, a, "subsystem", w.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "trailing-env",
+            "An env request with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.str("LANG").str("C").u8(0);
+                on_session(p, a, "env", w.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "trailing-window-change",
+            "A window-change request with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.u32(80).u32(24).u32(0).u32(0).u8(0);
+                on_session(p, a, "window-change", w.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "trailing-agent",
+            "An agent forwarding request with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.u8(0);
+                on_session(p, a, "auth-agent-req@openssh.com", w.as_slice()).await;
+            }
+        ),
+        scenario!("trailing-x11", "An x11-req with a byte too many", |p, a| {
+            let mut w = Writer::new();
+            w.bool(false)
+                .str("MIT-MAGIC-COOKIE-1")
+                .str("00")
+                .u32(0)
+                .u8(0);
+            on_session(p, a, "x11-req", w.as_slice()).await;
+        }),
+        scenario!("trailing-pty", "A pty-req with a byte too many", |p, a| {
+            on_session(p, a, "pty-req", &overlong(pty_fields(&[0]))).await;
+        }),
+        scenario!(
+            "malformed-x11",
+            "An x11-req cut after its first field",
+            |p, a| {
+                on_session(p, a, "x11-req", &[0]).await;
+            }
+        ),
+        scenario!(
+            "pty-modes-cut",
+            "Terminal modes cut inside an argument",
+            |p, a| {
+                on_session(p, a, "pty-req", &pty_fields(&[1, 0, 0])).await;
+            }
+        ),
+        scenario!(
+            "pty-modes-unended",
+            "Terminal modes without TTY_OP_END",
+            |p, a| {
+                on_session(p, a, "pty-req", &pty_fields(&[1, 0, 0, 0, 3])).await;
+            }
+        ),
+        scenario!(
+            "trailing-data",
+            "CHANNEL_DATA with a byte too many, to a running program",
+            |p, a| {
+                while_running(p, a, |c| overlong(build::data(c, b"x"))).await;
+            }
+        ),
+        scenario!(
+            "trailing-signal",
+            "A signal request with a byte too many",
+            |p, a| {
+                while_running(p, a, |c| {
+                    let mut w = Writer::new();
+                    w.str("INT").u8(0);
+                    build::channel_request(c, "signal", true, w.as_slice())
+                })
+                .await;
+            }
+        ),
+        scenario!(
+            "trailing-break",
+            "A break request with a byte too many",
+            |p, a| {
+                while_running(p, a, |c| {
+                    let mut w = Writer::new();
+                    w.u32(1).u8(0);
+                    build::channel_request(c, "break", true, w.as_slice())
+                })
+                .await;
+            }
+        ),
+        scenario!(
+            "trailing-window-adjust",
+            "A WINDOW_ADJUST with a byte too many",
+            |p, a| {
+                while_running(p, a, |c| overlong(window_adjust(c, 1))).await;
+            }
+        ),
+        scenario!(
+            "trailing-eof",
+            "A CHANNEL_EOF with a byte too many",
+            |p, a| {
+                while_running(p, a, |c| overlong(build::eof(c))).await;
+            }
+        ),
+        scenario!(
+            "trailing-close",
+            "A CHANNEL_CLOSE with a byte too many",
+            |p, a| {
+                while_running(p, a, |c| overlong(build::close(c))).await;
+            }
+        ),
+        scenario!(
+            "window-overflow",
+            "A WINDOW_ADJUST that takes the window beyond 2^32 - 1",
+            |p, a| {
+                while_running(p, a, |c| window_adjust(c, u32::MAX)).await;
+            }
+        ),
+        scenario!(
+            "unknown-channel-confirmation",
+            "CHANNEL_OPEN_CONFIRMATION for a channel nobody opened",
+            |p, a| {
+                let mut w = Writer::message(msg::CHANNEL_OPEN_CONFIRMATION);
+                w.u32(5).u32(5).u32(0).u32(1024);
+                after_login(p, a, w.into_vec()).await;
+            }
+        ),
+        scenario!(
+            "unknown-channel-refusal",
+            "CHANNEL_OPEN_FAILURE for a channel nobody opened",
+            |p, a| {
+                let mut w = Writer::message(msg::CHANNEL_OPEN_FAILURE);
+                w.u32(5).u32(2).str("x").str("");
+                after_login(p, a, w.into_vec()).await;
+            }
+        ),
+        scenario!(
+            "forward-twice",
+            "The same port forwarded again, by the same and by another address",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                for address in ["localhost", "127.0.0.1", "localhost"] {
+                    let ask = build::tcpip_forward("tcpip-forward", address, 23_457);
+                    ask_global(p, &ask).await;
+                }
+            }
+        ),
+        scenario!(
+            "openssh-global-requests",
+            "streamlocal-forward and no-more-sessions, a reply wanted",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let mut path = Writer::new();
+                path.str("/tmp/probe.sock");
+                let forward = "streamlocal-forward@openssh.com";
+                ask_global(p, &build::global_request(forward, true, path.as_slice())).await;
+                let last = "no-more-sessions@openssh.com";
+                ask_global(p, &build::global_request(last, true, &[])).await;
+            }
+        ),
+        scenario!(
+            "forward-cut-port",
+            "A tcpip-forward that stops before its port",
+            |p, a| {
+                let mut address = Writer::new();
+                address.str("127.0.0.1");
+                global_then_session(p, a, "tcpip-forward", address.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "forward-cut-empty",
+            "A tcpip-forward with neither address nor port",
+            |p, a| {
+                global_then_session(p, a, "tcpip-forward", &[]).await;
+            }
+        ),
+        scenario!(
+            "forward-cancel-cut",
+            "A cancel-tcpip-forward that stops before its port",
+            |p, a| {
+                let mut address = Writer::new();
+                address.str("127.0.0.1");
+                global_then_session(p, a, "cancel-tcpip-forward", address.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "forward-trailing",
+            "A tcpip-forward with a byte too many",
+            |p, a| {
+                let mut w = Writer::new();
+                w.str("127.0.0.1").u32(0).u8(0);
+                global_then_session(p, a, "tcpip-forward", w.as_slice()).await;
+            }
+        ),
+        scenario!(
+            "forward-privileged-edge",
+            "tcpip-forward for the last privileged port and the first other one",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                for port in [1023, 1024] {
+                    let ask = build::tcpip_forward("tcpip-forward", "127.0.0.1", port);
+                    ask_global(p, &ask).await;
+                }
+            }
+        ),
+        scenario!(
+            "streamlocal-numbers",
+            "Whether a socket forward takes a channel number, the same path again, and its \
+             cancel",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                // A path of its own each time: a socket file stays behind.
+                let mut unique = [0u8; 8];
+                p.env.fill_random(&mut unique);
+                let path = format!("/tmp/rsh-probe-{:016x}.sock", u64::from_le_bytes(unique));
+                let socket = |name: &str, path: &str| {
+                    let mut w = Writer::new();
+                    w.str(path);
+                    build::global_request(name, true, w.as_slice())
+                };
+                let forward = socket("streamlocal-forward@openssh.com", &path);
+                let cancel = "cancel-streamlocal-forward@openssh.com";
+                open_numbered(p, 7).await;
+                ask_global(p, &forward).await;
+                open_numbered(p, 8).await;
+                ask_global(p, &forward).await;
+                open_numbered(p, 9).await;
+                ask_global(p, &socket(cancel, &path)).await;
+                open_numbered(p, 10).await;
+                ask_global(p, &socket(cancel, &path)).await;
+                ask_global(p, &socket(cancel, "/tmp/rsh-probe-none.sock")).await;
+                ask_global(p, &forward).await;
+                open_numbered(p, 11).await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "streamlocal-cut",
+            "A streamlocal-forward without its path",
+            |p, a| {
+                global_then_session(p, a, "streamlocal-forward@openssh.com", &[]).await;
+            }
+        ),
+        scenario!(
+            "streamlocal-cancel-cut",
+            "A cancel-streamlocal-forward without its path",
+            |p, a| {
+                let cancel = "cancel-streamlocal-forward@openssh.com";
+                global_then_session(p, a, cancel, &[]).await;
+            }
+        ),
+        scenario!(
+            "streamlocal-long-path",
+            "A socket forward on the longest path a Unix socket takes, and on one byte more",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let mut unique = [0u8; 8];
+                p.env.fill_random(&mut unique);
+                let start = format!("/tmp/rsh-probe-{:016x}-", u64::from_le_bytes(unique));
+                for length in [107, 108, 200] {
+                    let path = format!("{start}{}", "p".repeat(length - start.len()));
+                    let mut w = Writer::new();
+                    w.str(&path);
+                    let forward = "streamlocal-forward@openssh.com";
+                    ask_global(p, &build::global_request(forward, true, w.as_slice())).await;
+                }
+                open_numbered(p, 7).await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "direct-cut",
+            "A direct-tcpip open that stops after its host",
+            |p, a| {
+                if !authed(p, a).await {
+                    return;
+                }
+                let mut w = Writer::message(msg::CHANNEL_OPEN);
+                w.str("direct-tcpip").u32(7).u32(2_097_152).u32(32_768);
+                w.str("127.0.0.1");
+                let _ = p.send(&w.into_vec()).await;
+                p.recv_idle(SHORT, LONG).await;
+                open_numbered(p, 8).await;
+                p.recv_idle(SHORT, LONG).await;
+            }
+        ),
+        scenario!(
+            "ext-info-cut",
+            "A client EXT_INFO with fewer entries than it announces",
+            |p, _a| {
+                if p.handshake().await.is_ok() {
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&counted_ext_info(2, 1)).await;
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&build::service_request("ssh-userauth")).await;
+                    p.recv_idle(SHORT, LONG).await;
+                }
+            }
+        ),
+        scenario!(
+            "ext-info-1023",
+            "A client EXT_INFO announcing 1023 extensions and holding none",
+            |p, _a| {
+                if p.handshake().await.is_ok() {
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&counted_ext_info(1023, 0)).await;
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&build::service_request("ssh-userauth")).await;
+                    p.recv_idle(SHORT, LONG).await;
+                }
+            }
+        ),
+        scenario!(
+            "ext-info-1024",
+            "A client EXT_INFO announcing 1024 extensions and holding none",
+            |p, _a| {
+                if p.handshake().await.is_ok() {
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&counted_ext_info(1024, 0)).await;
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&build::service_request("ssh-userauth")).await;
+                    p.recv_idle(SHORT, LONG).await;
+                }
+            }
+        ),
+        scenario!(
+            "ext-info-late",
+            "A client EXT_INFO after SERVICE_ACCEPT and after authentication",
+            |p, a| {
+                if p.handshake().await.is_ok() && p.userauth_service().await {
+                    let _ = p.send(&build::ext_info(&[("a", "b")])).await;
+                    p.recv_idle(SHORT, LONG).await;
+                    let password = build::auth_password(&a.user, "ssh-connection", &a.password);
+                    p.userauth(&password).await;
+                    p.recv_idle(SHORT, LONG).await;
+                    let _ = p.send(&build::ext_info(&[("a", "b")])).await;
+                    p.recv_idle(SHORT, LONG).await;
+                }
+            }
+        ),
+        scenario!(
+            "auth-password-change-cut",
+            "A password change request without the new password",
+            |p, a| {
+                if p.handshake().await.is_ok() && p.userauth_service().await {
+                    let mut w = Writer::message(msg::USERAUTH_REQUEST);
+                    w.str(&a.user)
+                        .str("ssh-connection")
+                        .str("password")
+                        .bool(true)
+                        .str(&a.password);
+                    let _ = p.send(&w.into_vec()).await;
+                    p.recv_idle(SHORT, LONG).await;
+                }
+            }
+        ),
+        scenario!(
+            "auth-hostbound-other-host",
+            "A publickey-hostbound query naming another host key",
+            |p, a| {
+                if p.handshake().await.is_ok() && p.userauth_service().await {
+                    let key = probe_user_key();
+                    let mut w = Writer::message(msg::USERAUTH_REQUEST);
+                    w.str(&a.user)
+                        .str("ssh-connection")
+                        .str("publickey-hostbound-v00@openssh.com")
+                        .bool(false)
+                        .str("ssh-ed25519")
+                        .string(key.public_blob())
+                        .string(b"not the host key");
+                    let _ = p.send(&w.into_vec()).await;
                     p.recv_idle(SHORT, LONG).await;
                 }
             }

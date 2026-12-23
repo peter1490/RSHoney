@@ -13,6 +13,7 @@ import {
   useApiInfiniteList,
   useApiMutation,
   useApiQuery,
+  useApiResource,
   useApiStream,
   useDownloadHref,
   useExport,
@@ -120,11 +121,14 @@ export function useFollowSession(id: string, ongoing: boolean) {
   return { stream, last };
 }
 
+/** Most frames the API serves in one page of a replay; more is refused. */
+const MAX_REPLAY_FRAMES = 500;
+
 /** Replay frames of a session (attacker bytes as base64 data; never rendered as markup). */
 export function useSessionReplay(id: string, kind: ReplayKind | null, enabled = true) {
   return useApiQuery(
     'getSessionReplay',
-    id ? { path: { id }, query: { kind: kind ?? undefined, limit: 1000 } } : null,
+    id ? { path: { id }, query: { kind: kind ?? undefined, limit: MAX_REPLAY_FRAMES } } : null,
     { enabled, staleTime: 5 * 60_000 },
   );
 }
@@ -174,6 +178,11 @@ export function useSessionLabEvidence(sessionId: string, enabled = true) {
   });
 }
 
+/** Whether a lab worker is connected and when it last called (`getLabPresence`). */
+export function useLabPresence() {
+  return useApiQuery('getLabPresence', undefined, { staleTime: 30_000 });
+}
+
 /** Downloads an evidence link: only the platform's recordings, through `downloadObject`. */
 export function useEvidenceDownload() {
   return useDownloadHref();
@@ -190,6 +199,15 @@ export function useCreateSavedSearch() {
   const mutation = useApiMutation('createSavedSearch');
   return (name: string, q: string, sort?: string) =>
     mutation.mutateAsync({ body: { name, q, operation_id: 'searchSessions', sort: sort ?? null } });
+}
+
+/** One saved search as it is now, with the tag a change of it sends. */
+export function useSavedSearch(id: string) {
+  return useApiResource('getSavedSearch', { path: { id } });
+}
+
+export function useReplaceSavedSearch() {
+  return useApiMutation('replaceSavedSearch');
 }
 
 /** Deletes a saved search, sending the revision read (`If-Match`): a 412 means it changed. */

@@ -1,0 +1,14 @@
+---
+# Used by deploy/tests/config only: renders what the role installs into
+# rsh_render_dir, without touching the host.
+- name: Account, directories, secrets and configuration as installed
+  ansible.builtin.import_tasks: files.yml
+
+- name: Render the sensor configuration and units
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ rsh_render_dir }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - { src: rsh-edge.service.j2, dest: rsh-edge.service }
+    - { src: rsh-edge-keygen.service.j2, dest: rsh-edge-keygen.service }

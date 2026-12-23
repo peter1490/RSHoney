@@ -25,9 +25,11 @@ import {
   TextInput,
   useToast,
   When,
+  failureTitle,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -332,11 +334,7 @@ function AddLicenceDialog({
           onSubmit={(l) => void submit(l)}
           onCancel={onClose}
         />
-        {add.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {add.error.detail ?? add.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={add.error} />}
         <FieldErrors errors={errors} />
       </div>
     </Dialog>
@@ -357,7 +355,7 @@ export function LicencePage() {
 
 function LicenceBody({ id }: { id: string }) {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const toast = useToast();
   const q = useLicence(id);
   const replace = useReplaceLicence();
@@ -407,7 +405,11 @@ function LicenceBody({ id }: { id: string }) {
       navigate(paths.licences);
     } catch (err) {
       if (!changed(err))
-        toast.show({ title: 'Deletion failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Deletion failed', 'Deletion: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
     }
   };
   const s = l.spec;

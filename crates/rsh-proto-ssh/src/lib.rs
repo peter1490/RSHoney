@@ -29,14 +29,17 @@
 
 pub mod algorithms;
 pub mod backend;
+mod budget;
 mod cipher;
 pub mod events;
 pub mod files;
 pub mod forward;
+mod glob;
 pub mod hostkey;
 mod kex;
 mod modp;
 pub mod persona;
+mod pipe;
 pub mod probe;
 mod rng;
 mod scp;
@@ -62,7 +65,10 @@ pub use backend::{
     BackendRefusal, ChannelReader, ChannelWriter, ExitStatus, PtyRequest, RefuseAll,
     SessionBackend, SessionIo, SessionKind, SessionRequest, SessionSignal,
 };
-pub use events::{AnomalyKind, AuthAttempt, DataStream, EndReason, SshEvent};
+pub use budget::{UploadBudget, UploadReservation};
+pub use events::{
+    AnomalyKind, AuthAttempt, DataStream, EndReason, GssapiOffer, HostbasedClient, SshEvent,
+};
 pub use files::{
     DirEntry, FileAttributes, FileContext, FileEvent, FileProtocol, FileSink, FsError, FsStats,
     OpenFlags, ScpMode, SshFileSystem, UploadedFile,
@@ -247,7 +253,8 @@ pub struct SshSummary {
     pub principal: Option<String>,
     /// Channels opened.
     pub channels_opened: u32,
-    /// `exec` commands (lossy).
+    /// `exec` commands (lossy): the first ones, about 1 MiB of them. Every command is in its
+    /// [`SshEvent::Exec`].
     pub commands: Vec<String>,
     /// Bytes received in binary packets.
     pub bytes_in: u64,

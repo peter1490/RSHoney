@@ -243,6 +243,14 @@ if sys.argv[3] == 'persona':
             parts.append('values: { "null": "" }')
         if kind == 'boolean':
             parts.append(f"values: {anchor('boolean', BOOLEAN)}")
+            # A literal that is not a boolean is refused (variables-invalid-boolean).
+            parts.append('invalid_error: wrong_value')
+        if n == 'resultset_metadata':
+            # metadata-variable: 1 and 0 are FULL and NONE; anything else, and SET GLOBAL,
+            # are refused.
+            parts.append('values: { "full": "FULL", "1": "FULL", "none": "NONE", "0": "NONE" }')
+            parts.append('invalid_error: wrong_value')
+            parts.append('global_error: session_variable')
         if set_warn.get(n):
             parts.append(f'set_warnings: {set_warn[n]}')
         print('    - { ' + ', '.join(parts) + ' }')

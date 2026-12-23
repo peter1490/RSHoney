@@ -25,6 +25,9 @@ use crate::segment::{
 use crate::template::{Induced, Part, induce, widen};
 use crate::util::{ByteString, escape_bytes, find_all, is_alnum};
 
+/// A value slot as fields hold it: step, message and the value of every run.
+type Held<'a> = (usize, String, Vec<Option<&'a [u8]>>);
+
 /// Values produced per run (field id, bytes), used for state echo detection.
 type RunValues = Vec<Vec<(String, Vec<u8>)>>;
 
@@ -254,8 +257,68 @@ impl<'a> Analyzer<'a> {
             alphabet: Alphabet::of(vals.iter().copied()),
             varies_with: obs_varies,
             examples,
+            same_as: None,
         });
         id
+    }
+
+    /// Links the fields of one probe that hold one value of the server (see
+    /// [`Field::same_as`]). `values`: per run, every field's value.
+    fn link_equal_fields(&mut self, values: &RunValues) {
+        let mut order: Vec<&str> = Vec::new();
+        let mut by_field: HashMap<&str, Vec<Option<&[u8]>>> = HashMap::new();
+        for (ri, run) in values.iter().enumerate() {
+            for (id, v) in run {
+                let slot = by_field.entry(id.as_str()).or_insert_with(|| {
+                    order.push(id.as_str());
+                    vec![None; values.len()]
+                });
+                if let Some(s) = slot.get_mut(ri) {
+                    *s = Some(v.as_slice());
+                }
+            }
+        }
+        let at: HashMap<String, usize> = self
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.id.clone(), i))
+            .collect();
+        // (step, message, values by run) → the first field that holds them.
+        let mut first: HashMap<Held<'_>, &str> = HashMap::new();
+        for id in order {
+            let (Some(vals), Some(&i)) = (by_field.get(id), at.get(id)) else {
+                continue;
+            };
+            let Some(f) = self.fields.get_mut(i) else {
+                continue;
+            };
+            // Values the server draws or computes: request values, persona facts and lengths
+            // are equal for their own reasons, which do not hold in another instance.
+            let drawn = matches!(
+                f.class,
+                FieldClass::Random { .. }
+                    | FieldClass::Enumerated { .. }
+                    | FieldClass::Counter { .. }
+                    | FieldClass::Time { .. }
+                    | FieldClass::Epoch { .. }
+                    | FieldClass::Elapsed { .. }
+            );
+            let present = vals.iter().flatten().count();
+            let distinct = vals.iter().flatten().collect::<BTreeSet<_>>().len();
+            if !drawn || present < 2 || distinct < 2 {
+                continue;
+            }
+            let message = f.segment.split('/').next().unwrap_or_default().to_owned();
+            match first.entry((f.step, message, vals.clone())) {
+                std::collections::hash_map::Entry::Occupied(e) => {
+                    f.same_as = Some((*e.get()).to_owned());
+                }
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(id);
+                }
+            }
+        }
     }
 
     /// Splits literal parts around persona facts and request values that every run shares,
@@ -304,7 +367,7 @@ impl<'a> Analyzer<'a> {
                                 alternatives: Vec::new(),
                                 index,
                             },
-                            0,
+                            1,
                         ));
                     }
                 }
@@ -315,7 +378,16 @@ impl<'a> Analyzer<'a> {
             if src.starts_with("placeholder:") || src.ends_with(".port") {
                 continue;
             }
-            let min = if src == "target.host" { 4 } else { 7 };
+            // A form field is sent to see what the server says about it: its value is read
+            // back even when short, and before the persona fact it may also be.
+            let form = src.starts_with("form:");
+            let min = if form {
+                3
+            } else if src == "target.host" {
+                4
+            } else {
+                7
+            };
             if v.len() < min {
                 continue;
             }
@@ -323,7 +395,13 @@ impl<'a> Analyzer<'a> {
                 .iter()
                 .all(|r| sources(r, step).iter().any(|(s, x)| *s == src && *x == v));
             if everywhere {
-                let prio = if src == "target.host" { 1 } else { 2 };
+                let prio = if form {
+                    0
+                } else if src == "target.host" {
+                    2
+                } else {
+                    3
+                };
                 needles.push((
                     v,
                     FieldClass::Client {
@@ -950,6 +1028,7 @@ pub fn analyze(caps: &Captures, opts: &AnalyzeOptions) -> Result<Analysis, LabEr
             }
             responses.push(model);
         }
+        an.link_equal_fields(&earlier);
         probes.push(ProbeModel {
             probe: probe.clone(),
             route_class: info.map_or_else(|| probe.clone(), |i| i.route_class.clone()),

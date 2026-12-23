@@ -1,14 +1,16 @@
 import { Link, useParams } from 'react-router';
-import { useApiQuery } from '@/api';
+import { useApiQuery, useInvalidateModules } from '@/api';
 import type { ApprovalView } from '@/api/schemas';
 import { useAuth, usePermission } from '@/auth';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
 import { FidelityGate, JsonTree } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApproval, useApprovalDecisions } from './data';
+import { ReleaseOutcome } from './ReleaseOutcome';
 import { TwoPersonPanel } from './TwoPersonPanel';
 import { AdminNav, ApprovalStatusBadge, Mono, styles } from './ui';
+import { useNotConfigured } from '@/api';
 import { paths } from '@/app/paths';
 import { Gate } from '@/components/access';
 import { APPROVAL_KIND_PERMISSION, approvalKindLabel } from '@/components/approval';
@@ -24,6 +26,7 @@ function overriddenProfile(a: ApprovalView): string {
  * W4): for an exposure, the gate of every profile the decoy serves (read with `getDecoy`).
  */
 function GateCard({ a }: { a: ApprovalView }) {
+  // The internal ranges are changed by the same kind of request: there is no decoy to show.
   const exposure = a.kind === 'decoy.exposure';
   const decoy = useApiQuery('getDecoy', exposure ? { path: { id: a.object_id } } : null);
   const profiles = exposure
@@ -76,12 +79,18 @@ export function ApprovalPage() {
 
 function ApprovalBody({ id }: { id: string }) {
   const { identity } = useAuth();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useApproval(id);
   const actions = useApprovalDecisions(id);
+  const refused = useNotConfigured('executeApproval', id);
   const a = q.data;
+  // What the server's capability list says it cannot execute, by the kind of request.
+  const listed = useNotConfigured('executeApproval', a?.kind);
+  const unavailable = refused ?? listed;
   const permission = usePermission(a ? APPROVAL_KIND_PERMISSION[a.kind] : 'policy.change');
   const audit = usePermission('audit.read');
+  const invalidate = useInvalidateModules();
+  const release = a?.kind === 'killswitch.release';
 
   if (q.isError) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
   if (!a)
@@ -104,7 +113,9 @@ function ApprovalBody({ id }: { id: string }) {
         ]}
       />
       <AdminNav />
-      {(a.kind === 'decoy.exposure' || a.kind === 'profile.gate_override') && <GateCard a={a} />}
+      {((a.kind === 'decoy.exposure' && a.object_id !== 'internal_ranges') ||
+        a.kind === 'profile.gate_override') && <GateCard a={a} />}
+      {release && <ReleaseOutcome a={a} />}
       <Card title="Decision">
         <TwoPersonPanel
           request={{
@@ -116,8 +127,19 @@ function ApprovalBody({ id }: { id: string }) {
           permission={permission}
           rule="requester_or_approver"
           actions={actions}
+          unavailable={unavailable}
           what={a.summary}
-          onChanged={() => void q.refetch()}
+          {...(release
+            ? {
+                executedNote: 'Whether the nodes apply the release is shown on this page.',
+                conflictMayFollow: true,
+              }
+            : {})}
+          onChanged={() => {
+            void q.refetch();
+            // Whatever the answer, a release may have changed the switch and the fleet.
+            if (release) void invalidate(['fleet']);
+          }}
         />
       </Card>
       <Card title="Request">

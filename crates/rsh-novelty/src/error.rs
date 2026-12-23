@@ -24,6 +24,9 @@ pub enum NoveltyError {
     /// The verdict does not exist or was already reverted.
     #[error("unknown verdict {0}")]
     UnknownVerdict(String),
+    /// As many suppressions are in force as the configuration allows; remove one first.
+    #[error("the limit of {0} suppressions is reached")]
+    SuppressionLimit(usize),
     /// A verdict with this identifier was already applied.
     #[error("duplicate verdict {0}")]
     DuplicateVerdict(String),

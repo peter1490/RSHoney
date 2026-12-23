@@ -4,7 +4,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, ready};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::{Duration, SystemTime};
 
 use bytes::{Buf, BytesMut};
@@ -12,7 +12,7 @@ use rsh_base::{ConnInfo, Env, TlsSummary};
 use serde::Serialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::codes::{CipherSuite, content, hs, level};
+use crate::codes::{CipherSuite, alert, content, hs, level};
 use crate::conn::{Conn, Fail, Msg};
 use crate::crypto::{Drbg, hkdf_expand_label};
 use crate::hello::ClientHelloInfo;
@@ -54,7 +54,7 @@ pub enum RenegotiationOutcome {
     },
 }
 
-/// One client-initiated renegotiation attempt, for telemetry.
+/// One renegotiation attempt, for telemetry.
 #[derive(Clone, Debug, Serialize)]
 pub struct RenegotiationEvent {
     /// The renegotiation ClientHello as a handshake message (header included).
@@ -62,6 +62,8 @@ pub struct RenegotiationEvent {
     pub client_hello_raw: Vec<u8>,
     /// Its parsed fields, when it parsed.
     pub client_hello: Option<Box<ClientHelloInfo>>,
+    /// The hello answers a `HelloRequest` of ours (`post_handshake.hello_request`).
+    pub server_requested: bool,
     /// How it ended (a completed one is reported when its Finished verified).
     #[serde(flatten)]
     pub outcome: RenegotiationOutcome,
@@ -133,6 +135,12 @@ struct Reneg {
     machine: Option<Server12>,
     /// The ClientHello of the renegotiation in progress.
     hello: Option<(Vec<u8>, Box<ClientHelloInfo>)>,
+    /// Our `HelloRequest` is yet to be sent, after this many client bytes.
+    request_after: Option<u64>,
+    /// It was sent and not yet answered.
+    requested: bool,
+    /// Application bytes received so far.
+    client_bytes: u64,
 }
 
 /// Limits carried over from the persona.
@@ -142,6 +150,44 @@ struct StreamLimits {
     max_handshake_message: usize,
     max_warnings: u32,
     max_empty: u32,
+    max_queued: usize,
+}
+
+/// Which half of the stream is polling the transport's write side.
+#[derive(Clone, Copy, Debug)]
+enum Side {
+    Read,
+    Write,
+}
+
+/// Both halves of a stream write to the transport (post-handshake replies come from the
+/// reading half), but a transport remembers only the last task that asked to be woken. It is
+/// given this instead, which wakes every half that is waiting.
+#[derive(Default)]
+struct WriteWakers(Mutex<[Option<Waker>; 2]>);
+
+impl WriteWakers {
+    fn register(&self, side: Side, waker: &Waker) {
+        let mut slots = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let [read, write] = &mut *slots;
+        let slot = match side {
+            Side::Read => read,
+            Side::Write => write,
+        };
+        *slot = Some(waker.clone());
+    }
+}
+
+impl Wake for WriteWakers {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        // Taken out first: a waker may poll the stream at once.
+        let waiting = std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        waiting.into_iter().flatten().for_each(Waker::wake);
+    }
 }
 
 /// A TLS connection after the handshake. Reads return decrypted application data; writes are
@@ -174,6 +220,10 @@ pub struct TlsStream<S> {
     hs_fragment: usize,
     coalesce: bool,
     pending_hs: Vec<Vec<u8>>,
+    /// The read path queued a reply that the transport has not yet taken and flushed.
+    reply_pending: bool,
+    /// Who waits for the transport to accept output.
+    writers: Arc<WriteWakers>,
 }
 
 impl<S> std::fmt::Debug for TlsStream<S> {
@@ -206,6 +256,7 @@ impl<S: rsh_base::Io> TlsStream<S> {
                 .unwrap_or(usize::MAX),
             max_warnings: persona.limits.max_warning_alerts,
             max_empty: persona.limits.max_empty_records,
+            max_queued: usize::try_from(persona.limits.max_queued_output).unwrap_or(usize::MAX),
         };
         let mut rbuf = BytesMut::new();
         rbuf.extend_from_slice(&conn.rbuf);
@@ -219,6 +270,12 @@ impl<S: rsh_base::Io> TlsStream<S> {
             count: 0,
             machine: None,
             hello: None,
+            request_after: persona
+                .post_handshake
+                .hello_request
+                .map(|r| r.after_client_bytes),
+            requested: false,
+            client_bytes: 0,
         };
         Self {
             reneg,
@@ -248,7 +305,16 @@ impl<S: rsh_base::Io> TlsStream<S> {
             warnings: 0,
             empty: 0,
             summary,
+            reply_pending: false,
+            writers: Arc::default(),
         }
+    }
+}
+
+impl<S> Drop for TlsStream<S> {
+    /// An application may give a connection up without reading to its end.
+    fn drop(&mut self) {
+        self.abandon_renegotiation("connection dropped during the renegotiation");
     }
 }
 
@@ -302,13 +368,25 @@ impl<S> TlsStream<S> {
         }
     }
 
+    /// Fails as `rule` says, when the persona has one that does not say to carry on.
+    fn rule(&self, rule: &Option<Reaction>, message: &str) -> Result<(), StreamFail> {
+        match rule {
+            Some(r) if *r != Reaction::Continue => Err(self.reaction_fail(r, message)),
+            _ => Ok(()),
+        }
+    }
+
     /// Processes one complete buffered record, if there is one. `Ok(false)`: need more bytes.
     fn process_record(&mut self) -> Result<bool, StreamFail> {
         let Some(&[ctype, vmaj, vmin, l0, l1]) = self.rbuf.get(..5) else {
             return Ok(false);
         };
         let len = usize::from(u16::from_be_bytes([l0, l1]));
-        if !(content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype) || vmaj != 3 {
+        let known = (content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype);
+        if !known || vmaj != 3 {
+            if vmaj == 3 {
+                self.rule(&self.reactions.unknown_record_type, "unknown record type")?;
+            }
             return Err(self.reaction_fail(&self.reactions.bad_record.clone(), "bad record header"));
         }
         if len > self.limits.max_record_len {
@@ -329,6 +407,9 @@ impl<S> TlsStream<S> {
                 "ChangeCipherSpec after handshake",
             ));
         }
+        if self.version >= 0x0304 && ctype != content::APPLICATION_DATA {
+            self.rule(&self.reactions.tls13_plaintext_record, "unprotected record")?;
+        }
         let version = u16::from_be_bytes([vmaj, vmin]);
         let (inner, data) = match self.read.open_record(ctype, version, body) {
             Ok(v) => v,
@@ -347,7 +428,21 @@ impl<S> TlsStream<S> {
                 return Err(self.reaction_fail(&self.reactions.bad_record.clone(), "bad record"));
             }
         };
+        // RFC 8446 §5.1: no other record type between the fragments of a message (RFC 5246
+        // allows it in earlier versions).
+        if self.version >= 0x0304 && !self.hs_buf.is_empty() && inner != content::HANDSHAKE {
+            return Err(self.reaction_fail(
+                &self.reactions.unexpected_message.clone(),
+                "record inside a fragmented handshake message",
+            ));
+        }
         if data.is_empty() {
+            if self.version >= 0x0304 && inner == content::HANDSHAKE {
+                self.rule(
+                    &self.reactions.tls13_empty_handshake_record,
+                    "empty handshake record",
+                )?;
+            }
             self.empty = self.empty.saturating_add(1);
             if self.empty > self.limits.max_empty {
                 return Err(self
@@ -357,7 +452,11 @@ impl<S> TlsStream<S> {
         }
         self.empty = 0;
         match inner {
-            content::APPLICATION_DATA => self.plain.extend_from_slice(&data),
+            content::APPLICATION_DATA => {
+                self.plain.extend_from_slice(&data);
+                let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+                self.reneg.client_bytes = self.reneg.client_bytes.saturating_add(len);
+            }
             content::ALERT => self.on_alert(&data)?,
             content::HANDSHAKE => {
                 if self.hs_buf.len().saturating_add(data.len())
@@ -397,6 +496,7 @@ impl<S> TlsStream<S> {
             return Err(self.reaction_fail(&self.reactions.bad_record.clone(), "malformed alert"));
         };
         if *desc == 0 {
+            self.abandon_renegotiation("close_notify during the renegotiation");
             self.read_closed = true;
             if self.rules.reply_close_notify && !self.write_closed {
                 self.write_closed = true;
@@ -404,7 +504,21 @@ impl<S> TlsStream<S> {
             }
             return Ok(());
         }
-        if *lvl == level::WARNING && self.version < 0x0304 {
+        // no_renegotiation: the client declines our HelloRequest.
+        if *lvl == level::WARNING && *desc == 100 {
+            self.reneg.requested = false;
+        }
+        let mut ignored = *lvl == level::WARNING && self.version < 0x0304;
+        if self.version >= 0x0304
+            && *desc == alert::USER_CANCELED
+            && let Some(reaction) = &self.reactions.tls13_user_canceled
+        {
+            if *reaction != Reaction::Continue {
+                return Err(self.reaction_fail(reaction, "user_canceled"));
+            }
+            ignored = true;
+        }
+        if ignored {
             self.warnings = self.warnings.saturating_add(1);
             if self.warnings > self.limits.max_warnings {
                 return Err(self.reaction_fail(
@@ -422,7 +536,10 @@ impl<S> TlsStream<S> {
 
     fn on_heartbeat(&mut self, data: &[u8]) -> Result<(), StreamFail> {
         if self.rules.heartbeat == HeartbeatRule::Ignore {
-            return Ok(());
+            return self.rule(
+                &self.reactions.unanswered_heartbeat,
+                "heartbeat after the handshake",
+            );
         }
         // RFC 6520: type(1) payload_length(2) payload padding(>=16). Silently discard requests
         // whose declared length does not fit (the Heartbleed check).
@@ -477,6 +594,11 @@ impl<S> TlsStream<S> {
         if self.version >= 0x0304 {
             if typ != hs::KEY_UPDATE {
                 return Err(self.reaction_fail(&unexpected, "unexpected post-handshake message"));
+            }
+            // RFC 8446 §5.1: nothing may follow a message that changes the keys in the same
+            // record.
+            if !self.hs_buf.is_empty() {
+                return Err(self.reaction_fail(&unexpected, "data after KeyUpdate"));
             }
             let request = match body {
                 [0] => false,
@@ -546,6 +668,7 @@ impl<S> TlsStream<S> {
         let event = RenegotiationEvent {
             client_hello_raw: raw.to_vec(),
             client_hello: hello,
+            server_requested: std::mem::take(&mut self.reneg.requested),
             outcome,
         };
         if let Some((observer, conn)) = &self.observer {
@@ -584,6 +707,27 @@ impl<S> TlsStream<S> {
         }
     }
 
+    /// Reports a renegotiation that the end of the connection cut short: its ClientHello, whole
+    /// or as far as it came, would otherwise never be seen.
+    fn abandon_renegotiation(&mut self, reason: &str) {
+        let (raw, hello) = match self.reneg.hello.take() {
+            Some((raw, hello)) => {
+                // The start of a further hello is not another attempt to report on drop.
+                self.hs_buf.clear();
+                (raw, Some(hello))
+            }
+            None if self.version < 0x0304 && self.hs_buf.first() == Some(&hs::CLIENT_HELLO) => {
+                (std::mem::take(&mut self.hs_buf), None)
+            }
+            None => return,
+        };
+        self.reneg.machine = None;
+        let outcome = RenegotiationOutcome::Failed {
+            reason: reason.to_owned(),
+        };
+        self.record_event(&raw, hello, outcome);
+    }
+
     /// The persona's reaction to a failed renegotiation, as a stream failure.
     fn fail_from(
         &mut self,
@@ -608,6 +752,30 @@ impl<S> TlsStream<S> {
         }
     }
 
+    /// Queues the persona's HelloRequest if it is due. Called when the stream is about to
+    /// wait for the client, so that what the application already answered is ahead of it:
+    /// OpenSSL's client stalls when data comes between a HelloRequest and the renegotiation.
+    fn request_renegotiation(&mut self) -> Result<(), StreamFail> {
+        let due = self
+            .reneg
+            .request_after
+            .is_some_and(|after| self.reneg.client_bytes >= after);
+        if !due || self.reneg.machine.is_some() || self.write_closed {
+            return Ok(());
+        }
+        self.reneg.request_after = None;
+        let allowed = self.reneg.ctx.is_some()
+            && (self.reneg.binding.secure
+                || self.rules.client_renegotiation == RenegotiationPolicy::Any)
+            && self.reneg.count < self.max_renegotiations;
+        if allowed {
+            // Not part of any handshake hash (RFC 5246 §7.4.1.1).
+            self.seal_or_fail(content::HANDSHAKE, &[hs::HELLO_REQUEST, 0, 0, 0])?;
+            self.reneg.requested = true;
+        }
+        Ok(())
+    }
+
     /// A ClientHello on an established TLS ≤ 1.2 connection.
     fn on_client_hello(&mut self, raw: Vec<u8>) -> Result<(), StreamFail> {
         let body = raw.get(4..).unwrap_or(&[]);
@@ -629,7 +797,7 @@ impl<S> TlsStream<S> {
         parsed: Result<ClientHelloInfo, crate::hello::HelloError>,
     ) -> Result<(), StreamFail> {
         let persona: &TlsPersona = &ctx.persona;
-        if policy == RenegotiationPolicy::Refuse {
+        if policy == RenegotiationPolicy::Refuse && !self.reneg.requested {
             return self.refuse_renegotiation(raw, parsed.ok().map(Box::new), "policy");
         }
         if self.reneg.count >= self.max_renegotiations {
@@ -645,11 +813,12 @@ impl<S> TlsStream<S> {
                 return Err(self.fail_from(raw, None, f));
             }
         };
-        if policy == RenegotiationPolicy::Secure && !self.reneg.binding.secure {
+        if policy != RenegotiationPolicy::Any && !self.reneg.binding.secure {
             return self.refuse_renegotiation(raw, Some(Box::new(ch)), "insecure");
         }
-        // The version cannot change in a renegotiation.
-        if neg::select_version(persona, &ch) != Some(self.version) {
+        // The version cannot change in a renegotiation (RFC 8446 §4.1.2): a hello that now
+        // offers a higher one keeps the old, one that no longer reaches it is refused.
+        if !neg::offers_version(persona, &ch, self.version) {
             let f = Fail::react(
                 crate::error::TlsErrorKind::UnsupportedVersion,
                 &persona.reactions.unsupported_version,
@@ -815,13 +984,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> TlsStream<S> {
         Poll::Ready(Ok(()))
     }
 
+    /// [`Self::poll_flush_out`], then the transport's own flush when `flush` is set, on
+    /// behalf of the `side` half.
+    fn poll_drain(
+        &mut self,
+        cx: &mut Context<'_>,
+        side: Side,
+        flush: bool,
+    ) -> Poll<io::Result<()>> {
+        self.writers.register(side, cx.waker());
+        let waker = Waker::from(self.writers.clone());
+        let cx = &mut Context::from_waker(&waker);
+        match self.poll_flush_out(cx) {
+            Poll::Ready(Ok(())) if flush => Pin::new(&mut self.io).poll_flush(cx),
+            other => other,
+        }
+    }
+
     fn fail(&mut self, f: StreamFail, cx: &mut Context<'_>) -> io::Error {
+        self.abandon_renegotiation(&f.message);
         if let Some((l, d)) = f.alert
             && !self.write_closed
         {
             let _ = self.seal(content::ALERT, &[l, d]);
             self.write_closed = true;
-            let _ = self.poll_flush_out(cx);
+            let _ = self.poll_drain(cx, Side::Read, true);
         }
         self.write_closed = true;
         self.failed = Some(f.message.clone());
@@ -847,25 +1034,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 return Poll::Ready(Err(io::Error::new(io::ErrorKind::InvalidData, msg.clone())));
             }
             if this.read_closed {
-                let _ = this.poll_flush_out(cx);
+                let _ = this.poll_drain(cx, Side::Read, true);
                 return Poll::Ready(Ok(()));
             }
+            // A peer that does not take our replies is not read any further.
+            if this.out.len() > this.limits.max_queued {
+                ready!(this.poll_drain(cx, Side::Read, false))?;
+            }
+            let queued = this.out.len();
             match this.process_record() {
                 Ok(true) => {
                     // Send any response (KeyUpdate, alert, heartbeat) opportunistically.
-                    if let Poll::Ready(Err(e)) = this.poll_flush_out(cx) {
-                        return Poll::Ready(Err(e));
+                    if this.out.len() > queued {
+                        this.reply_pending = true;
+                        if let Poll::Ready(Err(e)) = this.poll_drain(cx, Side::Read, false) {
+                            return Poll::Ready(Err(e));
+                        }
                     }
                     continue;
                 }
                 Ok(false) => {}
                 Err(f) => return Poll::Ready(Err(this.fail(f, cx))),
             }
+            let queued = this.out.len();
+            if let Err(f) = this.request_renegotiation() {
+                return Poll::Ready(Err(this.fail(f, cx)));
+            }
+            this.reply_pending |= this.out.len() > queued;
+            // The peer may be waiting for a reply before it sends more.
+            if this.reply_pending {
+                match this.poll_drain(cx, Side::Read, true) {
+                    Poll::Ready(Ok(())) => this.reply_pending = false,
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Pending => {}
+                }
+            }
             let mut tmp = [0u8; 8192];
             let mut rb = ReadBuf::new(&mut tmp);
-            ready!(Pin::new(&mut this.io).poll_read(cx, &mut rb))?;
+            if let Err(e) = ready!(Pin::new(&mut this.io).poll_read(cx, &mut rb)) {
+                this.abandon_renegotiation("transport error during the renegotiation");
+                return Poll::Ready(Err(e));
+            }
             if rb.filled().is_empty() {
                 // EOF without close_notify (truncation); report end of stream.
+                this.abandon_renegotiation("connection closed during the renegotiation");
                 this.read_closed = true;
                 return Poll::Ready(Ok(()));
             }
@@ -890,7 +1102,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
                 "TLS stream closed",
             )));
         }
-        ready!(this.poll_flush_out(cx))?;
+        ready!(this.poll_drain(cx, Side::Write, false))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -901,25 +1113,26 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         {
             return Poll::Ready(Err(io::Error::other("record sealing failed")));
         }
-        if let Poll::Ready(Err(e)) = this.poll_flush_out(cx) {
+        if let Poll::Ready(Err(e)) = this.poll_drain(cx, Side::Write, false) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let this = &mut *self;
-        ready!(this.poll_flush_out(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        self.poll_drain(cx, Side::Write, true)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         if !this.write_closed {
+            this.abandon_renegotiation("closed by the server during the renegotiation");
             this.write_closed = true;
             let _ = this.seal(content::ALERT, &[level::WARNING, 0]);
         }
-        ready!(this.poll_flush_out(cx))?;
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        ready!(this.poll_drain(cx, Side::Write, false))?;
+        this.writers.register(Side::Write, cx.waker());
+        let waker = Waker::from(this.writers.clone());
+        Pin::new(&mut this.io).poll_shutdown(&mut Context::from_waker(&waker))
     }
 }

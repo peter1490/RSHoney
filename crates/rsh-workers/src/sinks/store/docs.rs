@@ -152,6 +152,9 @@ pub enum DocMode {
     Once,
     /// Replaced by higher versions only.
     Versioned(u64),
+    /// Like [`DocMode::Versioned`], but only over a document that is there: a retraction of
+    /// something that may never have been written.
+    Replace(u64),
 }
 
 /// What a write did.
@@ -317,7 +320,7 @@ impl DocStore {
             key: key.to_owned(),
             version: match mode {
                 DocMode::Once => None,
-                DocMode::Versioned(v) => Some(v),
+                DocMode::Versioned(v) | DocMode::Replace(v) => Some(v),
             },
             record: Some(record),
             truncated: false,
@@ -347,10 +350,13 @@ impl DocStore {
                     kind.as_str()
                 )))
             }
-            DocMode::Versioned(version) => {
+            DocMode::Versioned(version) | DocMode::Replace(version) => {
                 for _ in 0..CAS_ATTEMPTS {
                     let current = self.store.get_entry(&loc.namespace, &loc.key).await?;
                     let expected = match &current {
+                        None if matches!(mode, DocMode::Replace(_)) => {
+                            return Ok(DocOutcome::Unchanged);
+                        }
                         None => None,
                         Some(e) => {
                             let stored = serde_json::from_slice::<DocEnvelope>(&e.value)

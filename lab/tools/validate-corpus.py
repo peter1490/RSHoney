@@ -179,7 +179,7 @@ def render(parts) -> str:
 
 def check_http_stream(stream: str, where, tags, rep: Report):
     """Follow HTTP/1.x requests through everything a probe sends and compare Content-Length with the body."""
-    if "malformed" in tags:
+    if "malformed" in tags or "body-not-sent" in tags:
         return
     pos = 0
     while REQ_RE.match(stream, pos):
@@ -481,6 +481,7 @@ def check_set_dir(d, rep: Report, services_used: set) -> int:
         return 0
     name = os.path.basename(os.path.normpath(d))
     version = None
+    held_out = None
     ids = {}
     for f in files:
         path = os.path.join(d, f)
@@ -498,8 +499,15 @@ def check_set_dir(d, rep: Report, services_used: set) -> int:
             rep.err(rel, "top level must be a map")
             continue
         for k in doc:
-            if k not in ("set", "version", "description", "defaults", "probes", "format"):
+            if k not in ("set", "version", "description", "defaults", "probes", "format", "held_out"):
                 rep.warn(rel, f"unknown top-level key {k!r}")
+        here = doc.get("held_out", False)
+        if not isinstance(here, bool):
+            rep.err(rel, f"held_out {here!r}: true or false")
+        elif held_out is None:
+            held_out = here
+        elif here != held_out:
+            rep.err(rel, "held_out differs from the other files of the set")
         fmt = doc.get("format", 1)
         if fmt not in (1, 2) or isinstance(fmt, bool):
             rep.err(rel, f"format {fmt!r}: 1 or 2")

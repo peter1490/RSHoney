@@ -8,10 +8,12 @@ use minijinja::value::Value;
 use rsh_base::{BoxFuture, ConnInfo, Env};
 use serde::{Deserialize, Serialize};
 
-use crate::event::{Emitter, MissReason, ResponseSource, ShellEvent};
+use crate::event::{Emitter, MissReason, ResponseSource, ShellEvent, WriteCause};
 use crate::hooks::{Hooks, MissContext, MissResponse};
 use crate::limits::Limits;
+use crate::meter::Meter;
 use crate::raw::RawText;
+use crate::shell::fs::Appended;
 use crate::template::SecretFn;
 
 /// Where a dialect came from. Shown in the console; `verified: false` dialects must not be
@@ -215,6 +217,13 @@ pub trait Interaction: Send {
         echo: bool,
     ) -> BoxFuture<'a, Option<Vec<u8>>>;
 
+    /// Whether [`Interaction::ask`] and [`Interaction::read_input`] write the prompt they
+    /// are given. When not (no stream to write to), a command whose prompt is part of its
+    /// output keeps it in the answer.
+    fn shows_prompts(&self) -> bool {
+        true
+    }
+
     /// Writes `chunks` now, honouring their delays, while watching the input for the
     /// interrupt key. The default keeps them in the response, to be written after the line.
     fn flush<'a>(&'a mut self, chunks: &'a [OutputChunk]) -> BoxFuture<'a, FlushResult> {
@@ -227,6 +236,18 @@ pub trait Interaction: Send {
     fn read_input<'a>(&'a mut self, prompt: Vec<u8>, echo: bool) -> BoxFuture<'a, InputLine> {
         let _ = (prompt, echo);
         Box::pin(async { InputLine::Eof })
+    }
+
+    /// The next bytes of the standard input of a command run by
+    /// [`crate::ShellSession::exec_with_input`], as they arrive; `None` at its end.
+    fn read_bytes<'a>(&'a mut self) -> BoxFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async { None })
+    }
+
+    /// Whether the input ended because the stream it comes through is closed, which for a
+    /// terminal is a hang-up and not the end-of-file key.
+    fn hung_up(&self) -> bool {
+        false
     }
 }
 
@@ -265,6 +286,10 @@ impl Interaction for NoInteraction {
     ) -> BoxFuture<'a, Option<Vec<u8>>> {
         Box::pin(async { None })
     }
+
+    fn shows_prompts(&self) -> bool {
+        false
+    }
 }
 
 /// Per-session state shared by the session and its engine.
@@ -273,6 +298,8 @@ pub struct SessionCtx {
     pub env: Arc<dyn Env>,
     pub hooks: Hooks,
     pub limits: Limits,
+    /// Work and memory spent by the current line and the session.
+    pub meter: Meter,
     pub emitter: Emitter,
     /// Principal the session runs as.
     pub user: String,
@@ -316,10 +343,12 @@ impl SessionCtx {
             &conn.session_id,
         );
         let secret = SecretFn::new(hooks.honeytokens.clone(), &conn.decoy_id, &conn.session_id);
+        let meter = Meter::new(&limits);
         Self {
             conn,
             env,
             hooks,
+            meter,
             limits,
             emitter,
             user: user.to_owned(),
@@ -334,6 +363,23 @@ impl SessionCtx {
     /// Emits an event.
     pub fn emit(&self, e: ShellEvent) {
         self.emitter.emit(e);
+    }
+
+    /// Reports a write with the file as it now is. A content that could not be read back is
+    /// reported with an empty hash and an anomaly, never as the hash of nothing.
+    pub(crate) fn report_write(&self, path: String, file: Appended, cause: WriteCause) {
+        if file.sha256.is_none() {
+            self.emit(ShellEvent::Anomaly {
+                kind: "file_hash_unavailable".to_owned(),
+                detail: path.clone(),
+            });
+        }
+        self.emit(ShellEvent::FileWritten {
+            path,
+            bytes: file.size,
+            sha256: file.sha256.map(hex::encode).unwrap_or_default(),
+            cause,
+        });
     }
 
     /// Sequence number of the command line being answered.

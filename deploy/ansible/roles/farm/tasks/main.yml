@@ -1,44 +1,9 @@
 ---
-- name: Check the preconditions of a farm node
-  ansible.builtin.assert:
-    that:
-      - farm_hub_port | int > 0
-      - farm_decoy_prefixes is iterable
-    quiet: true
+- name: Preconditions
+  ansible.builtin.import_tasks: preconditions.yml
 
-- name: Create the rsh-farm account
-  ansible.builtin.user:
-    name: "{{ farm_user }}"
-    uid: "{{ farm_uid }}"
-    system: true
-    shell: /usr/sbin/nologin
-    create_home: false
-    password: "!"
-
-- name: Storage
-  ansible.builtin.import_tasks: storage.yml
-
-- name: Create the configuration directory
-  ansible.builtin.file:
-    path: "{{ farm_config_dir }}"
-    state: directory
-    owner: root
-    group: "{{ farm_user }}"
-    mode: "0750"
-
-- name: Install secrets from the secret store (hub key, write-only bus credentials)
-  no_log: true
-  ansible.builtin.copy:
-    dest: "{{ farm_config_dir }}/{{ item.file }}"
-    content: "{{ lookup('rsh_secret', item.ref) }}\n"
-    owner: root
-    group: "{{ farm_user }}"
-    mode: "0440"
-  loop:
-    - { file: hub.key, ref: "{{ farm_hub_key_ref }}" }
-    - { file: bus.creds, ref: "{{ farm_bus_creds_ref }}" }
-    - { file: bus-ca.pem, ref: "{{ farm_bus_ca_ref }}" }
-  notify: Restart rsh-farm
+- name: Account, directories, secrets and configuration
+  ansible.builtin.import_tasks: files.yml
 
 - name: Install rsh-farm
   when: farm_install_binary
@@ -69,17 +34,14 @@
         checksum: "{{ farm_sha256 }}"
       notify: Restart rsh-farm
 
-- name: Write the rsh-farm configuration
-  ansible.builtin.copy:
-    dest: "{{ farm_config_dir }}/farm.yaml"
-    content: "{{ farm_config | to_nice_yaml(indent=2, sort_keys=false) }}"
-    owner: root
-    group: "{{ farm_user }}"
-    mode: "0640"
-  notify: Restart rsh-farm
-
-- name: Decoy-plane network (TUN owned by the service, policy routing back into it)
-  ansible.builtin.import_tasks: network.yml
+# The farm's own strict parser, with the files this role installed. It pulls the
+# desired state, so the control plane must be reachable and the token valid.
+- name: Check the configuration with rsh-farm
+  when: farm_install_binary and not farm_container_test
+  become: true
+  become_user: "{{ farm_user }}"
+  ansible.builtin.command: /usr/local/bin/rsh-farm --config {{ farm_config_dir }}/farm.yaml --check
+  changed_when: false
 
 - name: Install the rsh-farm unit
   ansible.builtin.template:
@@ -92,10 +54,37 @@
     - Reload systemd
     - Restart rsh-farm
 
+# The decoy plane no longer uses a TUN device: the hub and its network stack are
+# in rsh-farm's own process (frontend.kind: tunnel).
+- name: Remove the TUN device and routes of earlier releases
+  ansible.builtin.file:
+    path: "/etc/systemd/network/{{ item }}"
+    state: absent
+  loop:
+    - 20-rshtun0.netdev
+    - 20-rshtun0.network
+
 - name: Enable rsh-farm
   ansible.builtin.systemd_service:
     name: rsh-farm.service
     enabled: true
+    daemon_reload: true
+
+- name: Relay of the node routes for external sensors
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop: [rsh-node-relay.socket, rsh-node-relay.service]
+  notify: Reload systemd
+
+- name: Enable or disable that relay
+  ansible.builtin.systemd_service:
+    name: rsh-node-relay.socket
+    enabled: "{{ farm_sensor_relay_enabled }}"
+    state: "{{ farm_container_test | ternary(omit, farm_sensor_relay_enabled | ternary('started', 'stopped')) }}"
     daemon_reload: true
 
 - name: Sensor log relay

@@ -70,6 +70,11 @@ pub struct ServiceLimits {
     pub event_queue: usize,
     /// Events one session may publish; past it they are dropped and counted.
     pub max_events: u64,
+    /// Events of each kind of what the client did (credentials, commands, files, honeytokens,
+    /// outbound attempts) that nothing else can crowd out, within `max_events`. Absent: a
+    /// twentieth of it; never more than a fifth.
+    #[serde(default)]
+    pub kept_events: Option<u64>,
 }
 
 #[cfg(test)]

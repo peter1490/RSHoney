@@ -8,7 +8,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::grammar::RequestLinePart;
+use crate::grammar::{HeaderLinePart, RequestLinePart};
 use crate::raw::RawBytes;
 
 /// Which part of an exchange the engine was waiting for.
@@ -105,6 +105,14 @@ pub enum Anomaly {
     },
 
     // --- Header fields --------------------------------------------------------------------
+    /// The policy's header-line grammar rejected the byte at `offset` (in the bytes received
+    /// for the exchange) before the head ended; `line` counts header lines from 0.
+    HeaderLineRejected {
+        line: usize,
+        offset: usize,
+        byte: u8,
+        part: HeaderLinePart,
+    },
     /// A continuation line (obs-fold) appended to header `header`.
     ObsFold { header: usize, offset: usize },
     /// A continuation line with no header before it; kept as its own header entry.
@@ -162,6 +170,8 @@ pub enum Anomaly {
     HeaderLineTooLong { line: usize, limit: usize },
     /// More header lines than `limits.max_headers`.
     TooManyHeaders { limit: usize },
+    /// More empty lines before the request line than `limits.max_leading_empty_lines`.
+    TooManyLeadingEmptyLines { limit: usize },
     /// The head exceeded `limits.max_head`.
     HeadTooLarge { limit: usize },
     /// The body exceeded `limits.max_body`; reading stopped there.

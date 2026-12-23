@@ -33,7 +33,7 @@ use crate::prp::fixed_width;
 use crate::types::{ExactValue, KindClass, Transformation};
 
 /// DER prefix of an Ed25519 PKCS#8 v1 `PrivateKeyInfo` (RFC 8410 §7), before the 32-byte seed.
-const ED25519_PKCS8_PREFIX: [u8; 16] = [
+pub(crate) const ED25519_PKCS8_PREFIX: [u8; 16] = [
     0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20,
 ];
 /// SSH-wire prefix of an Ed25519 key in an OpenSSH private section (type, then the 32-byte

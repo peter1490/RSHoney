@@ -5,11 +5,109 @@ use regex::bytes::{Regex, RegexBuilder};
 /// Splits into lines without terminators. A final line without `\n` is kept; the empty
 /// remainder after a final `\n` is not.
 pub fn lines(input: &[u8]) -> Vec<&[u8]> {
-    let mut v: Vec<&[u8]> = input.split(|b| *b == b'\n').collect();
-    if input.ends_with(b"\n") || input.is_empty() {
-        v.pop();
+    each_line(input).collect()
+}
+
+/// The lines of [`lines`] one at a time, without a list of them in memory.
+fn each_line(input: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let body = input.strip_suffix(b"\n").unwrap_or(input);
+    (!input.is_empty())
+        .then(|| body.split(|b| *b == b'\n'))
+        .into_iter()
+        .flatten()
+}
+
+/// How many lines [`lines`] would return.
+pub(crate) fn line_count(input: &[u8]) -> usize {
+    each_line(input).count()
+}
+
+/// The instructions a regular expression expands to, roughly: repetition counts multiply
+/// what they repeat.
+fn expanded_size(pattern: &str) -> u64 {
+    fn add(groups: &mut [u64], n: u64) {
+        if let Some(g) = groups.last_mut() {
+            *g = g.saturating_add(n);
+        }
     }
-    v
+    let b = pattern.as_bytes();
+    // The size of each open group, outermost first, and of what a quantifier would repeat.
+    let mut groups = vec![0u64];
+    let mut atom = 0u64;
+    let mut i = 0usize;
+    while let Some(&c) = b.get(i) {
+        i += 1;
+        match c {
+            b'(' => {
+                groups.push(0);
+                atom = 0;
+                continue;
+            }
+            b')' if groups.len() > 1 => {
+                atom = groups.pop().unwrap_or_default().max(1);
+                add(&mut groups, atom);
+                continue;
+            }
+            b'{' => {
+                let rest = b.get(i..).unwrap_or_default();
+                let inner = rest
+                    .iter()
+                    .position(|c| !c.is_ascii_digit() && *c != b',')
+                    .filter(|n| rest.get(*n) == Some(&b'}'))
+                    .and_then(|n| rest.get(..n));
+                if let Some(inner) = inner {
+                    let times = inner
+                        .split(|c| *c == b',')
+                        .filter_map(|d| std::str::from_utf8(d).ok()?.parse::<u64>().ok())
+                        .max()
+                        .unwrap_or(1);
+                    add(&mut groups, atom.saturating_mul(times.saturating_sub(1)));
+                    atom = atom.saturating_mul(times.max(1));
+                    i += inner.len() + 1;
+                    continue;
+                }
+            }
+            b'*' | b'+' | b'?' | b'|' => {
+                add(&mut groups, 1);
+                continue;
+            }
+            b'\\' => i += 1,
+            b'[' => {
+                // A `]` right after the opening is a member.
+                if b.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                while let Some(&d) = b.get(i) {
+                    i += 1;
+                    match d {
+                        b'\\' => i += 1,
+                        b']' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        atom = 1;
+        add(&mut groups, 1);
+    }
+    groups.iter().fold(0, |a, g| a.saturating_add(*g))
+}
+
+/// What matching `pattern` over `subject` bytes costs in the line's work units. A large
+/// pattern costs in proportion to its size, since the matcher may have to follow every one
+/// of its states at every byte.
+pub(crate) fn match_cost(pattern: &str, subject: usize) -> u64 {
+    let size = expanded_size(pattern);
+    let subject = subject as u64;
+    let mut cost = subject / 64 + 1;
+    if size > 128 {
+        cost = cost.saturating_add(subject.saturating_mul(size) / 512);
+    }
+    cost
 }
 
 fn join_lines(ls: &[&[u8]]) -> Vec<u8> {
@@ -101,26 +199,39 @@ pub struct WcCounts {
 
 /// `wc`.
 pub fn wc(input: &[u8]) -> WcCounts {
-    let mut c = WcCounts {
-        bytes: input.len() as u64,
-        ..Default::default()
-    };
-    let mut in_word = false;
-    for b in input {
-        if *b == b'\n' {
-            c.lines += 1;
-        }
-        if (*b & 0xc0) != 0x80 {
-            c.chars += 1;
-        }
-        if b.is_ascii_whitespace() {
-            in_word = false;
-        } else if !in_word {
-            in_word = true;
-            c.words += 1;
+    let mut counter = WcCounter::default();
+    counter.feed(input);
+    counter.counts
+}
+
+/// [`wc`] over an input that arrives in pieces.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct WcCounter {
+    /// What has been counted.
+    pub counts: WcCounts,
+    in_word: bool,
+}
+
+impl WcCounter {
+    /// Counts the next piece.
+    pub fn feed(&mut self, input: &[u8]) {
+        let c = &mut self.counts;
+        c.bytes = c.bytes.saturating_add(input.len() as u64);
+        for b in input {
+            if *b == b'\n' {
+                c.lines = c.lines.saturating_add(1);
+            }
+            if (*b & 0xc0) != 0x80 {
+                c.chars = c.chars.saturating_add(1);
+            }
+            if b.is_ascii_whitespace() {
+                self.in_word = false;
+            } else if !self.in_word {
+                self.in_word = true;
+                c.words = c.words.saturating_add(1);
+            }
         }
     }
-    c
 }
 
 /// Converts a POSIX basic regular expression to the `regex` crate's syntax (approximation:
@@ -213,9 +324,21 @@ pub struct GrepOpts {
 
 /// Runs grep over one input. Returns output and number of selected lines.
 pub fn grep(input: &[u8], re: &Regex, o: GrepOpts, prefix: Option<&[u8]>) -> (Vec<u8>, u64) {
+    grep_bounded(input, re, o, prefix, usize::MAX)
+}
+
+/// [`grep`] whose output stops growing at `max` bytes (a long prefix on many short lines
+/// would multiply the input).
+pub fn grep_bounded(
+    input: &[u8],
+    re: &Regex,
+    o: GrepOpts,
+    prefix: Option<&[u8]>,
+    max: usize,
+) -> (Vec<u8>, u64) {
     let mut out = Vec::new();
     let mut n = 0u64;
-    for (i, l) in lines(input).into_iter().enumerate() {
+    for (i, l) in each_line(input).enumerate() {
         let hit = re.is_match(l) != o.invert;
         if !hit {
             continue;
@@ -225,6 +348,9 @@ pub fn grep(input: &[u8], re: &Regex, o: GrepOpts, prefix: Option<&[u8]>) -> (Ve
             continue;
         }
         let mut emit = |text: &[u8]| {
+            if out.len() > max {
+                return;
+            }
             if let Some(p) = prefix {
                 out.extend_from_slice(p);
                 out.push(b':');
@@ -341,26 +467,49 @@ pub fn parse_list(spec: &str) -> Option<Vec<(usize, usize)>> {
     (!v.is_empty()).then_some(v)
 }
 
+/// The ranges of a `cut` list, ordered and without overlaps.
+fn merged(list: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut sorted = list.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+    for (a, b) in sorted {
+        match out.last_mut() {
+            Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// Whether position `i` is in a [`merged`] list: a search, however long the list.
 fn selected(i: usize, list: &[(usize, usize)]) -> bool {
-    list.iter().any(|(a, b)| i >= *a && i <= *b)
+    let after = list.partition_point(|(a, _)| *a <= i);
+    after
+        .checked_sub(1)
+        .and_then(|k| list.get(k))
+        .is_some_and(|(_, b)| i <= *b)
 }
 
 /// `cut -f` (with `delim`) or `cut -c`/`-b` (when `delim` is `None`).
 pub fn cut(input: &[u8], list: &[(usize, usize)], delim: Option<u8>) -> Vec<u8> {
+    let list = &merged(list);
     let mut out = Vec::new();
-    for l in lines(input) {
+    for l in each_line(input) {
         match delim {
             Some(d) => {
                 if !l.contains(&d) {
                     out.extend_from_slice(l);
                 } else {
-                    let fields: Vec<&[u8]> = l
+                    let fields = l
                         .split(|b| *b == d)
                         .enumerate()
-                        .filter(|(i, _)| selected(i + 1, list))
-                        .map(|(_, f)| f)
-                        .collect();
-                    out.extend_from_slice(&fields.join(&d));
+                        .filter(|(i, _)| selected(i + 1, list));
+                    for (k, (_, field)) in fields.enumerate() {
+                        if k > 0 {
+                            out.push(d);
+                        }
+                        out.extend_from_slice(field);
+                    }
                 }
             }
             None => {
@@ -453,11 +602,31 @@ pub fn tr_set(s: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The set `tr -c` works on: every byte not in `s`, in order, written as a set.
+pub fn tr_complement(s: &[u8]) -> Vec<u8> {
+    let mut member = [false; 256];
+    for b in tr_set(s) {
+        member[usize::from(b)] = true;
+    }
+    (0u8..=255)
+        .filter(|b| !member[usize::from(*b)])
+        .flat_map(|b| format!("\\{b:03o}").into_bytes())
+        .collect()
+}
+
 /// `tr SET1 SET2` / `tr -d SET1`.
 pub fn tr(input: &[u8], set1: &[u8], set2: Option<&[u8]>, delete: bool) -> Vec<u8> {
     let s1 = tr_set(set1);
     if delete {
-        return input.iter().copied().filter(|b| !s1.contains(b)).collect();
+        let mut member = [false; 256];
+        for b in &s1 {
+            member[usize::from(*b)] = true;
+        }
+        return input
+            .iter()
+            .copied()
+            .filter(|b| !member[usize::from(*b)])
+            .collect();
     }
     let s2 = set2.map(tr_set).unwrap_or_default();
     let mut map = [0u16; 256];
@@ -615,6 +784,30 @@ mod tests {
             uniq_runs(b"a\na\nb\n"),
             vec![(2, &b"a"[..]), (1, &b"b"[..])]
         );
+    }
+
+    #[test]
+    fn matching_costs_grow_with_what_a_pattern_expands_to() {
+        assert!(expanded_size("[0-9]{1,3}\\.[0-9]{1,3}") < 16);
+        assert!(expanded_size(".{10000}x") >= 10_000);
+        assert!(expanded_size("(a{100}){100}") >= 10_000);
+        assert_eq!(expanded_size("[]{9}]"), 1);
+        assert!(match_cost(".{10000}x", 1 << 16) > 1_000_000);
+        assert!(match_cost("needle", 1 << 16) < 2_000);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn any_pattern_has_a_cost(pattern in "[a-z\\\\\\[\\](){},0-9*+?|^.]{0,80}|.{0,40}", n in 0usize..1 << 24) {
+            let _ = match_cost(&pattern, n);
+        }
+    }
+
+    #[test]
+    fn cut_lists_overlap_and_repeat() {
+        let l = parse_list("3,1-2,2,9-,3").unwrap();
+        assert_eq!(merged(&l), vec![(1, 3), (9, usize::MAX)]);
+        assert_eq!(cut(b"abcdefghij\n", &l, None), b"abcij\n");
     }
 
     #[test]

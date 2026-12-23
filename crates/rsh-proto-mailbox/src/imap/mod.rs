@@ -5,10 +5,15 @@
 //! capture, mailbox access through the [`crate::MailStore`], and telemetry. Every byte sent
 //! comes from the [`ImapPersona`].
 
+mod acl;
 mod fetch;
 mod mailbox;
+mod metadata;
+mod notify;
 mod parser;
 mod wire;
+
+pub(crate) use notify::event_bit;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -117,14 +122,29 @@ pub(crate) struct Session {
     bad: u32,
     failures: u32,
     anomalies: u32,
+    /// The registration of NOTIFY SET.
+    notify: Option<notify::Watch>,
     enabled: Vec<String>,
     profile: ClientProfile,
     stats: Stats,
     cur: CurCmd,
     pending_end: Option<EndReason>,
+    /// How the server ended the session, once it has.
+    ended: Option<EndReason>,
+    /// The `Unanswered` event was emitted.
+    announced: bool,
+    /// The server ended the session itself: of what follows, only passwords, messages and
+    /// the unfinished line are recorded, and the other commands are counted.
+    quiet: bool,
+    /// Commands counted while quiet.
+    unrecorded: u32,
+    /// The last command recorded unserved was IDLE: the `DONE` behind it is not a command.
+    unserved_idle: bool,
     limits: ParseLimits,
     /// CONDSTORE is enabled (RFC 7162 §3.1).
     condstore: bool,
+    /// CONDSTORE was just enabled with a mailbox selected: HIGHESTMODSEQ is still to be sent.
+    modseq_unannounced: bool,
     /// QRESYNC is enabled (RFC 7162 §3.2).
     qresync: bool,
     /// UTF8=ACCEPT is enabled (RFC 6855): mailbox names are UTF-8 on the wire.
@@ -133,6 +153,35 @@ pub(crate) struct Session {
     compressed: bool,
     /// IMAP4rev2 is enabled (RFC 9051): UTF-8 names, ESEARCH, no \Recent.
     rev2: bool,
+}
+
+/// What IMAP4rev2 folded into the base protocol (RFC 9051, appendix E item 2). Only the FETCH
+/// side of BINARY is part of it.
+const REV2_FOLDED: &[&str] = &[
+    "NAMESPACE",
+    "UNSELECT",
+    "UIDPLUS",
+    "ESEARCH",
+    "SEARCHRES",
+    "ENABLE",
+    "IDLE",
+    "SASL-IR",
+    "LIST-EXTENDED",
+    "LIST-STATUS",
+    "MOVE",
+    "LITERAL-",
+    "SPECIAL-USE",
+    "STATUS=SIZE",
+];
+
+/// Where the arguments of a command start: at the space behind the verb, or at the end.
+fn after_verb(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(_, &b)| b == b' ')
+        .nth(1)
+        .map_or(bytes.len(), |(i, _)| i)
 }
 
 fn lossy(b: &[u8]) -> String {
@@ -168,14 +217,19 @@ impl Session {
             .iter()
             .any(|l| l.iter().any(|c| c.eq_ignore_ascii_case("BINARY"))),
         };
-        let stream = Stream::new(
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(l.session.max_secs);
+        let mut stream = Stream::new(
             io,
             Arc::clone(&handler),
             l.session.max_input_bytes,
             Duration::from_secs(l.session.write_timeout_secs),
+            deadline,
         );
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(l.session.max_secs);
+        stream.set_close_grace(
+            Duration::from_millis(l.session.close_grace_ms),
+            l.session.close_grace_bytes,
+        );
         Self {
             p,
             handler,
@@ -191,14 +245,21 @@ impl Session {
             failures: 0,
             anomalies: 0,
             enabled: Vec::new(),
+            notify: None,
             profile: ClientProfile::default(),
             stats: Stats::default(),
             cur: CurCmd::default(),
             pending_end: None,
+            ended: None,
+            announced: false,
+            quiet: false,
+            unrecorded: 0,
+            unserved_idle: false,
             limits,
             condstore: false,
             qresync: false,
             utf8_accept: false,
+            modseq_unannounced: false,
             compressed: false,
             rev2: false,
         }
@@ -213,6 +274,7 @@ impl Session {
             Err(End(r)) => r,
         };
         self.stream.close().await;
+        let reason = self.unserved(reason).await;
         let profile = std::mem::take(&mut self.profile);
         self.event(MailboxEventKind::ClientProfile(profile));
         self.event(MailboxEventKind::SessionEnd(reason.clone()));
@@ -237,7 +299,19 @@ impl Session {
     async fn serve(&mut self) -> R {
         self.greet().await?;
         loop {
-            match self.read_command().await? {
+            let input = self.read_command().await?;
+            // What others changed is told before the command is answered.
+            let told = if matches!(input, Input::Skip) || self.stream.lost().is_some() {
+                Ok(())
+            } else {
+                self.notify_poll(true).await
+            };
+            if self.stream.lost().is_some() {
+                self.record_unserved(input).await;
+                return told.and(Err(End(EndReason::ClientClosed)));
+            }
+            told?;
+            match input {
                 Input::Skip => {}
                 Input::Command { bytes, literals } => self.execute(bytes, literals).await?,
                 Input::Append {
@@ -246,6 +320,7 @@ impl Session {
                     literals,
                 } => self.execute_append(start, prefix, literals).await?,
             }
+            self.notify_absorb().await;
         }
     }
 
@@ -277,8 +352,17 @@ impl Session {
             .for_state(self.tls(), self.authenticated())
     }
 
+    /// Whether the client may use `c`: advertised in this state, or part of IMAP4rev2 once
+    /// that is what the session speaks.
     fn has_cap(&self, c: &str) -> bool {
         self.caps().iter().any(|x| x.eq_ignore_ascii_case(c))
+            || self.rev2 && REV2_FOLDED.iter().any(|x| x.eq_ignore_ascii_case(c))
+    }
+
+    /// A server that offers IMAP4rev2 alone speaks it without being asked to.
+    fn only_rev2(&self) -> bool {
+        let lists = |c: &str| self.caps().iter().any(|x| x.eq_ignore_ascii_case(c));
+        lists("IMAP4rev2") && !lists("IMAP4rev1")
     }
 
     fn caps_text(&self) -> String {
@@ -294,9 +378,39 @@ impl Session {
     /// available (the command is then a syntax error).
     fn enable_condstore(&mut self) -> bool {
         if self.condstore_available() {
+            self.modseq_unannounced |= !self.condstore && matches!(self.state, State::Selected(_));
             self.condstore = true;
         }
         self.condstore
+    }
+
+    /// RFC 7162 §3.1: the first enabling command with a mailbox selected is answered with its
+    /// HIGHESTMODSEQ, before the responses of that command.
+    async fn announce_modseq(&mut self) -> R {
+        if !std::mem::take(&mut self.modseq_unannounced) {
+            return Ok(());
+        }
+        let p = Arc::clone(&self.p);
+        let (Some(c), State::Selected(sel)) = (p.condstore.as_ref(), &self.state) else {
+            return Ok(());
+        };
+        let folder = sel.folder.clone();
+        let handler = Arc::clone(&self.handler);
+        let principal = self.principal();
+        let Ok(status) = handler.mail_store().status(&principal, &folder).await else {
+            return Ok(());
+        };
+        let text = c.highest_modseq.render(&self.ctx(Values {
+            modseq: Some(status.highest_modseq),
+            ..Values::default()
+        }));
+        self.queue(format!("* {text}\r\n").as_bytes()).await
+    }
+
+    /// Whether unsolicited FETCH responses carry the UID: a QRESYNC server once CONDSTORE is
+    /// enabled (RFC 7162 §3.2.4) and an IMAP4rev2 session (RFC 9051).
+    fn uid_in_updates(&self) -> bool {
+        self.rev2 || self.condstore && self.has_cap("QRESYNC")
     }
 
     fn state_name(&self) -> &'static str {
@@ -324,6 +438,14 @@ impl Session {
 
     fn anomaly(&mut self, kind: AnomalyKind, detail: impl Into<String>, raw: Option<&[u8]>) {
         if self.anomalies >= ANOMALY_CAP {
+            return;
+        }
+        if self.quiet
+            && !matches!(
+                kind,
+                AnomalyKind::UnterminatedLine | AnomalyKind::UnrecordedCommands
+            )
+        {
             return;
         }
         self.anomalies += 1;
@@ -359,6 +481,9 @@ impl Session {
 
     /// Sends a response without the BAD-limit check.
     async fn send_inner(&mut self, r: &ImapReply, prefix: &str, v: Values<'_>) -> R {
+        if self.stream.silent() {
+            return Ok(());
+        }
         let (bytes, code) = {
             let v = Values {
                 tag: v.tag.or(Some(prefix)),
@@ -393,6 +518,9 @@ impl Session {
 
     /// Sends a response; closes when the BAD limit is reached.
     async fn send(&mut self, r: &ImapReply, prefix: &str, v: Values<'_>) -> R {
+        if self.stream.silent() {
+            return Ok(());
+        }
         self.send_inner(r, prefix, v).await?;
         let p = Arc::clone(&self.p);
         if let Some(limit) = p.errors.bad_limit
@@ -426,8 +554,12 @@ impl Session {
         out.extend_from_slice(b"+ ");
         out.extend_from_slice(text.as_bytes());
         out.extend_from_slice(b"\r\n");
-        self.queue(&out).await?;
-        self.flush().await
+        // A failed write loses the client. It may have sent the rest without waiting, so the
+        // reading goes on.
+        if self.queue(&out).await.is_ok() {
+            let _ = self.flush().await;
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------------------
@@ -451,7 +583,8 @@ impl Session {
             let _ = self.send_inner(r, "*", Values::default()).await;
         }
         let _ = self.stream.flush().await;
-        End(if deadline {
+        // The limit may have come in the middle of a line, after the state timer was chosen.
+        End(if deadline || Instant::now() >= self.deadline {
             EndReason::SessionLimit
         } else {
             EndReason::Timeout {
@@ -473,11 +606,7 @@ impl Session {
             }
             StreamError::Eof { partial } => {
                 if !partial.is_empty() {
-                    self.anomaly(
-                        AnomalyKind::UnterminatedLine,
-                        "connection closed inside a line",
-                        Some(&partial),
-                    );
+                    self.partial_line(&partial);
                 }
                 End(EndReason::ClientClosed)
             }
@@ -502,9 +631,10 @@ impl Session {
         }
     }
 
-    /// Reads exactly `n` bytes of literal data.
-    async fn read_exact(&mut self, n: u64) -> R<Vec<u8>> {
-        let mut out = Vec::with_capacity(usize::try_from(n.min(1 << 20)).unwrap_or(0));
+    /// Reads exactly `n` bytes of literal data onto `out`, which keeps what arrived when the
+    /// rest does not.
+    async fn read_exact(&mut self, n: u64, out: &mut Vec<u8>) -> R {
+        out.reserve(usize::try_from(n.min(1 << 20)).unwrap_or(0));
         let mut left = n;
         while left > 0 {
             let (t, dl) = self.read_timeout(self.p.timeouts.literal_secs);
@@ -524,7 +654,7 @@ impl Session {
                 }
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Reads and drops `n` bytes.
@@ -605,7 +735,9 @@ impl Session {
         let p = Arc::clone(&self.p);
         let secs = self.command_secs();
         let state = self.state_name();
-        let line = self.read_line_timed(p.limits.line_max, secs, state).await?;
+        let line = self
+            .read_line_watching(p.limits.line_max, secs, state)
+            .await?;
         self.note_line(&line);
         if line.too_long {
             self.over_long(&line).await?;
@@ -699,10 +831,18 @@ impl Session {
                 }));
                 self.continuation(text).await?;
             }
-            let data = self.read_exact(size).await?;
             cmd.extend_from_slice(b"\r\n");
-            cmd.extend_from_slice(&data);
-            let rest = self.read_line_timed(p.limits.line_max, secs, state).await?;
+            if let Err(end) = self.read_exact(size, &mut cmd).await {
+                self.partial_line(&cmd);
+                return Err(end);
+            }
+            let rest = match self.read_line_timed(p.limits.line_max, secs, state).await {
+                Ok(rest) => rest,
+                Err(end) => {
+                    self.partial_line(&cmd);
+                    return Err(end);
+                }
+            };
             self.note_line(&rest);
             if rest.too_long {
                 self.over_long(&rest).await?;
@@ -848,9 +988,18 @@ impl Session {
     }
 
     async fn execute(&mut self, bytes: Vec<u8>, literals: u32) -> R {
+        let (tag, verb) = self.begin_command(&bytes);
+        let credentials = self.stats.credentials;
+        let res = self.execute_inner(&bytes, tag, &verb).await;
+        self.end_command(&bytes, literals, credentials);
+        res
+    }
+
+    /// Counts a command and starts its event; returns its tag and verb.
+    fn begin_command(&mut self, bytes: &[u8]) -> (Option<String>, String) {
         self.stats.commands = self.stats.commands.saturating_add(1);
-        let tag = parser::tag_of(&bytes).map(|t| lossy(&t));
-        let raw_verb = parser::raw_verb_of(&bytes).unwrap_or_default();
+        let tag = parser::tag_of(bytes).map(|t| lossy(&t));
+        let raw_verb = parser::raw_verb_of(bytes).unwrap_or_default();
         let verb = self.normalise_verb(&raw_verb);
         self.cur = CurCmd {
             tag: tag.clone(),
@@ -859,26 +1008,233 @@ impl Session {
         };
         if verb == "LOGIN" || verb == "AUTHENTICATE" {
             // Hidden unless the parser narrows it to the secret.
-            let start = bytes
-                .iter()
-                .position(|&b| b == b' ')
-                .and_then(|t| {
-                    bytes
-                        .get(t + 1..)
-                        .and_then(|r| r.iter().position(|&b| b == b' '))
-                        .map(|v| t + 1 + v)
-                })
-                .unwrap_or(bytes.len());
-            self.cur.redact = Some(start..bytes.len());
+            self.cur.redact = Some(after_verb(bytes)..bytes.len());
         }
         self.record_profile(
             tag.as_deref(),
             &verb,
             raw_verb.bytes().any(|b| b.is_ascii_lowercase()),
         );
-        let res = self.execute_inner(&bytes, tag, &verb).await;
-        self.emit_command(&bytes, literals);
-        res
+        (tag, verb)
+    }
+
+    /// Emits the event of the command begun. `credentials` is their count before it.
+    fn end_command(&mut self, bytes: &[u8], literals: u32, credentials: u32) {
+        // Hidden only when a credential event has it.
+        if self.cur.redact.is_some()
+            && self.stats.credentials == credentials
+            && !self.refused_credential(bytes)
+        {
+            self.cur.redact = None;
+        }
+        if self.quiet {
+            self.unrecorded = self.unrecorded.saturating_add(1);
+            return;
+        }
+        self.emit_command(bytes, literals);
+    }
+
+    // -----------------------------------------------------------------------------------
+    // What was not served
+    // -----------------------------------------------------------------------------------
+
+    /// Records what the client had sent and was not served, and returns how the session
+    /// ended. A lost client is read on, within the close grace; otherwise only what is
+    /// already buffered is left.
+    async fn unserved(&mut self, end: EndReason) -> EndReason {
+        // A client that left, or one that stopped taking replies, and not a server decision.
+        let left = matches!(
+            end,
+            EndReason::ClientClosed
+                | EndReason::Timeout { .. }
+                | EndReason::InputLimit
+                | EndReason::Io { .. }
+        );
+        let end = match self.stream.lost() {
+            Some(lost) if left => Self::write_end(lost.clone()).0,
+            _ => end,
+        };
+        // What follows a failed handshake is not a command.
+        if matches!(end, EndReason::TlsFailed { .. }) {
+            return end;
+        }
+        if self.stream.lost().is_none() {
+            self.stream.silence();
+        }
+        self.ended = Some(end.clone());
+        self.quiet = self.stream.lost().is_none() || !left;
+        while let Ok(input) = self.read_command().await {
+            self.record_unserved(input).await;
+        }
+        let partial = self.stream.take_partial();
+        if !partial.is_empty() {
+            self.partial_line(&partial);
+        }
+        if self.unrecorded > 0 {
+            let n = self.unrecorded;
+            self.anomaly(
+                AnomalyKind::UnrecordedCommands,
+                format!("{n} more commands received after the session ended"),
+                None,
+            );
+        }
+        end
+    }
+
+    /// Says, once, that what follows is not answered.
+    fn unanswered(&mut self) {
+        if self.announced {
+            return;
+        }
+        self.announced = true;
+        let reason = match self.stream.lost() {
+            Some(lost) => Self::write_end(lost.clone()).0,
+            None => self.ended.clone().unwrap_or(EndReason::ClientClosed),
+        };
+        self.event(MailboxEventKind::Unanswered { reason });
+    }
+
+    /// Records a command that is not served: nothing is answered, run or put to the policy.
+    async fn record_unserved(&mut self, input: Input) {
+        match input {
+            Input::Skip => {}
+            Input::Command { bytes, literals } => {
+                self.record_unserved_command(&bytes, literals).await;
+            }
+            Input::Append {
+                start,
+                prefix,
+                literals,
+            } => {
+                self.unanswered();
+                self.stats.commands = self.stats.commands.saturating_add(1);
+                let tag = lossy(&start.tag);
+                let raw_verb = parser::raw_verb_of(&prefix).unwrap_or_default();
+                self.cur = CurCmd {
+                    tag: Some(tag.clone()),
+                    verb: "APPEND".into(),
+                    ..CurCmd::default()
+                };
+                self.record_profile(
+                    Some(&tag),
+                    "APPEND",
+                    raw_verb.bytes().any(|b| b.is_ascii_lowercase()),
+                );
+                // A message cut short is reported by what reads it.
+                let _ = self.capture_append(&start, &tag).await;
+                if self.quiet {
+                    self.unrecorded = self.unrecorded.saturating_add(1);
+                } else {
+                    self.emit_command(&prefix, literals.saturating_add(1));
+                }
+            }
+        }
+    }
+
+    async fn record_unserved_command(&mut self, bytes: &[u8], literals: u32) {
+        let done = std::mem::take(&mut self.unserved_idle)
+            && sasl::trim_ws(bytes).eq_ignore_ascii_case(b"DONE");
+        if done {
+            return;
+        }
+        self.unanswered();
+        let (tag, verb) = self.begin_command(bytes);
+        let credentials = self.stats.credentials;
+        let mut exchange = None;
+        if let Ok(cmd) = parser::parse_command(bytes, &self.limits) {
+            if cmd.uid {
+                self.cur.verb = format!("UID {}", cmd.verb);
+            }
+            // The secret is where it would be hidden had the command been served.
+            match cmd.args {
+                Args::Login { pass_span, .. } => self.cur.redact = Some(pass_span),
+                Args::Authenticate {
+                    mechanism,
+                    initial,
+                    initial_span,
+                } => {
+                    self.cur.redact = initial_span;
+                    exchange = Some((mechanism, initial));
+                }
+                _ => {}
+            }
+        }
+        self.unserved_idle = verb == "IDLE";
+        // A login whose client speaks first is read as far as the client went.
+        if let Some(tag) = tag
+            && let Some((mechanism, initial)) = exchange
+            && self
+                .p
+                .auth
+                .mechanisms
+                .get(&mechanism)
+                .is_some_and(sasl::client_speaks_first)
+        {
+            let _ = self.cmd_authenticate(&tag, mechanism, initial).await;
+        }
+        self.end_command(bytes, literals, credentials);
+    }
+
+    /// An unfinished command is never run; a password in it is still a credential.
+    fn partial_line(&mut self, partial: &[u8]) {
+        let raw_verb = parser::raw_verb_of(partial).unwrap_or_default();
+        let verb = self.normalise_verb(&raw_verb);
+        let mut raw = partial.to_vec();
+        if verb == "LOGIN" || verb == "AUTHENTICATE" {
+            self.unanswered();
+            let cur = std::mem::take(&mut self.cur);
+            if self.refused_credential(partial) {
+                raw = partial.get(..after_verb(partial)).unwrap_or(&[]).to_vec();
+                raw.extend_from_slice(b"***");
+            }
+            self.cur = cur;
+        }
+        self.anomaly(
+            AnomalyKind::UnterminatedLine,
+            "connection closed inside a line",
+            Some(&raw),
+        );
+    }
+
+    /// Asks the policy, unless the client can no longer be answered.
+    async fn decide(&mut self, credential: &CapturedCredential) -> AuthDecision {
+        if self.stream.silent() {
+            return AuthDecision::Reject;
+        }
+        self.handler
+            .auth_policy()
+            .check(&self.conn, SERVICE, credential)
+            .await
+    }
+
+    /// Records the credential of a LOGIN or AUTHENTICATE that was refused without reading it
+    /// (wrong state, mechanism not offered); `false` when there is none.
+    fn refused_credential(&mut self, bytes: &[u8]) -> bool {
+        let credential = match parser::parse_command(bytes, &self.limits).map(|c| c.args) {
+            Ok(Args::Login { user, pass, .. }) => CapturedCredential {
+                mechanism: "imap-login".into(),
+                username: Some(sasl::text(&user)),
+                domain: None,
+                workstation: None,
+                secret: sasl::secret_from_bytes(pass),
+            },
+            Ok(Args::Authenticate {
+                mechanism,
+                initial: Some(ir),
+                ..
+            }) => {
+                let Some(c) = sasl::decode_b64(&ir)
+                    .ok()
+                    .and_then(|r| sasl::carried_credential(&mechanism, &r))
+                else {
+                    return false;
+                };
+                c
+            }
+            _ => return false,
+        };
+        self.record_credential(credential, None, AuthDecision::Reject);
+        true
     }
 
     /// Capability an extension verb needs in the list of the state it is used in.
@@ -894,9 +1250,11 @@ impl Session {
             return false;
         }
         let need = match verb {
-            "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "UNSELECT" | "MOVE" => verb,
+            "IDLE" | "NAMESPACE" | "ID" | "ENABLE" | "UNSELECT" | "MOVE" | "NOTIFY" => verb,
             "GETQUOTA" | "GETQUOTAROOT" | "SETQUOTA" => "QUOTA",
             "COMPRESS" => "COMPRESS=DEFLATE",
+            "GETACL" | "SETACL" | "DELETEACL" | "LISTRIGHTS" | "MYRIGHTS" => "ACL",
+            "GETMETADATA" | "SETMETADATA" => "METADATA",
             _ => return true,
         };
         let pre = c.not_authenticated.iter().any(|v| v == verb);
@@ -905,8 +1263,12 @@ impl Session {
         } else {
             self.p.capabilities.for_state(self.tls(), !pre)
         };
+        if self.rev2 && REV2_FOLDED.contains(&need) {
+            return true;
+        }
         list.iter().any(|x| {
             x.eq_ignore_ascii_case(need)
+                || need == "METADATA" && x.eq_ignore_ascii_case("METADATA-SERVER")
                 || need == "QUOTA"
                     && x.len() > 6
                     && x.get(..6).is_some_and(|h| h.eq_ignore_ascii_case("QUOTA="))
@@ -959,6 +1321,16 @@ impl Session {
                 .send(&p.errors.syntax_error, &tag, Values::default())
                 .await;
         }
+        if !self.rev2 && self.authenticated() && self.only_rev2() {
+            self.rev2 = true;
+        }
+        // RFC 6855 §3 and RFC 9051: once UTF-8 is accepted, anything else is BAD.
+        if (self.utf8_accept || self.rev2) && std::str::from_utf8(bytes).is_err() {
+            self.anomaly(AnomalyKind::SyntaxError, "not valid UTF-8", Some(bytes));
+            return self
+                .send(&p.errors.syntax_error, &tag, Values::default())
+                .await;
+        }
         let mut parsed = None;
         for check in &p.syntax.check_order {
             match check {
@@ -976,6 +1348,8 @@ impl Session {
                     }
                 }
                 ImapCheck::Arguments => {
+                    // The FETCH side of BINARY is part of IMAP4rev2.
+                    self.limits.binary |= self.rev2;
                     parsed = Some(parser::parse_command(bytes, &self.limits));
                     if matches!(parsed, Some(Err(_))) {
                         break;
@@ -1025,6 +1399,13 @@ impl Session {
         let verb = cmd.verb.clone();
         if uid {
             self.cur.verb = format!("UID {verb}");
+        }
+        // Without SEARCHRES, `$` is not a sequence set.
+        if cmd.args.uses_saved() && !self.searchres() {
+            self.anomaly(AnomalyKind::SyntaxError, "$ without SEARCHRES", Some(bytes));
+            return self
+                .send(&p.errors.syntax_error, tag, Values::default())
+                .await;
         }
         match (verb.as_str(), cmd.args) {
             ("CAPABILITY", _) => {
@@ -1132,6 +1513,44 @@ impl Session {
                     .await
             }
             ("IDLE", _) => self.cmd_idle(tag).await,
+            ("NOTIFY", Args::Notify(set)) => self.cmd_notify(tag, set).await,
+            (
+                "GETMETADATA",
+                Args::GetMetadata {
+                    mailbox,
+                    entries,
+                    depth,
+                    max_size,
+                },
+            ) => {
+                self.cmd_getmetadata(tag, &mailbox, &entries, depth, max_size)
+                    .await
+            }
+            ("SETMETADATA", Args::SetMetadata { mailbox, changes }) => {
+                self.cmd_setmetadata(tag, &mailbox, changes).await
+            }
+            (
+                "GETACL" | "MYRIGHTS" | "LISTRIGHTS" | "SETACL" | "DELETEACL",
+                Args::Acl {
+                    mailbox,
+                    identifier,
+                    rights,
+                },
+            ) => {
+                let command = match (verb.as_str(), identifier, rights) {
+                    ("GETACL", ..) => acl::AclCommand::Get,
+                    ("MYRIGHTS", ..) => acl::AclCommand::My,
+                    ("LISTRIGHTS", Some(id), _) => acl::AclCommand::ListRights(id),
+                    ("SETACL", Some(id), Some(r)) => acl::AclCommand::Set(id, r),
+                    ("DELETEACL", Some(id), _) => acl::AclCommand::Delete(id),
+                    _ => {
+                        return self
+                            .send(&p.errors.syntax_error, tag, Values::default())
+                            .await;
+                    }
+                };
+                self.cmd_acl(tag, &mailbox, command).await
+            }
             ("GETQUOTA", Args::Quota(root)) => self.cmd_getquota(tag, &root).await,
             ("GETQUOTAROOT", Args::Quota(m)) => self.cmd_getquotaroot(tag, &m).await,
             ("SETQUOTA", Args::SetQuota { root, limits }) => {
@@ -1190,6 +1609,52 @@ impl Session {
                     unchanged_since,
                 };
                 self.cmd_store(tag, uid, &set, change).await
+            }
+            (
+                "SORT",
+                Args::Sort {
+                    criteria,
+                    charset,
+                    key,
+                    span,
+                },
+            ) => {
+                if !self.has_cap("SORT") {
+                    return self
+                        .send(&p.errors.unknown_command, tag, Values::default())
+                        .await;
+                }
+                let order = mailbox::Ordering::Sort(criteria);
+                let raw = bytes.get(span).unwrap_or(&[]).to_vec();
+                self.cmd_sort(tag, uid, order, charset, key, raw).await
+            }
+            (
+                "THREAD",
+                Args::Thread {
+                    algorithm,
+                    charset,
+                    key,
+                    span,
+                },
+            ) => {
+                let references = self.has_cap("THREAD=REFERENCES");
+                let subjects = self.has_cap("THREAD=ORDEREDSUBJECT");
+                if !references && !subjects {
+                    return self
+                        .send(&p.errors.unknown_command, tag, Values::default())
+                        .await;
+                }
+                let order = match algorithm.as_str() {
+                    "REFERENCES" if references => mailbox::Ordering::References,
+                    "ORDEREDSUBJECT" if subjects => mailbox::Ordering::OrderedSubject,
+                    _ => {
+                        return self
+                            .send(&p.errors.syntax_error, tag, Values::default())
+                            .await;
+                    }
+                };
+                let raw = bytes.get(span).unwrap_or(&[]).to_vec();
+                self.cmd_sort(tag, uid, order, charset, key, raw).await
             }
             ("COPY" | "MOVE", Args::Copy { set, mailbox }) => {
                 let is_move = verb == "MOVE";
@@ -1300,6 +1765,9 @@ impl Session {
         decision: AuthDecision,
     ) {
         self.stats.credentials = self.stats.credentials.saturating_add(1);
+        if self.stream.silent() {
+            self.unanswered();
+        }
         self.event(MailboxEventKind::Credential {
             credential,
             authzid,
@@ -1329,6 +1797,10 @@ impl Session {
         username: &str,
         mechanism: Option<&str>,
     ) -> R {
+        // Nothing is opened for a client that cannot be told.
+        if self.stream.silent() {
+            return Ok(());
+        }
         let p = Arc::clone(&self.p);
         match decision {
             AuthDecision::Accept { principal } => {
@@ -1400,11 +1872,7 @@ impl Session {
                 )
                 .await;
         }
-        let handler = Arc::clone(&self.handler);
-        let decision = handler
-            .auth_policy()
-            .check(&self.conn, SERVICE, &credential)
-            .await;
+        let decision = self.decide(&credential).await;
         self.record_credential(credential, None, decision.clone());
         self.finish_auth(tag, decision, &username, None).await
     }
@@ -1437,7 +1905,7 @@ impl Session {
                         self.anomaly(
                             AnomalyKind::MalformedSasl,
                             "initial response is not base64",
-                            None,
+                            Some(&ir),
                         );
                         return self.send(&p.auth.bad_base64, tag, mv).await;
                     }
@@ -1492,6 +1960,9 @@ impl Session {
             } => {
                 let username = credential.username.clone().unwrap_or_default();
                 self.record_credential(credential, authzid, decision.clone());
+                if let Some(r) = self.pending_end.take() {
+                    return Err(End(r));
+                }
                 self.finish_auth(tag, decision, &username, Some(&mech))
                     .await
             }
@@ -1502,19 +1973,22 @@ impl Session {
                 });
                 self.send(&p.auth.cancelled, tag, mv).await
             }
-            SaslOutcome::BadBase64 => {
-                self.anomaly(AnomalyKind::MalformedSasl, "response is not base64", None);
-                self.send(&p.auth.bad_base64, tag, mv).await
-            }
+            SaslOutcome::BadBase64 => self.send(&p.auth.bad_base64, tag, mv).await,
             SaslOutcome::Failed => {
                 self.send(&p.auth.authenticate_failed, tag, mv).await?;
                 self.auth_failed().await
             }
             SaslOutcome::Unsupported => self.send(&p.auth.unsupported, tag, mv).await,
-            SaslOutcome::Stopped => Err(End(self
-                .pending_end
-                .take()
-                .unwrap_or(EndReason::ClientClosed))),
+            SaslOutcome::Stopped { username } => {
+                self.event(MailboxEventKind::AuthAborted {
+                    mechanism: mech.clone(),
+                    username,
+                });
+                Err(End(self
+                    .pending_end
+                    .take()
+                    .unwrap_or(EndReason::ClientClosed)))
+            }
         }
     }
 
@@ -1598,6 +2072,7 @@ impl Session {
         }
         line.push_str("\r\n");
         self.queue(line.as_bytes()).await?;
+        self.announce_modseq().await?;
         self.event(MailboxEventKind::Enabled {
             requested,
             enabled: newly,
@@ -1713,7 +2188,12 @@ impl Session {
         self.continuation(text).await?;
         let start = Instant::now();
         let idle_end = start + Duration::from_secs(p.timeouts.idle_secs);
-        let poll = Duration::from_secs(p.idle.poll_secs);
+        // With NOTIFY registered, changes are looked for at least as often as it asks (§4).
+        let poll_secs = match (&self.notify, &p.notify) {
+            (Some(_), Some(n)) => p.idle.poll_secs.min(n.poll_secs),
+            _ => p.idle.poll_secs,
+        };
+        let poll = Duration::from_secs(poll_secs);
         let mut next_poll = start + poll;
         let mut next_keep = p
             .idle
@@ -1750,6 +2230,13 @@ impl Session {
                     );
                     return self.send(&p.idle.bad_done, tag, Values::default()).await;
                 }
+                Err(StreamError::Timeout) if self.stream.lost().is_some() => {
+                    self.event(MailboxEventKind::Idle {
+                        duration_ms: elapsed(start),
+                        ended_by: "closed".into(),
+                    });
+                    return Err(End(EndReason::ClientClosed));
+                }
                 Err(StreamError::Timeout) => {
                     let now = Instant::now();
                     if now >= self.deadline || now >= idle_end {
@@ -1760,6 +2247,7 @@ impl Session {
                         return Err(self.on_timeout(now >= self.deadline, "idle").await);
                     }
                     if now >= next_poll {
+                        self.notify_poll(true).await?;
                         self.resync().await?;
                         self.flush().await?;
                         next_poll = now + poll;
@@ -1813,7 +2301,7 @@ impl SaslHost for Session {
                         self.anomaly(
                             AnomalyKind::OverLongLine,
                             format!("SASL response of {} bytes", l.length),
-                            None,
+                            Some(&l.content),
                         );
                         return Step::BadBase64;
                     }
@@ -1823,14 +2311,25 @@ impl SaslHost for Session {
                     }
                     match sasl::decode_b64(c) {
                         Ok(d) => Step::Data(d),
-                        Err(()) => Step::BadBase64,
+                        Err(()) => {
+                            self.anomaly(
+                                AnomalyKind::MalformedSasl,
+                                "response is not base64",
+                                Some(c),
+                            );
+                            Step::BadBase64
+                        }
                     }
                 }
             }
         })
     }
 
-    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String) {
-        self.anomaly(kind, detail, None);
+    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>) {
+        self.anomaly(kind, detail, raw);
+    }
+
+    fn answering(&self) -> bool {
+        !self.stream.silent()
     }
 }

@@ -64,6 +64,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::objects::{Bucket, Buckets};
 use crate::backend::{BackendLimits, StoreBackend};
+use crate::modules::artifacts::model::ShareSettings;
 
 /// Largest configuration or secret file read, bytes.
 const MAX_FILE_BYTES: u64 = 1 << 20;
@@ -113,6 +114,9 @@ pub struct ApiSection {
     pub max_body_bytes: usize,
     /// Request time limit, seconds.
     pub request_timeout_secs: u64,
+    /// Days for which what a report author held last stands for a scheduled report that keeps
+    /// internals (1 to 400).
+    pub report_standing_days: u32,
     /// Log format: `json` or `text`.
     pub log_format: String,
 }
@@ -125,6 +129,7 @@ impl Default for ApiSection {
             hsts: false,
             max_body_bytes: 1024 * 1024,
             request_timeout_secs: 30,
+            report_standing_days: 30,
             log_format: "json".into(),
         }
     }
@@ -205,6 +210,19 @@ impl Default for DevSection {
 }
 
 impl DevSection {
+    /// What the server does about ports that only have an in-memory stand-in
+    /// ([`crate::inventory`]).
+    pub fn stand_ins(&self) -> crate::inventory::StandInPolicy {
+        use crate::inventory::StandInPolicy as P;
+        if self.memory_stores {
+            P::Keep
+        } else if self.development {
+            P::Development
+        } else {
+            P::Production
+        }
+    }
+
     /// Whether this is a development deployment (in-memory stores or the development flag).
     pub fn is_development(&self) -> bool {
         self.memory_stores || self.development
@@ -332,11 +350,17 @@ pub struct DeployConfig {
     /// Development switches.
     pub dev: DevSection,
     /// Established sharing partners (`[[sharing.destinations]]`; none by default).
-    pub sharing: crate::modules::artifacts::model::ShareSettings,
+    pub sharing: ShareSettings,
     /// Validity checking of captured credentials (off by default).
     pub validity: ValiditySection,
     /// The key that signs the documents nodes pull (desired state, kill switches).
     pub signing: SigningSection,
+    /// The keys that seal stored secrets.
+    pub sealing: SealingSection,
+    /// Outbound webhooks and notifications.
+    pub delivery: DeliverySection,
+    /// Detection content.
+    pub detection: DetectionSection,
     /// How honeytoken values are minted.
     pub honeytokens: HoneytokensSection,
     /// The world builder (`rsh-world`): product catalogue and the operator's policy.
@@ -347,6 +371,469 @@ pub struct DeployConfig {
     pub evidence: EvidenceSection,
     /// The TAXII 2.1 server behind the API's authentication (off without `[taxii.server]`).
     pub taxii: TaxiiSection,
+    /// Whether this server applies the retention settings to the stores.
+    pub retention: RetentionSection,
+    /// The asset inventory behind exposure correlation (absent: not configured).
+    pub inventory: InventorySection,
+    /// Where shared artifacts are sent (absent: not configured).
+    pub cti: CtiSection,
+    /// The organisation's case tool (absent: not configured).
+    pub case_tool: CaseToolSection,
+}
+
+/// `[case_tool]`: the case tool `syncCase` and the poller use (see
+/// `rsh_api::connectors::case_tool` for the template).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CaseToolSection {
+    /// The tool's base address. Absent: no case tool.
+    pub url: Option<String>,
+    /// The template (YAML).
+    pub template_file: Option<PathBuf>,
+    /// File holding the credential.
+    pub token_file: Option<PathBuf>,
+    /// Scheme written before the credential in `Authorization` (empty: the credential alone).
+    pub auth_scheme: String,
+    /// PEM file of additional trust anchors.
+    pub ca_file: Option<PathBuf>,
+    /// Seconds between polls of the linked cases (60 to 86 400; 0: only `syncCase`).
+    pub poll_secs: u64,
+}
+
+impl Default for CaseToolSection {
+    fn default() -> Self {
+        Self {
+            url: None,
+            template_file: None,
+            token_file: None,
+            auth_scheme: "Bearer".to_owned(),
+            ca_file: None,
+            poll_secs: 300,
+        }
+    }
+}
+
+impl CaseToolSection {
+    fn check(&self) -> Result<(), DeployError> {
+        let Some(url) = &self.url else {
+            return if self.template_file.is_some() || self.token_file.is_some() {
+                Err(invalid("case_tool.url", "missing"))
+            } else {
+                Ok(())
+            };
+        };
+        crate::auth::fetch::check_url(url)
+            .map_err(|_| invalid("case_tool.url", "an https URL (http to loopback only)"))?;
+        if url.contains('?') || url.contains('#') {
+            return Err(invalid("case_tool.url", "a base address, without a query"));
+        }
+        if self.template_file.is_none() {
+            return Err(invalid("case_tool.template_file", "missing"));
+        }
+        if self.token_file.is_none() {
+            return Err(invalid("case_tool.token_file", "missing"));
+        }
+        if self.poll_secs != 0 && !(60..=86_400).contains(&self.poll_secs) {
+            return Err(invalid("case_tool.poll_secs", "0, or 60 to 86400"));
+        }
+        Ok(())
+    }
+
+    /// Time between polls, or `None` when the poller is off.
+    pub fn poll(&self) -> Option<Duration> {
+        (self.url.is_some() && self.poll_secs > 0).then(|| Duration::from_secs(self.poll_secs))
+    }
+
+    /// The adapter, or `None` when no case tool is configured.
+    pub fn build(&self) -> Result<Option<crate::connectors::case_tool::HttpCaseTool>, DeployError> {
+        use crate::connectors::case_tool::{CaseTemplate, HttpCaseTool};
+        use crate::connectors::http::ConnectorHttp;
+        self.check()?;
+        let (Some(url), Some(template), Some(token)) =
+            (&self.url, &self.template_file, &self.token_file)
+        else {
+            return Ok(None);
+        };
+        let read = |name: &str, path: &Path| {
+            read_bounded(path).map_err(|m| invalid(name, format!("{}: {m}", path.display())))
+        };
+        let template = CaseTemplate::parse(&read("case_tool.template_file", template)?)
+            .map_err(|m| invalid("case_tool.template_file", m))?;
+        let token = secret_file("case_tool.token_file", token)?;
+        let authorization = match self.auth_scheme.trim() {
+            "" => token.expose().to_owned(),
+            scheme => format!("{scheme} {}", token.expose()),
+        };
+        let ca = self
+            .ca_file
+            .as_deref()
+            .map(|p| read("case_tool.ca_file", p))
+            .transpose()?;
+        let client = ConnectorHttp::new(
+            ca,
+            Some(zeroize::Zeroizing::new(authorization)),
+            Duration::from_secs(30),
+        )
+        .map_err(|m| invalid("case_tool", m))?;
+        Ok(Some(HttpCaseTool::new(url, template, client)))
+    }
+}
+
+/// `[cti]`: the partners `shareArtifact` sends to. Each `[[cti.connectors]]` names a partner
+/// of `[[sharing.destinations]]` whose kind is `taxii` or `misp`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CtiSection {
+    /// The name of this side in what is sent (partners see it). Required with connectors.
+    pub producer_name: Option<String>,
+    /// One per partner.
+    pub connectors: Vec<CtiConnector>,
+}
+
+/// One `[[cti.connectors]]` entry.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CtiConnector {
+    /// Identifier of the partner in `[[sharing.destinations]]`.
+    pub destination: String,
+    /// TAXII: the collection's `…/collections/{id}/objects/`. MISP: the instance's base.
+    pub url: String,
+    /// File holding the TAXII bearer token or the MISP API key.
+    pub token_file: Option<PathBuf>,
+    /// File holding `user:password` (TAXII only).
+    pub basic_file: Option<PathBuf>,
+    /// PEM file of additional trust anchors.
+    pub ca_file: Option<PathBuf>,
+    /// Send samples to this partner, when it accepts them. The archive carries the custody
+    /// record: who asked, the reason and the case.
+    pub send_samples: bool,
+    /// TAXII: marking definition for TLP:AMBER+STRICT (without it such shares are refused).
+    pub amber_strict_marking: Option<String>,
+    /// MISP: event distribution, 0 to 3 (default 0, the receiving organisation only).
+    pub distribution: Option<u8>,
+}
+
+impl CtiSection {
+    fn check(&self, sharing: &ShareSettings) -> Result<(), DeployError> {
+        if self.connectors.is_empty() {
+            return Ok(());
+        }
+        let named = self.producer_name.as_deref().is_some_and(|n| {
+            !n.trim().is_empty() && n.len() <= 128 && !n.chars().any(char::is_control)
+        });
+        if !named {
+            return Err(invalid("cti.producer_name", "required: partners see it"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, c) in self.connectors.iter().enumerate() {
+            let field = |f: &str| format!("cti.connectors[{i}].{f}");
+            let Some(partner) = sharing.destinations.iter().find(|d| d.id == c.destination) else {
+                return Err(invalid(
+                    &field("destination"),
+                    "not a partner of [[sharing.destinations]]",
+                ));
+            };
+            if !seen.insert(c.destination.as_str()) {
+                return Err(invalid(&field("destination"), "listed twice"));
+            }
+            let taxii = match partner.kind.as_str() {
+                "taxii" => true,
+                "misp" => false,
+                other => {
+                    return Err(invalid(
+                        &field("destination"),
+                        format!("partner kind `{other}`: expects taxii or misp"),
+                    ));
+                }
+            };
+            crate::auth::fetch::check_url(&c.url)
+                .map_err(|_| invalid(&field("url"), "an https URL (http to loopback only)"))?;
+            if taxii && !(c.url.contains("/collections/") && c.url.ends_with("/objects/")) {
+                return Err(invalid(
+                    &field("url"),
+                    "the objects endpoint of a collection: …/collections/{id}/objects/",
+                ));
+            }
+            if c.token_file.is_some() == c.basic_file.is_some() {
+                return Err(invalid(
+                    &field("token_file"),
+                    "`token_file` or `basic_file`",
+                ));
+            }
+            if !taxii && (c.basic_file.is_some() || c.amber_strict_marking.is_some()) {
+                return Err(invalid(&field("basic_file"), "TAXII only"));
+            }
+            if taxii && c.distribution.is_some() {
+                return Err(invalid(&field("distribution"), "MISP only"));
+            }
+            if c.distribution.is_some_and(|d| d > 3) {
+                return Err(invalid(&field("distribution"), "0 to 3"));
+            }
+            if c.amber_strict_marking.as_deref().is_some_and(|m| {
+                !rsh_publish::format::stix::valid_stix_id(m, Some("marking-definition"))
+            }) {
+                return Err(invalid(
+                    &field("amber_strict_marking"),
+                    "a marking-definition identifier",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The connector over these partners, or `None` when none is listed. It sends nothing
+    /// until it is given the outbound guard ([`crate::connectors::cti::CtiPush::protect`]).
+    pub fn build(
+        &self,
+        sharing: &ShareSettings,
+    ) -> Result<Option<crate::connectors::cti::CtiPush>, DeployError> {
+        use crate::connectors::cti::{CtiPush, CtiTarget, Protocol};
+        use crate::connectors::http::ConnectorHttp;
+        use base64::Engine as _;
+        self.check(sharing)?;
+        let Some(producer) = self
+            .producer_name
+            .clone()
+            .filter(|_| !self.connectors.is_empty())
+        else {
+            return Ok(None);
+        };
+        let mut targets = std::collections::BTreeMap::new();
+        for c in &self.connectors {
+            let taxii = sharing
+                .destinations
+                .iter()
+                .any(|d| d.id == c.destination && d.kind == "taxii");
+            let ca = c
+                .ca_file
+                .as_deref()
+                .map(|p| {
+                    read_bounded(p).map_err(|m| {
+                        invalid("cti.connectors.ca_file", format!("{}: {m}", p.display()))
+                    })
+                })
+                .transpose()?;
+            let authorization = match (&c.token_file, &c.basic_file) {
+                (Some(p), _) => {
+                    let token = secret_file("cti.connectors.token_file", p)?;
+                    if taxii {
+                        format!("Bearer {}", token.expose())
+                    } else {
+                        token.expose().to_owned()
+                    }
+                }
+                (None, Some(p)) => {
+                    let pair = secret_file("cti.connectors.basic_file", p)?;
+                    format!(
+                        "Basic {}",
+                        base64::engine::general_purpose::STANDARD.encode(pair.expose())
+                    )
+                }
+                (None, None) => return Err(invalid("cti.connectors.token_file", "missing")),
+            };
+            let client = ConnectorHttp::new(
+                ca,
+                Some(zeroize::Zeroizing::new(authorization)),
+                Duration::from_secs(60),
+            )
+            .map_err(|m| invalid("cti", m))?;
+            let protocol = if taxii {
+                Protocol::Taxii {
+                    objects_url: c.url.clone(),
+                    amber_strict_marking: c.amber_strict_marking.clone(),
+                }
+            } else {
+                Protocol::Misp {
+                    events_url: format!("{}/events/add", c.url.trim_end_matches('/')),
+                    distribution: c.distribution.unwrap_or(0),
+                }
+            };
+            targets.insert(
+                c.destination.clone(),
+                CtiTarget {
+                    protocol,
+                    client,
+                    send_samples: c.send_samples,
+                },
+            );
+        }
+        Ok(Some(CtiPush::new(targets, producer)))
+    }
+}
+
+/// `[inventory]`: the export of the organisation's assets exposure correlation reads (see
+/// `rsh_api::connectors::inventory` for the schema). `path` or `url`, and `mapping_file`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InventorySection {
+    /// The export file.
+    pub path: Option<PathBuf>,
+    /// The HTTPS address answering the export.
+    pub url: Option<String>,
+    /// File holding the bearer token sent to `url`.
+    pub token_file: Option<PathBuf>,
+    /// PEM file of additional trust anchors for `url`.
+    pub ca_file: Option<PathBuf>,
+    /// The product mapping (YAML). Required: no product name is guessed.
+    pub mapping_file: Option<PathBuf>,
+    /// Time between imports, seconds (60 to 86 400).
+    pub interval_secs: u64,
+    /// Days after which an export, or an asset its source last saw, no longer counts
+    /// (1 to 90).
+    pub max_age_days: u32,
+    /// Largest export read, bytes.
+    pub max_bytes: usize,
+}
+
+impl Default for InventorySection {
+    fn default() -> Self {
+        Self {
+            path: None,
+            url: None,
+            token_file: None,
+            ca_file: None,
+            mapping_file: None,
+            interval_secs: 3600,
+            max_age_days: 14,
+            max_bytes: 64 * 1024 * 1024,
+        }
+    }
+}
+
+impl InventorySection {
+    /// Whether anything is configured.
+    fn configured(&self) -> bool {
+        self.path.is_some() || self.url.is_some()
+    }
+
+    fn check(&self) -> Result<(), DeployError> {
+        if !self.configured() {
+            let stray = self.mapping_file.is_some() || self.token_file.is_some();
+            return if stray {
+                Err(invalid("inventory", "set `path` or `url`"))
+            } else {
+                Ok(())
+            };
+        }
+        if self.path.is_some() && self.url.is_some() {
+            return Err(invalid("inventory", "`path` or `url`, not both"));
+        }
+        if self.mapping_file.is_none() {
+            return Err(invalid(
+                "inventory.mapping_file",
+                "required: no product name is guessed",
+            ));
+        }
+        if self.path.is_some() && (self.token_file.is_some() || self.ca_file.is_some()) {
+            return Err(invalid(
+                "inventory",
+                "`token_file` and `ca_file` go with `url`",
+            ));
+        }
+        if let Some(url) = &self.url {
+            crate::auth::fetch::check_url(url)
+                .map_err(|_| invalid("inventory.url", "an https URL (http to loopback only)"))?;
+        }
+        if !(60..=86_400).contains(&self.interval_secs) {
+            return Err(invalid("inventory.interval_secs", "between 60 and 86400"));
+        }
+        if !(1..=90).contains(&self.max_age_days) {
+            return Err(invalid("inventory.max_age_days", "1 to 90"));
+        }
+        if !(1024..=256 * 1024 * 1024).contains(&self.max_bytes) {
+            return Err(invalid("inventory.max_bytes", "1 KiB to 256 MiB"));
+        }
+        Ok(())
+    }
+
+    /// Time between imports.
+    pub fn interval(&self) -> Duration {
+        Duration::from_secs(self.interval_secs.clamp(60, 86_400))
+    }
+
+    /// The inventory this section describes, or `None` when it configures nothing.
+    pub fn build(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::connectors::inventory::AssetInventory>, DeployError> {
+        use crate::connectors::http::ConnectorHttp;
+        use crate::connectors::inventory::{AssetInventory, InventorySource, ProductMapping};
+        self.check()?;
+        let Some(mapping_file) = self.mapping_file.as_ref().filter(|_| self.configured()) else {
+            return Ok(None);
+        };
+        let read = |name: &str, path: &Path| {
+            read_bounded(path).map_err(|m| invalid(name, format!("{}: {m}", path.display())))
+        };
+        let mapping = ProductMapping::parse(&read("inventory.mapping_file", mapping_file)?)
+            .map_err(|m| invalid("inventory.mapping_file", m))?;
+        let source = match (&self.path, &self.url) {
+            (Some(path), _) => InventorySource::File(path.clone()),
+            (None, Some(url)) => {
+                let ca = self
+                    .ca_file
+                    .as_deref()
+                    .map(|p| read("inventory.ca_file", p))
+                    .transpose()?;
+                let authorization = self
+                    .token_file
+                    .as_deref()
+                    .map(|p| secret_file("inventory.token_file", p))
+                    .transpose()?
+                    .map(|t| zeroize::Zeroizing::new(format!("Bearer {}", t.expose())));
+                InventorySource::Https {
+                    url: url.clone(),
+                    client: ConnectorHttp::new(ca, authorization, Duration::from_secs(60))
+                        .map_err(|m| invalid("inventory", m))?,
+                }
+            }
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(AssetInventory::new(
+            source,
+            mapping,
+            Duration::from_secs(u64::from(self.max_age_days).saturating_mul(86_400)),
+            self.max_bytes,
+            env,
+        )))
+    }
+}
+
+/// `[retention]`: this server puts the retention settings on the stores (ClickHouse TTL, S3
+/// lifecycle) and runs the expiry jobs. Off by default: it deletes data, so the operator says
+/// so, and only one deployment should run it over the stores. The periods in force until they
+/// are changed in the console are those of `[stores.retention]`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RetentionSection {
+    /// Apply and enforce retention.
+    pub apply: bool,
+    /// Time between expiry passes, seconds (60 to 86 400).
+    pub interval_secs: u64,
+    /// Settled days whose roll-ups each pass rebuilds before deleting (0 to 31).
+    pub rebuild_days: u32,
+}
+
+impl Default for RetentionSection {
+    fn default() -> Self {
+        Self {
+            apply: false,
+            interval_secs: 3600,
+            rebuild_days: 1,
+        }
+    }
+}
+
+impl RetentionSection {
+    fn check(&self) -> Result<(), DeployError> {
+        if !(60..=86_400).contains(&self.interval_secs) {
+            return Err(invalid("retention.interval_secs", "between 60 and 86400"));
+        }
+        if self.rebuild_days > 31 {
+            return Err(invalid("retention.rebuild_days", "at most 31"));
+        }
+        Ok(())
+    }
 }
 
 /// `[taxii]`: `[taxii.server]` is `rsh-publish`'s TAXII configuration (`title`, `api_roots`
@@ -383,7 +870,7 @@ impl Default for TaxiiSection {
 }
 
 impl TaxiiSection {
-    /// The mounted server over an in-memory store (`None` without `[taxii.server]`).
+    /// The mounted server (`None` without `[taxii.server]`).
     pub fn mount(
         &self,
         max_body_bytes: usize,
@@ -395,7 +882,6 @@ impl TaxiiSection {
             server.clone(),
             self.write.clone(),
             self.collections.clone(),
-            Box::new(rsh_publish::taxii::MemoryStore::new()),
             max_body_bytes,
         )
         .map(Some)
@@ -537,6 +1023,227 @@ impl SigningSection {
     }
 }
 
+/// `[sealing]`: the keys that seal what the API stores and must read back (honeytoken values,
+/// webhook and integration secrets). Required outside development; without it, a development
+/// server draws a key at start-up and what it sealed cannot be read after a restart.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SealingSection {
+    /// The key file (`RSH_API_SEALING_KEY_FILE`); see [`crate::secrets`] for its format. Read
+    /// at start; never printed.
+    pub key_file: Option<PathBuf>,
+}
+
+impl SealingSection {
+    /// The secret box of `key_file`, or `None` without one.
+    pub fn secret_box(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::secrets::KeyFileSecretBox>, DeployError> {
+        let Some(path) = &self.key_file else {
+            return Ok(None);
+        };
+        crate::secrets::KeyFileSecretBox::load(path, env)
+            .map(Some)
+            .map_err(|e| invalid("sealing.key_file", e.to_string()))
+    }
+}
+
+/// `[detection]`: where exported rules go.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DetectionSection {
+    /// An existing, writable directory that exported rules are written to
+    /// (`RSH_API_RULE_EXPORT_DIR`). Without one, exporting a rule answers `not_configured`.
+    pub rule_export_dir: Option<PathBuf>,
+}
+
+impl DetectionSection {
+    /// The rule repository in `rule_export_dir`, or `None` without one.
+    pub fn repository(
+        &self,
+    ) -> Result<Option<crate::modules::detection::export::DirectoryRuleRepository>, DeployError>
+    {
+        let Some(path) = &self.rule_export_dir else {
+            return Ok(None);
+        };
+        crate::modules::detection::export::DirectoryRuleRepository::open(path)
+            .map(Some)
+            .map_err(|e| invalid("detection.rule_export_dir", e))
+    }
+}
+
+/// `[delivery]`: webhooks and notifications ([`crate::outbound`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeliverySection {
+    /// Send webhooks (on by default). Off, subscriptions answer `not_configured`.
+    pub enabled: bool,
+    /// Internal networks receivers may be in. Every private, loopback, link-local and other
+    /// special-purpose address is refused unless listed here.
+    pub allow_networks: Vec<String>,
+    /// Networks refused as well (the organisation's own, decoy addresses), also inside
+    /// `allow_networks`.
+    pub deny_networks: Vec<String>,
+    /// `User-Agent` of deliveries. Receivers may belong to others: it does not name the
+    /// platform unless told to.
+    pub user_agent: String,
+    /// Certificate authorities trusted besides the public ones (PEM), for internal receivers.
+    pub ca_file: Option<PathBuf>,
+    /// How often the queue and the stores are looked at, seconds.
+    pub poll_seconds: u64,
+    /// New unanswered request shapes within an hour that make a `miss_surge` event.
+    pub miss_surge: u64,
+    /// HTTPS receiver of live-pin and kill-switch notifications; without it they notify
+    /// nobody, and pins that ask to notify are refused.
+    pub notification_url: Option<String>,
+    /// File holding the secret notifications are signed with (at least 16 bytes).
+    pub notification_secret_file: Option<PathBuf>,
+}
+
+impl Default for DeliverySection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            allow_networks: Vec::new(),
+            deny_networks: Vec::new(),
+            user_agent: "webhook-delivery".to_owned(),
+            ca_file: None,
+            poll_seconds: 2,
+            miss_surge: 20,
+            notification_url: None,
+            notification_secret_file: None,
+        }
+    }
+}
+
+impl DeliverySection {
+    /// How often to look.
+    pub fn poll(&self) -> Duration {
+        Duration::from_secs(self.poll_seconds.clamp(1, 3600))
+    }
+
+    /// The addresses outbound requests may reach and the client settings (`ca_file`), from
+    /// this section.
+    fn reach(
+        &self,
+    ) -> Result<
+        (
+            rsh_publish::egress::EgressPolicy,
+            rsh_publish::sink::http::HttpConfig,
+        ),
+        DeployError,
+    > {
+        use rsh_publish::egress::EgressPolicy;
+        use rsh_publish::net::Cidr;
+        use rsh_publish::sink::http::HttpConfig;
+        let network =
+            |name: &str, s: &str| Cidr::parse(s).map_err(|e| invalid(name, format!("`{s}`: {e}")));
+        let mut policy = EgressPolicy::default();
+        for n in &self.allow_networks {
+            let net = network("delivery.allow_networks", n)?;
+            // Wider than any internal network: it would open loopback and link-local too.
+            let shortest = if net.net().addr().is_ipv4() { 8 } else { 7 };
+            if net.net().prefix_len() < shortest {
+                return Err(invalid(
+                    "delivery.allow_networks",
+                    format!("`{n}` is too wide: list the receivers' networks"),
+                ));
+            }
+            policy = policy.allow(net);
+        }
+        for n in &self.deny_networks {
+            policy = policy.deny(network("delivery.deny_networks", n)?);
+        }
+        let mut http = HttpConfig {
+            user_agent: self.user_agent.clone(),
+            ..HttpConfig::default()
+        };
+        if let Some(path) = &self.ca_file {
+            let pem = read_bounded(path)
+                .map_err(|m| invalid("delivery.ca_file", format!("{}: {m}", path.display())))?;
+            http.tls.extra_root_pems.push(pem);
+        }
+        Ok((policy, http))
+    }
+
+    /// Where the audit log may be forwarded to, under this section's rules, or `None` when
+    /// outbound delivery is switched off.
+    pub fn audit_destinations(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::backend::audit_forward::AuditDestinations>, DeployError> {
+        use rsh_publish::egress::{GuardedHttps, SystemResolver};
+        if !self.enabled {
+            return Ok(None);
+        }
+        let (policy, mut http) = self.reach()?;
+        // An audit batch is at most 1 MiB; the receiver may take a while to index it.
+        http.request_timeout_ms = 30_000;
+        let trust = http.tls.clone();
+        let https = GuardedHttps::new(policy.clone(), Arc::new(SystemResolver), http, env)
+            .map_err(|e| invalid("delivery", e.to_string()))?;
+        Ok(Some(crate::backend::audit_forward::AuditDestinations {
+            https: Arc::new(https),
+            policy,
+            trust,
+        }))
+    }
+
+    /// The delivery wiring, or `None` when switched off. Fails on a network, file or URL
+    /// that cannot be used.
+    pub fn delivery(
+        &self,
+        env: Arc<dyn Env>,
+    ) -> Result<Option<crate::outbound::DeliveryConfig>, DeployError> {
+        use rsh_publish::destination::{DestinationUrl, UrlPolicy};
+        use rsh_publish::egress::{GuardedHttps, SystemResolver};
+        if !self.enabled {
+            return Ok(None);
+        }
+        let (policy, http) = self.reach()?;
+        let client = GuardedHttps::new(policy, Arc::new(SystemResolver), http, env)
+            .map_err(|e| invalid("delivery", e.to_string()))?;
+        let notifications = match (&self.notification_url, &self.notification_secret_file) {
+            (None, None) => None,
+            (Some(url), Some(path)) => {
+                let parsed = DestinationUrl::parse(url, &UrlPolicy::default())
+                    .map_err(|e| invalid("delivery.notification_url", e.to_string()))?;
+                if client.refuses_literal(parsed.as_url()) {
+                    return Err(invalid(
+                        "delivery.notification_url",
+                        "nothing is sent to that address unless delivery.allow_networks opens it",
+                    ));
+                }
+                let secret = secret_file("delivery.notification_secret_file", path)?;
+                let bytes = secret.expose().as_bytes().to_vec();
+                if bytes.len() < 16 {
+                    return Err(invalid(
+                        "delivery.notification_secret_file",
+                        "the secret is shorter than 16 bytes",
+                    ));
+                }
+                Some(crate::outbound::NotificationTarget {
+                    url: url.clone(),
+                    secret: zeroize::Zeroizing::new(bytes),
+                })
+            }
+            _ => {
+                return Err(invalid(
+                    "delivery.notification_url",
+                    "notification_url and notification_secret_file go together",
+                ));
+            }
+        };
+        Ok(Some(crate::outbound::DeliveryConfig {
+            client: Arc::new(client),
+            notifications,
+            policy: rsh_publish::delivery::outbox::OutboxPolicy::default(),
+            miss_surge: self.miss_surge,
+        }))
+    }
+}
+
 /// Environment variables read (besides `RSH_*_FILE` for the three secrets).
 pub const ENV_VARS: &[&str] = &[
     "RSH_API_LISTEN",
@@ -553,6 +1260,8 @@ pub const ENV_VARS: &[&str] = &[
     "RSH_API_DEV",
     "RSH_API_DEV_API_KEY_FILE",
     "RSH_API_SIGNING_KEY_FILE",
+    "RSH_API_SEALING_KEY_FILE",
+    "RSH_API_RULE_EXPORT_DIR",
     "RSH_API_HONEYTOKEN_KEYRING_FILE",
     "RSH_API_HONEYTOKEN_KINDS_FILE",
     "RSH_API_CREDENTIAL_KEYS_FILE",
@@ -680,6 +1389,14 @@ impl DeployConfig {
             let v = v.trim();
             self.signing.key_file = (!v.is_empty()).then(|| PathBuf::from(v));
         }
+        if let Some(v) = get("RSH_API_SEALING_KEY_FILE") {
+            let v = v.trim();
+            self.sealing.key_file = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
+        if let Some(v) = get("RSH_API_RULE_EXPORT_DIR") {
+            let v = v.trim();
+            self.detection.rule_export_dir = (!v.is_empty()).then(|| PathBuf::from(v));
+        }
         if let Some(v) = get("RSH_API_HONEYTOKEN_KEYRING_FILE") {
             let v = v.trim();
             self.honeytokens.keyring_file = (!v.is_empty()).then(|| PathBuf::from(v));
@@ -792,6 +1509,13 @@ impl DeployConfig {
         if self.api.max_body_bytes == 0 {
             return Err(invalid("api.max_body_bytes", "must be positive"));
         }
+        if !(1..=400).contains(&self.api.report_standing_days) {
+            return Err(invalid("api.report_standing_days", "1 to 400"));
+        }
+        self.retention.check()?;
+        self.inventory.check()?;
+        self.cti.check(&self.sharing)?;
+        self.case_tool.check()?;
         if let Some(o) = &self.oidc {
             if o.issuer.trim().is_empty() {
                 return Err(invalid("oidc.issuer", "missing"));
@@ -897,6 +1621,9 @@ impl DeployConfig {
             hsts: self.api.hsts,
             max_body_bytes: self.api.max_body_bytes,
             request_timeout: Duration::from_secs(self.api.request_timeout_secs.max(1)),
+            report_standing_max_age: Duration::from_secs(
+                u64::from(self.api.report_standing_days) * 86_400,
+            ),
             ..crate::ApiConfig::default()
         }
     }
@@ -1001,6 +1728,12 @@ impl OpenStores {
                 "s3:{kind}: {}",
                 if created { "created" } else { "present" }
             ));
+            // The rule an older version set to expire captures goes: the passes do that.
+            if *kind == ObjectKind::Capture {
+                b.remove_delete_rules(&self.config.retention)
+                    .await
+                    .map_err(store)?;
+            }
         }
         Ok(done)
     }
@@ -1044,6 +1777,38 @@ mod tests {
             .iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
+    }
+
+    /// An opened network wide enough to hold loopback and link-local is a mistake, not a list
+    /// of receivers; and deliveries do not say what sends them.
+    #[test]
+    fn delivery_opens_only_networks_of_receivers_and_stays_unnamed() {
+        let env: Arc<dyn Env> = Arc::new(rsh_base::TestEnv::new(0, 1));
+        let opening = |net: &str| DeliverySection {
+            allow_networks: vec![net.to_owned()],
+            ..DeliverySection::default()
+        };
+        for wide in ["0.0.0.0/0", "0.0.0.0/7", "::/0", "fc00::/6"] {
+            let e = opening(wide)
+                .delivery(env.clone())
+                .err()
+                .map(|e| e.to_string());
+            assert!(
+                e.as_ref().is_some_and(|e| e.contains("too wide")),
+                "{wide}: {e:?}"
+            );
+        }
+        for internal in ["10.0.0.0/8", "fc00::/7"] {
+            assert!(
+                opening(internal).delivery(env.clone()).is_ok(),
+                "{internal}"
+            );
+        }
+        let sent_as = DeliverySection::default().user_agent.to_ascii_lowercase();
+        assert!(
+            !sent_as.contains("rsh") && !sent_as.contains("honey"),
+            "{sent_as}"
+        );
     }
 
     #[test]
@@ -1184,6 +1949,23 @@ mod tests {
         assert!(m.validate().is_err());
         // Nothing asked, nothing minted.
         assert!(DeployConfig::default().dev.dev_key().is_none());
+    }
+
+    #[test]
+    fn retention_is_applied_only_when_asked_and_within_bounds() {
+        assert!(!DeployConfig::default().retention.apply);
+        let c: DeployConfig = toml::from_str("[retention]\napply = true\n").unwrap();
+        assert!(c.retention.apply);
+        assert_eq!(c.retention.interval_secs, 3600);
+        assert!(c.retention.check().is_ok());
+        for bad in [
+            "interval_secs = 59",
+            "interval_secs = 86401",
+            "rebuild_days = 32",
+        ] {
+            let c: DeployConfig = toml::from_str(&format!("[retention]\n{bad}\n")).unwrap();
+            assert!(c.retention.check().is_err(), "{bad}");
+        }
     }
 
     #[test]

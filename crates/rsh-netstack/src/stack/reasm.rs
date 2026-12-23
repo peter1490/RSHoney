@@ -92,6 +92,8 @@ impl Reassembler {
         };
         if self.policy.origin_free() {
             self.insert_merged(off, end, data, max_pieces, headroom, &mut o);
+        } else if self.policy == OverlapPolicy::DiscardPartial {
+            self.insert_runs(off, end, data, max_pieces, headroom, &mut o);
         } else {
             self.insert_split(off, end, data, max_pieces, headroom, &mut o);
         }
@@ -185,6 +187,58 @@ impl Reassembler {
                 data: merged,
             },
         );
+        o.stored = true;
+    }
+
+    /// `discard_partial`: each piece held is a run.
+    fn insert_runs(
+        &mut self,
+        off: u64,
+        end: u64,
+        data: &[u8],
+        max_pieces: usize,
+        headroom: usize,
+        o: &mut InsertOutcome,
+    ) {
+        let keys = self.affected(off, end, false);
+        for k in &keys {
+            if let Some(p) = self.pieces.get(k) {
+                Self::compare(*k, p, off, end, data, o);
+            }
+        }
+        if o.overlapped {
+            let contained = keys.len() == 1
+                && keys
+                    .first()
+                    .is_some_and(|k| *k <= off && self.pieces.get(k).is_some_and(|p| end <= p.end));
+            o.stored = contained;
+            o.discarded = !contained;
+            return;
+        }
+        if data.len() > headroom {
+            return;
+        }
+        let count = self.pieces.len();
+        match self.pieces.iter_mut().next_back() {
+            Some((_, tail)) if tail.end == off => {
+                tail.data.extend_from_slice(data);
+                tail.end = end;
+            }
+            _ => {
+                if count >= max_pieces {
+                    return;
+                }
+                self.pieces.insert(
+                    off,
+                    Piece {
+                        end,
+                        origin: (off, end),
+                        data: data.to_vec(),
+                    },
+                );
+            }
+        }
+        self.bytes = self.bytes.saturating_add(data.len());
         o.stored = true;
     }
 

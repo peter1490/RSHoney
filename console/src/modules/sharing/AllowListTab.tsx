@@ -1,5 +1,6 @@
 import { Plus } from 'lucide-react';
 import { useMemo, useState } from 'react';
+import type { AllowView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import { Button } from '@/components';
 import { ListView, type SortState, useTableUrlState } from '@/investigation';
@@ -7,8 +8,9 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { useSearchParamState } from '@/lib/hooks/useSearchParamState';
 import { AllowEntryDialog } from './AllowEntryDialog';
 import { ALLOW_COLUMNS } from './columns';
-import { useAllowEntries, useSharingFields } from './data';
+import { useAllowEntries, useListsRefusal, useSharingFields } from './data';
 import styles from './sharing.module.css';
+import { ListsRefusedBanner } from './ui';
 
 const DEFAULT_SORT: SortState = { id: 'created_at', desc: true };
 
@@ -25,12 +27,15 @@ export function AllowListTab() {
     [query, sort],
   );
   const result = useAllowEntries(search);
+  const held = useListsRefusal();
   const fields = useSharingFields('listAllowEntries');
   const canCreate = useOperationAccess('createAllowEntry');
   const [adding, setAdding] = useState(false);
+  const [open, setOpen] = useState<AllowView | null>(null);
 
   return (
     <>
+      <ListsRefusedBanner refused={result.rows.find((r) => r.refused)?.refused ?? held} />
       <div className={styles.toolbar}>
         <span className={styles.muted}>
           Values on this list are never published: the API refuses them in every feed.
@@ -58,10 +63,12 @@ export function AllowListTab() {
         columns={ALLOW_COLUMNS}
         defaultSort={DEFAULT_SORT}
         rowKey={(a) => a.id}
+        onRowActivate={setOpen}
         emptyTitle="No allow-list entry matches"
         emptyDescription={query ? 'Change the query.' : 'The allow-list is empty.'}
       />
       {adding && <AllowEntryDialog onClose={() => setAdding(false)} />}
+      {open && <AllowEntryDialog key={open.id} current={open} onClose={() => setOpen(null)} />}
     </>
   );
 }

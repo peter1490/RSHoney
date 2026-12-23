@@ -8,10 +8,10 @@ use rsh_core::{SessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub use crate::modules::artifacts::model::Tlp;
 use crate::ids::{AllowEntryId, DisclosureId, FeedId, NoveltyCandidateId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
+pub use crate::modules::artifacts::model::Tlp;
 
 api_enum! {
     /// What a feed is for.
@@ -229,6 +229,64 @@ pub struct NewFeed {
     /// TLP 2.0 marking of what the feed carries (optional; shown on the feed and its entries).
     #[serde(default)]
     pub tlp: Option<Tlp>,
+}
+
+/// Changes to a feed; absent members are kept. Purpose, audience and recipient do not change:
+/// that takes a new feed (and, for an external one, a second person). On an external feed only
+/// the name and the description change, so that nothing more leaves than was approved.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FeedPatch {
+    /// Name (1–200 characters).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Description (at most 2000 characters; empty removes it).
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Indicator kinds the feed carries (at least one). Entries of a removed kind stay stored
+    /// and are no longer served.
+    #[serde(default)]
+    pub kinds: Option<BTreeSet<IndicatorKind>>,
+    /// Output format.
+    #[serde(default)]
+    pub format: Option<FeedFormat>,
+    /// Lowest confidence published and served (0–100).
+    #[serde(default)]
+    pub min_confidence: Option<u8>,
+    /// Longest lifetime of entries published from now on, seconds (1 hour to 90 days).
+    #[serde(default)]
+    pub max_ttl_secs: Option<u64>,
+    /// Most entries (1–1 000 000). Entries already held stay.
+    #[serde(default)]
+    pub max_entries: Option<u32>,
+    /// TLP 2.0 marking.
+    #[serde(default)]
+    pub tlp: Option<Tlp>,
+}
+
+/// Changes to one published entry; absent members are kept.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EntryPatch {
+    /// New expiry: in the future, and within the feed's maximum lifetime.
+    #[serde(default)]
+    pub expires: Option<Timestamp>,
+    /// Confidence, 0–100.
+    #[serde(default)]
+    pub confidence: Option<u8>,
+    /// Context tags (replaces them).
+    #[serde(default)]
+    pub tags: Option<BTreeSet<String>>,
+}
+
+/// Entries to take out of a feed.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct WithdrawEntries {
+    /// Canonical keys (`address:203.0.113.7`), 1–1000.
+    pub keys: Vec<String>,
+    /// Why they are withdrawn (1–1000 characters).
+    pub reason: String,
 }
 
 fn internal() -> Audience {
@@ -560,6 +618,31 @@ pub struct AllowEntry {
     pub created_by: String,
     /// Creation time.
     pub created_at: Timestamp,
+    /// Last change, when the entry was changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<Timestamp>,
+}
+
+/// Changes to an allow-list entry; absent members are kept. The matcher kind of an entry does
+/// not change.
+#[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AllowPatch {
+    /// Why it is allowed.
+    #[serde(default)]
+    pub category: Option<AllowCategory>,
+    /// What it matches.
+    #[serde(default)]
+    pub value: Option<String>,
+    /// Digest algorithm (hashes only).
+    #[serde(default)]
+    pub algorithm: Option<HashAlgorithm>,
+    /// Fingerprint method (fingerprints only).
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Note (at most 1000 characters).
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 api_enum! {

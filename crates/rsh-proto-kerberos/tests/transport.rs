@@ -176,15 +176,29 @@ async fn stream_close_after_reply() {
 
 #[tokio::test]
 async fn kpasswd_is_recorded_and_refused() {
-    let d = Decoy::new(persona_a());
+    // This directory has the password-change principal.
+    let d = Decoy::over(
+        store_of(&directory_descriptor()),
+        persona_a(),
+        Arc::new(TestPolicy::default()),
+        1,
+    );
     let (mut c, task) = spawn(&d, true);
-    // A framed request with an AP-REQ carrying a TGT issued by this decoy.
-    let tgt = honey_tgt(&d, &[18]).await;
+    // A framed request with an AP-REQ carrying a password-change ticket issued by this
+    // decoy, got from the authentication service as clients do (RFC 3244 §2).
+    let key = user_key(Etype::Aes256Sha1, HONEY_PW, &salt_of(HONEY_USER));
+    let mut req = Req::as_req(HONEY_USER, &[18], d.now());
+    req.sname = Some(name(2, &["kadmin", "changepw"]));
+    req.padata.push(enc_ts(&key, d.now(), d.env.as_ref()));
+    let rep = d.udp(&req.encode()).await.unwrap_or_default();
+    let rep = parse(&rep).rep();
+    let part = decrypt_part(&rep, &key, 3).unwrap_or_else(|| panic!("enc-part"));
+    let changepw = Creds::from_rep(&rep, &part);
     let ap = rsh_proto_kerberos::msg::ApReq {
         pvno: 5,
         msg_type: 14,
         ap_options: rsh_proto_kerberos::msg::KerberosFlags::from_u32(0),
-        ticket: tgt.ticket.clone(),
+        ticket: changepw.ticket.clone(),
         authenticator: rsh_proto_kerberos::msg::EncryptedData {
             etype: 18,
             kvno: None,

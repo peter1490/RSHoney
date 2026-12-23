@@ -230,10 +230,7 @@ fn change(t: &Trend) -> String {
 }
 
 fn trend_table(caption: &str, key: &str, rows: &[TrendRow]) -> Table {
-    let mut t = Table::new(
-        caption,
-        &[key, "This period", "Previous period", "Change"],
-    );
+    let mut t = Table::new(caption, &[key, "This period", "Previous period", "Change"]);
     for r in rows {
         t.row(vec![
             r.key.clone(),
@@ -256,7 +253,13 @@ fn date_range(set: &FieldSet, field: &str, from: Timestamp, to: Timestamp) -> Op
     Some(Filter::And(vec![t(Cmp::Ge, from), t(Cmp::Lt, to)]))
 }
 
-fn query(set: &'static FieldSet, limit: usize, date: &str, p: ReportPeriod, sort: &str) -> ListQuery {
+fn query(
+    set: &'static FieldSet,
+    limit: usize,
+    date: &str,
+    p: ReportPeriod,
+    sort: &str,
+) -> ListQuery {
     let mut q = ListQuery::all(set, limit);
     q.filter = date_range(set, date, p.from, p.to);
     if let Ok(s) = SortSpec::parse(sort, set) {
@@ -297,7 +300,17 @@ pub async fn gather(
         ReportKind::Vulnerability => {
             vulnerability(ctx, period, subject.unwrap_or(""), &mut secs, &mut out).await
         }
-        ReportKind::Actor => actor(ctx, period, subject.unwrap_or(""), internals, &mut secs, &mut out).await,
+        ReportKind::Actor => {
+            actor(
+                ctx,
+                period,
+                subject.unwrap_or(""),
+                internals,
+                &mut secs,
+                &mut out,
+            )
+            .await
+        }
     }
     for s in &mut secs {
         if s.facts.is_empty() && s.tables.is_empty() && s.notes.is_empty() {
@@ -331,7 +344,9 @@ async fn overview_of(ctx: &Ctx, period: ReportPeriod, out: &mut ReportContent) -
 }
 
 fn down(s: &mut ReportSection, what: &str) {
-    s.note(&format!("The {what} did not answer; this section is incomplete."));
+    s.note(&format!(
+        "The {what} did not answer; this section is incomplete."
+    ));
 }
 
 fn get(secs: &mut [ReportSection], i: usize) -> Option<&mut ReportSection> {
@@ -346,7 +361,10 @@ async fn digest(
     out: &mut ReportContent,
 ) {
     let ov = overview_of(ctx, period, out).await;
-    let failed = |name: &str| ov.as_ref().is_none_or(|o| o.unavailable.iter().any(|u| u == name));
+    let failed = |name: &str| {
+        ov.as_ref()
+            .is_none_or(|o| o.unavailable.iter().any(|u| u == name))
+    };
     if let Some(s) = get(secs, 0) {
         match &ov {
             Some(o) if !failed("signals") => alerts_section(s, o),
@@ -400,8 +418,16 @@ async fn digest(
 }
 
 fn alerts_section(s: &mut ReportSection, o: &Overview) {
-    let cur: u64 = o.alerts.iter().map(|r| r.trend.current).fold(0, u64::saturating_add);
-    let prev: u64 = o.alerts.iter().map(|r| r.trend.previous).fold(0, u64::saturating_add);
+    let cur: u64 = o
+        .alerts
+        .iter()
+        .map(|r| r.trend.current)
+        .fold(0, u64::saturating_add);
+    let prev: u64 = o
+        .alerts
+        .iter()
+        .map(|r| r.trend.previous)
+        .fold(0, u64::saturating_add);
     s.fact("Alerts raised", cur);
     s.fact("Alerts raised, previous period", prev);
     if !o.alerts.is_empty() {
@@ -441,7 +467,12 @@ fn exploited(s: &mut ReportSection, o: &Overview, exploits_down: bool) {
     }
 }
 
-async fn new_actors(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out: &mut ReportContent) {
+async fn new_actors(
+    ctx: &Ctx,
+    period: ReportPeriod,
+    s: &mut ReportSection,
+    out: &mut ReportContent,
+) {
     let Ok(port) = ctx.port::<dyn ClusterPort>() else {
         out.unavailable("actors");
         down(s, "clustering engine");
@@ -455,7 +486,14 @@ async fn new_actors(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out:
             }
             let mut t = Table::new(
                 "Actors first seen in the period",
-                &["Actor", "Name", "First seen", "Sessions", "Sources", "Vulnerabilities"],
+                &[
+                    "Actor",
+                    "Name",
+                    "First seen",
+                    "Sessions",
+                    "Sources",
+                    "Vulnerabilities",
+                ],
             );
             for a in page.items {
                 t.row(vec![
@@ -484,7 +522,15 @@ async fn new_actors(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out:
             }
             let mut t = Table::new(
                 "Campaigns started in the period",
-                &["Campaign", "Start", "Ongoing", "Actors", "Sources", "Vulnerabilities", "Products"],
+                &[
+                    "Campaign",
+                    "Start",
+                    "Ongoing",
+                    "Actors",
+                    "Sources",
+                    "Vulnerabilities",
+                    "Products",
+                ],
             );
             for c in page.items {
                 t.row(vec![
@@ -526,7 +572,15 @@ async fn trips(
         down(s, "trip store");
         return;
     };
-    let mut cols = vec!["When", "Token", "Kind", "Observed on", "Method", "Source", "Session"];
+    let mut cols = vec![
+        "When",
+        "Token",
+        "Kind",
+        "Observed on",
+        "Method",
+        "Source",
+        "Session",
+    ];
     if internals {
         cols.push("Observed system");
     }
@@ -547,7 +601,9 @@ async fn trips(
         t.row(row);
     }
     if let Some(n) = page.total {
-        t.omitted = t.omitted.max(n.saturating_sub(u64::try_from(t.rows.len()).unwrap_or(0)));
+        t.omitted = t
+            .omitted
+            .max(n.saturating_sub(u64::try_from(t.rows.len()).unwrap_or(0)));
     }
     if !t.rows.is_empty() {
         s.table(t);
@@ -555,7 +611,12 @@ async fn trips(
 }
 
 /// Feeds with the entries first seen in the period and the live entries.
-async fn published(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out: &mut ReportContent) {
+async fn published(
+    ctx: &Ctx,
+    period: ReportPeriod,
+    s: &mut ReportSection,
+    out: &mut ReportContent,
+) {
     let mut feeds: Vec<Feed> = match ctx.port::<dyn Repository<Feed>>() {
         Ok(repo) => match repo.scan(MAX_FEEDS).await {
             Ok(rows) => rows.into_iter().map(|(_, v)| v.value).collect(),
@@ -581,7 +642,14 @@ async fn published(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out: 
     let q = query(entry_fields(), 1, "first_seen", period, "-first_seen");
     let mut t = Table::new(
         "Feeds",
-        &["Feed", "Origin", "Purpose", "Audience", "First seen in the period", "Live entries"],
+        &[
+            "Feed",
+            "Origin",
+            "Purpose",
+            "Audience",
+            "First seen in the period",
+            "Live entries",
+        ],
     );
     let (mut new_total, mut live_total) = (0u64, 0u64);
     for f in feeds {
@@ -592,7 +660,8 @@ async fn published(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out: 
                     _ => None,
                 }
             }
-            (FeedOrigin::Api, _, Some(e)) => match (e.entries(f.id, &q).await, e.count(f.id).await) {
+            (FeedOrigin::Api, _, Some(e)) => match (e.entries(f.id, &q).await, e.count(f.id).await)
+            {
                 (Ok(page), Ok(n)) => Some((page.total, n)),
                 _ => None,
             },
@@ -603,7 +672,9 @@ async fn published(ctx: &Ctx, period: ReportPeriod, s: &mut ReportSection, out: 
                 new_total = new_total.saturating_add(fresh.unwrap_or(0));
                 live_total = live_total.saturating_add(live);
                 (
-                    fresh.map(|n| n.to_string()).unwrap_or_else(|| "?".to_owned()),
+                    fresh
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "?".to_owned()),
                     live.to_string(),
                 )
             }
@@ -635,7 +706,10 @@ async fn management(
     out: &mut ReportContent,
 ) {
     let ov = overview_of(ctx, period, out).await;
-    let failed = |name: &str| ov.as_ref().is_none_or(|o| o.unavailable.iter().any(|u| u == name));
+    let failed = |name: &str| {
+        ov.as_ref()
+            .is_none_or(|o| o.unavailable.iter().any(|u| u == name))
+    };
     if let Some(s) = get(secs, 0) {
         match &ov {
             Some(o) => {
@@ -657,7 +731,11 @@ async fn management(
                     ("Sessions by product", "Product", &o.by_product),
                     ("Sessions by vulnerability", "Vulnerability", &o.by_exploit),
                     ("Sessions by severity", "Severity", &o.by_severity),
-                    ("Sessions by source class", "Source class", &o.by_source_class),
+                    (
+                        "Sessions by source class",
+                        "Source class",
+                        &o.by_source_class,
+                    ),
                 ] {
                     if !rows.is_empty() {
                         s.table(trend_table(caption, key, rows));
@@ -682,7 +760,13 @@ async fn management(
             Some(o) if !failed("exposure") => {
                 let mut t = Table::new(
                     "Exploited vulnerabilities matching our assets",
-                    &["Vulnerability", "Sessions", "Our assets", "Scanner confirmed", "Internet facing"],
+                    &[
+                        "Vulnerability",
+                        "Sessions",
+                        "Our assets",
+                        "Scanner confirmed",
+                        "Internet facing",
+                    ],
                 );
                 for e in &o.exposure {
                     t.row(vec![
@@ -714,7 +798,10 @@ async fn management(
                 s.fact("Down", o.decoys.down);
                 s.fact("Burned", o.decoys.burned);
                 s.fact("Fidelity", label(&o.fidelity.level));
-                s.fact("Profiles below the fidelity gate", o.fidelity.profiles_below_gate);
+                s.fact(
+                    "Profiles below the fidelity gate",
+                    o.fidelity.profiles_below_gate,
+                );
                 s.fact("Open fidelity misses", o.fidelity.open_misses);
                 if let Some(at) = o.fidelity.as_of {
                     s.fact("Fidelity as of", when(at));
@@ -765,12 +852,23 @@ async fn vulnerability(
             if e.certain { "certain" } else { "probable" },
         );
         s.fact("Detection rules", e.rule_count);
-        let mut t = Table::new("Volume per day in the period", &["Day", "Sessions", "Sources"]);
+        let mut t = Table::new(
+            "Volume per day in the period",
+            &["Day", "Sessions", "Sources"],
+        );
         let (mut n, mut first) = (0u64, true);
-        for v in detail.volume.iter().filter(|v| v.day >= period.from && v.day < period.to) {
+        for v in detail
+            .volume
+            .iter()
+            .filter(|v| v.day >= period.from && v.day < period.to)
+        {
             n = n.saturating_add(v.sessions);
             first = false;
-            t.row(vec![day(v.day), v.sessions.to_string(), v.sources.to_string()]);
+            t.row(vec![
+                day(v.day),
+                v.sessions.to_string(),
+                v.sources.to_string(),
+            ]);
         }
         s.fact("Sessions in the period", n);
         if first {
@@ -792,7 +890,15 @@ async fn vulnerability(
         }
         let mut t = Table::new(
             "Payload variants",
-            &["Variant", "Label", "Sessions", "Sources", "First seen", "Last seen", "Furthest stage"],
+            &[
+                "Variant",
+                "Label",
+                "Sessions",
+                "Sources",
+                "First seen",
+                "Last seen",
+                "Furthest stage",
+            ],
         );
         for v in &detail.variants {
             t.row(vec![
@@ -814,7 +920,14 @@ async fn vulnerability(
     if let Some(s) = get(secs, 2) {
         let mut t = Table::new(
             "Most active sources",
-            &["Source", "Address", "Class", "Sessions", "First seen", "Last seen"],
+            &[
+                "Source",
+                "Address",
+                "Class",
+                "Sessions",
+                "First seen",
+                "Last seen",
+            ],
         );
         for src in &detail.top_sources {
             t.row(vec![
@@ -849,7 +962,10 @@ async fn exposure(
         s.note("The affected products and versions are not known: no asset can be matched.");
         return;
     }
-    let mut t = Table::new("Affected versions", &["Product", "Vendor", "Introduced", "Fixed", "Last affected"]);
+    let mut t = Table::new(
+        "Affected versions",
+        &["Product", "Vendor", "Introduced", "Fixed", "Last affected"],
+    );
     for a in &detail.affected {
         for r in &a.ranges {
             t.row(vec![
@@ -892,14 +1008,26 @@ async fn exposure(
         "Scanner confirmed",
         count(&|a| a.assessment == ExposureMatch::ScannerConfirmed),
     );
-    s.fact("Affected by version", count(&|a| a.assessment == ExposureMatch::Affected));
-    s.fact("Version unknown", count(&|a| a.assessment == ExposureMatch::VersionUnknown));
-    s.fact("Internet facing", count(&|a| a.internet_facing == Some(true)));
+    s.fact(
+        "Affected by version",
+        count(&|a| a.assessment == ExposureMatch::Affected),
+    );
+    s.fact(
+        "Version unknown",
+        count(&|a| a.assessment == ExposureMatch::VersionUnknown),
+    );
+    s.fact(
+        "Internet facing",
+        count(&|a| a.internet_facing == Some(true)),
+    );
     let mut groups: BTreeMap<(String, String, String), (u64, u64)> = BTreeMap::new();
     for a in &found.assets {
         let k = (
             clip(&a.product, 100),
-            a.version.as_deref().map(|v| clip(v, 60)).unwrap_or_default(),
+            a.version
+                .as_deref()
+                .map(|v| clip(v, 60))
+                .unwrap_or_default(),
             label(&a.assessment),
         );
         if groups.len() < MAX_ROWS || groups.contains_key(&k) {
@@ -912,7 +1040,13 @@ async fn exposure(
     }
     let mut t = Table::new(
         "Matching assets by product and version",
-        &["Product", "Version", "Assessment", "Assets", "Internet facing"],
+        &[
+            "Product",
+            "Version",
+            "Assessment",
+            "Assets",
+            "Internet facing",
+        ],
     );
     for ((p, v, a), (n, i)) in groups {
         t.row(vec![p, v, a, n.to_string(), i.to_string()]);
@@ -983,7 +1117,10 @@ async fn actor(
         if let Some(c) = a.cohesion {
             s.fact("Cohesion", format!("{c:.2}"));
         }
-        s.fact("Review required", if a.review_required { "yes" } else { "no" });
+        s.fact(
+            "Review required",
+            if a.review_required { "yes" } else { "no" },
+        );
         if let Some(m) = a.merged_into {
             s.fact("Merged into", m);
         }
@@ -1121,7 +1258,15 @@ async fn sessions_of(
     if let Some(n) = page.total {
         s.fact("Sessions in the period", n);
     }
-    let mut cols = vec!["Started", "Session", "Protocol", "Source", "Vulnerabilities", "Stage", "Severity"];
+    let mut cols = vec![
+        "Started",
+        "Session",
+        "Protocol",
+        "Source",
+        "Vulnerabilities",
+        "Stage",
+        "Severity",
+    ];
     if internals {
         cols.push("Decoy");
     }
@@ -1143,7 +1288,9 @@ async fn sessions_of(
         t.row(row);
     }
     if let Some(n) = page.total {
-        t.omitted = t.omitted.max(n.saturating_sub(u64::try_from(t.rows.len()).unwrap_or(0)));
+        t.omitted = t
+            .omitted
+            .max(n.saturating_sub(u64::try_from(t.rows.len()).unwrap_or(0)));
     }
     if !t.rows.is_empty() {
         s.table(t);

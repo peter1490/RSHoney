@@ -249,13 +249,26 @@ struct TokenBucket {
 }
 
 impl TokenBucket {
-    fn try_take(&mut self, now: Duration, rate: f64, burst: f64) -> bool {
+    /// The level at `now`.
+    fn level(&self, now: Duration, rate: f64, burst: f64) -> f64 {
         let elapsed = now.saturating_sub(self.last).as_secs_f64();
-        self.last = now;
         let refill = elapsed * rate;
         if refill.is_finite() {
-            self.tokens = (self.tokens + refill).min(burst);
+            (self.tokens + refill).min(burst)
+        } else {
+            self.tokens
         }
+    }
+
+    /// Whole calls that could be taken at `now`.
+    fn available(&self, now: Duration, rate: f64, burst: f64) -> u64 {
+        // A cast from a float saturates, and NaN or a negative level give 0.
+        self.level(now, rate, burst).floor() as u64
+    }
+
+    fn try_take(&mut self, now: Duration, rate: f64, burst: f64) -> bool {
+        self.tokens = self.level(now, rate, burst);
+        self.last = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -377,6 +390,30 @@ impl GuardedProvider {
 
     pub(crate) fn policy(&self) -> &ProviderPolicy {
         &self.policy
+    }
+
+    /// How many calls the policy would admit now. Nothing is consumed or changed.
+    pub(crate) fn admissible(&self) -> u64 {
+        if !self.policy.enabled {
+            return 0;
+        }
+        let now = self.env.monotonic();
+        let day = rsh_base::unix_seconds(self.env.as_ref()) / 86_400;
+        let l = self.limiter.lock();
+        let breaker = match l.breaker.state {
+            BreakerState::Closed => u64::MAX,
+            BreakerState::Open => u64::from(now >= l.breaker.open_until),
+            BreakerState::HalfOpen => u64::from(!l.breaker.probe_in_flight),
+        };
+        let used = if day == l.quota_day { l.quota_used } else { 0 };
+        let quota = self
+            .policy
+            .daily_quota
+            .map_or(u64::MAX, |q| q.saturating_sub(used));
+        let tokens =
+            l.bucket
+                .available(now, self.policy.rate_per_sec, f64::from(self.policy.burst));
+        breaker.min(quota).min(tokens)
     }
 
     fn admit(&self) -> Result<(), SkipReason> {

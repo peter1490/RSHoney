@@ -1,9 +1,12 @@
 //! Recipient decisions: what drives user enumeration and relay behaviour.
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use rsh_base::{BoxFuture, ConnInfo};
 use serde::{Deserialize, Serialize};
 
 use crate::persona::SmtpPersona;
+use crate::sink::MailParam;
 
 /// Verdict on one recipient.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,8 +43,16 @@ pub struct RecipientQuery<'a> {
     pub address: &'a str,
     /// The current reverse path, for RCPT.
     pub sender: Option<&'a str>,
-    /// The principal of a successful AUTH.
+    /// Who the client counts as: the principal of a successful AUTH, or a login claimed by
+    /// XCLIENT where the persona counts it.
     pub authenticated_as: Option<&'a str>,
+    /// The client address to decide on: the peer, or the one XCLIENT claimed where the persona
+    /// lets claims act. `None`: the claim says it is unknown.
+    pub client_address: Option<IpAddr>,
+    /// Everything XCLIENT has claimed, one entry per attribute. Unverified.
+    pub xclient: &'a [MailParam],
+    /// The XFORWARD claims for the current message. Unverified.
+    pub xforward: &'a [MailParam],
     /// RCPT, VRFY or EXPN.
     pub purpose: QueryPurpose,
 }
@@ -54,8 +65,8 @@ pub trait RecipientPolicy: Send + Sync + 'static {
 
 /// Default policy from the persona's [`crate::persona::RecipientDirectory`]: recipients in
 /// the persona's domains are accepted (only listed users when a user list is given),
-/// `postmaster` always exists, anything else is relay unless the client authenticated and the
-/// persona allows authenticated relay.
+/// `postmaster` always exists, anything else is relay unless the client is in one of the
+/// relay networks, or authenticated and the persona allows authenticated relay.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PersonaRecipientPolicy;
 
@@ -64,26 +75,35 @@ impl PersonaRecipientPolicy {
     pub fn decide(query: &RecipientQuery<'_>) -> RecipientDecision {
         let dir = &query.persona.recipients;
         let relay = || {
-            if query.authenticated_as.is_some() && dir.relay_for_authenticated {
+            let trusted = query
+                .client_address
+                .is_some_and(|ip| dir.relay_networks.iter().any(|n| n.contains(&ip)));
+            if trusted || (query.authenticated_as.is_some() && dir.relay_for_authenticated) {
                 RecipientDecision::Accept
             } else {
                 RecipientDecision::RejectRelay
             }
         };
-        let (local, domain) = match query.address.rsplit_once('@') {
+        // Trailing `@`s name nothing.
+        let address = query.address.trim_end_matches('@');
+        let (local, domain) = match address.rsplit_once('@') {
             Some((l, d)) => (l, Some(d)),
-            None => (query.address, None),
+            None => (address, None),
+        };
+        let is_local = |domain: &str| {
+            is_local(dir, domain)
+                || (dir.own_address_literals && is_own_literal(domain, query.conn.local.ip()))
         };
         if dir.routing_is_relay && local.contains(['%', '!', '@']) {
             return relay();
         }
-        if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(|d| is_local(dir, d)) {
+        if local.eq_ignore_ascii_case("postmaster") && domain.is_none_or(is_local) {
             return RecipientDecision::Accept;
         }
         match domain {
             None if !dir.bare_local_is_local => return RecipientDecision::RejectUnknown,
             None => {}
-            Some(d) if !is_local(dir, d) => return relay(),
+            Some(d) if !is_local(d) => return relay(),
             Some(_) => {}
         }
         let user = match dir.delimiter.as_deref() {
@@ -109,6 +129,20 @@ fn is_local(dir: &crate::persona::RecipientDirectory, domain: &str) -> bool {
     dir.domains
         .iter()
         .any(|x| x.trim_end_matches('.').eq_ignore_ascii_case(d))
+}
+
+/// Whether `domain` is an address literal for the server's own address or `127.0.0.1`.
+fn is_own_literal(domain: &str, own: IpAddr) -> bool {
+    let Some(literal) = domain.strip_prefix('[').and_then(|d| d.strip_suffix(']')) else {
+        return false;
+    };
+    let literal = literal
+        .split_at_checked(5)
+        .filter(|(tag, _)| tag.eq_ignore_ascii_case("IPv6:"))
+        .map_or(literal, |(_, rest)| rest);
+    literal
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip == own || ip == IpAddr::V4(Ipv4Addr::LOCALHOST))
 }
 
 impl RecipientPolicy for PersonaRecipientPolicy {

@@ -17,11 +17,15 @@
 //! evicted with the usual policy of [`MemoryState`].
 //!
 //! Two baselines (for example two regions) can also be combined with
-//! [`Baseline::merge_baseline`], provided they never received the same delta.
+//! [`Baseline::merge_baseline`]. Merging the same snapshot again changes nothing, and a
+//! baseline that received deltas from a contributor this one already knows is refused, since
+//! its counts would be added twice: to refresh a fleet-wide baseline, merge the regions' current
+//! snapshots into a new one.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::NoveltyError;
 use crate::observation::Millis;
@@ -44,6 +48,9 @@ pub struct BaselineLimits {
     pub max_json_bytes: usize,
     /// Bytes of a contributor name.
     pub max_contributor_bytes: usize,
+    /// Merged baselines remembered so that a repeat changes nothing (the oldest is forgotten
+    /// beyond).
+    pub max_absorbed: usize,
 }
 
 impl Default for BaselineLimits {
@@ -52,6 +59,7 @@ impl Default for BaselineLimits {
             max_contributors: 4096,
             max_json_bytes: 1 << 30,
             max_contributor_bytes: 256,
+            max_absorbed: 1024,
         }
     }
 }
@@ -90,6 +98,9 @@ pub struct BaselineSnapshot {
     pub contributors: BTreeMap<String, Contribution>,
     /// The merged rarity state.
     pub state: StateSnapshot,
+    /// Digests of the baselines merged into this one, oldest first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absorbed: Vec<String>,
 }
 
 /// A shared rarity baseline (see the module documentation).
@@ -100,6 +111,7 @@ pub struct Baseline {
     updated_at: Millis,
     merges: u64,
     contributors: BTreeMap<String, Contribution>,
+    absorbed: VecDeque<String>,
 }
 
 fn delta_extent(delta: &StateSnapshot) -> (Millis, u64) {
@@ -127,6 +139,7 @@ impl Baseline {
             updated_at: Millis(0),
             merges: 0,
             contributors: BTreeMap::new(),
+            absorbed: VecDeque::new(),
         }
     }
 
@@ -139,6 +152,7 @@ impl Baseline {
             updated_at: Millis(0),
             merges: 0,
             contributors: BTreeMap::new(),
+            absorbed: VecDeque::new(),
         }
     }
 
@@ -223,31 +237,64 @@ impl Baseline {
     }
 
     /// Combines another baseline into this one (states merged as in
-    /// [`MemoryState::merge`]; contributor records united, keeping the higher sequence
-    /// numbers). Both must use the same template version. Only combine baselines that never
-    /// received the same delta, or its counts are added twice.
+    /// [`MemoryState::merge`], contributor records united). Both must use the same template
+    /// version.
+    ///
+    /// Idempotent: merging a baseline whose content was merged before (or is this one's own)
+    /// changes nothing and returns an empty report, so a retried job is safe. A baseline that
+    /// is no such repeat but shares a contributor or an earlier merge with this one (a newer
+    /// snapshot of one merged before, or two that both received a lane's deltas) is refused,
+    /// because its counts would be added twice. Baselines without contributors (made by
+    /// [`Self::from_state`]) can only be recognised when unchanged.
     pub fn merge_baseline(
         &mut self,
         other: &Baseline,
         at: Millis,
     ) -> Result<MergeReport, NoveltyError> {
+        let digest = other.content_digest()?;
+        if self.absorbed.contains(&digest) || digest == self.content_digest()? {
+            return Ok(MergeReport::default());
+        }
+        if let Some(name) = other
+            .contributors
+            .keys()
+            .find(|k| self.contributors.contains_key(*k))
+        {
+            return Err(NoveltyError::Snapshot(format!(
+                "both baselines hold deltas of {name:?}; merging would count them twice"
+            )));
+        }
+        if other.absorbed.iter().any(|d| self.absorbed.contains(d)) {
+            return Err(NoveltyError::Snapshot(
+                "both baselines include a baseline merged before; merging would count it twice"
+                    .into(),
+            ));
+        }
         let report = self.state.merge(&other.state)?;
         for (k, o) in &other.contributors {
-            if !self.contributors.contains_key(k)
-                && self.contributors.len() >= self.limits.max_contributors.max(1)
-            {
-                continue;
+            if self.contributors.len() >= self.limits.max_contributors.max(1) {
+                break;
             }
-            let c = self.contributors.entry(k.clone()).or_default();
-            c.merges = c.merges.saturating_add(o.merges);
-            c.last_seq = c.last_seq.max(o.last_seq);
-            c.last_merge = c.last_merge.max(o.last_merge);
-            c.through = c.through.max(o.through);
-            c.requests = c.requests.saturating_add(o.requests);
+            self.contributors.insert(k.clone(), o.clone());
+        }
+        for d in other.absorbed.iter().chain([&digest]) {
+            self.absorbed.push_back(d.clone());
+        }
+        while self.absorbed.len() > self.limits.max_absorbed.max(1) {
+            self.absorbed.pop_front();
         }
         self.merges = self.merges.saturating_add(other.merges);
         self.updated_at = self.updated_at.max(at).max(other.updated_at);
         Ok(report)
+    }
+
+    /// SHA-256 of what a merge would add: the state and the contributor records.
+    fn content_digest(&self) -> Result<String, NoveltyError> {
+        let bytes = serde_json::to_vec(&(self.state.snapshot(), &self.contributors))?;
+        Ok(Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
     }
 
     /// Serialisable copy.
@@ -260,6 +307,7 @@ impl Baseline {
             merges: self.merges,
             contributors: self.contributors.clone(),
             state: self.state.snapshot(),
+            absorbed: self.absorbed.iter().cloned().collect(),
         }
     }
 
@@ -298,7 +346,9 @@ impl Baseline {
                 None => break,
             }
         }
+        let drop = s.absorbed.len().saturating_sub(bl.max_absorbed.max(1));
         Ok(Self {
+            absorbed: s.absorbed.into_iter().skip(drop).collect(),
             state,
             limits: bl,
             updated_at: s.updated_at,

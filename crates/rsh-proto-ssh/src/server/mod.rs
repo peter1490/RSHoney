@@ -6,7 +6,7 @@ mod auth;
 mod channels;
 mod kexflow;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use bytes::BytesMut;
@@ -17,7 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc};
 use tokio::time::{Duration, Instant};
 
-use crate::backend::{ExitStatus, Output};
+use crate::backend::{ChannelTag, ExitStatus, Output};
+use crate::budget::Allowance;
 use crate::events::{AnomalyKind, EndReason, SshEvent};
 use crate::persona::{
     ClientLinePolicy, DelayRange, DelayShape, IdentificationTiming, IdleDelay, KexInitTiming,
@@ -48,6 +49,8 @@ pub(crate) mod msg {
     pub const USERAUTH_PK_OK: u8 = 60;
     pub const USERAUTH_INFO_REQUEST: u8 = 60;
     pub const USERAUTH_INFO_RESPONSE: u8 = 61;
+    pub const USERAUTH_GSSAPI_RESPONSE: u8 = 60;
+    pub const USERAUTH_GSSAPI_ERRTOK: u8 = 65;
     pub const GLOBAL_REQUEST: u8 = 80;
     pub const REQUEST_SUCCESS: u8 = 81;
     pub const REQUEST_FAILURE: u8 = 82;
@@ -65,7 +68,7 @@ pub(crate) mod msg {
 }
 
 /// Why the session stops.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Stop(pub EndReason);
 
 pub(crate) type Flow = Result<(), Stop>;
@@ -88,8 +91,15 @@ pub(crate) struct AuthState {
     pub failures: u32,
     pub first: Option<(Vec<u8>, Vec<u8>)>,
     pub kbd_pending: Option<auth::KbdPending>,
+    pub gss_pending: Option<auth::GssPending>,
     /// `(username, principal)` once authenticated.
     pub authenticated: Option<(String, String)>,
+    /// The `force-command` of a certificate that authenticated, when the persona applies it.
+    pub forced_command: Option<Vec<u8>>,
+    /// What the certificate that logged in permits, when the persona holds sessions to it.
+    pub permits: Option<crate::userkey::CertificatePermits>,
+    /// Agent forwarding has been granted on a channel of this connection.
+    pub agent_granted: bool,
     pub last_user: Option<String>,
     pub last_service: Option<String>,
 }
@@ -101,7 +111,7 @@ struct KeepAliveState {
     next: Option<Instant>,
 }
 
-type BackendFuture = BoxFuture<'static, (u32, Option<ExitStatus>)>;
+type BackendFuture = BoxFuture<'static, (ChannelTag, Option<ExitStatus>)>;
 
 /// One connection.
 pub(crate) struct Session {
@@ -128,10 +138,32 @@ pub(crate) struct Session {
     pub(crate) client_software: String,
     /// Extension names from the client's EXT_INFO.
     pub(crate) client_extensions: Vec<String>,
-    /// `(address, port)` of remote forwards granted on this connection.
-    pub(crate) forwards: Vec<(String, u32)>,
+    /// Remote forwards granted on this connection.
+    pub(crate) forwards: Vec<channels::GrantedForward>,
+    /// Socket paths forwards were granted for.
+    pub(crate) sockets: Vec<channels::GrantedSocket>,
+    /// Channel numbers held by listeners (remote forwards, agent forwarding).
+    pub(crate) held_numbers: BTreeSet<u32>,
     /// Remote forwards granted with a supply of connections from the caller.
     pub(crate) listeners: Vec<channels::RemoteListener>,
+    /// What the connection's uploads may hold in memory, all together.
+    pub(crate) uploads: crate::UploadBudget,
+    /// The same kind of budget, for directory listings not yet sent.
+    pub(crate) listings: crate::UploadBudget,
+    /// Bytes of refused channel data recorded (`limits.max_refused_capture`).
+    pub(crate) refused_captured: usize,
+    /// Targets of refused `direct-tcpip` opens recorded, and those past
+    /// `limits.max_refused_targets`.
+    pub(crate) refused_targets: u32,
+    pub(crate) unrecorded_targets: u32,
+    /// Socket paths recorded (`limits.max_recorded_sockets`), and those past it.
+    pub(crate) recorded_sockets: u32,
+    pub(crate) unrecorded_sockets: u32,
+    /// What the connection may still have filled or copied unsent
+    /// (`limits.max_generated_bytes`).
+    pub(crate) allowance: Allowance,
+    /// Why the client can no longer be written to, once it cannot.
+    broken: Option<Stop>,
     // Key exchange.
     pub(crate) kex: KexState,
     pub(crate) our_kexinit: Option<Vec<u8>>,
@@ -186,6 +218,9 @@ impl Session {
             .then(|| activity::Activity::for_persona(&persona));
         let idle_at_start = activity.as_ref().and_then(|a| a.touch(now));
         let (out_tx, out_rx) = mpsc::channel(64);
+        let uploads = crate::UploadBudget::new(persona.limits.max_buffered_uploads);
+        let listings = crate::UploadBudget::new(persona.limits.max_buffered_listings);
+        let allowance = Allowance::new(persona.limits.max_generated_bytes);
         let dec = Decoder::new(persona.packet.max_incoming_packet_length);
         let enc = Encoder::new(
             persona.packet.padding_fill,
@@ -211,7 +246,18 @@ impl Session {
             client_software: String::new(),
             client_extensions: Vec::new(),
             forwards: Vec::new(),
+            sockets: Vec::new(),
+            refused_captured: 0,
+            refused_targets: 0,
+            unrecorded_targets: 0,
+            recorded_sockets: 0,
+            unrecorded_sockets: 0,
+            allowance,
+            broken: None,
+            held_numbers: BTreeSet::new(),
             listeners: Vec::new(),
+            uploads,
+            listings,
             kex: KexState::Idle,
             our_kexinit: None,
             session_id: None,
@@ -259,13 +305,24 @@ impl Session {
             Ok(()) => EndReason::ClientClosed,
             Err(Stop(r)) => r,
         };
+        self.report_unfinished_auth();
+        let targets = "direct-tcpip targets refused at a channel limit";
+        for (count, what) in [
+            (self.unrecorded_targets, targets),
+            (self.unrecorded_sockets, "socket paths"),
+        ] {
+            if count > 0 {
+                self.emit(SshEvent::Anomaly {
+                    kind: AnomalyKind::ResourceLimit,
+                    detail: format!("{count} more {what} were not recorded"),
+                });
+            }
+        }
         // Best effort: whatever is queued (a DISCONNECT, a line) goes out before closing.
         let _ = self.flush().await;
         let stall = Duration::from_millis(self.persona.limits.write_stall_ms.min(5_000));
         let _ = tokio::time::timeout(stall, self.io.shutdown()).await;
-        for ch in self.channels.values_mut() {
-            ch.abort_backend();
-        }
+        self.end_programs().await;
         self.summary.bytes_in = self.dec.bytes;
         self.summary.bytes_out = self.enc.bytes;
         self.summary.end = Some(reason.clone());
@@ -312,8 +369,24 @@ impl Session {
         Ok(())
     }
 
-    /// Writes queued bytes to the stream.
+    /// Writes queued bytes to the stream. Once the connection is set up, a failure does not
+    /// stop what is being handled: it is noted in `broken`, further output is thrown away
+    /// and the main loop ends the connection when it has handled what was received.
     pub(crate) async fn flush(&mut self) -> Flow {
+        if self.broken.is_some() {
+            self.out.clear();
+            return Ok(());
+        }
+        match self.write_out().await {
+            Err(stop) if self.phase == Phase::Binary => {
+                self.broken = Some(stop);
+                Ok(())
+            }
+            other => other,
+        }
+    }
+
+    async fn write_out(&mut self) -> Flow {
         if self.out.is_empty() {
             return Ok(());
         }
@@ -496,6 +569,82 @@ impl Session {
         }
     }
 
+    /// A string as the reference reads it (`violations.embedded_nul`): one NUL at the end is
+    /// not part of it, and a NUL anywhere else makes it unreadable, which `bad` remembers
+    /// (the bytes then come back whole). `what` names the string in the anomaly that records a
+    /// dropped NUL.
+    pub(crate) fn c_string<'a>(&self, what: &str, raw: &'a [u8], bad: &mut bool) -> &'a [u8] {
+        if self.persona.violations.embedded_nul.is_none() {
+            return raw;
+        }
+        let text = raw.strip_suffix(&[0]).unwrap_or(raw);
+        if text.contains(&0) {
+            *bad = true;
+            return raw;
+        }
+        if text.len() < raw.len() {
+            self.emit(SshEvent::Anomaly {
+                kind: AnomalyKind::MalformedMessage,
+                detail: format!("NUL at the end of {what}"),
+            });
+        }
+        text
+    }
+
+    /// Applies `violations.embedded_nul` after [`Session::c_string`] found one.
+    pub(crate) async fn no_embedded_nul(&mut self, bad: bool, what: &str) -> Flow {
+        match self.persona.violations.embedded_nul.clone() {
+            Some(reaction) if bad => {
+                let detail = format!("NUL inside {what}");
+                self.react(AnomalyKind::MalformedMessage, reaction, detail)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Applies `violations.trailing_bytes` when a message goes on after its last field.
+    pub(crate) async fn no_trailing_bytes(&mut self, what: &str, left: usize) -> Flow {
+        match self.persona.violations.trailing_bytes.clone() {
+            Some(reaction) if left > 0 => {
+                let detail = format!("{left} bytes after {what}");
+                self.react(AnomalyKind::MalformedMessage, reaction, detail)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether a NUL inside a string (`bad_nul`), or `left` bytes after the last field,
+    /// will end the connection. What the message carried is then recorded before the
+    /// reaction is applied.
+    pub(crate) fn fault_ends(&self, bad_nul: bool, left: usize) -> bool {
+        let v = &self.persona.violations;
+        let ends = |r: &Option<Reaction>| r.as_ref().is_some_and(Reaction::ends_connection);
+        (bad_nul && ends(&v.embedded_nul)) || (left > 0 && ends(&v.trailing_bytes))
+    }
+
+    /// The reaction to bytes after the last field of message number `m`.
+    pub(crate) fn trailing_reaction(&self, m: u8) -> Option<&Reaction> {
+        let v = &self.persona.violations;
+        v.trailing_bytes_by_message
+            .get(&m)
+            .or(v.trailing_bytes.as_ref())
+    }
+
+    /// As [`Self::no_trailing_bytes`], for a message whose number may have its own
+    /// reaction.
+    pub(crate) async fn no_trailing_bytes_after(&mut self, m: u8, left: usize) -> Flow {
+        match self.trailing_reaction(m).cloned() {
+            Some(reaction) if left > 0 => {
+                let detail = format!("{left} bytes after message {m}");
+                self.react(AnomalyKind::MalformedMessage, reaction, detail)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Shorthand for `react` with a reaction from `persona.violations`.
     pub(crate) async fn violation(
         &mut self,
@@ -647,6 +796,21 @@ impl Session {
                         reason: "unsupported version".into(),
                     })));
             }
+            if self
+                .persona
+                .identification
+                .refused_client_software
+                .iter()
+                .any(|p| wildcard_match(p, &self.client_software))
+            {
+                return self
+                    .react(
+                        AnomalyKind::BadIdentification,
+                        Reaction::Close,
+                        format!("refused client software {}", self.client_software),
+                    )
+                    .await;
+            }
             self.client_id = text;
             break;
         }
@@ -747,6 +911,10 @@ impl Session {
             self.process_input().await?;
             self.check_rekey_volume()?;
             self.flush().await?;
+            if let Some(stop) = self.broken.clone() {
+                self.take_the_rest().await?;
+                return Err(stop);
+            }
             let deadline = self.next_deadline();
             let can_read = self.inbuf.len() < self.read_cap();
             let can_output = !self.output_stalled();
@@ -757,7 +925,7 @@ impl Session {
                 Read(std::io::Result<usize>),
                 Output(Option<Output>),
                 Consumed,
-                Backend(Option<(u32, Option<ExitStatus>)>),
+                Backend(Option<(ChannelTag, Option<ExitStatus>)>),
                 Forwarded(usize, Option<crate::forward::ForwardedConnection>),
                 Timer,
             }
@@ -800,6 +968,25 @@ impl Session {
         }
     }
 
+    /// Handles what the client had sent when it stopped taking anything: what has arrived
+    /// and what arrives at once, up to [`REST_BYTES`] and `limits.close_grace_ms`.
+    async fn take_the_rest(&mut self) -> Flow {
+        let deadline = after(Instant::now(), self.persona.limits.close_grace_ms);
+        let mut left = REST_BYTES;
+        loop {
+            self.process_input().await?;
+            let Some(deadline) = deadline.filter(|_| left > 0) else {
+                return Ok(());
+            };
+            self.inbuf.reserve(16_384);
+            let read = self.io.read_buf(&mut self.inbuf);
+            match tokio::time::timeout_at(deadline, read).await {
+                Ok(Ok(n)) if n > 0 => left = left.saturating_sub(n),
+                _ => return Ok(()),
+            }
+        }
+    }
+
     /// Decodes and handles every complete packet in the input buffer.
     async fn process_input(&mut self) -> Flow {
         loop {
@@ -822,11 +1009,14 @@ impl Session {
                             |v| &v.bad_packet_length,
                             format!("packet length {l}"),
                         ),
-                        DecodeError::BadPadding => (
+                        DecodeError::BadPadding(n) if n < 4 => (
                             AnomalyKind::BadPadding,
-                            |v| &v.bad_padding,
-                            "padding".into(),
+                            |v| v.short_padding.as_ref().unwrap_or(&v.bad_padding),
+                            n.to_string(),
                         ),
+                        DecodeError::BadPadding(n) => {
+                            (AnomalyKind::BadPadding, |v| &v.bad_padding, n.to_string())
+                        }
                         DecodeError::Mac => (AnomalyKind::MacError, |v| &v.mac_error, "MAC".into()),
                         DecodeError::Compression => (
                             AnomalyKind::CompressionError,
@@ -892,12 +1082,14 @@ impl Session {
                 .await;
         };
         self.current_msg = m;
-        if m != msg::DISCONNECT
-            && let KexState::Negotiated(ctx) = &mut self.kex
-            && ctx.take_ignore_next()
-        {
-            // The client's wrong guess (RFC 4253 §7), whatever its message number.
-            return Ok(());
+        if let Some(reaction) = self.persona.violations.refused_messages.get(&m).cloned() {
+            return self
+                .react(
+                    AnomalyKind::UnknownMessage,
+                    reaction,
+                    format!("message {m}"),
+                )
+                .await;
         }
         let is_kex_msg = m == msg::KEXINIT || m == msg::NEWKEYS || (30..=49).contains(&m);
         if !self.seen_first_kexinit && m != msg::KEXINIT {
@@ -921,6 +1113,19 @@ impl Session {
                     format!("message {m} before key exchange"),
                 )
                 .await;
+        }
+        // The client's wrong guess (RFC 4253 §7). DISCONNECT, IGNORE, UNIMPLEMENTED and DEBUG may
+        // come at any time and are not the guess, except where strict key exchange forbids them.
+        let any_time = if strict_initial {
+            msg::DISCONNECT..=msg::DISCONNECT
+        } else {
+            msg::DISCONNECT..=msg::DEBUG
+        };
+        if !any_time.contains(&m)
+            && let KexState::Negotiated(ctx) = &mut self.kex
+            && ctx.take_ignore_next()
+        {
+            return Ok(());
         }
         if strict_initial && !is_kex_msg && m != msg::DISCONNECT {
             return self
@@ -971,12 +1176,14 @@ impl Session {
                 .await
             }
             msg::SERVICE_REQUEST => self.on_service_request(payload).await,
-            msg::EXT_INFO => {
-                self.on_client_ext_info(&payload);
-                Ok(())
-            }
+            msg::EXT_INFO => self.on_client_ext_info(&payload).await,
             msg::USERAUTH_REQUEST => self.on_userauth_request(payload).await,
             msg::USERAUTH_INFO_RESPONSE => self.on_info_response(payload).await,
+            msg::USERAUTH_GSSAPI_ERRTOK if self.auth.gss_pending.is_some() => {
+                // RFC 4462 §3.9: the client's last word on the attempt, never answered.
+                self.on_gssapi_error_token(&payload);
+                Ok(())
+            }
             msg::GLOBAL_REQUEST..=msg::CHANNEL_FAILURE => {
                 if self.auth.authenticated.is_none() {
                     return self
@@ -1008,19 +1215,53 @@ impl Session {
         }
     }
 
-    fn on_client_ext_info(&mut self, payload: &[u8]) {
+    async fn on_client_ext_info(&mut self, payload: &[u8]) -> Flow {
+        let policy = &self.persona.ext_info;
+        let max = policy.client_max_extensions;
+        let past = policy.client_only_before_service
+            && (self.auth.service_accepted || self.auth.authenticated.is_some());
         let mut r = Reader::new(payload);
         let _ = r.u8();
-        let count = r.u32().unwrap_or(0);
+        let count = r.u32();
+        let too_many = max.is_some_and(|max| count.as_ref().is_ok_and(|n| *n > max));
         let mut extensions = Vec::new();
-        for _ in 0..count.min(64) {
-            let (Ok(n), Ok(v)) = (r.string_lossy(), r.string_lossy()) else {
+        let mut readable = count.is_ok();
+        // Every announced entry is read, as far as the payload goes; 64 are kept.
+        for _ in 0..count.unwrap_or(0) {
+            let (Ok(n), Ok(v)) = (r.string(), r.string()) else {
+                readable = false;
                 break;
             };
-            extensions.push((n, v));
+            if extensions.len() < 64 {
+                let text = |b| String::from_utf8_lossy(b).into_owned();
+                extensions.push((text(n), text(v)));
+            }
         }
-        self.client_extensions = extensions.iter().map(|(n, _)| n.clone()).collect();
+        // Names that are not to be taken up are recorded all the same.
+        if !(past || too_many) {
+            self.client_extensions = extensions.iter().map(|(n, _)| n.clone()).collect();
+        }
         self.emit(SshEvent::ClientExtInfo { extensions });
+        if past || too_many {
+            return self
+                .violation(
+                    AnomalyKind::UnexpectedMessage,
+                    |v| &v.unexpected_message,
+                    "EXT_INFO not read",
+                )
+                .await;
+        }
+        if !readable {
+            return self
+                .violation(
+                    AnomalyKind::MalformedMessage,
+                    |v| &v.malformed_message,
+                    "EXT_INFO",
+                )
+                .await;
+        }
+        self.no_trailing_bytes_after(msg::EXT_INFO, r.remaining())
+            .await
     }
 
     /// `ping@openssh.com`: PONG echoes the PING's string when the persona allows it now.
@@ -1151,6 +1392,9 @@ impl Session {
 fn after(base: Instant, ms: u64) -> Option<Instant> {
     base.checked_add(Duration::from_millis(ms))
 }
+
+/// What is still read from a client that no longer takes anything.
+const REST_BYTES: usize = 8 << 20;
 
 /// How long before a deadline [`pause`] stops trusting the timer and finishes by yielding.
 const TIMER_LEAD: Duration = Duration::from_millis(2);

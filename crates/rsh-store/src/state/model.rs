@@ -599,6 +599,7 @@ entity! {
         references: [("token_id", "honeytokens")],
         checks: [],
         indexes: [["tripped_at"]],
+        later_indexes: [["created_at", "id"]],
         soft_delete: false,
         history: false,
     }
@@ -1015,6 +1016,7 @@ entity! {
         references: [],
         checks: [],
         indexes: [["sha256"], ["session_id"], ["source_ip"]],
+        later_indexes: [["created_at", "id"]],
         soft_delete: true,
         history: false,
     }
@@ -1105,11 +1107,13 @@ pub fn tables() -> Vec<&'static super::table::TableSpec> {
 
 /// Every table: the entity tables of migration 0002 ([`tables`]) followed by those added
 /// later (the pipeline tables of migration 0003, [`super::pipeline::tables`], and the intake
-/// tables of migration 0004, [`super::pipeline::intake_tables`]).
+/// tables of migration 0004, [`super::pipeline::intake_tables`]) and the recording tables of
+/// migration 0007 ([`super::recording::tables`]).
 pub fn all_tables() -> Vec<&'static super::table::TableSpec> {
     let mut all = tables();
     all.extend(super::pipeline::tables());
     all.extend(super::pipeline::intake_tables());
+    all.extend(super::recording::tables());
     all
 }
 
@@ -1137,6 +1141,11 @@ mod tests {
                     t.name
                 );
                 assert!(t.column_index(col).is_some(), "{}.{col}", t.name);
+            }
+            for cols in t.later_indexes {
+                for c in *cols {
+                    assert!(t.column_type(c).is_some(), "{}.{c}", t.name);
+                }
             }
             for u in t.unique.iter().chain(t.indexes.iter()) {
                 for c in *u {

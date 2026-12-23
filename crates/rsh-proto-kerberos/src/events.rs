@@ -293,6 +293,8 @@ pub enum IssuedKind {
     Renewed,
     /// Forwarded or proxy ticket-granting ticket.
     Forwarded,
+    /// A referral ticket for a trusted realm.
+    Referral,
 }
 
 /// A ticket issued.
@@ -330,6 +332,8 @@ pub enum TicketRejection {
     Corrupt,
     /// Expired.
     Expired,
+    /// Flagged INVALID, or not started yet.
+    NotYetValid,
 }
 
 /// A ticket presented to the TGS.
@@ -357,7 +361,8 @@ pub struct PresentedRecord {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExtensionRecord {
     /// `s4u2self`, `s4u2proxy`, `user_to_user`, `renew`, `validate`, `forward`, `postdate`,
-    /// `referral`, `enterprise_name`.
+    /// `referral`, `enterprise_name`, `fast` (an armored request; `honoured` says whether the
+    /// armor opened), `cross_realm_referral`, `pkinit` (who an offered certificate names).
     pub kind: &'static str,
     /// Detail (escaped names, flags).
     pub detail: String,

@@ -13,14 +13,15 @@ use crate::data::{AddressFamily, PassiveListener, PassiveRequest, pasv_tuple};
 use crate::events::{
     AnomalyKind, EndReason, FsOp, FtpEvent, FtpEventKind, LineEndingSeen, TlsOutcome,
 };
+use crate::framing::{Form, Mode};
 use crate::fs::{FileKind, FsError, FtpFileSystem};
 use crate::handler::{FtpHandler, UnixIdentity};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath, PathShape};
 use crate::persona::{
-    AfterAuthInput, Announce, AnonymousPassword, EmptyArgument, EprtParse, ExtraInput, FlushPolicy,
-    FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine, SiteChmod, SiteCopy,
-    format_unix,
+    AfterAuthInput, Announce, AnonymousPassword, EbcdicNewline, EmptyArgument, EprtParse,
+    ExtraInput, FlushPolicy, FtpPersona, KNOWN_VERBS, ListArgument, MlstPath, OkFail, OverLongLine,
+    SiteChmod, SiteCopy, format_unix,
 };
 use crate::reply::Reply;
 use crate::template::RenderContext;
@@ -30,6 +31,15 @@ use crate::{FtpSummary, SERVICE};
 const MAX_REPLY_CODES: usize = 16;
 /// Most active targets kept in the summary.
 const MAX_TARGETS: usize = 32;
+
+/// What a write does, as `unix_writes` judges it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// A file is made or its content written.
+    Content,
+    /// A directory entry is made, removed or renamed.
+    Entry,
+}
 
 /// What the loop does next.
 #[derive(Debug)]
@@ -93,6 +103,9 @@ pub(crate) struct Session {
     pub seq: u64,
     pub login: LoginState,
     pub user_raw: Option<Vec<u8>>,
+    /// The name of the last `USER` line that was recorded and not served: it goes with the
+    /// passwords of such lines and changes nothing in the session.
+    unserved_user: Option<Vec<u8>>,
     pub failed_logins: u32,
     pub fs: Option<Arc<dyn FtpFileSystem>>,
     pub root: FtpPath,
@@ -100,6 +113,10 @@ pub(crate) struct Session {
     pub writable: bool,
     pub upload_dirs: Vec<FtpPath>,
     pub xtype: XferType,
+    /// `MODE`, `STRU R` and the line end of `TYPE E`, where the persona offers them.
+    pub mode: Mode,
+    pub record: bool,
+    pub ebcdic: Option<u8>,
     pub rest: u64,
     pub rnfr: Option<FtpPath>,
     /// Source named by `SITE CPFR`.
@@ -145,14 +162,15 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let l = &persona.limits;
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(l.max_session_secs);
         let ctl = Control::new(
             io,
             Arc::clone(&handler),
             l.max_session_input_bytes,
             Duration::from_secs(l.write_timeout_secs),
+            deadline,
         );
-        let now = Instant::now();
-        let deadline = now + Duration::from_secs(l.max_session_secs);
         let login_deadline = persona
             .timeouts
             .login_secs
@@ -185,6 +203,7 @@ impl Session {
             seq: 0,
             login: LoginState::None,
             user_raw: None,
+            unserved_user: None,
             failed_logins: 0,
             fs: None,
             root: FtpPath::root(),
@@ -192,6 +211,9 @@ impl Session {
             writable: false,
             upload_dirs: Vec::new(),
             xtype: XferType::Ascii,
+            mode: Mode::Stream,
+            record: false,
+            ebcdic: None,
             rest: 0,
             rnfr: None,
             cpfr: None,
@@ -249,6 +271,16 @@ impl Session {
     }
 
     /// The principal, or empty before login.
+    /// How data travels on the data connection.
+    pub(crate) fn form(&self) -> Form {
+        Form {
+            mode: self.mode,
+            record: self.record,
+            ebcdic: self.ebcdic,
+            text: self.xtype == XferType::Ascii,
+        }
+    }
+
     pub(crate) fn principal_name(&self) -> String {
         self.principal().unwrap_or_default().to_owned()
     }
@@ -276,6 +308,9 @@ impl Session {
             .and_then(|s| s.words.as_ref());
         let ctx = RenderContext {
             type_word: words.map(|w| match self.xtype {
+                XferType::Ascii if self.ebcdic.is_some() => {
+                    w.ebcdic.as_ref().unwrap_or(&w.ascii).as_str()
+                }
                 XferType::Ascii => w.ascii.as_str(),
                 XferType::Image => w.binary.as_str(),
             }),
@@ -350,7 +385,7 @@ impl Session {
     }
 
     /// Sends a reply and closes afterwards whatever it says.
-    async fn reply_then_close(&mut self, r: Option<&Reply>, reason: EndReason) -> Flow {
+    pub(crate) async fn reply_then_close(&mut self, r: Option<&Reply>, reason: EndReason) -> Flow {
         if let Some(r) = r {
             let r = r.clone();
             if let Flow::Close(EndReason::Io { error }) = self.reply(&r, &Extra::default()).await {
@@ -378,6 +413,7 @@ impl Session {
             user: self
                 .user_raw
                 .as_ref()
+                .or(self.unserved_user.as_ref())
                 .map(|u| String::from_utf8_lossy(u).into_owned()),
             authenticated_as: self.principal().map(str::to_owned),
             anonymous: self.anonymous,
@@ -399,6 +435,12 @@ impl Session {
     }
 
     async fn serve(&mut self) -> EndReason {
+        let reason = self.converse().await;
+        self.unserved_input(&reason).await;
+        reason
+    }
+
+    async fn converse(&mut self) -> EndReason {
         let p = Arc::clone(&self.persona);
         if p.greeting.delay_ms > 0 {
             tokio::time::sleep(Duration::from_millis(p.greeting.delay_ms)).await;
@@ -413,28 +455,19 @@ impl Session {
         }
     }
 
-    /// Time until the nearest deadline, capped by the idle timeout.
-    fn read_timeout(&self) -> Duration {
-        let now = Instant::now();
-        let mut t = Duration::from_secs(self.persona.timeouts.idle_secs);
-        t = t.min(self.deadline.saturating_duration_since(now));
-        if !self.logged_in()
-            && let Some(d) = self.login_deadline
-        {
-            t = t.min(d.saturating_duration_since(now));
+    /// The session limit, or the login limit when that comes first and nobody is logged in.
+    fn read_deadline(&self) -> Instant {
+        match self.login_deadline {
+            Some(d) if !self.logged_in() => d.min(self.deadline),
+            _ => self.deadline,
         }
-        t
     }
 
     async fn next_command(&mut self) -> Flow {
         let p = Arc::clone(&self.persona);
-        let timeout = self.read_timeout();
-        let limit = LineLimit {
-            max: p.limits.line_max,
-            with_terminator: p.limits.line_max_includes_terminator,
-            immediate: p.limits.over_long_line_immediate
-                && matches!(p.limits.over_long_line, OverLongLine::Disconnect { .. }),
-        };
+        self.ctl.set_deadline(self.read_deadline());
+        let timeout = Duration::from_secs(p.timeouts.idle_secs);
+        let limit = self.line_limit();
         match self.ctl.read_line(limit, timeout, p.wire.line_ending).await {
             Ok(line) => self.handle_line(line).await,
             Err(StreamError::Timeout) => {
@@ -451,13 +484,8 @@ impl Session {
                 }
             }
             Err(StreamError::Eof { partial }) => {
-                if !partial.is_empty() {
-                    self.anomaly(
-                        AnomalyKind::UnterminatedLine,
-                        "connection closed in the middle of a line",
-                        Some(&partial),
-                    );
-                }
+                // The line was never finished: nothing was asked about it.
+                self.partial_line(&partial, false);
                 Flow::Close(EndReason::ClientClosed)
             }
             Err(StreamError::Shutdown) => {
@@ -478,36 +506,13 @@ impl Session {
         self.commands = self.commands.saturating_add(1);
         self.replies_this_cmd.clear();
         self.path_anomaly_sent = false;
-        if line.ending == LineEndingSeen::Lf {
-            self.anomaly(
-                AnomalyKind::BareLfLineEnding,
-                "command line ended by LF without CR",
-                Some(&line.content),
-            );
-        }
-        if line.content.contains(&0) {
-            self.anomaly(
-                AnomalyKind::NulByte,
-                "NUL byte in command line",
-                Some(&line.content),
-            );
-        }
-        if line.content.contains(&b'\r') {
-            self.anomaly(
-                AnomalyKind::BareCr,
-                "CR inside a command line",
-                Some(&line.content),
-            );
-        }
+        self.line_anomalies(&line);
         let mut redacted = false;
         let mut verb_for_event = String::new();
+        let credentials = self.credentials;
         let flow = 'cmd: {
             if line.too_long {
-                self.anomaly(
-                    AnomalyKind::OverLongLine,
-                    &format!("{} bytes, limit {}", line.length, p.limits.line_max),
-                    Some(&line.content),
-                );
+                self.over_long_anomaly(&line);
                 match &p.limits.over_long_line {
                     OverLongLine::Reply { reply } => {
                         break 'cmd self.reply(reply, &Extra::default()).await;
@@ -521,11 +526,7 @@ impl Session {
                 }
             }
             let telnet = command::strip_telnet(&line.content, p.wire.telnet);
-            if let Some(first) = telnet.sequences.first() {
-                let detail = format!("{} Telnet sequence(s)", telnet.sequences.len());
-                let first = first.clone();
-                self.anomaly(AnomalyKind::TelnetSequence, &detail, Some(&first));
-            }
+            self.telnet_anomaly(&telnet.sequences);
             if !telnet.reply.is_empty() {
                 self.ctl.queue(&telnet.reply);
             }
@@ -537,11 +538,7 @@ impl Session {
                 };
             }
             let Some(verb) = parsed.verb.clone() else {
-                self.anomaly(
-                    AnomalyKind::BinaryVerb,
-                    "verb is not printable ASCII",
-                    Some(&parsed.verb_raw),
-                );
+                self.binary_verb_anomaly(&parsed.verb_raw);
                 if self.logged_in() {
                     break 'cmd self
                         .reply(&p.replies.unknown_command, &Extra::default())
@@ -556,19 +553,11 @@ impl Session {
             };
             let verb = p.aliases.get(&verb).cloned().unwrap_or(verb);
             verb_for_event.clone_from(&verb);
-            if let Some(a) = &parsed.arg
-                && a.len() > p.limits.argument_anomaly_len
-            {
-                self.anomaly(
-                    AnomalyKind::OversizedArgument,
-                    &format!("{verb}: {} bytes", a.len()),
-                    Some(a),
-                );
-            }
+            self.argument_anomaly(&verb, parsed.arg.as_deref());
             if verb == "PASS" {
                 redacted = true;
             }
-            if verb != "RNTO" {
+            if verb != "RNTO" && !p.commands.rnfr_persists {
                 self.rnfr = None;
             }
             if let Some(d) = p.command_delays.get(&verb) {
@@ -590,10 +579,18 @@ impl Session {
             }
             self.dispatch(&verb, parsed.arg.as_deref()).await
         };
+        // `PASS` behind a space or a tab is not read as one, and still carries a password.
+        let misread = (!redacted).then(|| misread_pass(&line.content)).flatten();
+        redacted |= misread.is_some();
         let raw = if redacted {
             let mut r = line.content.clone();
-            if let Some(sp) = r.iter().position(|&b| b == b' ') {
-                r.truncate(sp.saturating_add(1));
+            let at = misread.or_else(|| r.iter().position(|&b| b == b' ').map(|sp| sp + 1));
+            if let Some(at) = at {
+                let password = r.split_off(at);
+                // Refused without a check (no USER, already logged in, TLS required).
+                if self.credentials == credentials && !password.is_empty() {
+                    self.refused_password(password, true);
+                }
             }
             r
         } else {
@@ -606,6 +603,7 @@ impl Session {
             redacted,
             line_ending: line.ending,
             replies,
+            served: true,
         });
         for ev in std::mem::take(&mut self.deferred) {
             self.emit(ev);
@@ -614,9 +612,212 @@ impl Session {
             && p.wire.pipelining.extra_input == ExtraInput::Discard
             && self.ctl.buffered() > 0
         {
-            self.ctl.discard_buffer();
+            self.record_discarded();
         }
         flow
+    }
+
+    fn line_limit(&self) -> LineLimit {
+        let l = &self.persona.limits;
+        LineLimit {
+            max: l.line_max,
+            with_terminator: l.line_max_includes_terminator,
+            immediate: l.over_long_line_immediate
+                && matches!(l.over_long_line, OverLongLine::Disconnect { .. }),
+        }
+    }
+
+    /// What is odd in the bytes of a line, whatever its command.
+    fn line_anomalies(&mut self, line: &Line) {
+        if line.ending == LineEndingSeen::Lf {
+            self.anomaly(
+                AnomalyKind::BareLfLineEnding,
+                "command line ended by LF without CR",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&0) {
+            self.anomaly(
+                AnomalyKind::NulByte,
+                "NUL byte in command line",
+                Some(&line.content),
+            );
+        }
+        if line.content.contains(&b'\r') {
+            self.anomaly(
+                AnomalyKind::BareCr,
+                "CR inside a command line",
+                Some(&line.content),
+            );
+        }
+    }
+
+    fn over_long_anomaly(&mut self, line: &Line) {
+        self.anomaly(
+            AnomalyKind::OverLongLine,
+            &format!(
+                "{} bytes, limit {}",
+                line.length, self.persona.limits.line_max
+            ),
+            Some(&line.content),
+        );
+    }
+
+    fn telnet_anomaly(&mut self, sequences: &[Vec<u8>]) {
+        if let Some(first) = sequences.first() {
+            let detail = format!("{} Telnet sequence(s)", sequences.len());
+            self.anomaly(AnomalyKind::TelnetSequence, &detail, Some(first));
+        }
+    }
+
+    fn binary_verb_anomaly(&mut self, verb_raw: &[u8]) {
+        self.anomaly(
+            AnomalyKind::BinaryVerb,
+            "verb is not printable ASCII",
+            Some(verb_raw),
+        );
+    }
+
+    fn argument_anomaly(&mut self, verb: &str, arg: Option<&[u8]>) {
+        if let Some(a) = arg
+            && a.len() > self.persona.limits.argument_anomaly_len
+        {
+            self.anomaly(
+                AnomalyKind::OversizedArgument,
+                &format!("{verb}: {} bytes", a.len()),
+                Some(a),
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Input that is recorded and not served
+    // -----------------------------------------------------------------------------------------
+
+    /// The session is over. What the client had sent and the server will not serve is still
+    /// recorded: the lines already received, and, when the client is gone, those that arrive
+    /// within `limits.close_grace_ms` and `close_grace_bytes`. Nothing is answered or run.
+    async fn unserved_input(&mut self, reason: &EndReason) {
+        let p = Arc::clone(&self.persona);
+        self.ctl.discard_output();
+        // A client is gone when the session ends for that. Otherwise the server ended it, and
+        // reading on would change how the connection closes.
+        let gone = matches!(
+            reason,
+            EndReason::ClientClosed | EndReason::WriteTimeout | EndReason::Io { .. }
+        );
+        let grace = Duration::from_millis(p.limits.close_grace_ms);
+        if gone && !grace.is_zero() {
+            self.ctl
+                .read_on(Instant::now() + grace, p.limits.close_grace_bytes);
+        } else {
+            self.ctl.stop_reading();
+        }
+        let limit = self.line_limit();
+        loop {
+            match self.ctl.read_line(limit, grace, p.wire.line_ending).await {
+                Ok(line) => self.record_line(&line),
+                Err(StreamError::Eof { partial }) => {
+                    self.partial_line(&partial, false);
+                    break;
+                }
+                Err(_) => {
+                    let partial = self.ctl.take_partial();
+                    self.partial_line(&partial, false);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Records the input behind a command that the persona's server drops unread.
+    fn record_discarded(&mut self) {
+        let p = Arc::clone(&self.persona);
+        let limit = self.line_limit();
+        while let Some(line) = self.ctl.buffered_line(limit, p.wire.line_ending) {
+            self.record_line(&line);
+        }
+        let partial = self.ctl.take_partial();
+        self.partial_line(&partial, false);
+    }
+
+    /// One line received and not served.
+    fn record_line(&mut self, line: &Line) {
+        let p = Arc::clone(&self.persona);
+        let mut content = line.content.clone();
+        if p.wire.strip_trailing_crs && !line.too_long {
+            while content.last() == Some(&b'\r') {
+                content.pop();
+            }
+        }
+        let line = Line {
+            content,
+            ..line.clone()
+        };
+        self.commands = self.commands.saturating_add(1);
+        self.line_anomalies(&line);
+        if line.too_long {
+            self.over_long_anomaly(&line);
+        }
+        let telnet = command::strip_telnet(&line.content, p.wire.telnet);
+        self.telnet_anomaly(&telnet.sequences);
+        let parsed = command::split(&telnet.cleaned, &p.wire);
+        let verb = match parsed.verb {
+            Some(v) => p.aliases.get(&v).cloned().unwrap_or(v),
+            None => {
+                if !parsed.verb_raw.is_empty() {
+                    self.binary_verb_anomaly(&parsed.verb_raw);
+                }
+                String::new()
+            }
+        };
+        self.argument_anomaly(&verb, parsed.arg.as_deref());
+        if verb == "USER" {
+            // The name the password behind it goes with.
+            self.unserved_user.clone_from(&parsed.arg);
+        }
+        let mut raw = line.content.clone();
+        let misread = (verb != "PASS").then(|| misread_pass(&raw)).flatten();
+        let redacted = verb == "PASS" || misread.is_some();
+        if redacted {
+            let at = misread.or_else(|| raw.iter().position(|&b| b == b' ').map(|sp| sp + 1));
+            if let Some(at) = at {
+                let password = raw.split_off(at);
+                if !password.is_empty() {
+                    self.refused_password(password, false);
+                }
+            }
+        }
+        self.emit(FtpEventKind::Command {
+            verb,
+            raw,
+            redacted,
+            line_ending: line.ending,
+            replies: Vec::new(),
+            served: false,
+        });
+    }
+
+    /// A line the client did not finish. A password begun in it is reported as one, and cut
+    /// from what the anomaly quotes.
+    fn partial_line(&mut self, partial: &[u8], served: bool) {
+        if partial.is_empty() {
+            return;
+        }
+        let cleaned = command::strip_telnet(partial, self.persona.wire.telnet).cleaned;
+        let password_at = misread_pass(&cleaned);
+        let quoted = match password_at {
+            Some(at) => cleaned.get(..at).unwrap_or_default(),
+            None => partial,
+        };
+        self.anomaly(
+            AnomalyKind::UnterminatedLine,
+            "connection closed in the middle of a line",
+            Some(quoted),
+        );
+        if let Some(password) = password_at.and_then(|at| cleaned.get(at..)) {
+            self.refused_password(password.to_vec(), served);
+        }
     }
 
     /// Sends a pre-login refusal, or `pre_login.too_many` once `max_rejections` were sent.
@@ -635,7 +836,8 @@ impl Session {
 
     async fn dispatch(&mut self, verb: &str, arg: Option<&[u8]>) -> Flow {
         let p = Arc::clone(&self.persona);
-        let known = KNOWN_VERBS.contains(&verb);
+        // `LANG` is a command of this engine only where the persona has it.
+        let known = KNOWN_VERBS.contains(&verb) && (verb != "LANG" || p.commands.lang.is_some());
         let allowed = p.pre_login.allowed.iter().any(|v| v == verb)
             && !(self.tls.is_some() && p.pre_login.plain_only.iter().any(|v| v == verb));
         if !self.logged_in() && verb != "USER" && verb != "PASS" && !allowed {
@@ -699,6 +901,18 @@ impl Session {
             "ALLO" => self.fixed(c.allo.as_ref(), &x).await,
             "SMNT" => self.fixed(c.smnt.as_ref(), &x).await,
             "HOST" => self.fixed(c.host.as_ref(), &x).await,
+            "LANG" => {
+                let Some(l) = &c.lang else {
+                    return Flow::Continue;
+                };
+                let listed = arg.is_none_or(|a| {
+                    l.languages
+                        .iter()
+                        .any(|t| t.as_bytes().eq_ignore_ascii_case(a))
+                });
+                let r = if listed { &l.ok } else { &l.unsupported };
+                self.reply(r, &x).await
+            }
             "FEAT" => {
                 let Some(f) = &c.feat else {
                     return Flow::Continue;
@@ -812,7 +1026,27 @@ impl Session {
                 let Some(pr) = pr else { return Flow::Continue };
                 let ok = arg.is_some_and(|a| a.eq_ignore_ascii_case(accepted));
                 let key = arg.map(|a| String::from_utf8_lossy(a).to_ascii_uppercase());
-                let r = if ok {
+                let offered = match (verb == "MODE", key.as_deref()) {
+                    (true, Some("B")) => c.mode_block.as_ref().map(|r| (r, Some(Mode::Block))),
+                    (true, Some("C")) => c
+                        .mode_compressed
+                        .as_ref()
+                        .map(|r| (r, Some(Mode::Compressed))),
+                    (false, Some("R")) => c.stru_record.as_ref().map(|r| (r, None)),
+                    _ => None,
+                };
+                let r = if let Some((r, mode)) = offered {
+                    match mode {
+                        Some(mode) => self.mode = mode,
+                        None => self.record = true,
+                    }
+                    r
+                } else if ok {
+                    if verb == "MODE" {
+                        self.mode = Mode::Stream;
+                    } else {
+                        self.record = false;
+                    }
                     &pr.accepted
                 } else {
                     key.as_ref()
@@ -829,10 +1063,14 @@ impl Session {
                 self.writable = false;
                 self.upload_dirs.clear();
                 self.xtype = XferType::Ascii;
+                self.mode = Mode::Stream;
+                self.record = false;
+                self.ebcdic = None;
                 self.rest = 0;
                 self.data = DataSetup::None;
                 self.epsv_all = false;
                 self.cpfr = None;
+                self.rnfr = None;
                 self.fixed(c.rein.as_ref(), &x).await
             }
             "ABOR" => {
@@ -945,6 +1183,7 @@ impl Session {
         }
         let anonymous = self.is_anonymous_name(name);
         self.user_raw = Some(name.to_vec());
+        self.unserved_user = None;
         if let Some(t) = &p.tls
             && self.tls.is_some()
             && let Some(refused) = &t.refused_users
@@ -973,6 +1212,33 @@ impl Session {
             _ => &p.login.user_ok,
         };
         self.reply(r, &Extra::default()).await
+    }
+
+    /// Records a password that was refused without asking the policy: the command event hides
+    /// it, so this is the only event that has it.
+    fn refused_password(&mut self, password: Vec<u8>, served: bool) {
+        let unserved = self.unserved_user.as_ref().filter(|_| !served);
+        let user = unserved.or(self.user_raw.as_ref()).cloned();
+        self.credentials = self.credentials.saturating_add(1);
+        self.emit(FtpEventKind::Credential {
+            credential: CapturedCredential {
+                mechanism: "password".to_owned(),
+                username: user
+                    .as_deref()
+                    .map(|u| String::from_utf8_lossy(u).into_owned()),
+                domain: None,
+                workstation: None,
+                secret: match String::from_utf8(password) {
+                    Ok(password) => CapturedSecret::Plaintext { password },
+                    Err(e) => CapturedSecret::PlaintextBytes {
+                        password: e.into_bytes(),
+                    },
+                },
+            },
+            username_raw: user.unwrap_or_default(),
+            decision: AuthDecision::Reject,
+            served,
+        });
     }
 
     async fn cmd_pass(&mut self, arg: Option<&[u8]>) -> Flow {
@@ -1037,6 +1303,7 @@ impl Session {
             credential,
             username_raw: user.clone(),
             decision: decision.clone(),
+            served: true,
         });
         match decision {
             AuthDecision::Reject => {
@@ -1207,6 +1474,14 @@ impl Session {
         }
     }
 
+    /// Whether the session owns a node, as `chmod` requires. Always true when permissions
+    /// are not enforced.
+    pub(crate) fn owns(&self, meta: &crate::fs::FileMeta) -> bool {
+        self.unix
+            .as_ref()
+            .is_none_or(|id| id.uid == 0 || id.uid == meta.uid)
+    }
+
     /// Whether every directory above `path` grants search permission (the path can be
     /// reached). Always true when permissions are not enforced.
     pub(crate) async fn may_reach(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath) -> bool {
@@ -1222,6 +1497,67 @@ impl Session {
             cur = cur.join(c);
         }
         true
+    }
+
+    /// Whether Unix permissions let the session make `change` to `target`. Always true
+    /// without `unix_writes`.
+    pub(crate) async fn unix_allows(
+        &mut self,
+        fs: &dyn FtpFileSystem,
+        target: &FtpPath,
+        change: Change,
+    ) -> bool {
+        if !self.persona.unix_writes || self.unix.as_ref().is_none_or(|id| id.uid == 0) {
+            return true;
+        }
+        if !self.may_reach(fs, target).await {
+            return false;
+        }
+        let node = fs.stat(target).await.ok();
+        // Replacing a file asks the file, everything else its directory.
+        if change == Change::Content
+            && let Some(m) = &node
+            && !m.is_dir()
+        {
+            return self.may(m, 2);
+        }
+        match fs.stat(&target.parent()).await {
+            Ok(dir) if dir.is_dir() && self.may(&dir, 2) && self.may(&dir, 1) => {
+                let sticky = change == Change::Entry && dir.mode & 0o1000 != 0;
+                !sticky || self.owns(&dir) || node.is_none_or(|m| self.owns(&m))
+            }
+            _ => false,
+        }
+    }
+
+    /// Moves the modification time of the directory holding `path`, after an entry there
+    /// was made, removed or renamed (`unix_writes`).
+    pub(crate) async fn touch_parent(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath) {
+        if !self.persona.unix_writes {
+            return;
+        }
+        let now = self.now_unix();
+        if let Err(e) = fs.set_mtime(&path.parent(), now).await {
+            tracing::debug!(error = %e, "directory time not kept");
+        }
+    }
+
+    /// Gives a node the session has just created to its identity, with `mode` less the
+    /// umask (`unix_writes`). A filesystem that keeps neither is left as it is.
+    pub(crate) async fn claim_new(&mut self, fs: &dyn FtpFileSystem, path: &FtpPath, mode: u32) {
+        if !self.persona.unix_writes {
+            return;
+        }
+        let Some(id) = &self.unix else {
+            return;
+        };
+        let name = self.principal_name();
+        if let Err(e) = fs.set_owner(path, id.uid, id.gid, &name).await {
+            tracing::debug!(error = %e, "owner not kept");
+        }
+        if let Err(e) = fs.set_mode(path, mode & !self.umask).await {
+            tracing::debug!(error = %e, "mode not kept");
+        }
     }
 
     pub(crate) fn path_anomaly(&mut self, shapes: &[PathShape], raw: &[u8]) {
@@ -1313,6 +1649,11 @@ impl Session {
             path: Some(&shown),
             ..x
         };
+        // rmdir(2) refuses a path that ends in `.` (EINVAL) or `..` (ENOTEMPTY).
+        let last = arg.and_then(|a| a.split(|&b| b == b'/').rfind(|c| !c.is_empty()));
+        if op == FsOp::Rmdir && matches!(last, Some(b"." | b"..")) {
+            return self.reply(&r.fail, &x).await;
+        }
         if !self.can_write(&target, false) {
             let deny = self.persona.replies.permission_denied.clone();
             self.emit(FtpEventKind::FsChange {
@@ -1327,12 +1668,22 @@ impl Session {
             return self.reply(&r.fail, &x).await;
         };
         let now = self.now_unix();
-        let res = match op {
-            FsOp::Mkdir => fs.mkdir(&target, now).await,
-            FsOp::Rmdir => fs.remove_dir(&target).await,
-            FsOp::Delete => fs.remove_file(&target).await,
-            FsOp::Rename | FsOp::Chmod | FsOp::Copy => Err(FsError::Unsupported),
+        let res = if !self.unix_allows(fs.as_ref(), &target, Change::Entry).await {
+            Err(FsError::PermissionDenied)
+        } else {
+            match op {
+                FsOp::Mkdir => fs.mkdir(&target, now).await,
+                FsOp::Rmdir => fs.remove_dir(&target).await,
+                FsOp::Delete => fs.remove_file(&target).await,
+                FsOp::Rename | FsOp::Chmod | FsOp::Copy => Err(FsError::Unsupported),
+            }
         };
+        if res.is_ok() {
+            if op == FsOp::Mkdir {
+                self.claim_new(fs.as_ref(), &target, 0o777).await;
+            }
+            self.touch_parent(fs.as_ref(), &target).await;
+        }
         self.emit(FtpEventKind::FsChange {
             op,
             path: target.display_lossy(),
@@ -1375,12 +1726,17 @@ impl Session {
             arg: Some(mode_raw),
             ..Extra::default()
         };
-        let mode = std::str::from_utf8(mode_raw)
-            .ok()
-            .filter(|m| {
-                !m.is_empty() && m.len() <= 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))
-            })
-            .and_then(|m| u32::from_str_radix(m, 8).ok());
+        let mode = if c.lenient_mode {
+            (!mode_raw.is_empty()).then(|| parse_octal_prefix(mode_raw))
+        } else {
+            std::str::from_utf8(mode_raw)
+                .ok()
+                .filter(|m| {
+                    !m.is_empty() && m.len() <= 4 && m.bytes().all(|b| (b'0'..=b'7').contains(&b))
+                })
+                .and_then(|m| u32::from_str_radix(m, 8).ok())
+        };
+        let mode = mode.map(|m| m & c.mode_mask.unwrap_or(0o7777));
         let Some(mode) = mode.filter(|_| !path_raw.is_empty()) else {
             return self.reply(&c.bad_argument, &x).await;
         };
@@ -1394,11 +1750,13 @@ impl Session {
             path: Some(&shown),
             ..x
         };
-        let res = if !self.can_write(&target, false) || !self.may_reach(fs.as_ref(), &target).await
-        {
-            Err(FsError::PermissionDenied)
-        } else {
+        let allowed = self.can_write(&target, false)
+            && self.may_reach(fs.as_ref(), &target).await
+            && fs.stat(&target).await.map_or(true, |m| self.owns(&m));
+        let res = if allowed {
             fs.set_mode(&target, mode).await
+        } else {
+            Err(FsError::PermissionDenied)
         };
         self.emit(FtpEventKind::FsChange {
             op: FsOp::Chmod,
@@ -1431,7 +1789,10 @@ impl Session {
                 ..Extra::default()
             };
             let ok = self.may_reach(fs.as_ref(), &target).await
-                && fs.stat(&target).await.is_ok_and(|m| !m.is_dir());
+                && fs
+                    .stat(&target)
+                    .await
+                    .is_ok_and(|m| !m.is_dir() && self.may(&m, 4));
             self.cpfr = ok.then(|| target.clone());
             return self
                 .reply(if ok { &c.cpfr_ok } else { &c.cpfr_fail }, &x)
@@ -1525,7 +1886,20 @@ impl Session {
         }
         let now = self.now_unix();
         let res = match self.fs() {
-            Some(fs) => fs.rename(&from, &to, now).await,
+            Some(fs) => {
+                if self.unix_allows(fs.as_ref(), &from, Change::Entry).await
+                    && self.unix_allows(fs.as_ref(), &to, Change::Entry).await
+                {
+                    let res = fs.rename(&from, &to, now).await;
+                    if res.is_ok() {
+                        self.touch_parent(fs.as_ref(), &from).await;
+                        self.touch_parent(fs.as_ref(), &to).await;
+                    }
+                    res
+                } else {
+                    Err(FsError::PermissionDenied)
+                }
+            }
             None => Err(FsError::NotFound),
         };
         self.emit(FtpEventKind::FsChange {
@@ -1617,14 +1991,29 @@ impl Session {
         match words.as_slice() {
             [b"A"] | [b"A", b"N"] => {
                 self.xtype = XferType::Ascii;
+                self.ebcdic = None;
                 self.reply(&t.ascii, &x).await
             }
             [b"I"] => {
                 self.xtype = XferType::Image;
+                self.ebcdic = None;
                 self.reply(&t.image, &x).await
+            }
+            [b"E"] | [b"E", b"N"] if self.persona.commands.type_ebcdic.is_some() => {
+                let Some(e) = self.persona.commands.type_ebcdic.clone() else {
+                    return Flow::Continue;
+                };
+                // A text type: the conversions of TYPE A apply before the code page.
+                self.xtype = XferType::Ascii;
+                self.ebcdic = Some(match e.newline {
+                    EbcdicNewline::Nl => 0x15,
+                    EbcdicNewline::Lf => 0x25,
+                });
+                self.reply(&e.reply, &x).await
             }
             [b"L", b"8"] | [b"L8"] if t.local8.is_some() => {
                 self.xtype = XferType::Image;
+                self.ebcdic = None;
                 let r = t.local8.clone().unwrap_or_else(|| t.unknown.clone());
                 self.reply(&r, &x).await
             }
@@ -1838,6 +2227,11 @@ impl Session {
         let p = Arc::clone(&self.persona);
         let fs = self.fs()?;
         let meta = fs.stat(target).await.ok()?;
+        if !self.may_reach(fs.as_ref(), target).await
+            || (meta.is_dir() && !directory && !self.may(&meta, 4))
+        {
+            return None;
+        }
         let now = self.now_unix();
         let rules = &p.listing;
         let mut out = Vec::new();
@@ -1905,8 +2299,8 @@ impl Session {
             Err(f) => return self.path_fail(f, &m.not_found, &x).await,
         };
         let meta = match self.fs() {
-            Some(fs) => fs.stat(&target).await.ok(),
-            None => None,
+            Some(fs) if self.may_reach(fs.as_ref(), &target).await => fs.stat(&target).await.ok(),
+            _ => None,
         };
         let shown = self.display(&target);
         let x = Extra {
@@ -2001,7 +2395,10 @@ impl Session {
                 None,
             );
             match t.pipelined_after_auth {
-                AfterAuthInput::Discard => (self.ctl.discard_buffer() as u64, 0),
+                AfterAuthInput::Discard => {
+                    self.record_discarded();
+                    (pipelined as u64, 0)
+                }
                 AfterAuthInput::Process => (0, pipelined as u64),
             }
         } else {
@@ -2299,8 +2696,35 @@ pub(crate) fn stream_end(e: StreamError) -> EndReason {
     }
 }
 
+/// Where the password starts in a line that is `PASS` behind spaces or tabs, or with a tab
+/// after it.
+fn misread_pass(line: &[u8]) -> Option<usize> {
+    let start = line.iter().position(|&b| !matches!(b, b' ' | b'\t'))?;
+    let after = start.checked_add(4)?;
+    (line.get(start..after)?.eq_ignore_ascii_case(b"PASS")
+        && matches!(line.get(after), Some(b' ' | b'\t'))
+        && line.len() > after + 1)
+        .then_some(after + 1)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_password_behind_a_space_or_a_tab_is_found() {
+        for (line, at) in [
+            (&b" PASS pw"[..], Some(6)),
+            (b"\t\tpass pw", Some(7)),
+            (b"PASS\tpw", Some(5)),
+            (b" PASSWD pw", None),
+            (b" PASS", None),
+            (b" PASS ", None),
+            (b"USER PASS x", None),
+            (b"", None),
+        ] {
+            assert_eq!(super::misread_pass(line), at, "{line:?}");
+        }
+    }
+
     use super::parse_octal_prefix;
 
     #[test]

@@ -27,6 +27,11 @@ pub struct SmbDescriptor {
     /// The file tree behind each disk share of the engine persona that some session kind
     /// may connect to, by share name (case-insensitive).
     pub shares: BTreeMap<String, ShareSpec>,
+    /// The file tree of the home shares (the engine persona's `homes`): each persona account
+    /// that accepts `smb`, and the guest name when anonymous or guest sessions have a home,
+    /// gets a world of its own built from this. Absent: a home share cannot be connected.
+    #[serde(default)]
+    pub homes: Option<ShareSpec>,
     /// Filesystem errors the virtual filesystem distinguishes and SMB has no single answer
     /// for: which engine error (and so which persona status) each one becomes.
     pub errors: ErrorMap,
@@ -50,14 +55,27 @@ pub struct ShareSpec {
     /// `{{actor}}`, `{{path}}`).
     #[serde(default)]
     pub providers: BTreeMap<String, String>,
-    /// NTFS alternate data streams in the share's world: `name:stream` names a named data
-    /// stream of `name` (rsh-vfs `rules.alternate_streams`). `false` (the default) keeps the
-    /// manifest's own setting; `true` turns streams on even when the manifest leaves them
-    /// off. The SMB engine itself still refuses named streams in `CREATE` names and answers
-    /// stream-information queries from its persona, so the setting reaches what the world
-    /// holds (base entries and their streams) rather than what a client can open.
+    /// NTFS alternate data streams in the share: a client may then create, write, read and list
+    /// `name:stream` (rsh-vfs `rules.alternate_streams`). `false` (the default) keeps the
+    /// manifest's own setting, and a share whose manifest leaves streams off refuses such
+    /// names; `true` turns them on whatever the manifest says.
     #[serde(default)]
     pub alternate_streams: bool,
+    /// The order a directory lists its entries in. A server returns its disk's order, which
+    /// is not sorted: with `creation`, list the manifest in the order to be shown.
+    #[serde(default)]
+    pub listing: ListingOrder,
+}
+
+/// The order of a directory listing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ListingOrder {
+    /// By name, ignoring case.
+    #[default]
+    Name,
+    /// Manifest order, then the order entries were created in.
+    Creation,
 }
 
 /// An engine filesystem error, as the descriptor names it.
@@ -176,6 +194,11 @@ pub struct ServiceLimits {
     pub event_queue: usize,
     /// Events one session may publish; past it they are dropped and counted.
     pub max_events: u64,
+    /// Events of each kind of what the client did (credentials, commands, files, honeytokens,
+    /// outbound attempts) that nothing else can crowd out, within `max_events`. Absent: a
+    /// twentieth of it; never more than a fifth.
+    #[serde(default)]
+    pub kept_events: Option<u64>,
     /// Bytes of one written file kept in the recording (the overlay keeps the whole file
     /// within its quota).
     pub max_stored_file_bytes: u64,

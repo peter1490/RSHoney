@@ -15,6 +15,18 @@ use crate::state::SharedState;
 pub trait RedisHandler: Send + Sync + 'static {
     /// Receives every event, in order. Must not block.
     fn on_event(&self, conn: &ConnInfo, event: &RedisEvent);
+    /// A credential event: `false` when it could not be kept. The engine cuts a password out
+    /// of its other events only once a credential event that reports it was kept. Default:
+    /// [`Self::on_event`], kept.
+    fn on_credential(&self, conn: &ConnInfo, event: &RedisEvent) -> bool {
+        self.on_event(conn, event);
+        true
+    }
+    /// Resolves when the handler can take more events; awaited before the engine handles the
+    /// next message of the client. It must resolve within a bound. Default: at once.
+    fn wait_for_room(&self) -> BoxFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
     /// Verdict on credentials.
     fn auth_policy(&self) -> &dyn AuthPolicy;
     /// Seeded keyspace and per-principal overlays, shared by every connection to the decoy.

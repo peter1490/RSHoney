@@ -21,13 +21,24 @@ import {
   type MockContext,
 } from '@/api/mock/kit';
 import { HOSTILE } from '@/api/mock/hostile';
+import { labelledId } from '@/api/mock/world';
 import { illustrativeDocument } from '@/api/mock/objects';
 import type * as S from '@/api/schemas';
 import type { Rng } from '@/lib/random';
-import { CASE_CATALOG } from './catalog';
+import { CASE_CATALOG, EVIDENCE_EXPORT_CATALOG } from './catalog';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
+const DAY = 24 * HOUR;
+/** `case_legal_days` where no retention mock says otherwise. */
+const LEGAL_DAYS = 365;
+/** Largest artifact index the mock's file events name. */
+const NAMED_ARTIFACTS = 64;
+
+/** The `art_…` identifier the mock's file events give the world's artifact `index`. */
+export function artifactName(seed: number, index: number): string {
+  return labelledId(`${seed}:artifact-name:${index}`, 'art');
+}
 
 /** Name of the illustrative external case tool. */
 export const MOCK_CASE_TOOL = 'case-tool';
@@ -128,9 +139,26 @@ function rowOf(r: CaseRecord): S.CaseRow {
     created_at: v.created_at,
     updated_at: v.updated_at,
     closed_at: v.closed_at ?? null,
+    ...(v.legal_hold ? { legal_hold: v.legal_hold } : {}),
     revision: r.revision,
     etag: etagFor(v.id, r.revision),
   };
+}
+
+/**
+ * The digest an artifact item is stored under: a SHA-256 as given, or the file an `art_…`
+ * identifier names in the stored file events.
+ */
+function artifactDigestOf(ctx: MockContext, ref: string): string {
+  if (/^[0-9a-fA-F]{64}$/.test(ref)) return ref.toLowerCase();
+  const named = ctx.world.artifacts
+    .slice(0, NAMED_ARTIFACTS)
+    .find((a) => artifactName(ctx.seed, a.index) === ref);
+  if (named) return named.sha256;
+  const message =
+    "no stored event names a file by this identifier: paste the file's SHA-256 (64 " +
+    'hexadecimal characters) instead';
+  return problem('validation_failed', message, { errors: [field('ref_id', message)] });
 }
 
 /** Digests of the world's captured files that sessions dropped (`World.artifacts`), for artifact items. */
@@ -244,7 +272,16 @@ function seedCases(ctx: MockContext) {
     if (status !== 'open') {
       at += 30 * MINUTE;
       record(value, at, by, 'status', status);
-      if (status === 'closed') value.closed_at = iso(at);
+      if (status === 'closed') {
+        value.closed_at = iso(at);
+        value.retain_until = iso(at + LEGAL_DAYS * DAY);
+      }
+    }
+    if (i === 3) {
+      at += 15 * MINUTE;
+      const reason = 'Complaint filed: keep everything until the ruling.';
+      value.legal_hold = { reason, set_at: iso(at), set_by: 'dev-soc-lead' };
+      record(value, at, 'dev-soc-lead', 'legal_hold_set', reason);
     }
     if (i % 3 === 0) {
       at += 10 * MINUTE;
@@ -393,6 +430,17 @@ function registerPackage(
   });
 }
 
+const EXPORT_SPEC: ListSpec<S.EvidenceExport> = {
+  catalog: EVIDENCE_EXPORT_CATALOG,
+  fields: {
+    id: (e) => e.id,
+    requested_by: (e) => e.requested_by,
+    requested_at: (e) => e.requested_at,
+  },
+  freeText: (e) => [e.reason],
+  id: (e) => e.id,
+};
+
 function caseSpec(store: Map<string, CaseRecord>): ListSpec<S.CaseRow> {
   const items = (r: S.CaseRow) => store.get(r.id)?.value.items ?? [];
   return {
@@ -426,7 +474,7 @@ const AT_REF = {
 const REF_MESSAGE = {
   alert: 'not an alert identifier',
   session: 'not a session identifier',
-  artifact: 'an artifact identifier or a SHA-256',
+  artifact: 'an artifact is named by its SHA-256 (64 hexadecimal characters)',
   token_trip: 'not a token trip identifier',
 } as const;
 
@@ -455,10 +503,63 @@ export default defineMock((ctx) => {
   };
   const by = (p: { id: string } | null) => p?.id ?? 'unknown';
 
+  const holdRevision = (id: string) => {
+    const hold = store.get(id)?.value.legal_hold;
+    return hold ? Date.parse(hold.set_at) : null;
+  };
+  ctx.caseHolds = {
+    revision: holdRevision,
+    lift: (id, who) => {
+      const cur = load(id);
+      const next: CaseRecord['value'] = clone(cur.value);
+      delete next.legal_hold;
+      record(next, ctx.now, who, 'legal_hold_lifted');
+      next.updated_by = who;
+      next.updated_at = iso(ctx.now);
+      store.set(id, { value: next, revision: cur.revision + 1 });
+    },
+    kept: (id) => {
+      const c = store.get(id)?.value;
+      if (!c) return null;
+      if (c.legal_hold) return 'on legal hold';
+      if (c.status !== 'closed') return null;
+      const until = c.retain_until
+        ? Date.parse(c.retain_until)
+        : c.closed_at
+          ? Date.parse(c.closed_at) + (ctx.caseLegalDays?.() ?? LEGAL_DAYS) * DAY
+          : null;
+      return until === null || until > ctx.now ? 'closed and inside its legal period' : null;
+    },
+  };
+
+  /** The items as read now: an alert's cut list of sessions is said on its item. */
+  const readItems = (items: S.CaseItem[] | undefined): S.CaseItem[] =>
+    (items ?? []).map((item) => {
+      if (item.kind !== 'alert' || !item.ref_id) return item;
+      const found = ctx.alertSessions?.(item.ref_id);
+      return found ? { ...item, sessions_total: found.total } : item;
+    });
+  const read = (r: CaseRecord): S.CaseView => {
+    const view = viewOf(r);
+    return { ...view, items: readItems(view.items) };
+  };
+
   return {
-    catalogs: { listCases: CASE_CATALOG },
+    catalogs: { listCases: CASE_CATALOG, listCaseEvidenceExports: EVIDENCE_EXPORT_CATALOG },
     handlers: {
       listCases: (req) => listPage(req, [...store.values()].map(rowOf), spec),
+
+      listCaseEvidenceExports: (req) => {
+        const rec = load(req.path.id);
+        const rows = [...exports.values()]
+          .map((e) => e.view)
+          .filter((v) => v.case_id === rec.value.id)
+          .map(({ status: _status, ...row }) => {
+            void _status;
+            return row;
+          });
+        return listPage(req, rows, EXPORT_SPEC);
+      },
 
       createCase: (req) => {
         const b = req.body;
@@ -494,7 +595,28 @@ export default defineMock((ctx) => {
       },
 
       getCase: (req) => {
-        const view = viewOf(load(req.path.id));
+        const view = read(load(req.path.id));
+        return { status: 200, body: view, etag: view.etag };
+      },
+
+      holdCase: (req) => {
+        checkText('reason', req.body.reason, 1, 1000);
+        const cur = load(req.path.id);
+        // Said again on a held case: the hold stays as it is.
+        if (cur.value.legal_hold) {
+          const view = read(cur);
+          return { status: 200, body: view, etag: view.etag };
+        }
+        const who = by(req.principal);
+        const reason = req.body.reason.trim();
+        const next: CaseRecord['value'] = clone(cur.value);
+        next.legal_hold = { reason, set_at: iso(ctx.now), set_by: who };
+        record(next, ctx.now, who, 'legal_hold_set', reason);
+        next.updated_by = who;
+        next.updated_at = iso(ctx.now);
+        const r = { value: next, revision: cur.revision + 1 };
+        store.set(next.id, r);
+        const view = read(r);
         return { status: 200, body: view, etag: view.etag };
       },
 
@@ -536,11 +658,13 @@ export default defineMock((ctx) => {
             });
           next.resolution = b.resolution.trim();
           next.closed_at = iso(ctx.now);
+          next.retain_until = iso(ctx.now + (ctx.caseLegalDays?.() ?? LEGAL_DAYS) * DAY);
         } else if (status === 'closed') {
           if (b.resolution) next.resolution = b.resolution.trim();
         } else {
           next.resolution = null;
           next.closed_at = null;
+          delete next.retain_until;
         }
         next.status = status;
         const changes: [string, string | undefined][] = [];
@@ -563,7 +687,7 @@ export default defineMock((ctx) => {
         next.updated_at = iso(ctx.now);
         const r = { value: next, revision: cur.revision + 1 };
         store.set(next.id, r);
-        const view = viewOf(r);
+        const view = read(r);
         return { status: 200, body: view, etag: view.etag };
       },
 
@@ -593,7 +717,7 @@ export default defineMock((ctx) => {
             problem('validation_failed', 'no such session', {
               errors: [field('ref_id', 'no such session')],
             });
-          ref = b.kind === 'artifact' && r.length === 64 ? r.toLowerCase() : r;
+          ref = b.kind === 'artifact' ? artifactDigestOf(ctx, r) : r;
           text = b.text?.trim() || null;
         }
         const cur = load(req.path.id);
@@ -620,13 +744,15 @@ export default defineMock((ctx) => {
         next.updated_at = iso(ctx.now);
         const r = { value: next, revision: cur.revision + 1 };
         store.set(next.id, r);
+        const alert = b.kind === 'alert' && ref ? ctx.alertSessions?.(ref) : null;
         return {
           status: 201,
           body: {
             case_id: next.id,
-            item,
+            item: alert ? { ...item, sessions_total: alert.total } : item,
             case_revision: r.revision,
             case_etag: etagFor(next.id, r.revision),
+            ...(alert ? { evidence_sessions: alert.coverage } : {}),
           },
         };
       },

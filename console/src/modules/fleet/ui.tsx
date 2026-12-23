@@ -55,6 +55,11 @@ const SECTIONS: { to: string; label: string; match: (p: string) => boolean }[] =
   },
   { to: paths.sensors, label: 'Sensors', match: (p) => p.startsWith(paths.sensors) },
   {
+    to: paths.internalRanges,
+    label: 'Internal ranges',
+    match: (p) => p.startsWith(paths.internalRanges),
+  },
+  {
     to: paths.farmNodes,
     label: 'Farm nodes',
     match: (p) => p.startsWith(paths.farmNodes),

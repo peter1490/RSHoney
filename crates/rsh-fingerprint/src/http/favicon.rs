@@ -102,6 +102,17 @@ mod tests {
         assert_eq!(murmur3_32(b"abcde", 0), 3_902_511_862);
     }
 
+    /// SMHasher's verification of MurmurHash3 x86_32, the reference author's own check:
+    /// the keys `0..n` hashed with seed `256 - n`, then those hashes hashed together.
+    #[test]
+    fn murmur3_smhasher_verification_value() {
+        let key: Vec<u8> = (0..=255).collect();
+        let hashes: Vec<u8> = (0..256usize)
+            .flat_map(|n| murmur3_32(&key[..n], 256 - n as u32).to_le_bytes())
+            .collect();
+        assert_eq!(murmur3_32(&hashes, 0), 0xb0f5_7ee3);
+    }
+
     #[test]
     fn favicon_convention() {
         // Expected values computed with Python 3: mmh3.hash(codecs.encode(data, "base64")).

@@ -1,6 +1,8 @@
 //! Campaign templates ("ten FortiGate personas across three regions for 30 days", docs/05
-//! §2.9): declared with the infrastructure (port `Repository<CampaignTemplate>`), listed, and
-//! instantiated into decoys.
+//! §2.9): written through the API or declared with the infrastructure (port
+//! `Repository<CampaignTemplate>`), and instantiated into decoys. A template deploys nothing by
+//! itself: the two-person rule for internet exposure applies to what `apply` creates, whoever
+//! wrote the template.
 //!
 //! An internet-facing template yields drafts with a `lab` exposure and one two-person
 //! `decoy.exposure` request to file per decoy (the existing approval rule); other templates
@@ -26,21 +28,26 @@ use serde_json::{Value, json};
 use super::model::{ProfileVersion, ReleaseChannel};
 use super::state::{self, PublicationSummary};
 use super::{approval_required, exposure, mirror};
-use crate::app::{ApiJson, ApiPath, Ctx, ListReq};
+use crate::app::{ApiJson, ApiPath, Ctx, ListReq, tagged};
 use crate::audit::AuditEvent;
 use crate::authz::approvals::ApprovalKind;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
-use crate::etag::RecordMeta;
+use crate::etag::{IfMatch, RecordMeta, etag};
 use crate::list::FieldSet;
 use crate::modules::profiles::check_packs;
 use crate::modules::shared::{Resource, Stored, View, repo_of, repo_source};
-use crate::store::Repository;
+use crate::store::{Repository, Versioned};
 
 const SCAN: usize = 100_000;
 /// Most decoys one application creates.
 pub const MAX_DECOYS: u64 = 1000;
 /// Most addresses per decoy.
 pub const MAX_ADDRESSES_PER_DECOY: u32 = 16;
+/// Most placements of one template.
+const MAX_PLACEMENTS: usize = 64;
+/// Longest decoy name prefix.
+const MAX_PREFIX: usize = 48;
+const KIND: &str = "campaign_template";
 
 /// Where a template places decoys.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -189,7 +196,7 @@ pub async fn list(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError>
 }
 
 fn template_problems(t: &CampaignTemplate) -> Option<String> {
-    if t.placements.is_empty() || t.placements.len() > 64 {
+    if t.placements.is_empty() || t.placements.len() > MAX_PLACEMENTS {
         return Some("1 to 64 placements".into());
     }
     if t.placements.iter().any(|p| p.count == 0) {
@@ -206,10 +213,159 @@ fn template_problems(t: &CampaignTemplate) -> Option<String> {
     None
 }
 
+fn name_chars(p: &str) -> bool {
+    p.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 fn prefix_ok(p: &str) -> bool {
-    (1..=48).contains(&p.len())
-        && p.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    (1..=MAX_PREFIX).contains(&p.len()) && name_chars(p)
+}
+
+/// Refuses a template that could not be applied as written.
+async fn check_template(ctx: &Ctx, t: &CampaignTemplate) -> Result<(), ApiError> {
+    let bad = |field: &str, why: &str| Err(ApiError::invalid_field(field.to_owned(), why));
+    // A name is a path segment: `.` and `..` would not survive as one.
+    if !(1..=64).contains(&t.name.len()) || !name_chars(&t.name) || t.name.starts_with('.') {
+        return bad(
+            "name",
+            "1–64 characters of letters, digits, `.`, `_`, `-`, not starting with `.`",
+        );
+    }
+    if t.description.chars().count() > 4000 {
+        return bad("description", "at most 4000 characters");
+    }
+    if t.placements.is_empty() || t.placements.len() > MAX_PLACEMENTS {
+        return bad("placements", "1 to 64 placements");
+    }
+    let mut total = 0u64;
+    for (i, p) in t.placements.iter().enumerate() {
+        if p.sensor_group.trim().is_empty() || p.sensor_group.chars().count() > 64 {
+            return bad(
+                &format!("placements.{i}.sensor_group"),
+                "1 to 64 characters",
+            );
+        }
+        if p.count == 0 {
+            return bad(&format!("placements.{i}.count"), "at least one decoy");
+        }
+        total = total.saturating_add(u64::from(p.count));
+    }
+    if total > MAX_DECOYS {
+        return bad("placements", "at most 1000 decoys in all");
+    }
+    if !(1..=MAX_ADDRESSES_PER_DECOY).contains(&t.addresses_per_decoy) {
+        return bad("addresses_per_decoy", "1 to 16");
+    }
+    if t.surfaces.is_empty() || t.surfaces.len() > 64 {
+        return bad("surfaces", "1 to 64 surfaces");
+    }
+    if t.duration_days.is_some_and(|d| !(1..=3650).contains(&d)) {
+        return bad("duration_days", "1 to 3650 days");
+    }
+    if t.labels.len() > 32 {
+        return bad("labels", "at most 32 labels");
+    }
+    for (k, v) in &t.labels {
+        // `rsh.` labels are the platform's: they say which campaign a decoy belongs to.
+        if k.is_empty() || k.len() > 64 || k.starts_with("rsh.") || v.len() > 256 {
+            return bad(
+                "labels",
+                "names of 1 to 64 bytes not starting with `rsh.`, values of at most 256",
+            );
+        }
+    }
+    let version = repo_of::<ProfileVersion>(ctx)?
+        .get(&t.profile.to_string())
+        .await?;
+    match version.map(|v| v.value.spec.channel) {
+        None => {
+            return Err(ApiError::new(ErrorCode::PolicyViolation)
+                .detail(format!("profile version {} is not registered", t.profile)));
+        }
+        Some(ReleaseChannel::Withdrawn) => {
+            return Err(ApiError::new(ErrorCode::PolicyViolation)
+                .detail(format!("profile version {} is withdrawn", t.profile)));
+        }
+        Some(_) => {}
+    }
+    check_packs(ctx, &t.profile, &t.vuln_packs, "vuln_packs").await
+}
+
+async fn load(ctx: &Ctx, name: &str) -> Result<Versioned<CampaignTemplate>, ApiError> {
+    templates(ctx)?
+        .get(name)
+        .await?
+        .ok_or_else(|| ApiError::not_found("campaign template"))
+}
+
+fn answer(status: StatusCode, v: &Versioned<CampaignTemplate>) -> Response {
+    tagged(status, &etag(KIND, &v.value.name, v.revision), &v.value)
+}
+
+/// `GET /api/v1/fleet/templates/{id}`.
+pub async fn get(ctx: Ctx, ApiPath(name): ApiPath<String>) -> Result<Response, ApiError> {
+    Ok(answer(StatusCode::OK, &load(&ctx, &name).await?))
+}
+
+/// `POST /api/v1/fleet/templates`.
+pub async fn create(ctx: Ctx, ApiJson(t): ApiJson<CampaignTemplate>) -> Result<Response, ApiError> {
+    check_template(&ctx, &t).await?;
+    let repo = templates(&ctx)?;
+    if repo.get(&t.name).await?.is_some() {
+        return Err(ApiError::new(ErrorCode::AlreadyExists).detail("a template has this name"));
+    }
+    let name = t.name.clone();
+    ctx.audit_write(
+        AuditEvent::object(KIND, &name)
+            .action("fleet.template.create")
+            .after(&t),
+    )
+    .await?;
+    let v = repo.insert(&name, t).await?;
+    Ok(answer(StatusCode::CREATED, &v))
+}
+
+/// `PUT /api/v1/fleet/templates/{id}`.
+pub async fn replace(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(name): ApiPath<String>,
+    ApiJson(t): ApiJson<CampaignTemplate>,
+) -> Result<Response, ApiError> {
+    let cur = load(&ctx, &name).await?;
+    if_match.check(&etag(KIND, &name, cur.revision))?;
+    if t.name != name {
+        return Err(ApiError::invalid_field("name", "a template keeps its name"));
+    }
+    check_template(&ctx, &t).await?;
+    ctx.audit_write(
+        AuditEvent::object(KIND, &name)
+            .action("fleet.template.replace")
+            .before(&cur.value)
+            .after(&t),
+    )
+    .await?;
+    let v = templates(&ctx)?.update(&name, cur.revision, t).await?;
+    Ok(answer(StatusCode::OK, &v))
+}
+
+/// `DELETE /api/v1/fleet/templates/{id}`. Decoys already created from it stay as they are.
+pub async fn delete(
+    ctx: Ctx,
+    if_match: IfMatch,
+    ApiPath(name): ApiPath<String>,
+) -> Result<Response, ApiError> {
+    let cur = load(&ctx, &name).await?;
+    if_match.check(&etag(KIND, &name, cur.revision))?;
+    ctx.audit_write(
+        AuditEvent::object(KIND, &name)
+            .action("fleet.template.delete")
+            .before(&cur.value),
+    )
+    .await?;
+    templates(&ctx)?.delete(&name, cur.revision).await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 /// `POST /api/v1/fleet/templates/{id}/apply`.
@@ -234,7 +390,11 @@ pub async fn apply(
             "give a reason of 1 to 1000 characters",
         ));
     }
-    let prefix = body.name_prefix.clone().unwrap_or_else(|| tpl.name.clone());
+    // A template name may be longer than a prefix.
+    let prefix = body
+        .name_prefix
+        .clone()
+        .unwrap_or_else(|| tpl.name.chars().take(MAX_PREFIX).collect());
     if !prefix_ok(&prefix) {
         return Err(ApiError::invalid_field(
             "name_prefix",

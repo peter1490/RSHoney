@@ -22,6 +22,7 @@ import {
   SkeletonText,
   type BadgeTone,
 } from '@/components';
+import { withheldText } from '@/domain/withheld';
 import { EntityLink } from '@/investigation';
 import { formatBytes } from '@/lib/bytes';
 import { formatInt, formatTimestamp, truncateMiddle } from '@/lib/format';
@@ -175,12 +176,23 @@ function ArtifactsTable({ r }: { r: RecordingCustody }) {
                     <Badge tone="danger">Not held</Badge>
                   )}
                   {a.truncated && <Badge tone="warning">Cut by a limit</Badge>}
+                  {a.withheld && (
+                    <span title={withheldText(a.withheld)}>
+                      <Badge tone="warning">Withheld</Badge>
+                    </span>
+                  )}
                 </span>
               </td>
             </tr>
           ))}
         </tbody>
       </table>
+      {r.artifacts.some((a) => a.withheld) && (
+        <p className={styles.txMeta} role="note">
+          Artifacts marked Withheld are not served to you: they hold, or may hold, a credential.
+          Reading them takes the right to read clear passwords (credentials.cleartext).
+        </p>
+      )}
       {r.artifacts_truncated && (
         <p className={styles.txMeta}>The manifest lists more artifacts than shown (500 at most).</p>
       )}
@@ -246,7 +258,11 @@ export function CustodyCard({ detail }: { detail: SessionDetail }) {
   const location = useLocation();
   const audit = useOperationAccess('listAuditRecords');
   const q = useSessionCustody(detail.id);
-  const digests = detail.links.filter((l) => l.kind === 'capture').map((l) => l.sha256);
+  // The manifest and the recording's own files (not the bodies, which other sessions share).
+  const digests = [
+    ...detail.links.filter((l) => l.kind === 'capture').map((l) => l.sha256),
+    ...(q.data?.recording?.artifacts.filter((a) => a.kind !== 'body').map((a) => a.sha256) ?? []),
+  ];
   const auditLink = withGlobalParams(
     paths.auditQuery(custodyQuery(detail.id, digests)),
     location.search,

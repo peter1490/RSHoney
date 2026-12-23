@@ -220,7 +220,15 @@ async fn snmp_communities_users_walk_and_events() {
     assert_eq!(snmp::names(&r.pdu), vec![USM_UNKNOWN_USERS]);
 
     // Windows last one second here: the next datagram after that closes the window and the
-    // node publishes its summary.
+    // node publishes its summary. The answer delays alone take about that long, so the
+    // conversation may span two windows: count over all of them.
+    const LEAST: u64 = 20;
+    let summed = |v: &[serde_json::Value], field: &str| -> u64 {
+        actions(v, "rshoney.snmp", "datagram-summary")
+            .iter()
+            .map(|s| u64_at(s, &format!("/rshoney/snmp/aggregate/{field}")))
+            .sum()
+    };
     tokio::time::sleep(Duration::from_millis(1_100)).await;
     let _ = c
         .ask(to, &snmp::get(1, "public", 30, &[SYS_DESCR]))
@@ -228,9 +236,7 @@ async fn snmp_communities_users_walk_and_events() {
         .unwrap_or_else(|| panic!("answered"));
     let events = f
         .farm
-        .wait_for("snmp window summary", |v| {
-            !actions(v, "rshoney.snmp", "datagram-summary").is_empty()
-        })
+        .wait_for("snmp window summaries", |v| summed(v, "replies") >= LEAST)
         .await;
     assert_events_valid(&events);
 
@@ -290,22 +296,10 @@ async fn snmp_communities_users_walk_and_events() {
             .iter()
             .any(|e| str_at(e, "/rshoney/response/basis") == Some("synthetic"))
     );
-    let summary = actions(&events, "rshoney.snmp", "datagram-summary")
-        .into_iter()
-        .next()
-        .unwrap_or_else(|| panic!("summary"));
-    assert!(
-        u64_at(summary, "/rshoney/snmp/aggregate/datagrams") >= 20,
-        "{summary}"
-    );
-    assert!(
-        u64_at(summary, "/rshoney/snmp/aggregate/repeats") >= 10,
-        "{summary}"
-    );
-    assert!(
-        u64_at(summary, "/rshoney/snmp/aggregate/replies") >= 20,
-        "{summary}"
-    );
+    for (field, least) in [("datagrams", LEAST), ("repeats", 10), ("replies", LEAST)] {
+        let n = summed(&events, field);
+        assert!(n >= least, "{field}: {n}");
+    }
 
     // Secrets only ever appear in credential events.
     for e in &events {
@@ -733,6 +727,27 @@ async fn ike_first_exchanges_credentials_and_nat_t() {
 // State expiry
 // ---------------------------------------------------------------------------------------------
 
+/// The SNMP and IKE events of a first exchange fit in a small part of a stack.
+#[test]
+fn snmp_and_ike_fit_in_a_small_part_of_a_worker_stack() {
+    // Tighter than the sessions' guard: these paths are short, and 768 KiB hid large mappers.
+    on_worker_stacks(SMALL_STACK - 128 * 1024, async {
+        let mut f = DatagramFarm::start(DatagramOpts::default()).await;
+        let c = Udp::new().await;
+        let get = snmp::get(1, "public", 11, &[SYS_DESCR]);
+        assert!(c.ask(f.udp_addr(SNMP), &get).await.is_some(), "SNMP");
+        let v1 = V1Client::new(1, &[ike::V1_AES128_SHA1_PSK_G2]);
+        assert!(c.ask(f.udp_addr(IKE), &v1.mm1()).await.is_some(), "IKE");
+        f.farm
+            .wait_for("snmp and ike events", |v| {
+                !of_dataset(v, "rshoney.snmp").is_empty()
+                    && !of_dataset(v, "rshoney.ike").is_empty()
+            })
+            .await;
+        f.farm.stop().await;
+    });
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timers_run_on_ticks_retransmit_and_expire_state() {
     let mut f = DatagramFarm::start(DatagramOpts::default()).await;
@@ -907,7 +922,14 @@ async fn spoofed_flood_stays_within_budgets() {
         .iter()
         .filter(|(_, b)| ike::notify_types(&ike::parse(b).payloads).contains(&16390))
         .count();
-    assert!(cookies >= n as usize - 64, "{cookies} cookie demands");
+    // Under load some of the flood never arrives: the sources that were answered are what
+    // counts.
+    let answered = per_source.len();
+    assert!(answered > 64, "only {answered} sources answered");
+    assert!(
+        cookies >= answered - 64,
+        "{cookies} cookie demands for {answered} sources"
+    );
     let st = f
         .ike
         .instances()

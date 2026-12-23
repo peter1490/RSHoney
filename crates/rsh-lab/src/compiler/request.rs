@@ -13,7 +13,7 @@ use rsh_http::{
 };
 use rsh_profile::HttpRequestView;
 
-use crate::capture::model::ProbeRun;
+use crate::capture::model::{Dir, ProbeRun};
 use crate::capture::view::RunView;
 use crate::util::find;
 
@@ -310,12 +310,70 @@ pub fn eof_exchange(
     if !tail.incomplete || policy.eof.incomplete_head != rsh_http::OnEof::Delegate {
         return None;
     }
-    let raw = bytes::Bytes::copy_from_slice(tx.get(tail.tx.clone())?);
     let phase = rsh_http::Phase::Head;
+    delegated_head(
+        tx,
+        tail,
+        index,
+        UnparseableCause::Eof { phase },
+        Anomaly::IncompleteAtEof { phase },
+    )
+}
+
+/// The header timeout rule the engine applies to an incomplete head of `bytes`: before the
+/// request line has ended (leading empty lines do not count), the consequence is
+/// `header_before_request_line` when the policy sets it.
+pub fn header_rule(policy: &ConnPolicy, bytes: &[u8]) -> Option<rsh_http::TimeoutRule> {
+    let rule = policy.timeouts.header.as_ref()?;
+    let start = bytes
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
+    let line_ended = bytes.get(start..).is_some_and(|b| b.contains(&b'\n'));
+    Some(match &policy.timeouts.header_before_request_line {
+        Some(before) if !line_ended => rsh_http::TimeoutRule {
+            after_ms: rule.after_ms,
+            on_fire: before.clone(),
+        },
+        _ => rule.clone(),
+    })
+}
+
+/// The exchange the engine hands to the handler when the header timeout fires on an incomplete
+/// head and the policy delegates it (`timeouts.header.on_fire: delegate`, or
+/// `header_before_request_line` while the request line has not ended).
+pub fn timeout_exchange(
+    tx: &[u8],
+    tail: &Tail,
+    index: usize,
+    policy: &ConnPolicy,
+) -> Option<ExchangeView> {
+    let rule = header_rule(policy, tx.get(tail.tx.clone())?)?;
+    if !tail.incomplete || rule.on_fire != rsh_http::OnTimeout::Delegate {
+        return None;
+    }
+    let phase = rsh_http::Phase::Head;
+    delegated_head(
+        tx,
+        tail,
+        index,
+        UnparseableCause::Timeout { phase },
+        Anomaly::IncompleteAtTimeout { phase },
+    )
+}
+
+fn delegated_head(
+    tx: &[u8],
+    tail: &Tail,
+    index: usize,
+    cause: UnparseableCause,
+    anomaly: Anomaly,
+) -> Option<ExchangeView> {
+    let raw = bytes::Bytes::copy_from_slice(tx.get(tail.tx.clone())?);
     let u = Unparseable {
         raw: rsh_http::RawBytes(raw.clone()),
-        cause: UnparseableCause::Eof { phase },
-        anomalies: vec![Anomaly::IncompleteAtEof { phase }],
+        cause,
+        anomalies: vec![anomaly],
         partial: None,
         first_byte_us: None,
     };
@@ -333,7 +391,8 @@ pub fn eof_exchange(
 }
 
 /// [`split_exchanges`] of a run's client bytes, plus the exchange the engine delegates for an
-/// incomplete head the client half-closed after (format-2 `shutdown`), when the policy says so.
+/// incomplete head the client half-closed after (format-2 `shutdown`), or that the header
+/// timeout cut and the server answered, when the policy says so.
 pub fn split_run(
     tx: &[u8],
     run: &ProbeRun,
@@ -346,6 +405,13 @@ pub fn split_run(
     {
         ex.push(e);
         return (ex, None);
+    }
+    if ex.is_empty()
+        && run.events.iter().any(|e| e.dir == Dir::Rx)
+        && let Some(t) = &tail
+        && let Some(e) = timeout_exchange(tx, t, 0, policy)
+    {
+        return (vec![e], None);
     }
     (ex, tail)
 }

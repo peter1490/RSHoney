@@ -27,6 +27,21 @@ reach `rsh-api` (8443), the intake (6514, 4317) and NATS (4222) through internal
 load balancers on the private addresses of the environment file, with
 `externalTrafficPolicy: Local` so the NetworkPolicies see their addresses.
 
+**Events store.** One ClickHouse server ([base/data/clickhouse.yaml](base/data/clickhouse.yaml)):
+the store creates plain `MergeTree` tables, which replicas do not copy, so two
+servers would each hold part of the events and the retention pass would delete
+from one only. Back it up; it is not highly available. Its two accounts
+(`rsh_api`, `rsh_workers`) hold the grants of
+[rsh-api's README](../../crates/rsh-api/README.md) and nothing else, with
+passwords from `data/clickhouse/api` and `data/clickhouse/workers`. An
+administrator creates the database once (`CREATE DATABASE IF NOT EXISTS rsh`)
+before the first `rsh-api --migrate`.
+
+**Upgrades of rsh-api.** Stop every replica of the old version before
+`rsh-api --migrate`: one still running puts its delete rules back. Hosts of API
+replicas need synchronised clocks (NTP): the retention pass takes a lease dated
+by each host's clock.
+
 Installed separately (assumed, versions to pin at install): Envoy Gateway,
 cert-manager, External Secrets Operator, CloudNativePG, Altinity ClickHouse
 operator, NATS chart, Sigstore policy-controller, a CNI that enforces

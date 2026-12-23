@@ -1,0 +1,301 @@
+interim:
+- route: class.wordpress-forms-tls.notfound-POST.close-expect-100-continue-body1
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: class.wordpress-forms-tls.notfound-POST.plain-expect-100-continue-body1
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: class.wordpress-forms.notfound-POST.close-expect-100-continue-body1
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: class.wordpress-forms.notfound-POST.plain-expect-100-continue-body1
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-absent-chunked-hit.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-absent-cl0-miss1.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-absent-cl0-miss2.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-absent-cl0-miss3.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-close-chunked-hit.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-close-cl0-miss1.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-close-cl0-miss2.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms-tls.post-close-cl0-miss3.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-absent-chunked-hit.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-absent-cl0-miss1.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-absent-cl0-miss2.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-absent-cl0-miss3.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-close-chunked-hit.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-close-cl0-miss1.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-close-cl0-miss2.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: wordpress-forms.post-close-cl0-miss3.0
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf

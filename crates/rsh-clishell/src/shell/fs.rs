@@ -13,6 +13,7 @@ use std::fmt;
 
 use base64::Engine as _;
 use serde::{Deserialize, Deserializer, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::error::DialectError;
 
@@ -156,6 +157,18 @@ pub struct FileMeta {
     /// Device numbers of a device node.
     pub rdev: Option<(u32, u32)>,
     pub inode: u64,
+    /// Windows file attributes (`FILE_ATTRIBUTE_*` bits, see [`attribute`]), when the
+    /// filesystem stores them for this object. The Unix shell ignores them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attributes: Option<u32>,
+}
+
+/// The Windows attribute bits the `cmd` flavour knows.
+pub mod attribute {
+    pub const READONLY: u32 = 0x01;
+    pub const HIDDEN: u32 = 0x02;
+    pub const SYSTEM: u32 = 0x04;
+    pub const ARCHIVE: u32 = 0x20;
 }
 
 /// One directory entry.
@@ -222,6 +235,15 @@ pub struct Creator {
     pub now: i64,
 }
 
+/// A file after [`ShellFs::append`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Appended {
+    /// Its length in bytes.
+    pub size: u64,
+    /// SHA-256 of its content; `None` when the content could not be read back.
+    pub sha256: Option<[u8; 32]>,
+}
+
 /// The filesystem interface of the shell emulator. Synchronous: implementations hold the
 /// actor's tree in memory for the session (an overlay loaded before, persisted after).
 pub trait ShellFs: Send + Sync {
@@ -243,6 +265,38 @@ pub trait ShellFs: Send + Sync {
         append: bool,
         who: Creator,
     ) -> Result<(), FsError>;
+    /// Appends to a regular file, creating it with `who` if needed, and reports the file
+    /// as it then is. A file that would grow beyond `max` bytes is left alone
+    /// ([`FsError::TooLarge`]). The default reads the file back to hash it; an
+    /// implementation that keeps a running hash need not.
+    fn append(
+        &mut self,
+        path: &VPath,
+        data: &[u8],
+        max: usize,
+        who: Creator,
+    ) -> Result<Appended, FsError> {
+        let old = match self.stat(path) {
+            Ok(m) if m.kind == FileKind::File => m.size,
+            Ok(_) | Err(FsError::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        let new = old.saturating_add(data.len() as u64);
+        if new > max as u64 {
+            return Err(FsError::TooLarge);
+        }
+        self.write(path, data, true, who)?;
+        Ok(match self.read(path, max) {
+            Ok(full) => Appended {
+                size: full.len() as u64,
+                sha256: Some(Sha256::digest(&full).into()),
+            },
+            Err(_) => Appended {
+                size: self.stat(path).map_or(new, |m| m.size),
+                sha256: None,
+            },
+        })
+    }
     fn mkdir(&mut self, path: &VPath, who: Creator) -> Result<(), FsError>;
     /// Removes a non-directory, or a directory tree when `recursive`.
     fn remove(&mut self, path: &VPath, recursive: bool) -> Result<(), FsError>;
@@ -253,6 +307,13 @@ pub trait ShellFs: Send + Sync {
     fn set_owner(&mut self, path: &VPath, uid: u32, gid: u32) -> Result<(), FsError>;
     fn set_mtime(&mut self, path: &VPath, mtime: i64) -> Result<(), FsError>;
     fn symlink(&mut self, target: &str, link: &VPath, who: Creator) -> Result<(), FsError>;
+
+    /// Stores Windows attributes ([`FileMeta::attributes`]). The default refuses with
+    /// [`FsError::Invalid`].
+    fn set_attributes(&mut self, path: &VPath, attributes: u32) -> Result<(), FsError> {
+        let _ = (path, attributes);
+        Err(FsError::Invalid)
+    }
 
     /// Whether [`ShellFs::link`] creates hard links. When `false` (the default), `ln`
     /// without `-s` is reported as a miss instead of being emulated.
@@ -280,12 +341,42 @@ struct Content {
     data: Vec<u8>,
     /// Zero bytes logically following `data` (placeholders for large binaries).
     pad: u64,
+    /// The hash of the content so far, once something has been appended.
+    #[serde(skip)]
+    hash: RunningHash,
 }
+
+/// A cache, not part of the content: two files with the same bytes are equal whether or not
+/// either has been hashed.
+#[derive(Clone, Debug, Default)]
+struct RunningHash(Option<Sha256>);
+
+impl PartialEq for RunningHash {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RunningHash {}
 
 impl Content {
     fn len(&self) -> u64 {
         (self.data.len() as u64).saturating_add(self.pad)
     }
+}
+
+/// Levels a [`MemFs`] tree may have.
+const MAX_TREE_DEPTH: usize = 256;
+
+/// Levels below `node`.
+fn height(node: &Node) -> usize {
+    let mut deepest = 0;
+    let mut todo = vec![(node, 0usize)];
+    while let Some((n, level)) = todo.pop() {
+        deepest = deepest.max(level);
+        todo.extend(n.children.values().map(|c| (c, level + 1)));
+    }
+    deepest
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +443,7 @@ impl MemFs {
                     target: None,
                     rdev: None,
                     inode: 2,
+                    attributes: None,
                 },
                 content: None,
                 children: BTreeMap::new(),
@@ -449,6 +541,25 @@ impl MemFs {
                 other => fs.mknod(&path, other, e.rdev, who),
             };
             res.map_err(|err| DialectError::new(&loc, err.to_string()))?;
+            if let Some(letters) = &e.attributes {
+                let mut bits = 0;
+                for c in letters.chars() {
+                    bits |= match c.to_ascii_lowercase() {
+                        'r' => attribute::READONLY,
+                        'h' => attribute::HIDDEN,
+                        's' => attribute::SYSTEM,
+                        'a' => attribute::ARCHIVE,
+                        other => {
+                            return Err(DialectError::new(
+                                &loc,
+                                format!("unknown attribute {other:?}"),
+                            ));
+                        }
+                    };
+                }
+                fs.set_attributes(&path, bits)
+                    .map_err(|err| DialectError::new(&loc, err.to_string()))?;
+            }
             if let Some(n) = e.nlink
                 && let Ok((meta, _)) = fs.obj_mut(&path)
             {
@@ -604,6 +715,9 @@ impl MemFs {
             return Err(FsError::NoSpace);
         }
         let parent_path = self.real(&path.parent(), true)?;
+        if parent_path.components().len() >= MAX_TREE_DEPTH {
+            return Err(FsError::Invalid);
+        }
         let name = path.file_name().ok_or(FsError::Exists)?.to_owned();
         let is_dir = node.meta.kind == FileKind::Dir;
         let parent = self.lookup_mut(&parent_path).ok_or(FsError::NotFound)?;
@@ -655,6 +769,7 @@ impl MemFs {
                     target: None,
                     rdev,
                     inode,
+                    attributes: None,
                 },
                 content: None,
                 children: BTreeMap::new(),
@@ -749,10 +864,12 @@ impl ShellFs for MemFs {
                         target: None,
                         rdev: None,
                         inode,
+                        attributes: None,
                     },
                     content: Some(Content {
                         data: Vec::new(),
                         pad: 0,
+                        hash: RunningHash::default(),
                     }),
                     children: BTreeMap::new(),
                     link: None,
@@ -771,6 +888,7 @@ impl ShellFs for MemFs {
         let content = content.get_or_insert(Content {
             data: Vec::new(),
             pad: 0,
+            hash: RunningHash::default(),
         });
         let old = content.data.len() as u64;
         let new_len = if append {
@@ -792,15 +910,59 @@ impl ShellFs for MemFs {
                 content.pad = 0;
             }
             content.data.extend_from_slice(data);
+            if let Some(h) = &mut content.hash.0 {
+                h.update(data);
+            }
         } else {
             content.data = data.to_vec();
             content.pad = 0;
+            content.hash = RunningHash::default();
         }
         meta.size = content.len();
         meta.blocks = blocks_for(meta.size);
         meta.mtime = who.now;
         self.used_bytes = new_used;
         Ok(())
+    }
+
+    fn append(
+        &mut self,
+        path: &VPath,
+        data: &[u8],
+        max: usize,
+        who: Creator,
+    ) -> Result<Appended, FsError> {
+        let old = match self.node(path, true) {
+            Ok(n) => self.content_of(n).map_or(0, Content::len),
+            Err(FsError::NotFound) => 0,
+            Err(e) => return Err(e),
+        };
+        if old.saturating_add(data.len() as u64) > max as u64 {
+            return Err(FsError::TooLarge);
+        }
+        self.write(path, data, true, who)?;
+        let real = self.real(path, true)?;
+        let (meta, content) = self.obj_mut(&real)?;
+        if meta.kind != FileKind::File {
+            // What a device or pipe swallowed is all there is to describe.
+            return Ok(Appended {
+                size: data.len() as u64,
+                sha256: Some(Sha256::digest(data).into()),
+            });
+        }
+        let Some(content) = content else {
+            return Err(FsError::Invalid);
+        };
+        // Hashed once from the start, then only what each append adds.
+        let hasher = content.hash.0.get_or_insert_with(|| {
+            let mut h = Sha256::new();
+            h.update(&content.data);
+            h
+        });
+        Ok(Appended {
+            size: content.data.len() as u64,
+            sha256: Some(hasher.clone().finalize().into()),
+        })
     }
 
     fn mkdir(&mut self, path: &VPath, who: Creator) -> Result<(), FsError> {
@@ -820,6 +982,7 @@ impl ShellFs for MemFs {
                     target: None,
                     rdev: None,
                     inode,
+                    attributes: None,
                 },
                 content: None,
                 children: BTreeMap::new(),
@@ -892,6 +1055,12 @@ impl ShellFs for MemFs {
                 return Ok(());
             }
         }
+        // Moving one deep tree into another must not add up without end: walks over the
+        // tree, its copy and its drop are recursive.
+        let height = self.lookup(&src_real).map_or(0, height);
+        if to_real.components().len().saturating_add(height) > MAX_TREE_DEPTH {
+            return Err(FsError::Invalid);
+        }
         let parent = self.lookup_mut(&from_parent).ok_or(FsError::NotFound)?;
         let node = parent
             .children
@@ -938,6 +1107,13 @@ impl ShellFs for MemFs {
         Ok(())
     }
 
+    fn set_attributes(&mut self, path: &VPath, attributes: u32) -> Result<(), FsError> {
+        let real = self.real(path, true)?;
+        let (meta, _) = self.obj_mut(&real)?;
+        meta.attributes = Some(attributes);
+        Ok(())
+    }
+
     fn symlink(&mut self, target: &str, link: &VPath, who: Creator) -> Result<(), FsError> {
         let inode = self.alloc_inode();
         self.insert_node(
@@ -955,6 +1131,7 @@ impl ShellFs for MemFs {
                     target: Some(target.to_owned()),
                     rdev: None,
                     inode,
+                    attributes: None,
                 },
                 content: None,
                 children: BTreeMap::new(),
@@ -1091,6 +1268,9 @@ pub struct FsEntrySpec {
     pub nlink: Option<u32>,
     #[serde(default)]
     pub rdev: Option<(u32, u32)>,
+    /// Windows attributes as letters: `r` read-only, `h` hidden, `s` system, `a` archive.
+    #[serde(default)]
+    pub attributes: Option<String>,
     /// Makes this entry a hard link to the earlier entry at this absolute path (it shares
     /// that entry's metadata and content; other fields are ignored).
     #[serde(default)]

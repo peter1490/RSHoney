@@ -99,6 +99,9 @@ pub struct CursorConfig {
     pub scroll_by_default: bool,
     /// Error key: the cursor does not exist.
     pub missing_error: String,
+    /// Error key: `CLOSE` of a cursor that does not exist. `None`: `missing_error`.
+    #[serde(default)]
+    pub close_missing_error: Option<String>,
     /// Error key: a cursor of that name exists already.
     pub exists_error: String,
     /// Error key: a cursor without `WITH HOLD` declared outside a transaction block (`None`:
@@ -107,6 +110,10 @@ pub struct CursorConfig {
     pub no_transaction_error: Option<String>,
     /// Error key: a backward move on a cursor that cannot scroll.
     pub no_scroll_error: String,
+    /// Error key: a move that would restart a cursor that cannot scroll (`ABSOLUTE` to a row
+    /// near the start, `ABSOLUTE 0`). `None`: `no_scroll_error`.
+    #[serde(default)]
+    pub rewind_error: Option<String>,
     /// Error key: the declared statement returns no rows (`None`: the `DECLARE` is a miss).
     #[serde(default)]
     pub not_query_error: Option<String>,
@@ -137,6 +144,34 @@ pub struct RoleConfig {
     /// `value`) after a switch (`is_superuser`).
     #[serde(default)]
     pub follow_role: Vec<String>,
+    /// The engine answers `SET ROLE`, `SET SESSION AUTHORIZATION` and their `RESET` itself.
+    /// `None`: they are answered by the responder, which only records the change.
+    #[serde(default)]
+    pub switching: Option<RoleSwitching>,
+}
+
+/// The roles that exist and who may become which of them. A superuser (see
+/// [`PgPersona::superusers`]) may `SET ROLE` to any of them; other roles only to themselves and
+/// those listed for them in `members`. Only the authenticated user's own superuser attribute
+/// lets it change the session authorization. Error variables: `name`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleSwitching {
+    /// Roles that exist.
+    pub roles: Vec<String>,
+    /// Roles each role is a member of (may `SET ROLE` to).
+    #[serde(default)]
+    pub members: BTreeMap<String, Vec<String>>,
+    /// Error key: the role does not exist.
+    pub unknown_error: String,
+    /// Error key: `SET ROLE` refused.
+    pub set_role_denied_error: String,
+    /// Error key: `SET SESSION AUTHORIZATION` refused.
+    pub authorization_denied_error: String,
+    /// Command tag of `SET`.
+    pub set_tag: String,
+    /// Command tag of `RESET`.
+    pub reset_tag: String,
 }
 
 /// Protocol version handling.
@@ -247,6 +282,11 @@ pub struct ReplicationConfig {
     /// connection (`None`: `miss`, as on other connections).
     #[serde(default)]
     pub physical_sql_error: Option<String>,
+    /// First words of the commands a physical replication connection runs (any case). Other
+    /// statements are never offered to the responder, so they get `physical_sql_error`.
+    /// Empty: every statement is offered to it, and only misses get that error.
+    #[serde(default)]
+    pub commands: Vec<String>,
     /// Error key for an extended-protocol message (`Parse`, `Bind`…) on a replication
     /// connection (`None`: handled as on other connections).
     #[serde(default)]
@@ -255,6 +295,14 @@ pub struct ReplicationConfig {
     /// handled as on other connections).
     #[serde(default)]
     pub function_call_error: Option<String>,
+    /// Error key sent after authentication to a role that may not replicate (`None`: any
+    /// role that an authentication rule admits may).
+    #[serde(default)]
+    pub role_denied_error: Option<String>,
+    /// Roles with the replication attribute (used with `role_denied_error`; superusers always
+    /// have it).
+    #[serde(default)]
+    pub roles: Vec<String>,
 }
 
 /// One `ParameterStatus` entry.
@@ -403,6 +451,9 @@ pub enum Method {
     Gss,
     /// SSPI (`AuthenticationSSPI`), handled like [`Method::Gss`].
     Sspi,
+    /// SASL OAUTHBEARER (RFC 7628): the client's bearer token is captured and the policy
+    /// decides. Needs [`AuthConfig::oauth`].
+    Oauth,
 }
 
 /// GSSAPI and SSPI authentication.
@@ -471,6 +522,23 @@ pub struct AuthConfig {
     /// GSSAPI and SSPI parameters.
     #[serde(default)]
     pub gss: GssAuthConfig,
+    /// OAUTHBEARER parameters (required by a rule with [`Method::Oauth`]).
+    #[serde(default)]
+    pub oauth: Option<OauthConfig>,
+}
+
+/// OAUTHBEARER.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OauthConfig {
+    /// The error result (RFC 7628 section 3.2.2), sent to a client that has no token yet or
+    /// whose token is refused: the JSON document with the discovery URL and scope. A
+    /// template, so its own braces are written `{{` and `}}`. The failure that follows is
+    /// the error `oauth_auth_failed` (or `auth_failed`).
+    pub error_result: Template,
+    /// Largest token message, length word included (`None`: `limits.auth_message_max`).
+    #[serde(default)]
+    pub max_token_bytes: Option<u32>,
 }
 
 /// What to do with SCRAM channel binding the engine cannot verify (no expected value).
@@ -692,6 +760,21 @@ pub struct Limits {
     pub max_input_bytes: u64,
     /// Most bytes of a statement or parameter kept in events.
     pub max_event_bytes: usize,
+    /// Once a reply cannot be written, how long, in milliseconds, what the client had already
+    /// sent is still read and recorded. Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 /// A timeout and what is sent when it fires.
@@ -840,6 +923,7 @@ pub const REQUIRED_ERRORS: &[&str] = &[
 /// Error keys the engine uses when the persona defines them, with the key it falls back to
 /// otherwise (`None`: nothing is sent, or the behaviour described).
 pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
+    ("oauth_auth_failed", "auth_failed"),
     (
         "unsupported_protocol_legacy",
         "unsupported_protocol (protocol 1 or 2)",
@@ -875,6 +959,12 @@ pub const OPTIONAL_ERRORS: &[(&str, &str)] = &[
     ("shutdown", "silent close"),
     ("query_canceled", "none: cancel requests are not acted upon"),
     (
+        "set_local_no_transaction",
+        "nothing: the notice of `SET LOCAL` outside a block",
+    ),
+    ("gss_auth_failed", "auth_failed (GSSAPI)"),
+    ("sspi_auth_failed", "auth_failed (SSPI)"),
+    (
         "gss_unexpected_message",
         "password_unexpected_message (GSSAPI, SSPI)",
     ),
@@ -909,6 +999,7 @@ const PERSONA_PLACEHOLDERS: &[&str] = &[
     "flag",
     "current_user",
     "session_user",
+    "position",
 ];
 const PERSONA_PREFIXES: &[&str] = &["fact.", "startup.", "setting."];
 
@@ -1005,6 +1096,7 @@ impl PgPersona {
                 ("physical_sql_error", &r.physical_sql_error),
                 ("extended_query_error", &r.extended_query_error),
                 ("function_call_error", &r.function_call_error),
+                ("role_denied_error", &r.role_denied_error),
             ] {
                 if let Some(k) = k {
                     need(&format!("startup.replication.{field}"), k)?;
@@ -1018,6 +1110,8 @@ impl PgPersona {
                 ("no_scroll_error", Some(&c.no_scroll_error)),
                 ("no_transaction_error", c.no_transaction_error.as_ref()),
                 ("not_query_error", c.not_query_error.as_ref()),
+                ("rewind_error", c.rewind_error.as_ref()),
+                ("close_missing_error", c.close_missing_error.as_ref()),
             ] {
                 if let Some(k) = k {
                     need(&format!("cursors.{field}"), k)?;
@@ -1042,6 +1136,23 @@ impl PgPersona {
                 return Err(perr(
                     "roles.follow_role",
                     format!("setting `{n}` is not defined"),
+                ));
+            }
+        }
+        if let Some(r) = &self.roles.switching {
+            need("roles.switching.unknown_error", &r.unknown_error)?;
+            need(
+                "roles.switching.set_role_denied_error",
+                &r.set_role_denied_error,
+            )?;
+            need(
+                "roles.switching.authorization_denied_error",
+                &r.authorization_denied_error,
+            )?;
+            if r.roles.is_empty() {
+                return Err(perr(
+                    "roles.switching.roles",
+                    "at least one role is required",
                 ));
             }
         }
@@ -1110,6 +1221,16 @@ impl PgPersona {
         {
             return Err(perr("auth.scram.tls_server_end_point", "not hex"));
         }
+        match &self.auth.oauth {
+            Some(o) => o
+                .error_result
+                .check(&known_placeholder)
+                .map_err(|r| perr("auth.oauth.error_result", r.to_string()))?,
+            None if self.auth.rules.iter().any(|r| r.method == Method::Oauth) => {
+                return Err(perr("auth.oauth", "required by a rule with method `oauth`"));
+            }
+            None => {}
+        }
         for (i, st) in self.settings.iter().enumerate() {
             let p = format!("settings[{i}]");
             st.value
@@ -1156,6 +1277,12 @@ impl PgPersona {
         if l.max_fields == 0 || l.max_statements == 0 || l.max_tokens == 0 || l.max_event_bytes == 0
         {
             return Err(perr("limits", "counts must be positive"));
+        }
+        if l.close_grace_ms > 60_000 {
+            return Err(perr("limits.close_grace_ms", "must be at most 60000"));
+        }
+        if l.close_grace_bytes > 1 << 24 {
+            return Err(perr("limits.close_grace_bytes", "must be at most 16 MiB"));
         }
         let t = &self.timeouts;
         for (path, to) in [

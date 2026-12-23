@@ -1,7 +1,8 @@
-# rsh-api (zone z3_api). Ports from the zone model: 8080 people (behind the
-# SSO proxy), 8443 nodes (farm configuration pull, mTLS), 9464 metrics.
-# ASSUMED until rsh-api defines them: health paths /healthz and /readyz on
-# 8080, configuration through RSH_API_* environment variables.
+# rsh-api (zone z3_api). Port 8080 people (behind the SSO proxy); 8443 nodes
+# (farm and sensor pull of desired state and kill switches, TLS) and 9464
+# metrics, both served by the node-gateway sidecar, which forwards only those
+# routes to the API's own listener. Settings: rsh-api-config.yaml.
+# rsh-api's /metrics needs an API key with admin.manage.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -56,21 +57,32 @@ spec:
         - name: rsh-api
           image: registry.example.net/rsh/rsh-api@sha256:0000000000000000000000000000000000000000000000000000000000000000
           imagePullPolicy: IfNotPresent
-          args: ["serve", "--config", "/etc/rsh/api/api.yaml"]
+          args: ["--config", "/etc/rsh/api/api.toml"]
           env:
-            - name: RSH_API_DATABASE_URL_FILE
+            - name: RSH_DATABASE_URL_FILE
               value: /var/run/secrets/rsh/postgres/uri
-            - name: RSH_API_OIDC_ISSUER
-              value: https://idp.example.net
-            - name: RSH_API_REQUIRE_MFA
-              value: "true"
+            - name: RSH_CLICKHOUSE_URL
+              value: https://clickhouse-rsh-events.rsh-data.svc.cluster.local:8443
+            - name: RSH_CLICKHOUSE_DATABASE
+              value: rsh
+            - name: RSH_CLICKHOUSE_USER
+              value: rsh_api
+            - name: RSH_CLICKHOUSE_PASSWORD_FILE
+              value: /var/run/secrets/rsh/stores/clickhouse-password
+            - name: RSH_S3_ENDPOINT
+              value: https://objects.example.net
+            - name: RSH_S3_REGION
+              value: eu-example-1
+            - name: RSH_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: rsh-api-stores
+                  key: s3-access-key-id
+            - name: RSH_S3_SECRET_ACCESS_KEY_FILE
+              value: /var/run/secrets/rsh/stores/s3-secret-access-key
           ports:
             - name: people
               containerPort: 8080
-            - name: nodes
-              containerPort: 8443
-            - name: metrics
-              containerPort: 9464
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -105,25 +117,109 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            - name: config
+              mountPath: /etc/rsh/api
+              readOnly: true
+            - name: api-keys
+              mountPath: /var/run/secrets/rsh/api-keys
+              readOnly: true
             - name: postgres
               mountPath: /var/run/secrets/rsh/postgres
+              readOnly: true
+            - name: stores
+              mountPath: /var/run/secrets/rsh/stores
+              readOnly: true
+        # TLS for the nodes and the metrics scraper (node-gateway.Caddyfile).
+        - name: node-gateway
+          image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          imagePullPolicy: IfNotPresent
+          args: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+          ports:
+            - name: nodes
+              containerPort: 8443
+            - name: metrics
+              containerPort: 9464
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 20m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          livenessProbe:
+            tcpSocket:
+              port: nodes
+            periodSeconds: 10
+          readinessProbe:
+            tcpSocket:
+              port: nodes
+            periodSeconds: 5
+          volumeMounts:
+            - name: node-gateway
+              mountPath: /etc/caddy
               readOnly: true
             - name: nodes-tls
               mountPath: /var/run/secrets/rsh/nodes-tls
               readOnly: true
+            - name: metrics-key
+              mountPath: /var/run/secrets/rsh/metrics-key
+              readOnly: true
+            - name: caddy-data
+              mountPath: /data
+            - name: caddy-config
+              mountPath: /config
       volumes:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+        - name: config
+          configMap:
+            name: rsh-api-config
+        - name: node-gateway
+          configMap:
+            name: rsh-api-node-gateway
+        # Root-owned and group-readable through fsGroup: the API refuses a
+        # sealing key file that others can read.
+        - name: api-keys
+          secret:
+            secretName: rsh-api-keys
+            defaultMode: 0440
         - name: postgres
           secret:
             secretName: rsh-state-app
+            defaultMode: 0440
             items:
               - key: uri
                 path: uri
+        - name: stores
+          secret:
+            secretName: rsh-api-stores
+            defaultMode: 0440
         - name: nodes-tls
           secret:
             secretName: rsh-api-nodes-tls
+            defaultMode: 0440
+        # Created after the first sign-in (deploy/README.md, "Monitoring"):
+        # until then the API answers 401 and RshTargetDown says so.
+        - name: metrics-key
+          secret:
+            secretName: rsh-api-metrics-key
+            defaultMode: 0440
+            optional: true
+        - name: caddy-data
+          emptyDir:
+            sizeLimit: 8Mi
+        - name: caddy-config
+          emptyDir:
+            sizeLimit: 8Mi
 ---
 apiVersion: v1
 kind: Service
@@ -171,3 +267,59 @@ spec:
   selector:
     matchLabels:
       app.kubernetes.io/name: rsh-api
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rsh-api-node-gateway
+  namespace: rsh-control
+  labels:
+    app.kubernetes.io/name: rsh-api
+data:
+  # TLS ends here; nodes authenticate with their bearer token (no node client
+  # presents a certificate today).
+  Caddyfile: |
+    {
+      admin off
+      auto_https off
+      persist_config off
+      servers {
+        timeouts {
+          read_header 10s
+          idle 2m
+        }
+      }
+    }
+    :8443 {
+      tls /var/run/secrets/rsh/nodes-tls/tls.crt /var/run/secrets/rsh/nodes-tls/tls.key {
+        protocols tls1.2 tls1.3
+      }
+      request_body {
+        max_size 1MB
+      }
+      handle /api/v1/nodes/* {
+        reverse_proxy 127.0.0.1:8080
+      }
+      handle {
+        respond 404
+      }
+    }
+    # /metrics needs an API key with admin.manage. It is added here, to this
+    # one request, so that the monitoring stack never holds it; the port is
+    # open to that stack only (NetworkPolicy, flow monitoring-scrape).
+    :9464 {
+      handle /metrics {
+        @get method GET
+        handle @get {
+          reverse_proxy 127.0.0.1:8080 {
+            header_up Authorization "Bearer {file./var/run/secrets/rsh/metrics-key/api-key}"
+          }
+        }
+        handle {
+          respond 405
+        }
+      }
+      handle {
+        respond 404
+      }
+    }

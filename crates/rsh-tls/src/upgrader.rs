@@ -55,7 +55,7 @@ impl PersonaUpgrader {
         }
     }
 
-    /// Resumes TLS ≤ 1.2 sessions from `cache` and stores new ones there, as the persona's
+    /// Resumes sessions from `cache` and stores new ones there, as the persona's
     /// `sessions` rules allow. Share one cache between the upgraders whose clients should
     /// be able to resume each other's sessions (an FTP control connection and its data
     /// connections, every connection of a listener).

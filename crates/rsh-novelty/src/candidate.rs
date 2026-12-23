@@ -152,6 +152,10 @@ pub struct Candidate {
     pub follow_ups: Vec<FollowUpEvidence>,
     /// Trait kinds seen across all observations.
     pub feature_kinds: BTreeSet<FeatureKind>,
+    /// An observation of this candidate was not analysed in full (padded, or simply large):
+    /// what the traits show may not be all there is.
+    #[serde(default)]
+    pub truncated: bool,
     /// Behaviour when closed, to detect material change.
     pub closed_digest: Option<BehaviourDigest>,
     /// Ids of verdicts applied (capped at 64).

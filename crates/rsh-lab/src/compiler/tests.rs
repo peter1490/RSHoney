@@ -120,6 +120,7 @@ fn route(id: &str, target: &str, status: &str) -> RouteSpec {
         handoff: false,
         evidence: None,
         before_body: None,
+        forms: Vec::new(),
     }
 }
 
@@ -249,4 +250,48 @@ fn requests_with_a_withheld_body_are_not_complete() {
     let r = crate::analysis::tests::run(0, 1, "p", 0, &[exchange(withheld)], &[]);
     let (ex, _) = request::split_exchanges(&r.tx, &request::send_bounds(&r.run), &policy);
     assert!(!plan::requests_complete(&r, &ex), "{ex:?}");
+}
+
+#[test]
+fn route_files_too_large_for_the_loader_are_split_in_order() {
+    let routes: Vec<RouteSpec> = (0..9)
+        .map(|i| route(&format!("r{i}"), &format!("/{i}"), "HTTP/1.1 200 OK"))
+        .collect();
+    let one = route_files(&routes, usize::MAX).unwrap();
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].0, "routes/compiled.yaml");
+    let most = one[0].1.len() / 3;
+    let parts = route_files(&routes, most).unwrap();
+    assert!(parts.len() > 2, "{}", parts.len());
+    // Path order is the order of the routes, which the loader keeps.
+    let names: Vec<&String> = parts.iter().map(|(n, _)| n).collect();
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names, sorted);
+    let mut ids = Vec::new();
+    for (name, text) in &parts {
+        assert!(text.len() <= most, "{} > {most}", text.len());
+        let file: RouteFileSpec = rsh_profile::spec::from_yaml(name, text.as_bytes()).unwrap();
+        ids.extend(file.routes.into_iter().map(|r| r.id));
+    }
+    let expected: Vec<String> = routes.iter().map(|r| r.id.clone()).collect();
+    assert_eq!(ids, expected);
+    assert!(route_files(&[], most).unwrap().is_empty());
+}
+
+#[test]
+fn a_replay_sends_the_persona_facts_and_keeps_those_the_persona_does_not_hold() {
+    let reference: crate::target::TargetDef = serde_yaml_ng::from_str(
+        "ref: illustrative\nvariant: A\nhost: a.test\nservices: {}\n\
+         facts: { host: [ref-01], users.emails: [a@a.test] }\n",
+    )
+    .unwrap();
+    let t = candidate_target(
+        &reference,
+        &serde_json::json!({"host": "decoy-01"}),
+        "replica",
+    );
+    assert_eq!(t.variant, "replica");
+    assert_eq!(t.facts["host"], ["decoy-01"]);
+    assert_eq!(t.facts["users.emails"], ["a@a.test"]);
 }

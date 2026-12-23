@@ -1,0 +1,197 @@
+{
+ "generator": "MIT Kerberos 1.22.5 libkrb5 (krb5_c_prf, krb5_c_fx_cf2_simple) through tests/docker/ref/kref.c, image rsh-proto-kerberos-ref:1",
+ "prf": [
+  {
+   "etype": 17,
+   "key": "1425364758697a8b9cadbecfe0f10213",
+   "input": "74657374",
+   "output": "bc91149bf2ab77d7e25b348f0a8ed745"
+  },
+  {
+   "etype": 18,
+   "key": "33445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f203142",
+   "input": "74657374",
+   "output": "233f6ab881c36402ea74a108b5bb4919"
+  },
+  {
+   "etype": 19,
+   "key": "5263748596a7b8c9daebfc0d1e2f4051",
+   "input": "74657374",
+   "output": "c54ee94ea52dd7b27061b7ebeadf6ae664f7d9096c01e9dd42474d973ecc7d52"
+  },
+  {
+   "etype": 20,
+   "key": "718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f80",
+   "input": "74657374",
+   "output": "ac6a3fd6dcc0dab3f278d34a3aebf428f85d19a151fb4829c47a68fe36225a864d865ccb95ecea3ab48d8672e94a9be0"
+  },
+  {
+   "etype": 23,
+   "key": "cedff00112233445566778899aabbccd",
+   "input": "74657374",
+   "output": "2a177951d2a9cc9915343e7a2d443df3f8c81bd4"
+  }
+ ],
+ "cf2": [
+  {
+   "etype1": 17,
+   "key1": "1425364758697a8b9cadbecfe0f10213",
+   "etype2": 17,
+   "key2": "30415263748596a7b8c9daebfc0d1e2f",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 17,
+   "output": "ffb514dbe8f467052a8adfc3e7e38715"
+  },
+  {
+   "etype1": 17,
+   "key1": "1425364758697a8b9cadbecfe0f10213",
+   "etype2": 17,
+   "key2": "30415263748596a7b8c9daebfc0d1e2f",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 17,
+   "output": "690da434a3238df351834603d4398e14"
+  },
+  {
+   "etype1": 18,
+   "key1": "33445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f203142",
+   "etype2": 18,
+   "key2": "4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 18,
+   "output": "42f24ae623f28cba6933109587d54839bceb14d67d1998b284731bab4c85ad6b"
+  },
+  {
+   "etype1": 18,
+   "key1": "33445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f203142",
+   "etype2": 18,
+   "key2": "4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 18,
+   "output": "8abeaadc3c46d933489bfdfed641001dea055bd909899b776b07bb8403536d94"
+  },
+  {
+   "etype1": 19,
+   "key1": "5263748596a7b8c9daebfc0d1e2f4051",
+   "etype2": 19,
+   "key2": "6e7f90a1b2c3d4e5f60718293a4b5c6d",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 19,
+   "output": "45425dbd296b9552fc599ea2dc4389a6"
+  },
+  {
+   "etype1": 19,
+   "key1": "5263748596a7b8c9daebfc0d1e2f4051",
+   "etype2": 19,
+   "key2": "6e7f90a1b2c3d4e5f60718293a4b5c6d",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 19,
+   "output": "041559bced4baac60c32b34737615530"
+  },
+  {
+   "etype1": 20,
+   "key1": "718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f80",
+   "etype2": 20,
+   "key2": "8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9c",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 20,
+   "output": "5eac2d19610435d178613cd7d18d69ed3f4e2eeb06925016214178e86cb46456"
+  },
+  {
+   "etype1": 20,
+   "key1": "718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f80",
+   "etype2": 20,
+   "key2": "8d9eafc0d1e2f30415263748596a7b8c9daebfd0e1f2031425364758697a8b9c",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 20,
+   "output": "420a68fba8c57f16b1997160ac99a392cb51caa1c02071f0f7502f5c93cdcdc3"
+  },
+  {
+   "etype1": 23,
+   "key1": "cedff00112233445566778899aabbccd",
+   "etype2": 23,
+   "key2": "eafb0c1d2e3f5061728394a5b6c7d8e9",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 23,
+   "output": "0c6adec7c6edadb18e1cb632b354eb75"
+  },
+  {
+   "etype1": 23,
+   "key1": "cedff00112233445566778899aabbccd",
+   "etype2": 23,
+   "key2": "eafb0c1d2e3f5061728394a5b6c7d8e9",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 23,
+   "output": "998636ce861b26229f14698f7ec359b7"
+  },
+  {
+   "etype1": 18,
+   "key1": "33445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f203142",
+   "etype2": 17,
+   "key2": "30415263748596a7b8c9daebfc0d1e2f",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 18,
+   "output": "b11fa55c50d1844fc024915d24dde4f47a8f0a338ca2204e1d2e9252232c34f2"
+  },
+  {
+   "etype1": 18,
+   "key1": "33445566778899aabbccddeeff102132435465768798a9bacbdcedfe0f203142",
+   "etype2": 17,
+   "key2": "30415263748596a7b8c9daebfc0d1e2f",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 18,
+   "output": "f41cc96bff9d202eb96563b723c350df7e4450737fa18587d428b5c27c68fb10"
+  },
+  {
+   "etype1": 20,
+   "key1": "718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f80",
+   "etype2": 18,
+   "key2": "4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 20,
+   "output": "08efe8bc8c4ca561aba6e572522cd6f73597f097856d29c57473e194ee4f06a0"
+  },
+  {
+   "etype1": 20,
+   "key1": "718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e6f80",
+   "etype2": 18,
+   "key2": "4f60718293a4b5c6d7e8f90a1b2c3d4e5f708192a3b4c5d6e7f8091a2b3c4d5e",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 20,
+   "output": "8833bdc5f6787f6bcf395489a3b9be94d2db6b57623555e0fe4b19e88701a564"
+  },
+  {
+   "etype1": 17,
+   "key1": "1425364758697a8b9cadbecfe0f10213",
+   "etype2": 23,
+   "key2": "eafb0c1d2e3f5061728394a5b6c7d8e9",
+   "pepper1": "subkeyarmor",
+   "pepper2": "ticketarmor",
+   "etype": 17,
+   "output": "186a0bd0a81b34184f073d70513e9fc1"
+  },
+  {
+   "etype1": 17,
+   "key1": "1425364758697a8b9cadbecfe0f10213",
+   "etype2": 23,
+   "key2": "eafb0c1d2e3f5061728394a5b6c7d8e9",
+   "pepper1": "a",
+   "pepper2": "b",
+   "etype": 17,
+   "output": "d6d50549c85646a7f460e5f40b69b68f"
+  }
+ ]
+}

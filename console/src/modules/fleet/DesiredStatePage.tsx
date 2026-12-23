@@ -24,6 +24,7 @@ import {
   usePublishDesiredState,
   usePublishedDesiredState,
 } from './data';
+import { LeftOutList, StaleCatalogues } from './PublicationResult';
 import { FleetNav, LifecycleBadge, PermissionLine, styles } from './ui';
 
 /**
@@ -90,6 +91,8 @@ export function DesiredStatePage() {
           signed with {last.key_id}.
         </p>
       )}
+      <LeftOutList leftOut={p?.left_out ?? []} />
+      <StaleCatalogues nodes={p?.stale_catalogues ?? []} />
       <div className={styles.grid2}>
         <Card title="Published">
           {p ? (
@@ -110,6 +113,14 @@ export function DesiredStatePage() {
                     {p.audiences.join(', ')}
                   </span>,
                 ],
+                ...(p.audiences.some((a) => a.startsWith('leaving:'))
+                  ? ([
+                      [
+                        'Leaving nodes',
+                        'A leaving:<node> document tells a deleted or retired farm node to stop. Fleet health lists it while it may still run; a row that went is not a machine that stopped.',
+                      ],
+                    ] as [string, string][])
+                  : []),
               ]}
             />
           ) : noPublication ? (
@@ -204,9 +215,13 @@ export function DesiredStatePage() {
             const res = await publish.mutateAsync();
             setLast(res.body);
             setConfirm(false);
+            const left = res.body.left_out?.length ?? 0;
             toast.show({
               title: `Generation ${formatInt(res.body.generation)} published`,
-              tone: 'success',
+              ...(left > 0
+                ? { description: `${formatInt(left)} objects left out: see the list on this page.` }
+                : {}),
+              tone: left > 0 ? 'warning' : 'success',
             });
           }}
           onClose={() => setConfirm(false)}

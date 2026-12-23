@@ -1,0 +1,12 @@
+---
+# Used by deploy/tests/config only: renders the units the role installs into
+# rsh_render_dir, without touching the host.
+- name: Render the self-test, containment and timer units
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "{{ rsh_render_dir }}/{{ item }}"
+    mode: "0644"
+  loop:
+    - rsh-twin-egress-selftest.service
+    - rsh-twin-egress-selftest.timer
+    - rsh-twin-contain.service

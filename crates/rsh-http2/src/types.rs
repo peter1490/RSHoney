@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::{ErrorCode, PrioritySpec, SettingEntry};
 use crate::hpack::{DecodedField, FieldRepresentation};
-use crate::persona::Violation;
+use crate::persona::{PushPromiseSpec, Violation};
 
 // ---------------------------------------------------------------------------------------------
 // Requests
@@ -181,6 +181,11 @@ pub struct Response {
     pub trailers_delay_ms: u64,
     #[serde(default)]
     pub end: StreamEnd,
+    /// Requests to promise with this response, after those of the persona's push rules.
+    /// Sent only when the persona has a `push` section and the client allows push; an
+    /// invalid one (not `GET`/`HEAD`, not an origin-form path) is left out.
+    #[serde(default)]
+    pub promises: Vec<PushPromiseSpec>,
 }
 
 impl Response {
@@ -196,7 +201,14 @@ impl Response {
             data_delay_ms: 0,
             trailers_delay_ms: 0,
             end: StreamEnd::EndStream,
+            promises: Vec::new(),
         }
+    }
+
+    /// Adds a request to promise ([`Response::promises`]).
+    pub fn promise(mut self, promise: PushPromiseSpec) -> Self {
+        self.promises.push(promise);
+        self
     }
 
     /// Appends a header field.
@@ -508,6 +520,7 @@ pub struct H2Summary {
     pub client_resets: u32,
     pub server_resets: u32,
     pub goaway_sent: Option<GoawayInfo>,
+    /// The last GOAWAY received; `client_goaways` counts them all.
     pub goaway_received: Option<GoawayInfo>,
     /// First violations, up to `limits.max_telemetry_items`.
     pub violations: Vec<Violation>,
@@ -520,6 +533,9 @@ pub struct H2Summary {
     /// PUSH_PROMISE frames sent.
     #[serde(default)]
     pub pushes_promised: u32,
+    /// GOAWAY frames received, those past `limits.max_telemetry_items` included.
+    #[serde(default)]
+    pub client_goaways: u32,
 }
 
 /// Errors that prevent serving at all. Once serving has started, every outcome (including

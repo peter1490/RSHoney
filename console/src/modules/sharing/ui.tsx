@@ -4,7 +4,7 @@
  */
 
 import type * as S from '@/api/schemas';
-import { Badge, type BadgeTone } from '@/components';
+import { Badge, Banner, type BadgeTone } from '@/components';
 
 export const KIND_LABEL: Record<S.IndicatorKind, string> = {
   address: 'Address',
@@ -95,6 +95,14 @@ export const ALLOW_KIND_LABEL: Record<S.AllowKind, string> = {
   fingerprint: 'Client fingerprint',
 };
 
+export const TLP_LABEL: Record<S.Tlp, string> = {
+  clear: 'TLP:CLEAR',
+  green: 'TLP:GREEN',
+  amber: 'TLP:AMBER',
+  amber_strict: 'TLP:AMBER+STRICT',
+  red: 'TLP:RED',
+};
+
 export const SOURCE_CLASS_LABEL: Record<S.FeedSourceClass, string> = {
   unknown: 'Unknown',
   research_scanner: 'Research scanner',
@@ -122,3 +130,21 @@ export const REJECTION_LABEL: Record<S.RejectionCode, string> = {
   insufficient_evidence: 'Not enough evidence for a blocking feed',
   cap_exceeded: 'Feed full',
 };
+
+/**
+ * The workers cannot read part of the known-scanner and allow lists (`refused`): one banner for
+ * the page.
+ */
+export function ListsRefusedBanner({ refused }: { refused: string | null | undefined }) {
+  if (!refused) return null;
+  return (
+    <Banner tone="danger" label="Values held back from feeds">
+      <span>
+        <strong>The workers hold values back from the feeds they deliver</strong> (those the
+        pipeline writes): part of the known-scanner and allow lists cannot be read. This server goes
+        on serving what was published through it.
+      </span>
+      <span className="mono">{refused}</span>
+    </Banner>
+  );
+}

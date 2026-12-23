@@ -70,6 +70,10 @@ function createAjv(): Ajv2020 {
   ajv.addFormat('uint16', uint(65535));
   ajv.addFormat('uint32', uint(4294967295));
   ajv.addFormat('uint64', uint(Number.MAX_SAFE_INTEGER));
+  ajv.addFormat('int8', {
+    type: 'number',
+    validate: (n: number) => Number.isInteger(n) && n >= -128 && n <= 127,
+  });
   ajv.addFormat('int64', { type: 'number', validate: (n: number) => Number.isSafeInteger(n) });
   ajv.addFormat('double', { type: 'number', validate: (n: number) => Number.isFinite(n) });
   ajv.addSchema(contractFile().document);

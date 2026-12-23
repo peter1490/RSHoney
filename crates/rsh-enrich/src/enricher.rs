@@ -1,5 +1,6 @@
 //! [`Enricher`]: turns an address into a [`SourceContext`].
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,7 +29,9 @@ use crate::provider::{
 };
 use crate::rdns::{NameRule, NameRuleSet, RdnsConfig, Resolver, sanitize_dns_name};
 use crate::refresh::{ListFetcher, ListRefresher, RefreshOutcome, RefreshReport, RefreshState};
-use crate::retry::{RetryConfig, RetryQueue, RetryStats};
+use crate::retry::{
+    RETRY_SNAPSHOT_VERSION, RetryConfig, RetryQueue, RetryRestore, RetrySnapshot, RetryStats,
+};
 use crate::timeutil;
 
 /// Errors raised while building an [`Enricher`].
@@ -80,9 +83,14 @@ pub struct ProvidersConfig {
     /// Further prefixes never sent to any provider.
     #[serde(default)]
     pub never_send: Vec<IpNet>,
-    /// Send private, loopback, link-local and other non-public addresses. Off by default.
+    /// Send private, loopback, link-local and other non-public addresses, and addresses
+    /// of translation and tunnel prefixes (see [`crate::special`]). Off by default.
     #[serde(default)]
     pub send_non_public: bool,
+    /// Send addresses of the documentation ranges. Off by default: they are never real
+    /// sources. Tests and demonstrations that use them as stand-ins turn this on.
+    #[serde(default)]
+    pub send_documentation: bool,
     /// Default deadline of [`Enricher::enrich_full`].
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
@@ -99,6 +107,7 @@ impl Default for ProvidersConfig {
             never_send_classes: default_never_send(),
             never_send: Vec::new(),
             send_non_public: false,
+            send_documentation: false,
             deadline_ms: default_deadline_ms(),
             #[cfg(feature = "http-provider")]
             http: Vec::new(),
@@ -207,6 +216,27 @@ impl RdnsKey {
 }
 
 type ProviderKey = (usize, IpAddr);
+
+/// The pairs a retry pass holds. Should the pass be dropped before it has settled them
+/// (its task was cancelled), they go back to the queue instead of staying in flight until
+/// the process restarts.
+struct HeldRetries<'a> {
+    inner: &'a Inner,
+    pairs: BTreeSet<(usize, IpAddr)>,
+}
+
+impl Drop for HeldRetries<'_> {
+    fn drop(&mut self) {
+        if self.pairs.is_empty() {
+            return;
+        }
+        let now = self.inner.env.monotonic();
+        let mut retry = self.inner.retry.lock();
+        for &key in &self.pairs {
+            retry.release(&self.inner.config.provider_retry, key, now);
+        }
+    }
+}
 
 struct Inner {
     config: EnrichConfig,
@@ -458,8 +488,18 @@ impl Enricher {
     pub async fn retry_provider_requests(&self) -> usize {
         let cfg = &self.inner.config.provider_retry;
         let now = self.inner.env.monotonic();
-        let due = self.inner.retry.lock().take_due(cfg, now);
+        let mut budget: Vec<u64> = self
+            .inner
+            .providers
+            .iter()
+            .map(|p| p.admissible())
+            .collect();
+        let due = self.inner.retry.lock().take_due(cfg, now, &mut budget);
         let n = due.len();
+        let mut held = HeldRetries {
+            inner: &self.inner,
+            pairs: due.iter().copied().collect(),
+        };
         let mut runs = Vec::with_capacity(n);
         for (idx, ip) in due {
             let gate = self.provider_permission(ip);
@@ -470,12 +510,19 @@ impl Enricher {
             );
         }
         for (idx, ip, gated, run) in futures::future::join_all(runs).await {
-            let requeued = matches!(
+            let refused = matches!(
                 run.as_ref(),
-                ProviderRun::Skipped(SkipReason::RateLimited | SkipReason::QuotaExhausted)
+                ProviderRun::Skipped(
+                    SkipReason::RateLimited | SkipReason::QuotaExhausted | SkipReason::CircuitOpen
+                )
             ) && !gated;
-            if !requeued {
-                self.inner.retry.lock().done((idx, ip), gated);
+            held.pairs.remove(&(idx, ip));
+            let mut retry = self.inner.retry.lock();
+            if refused {
+                // Already rescheduled when the lookup queued it again; put back otherwise.
+                retry.release(cfg, (idx, ip), self.inner.env.monotonic());
+            } else {
+                retry.done((idx, ip), gated);
             }
         }
         n
@@ -504,6 +551,45 @@ impl Enricher {
     /// Provider requests waiting in the retry queue.
     pub fn pending_provider_retries(&self) -> usize {
         self.inner.retry.lock().len()
+    }
+
+    /// The provider retry queue, to be kept across a restart (see [`crate::retry`]).
+    pub fn provider_retry_snapshot(&self) -> RetrySnapshot {
+        let names: Vec<&str> = self.inner.providers.iter().map(|p| p.name()).collect();
+        let env = self.inner.env.as_ref();
+        self.inner
+            .retry
+            .lock()
+            .snapshot(&names, env.monotonic(), unix_time(env))
+    }
+
+    /// Queues the pairs of a snapshot taken by [`Enricher::provider_retry_snapshot`], keeping
+    /// those already queued. Call at start-up, before the retry task. A snapshot of another
+    /// format version is refused and changes nothing.
+    pub fn restore_provider_retries(
+        &self,
+        snapshot: &RetrySnapshot,
+    ) -> Result<RetryRestore, EnrichError> {
+        if snapshot.version != RETRY_SNAPSHOT_VERSION {
+            return Err(EnrichError::Config(format!(
+                "retry snapshot version {} (expected {RETRY_SNAPSHOT_VERSION})",
+                snapshot.version
+            )));
+        }
+        let env = self.inner.env.as_ref();
+        let index = |name: &str| {
+            self.inner
+                .providers
+                .iter()
+                .position(|p| p.name() == name && p.policy().enabled)
+        };
+        Ok(self.inner.retry.lock().restore(
+            &self.inner.config.provider_retry,
+            snapshot,
+            index,
+            env.monotonic(),
+            unix_time(env),
+        ))
     }
 
     /// Refreshes the lists whose refresh is due, through `fetcher` (see [`crate::refresh`]),
@@ -775,6 +861,12 @@ impl Enricher {
         if !cfg.enabled {
             return Err(SkipReason::Disabled);
         }
+        // Translation, tunnel and documentation ranges: not internal, but not to be told.
+        if !cfg.send_non_public
+            && crate::special::withheld_range(ctx.ip, cfg.send_documentation).is_some()
+        {
+            return Err(SkipReason::NonPublic);
+        }
         Ok(())
     }
 
@@ -1024,6 +1116,13 @@ impl Enricher {
             })
             .boxed()
     }
+}
+
+/// Wall-clock time since the Unix epoch (zero before it).
+fn unix_time(env: &dyn Env) -> Duration {
+    env.now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }
 
 /// Lifetime left of a cached fact fetched at `at`.

@@ -8,8 +8,9 @@ use std::net::IpAddr;
 
 use axum::response::Response;
 use http::StatusCode;
+use ipnet::IpNet;
 use rsh_core::PersonaId;
-use rsh_core::fleet::{Decoy, LifecycleState};
+use rsh_core::fleet::{Decoy, DesiredState, LifecycleState};
 use rsh_core::persona::Persona;
 use rsh_core::vocab::ExposureClass;
 use schemars::JsonSchema;
@@ -17,7 +18,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::approval_required;
+use super::holds::Holds;
 use super::mirror;
+use super::ranges;
 use super::state::{self, PublicationSummary};
 use crate::app::{ApiJson, ApiPath, Ctx, tagged};
 use crate::audit::AuditEvent;
@@ -38,10 +41,57 @@ pub struct DecoyChange {
     /// nor after the change in the desired state: `draft` and `retired` decoys are not).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication: Option<PublicationSummary>,
-    /// Why the publication failed after the change was recorded (`publishDesiredState`
-    /// retries it).
+    /// Why the publication failed after the change was recorded. It is tried again at a
+    /// node's next pull, and `publishDesiredState` does it at once.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_error: Option<String>,
+}
+
+/// A decoy after a write of its record, and the publication that carries it to the nodes.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct DecoyWritten {
+    /// The decoy.
+    #[serde(flatten)]
+    #[schemars(with = "View<mirror::Decoy>")]
+    pub decoy: View<Decoy>,
+    /// The signed desired state carrying the change (absent when the decoy is neither before
+    /// nor after it in the desired state).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<PublicationSummary>,
+    /// Why the publication failed: nodes do not have the change yet. It is tried again at a
+    /// node's next pull; a kill switch reaches them without it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
+}
+
+/// Whether `new` runs a profile, serves a surface or enables a vulnerability pack that `old`
+/// did not.
+pub fn offers_more(old: &Decoy, new: &Decoy) -> bool {
+    new.profiles.iter().any(|b| {
+        let Some(was) = old.profiles.iter().find(|w| w.profile == b.profile) else {
+            return true;
+        };
+        b.vuln_packs.iter().any(|p| !was.vuln_packs.contains(p))
+            || b.surfaces.iter().any(|s| {
+                !was.surfaces.iter().any(|w| {
+                    w.port == s.port && w.transport == s.transport && w.protocol == s.protocol
+                })
+            })
+    })
+}
+
+/// Whether the change from `old` to `new` needs the two persons of `decoy.exposure`: the
+/// result is internet-facing (by its class, or by an address outside the internal ones:
+/// [`Decoy::is_internet_facing`]), and the change makes it so or widens it (a further address,
+/// profile, surface or vulnerability pack, or another sensor group). Taking something away,
+/// or leaving the internet, needs one person.
+pub fn needs_exposure_approval(old: &Decoy, new: &Decoy, internal: &[IpNet]) -> bool {
+    new.is_internet_facing(internal)
+        && ((new.exposure != old.exposure && new.exposure.is_internet_facing())
+            || !old.is_internet_facing(internal)
+            || new.addresses.iter().any(|a| !old.addresses.contains(a))
+            || new.sensor_group != old.sensor_group
+            || offers_more(old, new))
 }
 
 /// True when the desired state carries a decoy in state `l`.
@@ -71,15 +121,33 @@ pub async fn ensure_worlds(ctx: &Ctx, decoys: &[Decoy]) -> Result<(), ApiError> 
 }
 
 /// Refuses with `policy_violation` when `decoys` (replacing their namesakes, or added) would
-/// make the desired state invalid; checks the world of each deployed decoy's persona.
+/// not validate, or would newly break something else; checks the world of each deployed
+/// decoy's persona. What was already wrong elsewhere blocks nothing: a publication leaves it
+/// out.
 pub async fn ensure_publishable(ctx: &Ctx, decoys: &[Decoy]) -> Result<(), ApiError> {
     ensure_worlds(ctx, decoys).await?;
     let mut s = state::assemble(ctx).await?;
+    let now = ctx.now();
+    let wrong = |s: &DesiredState| {
+        state::findings(s, now)
+            .into_iter()
+            .map(|f| (state::object_of(s, &f.path), f))
+            .collect::<Vec<_>>()
+    };
+    let before: Vec<_> = wrong(&s).into_iter().map(|(o, f)| (o, f.code)).collect();
     let ids: BTreeSet<String> = decoys.iter().map(|d| d.id.to_string()).collect();
     s.decoys.retain(|d| !ids.contains(&d.id.to_string()));
     s.decoys
         .extend(decoys.iter().filter(|d| deployed(d.lifecycle)).cloned());
-    let issues = state::findings(&s, ctx.now());
+    let changed: BTreeSet<String> = ids.iter().map(|id| format!("decoy:{id}")).collect();
+    let issues: Vec<_> = wrong(&s)
+        .into_iter()
+        .filter(|(o, f)| {
+            o.as_ref().is_some_and(|o| changed.contains(o))
+                || !before.contains(&(o.clone(), f.code))
+        })
+        .map(|(_, f)| f)
+        .collect();
     if issues.is_empty() {
         return Ok(());
     }
@@ -116,10 +184,23 @@ pub async fn commit(
     action: &str,
     detail: Value,
 ) -> Result<DecoyChange, ApiError> {
+    // Rotation has its own rule for addresses and groups; nothing else written through here
+    // may add to what an internet-facing decoy offers.
+    let old = &cur.value.spec;
+    if spec.is_internet_facing(&ranges::internal_ranges(ctx).await?) && offers_more(old, &spec) {
+        return Err(approval_required(
+            ApprovalKind::DecoyExposure,
+            "more on an internet-facing decoy",
+        ));
+    }
     let reaches_nodes = deployed(cur.value.spec.lifecycle) || deployed(spec.lifecycle);
     if reaches_nodes {
         ensure_publishable(ctx, std::slice::from_ref(&spec)).await?;
     }
+    // No engage runs between the check and the write.
+    let locks = ctx.port::<state::FleetLocks>()?;
+    let ordered = locks.switches.lock().await;
+    Holds::load(ctx).await?.check_decoy(Some(old), &spec)?;
     let mut next = cur.value.clone();
     next.spec = spec;
     next.meta.touch(ctx.now(), &ctx.principal().id);
@@ -134,11 +215,15 @@ pub async fn commit(
     let v = repo_of::<Decoy>(ctx)?
         .update(key, cur.revision, next)
         .await?;
-    let (publication, publication_error) = if reaches_nodes {
+    drop(ordered);
+    let (publication, mut publication_error) = if reaches_nodes {
         publish(ctx).await
     } else {
         (None, None)
     };
+    if publication_error.is_none() {
+        publication_error = publication.as_ref().and_then(|p| p.why_left_out(key));
+    }
     Ok(DecoyChange {
         decoy: View::of("decoy", key, &v),
         publication,
@@ -281,11 +366,33 @@ pub async fn rotate(
             "internet exposure",
         ));
     }
-    if exposure.is_internet_facing() && body.addresses.len() > old.addresses.len() {
-        return Err(ApiError::new(ErrorCode::PolicyViolation).detail(
-            "an internet-facing decoy rotates to at most as many addresses as it has: \
-             more addresses widen its exposure",
-        ));
+    let mut next = old.clone();
+    next.addresses = body.addresses.clone();
+    next.persona = body.persona;
+    if let Some(g) = &body.sensor_group {
+        next.sensor_group = g.clone();
+    }
+    next.exposure = exposure;
+    let internal = ranges::internal_ranges(&ctx).await?;
+    if next.is_internet_facing(&internal) {
+        if !old.is_internet_facing(&internal) {
+            return Err(approval_required(
+                ApprovalKind::DecoyExposure,
+                "moving a decoy to an address that is not internal",
+            ));
+        }
+        if next.sensor_group != old.sensor_group {
+            return Err(approval_required(
+                ApprovalKind::DecoyExposure,
+                "another sensor group for an internet-facing decoy",
+            ));
+        }
+        if next.addresses.len() > old.addresses.len() {
+            return Err(ApiError::new(ErrorCode::PolicyViolation).detail(
+                "an internet-facing decoy rotates to at most as many addresses as it has: \
+                 more addresses widen its exposure",
+            ));
+        }
     }
     if repo_of::<Persona>(&ctx)?
         .get(&body.persona.to_string())
@@ -294,13 +401,6 @@ pub async fn rotate(
     {
         return Err(ApiError::invalid_field("persona", "no such persona"));
     }
-    let mut next = old.clone();
-    next.addresses = body.addresses.clone();
-    next.persona = body.persona;
-    if let Some(g) = &body.sensor_group {
-        next.sensor_group = g.clone();
-    }
-    next.exposure = exposure;
     next.lifecycle = if old.lifecycle == LifecycleState::Paused {
         LifecycleState::Paused
     } else {
@@ -333,4 +433,87 @@ pub async fn rotate(
         &tag,
         &DecoyRotation { change, previous },
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn decoy(exposure: &str, group: &str, addresses: &[&str], bindings: Value) -> Decoy {
+        serde_json::from_value(json!({
+            "id": "dcy_01h455vb4pex5vsknk084sn02q", "persona": "prs_01h455vb4pex5vsknk084sn02q",
+            "profiles": bindings, "addresses": addresses, "sensor_group": group,
+            "exposure": exposure, "lifecycle": "active",
+        }))
+        .unwrap()
+    }
+
+    fn binding(packs: &[&str], ports: &[u16]) -> Value {
+        let surfaces: Vec<Value> = ports
+            .iter()
+            .map(|p| json!({"port": p, "protocol": "https"}))
+            .collect();
+        json!([{"profile": "example-edge@1.0.0", "surfaces": surfaces, "vuln_packs": packs}])
+    }
+
+    #[test]
+    fn widening_an_internet_facing_decoy_needs_two_persons() {
+        let one = ["198.51.100.10"];
+        let two = ["198.51.100.10", "198.51.100.11"];
+        let wide = || binding(&["a"], &[443, 8443]);
+        let base = decoy("external_unattributed", "eu", &one, binding(&[], &[443]));
+        let with = |exposure: &str, group: &str, addresses: &[&str], b: Value| {
+            needs_exposure_approval(&base, &decoy(exposure, group, addresses, b), &[])
+        };
+        let e = "external_unattributed";
+        assert!(!with(e, "eu", &one, binding(&[], &[443])), "unchanged");
+        assert!(with(e, "eu", &two, binding(&[], &[443])), "address");
+        assert!(
+            with(e, "eu", &["198.51.100.11"], binding(&[], &[443])),
+            "moved"
+        );
+        assert!(with(e, "us", &one, binding(&[], &[443])), "group");
+        assert!(with(e, "eu", &one, binding(&[], &[443, 8443])), "surface");
+        assert!(with(e, "eu", &one, binding(&["a"], &[443])), "pack");
+        assert!(
+            with(
+                e,
+                "eu",
+                &one,
+                json!([{"profile": "other@1.0.0", "surfaces": [{"port": 443, "protocol": "https"}]}])
+            ),
+            "profile"
+        );
+        assert!(
+            with("external_branded", "eu", &one, binding(&[], &[443])),
+            "class"
+        );
+        // Leaving the internet, and taking things away, is one person's.
+        assert!(!with("internal", "us", &two, wide()), "leaves the internet");
+        let broad = decoy(e, "eu", &two, wide());
+        assert!(!needs_exposure_approval(&broad, &base, &[]), "narrower");
+        let inside = decoy("internal", "eu", &one, binding(&[], &[443]));
+        assert!(!needs_exposure_approval(
+            &inside,
+            &decoy("internal", "us", &two, wide()),
+            &[]
+        ));
+        assert!(
+            needs_exposure_approval(&inside, &base, &[]),
+            "becomes internet-facing"
+        );
+        // A public address is internet-facing whatever the class says.
+        let public = decoy("internal", "eu", &["8.8.8.8"], binding(&[], &[443]));
+        assert!(
+            needs_exposure_approval(&inside, &public, &[]),
+            "public address"
+        );
+        let ours = ["8.8.8.0/24".parse().unwrap()];
+        assert!(
+            !needs_exposure_approval(&inside, &public, &ours),
+            "our own range"
+        );
+    }
 }

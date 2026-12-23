@@ -1,0 +1,59 @@
+# Configuration of rsh-workers (crates/rsh-workers, `WorkersConfig`): it refuses
+# unknown keys, and deploy/tests/config/run.sh loads this file with
+# `rsh-workers --check --offline`. Store passwords come from Secrets
+# (rsh-workers.yaml). Alert rules (stages.alert.rules_file and engine_file) are
+# the SOC's own: none are shipped here, so add them before relying on alerts
+# from the pipeline.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rsh-workers-config
+  namespace: rsh-workers
+  labels:
+    app.kubernetes.io/name: rsh-workers
+data:
+  workers.yaml: |
+    bus:
+      kind: nats
+      nats:
+        servers: ["tls://nats.rsh-data.svc.cluster.local:4222"]
+        auth: { kind: credentials_file, path: /var/run/secrets/rsh/nats/user.creds }
+        tls: { require: true, ca_file: /var/run/secrets/rsh/nats/ca.crt }
+      provision: true
+      topology:
+        streams:
+          - { name: EVENTS, subjects: ["rsh.farm.>"], duplicate_window_secs: 120, storage: file }
+          - { name: QUARANTINE, subjects: ["rsh.dlq.>"], storage: file }
+        consumers:
+          - stream: EVENTS
+            name: ingest
+            ack_wait_ms: 30000
+            max_deliveries: 20
+            dead_letter_subject: rsh.dlq.ingest
+            max_ack_pending: 1000
+        kv_buckets:
+          # Attacker state (state.kind bus_kv), one bucket per farm node, named
+          # after the node (farm_bus_id of the farm role); 512 MiB each at most.
+          # Add a line for every node, with its NATS account (data/nats.md).
+          - { bucket: rsh-farm-state-farm-1_rsh_internal_example, per_key_ttl: true, storage: file, max_bytes: 536870912 }
+          - { bucket: rsh-farm-state-farm-2_rsh_internal_example, per_key_ttl: true, storage: file, max_bytes: 536870912 }
+    source:
+      consumers: [{ stream: EVENTS, name: ingest }]
+    pipeline:
+      lanes: 4
+      tick_interval_ms: 1000
+      checkpoint_interval_ms: 1000
+    state: { kind: store, name: prod }
+    sinks:
+      events: { kind: store }
+      derived: { kind: store }
+      publish: { kind: none }
+    store:
+      kind: remote
+    ops:
+      listen: 0.0.0.0:9464
+      allow_non_loopback: true
+    stages:
+      credentials:
+        keys_file: /var/run/secrets/rsh/workers-keys/credential-keys.yaml
+        allow_ephemeral_keys: false

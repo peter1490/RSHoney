@@ -1,7 +1,8 @@
 # SMB persona of the lab reference `samba-4.22.11`: Samba 4.22.11 smbd as packaged by Debian 13
 # (2:4.22.11+dfsg-0+deb13u1), standalone file server NWT-FS01 of the fictional Northwind Trading.
 #
-# Every value below was observed on the reference; PROVENANCE.md (same directory) says where.
+# Meant to be the values of the reference, but no capture record is kept: treat them as
+# UNVERIFIED. PROVENANCE.md (same directory) says what is known about each part.
 # Values that are not observable on this product (SMB1 is disabled) are marked "not observable".
 
 identity:
@@ -87,6 +88,8 @@ tree:
   tree_id: { start: 0, step: 0, random_mask: 0x00000000FFFFFFFF }
   strict_name_checking: false
   server_names: []
+  # behaviour/ cases misc_tree_paths: `public` alone connects; every refusal is BAD_NETWORK_NAME.
+  bare_share_names: true
 
 echo_request_flags: 0x00000070
 
@@ -103,21 +106,25 @@ shares:
     # NetrShareGetInfo level 502 (rpcclient netsharegetinfo, every share and the homes): Samba's
     # default share ACL, Everyone (S-1-1-0) 0x001F01FF, DACL only.
     share_security_descriptor: &share_sd "010004800000000000000000000000001400000002001c000100000000001400ff011f00010100000000000100000000"
-    volume: &volume
-      label: ""
-      serial_number: 0
-      creation_time_unix_secs: 0
+    # behaviour/ case query_security: the descriptors of the root and of directories.
+    directory_security_descriptor: "0100049014000000240000000000000034000000010200000000001601000000000000000102000000000016020000000000000002004c000300000000001800ff011f000102000000000016010000000000000000001800a90012000102000000000016020000000000000000001400a9001200010100000000000100000000"
+    # FileFs*Information of each share (behaviour/: query_volumes); free space varies.
+    volume:
+      label: "{share}"
+      serial_number: 0xf51dc603
+      creation_time_unix_secs: 1797418544
       supports_objects: false
       fs_name: NTFS
-      fs_attributes: 0x0000002F
+      fs_attributes: 0x0001006F
       max_component_name_length: 255
       total_allocation_units: 65739308
       available_allocation_units: 52882564
       sectors_per_allocation_unit: 2
       bytes_per_sector: 512
       device_type: 7
-      device_characteristics: 0x00000020
+      device_characteristics: 0x00000022
       sector_size_information: [512, 512, 512, 512, 3, 0, 0]
+      object_id: "428dd802bdbeda961441b6dbbf3b86a561426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
       volume_id: 0
   - name: public
     kind: disk
@@ -129,7 +136,25 @@ shares:
     capabilities: 0
     access: { anonymous: 0x001F00A9, guest: 0x001F00A9, authenticated: 0x001F00A9 }
     share_security_descriptor: *share_sd
-    volume: *volume
+    security_descriptor: "0100049014000000240000000000000034000000010200000000001601000000000000000102000000000016020000000000000002004c0003000000000018009f011200010200000000001601000000000000000000180089001200010200000000001602000000000000000000140089001200010100000000000100000000"
+    directory_security_descriptor: "0100049014000000240000000000000034000000010200000000001601000000000000000102000000000016020000000000000002004c000300000000001800ff011f000102000000000016010000000000000000001800a90012000102000000000016020000000000000000001400a9001200010100000000000100000000"
+    volume:
+      label: "{share}"
+      serial_number: 0xa5d52e91
+      creation_time_unix_secs: 1772439300
+      supports_objects: false
+      fs_name: NTFS
+      fs_attributes: 0x0001006F
+      max_component_name_length: 255
+      total_allocation_units: 65739308
+      available_allocation_units: 52882564
+      sectors_per_allocation_unit: 2
+      bytes_per_sector: 512
+      device_type: 7
+      device_characteristics: 0x00000022
+      sector_size_information: [512, 512, 512, 512, 3, 0, 0]
+      object_id: "db51013b2730e1f16df6db7c3a73ad6061426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
+      volume_id: 0
   - name: finance
     kind: disk
     srvsvc_type: 0x00000000
@@ -142,7 +167,26 @@ shares:
     share_security_descriptor: *share_sd
     valid_users: [jsmith]
     writable: true
-    volume: *volume
+    security_descriptor: "0100049014000000300000000000000040000000010500000000000515000000e1c6ed8f93ca70342d942bf5e8030000010200000000001602000000e8030000020058000300000000002400ff011e00010500000000000515000000e1c6ed8f93ca70342d942bf5e80300000000180089001200010200000000001602000000e80300000000140089001200010100000000000100000000"
+    directory_security_descriptor: "0100049014000000300000000000000040000000010500000000000515000000e1c6ed8f93ca70342d942bf5e8030000010200000000001602000000e8030000020058000300000000002400ff011f00010500000000000515000000e1c6ed8f93ca70342d942bf5e803000000001800a9001200010200000000001602000000e803000000001400a9001200010100000000000100000000"
+    root_security_descriptor: "010004901400000024000000000000003400000001020000000000160100000000000000010200000000001602000000e803000002004c000300000000001800ff011f000102000000000016010000000000000000001800ff011f00010200000000001602000000e80300000000140000000000010100000000000100000000"
+    volume:
+      label: "{share}"
+      serial_number: 0xfb86aa7b
+      creation_time_unix_secs: 1797936623
+      supports_objects: false
+      fs_name: NTFS
+      fs_attributes: 0x0001006F
+      max_component_name_length: 255
+      total_allocation_units: 65739308
+      available_allocation_units: 52882564
+      sectors_per_allocation_unit: 2
+      bytes_per_sector: 512
+      device_type: 7
+      device_characteristics: 0x00000020
+      sector_size_information: [512, 512, 512, 512, 3, 0, 0]
+      object_id: "64eccbbe31f6ae369a4389eafbbe95f761426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
+      volume_id: 0
   - name: IPC$
     kind: pipe
     srvsvc_type: 0x80000003
@@ -165,7 +209,24 @@ homes:
   capabilities: 0
   access: { anonymous: null, guest: null, authenticated: 0x001F00A9 }
   share_security_descriptor: *share_sd
-  volume: *volume
+  root_security_descriptor: "0100049014000000300000000000000040000000010500000000000515000000e1c6ed8f93ca70342d942bf5e8030000010200000000001602000000e9030000020058000300000000002400ff011f00010500000000000515000000e1c6ed8f93ca70342d942bf5e80300000000180000000000010200000000001602000000e90300000000140000000000010100000000000100000000"
+  volume:
+    label: "{share}"
+    serial_number: 0xa60ad797
+    creation_time_unix_secs: 1797418545
+    supports_objects: false
+    fs_name: NTFS
+    fs_attributes: 0x0001006F
+    max_component_name_length: 255
+    total_allocation_units: 65739308
+    available_allocation_units: 52882564
+    sectors_per_allocation_unit: 2
+    bytes_per_sector: 512
+    device_type: 7
+    device_characteristics: 0x00000022
+    sector_size_information: [512, 512, 512, 512, 3, 0, 0]
+    object_id: "07ddad976e3f30e3d53bd9d70b3c088161426d53000b1604000000000000000000000000342e32322e31312d44656269616e2d342e32322e31312b6466736700"
+    volume_id: 0
 
 files:
   persistent_id: { start: 0, step: 0, random_mask: 0x00000000FFFFFFFF }
@@ -180,6 +241,101 @@ files:
   mode: 0
   pipe_open: { allocation_size: 0, end_of_file: 0, attributes: 0x00000080, time: 116444736000000000 }
   pipe_maximal_access: 0x0012019F
+  # behaviour/: CREATE without contexts is 88 bytes, a WRITE response 16, a READ of nothing 16.
+  trim_empty_buffers: true
+  # behaviour/ case path_limits: a name of 256 bytes and a parent path of 4096 are refused.
+  path_limits: { max_name_bytes: 255, max_parent_bytes: 4095 }
+  # behaviour/ cases query_*: access by class, classes answered with a status, short buffers.
+  query:
+    # FILE_READ_ATTRIBUTES for 4, 18, 34, 35; FILE_READ_EA for 15.
+    file_class_access: { 4: 0x80, 15: 0x8, 18: 0x80, 34: 0x80, 35: 0x80 }
+    # STATUS_NO_EAS_ON_FILE, NOT_SUPPORTED, INVALID_LEVEL.
+    file_class_status: { 15: 0xC0000052, 48: 0xC00000BB, 100: 0xC0000148 }
+    # Quota: ACCESS_DENIED.
+    fs_class_status: { 6: 0xC0000022 }
+    # smbd puts the DOS attributes where the mode belongs.
+    mode_is_attributes: true
+    keep_dacl_protected: true
+    name_information: true
+    set_classes_readable: true
+    label_information: true
+    file_class_minimum: { 9: 0 }
+    fs_class_minimum: { 8: 0 }
+    quota_info_type: 0xC0000008
+    unknown_info_type: 0xC000000D
+    directory_query_on_file: 0xC00000BB
+  # behaviour/ case query_short_names: Samba's mangled names, "." for a share root.
+  alternate_name: { scheme: samba_hash2, prefix_chars: 1, root_name: "." }
+  # CREATE checks and stored attributes (behaviour/reference.json, create_* cases).
+  create:
+    max_impersonation_level: 3
+    bad_impersonation_level: 0xC00000A5
+    refused_options: 0xFF100000
+    refuse_directory_replace: true
+    delete_on_close_without_delete: 0xC000000D
+    root_delete_on_close: 0xC0000022
+    cannot_delete: 0xC0000121
+    # FILE_WRITE_DATA | FILE_APPEND_DATA
+    read_only_denies: 0x6
+    illegal_character: 0xC0000161
+    resolve_dot_names: true
+    strict_contexts: true
+    # READONLY | HIDDEN | SYSTEM | ARCHIVE
+    kept_attributes: 0x27
+    new_file_attributes: 0x20
+    # HIDDEN | SYSTEM
+    replace_must_repeat: 0x6
+    echoed_attributes: 0x1000
+  # behaviour/ cases lock_*: statuses, the access a lock needs (shared: read or execute data;
+  # exclusive: read, write, append or execute) and that CLOSE does not wake a waiting lock.
+  byte_range_locks:
+    conflict: 0xC0000054
+    not_locked: 0xC000007E
+    bad_access: 0xC0000008
+    shared_access: 0x00000021
+    exclusive_access: 0x00000027
+    close_wakes_waiters: false
+  # behaviour/ cases search_*: OBJECT_NAME_INVALID for a separator; `*.*` wants a period;
+  # `..` is matched as `.`.
+  search:
+    separator_status: 0xC0000033
+    star_dot_star_matches_all: false
+    dot_dot_matches_as_dot: true
+    dot_patterns_match_nothing: true
+    # `x y.doc` is found by `*h*`, and `.hidden` by `<`, through their mangled names.
+    short_names_match: true
+  # behaviour/ cases setinfo_*: bad buffers, classes smbd does not set, other types.
+  set_info:
+    bad_buffer_status: 0xC000000D
+    file_class_status: { 5: 0xC0000003, 18: 0xC0000003, 39: 0xC00000BB, 40: 0xC00000BB, 200: 0xC0000003 }
+    file_system_status: 0xC0000003
+    other_type_status: 0xC000000D
+  # behaviour/ cases notify_*: [action, filter] records by step, to watches of the directory
+  # that holds the name (here) and of a tree above it (below). STATUS_NOTIFY_ENUM_DIR,
+  # STATUS_DELETE_PENDING.
+  notify:
+    enum_dir: 0x0000010C
+    delete_pending: 0xC0000056
+    file_created: { here: [[[1, 0x1]], [[3, 0x1B4]]], below: [[[1, 0x1]]] }
+    # smbd creates a directory under a temporary name and renames it: not imitated.
+    directory_created: { here: [[[1, 0x2]], [[3, 0x1B4]]], below: [[[1, 0x2]]] }
+    file_written: { here: [[[3, 0x4]]] }
+    file_write_closed: { here: [[[3, 0x1B4]]] }
+    file_overwritten: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
+    file_truncated: { here: [[[3, 0x4]], [[3, 0x1BC]]], below: [[[3, 0x1BC]]] }
+    attributes_set: { here: [[[3, 0x1B4]]], below: [[[3, 0x1B4]]] }
+    file_renamed:
+      here: [[[4, 0x5], [5, 0x5]], [[3, 0x1F4]]]
+      below: [[[4, 0x5], [5, 0x5]], [[3, 0x1F4]]]
+    directory_renamed:
+      here: [[[4, 0x6], [5, 0x6]]]
+      below: [[[4, 0x6], [5, 0x6]]]
+    file_moved_from: { here: [[[2, 0x5]]], below: [[[2, 0x5]]] }
+    file_moved_to: { here: [[[1, 0x1]], [[3, 0x44]]], below: [[[1, 0x1]], [[3, 0x44]]] }
+    directory_moved_from: { here: [[[2, 0x6]]], below: [[[2, 0x6]]] }
+    directory_moved_to: { here: [[[1, 0x6]]], below: [[[1, 0x6]]] }
+    file_deleted: { here: [[[2, 0x1]]], below: [[[2, 0x1]]] }
+    directory_deleted: { here: [[[2, 0x2]]], below: [[[2, 0x2]]] }
 
 rpc:
   max_xmit_frag: 4280
@@ -211,14 +367,278 @@ rpc:
   referents_follow_request: true
   # NetrShareGetInfo 2/502 current_uses was 1 for every share with only IPC$ connected.
   get_info_uses_all_trees: true
+  # svcctl and winreg: captured 2026-12-22 from the reference's smbd package; see
+  # PROVENANCE.md and admin/. The reference's two accounts are not administrators (only
+  # uid 0 is), so none is listed.
+  administrators: []
+  services:
+    max_opnum: 64
+    faults:
+      # RDeleteService, RChangeServiceConfigW, RCreateServiceW, RQueryServiceLockStatus.
+      2: 0x1C010002
+      11: 0x1C010002
+      12: 0x1C010002
+      18: 0x1C010002
+      # RGetServiceDisplayNameW and RGetServiceKeyNameW reject Impacket's stubs.
+      20: 0x000006F7
+      21: 0x000006F7
+    handle_attributes: 0
+    bad_handle_fault: 0x1C00001A
+    max_handles: 64
+    codes:
+      access_denied: 5
+      invalid_handle: 6
+      invalid_parameter: 87
+      insufficient_buffer: 122
+      more_data: 234
+      invalid_level: 124
+      invalid_name: 123
+      no_such_service: 1060
+      service_exists: 1073
+      duplicate_name: 1078
+      marked_for_delete: 1072
+      already_running: 1056
+      stop_inactive: 0
+      invalid_control: 87
+      user_control: 87
+      disabled: 1058
+      no_such_database: 1065
+      request_timeout: 1053
+      no_room: 8
+    manager_access: { administrator: 0x000F003F, user: 0x00020015, anonymous: 0x00020015 }
+    service_access: { administrator: 0x010F01FF, user: 0x0002018D, anonymous: 0x0002018D }
+    databases: []
+    default_account: LocalSystem
+    echo_buffer_size: true
+    enum_ignores_filters: true
+    path_variables: {}
+    start: { foreign_status: 5, running_controls: 1, handler_wait_ms: 5000 }
+    services:
+      - name: Spooler
+        display_name: "Print Spooler"
+        service_type: 0x110
+        config_type: 0x10
+        start_type: 3
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+        account: LocalSystem
+        state: 1
+        controls_accepted: 1
+        pid: 337
+        description: "Internal service for spooling files to print devices"
+        start_status: 5
+      - name: NETLOGON
+        display_name: "Net Logon"
+        service_type: 0x20
+        config_type: 0x10
+        start_type: 4
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+        account: LocalSystem
+        state: 1
+        controls_accepted: 0
+        pid: 337
+        description: "File service providing access to policy and profile data (notremotely manageable)"
+        start_status: 5
+      - name: RemoteRegistry
+        display_name: "Remote Registry Service"
+        service_type: 0x20
+        config_type: 0x10
+        start_type: 3
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/smbd
+        account: LocalSystem
+        state: 4
+        controls_accepted: 0
+        pid: 337
+        description: "Internal service providing remote access to the Samba registry"
+        start_status: 5
+      - name: WINS
+        display_name: "Windows Internet Name Service (WINS)"
+        service_type: 0x10
+        start_type: 4
+        error_control: 1
+        binary_path: /usr/lib/x86_64-linux-gnu/samba/svcctl/nmbd
+        account: LocalSystem
+        state: 1
+        controls_accepted: 0
+        exit_code: 1077
+        pid: 337
+        description: "Internal service providing a NetBIOS point-to-point name server(not remotely manageable)"
+        start_status: 5
+  registry:
+    max_opnum: 35
+    handle_attributes: 1
+    bad_handle_fault: 0x1C00001A
+    max_handles: 64
+    version: 5
+    max_subkey_length: { unit: 2, terminator: false }
+    max_value_name_length: { unit: 2, terminator: true }
+    security_descriptor_length: 120
+    codes:
+      access_denied: 5
+      invalid_handle: 6
+      invalid_parameter: 87
+      file_not_found: 2
+      more_data: 234
+      no_more_items: 259
+      no_room: 8
+    roots: [HKLM, HKU, HKCR, HKCU, HKPD, HKPT]
+    access: { administrator: 0x000F003F, user: 0x00020019, anonymous: 0x00020019 }
+    save_status: 161
+    keys:
+      - path: "HKLM\\SOFTWARE"
+      - path: "HKLM\\SOFTWARE\\Microsoft"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+        values:
+          - { name: "SystemRoot", type: 1, text: "c:\\Windows" }
+          - { name: "CurrentVersion", type: 1, text: "6.1" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\Printers"
+        values:
+          - { name: "DefaultSpoolDirectory", type: 1, text: "C:\\Windows\\System32\\Spool\\Printers" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Print\\PackageInstallation"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Ports"
+        values:
+          - { name: "Samba Printer Port", type: 1, text: "" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib"
+        values:
+          - { name: "Base Index", type: 4, dword: 0 }
+          - { name: "Last Counter", type: 4, dword: 0 }
+          - { name: "Last Help", type: 4, dword: 0 }
+          - { name: "Version", type: 4, dword: 65537 }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009"
+        values:
+          - { name: "Counter", type: 7, binary: "" }
+          - { name: "Help", type: 7, binary: "" }
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Group Policy"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\\GPExtensions"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion"
+      - path: "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies"
+      - path: "HKLM\\SOFTWARE\\Samba"
+      - path: "HKLM\\SOFTWARE\\Samba\\smbconf"
+      - path: "HKLM\\SOFTWARE\\Samba\\Group Policy"
+      - path: "HKLM\\SOFTWARE\\Policies"
+      - path: "HKLM\\SYSTEM"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Forms"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers"
+        values:
+          - { name: "DefaultSpoolDirectory", type: 1, text: "C:\\Windows\\System32\\Spool\\Printers" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows NT x86"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows NT x86\\Print Processors"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows NT x86\\Print Processors\\winprint"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Print Processors"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Environments\\Windows x64\\Print Processors\\winprint"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Print\\Monitors"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\ProductOptions"
+        values:
+          - { name: "ProductType", type: 1, text: "ServerNT" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\DefaultUserConfiguration"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Shares"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Shares\\Security"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Eventlog"
+        values:
+          - { name: "DisplayName", type: 1, text: "Event Log" }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip"
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters"
+        values:
+          - { name: "Hostname", type: 1, text: "nwt-fs01" }
+          - { name: "Domain", type: 1, text: "" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Netlogon"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Net Logon" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd" }
+          - { name: "Description", type: 1, text: "File service providing access to policy and profile data (notremotely manageable)" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Parameters"
+        values:
+          - { name: "RefusePasswordChange", type: 4, dword: 0 }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Netlogon\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Spooler"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Print Spooler" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd" }
+          - { name: "Description", type: 1, text: "Internal service for spooling files to print devices" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\Spooler\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\RemoteRegistry"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Remote Registry Service" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/smbd" }
+          - { name: "Description", type: 1, text: "Internal service providing remote access to the Samba registry" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\RemoteRegistry\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WINS"
+        values:
+          - { name: "Start", type: 4, dword: 2 }
+          - { name: "Type", type: 4, dword: 16 }
+          - { name: "ErrorControl", type: 4, dword: 1 }
+          - { name: "ObjectName", type: 1, text: "LocalSystem" }
+          - { name: "DisplayName", type: 1, text: "Windows Internet Name Service (WINS)" }
+          - { name: "ImagePath", type: 1, text: "/usr/lib/x86_64-linux-gnu/samba/svcctl/nmbd" }
+          - { name: "Description", type: 1, text: "Internal service providing a NetBIOS point-to-point name server(not remotely manageable)" }
+      - path: "HKLM\\SYSTEM\\CurrentControlSet\\Services\\WINS\\Security"
+        values:
+          - { name: "Security", type: 3, binary: "01000480000000000000000000000000140000000200640004000000000014008d01020001010000000000010000000000001800fd0102000102000000000005200000002302000000001800ff010f000102000000000005200000002502000000001800ff010f0001020000000000052000000020020000" }
+      - path: "HKCU\\Software"
+      - path: "HKCU\\Software\\Policies"
+      - path: "HKCU\\Software\\Microsoft"
+      - path: "HKCU\\Software\\Microsoft\\Windows"
+      - path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion"
+      - path: "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies"
+      - path: "HKPT"
+        values:
+          - { name: "Counters", type: 7, binary: "" }
+          - { name: "Help", type: 7, binary: "" }
 
 ioctl:
   validate_negotiate: { action: respond }
   validate_negotiate_311: { action: respond }
   statuses:
     - { ctl_code: 0x00060194, status: 0xC0000225 }   # FSCTL_DFS_GET_REFERRALS
+    # behaviour/ cases ioctl_*.
+    - { ctl_code: 0x000900A8, status: 0xC0000275 }   # FSCTL_GET_REPARSE_POINT
+    - { ctl_code: 0x000900A4, status: 0xC0000206 }   # FSCTL_SET_REPARSE_POINT, on a file
+    - { ctl_code: 0x0009C040, status: 0xC000000D }   # FSCTL_SET_COMPRESSION, no input
   default_status: 0xC0000010
   validate_negotiate_without_session: true
+  # behaviour/ cases ioctl_*: what smbd serves on a file, its copy limits, and the one
+  # interface it lists (index 11, 10 Gbit/s).
+  files:
+    object_id_device: 0x3F
+    sparse: true
+    allocated_ranges: true
+    zero_data: true
+    compression: true
+    copy_chunk: { max_chunks: 256, max_chunk_bytes: 1048576, max_total_bytes: 16777216 }
+  network_interface: { interface_index: 11, capability: 0, link_speed: 10000000000 }
 
 credits:
   negotiate_grant: 1
@@ -229,6 +649,7 @@ credits:
   enforce_sequence_window: true
 
 status:
+  open_by_file_id: 0xC00000BB
   logon_failure: 0xC000006D
   auth_malformed: 0xC000000D
   user_session_deleted: 0xC0000203
@@ -267,6 +688,10 @@ status:
   unknown_command: 0xC000000D
   # CREATE "" on IPC$ (smbclient //host/IPC$ -c ls; Impacket probe, any CreateOptions).
   empty_pipe_name: 0xC0000236
+  # LOCK of a range past 64 bits (behaviour/, case lock_flags).
+  invalid_lock_range: 0xC00001A1
+  # behaviour/ cases search_*: an empty search pattern.
+  empty_search_pattern: 0xC0000033
 
 limits:
   max_frame_bytes: 8454144
@@ -290,6 +715,12 @@ pipes:
   - name: wkssvc
     service: wkssvc
     interfaces: [{ uuid: 6bffd098-a112-3610-9833-46c3f87e345a, version_major: 1, version_minor: 0 }]
+  - name: svcctl
+    service: svcctl
+    interfaces: [{ uuid: 367abb81-9844-35f1-ad32-98f038001003, version_major: 2, version_minor: 0 }]
+  - name: winreg
+    service: winreg
+    interfaces: [{ uuid: 338cd001-2244-31f1-aaaa-900038001003, version_major: 1, version_minor: 0 }]
   # --- recorded transcripts (generated by scripts/extract-rpc-transcripts.py) ---
   - name: epmapper
     service: transcript

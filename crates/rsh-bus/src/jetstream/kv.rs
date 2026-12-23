@@ -1,5 +1,6 @@
 //! JetStream key-value buckets behind [`KvStore`].
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use async_nats::jetstream;
@@ -235,5 +236,36 @@ impl KvStore for JetStreamKv {
             out.keys.push(k);
         }
         Ok(out)
+    }
+
+    async fn keys_after(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<KeyListing, BusError> {
+        let mut keys = self
+            .store
+            .keys()
+            .await
+            .map_err(|e| BusError::Backend(format!("kv keys: {e}")))?;
+        // The server has no cursor: read every key and keep the `limit` smallest after it.
+        let mut smallest = BTreeSet::new();
+        let mut truncated = false;
+        while let Some(k) = keys.next().await {
+            let k = k.map_err(|e| BusError::Backend(format!("kv keys: {e}")))?;
+            if !k.starts_with(prefix) || after.is_some_and(|a| k.as_str() <= a) {
+                continue;
+            }
+            smallest.insert(k);
+            if smallest.len() > limit {
+                smallest.pop_last();
+                truncated = true;
+            }
+        }
+        Ok(KeyListing {
+            keys: smallest.into_iter().collect(),
+            truncated,
+        })
     }
 }

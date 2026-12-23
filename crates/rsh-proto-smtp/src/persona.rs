@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ipnet::IpNet;
 use rsh_base::Mechanism;
 use serde::{Deserialize, Serialize};
 
@@ -366,7 +367,8 @@ pub struct EtrnConfig {
 }
 
 /// XCLIENT or XFORWARD: attributes a proxy sends about the real client. The engine never
-/// changes the connection's addresses; it records what was claimed.
+/// changes the connection's addresses; it records what was claimed, and lets an XCLIENT claim
+/// change later decisions only as `effects` says.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyCommandConfig {
@@ -385,9 +387,91 @@ pub struct ProxyCommandConfig {
     /// `bad_attribute` (or `syntax` when absent).
     #[serde(default)]
     pub attributes: Vec<String>,
-    /// Unknown attribute name. Absent: `syntax`.
+    /// Unknown attribute name (`{param}`). Absent: `syntax`.
     #[serde(default)]
     pub bad_attribute: Option<Reply>,
+    /// A word that is not `NAME=value`. Absent: as `bad_attribute`.
+    #[serde(default)]
+    pub not_a_pair: Option<Reply>,
+    /// `NAME=` with nothing after it is not a pair.
+    #[serde(default)]
+    pub require_value: bool,
+    /// What a value may be, by upper-case attribute name; an attribute not listed takes
+    /// anything.
+    #[serde(default)]
+    pub values: BTreeMap<String, ProxyValue>,
+    /// A value its attribute does not take (`{param}` is the name, `{value}` the value).
+    /// Absent: `syntax`.
+    #[serde(default)]
+    pub bad_value: Option<Reply>,
+    /// Longest value as sent, in bytes, checked before the name. Absent: no limit beyond the
+    /// line length.
+    #[serde(default)]
+    pub max_value_length: Option<usize>,
+    /// A longer value. Absent: `bad_value`, or else `syntax`.
+    #[serde(default)]
+    pub value_too_long: Option<Reply>,
+    /// The decoded value ends at its first NUL, as a C string does (`NAME=a+00b` is `a`).
+    #[serde(default)]
+    pub values_end_at_nul: bool,
+    /// What `{value}` shows for each byte of a refused value that is not printable (ASCII
+    /// control, DEL, or not UTF-8) and for each character its attribute masks
+    /// (`values.<name>.echo_masked`). Absent: control characters are left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_mask: Option<char>,
+    /// XCLIENT only: what the claims change. Absent: they are only recorded.
+    #[serde(default)]
+    pub effects: Option<XclientEffects>,
+}
+
+/// The values one XCLIENT or XFORWARD attribute takes (after xtext decoding).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyValue {
+    /// Words accepted as they are, compared case-insensitively.
+    #[serde(default)]
+    pub words: Vec<String>,
+    /// The form any other value must have. Absent: only the words are accepted.
+    #[serde(default)]
+    pub form: Option<ProxyForm>,
+    /// Longest value of that form, in bytes.
+    #[serde(default)]
+    pub max_length: Option<usize>,
+    /// Characters of a refused value that `{value}` shows as the command's `value_mask`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub echo_masked: String,
+}
+
+/// A form of XCLIENT or XFORWARD value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyForm {
+    /// A dotted IPv4 address.
+    Ipv4,
+    /// A dotted IPv4 address, or `IPV6:` followed by an IPv6 address.
+    Ip,
+    /// Decimal digits.
+    Number,
+    /// Labels of letters, digits, `-` and `_`, at most 63 bytes each, none empty or starting
+    /// or ending with `-`; not all digits and dots.
+    Hostname,
+}
+
+/// How accepted XCLIENT claims change later decisions. With this present, a claimed `ADDR`
+/// stands for the client's address (until another `ADDR` replaces it) wherever the recipient
+/// policy looks at it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct XclientEffects {
+    /// `LOGIN=name` counts as authentication (relaying, and MAIL where authentication is
+    /// required) until the next XCLIENT, which drops it unless it names a login again.
+    /// `LOGIN=[UNAVAILABLE]` names nobody.
+    #[serde(default)]
+    pub login_authenticates: bool,
+    /// Who may send XCLIENT. Once a claimed `ADDR` lies outside these networks, XCLIENT is
+    /// neither announced nor accepted. Empty: a claim withdraws nothing.
+    #[serde(default)]
+    pub authorized_networks: Vec<IpNet>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -577,6 +661,11 @@ pub struct GreetingConfig {
     /// input without waiting. With `delay_ms > 0` the whole delay is watched instead.
     #[serde(default)]
     pub early_talker_window_ms: u64,
+    /// With no delay and no window: just before the banner, look once, without waiting,
+    /// whether input has already arrived. A client is only caught if its bytes got there
+    /// first.
+    #[serde(default)]
+    pub early_talker_pending_check: bool,
 }
 
 /// HELO.
@@ -682,6 +771,45 @@ pub struct SyntaxRules {
     /// Angle brackets may be nested around a path (`<<a@b>>` is `<a@b>`).
     #[serde(default)]
     pub nested_brackets: bool,
+    /// How MAIL, RCPT and VRFY addresses and ESMTP parameters are read.
+    #[serde(default)]
+    pub envelope: EnvelopeSyntax,
+    /// An address (quoting removed) that starts with `-` is a syntax error.
+    #[serde(default)]
+    pub refuse_leading_hyphen: bool,
+}
+
+/// How envelope addresses and parameters are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnvelopeSyntax {
+    /// The address as written between the brackets (quoted local parts allowed), and
+    /// parameters of the form `KEY[=VALUE]`; anything else is a syntax error.
+    #[default]
+    Literal,
+    /// The address as RFC 822 tokens: comments and blanks are dropped, a quoted string or
+    /// `\x` stands for its text, control characters show as spaces, `,` and `;` separate
+    /// addresses (only one may be non-empty), `phrase <address>` is the address, trailing
+    /// `>`s are ignored, and the domain must be a host name or an address literal
+    /// (`[IPv4]`, `[IPv6:...]`). `nested_brackets` does not apply: one layer of outer
+    /// brackets is removed. Parameters are words split at blanks outside quotes and
+    /// brackets, taken whole; one that is not known is answered as not implemented.
+    Tokens,
+}
+
+/// How DSN parameter values are read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DsnSyntax {
+    /// RFC 3461: `NOTIFY` items are exact, `ENVID` is xtext of at most 100 bytes, `ORCPT`
+    /// is `type;xtext` with a non-empty address.
+    #[default]
+    Rfc3461,
+    /// Looser and stricter as observed on a reference: empty `NOTIFY` items are ignored,
+    /// `ENVID` may hold `=` and has no length limit but must decode to printable ASCII,
+    /// `ORCPT` needs a type and well-formed `+` escapes only (the address may be empty), and
+    /// each of `RET`, `ENVID`, `NOTIFY` and `ORCPT` is accepted once per command.
+    Relaxed,
 }
 
 /// Behaviour for a command line longer than the limit.
@@ -703,6 +831,18 @@ pub enum OverLongLine {
     },
 }
 
+/// How a command line longer than the server's read buffer is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LineSplit {
+    /// A line of more bytes than this, terminator included, is cut there; every piece is
+    /// handled as a line of its own (`command_line_max` and `over_long_line` apply to each).
+    pub bytes: usize,
+    /// Close after the reply to the last piece.
+    #[serde(default)]
+    pub close_after: bool,
+}
+
 /// Size and length limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -713,6 +853,10 @@ pub struct Limits {
     pub auth_line_max: usize,
     /// Behaviour for an over-long line.
     pub over_long_line: OverLongLine,
+    /// Servers that take a very long line in pieces, each as a command of its own. Absent:
+    /// a line is read to its end whatever its length.
+    #[serde(default)]
+    pub command_line_split: Option<LineSplit>,
     /// Message size limit in bytes (`{max_size}`). Absent: unlimited (the session input
     /// limit still applies).
     #[serde(default)]
@@ -740,6 +884,34 @@ pub struct Limits {
     /// characters.
     #[serde(default = "default_echo_max")]
     pub echo_max_chars: usize,
+    /// How long, in milliseconds, a client that no longer takes replies is still read, so that
+    /// what it had already sent is recorded. Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+    /// How long, in milliseconds, the password policy is waited for. An attempt it has not
+    /// answered by then is refused, and recorded as refused.
+    #[serde(default = "default_auth_wait_ms")]
+    pub auth_wait_ms: u64,
+    /// Bytes kept at most of a line that holds a secret and arrives cut in pieces
+    /// (`command_line_split`).
+    #[serde(default = "default_max_secret_bytes")]
+    pub max_secret_bytes: usize,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+fn default_close_grace_bytes() -> u64 {
+    1 << 20
+}
+fn default_auth_wait_ms() -> u64 {
+    30_000
+}
+fn default_max_secret_bytes() -> usize {
+    1 << 16
 }
 
 fn default_max_path() -> usize {
@@ -1046,6 +1218,9 @@ pub struct MailConfig {
     /// gets its `param_value_errors` entry. Others are accepted as sent.
     #[serde(default)]
     pub dsn_checks: Vec<String>,
+    /// How the values `dsn_checks` names are checked.
+    #[serde(default)]
+    pub dsn_syntax: DsnSyntax,
 }
 
 /// RCPT TO.
@@ -1149,6 +1324,14 @@ pub struct DataConfig {
     /// Chunks larger than this get `bdat_too_large`. Absent: the message size limit.
     #[serde(default)]
     pub bdat_chunk_limit: Option<u64>,
+    /// The chunk limit covers the message received so far (counted as `size_count`) plus the
+    /// announced chunk, not the chunk alone.
+    #[serde(default)]
+    pub bdat_limit_includes_message: bool,
+    /// `BDAT 0` without `LAST`, whatever the state: refused with this reply, and the
+    /// transfer counts as failed. Absent: an empty chunk like any other.
+    #[serde(default)]
+    pub bdat_null: Option<Reply>,
     /// A refused BDAT chunk that is not `LAST` leaves the session in a failed BDAT transfer,
     /// even without a transaction: later chunks are read and discarded with this reply
     /// (`{chunk_size}`), DATA gets `replies.bad_sequence`, `LAST` (or RSET, HELO/EHLO,
@@ -1172,6 +1355,10 @@ pub struct RecipientDirectory {
     pub users: Option<Vec<String>>,
     /// Authenticated clients may address any domain (the message still only goes to the sink).
     pub relay_for_authenticated: bool,
+    /// Client networks that may address any domain without authenticating. Matched against
+    /// the peer, or the address XCLIENT claimed where `xclient.effects` applies.
+    #[serde(default)]
+    pub relay_networks: Vec<IpNet>,
     /// Separator of address extensions (`+` in `user+tag`): the user is looked up without
     /// the extension. Absent: no extensions.
     #[serde(default)]
@@ -1187,6 +1374,10 @@ pub struct RecipientDirectory {
     /// A quoted local part (`"user"@domain`) is looked up without its quotes.
     #[serde(default)]
     pub unquote_local_part: bool,
+    /// An address literal naming the server's own address is one of its domains: the
+    /// connection's local address, or `[127.0.0.1]`.
+    #[serde(default)]
+    pub own_address_literals: bool,
 }
 
 /// VRFY or EXPN behaviour.
@@ -1285,6 +1476,14 @@ impl SmtpPersona {
             1 << 20,
         )?;
         check_range("limits.auth_line_max", l.auth_line_max as u64, 16, 1 << 20)?;
+        if let Some(s) = &l.command_line_split {
+            check_range(
+                "limits.command_line_split.bytes",
+                s.bytes as u64,
+                (l.command_line_max as u64).saturating_add(2),
+                1 << 20,
+            )?;
+        }
         check_range(
             "limits.max_recipients",
             u64::from(l.max_recipients),
@@ -1300,6 +1499,15 @@ impl SmtpPersona {
         )?;
         check_range("limits.max_session_secs", l.max_session_secs, 1, 7 * 86_400)?;
         check_range("limits.write_timeout_secs", l.write_timeout_secs, 1, 86_400)?;
+        check_range("limits.close_grace_ms", l.close_grace_ms, 0, 60_000)?;
+        check_range("limits.close_grace_bytes", l.close_grace_bytes, 0, 1 << 24)?;
+        check_range("limits.auth_wait_ms", l.auth_wait_ms, 1, 600_000)?;
+        check_range(
+            "limits.max_secret_bytes",
+            l.max_secret_bytes as u64,
+            1024,
+            1 << 22,
+        )?;
         let t = &self.timeouts;
         for (p, v) in [
             ("timeouts.command_secs", t.command_secs),
@@ -1375,7 +1583,15 @@ impl SmtpPersona {
         for (name, cfg) in [("xclient", &self.xclient), ("xforward", &self.xforward)] {
             if let Some(c) = cfg {
                 upper_verbs(&format!("{name}.attributes"), &c.attributes)?;
+                let valued: Vec<String> = c.values.keys().cloned().collect();
+                upper_verbs(&format!("{name}.values"), &valued)?;
             }
+        }
+        if self.xforward.as_ref().is_some_and(|c| c.effects.is_some()) {
+            return Err(perr(
+                "xforward.effects",
+                "XFORWARD claims are only recorded; effects belong to xclient",
+            ));
         }
 
         for verb in self.custom_commands.keys() {
@@ -1475,6 +1691,15 @@ impl SmtpPersona {
                 f(&format!("{name}.in_transaction"), &c.in_transaction);
                 if let Some(r) = &c.bad_attribute {
                     f(&format!("{name}.bad_attribute"), r);
+                }
+                if let Some(r) = &c.not_a_pair {
+                    f(&format!("{name}.not_a_pair"), r);
+                }
+                if let Some(r) = &c.bad_value {
+                    f(&format!("{name}.bad_value"), r);
+                }
+                if let Some(r) = &c.value_too_long {
+                    f(&format!("{name}.value_too_long"), r);
                 }
             }
         }
@@ -1585,6 +1810,7 @@ impl SmtpPersona {
             ("data.bdat_accepted", &d.bdat_accepted),
             ("data.bdat_too_large", &d.bdat_too_large),
             ("data.bdat_discarded", &d.bdat_discarded),
+            ("data.bdat_null", &d.bdat_null),
         ] {
             if let Some(x) = x {
                 f(p, x);

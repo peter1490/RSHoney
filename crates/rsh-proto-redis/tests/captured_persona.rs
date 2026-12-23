@@ -266,3 +266,59 @@ proptest! {
         });
     }
 }
+
+/// Module commands the decoy does not implement answer as the module-less server did: on a
+/// missing key and on a key of another type (S13).
+#[tokio::test]
+async fn vector_set_commands_answer_as_captured() {
+    let r = rig();
+    let (mut c, _t) = open(&r, Arc::new(persona()));
+    let wrong = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+    for (args, want) in [
+        (&["VCARD", "n:nv"][..], ":0\r\n"),
+        (&["VDIM", "n:nv"], "-ERR key does not exist\r\n"),
+        (&["VEMB", "n:nv", "a"], "$-1\r\n"),
+        (&["VINFO", "n:nv"], "*-1\r\n"),
+        (&["VRANDMEMBER", "n:nv"], "$-1\r\n"),
+        (&["VRANDMEMBER", "n:nv", "3"], "*0\r\n"),
+        (&["VSIM", "n:nv", "ELE", "a"], "*0\r\n"),
+        (&["VSIM", "n:nv", "VALUES", "2", "1", "2"], "*0\r\n"),
+        (&["VREM", "n:nv", "a"], ":0\r\n"),
+        (&["VCARD", "config:maintenance"], wrong),
+        (&["VEMB", "config:maintenance", "a"], wrong),
+        (
+            &["VADD", "config:maintenance", "VALUES", "2", "1", "2", "a"],
+            wrong,
+        ),
+        (
+            &["VCARD"],
+            "-ERR wrong number of arguments for 'VCARD' command\r\n",
+        ),
+    ] {
+        assert_eq!(common::s(&c.call(args).await), want, "{args:?}");
+    }
+}
+
+/// A persona that shows a module has answers for its commands, or does not load.
+#[test]
+fn advertised_modules_need_answers_for_their_commands() {
+    let text = std::fs::read_to_string(format!("{DIR}/persona.yaml")).expect("persona");
+    let without = text
+        .lines()
+        .filter(|l| !l.starts_with(r#"  - {"command": "VCARD""#))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let e = RedisPersona::from_yaml(&without).expect_err("an unanswered module command");
+    assert!(e.to_string().contains("vcard"), "{e}");
+    // The other personas show no module and need no command table of one.
+    let shown = common::fixture("illustrative-alpha.yaml").replace(
+        "module_list: { array: [] }",
+        r#"module_list: { array: [{ array: [{ bulk: "name" }, { bulk: "search" }] }] }"#,
+    );
+    assert!(
+        shown.contains(r#"bulk: "search""#),
+        "the fixture has the line"
+    );
+    let e = RedisPersona::from_yaml(&shown).expect_err("a module without its commands");
+    assert!(e.to_string().contains("modules are advertised"), "{e}");
+}

@@ -5,11 +5,13 @@
 //! cargo run --example lab_candidate -- --listen 127.0.0.1:18130 \
 //!     --cert lab/out/certs/northwind/mail/cert.pem --key lab/out/certs/northwind/mail/key.pem \
 //!     [--persona tests/fixtures/captured-postfix-3.10.13/persona.yaml] [--peer-ip 10.231.8.2]
+//!     [--local-ip 10.231.8.10]
 //! cargo run --example lab_candidate -- --check [--persona FILE]
 //! ```
 //!
 //! Run it only while the reference is down (same port). Every client is presented to the
-//! engine as the lab gateway, as the reference sees it. Without `--cert`/`--key` STARTTLS
+//! engine as the lab gateway, as the reference sees it, and the server as having the
+//! reference's own address (it decides which address literals are local). Without `--cert`/`--key` STARTTLS
 //! presents a throw-away self-signed certificate for the persona's host name. Accepted
 //! messages are kept in memory and dropped. `--check` loads and validates the persona, prints
 //! a one-line summary and exits (status 1 if it does not load).
@@ -19,7 +21,7 @@ mod scenario;
 #[path = "../tests/parity/tls.rs"]
 mod tls;
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use rsh_base::{ConnInfo, SystemEnv};
@@ -30,6 +32,8 @@ use tokio::net::TcpListener;
 const DEFAULT_PERSONA: &str = "tests/fixtures/captured-postfix-3.10.13/persona.yaml";
 /// The lab gateway address the reference sees every client as (lab/refs/postfix-3.10.13).
 const GATEWAY_IP: &str = "10.231.8.2";
+/// The reference's own address in the lab network.
+const SERVER_IP: &str = "10.231.8.10";
 /// Bytes of accepted mail kept in memory before the oldest messages are dropped.
 const SINK_BUDGET: usize = 64 << 20;
 
@@ -81,6 +85,13 @@ async fn main() -> std::process::ExitCode {
         eprintln!("--peer-ip ADDRESS");
         return std::process::ExitCode::from(2);
     };
+    let Ok(local_ip) = arg(&args, "--local-ip")
+        .unwrap_or_else(|| SERVER_IP.into())
+        .parse::<IpAddr>()
+    else {
+        eprintln!("--local-ip ADDRESS");
+        return std::process::ExitCode::from(2);
+    };
     let tls = match (arg(&args, "--cert"), arg(&args, "--key")) {
         (Some(c), Some(k)) => match tls::ServerTls::from_pem(c.as_ref(), k.as_ref()) {
             Ok(t) => t,
@@ -110,7 +121,7 @@ async fn main() -> std::process::ExitCode {
         let _ = sock.set_nodelay(true);
         let conn = ConnInfo {
             peer: SocketAddr::new(peer_ip, peer.port()),
-            local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 25),
+            local: SocketAddr::new(local_ip, 25),
             ..ConnInfo::for_test()
         };
         let persona = Arc::clone(&persona);

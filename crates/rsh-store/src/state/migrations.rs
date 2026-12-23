@@ -57,6 +57,21 @@ pub const MIGRATIONS: &[Migration] = &[
         name: "intake",
         sql: include_str!("sql/0004_intake.sql"),
     },
+    Migration {
+        version: 5,
+        name: "new_rows_by_time",
+        sql: include_str!("sql/0005_new_rows_by_time.sql"),
+    },
+    Migration {
+        version: 6,
+        name: "alert_session_totals",
+        sql: include_str!("sql/0006_alert_session_totals.sql"),
+    },
+    Migration {
+        version: 7,
+        name: "recordings",
+        sql: include_str!("sql/0007_recordings.sql"),
+    },
 ];
 
 /// The schema version this build expects: the last migration, with a checksum over all of
@@ -104,6 +119,17 @@ pub fn render_init_files() -> Vec<(String, String)> {
 pub fn pipeline_tables_ddl() -> String {
     let mut s = String::new();
     for t in super::pipeline::tables() {
+        s.push_str(&t.ddl());
+        s.push('\n');
+    }
+    s
+}
+
+/// The recording tables of migration 7 as generated from their specifications
+/// ([`super::recording::tables`]).
+pub fn recording_tables_ddl() -> String {
+    let mut s = String::new();
+    for t in super::recording::tables() {
         s.push_str(&t.ddl());
         s.push('\n');
     }
@@ -189,6 +215,76 @@ mod tests {
                 t.name
             );
         }
+    }
+
+    #[test]
+    fn migration_five_matches_the_later_indexes() {
+        use super::super::{model, pipeline};
+        let sql = MIGRATIONS[4].sql;
+        let tables = model::tables()
+            .into_iter()
+            .chain(pipeline::tables())
+            .chain(pipeline::intake_tables());
+        let generated: std::collections::BTreeSet<String> = tables
+            .flat_map(|t| t.later_ddl().lines().map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        let written: std::collections::BTreeSet<String> = sql
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with("--"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(written, generated);
+        for table in ["alert_details", "honeytoken_trips", "objects"] {
+            let index = format!("ON {table} (created_at, id);");
+            assert!(sql.contains(&index), "{table}");
+        }
+    }
+
+    #[test]
+    fn migration_six_matches_the_later_columns() {
+        use super::super::{model, pipeline};
+        let sql = MIGRATIONS[5].sql;
+        let tables = model::tables()
+            .into_iter()
+            .chain(pipeline::tables())
+            .chain(pipeline::intake_tables());
+        let generated: std::collections::BTreeSet<String> = tables
+            .flat_map(|t| {
+                t.later_columns_ddl()
+                    .lines()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let written: std::collections::BTreeSet<String> = sql
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with("--"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(written, generated);
+        assert!(!written.is_empty());
+    }
+
+    #[test]
+    fn migration_seven_matches_the_recording_tables() {
+        let sql = MIGRATIONS[6].sql;
+        for t in super::super::recording::tables() {
+            let ddl = t.ddl();
+            assert!(
+                sql.contains(&ddl),
+                "migration 0007 does not contain the DDL generated for {}:\n{ddl}\n\
+                 (a released migration must not change: add a new one)",
+                t.name
+            );
+        }
+    }
+
+    /// Drafts the DDL of migration 7: `cargo test --lib draft_recording_ddl -- --ignored
+    /// --nocapture`.
+    #[test]
+    #[ignore]
+    fn draft_recording_ddl() {
+        println!("{}", recording_tables_ddl());
     }
 
     /// Drafts the pipeline-table DDL: `cargo test --lib draft_pipeline_ddl -- --ignored

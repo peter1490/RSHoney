@@ -17,6 +17,7 @@ use crate::bundle::Bundle;
 use crate::cond::{AuthPhase, AuthRecord, EvalInput, RequestCounts};
 use crate::error::{InstantiateError, RenderError, StateError};
 use crate::extras::{AuthVerdict, RequestExtras};
+use crate::form::RequestShape;
 use crate::generators::{Gen, TimeSource, fact_time_nanos, sha256_hex};
 use crate::hooks::{
     HandlerAnswer, HandlerCall, HandlerHost, HandlerMutation, HandlerScope, HandlerState,
@@ -322,9 +323,15 @@ const MAX_CHUNKS: usize = 1 << 16;
 /// Name of the request counters.
 const REQUEST_COUNT: &str = "count/requests";
 
-fn chunk_sizes(len: usize, sizes: &[usize], rest: usize) -> Vec<usize> {
+/// The chunks of a body of `len` bytes: `sizes`, then pieces of `rest` bytes, then `tail`,
+/// which keeps the end of the body however long what comes before it is.
+fn chunk_sizes(len: usize, sizes: &[usize], rest: usize, tail: &[usize]) -> Vec<usize> {
     let mut out = Vec::new();
-    let mut remaining = len;
+    let held = tail
+        .iter()
+        .fold(0usize, |n, &s| n.saturating_add(s))
+        .min(len);
+    let mut remaining = len - held;
     for &s in sizes {
         if remaining == 0 || out.len() + 1 >= MAX_CHUNKS {
             break;
@@ -339,6 +346,15 @@ fn chunk_sizes(len: usize, sizes: &[usize], rest: usize) -> Vec<usize> {
         } else {
             rest.min(remaining)
         };
+        out.push(n);
+        remaining -= n;
+    }
+    let mut remaining = held;
+    for &s in tail {
+        if remaining == 0 || out.len() >= MAX_CHUNKS {
+            break;
+        }
+        let n = s.min(remaining);
         out.push(n);
         remaining -= n;
     }
@@ -497,6 +513,26 @@ impl Runtime {
                 && p.lookup(&config.facts).and_then(fact_time_nanos).is_none()
             {
                 missing.push((format!("{} (as a time)", p.dotted), v.location.clone()));
+            }
+        }
+        // The facts conditions compare fields with: scalars or lists of scalars.
+        for r in c.routes.iter().filter(|r| enabled(r.pack)) {
+            let mut paths = Vec::new();
+            if let Some(when) = &r.when {
+                when.fact_paths(&mut paths);
+            }
+            for p in paths {
+                let known = match p.lookup(&config.facts) {
+                    Some(serde_json::Value::Array(all)) => all
+                        .iter()
+                        .all(|v| crate::template::scalar_bytes(v).is_some()),
+                    Some(v) => crate::template::scalar_bytes(v).is_some(),
+                    None => false,
+                };
+                if !known {
+                    let at = crate::error::Location::new("", format!("route {}", r.id));
+                    missing.push((p.dotted.clone(), at));
+                }
             }
         }
         if !missing.is_empty() {
@@ -965,6 +1001,7 @@ impl Runtime {
             params: &[],
             flows,
             auth: &[],
+            facts: &self.facts,
             counts,
         };
         for (i, x) in c.credentials.iter().enumerate() {
@@ -1336,7 +1373,31 @@ impl Runtime {
             .is_ok_and(|t| t == input.req.view.target.as_ref())
     }
 
+    /// Route selection; for a profile with `head_as_get`, a `HEAD` request that no route
+    /// answers is selected again as the `GET` of the same target.
     fn select(&self, input: &EvalInput<'_>) -> Selection {
+        let first = self.select_method(input);
+        let as_get = self.compiled().head_as_get
+            && matches!(first, Selection::NotFound { .. })
+            && input.req.view.method.as_ref() == b"HEAD";
+        if !as_get {
+            return first;
+        }
+        let view = HttpRequestView {
+            method: Bytes::from_static(b"GET"),
+            ..input.req.view.clone()
+        };
+        let parts = self.parts(&view);
+        match self.select_method(&EvalInput {
+            req: &parts,
+            ..*input
+        }) {
+            found @ Selection::Found { .. } => found,
+            Selection::NotFound { .. } => first,
+        }
+    }
+
+    fn select_method(&self, input: &EvalInput<'_>) -> Selection {
         let c = self.compiled();
         let max_near = c.limits.max_near_misses;
         let mut near: Vec<String> = Vec::new();
@@ -1347,6 +1408,17 @@ impl Runtime {
         };
         let mut first_layer: Option<usize> = None;
         let mut unvalidated: Option<usize> = None;
+        // The first route that would have answered had the request been of a captured form.
+        let mut uncaptured: Option<usize> = None;
+        let shape = RequestShape::of(&input.req.view.headers);
+        let version = input.req.view.version.clone();
+        let mut of_form = |ri: usize, r: &CompiledRoute| {
+            let held = r.forms.is_empty() || r.forms.iter().any(|f| f.holds(&version, &shape));
+            if !held {
+                uncaptured.get_or_insert(ri);
+            }
+            held
+        };
         let method = input.req.view.method.to_vec();
         let target = input.req.view.target.to_vec();
         for (li, layer) in c.layers.iter().enumerate() {
@@ -1359,7 +1431,7 @@ impl Runtime {
             if let Some(cands) = self.exact.get(&(li, method.clone(), target.clone())) {
                 for &ri in cands {
                     let r = &c.routes[ri];
-                    if self.route_when(r, input) {
+                    if self.route_when(r, input) && of_form(ri, r) {
                         return Selection::Found {
                             route: ri,
                             tier: MatchTier::Exact,
@@ -1375,7 +1447,7 @@ impl Runtime {
                 if !self.rendered_matches(r, input) {
                     continue;
                 }
-                if self.route_when(r, input) {
+                if self.route_when(r, input) && of_form(ri, r) {
                     return Selection::Found {
                         route: ri,
                         tier: MatchTier::Exact,
@@ -1414,7 +1486,7 @@ impl Runtime {
                     params: &params,
                     ..*input
                 };
-                if self.route_when(r, &with) {
+                if self.route_when(r, &with) && of_form(ri, r) {
                     return Selection::Found {
                         route: ri,
                         tier: MatchTier::Parametric,
@@ -1427,7 +1499,7 @@ impl Runtime {
             let mut layer_unvalidated = None;
             for &ri in self.class.get(li).map(Vec::as_slice).unwrap_or(&[]) {
                 let r = &c.routes[ri];
-                if !self.route_when(r, input) {
+                if !self.route_when(r, input) || !of_form(ri, r) {
                     continue;
                 }
                 match r.key {
@@ -1451,11 +1523,14 @@ impl Runtime {
                 continue;
             }
             return Selection::NotFound {
-                reason: match unvalidated {
-                    Some(ri) => MissReason::UnvalidatedClass {
+                reason: match (uncaptured, unvalidated) {
+                    (Some(ri), _) => MissReason::UncapturedForm {
+                        route: c.routes[ri].id.clone(),
+                    },
+                    (None, Some(ri)) => MissReason::UnvalidatedClass {
                         rule: c.routes[ri].id.clone(),
                     },
-                    None => MissReason::NoRoute,
+                    (None, None) => MissReason::NoRoute,
                 },
                 layer: Some(li),
                 degraded: unvalidated
@@ -1469,12 +1544,15 @@ impl Runtime {
                 near,
             };
         }
-        let reason = match (first_layer, unvalidated) {
-            (None, _) => MissReason::NoLayer,
-            (Some(_), Some(ri)) => MissReason::UnvalidatedClass {
+        let reason = match (first_layer, uncaptured, unvalidated) {
+            (None, _, _) => MissReason::NoLayer,
+            (Some(_), Some(ri), _) => MissReason::UncapturedForm {
+                route: c.routes[ri].id.clone(),
+            },
+            (Some(_), None, Some(ri)) => MissReason::UnvalidatedClass {
                 rule: c.routes[ri].id.clone(),
             },
-            (Some(_), None) => MissReason::NoRoute,
+            (Some(_), None, None) => MissReason::NoRoute,
         };
         Selection::NotFound {
             reason,
@@ -1550,6 +1628,7 @@ impl Runtime {
             params: &[],
             flows: &loaded.inst,
             auth: &[],
+            facts: &self.facts,
             counts,
         };
         let Selection::Found {
@@ -1672,6 +1751,7 @@ impl Runtime {
                 params: &[],
                 flows: &loaded.inst,
                 auth: &extracted.records,
+                facts: &self.facts,
                 counts,
             };
             self.select(&input)
@@ -1841,6 +1921,7 @@ impl Runtime {
                 params: &[],
                 flows: &loaded.inst,
                 auth: &extracted.records,
+                facts: &self.facts,
                 counts,
             };
             self.select(&input)
@@ -2380,7 +2461,7 @@ impl Runtime {
         let mut handler: Option<HandlerOutput> = None;
         let attempts = c.limits.max_state_retries.saturating_add(1);
         let mut attempt = 0u32;
-        let (message, connection, mut changes, mut emissions, interim) = loop {
+        let (mut message, connection, mut changes, mut emissions, interim) = loop {
             attempt = attempt.saturating_add(1);
             let mut post: Vec<FlowInstance> = base.inst.clone();
             let mut dirty = vec![false; nflows];
@@ -2391,6 +2472,7 @@ impl Runtime {
                 params: &params,
                 flows: &[],
                 auth: &extracted.records,
+                facts: &self.facts,
                 counts,
             };
             let mut rctx = RenderCtx::new(self.render_env(), ids);
@@ -2600,6 +2682,13 @@ impl Runtime {
                 message,
             })
             .collect();
+        // A `HEAD` answered by the `GET` of its target gets the head alone; so does the
+        // degraded answer of a miss, whatever it was captured with.
+        if (c.head_as_get || source == ResponseSource::Degraded)
+            && parts.view.method.as_ref() == b"HEAD"
+        {
+            message = message.map(head_only);
+        }
         let dist = latency_class
             .or(route.latency)
             .or(c.default_latency)
@@ -2716,6 +2805,7 @@ impl Runtime {
             params,
             flows: &loaded.inst,
             auth: &extracted.records,
+            facts: &self.facts,
             counts,
         };
         let mut rctx = RenderCtx::new(self.render_env(), ids);
@@ -2870,11 +2960,12 @@ impl Runtime {
                 FramingTemplate::Chunked {
                     sizes,
                     rest,
+                    tail,
                     upper,
                     width,
                     trailers,
                 } => Framing::Chunked(ChunkPlan {
-                    sizes: chunk_sizes(body.len(), sizes, *rest),
+                    sizes: chunk_sizes(body.len(), sizes, *rest, tail),
                     upper: *upper,
                     width: *width,
                     trailers: trailers
@@ -3102,17 +3193,73 @@ fn var_pack(c: &CompiledProfile, v: &CompiledVar) -> Option<usize> {
     None
 }
 
+/// The answer to a `HEAD` request given what a `GET` would have been sent: the head alone, with
+/// its headers unchanged (the length announced is that of the body not sent).
+fn head_only(message: PlannedMessage) -> PlannedMessage {
+    match message {
+        PlannedMessage::Http(mut m) => {
+            m.framing = Framing::NoBody;
+            PlannedMessage::Http(m)
+        }
+        PlannedMessage::Raw(mut b) => {
+            b.truncate(raw_head_len(&b));
+            PlannedMessage::Raw(b)
+        }
+    }
+}
+
+/// Length of a raw HTTP answer up to the end of its final head (interim heads included);
+/// everything when it is not an HTTP answer or has no such end.
+fn raw_head_len(b: &[u8]) -> usize {
+    let mut at = 0usize;
+    loop {
+        let rest = b.get(at..).unwrap_or_default();
+        if !rest.starts_with(b"HTTP/") {
+            return b.len();
+        }
+        // The blank line, with either line ending.
+        let end = rest.iter().enumerate().find_map(|(i, &c)| {
+            let tail = rest.get(i.saturating_add(1)..).unwrap_or_default();
+            if c != b'\n' {
+                None
+            } else if tail.starts_with(b"\r\n") {
+                Some(i.saturating_add(3))
+            } else if tail.starts_with(b"\n") {
+                Some(i.saturating_add(2))
+            } else {
+                None
+            }
+        });
+        let Some(end) = end else {
+            return b.len();
+        };
+        let interim = rest
+            .split(|&c| c == b' ')
+            .nth(1)
+            .is_some_and(|code| code.starts_with(b"1"));
+        at = at.saturating_add(end);
+        if !interim {
+            return at;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn chunking() {
-        assert_eq!(chunk_sizes(10, &[3, 3], 2), vec![3, 3, 2, 2]);
-        assert_eq!(chunk_sizes(10, &[3], 0), vec![3, 7]);
-        assert_eq!(chunk_sizes(2, &[3, 3], 0), vec![2]);
-        assert_eq!(chunk_sizes(0, &[3], 0), Vec::<usize>::new());
-        let many = chunk_sizes(1 << 20, &[], 1);
+        assert_eq!(chunk_sizes(10, &[3, 3], 2, &[]), vec![3, 3, 2, 2]);
+        assert_eq!(chunk_sizes(10, &[3], 0, &[]), vec![3, 7]);
+        assert_eq!(chunk_sizes(2, &[3, 3], 0, &[]), vec![2]);
+        assert_eq!(chunk_sizes(0, &[3], 0, &[]), Vec::<usize>::new());
+        // The end of the body keeps its chunks; the one before them takes the difference.
+        assert_eq!(chunk_sizes(10, &[], 0, &[3]), vec![7, 3]);
+        assert_eq!(chunk_sizes(13, &[2], 0, &[3, 1]), vec![2, 7, 3, 1]);
+        assert_eq!(chunk_sizes(2, &[4], 0, &[3]), vec![2]);
+        assert_eq!(chunk_sizes(4, &[], 0, &[usize::MAX, usize::MAX]), vec![4]);
+        let many = chunk_sizes(1 << 20, &[], 1, &[]);
         assert_eq!(many.len(), MAX_CHUNKS);
         assert_eq!(many.iter().sum::<usize>(), 1 << 20);
     }
@@ -3122,5 +3269,42 @@ mod tests {
         assert!(build_matches("7.0.*", "7.0.12"));
         assert!(!build_matches("7.0.*", "7.2.0"));
         assert!(build_matches("7.0.12", "7.0.12"));
+    }
+}
+
+#[cfg(test)]
+mod head_tests {
+    use proptest::prelude::*;
+
+    use super::raw_head_len;
+
+    #[test]
+    fn a_raw_answer_is_cut_after_its_final_head() {
+        for (answer, kept) in [
+            (&b"HTTP/1.1 200 OK\r\nA: b\r\n\r\nbody"[..], 25),
+            (b"HTTP/1.0 200 OK\n\nbody", 17),
+            (b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\n\r\nx", 44),
+            // No blank line, or not an HTTP answer: sent as it is.
+            (b"HTTP/1.1 200 OK\r\nA: b\r\n", 23),
+            (b"<html>\r\n\r\nbad request</html>", 28),
+            (b"", 0),
+        ] {
+            assert_eq!(
+                raw_head_len(answer),
+                kept,
+                "{:?}",
+                String::from_utf8_lossy(answer)
+            );
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn any_bytes_are_cut_within_bounds(tail in proptest::collection::vec(any::<u8>(), 0..400)) {
+            let mut b = b"HTTP/1.1 100 Continue\r\n\r\nHTTP/".to_vec();
+            b.extend_from_slice(&tail);
+            prop_assert!(raw_head_len(&b) <= b.len());
+            prop_assert!(raw_head_len(&tail) <= tail.len());
+        }
     }
 }

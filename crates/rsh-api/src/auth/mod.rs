@@ -123,8 +123,9 @@ pub const MAX_BEARER_BYTES: usize = 16 * 1024;
 
 fn challenge(error: Option<&str>) -> HeaderValue {
     let v = match error {
-        Some(e) => format!("Bearer realm=\"rshoney\", error=\"{e}\""),
-        None => "Bearer realm=\"rshoney\"".to_owned(),
+        // The realm is also what a feed consumer reads on a TAXII route: it names nothing.
+        Some(e) => format!("Bearer realm=\"api\", error=\"{e}\""),
+        None => "Bearer realm=\"api\"".to_owned(),
     };
     HeaderValue::from_str(&v).unwrap_or_else(|_| HeaderValue::from_static("Bearer"))
 }

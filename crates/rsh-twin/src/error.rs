@@ -25,6 +25,9 @@ pub enum TwinError {
         rule: Option<String>,
         reason: String,
     },
+    /// The session was revoked: it never gets a twin again.
+    #[error("session {0} was revoked")]
+    SessionRevoked(String),
     /// The kind is not configured in this pool.
     #[error("unknown twin kind {0}")]
     UnknownKind(String),

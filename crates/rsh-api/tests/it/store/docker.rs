@@ -7,6 +7,7 @@
 //! when `RSH_API_SKIP_DOCKER` is set.
 
 use super::common;
+use rsh_api::modules::sharing::taxii::TaxiiMount;
 
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -304,7 +305,33 @@ async fn postgres_and_rustfs() {
         harness_env.clone(),
         BackendLimits::default(),
     ));
-    let h = Harness::build_on(backend.clone(), relaxed(), |x| x).await;
+    let wired = backend.clone();
+    let net = super::delivery::network().await;
+    let delivery = net.delivery(false);
+    let h = Harness::build_on(backend.clone(), relaxed(), move |x| {
+        wired
+            .install_engines(x)
+            .with_delivery(delivery)
+            .with_port::<TaxiiMount>(super::feeds::taxii_mount())
+    })
+    .await;
+    super::delivery::round_trip(&h, &net).await;
+
+    // An evidence package: the archive on S3, its job and registration on PostgreSQL, and
+    // still there for a second application on the same stores.
+    let exported = super::evidence::export_and_download(&h).await;
+    let again = backend.clone();
+    let second = Harness::build_on(backend.clone(), relaxed(), move |x| {
+        again
+            .install_engines(x)
+            .with_port::<TaxiiMount>(super::feeds::taxii_mount())
+    })
+    .await;
+    super::evidence::still_there(&second, &exported).await;
+    super::feeds::round_trip(&h, &second).await;
+    super::mod_fleet::templates_survive(&h, &second).await;
+    super::mod_detection::a_backtest_is_shared(&h, &second, backend.events().as_ref()).await;
+    drop(second);
 
     // Repositories, projections and revisions on PostgreSQL.
     let ada = h.token("ada", &["admin"]);
@@ -385,7 +412,21 @@ async fn postgres_and_rustfs() {
         .await
         .unwrap()
         .sha256;
+    // No session is known for it, so only who reads clear passwords is given it.
     let r = get(pcap).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = h
+        .post(
+            "/api/v1/admin/grants",
+            &ada,
+            json!({"principal": "user:ivy", "permission": "credentials.cleartext", "reason": "INC-3: a capture"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let ivy = h.token("ivy", &["intel"]);
+    let r = h
+        .get(&format!("/api/v1/objects/{}", pcap.to_hex()), &ivy)
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.bytes, b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00rec");
 
@@ -409,13 +450,15 @@ async fn postgres_and_rustfs() {
     drop(pg);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn clickhouse_session_search() {
+/// A ClickHouse server with the events schema, or `None` with the reason on stderr. Its TTL
+/// goes by the real clock: `env` must tell the real time. Set `RSH_API_DOCKER_CLICKHOUSE=1`.
+pub(crate) async fn clickhouse(
+    env: Arc<TestEnv>,
+) -> Option<(Container, Arc<rsh_store::events::ClickHouseEventStore>)> {
     if std::env::var("RSH_API_DOCKER_CLICKHOUSE").ok().as_deref() != Some("1") {
         eprintln!("skipping: set RSH_API_DOCKER_CLICKHOUSE=1 (ClickHouse needs about 1 GB)");
-        return;
+        return None;
     }
-    let _one = stack_lock().lock().await;
     let root = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
     let dev = format!(
         "{root}/deploy/dev/clickhouse/config.d/rsh-dev.xml:/etc/clickhouse-server/config.d/rsh-dev.xml:ro"
@@ -423,7 +466,7 @@ async fn clickhouse_session_search() {
     let mem = format!(
         "{root}/crates/rsh-store/tests/fixtures/clickhouse-test-memory.xml:/etc/clickhouse-server/config.d/zz-rsh-api-test.xml:ro"
     );
-    let Some(ch) = start(
+    let ch = start(
         "ch",
         CLICKHOUSE_IMAGE,
         &[
@@ -443,11 +486,7 @@ async fn clickhouse_session_search() {
             &mem,
         ],
         8123,
-    ) else {
-        return;
-    };
-    let now = rsh_base::unix_seconds(&SystemEnv::new());
-    let env = Arc::new(TestEnv::new(now, 21));
+    )?;
     let cfg = ClickHouseConfig {
         url: format!("http://127.0.0.1:{}", ch.port),
         database: "rsh".into(),
@@ -456,9 +495,8 @@ async fn clickhouse_session_search() {
         table: "events".into(),
         ..ClickHouseConfig::default()
     };
-    let limits = cfg.limits;
     let store = Arc::new(
-        rsh_store::events::ClickHouseEventStore::new(cfg, RetentionPolicy::default(), env.clone())
+        rsh_store::events::ClickHouseEventStore::new(cfg, RetentionPolicy::default(), env)
             .expect("clickhouse store"),
     );
     let s2 = store.clone();
@@ -468,6 +506,35 @@ async fn clickhouse_session_search() {
     })
     .await;
     assert!(up, "clickhouse did not start:\n{}", logs(&ch));
+    Some((ch, store))
+}
+
+/// Runs `query` on the server of [`clickhouse`]; its output.
+pub(crate) fn clickhouse_query(ch: &Container, query: &str) -> String {
+    ch.exec(&[
+        "clickhouse-client",
+        "--user",
+        "rsh",
+        "--password",
+        PASSWORD,
+        "--multiquery",
+        "--query",
+        query,
+    ])
+    .unwrap_or_else(|| panic!("{query}: refused"))
+    .trim()
+    .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn clickhouse_session_search() {
+    let _one = stack_lock().lock().await;
+    let now = rsh_base::unix_seconds(&SystemEnv::new());
+    let env = Arc::new(TestEnv::new(now, 21));
+    let Some((ch, store)) = clickhouse(env.clone()).await else {
+        return;
+    };
+    let limits = QueryLimits::default();
     let events: Arc<dyn EventStore> = store;
     // A fixed population covering every predicate of the query list.
     let memory = MemorySessionStore::default();

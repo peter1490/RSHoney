@@ -31,8 +31,23 @@ pub(crate) trait SaslHost: Send {
     /// Sends a continuation carrying `data` in base64 (or the persona's empty continuation
     /// text when `None`) and reads the client's answer.
     fn exchange<'a>(&'a mut self, data: Option<&'a [u8]>) -> BoxFuture<'a, Step>;
-    /// Records an anomaly.
-    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String);
+    /// Records an anomaly, with the response it is about.
+    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>);
+    /// Whether the client can still be answered. When not, a credential is recorded without
+    /// asking the policy.
+    fn answering(&self) -> bool;
+}
+
+/// Mechanisms whose client speaks without anything from the server: their responses can be
+/// read from a client that is gone.
+pub(crate) fn client_speaks_first(kind: &MechanismKind) -> bool {
+    matches!(
+        kind,
+        MechanismKind::Plain
+            | MechanismKind::Login
+            | MechanismKind::Xoauth2
+            | MechanismKind::Oauthbearer
+    )
 }
 
 /// Persona-derived parameters of one exchange.
@@ -63,7 +78,8 @@ pub(crate) const SCRAM_RANDOM: usize = 48;
 /// does not matter.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum SaslOutcome {
-    /// A credential was captured and decided.
+    /// A credential was captured and decided. The connection may have ended since (the host
+    /// knows).
     Done {
         credential: CapturedCredential,
         authzid: Option<String>,
@@ -77,8 +93,8 @@ pub(crate) enum SaslOutcome {
     Failed,
     /// The mechanism cannot be served (no token-exchange factory).
     Unsupported,
-    /// The connection ended.
-    Stopped,
+    /// The connection ended before a credential was complete.
+    Stopped { username: Option<String> },
 }
 
 /// Decodes a base64 SASL line. `=` is the explicit empty response.
@@ -122,6 +138,37 @@ pub(crate) fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
 
+/// The user and the secret in a SASL response that is not acted on (mechanism not offered,
+/// wrong state), for the mechanisms that send the secret itself.
+pub(crate) fn carried_credential(mech: &str, response: &[u8]) -> Option<CapturedCredential> {
+    let (username, secret) = match mech {
+        "PLAIN" => {
+            let mut parts = response.split(|&b| b == 0).skip(1);
+            let (Some(user), Some(password), None) = (parts.next(), parts.next(), parts.next())
+            else {
+                return None;
+            };
+            (Some(text(user)), secret_from_bytes(password.to_vec()))
+        }
+        "XOAUTH2" | "OAUTHBEARER" => {
+            let (user, password) = if mech == "XOAUTH2" {
+                parse_xoauth2(response)
+            } else {
+                parse_oauthbearer(response)
+            }?;
+            (user, CapturedSecret::Plaintext { password })
+        }
+        _ => return None,
+    };
+    Some(CapturedCredential {
+        mechanism: mech.to_ascii_lowercase(),
+        username,
+        domain: None,
+        workstation: None,
+        secret,
+    })
+}
+
 /// Hex HMAC-MD5 of `challenge` keyed with `password` (RFC 2195).
 pub(crate) fn cram_md5_digest(password: &[u8], challenge: &[u8]) -> Option<String> {
     let mut mac = <Hmac<Md5> as KeyInit>::new_from_slice(password).ok()?;
@@ -137,14 +184,17 @@ pub(crate) fn apop_digest(timestamp: &[u8], password: &[u8]) -> String {
     hex::encode(h.finalize())
 }
 
-/// Asks the policy. With `verify`, an accepted challenge–response is only accepted when it
-/// verifies against the honey account's known password.
+/// Asks the policy, unless the client can no longer be answered.
 async fn decide(
+    answering: bool,
     handler: &Arc<dyn MailboxHandler>,
     conn: &ConnInfo,
     service: &str,
     cred: &CapturedCredential,
 ) -> AuthDecision {
+    if !answering {
+        return AuthDecision::Reject;
+    }
     handler.auth_policy().check(conn, service, cred).await
 }
 
@@ -161,7 +211,7 @@ pub(crate) async fn run<H: SaslHost>(
                 Step::Data(d) => d,
                 Step::Cancel => return SaslOutcome::Cancelled { username: $user },
                 Step::BadBase64 => return SaslOutcome::BadBase64,
-                Step::Stop => return SaslOutcome::Stopped,
+                Step::Stop => return SaslOutcome::Stopped { username: $user },
             }
         };
     }
@@ -179,6 +229,7 @@ pub(crate) async fn run<H: SaslHost>(
                 host.sasl_anomaly(
                     AnomalyKind::MalformedSasl,
                     "PLAIN response without exactly three fields".into(),
+                    Some(&resp),
                 );
                 return SaslOutcome::Failed;
             };
@@ -189,7 +240,7 @@ pub(crate) async fn run<H: SaslHost>(
                 workstation: None,
                 secret: secret_from_bytes(password.to_vec()),
             };
-            let decision = decide(&handler, conn, service, &credential).await;
+            let decision = decide(host.answering(), &handler, conn, service, &credential).await;
             SaslOutcome::Done {
                 credential,
                 authzid: (!authzid.is_empty()).then(|| text(authzid)),
@@ -210,7 +261,7 @@ pub(crate) async fn run<H: SaslHost>(
                 workstation: None,
                 secret: secret_from_bytes(password),
             };
-            let decision = decide(&handler, conn, service, &credential).await;
+            let decision = decide(host.answering(), &handler, conn, service, &credential).await;
             SaslOutcome::Done {
                 credential,
                 authzid: None,
@@ -225,6 +276,7 @@ pub(crate) async fn run<H: SaslHost>(
                 host.sasl_anomaly(
                     AnomalyKind::MalformedSasl,
                     "CRAM-MD5 with an initial response".into(),
+                    p.initial.as_deref(),
                 );
             }
             let resp = ask!(Some(&challenge), None);
@@ -239,6 +291,7 @@ pub(crate) async fn run<H: SaslHost>(
                 host.sasl_anomaly(
                     AnomalyKind::MalformedSasl,
                     "CRAM-MD5 response without a digest".into(),
+                    Some(&resp),
                 );
             }
             let username = text(&user);
@@ -259,7 +312,7 @@ pub(crate) async fn run<H: SaslHost>(
                     )),
                 },
             };
-            let mut decision = decide(&handler, conn, service, &credential).await;
+            let mut decision = decide(host.answering(), &handler, conn, service, &credential).await;
             if matches!(decision, AuthDecision::Accept { .. }) {
                 let verified = handler
                     .auth_policy()
@@ -290,6 +343,7 @@ pub(crate) async fn run<H: SaslHost>(
                 host.sasl_anomaly(
                     AnomalyKind::MalformedSasl,
                     format!("{} payload without a bearer token", p.name),
+                    Some(&resp),
                 );
                 return SaslOutcome::Failed;
             };
@@ -300,15 +354,14 @@ pub(crate) async fn run<H: SaslHost>(
                 workstation: None,
                 secret: CapturedSecret::Plaintext { password: token },
             };
-            let decision = decide(&handler, conn, service, &credential).await;
+            let decision = decide(host.answering(), &handler, conn, service, &credential).await;
             if decision == AuthDecision::Reject
+                && host.answering()
                 && let Some(err) = &p.oauth_failure
             {
-                // The client acknowledges the error with an empty response.
-                match host.exchange(Some(err)).await {
-                    Step::Stop => return SaslOutcome::Stopped,
-                    Step::Data(_) | Step::Cancel | Step::BadBase64 => {}
-                }
+                // The client acknowledges the error with an empty response, or hangs up: the
+                // credential counts either way.
+                let _ = host.exchange(Some(err)).await;
             }
             SaslOutcome::Done {
                 credential,
@@ -331,6 +384,7 @@ pub(crate) async fn run<H: SaslHost>(
                 host.sasl_anomaly(
                     AnomalyKind::MalformedSasl,
                     format!("{} client-first message does not parse", p.name),
+                    Some(&first),
                 );
                 return SaslOutcome::Failed;
             };
@@ -338,6 +392,7 @@ pub(crate) async fn run<H: SaslHost>(
                 host.sasl_anomaly(
                     AnomalyKind::MalformedSasl,
                     format!("{} client asked for channel binding", p.name),
+                    Some(&first),
                 );
                 return SaslOutcome::Failed;
             }
@@ -355,6 +410,7 @@ pub(crate) async fn run<H: SaslHost>(
                     host.sasl_anomaly(
                         AnomalyKind::MalformedSasl,
                         format!("{} client-final message does not parse", p.name),
+                        Some(&last),
                     );
                     sane = false;
                 }
@@ -366,6 +422,7 @@ pub(crate) async fn run<H: SaslHost>(
                                 "{} client-final with a foreign nonce or channel data",
                                 p.name
                             ),
+                            Some(&last),
                         );
                         sane = false;
                     }
@@ -387,7 +444,7 @@ pub(crate) async fn run<H: SaslHost>(
                     crackable: None,
                 },
             };
-            let mut decision = decide(&handler, conn, service, &credential).await;
+            let mut decision = decide(host.answering(), &handler, conn, service, &credential).await;
             if matches!(decision, AuthDecision::Accept { .. }) {
                 let signature = match (&final_parts, sane) {
                     (Some(f), true) => handler
@@ -407,8 +464,9 @@ pub(crate) async fn run<H: SaslHost>(
                         let server_final = format!("v={}", encode_b64(&sig));
                         match host.exchange(Some(server_final.as_bytes())).await {
                             Step::Data(_) => {}
-                            Step::Cancel | Step::BadBase64 => decision = AuthDecision::Reject,
-                            Step::Stop => return SaslOutcome::Stopped,
+                            Step::Cancel | Step::BadBase64 | Step::Stop => {
+                                decision = AuthDecision::Reject;
+                            }
                         }
                     }
                 }
@@ -446,14 +504,13 @@ pub(crate) async fn run<H: SaslHost>(
                         {
                             match host.exchange(Some(&out)).await {
                                 Step::Data(_) => {}
-                                Step::Cancel | Step::BadBase64 => {
+                                Step::Cancel | Step::BadBase64 | Step::Stop => {
                                     return SaslOutcome::Done {
                                         credential,
                                         authzid: None,
                                         decision: AuthDecision::Reject,
                                     };
                                 }
-                                Step::Stop => return SaslOutcome::Stopped,
                             }
                         }
                         return SaslOutcome::Done {
@@ -463,7 +520,7 @@ pub(crate) async fn run<H: SaslHost>(
                         };
                     }
                     TokenStep::Failed { reason, .. } => {
-                        host.sasl_anomaly(AnomalyKind::TokenExchangeFailed, reason);
+                        host.sasl_anomaly(AnomalyKind::TokenExchangeFailed, reason, Some(&input));
                         return SaslOutcome::Failed;
                     }
                 }
@@ -471,6 +528,7 @@ pub(crate) async fn run<H: SaslHost>(
             host.sasl_anomaly(
                 AnomalyKind::TokenExchangeFailed,
                 "too many exchange legs".into(),
+                None,
             );
             SaslOutcome::Failed
         }

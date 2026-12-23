@@ -43,6 +43,7 @@ pub(crate) struct SyncParams {
     pub info_name: Option<String>,
     pub uuid_attribute: Option<String>,
     pub cookie_template: String,
+    pub refresh_deletes: bool,
 }
 
 /// An open persistent or synchronising search.
@@ -65,6 +66,8 @@ pub(crate) struct SyncRequest {
     /// 1 refreshOnly, 3 refreshAndPersist.
     pub mode: i64,
     pub cookie: Option<Vec<u8>>,
+    /// Full content rather than an error when the cookie cannot be used.
+    pub reload_hint: bool,
 }
 
 pub(crate) fn parse_sync_request(v: &[u8], ctx: &DecodeCtx) -> Option<SyncRequest> {
@@ -80,10 +83,15 @@ pub(crate) fn parse_sync_request(v: &[u8], ctx: &DecodeCtx) -> Option<SyncReques
     if let Some(t) = c.read_if(Tag::OCTET_STRING).ok()? {
         cookie = Some(c.octets(&t).ok()?);
     }
+    let mut reload_hint = false;
     if let Some(t) = c.read_if(Tag::BOOLEAN).ok()? {
-        c.boolean(&t).ok()?;
+        reload_hint = c.boolean(&t).ok()?;
     }
-    Some(SyncRequest { mode, cookie })
+    Some(SyncRequest {
+        mode,
+        cookie,
+        reload_hint,
+    })
 }
 
 /// Persistent search control value: (changeTypes, changesOnly, returnECs).
@@ -192,11 +200,13 @@ pub(crate) fn sync_done(cookie: &[u8], refresh_deletes: bool) -> Vec<u8> {
     seq_of(&items)
 }
 
-/// syncInfoValue refreshPresent `[2] { cookie, refreshDone TRUE }` (TRUE is the default,
-/// so it is omitted).
-pub(crate) fn sync_info_refresh_done(cookie: &[u8]) -> Vec<u8> {
+/// syncInfoValue ending the refresh stage: refreshDelete `[1]` after a delete phase,
+/// refreshPresent `[2]` after a present phase, each `{ cookie, refreshDone TRUE }` (TRUE
+/// is the default, so it is omitted).
+pub(crate) fn sync_info_refresh_done(cookie: &[u8], delete_phase: bool) -> Vec<u8> {
     let inner = ber::tlv(Tag::OCTET_STRING, cookie, LengthForm::Minimal);
-    ber::tlv(Tag::ctx(2, true), &inner, LengthForm::Minimal)
+    let choice = if delete_phase { 1 } else { 2 };
+    ber::tlv(Tag::ctx(choice, true), &inner, LengthForm::Minimal)
 }
 
 /// Entry change notification value.
@@ -248,6 +258,7 @@ impl Conn {
         let entry_rule = move |k: &str, e: &Entry| -> bool {
             self_only.contains(k) && bound.as_deref() != Some(&*e.ndn)
         };
+        let view = self.overlay_view();
         let ev = Evaluator::new(
             store,
             &p.matching,
@@ -255,7 +266,8 @@ impl Conn {
             self.env.now(),
             p.limits.max_filter_steps,
         )
-        .with_entry_hidden(&entry_rule);
+        .with_entry_hidden(&entry_rule)
+        .with_overlay(view.as_ref());
         matches!(
             ev.eval(
                 &ps.filter,
@@ -323,13 +335,18 @@ impl Conn {
                     return Ok(());
                 }
                 let sel = self.selection(&ps.attributes, schema);
-                let refs = self.attr_refs(store, &c.entry, eid);
+                let refs = self.attr_refs(store, &c.entry);
+                let view = self.overlay_view();
+                let p = Arc::clone(&self.p);
+                let none = |_: &str| false;
+                let seen = self.seeing(store, &p, &none, view.as_ref());
                 let (msg, _) = self.render(
                     store,
                     &c.entry.dn,
                     &c.ndn,
                     refs,
-                    eid,
+                    Some((&c.entry, eid)),
+                    Some(&seen),
                     &sel,
                     ps.types_only,
                     &[],
@@ -357,13 +374,18 @@ impl Conn {
                     )
                 } else {
                     let sel = self.selection(&ps.attributes, schema);
-                    let refs = self.attr_refs(store, &c.entry, eid);
+                    let refs = self.attr_refs(store, &c.entry);
+                    let view = self.overlay_view();
+                    let p = Arc::clone(&self.p);
+                    let none = |_: &str| false;
+                    let seen = self.seeing(store, &p, &none, view.as_ref());
                     let (msg, _) = self.render(
                         store,
                         &c.entry.dn,
                         &c.ndn,
                         refs,
-                        eid,
+                        Some((&c.entry, eid)),
+                        Some(&seen),
                         &sel,
                         ps.types_only,
                         &[],

@@ -525,6 +525,17 @@ impl ChannelSender {
         producer: &str,
         extra: &[(&str, &str)],
     ) -> Result<u64, WorkerError> {
+        self.send_at(payload, producer, extra, None).await
+    }
+
+    /// As [`Self::send_with`], as a message the bus stored at `published`.
+    pub async fn send_at(
+        &self,
+        payload: impl Into<Bytes>,
+        producer: &str,
+        extra: &[(&str, &str)],
+        published: Option<SystemTime>,
+    ) -> Result<u64, WorkerError> {
         let n = {
             let mut g = self.next.lock();
             *g = g.saturating_add(1);
@@ -543,7 +554,7 @@ impl ChannelSender {
                 consumer: "test".to_owned(),
                 stream_sequence: n,
                 delivery_count: 1,
-                published: None,
+                published,
                 headers,
             },
             producer: sanitize_producer(Some(producer)),

@@ -1,5 +1,5 @@
 import type { CaseRow } from '@/api/schemas';
-import { SeverityBadge } from '@/components';
+import { Badge, SeverityBadge } from '@/components';
 import { SEVERITY_RANK } from '@/domain/vocab';
 import type { ColumnDef } from '@/investigation';
 import { formatInt, formatTimestamp } from '@/lib/format';
@@ -29,6 +29,14 @@ export const CASE_COLUMNS: readonly ColumnDef<CaseRow>[] = [
     exportValue: (c) => c.status,
     cell: (c) => <StatusBadge status={c.status} />,
     width: 120,
+  },
+  {
+    id: 'legal_hold',
+    header: 'Legal hold',
+    value: (c) => (c.legal_hold ? 'on hold' : null),
+    cell: (c) => (c.legal_hold ? <Badge tone="warning">On hold</Badge> : '—'),
+    width: 110,
+    sortable: false,
   },
   {
     id: 'severity',

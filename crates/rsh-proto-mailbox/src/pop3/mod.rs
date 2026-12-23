@@ -4,6 +4,9 @@
 //! persona offers APOP), AUTHORIZATION (USER/PASS, APOP, AUTH, STLS, CAPA), and TRANSACTION
 //! over the principal's INBOX in the [`crate::MailStore`]. Deletions are applied at QUIT.
 //! Every byte sent comes from the [`Pop3Persona`].
+//!
+//! What a client sent and was not served (it left, or the server ended the session) is still
+//! recorded, after a [`MailboxEventKind::Unanswered`]: nothing of it is answered or run.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,14 +120,89 @@ struct Session {
     stats: Stats,
     cur: CurCmd,
     pending_end: Option<EndReason>,
+    /// The last name USER gave, whatever the answer was.
+    last_user: Option<String>,
     /// Identity of this session as a maildrop lock holder.
     lock_holder: u64,
-    /// The maildrop lock is held for `principal`.
-    locked: bool,
+    /// The maildrop lock, while this session holds it.
+    lock: Option<MaildropLock>,
+    /// How the server ended the session, once it has.
+    ended: Option<EndReason>,
+    /// The `Unanswered` event was emitted.
+    announced: bool,
+    /// The server ended the session itself: of what follows, only passwords, messages and
+    /// the unfinished line are recorded, and the other commands are counted.
+    quiet: bool,
+    /// Commands counted while quiet.
+    unrecorded: u32,
 }
 
 /// Lock-holder identities, unique within the process.
 static NEXT_LOCK_HOLDER: AtomicU64 = AtomicU64::new(1);
+
+/// A held maildrop lock. It is released even when the session's future is dropped, so a caller
+/// that cancels a connection never leaves the maildrop locked.
+struct MaildropLock {
+    handler: Arc<dyn MailboxHandler>,
+    principal: String,
+    holder: u64,
+    released: bool,
+}
+
+impl MaildropLock {
+    async fn release(mut self) {
+        self.handler
+            .mail_store()
+            .unlock_maildrop(&self.principal, self.holder)
+            .await;
+        self.released = true;
+    }
+}
+
+impl Drop for MaildropLock {
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let (handler, principal, holder) = (
+            Arc::clone(&self.handler),
+            std::mem::take(&mut self.principal),
+            self.holder,
+        );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                handler
+                    .mail_store()
+                    .unlock_maildrop(&principal, holder)
+                    .await;
+            });
+        }
+    }
+}
+
+/// Keeps the verb (and the mechanism or user name of AUTH and APOP); the rest is a secret.
+fn cut_secret(verb: &str, line: &[u8]) -> Vec<u8> {
+    let keep_words = match verb {
+        "PASS" => 1,
+        _ => 2,
+    };
+    let mut cut = line.len();
+    let mut words = 0;
+    for (i, &b) in line.iter().enumerate() {
+        if b == b' ' {
+            words += 1;
+            if words == keep_words {
+                cut = i;
+                break;
+            }
+        }
+    }
+    let mut v = line.get(..cut).unwrap_or(&[]).to_vec();
+    if cut < line.len() {
+        v.extend_from_slice(b" ***");
+    }
+    v
+}
 
 fn lossy(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
@@ -178,14 +256,16 @@ impl Session {
         env: Arc<dyn Env>,
     ) -> Self {
         let l = &p.limits.session;
-        let stream = Stream::new(
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(l.max_secs);
+        let mut stream = Stream::new(
             io,
             Arc::clone(&handler),
             l.max_input_bytes,
             Duration::from_secs(l.write_timeout_secs),
+            deadline,
         );
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(l.max_secs);
+        stream.set_close_grace(Duration::from_millis(l.close_grace_ms), l.close_grace_bytes);
         Self {
             p,
             handler,
@@ -206,8 +286,19 @@ impl Session {
             stats: Stats::default(),
             cur: CurCmd::default(),
             pending_end: None,
+            last_user: None,
             lock_holder: NEXT_LOCK_HOLDER.fetch_add(1, Ordering::Relaxed),
-            locked: false,
+            lock: None,
+            ended: None,
+            announced: false,
+            quiet: false,
+            unrecorded: 0,
+        }
+    }
+
+    async fn release_lock(&mut self) {
+        if let Some(lock) = self.lock.take() {
+            lock.release().await;
         }
     }
 
@@ -220,16 +311,8 @@ impl Session {
             Err(End(r)) => r,
         };
         self.stream.close().await;
-        if self.locked
-            && let Some(principal) = &self.principal
-        {
-            let handler = Arc::clone(&self.handler);
-            handler
-                .mail_store()
-                .unlock_maildrop(principal, self.lock_holder)
-                .await;
-            self.locked = false;
-        }
+        self.release_lock().await;
+        let reason = self.unserved(reason).await;
         let profile = std::mem::take(&mut self.profile);
         self.event(MailboxEventKind::ClientProfile(profile));
         self.event(MailboxEventKind::SessionEnd(reason.clone()));
@@ -325,6 +408,14 @@ impl Session {
         if self.anomalies >= ANOMALY_CAP {
             return;
         }
+        if self.quiet
+            && !matches!(
+                kind,
+                AnomalyKind::UnterminatedLine | AnomalyKind::UnrecordedCommands
+            )
+        {
+            return;
+        }
         self.anomalies += 1;
         self.event(MailboxEventKind::Anomaly {
             kind,
@@ -358,6 +449,9 @@ impl Session {
 
     /// Sends a status line. `-ERR` lines count towards the error limit when `count` is set.
     async fn reply(&mut self, r: &Pop3Reply, v: Values<'_>, count: bool) -> R {
+        if self.stream.silent() {
+            return Ok(());
+        }
         let bytes = {
             let v = Values {
                 command: v.command.or(Some(self.cur.verb.as_str())),
@@ -429,7 +523,9 @@ impl Session {
                     let _ = self.stream.queue(&b).await;
                 }
                 let _ = self.stream.flush().await;
-                End(if deadline {
+                // The limit may have come in the middle of a line, after the state timer was
+                // chosen.
+                End(if deadline || Instant::now() >= self.deadline {
                     EndReason::SessionLimit
                 } else {
                     EndReason::Timeout {
@@ -445,11 +541,7 @@ impl Session {
             }
             StreamError::Eof { partial } => {
                 if !partial.is_empty() {
-                    self.anomaly(
-                        AnomalyKind::UnterminatedLine,
-                        "connection closed inside a line",
-                        Some(&partial),
-                    );
+                    self.partial_line(&partial);
                 }
                 End(EndReason::ClientClosed)
             }
@@ -503,6 +595,10 @@ impl Session {
             let state = self.state_name();
             let line = self.read_line_timed(p.limits.line_max, secs, state).await?;
             self.note_line(&line);
+            if self.stream.lost().is_some() {
+                self.record_unserved(line).await;
+                return Err(End(EndReason::ClientClosed));
+            }
             if self.stream.buffered() > 0 && !self.pipelining_seen && !self.capa_has("PIPELINING") {
                 self.pipelining_seen = true;
                 self.anomaly(
@@ -524,37 +620,219 @@ impl Session {
                 self.emit_command(&line.content, false);
                 continue;
             }
+            let credentials = self.stats.credentials;
             let res = self.execute(&line.content).await;
-            let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP");
+            // Hidden only when a credential event has it.
+            let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP")
+                && (self.stats.credentials > credentials || self.refused_credential(&line.content));
             self.emit_command(&line.content, redact);
             res?;
         }
     }
 
+    // -----------------------------------------------------------------------------------
+    // What was not served
+    // -----------------------------------------------------------------------------------
+
+    /// Records what the client had sent and was not served, and returns how the session
+    /// ended. A lost client is read on, within the close grace; otherwise only what is
+    /// already buffered is left.
+    async fn unserved(&mut self, end: EndReason) -> EndReason {
+        // A client that left, or one that stopped taking replies, and not a server decision.
+        let left = matches!(
+            end,
+            EndReason::ClientClosed
+                | EndReason::Timeout { .. }
+                | EndReason::InputLimit
+                | EndReason::Io { .. }
+        );
+        let end = match self.stream.lost() {
+            Some(lost) if left => Self::write_end(lost.clone()).0,
+            _ => end,
+        };
+        // What follows a failed handshake is not a command.
+        if matches!(end, EndReason::TlsFailed { .. }) {
+            return end;
+        }
+        if self.stream.lost().is_none() {
+            self.stream.silence();
+        }
+        self.ended = Some(end.clone());
+        self.quiet = self.stream.lost().is_none() || !left;
+        let p = Arc::clone(&self.p);
+        let state = self.state_name();
+        while let Ok(line) = self
+            .read_line_timed(p.limits.line_max, p.timeouts.authorization_secs, state)
+            .await
+        {
+            self.note_line(&line);
+            self.record_unserved(line).await;
+        }
+        let partial = self.stream.take_partial();
+        if !partial.is_empty() {
+            self.partial_line(&partial);
+        }
+        if self.unrecorded > 0 {
+            let n = self.unrecorded;
+            self.anomaly(
+                AnomalyKind::UnrecordedCommands,
+                format!("{n} more commands received after the session ended"),
+                None,
+            );
+        }
+        end
+    }
+
+    /// Says, once, that what follows is not answered.
+    fn unanswered(&mut self) {
+        if self.announced {
+            return;
+        }
+        self.announced = true;
+        let reason = match self.stream.lost() {
+            Some(lost) => Self::write_end(lost.clone()).0,
+            None => self.ended.clone().unwrap_or(EndReason::ClientClosed),
+        };
+        self.event(MailboxEventKind::Unanswered { reason });
+    }
+
+    /// Records one line that is not served: nothing is answered, run or put to the policy.
+    async fn record_unserved(&mut self, line: Line) {
+        self.unanswered();
+        self.stats.commands = self.stats.commands.saturating_add(1);
+        self.cur = CurCmd::default();
+        if line.too_long {
+            self.anomaly(
+                AnomalyKind::OverLongLine,
+                format!("line of {} bytes", line.length),
+                Some(&line.content),
+            );
+            if self.quiet {
+                self.unrecorded = self.unrecorded.saturating_add(1);
+                return;
+            }
+            self.emit_command(&line.content, false);
+            return;
+        }
+        let p = Arc::clone(&self.p);
+        let mut words = line.content.splitn(2, |&b| b == b' ');
+        let verb_s = lossy(words.next().unwrap_or_default());
+        let rest = words.next().unwrap_or_default();
+        let verb = if p.syntax.verbs_case_insensitive {
+            verb_s.to_ascii_uppercase()
+        } else {
+            verb_s.clone()
+        };
+        if !verb.is_empty() {
+            self.cur.verb = verb.chars().take(32).collect();
+            self.record_profile(&verb, verb_s.bytes().any(|b| b.is_ascii_lowercase()));
+        }
+        let args: Vec<&[u8]> = rest
+            .split(|&b| b == b' ')
+            .filter(|a| !a.is_empty())
+            .collect();
+        let credentials = self.stats.credentials;
+        // A login whose client speaks first is read as far as the client went.
+        match verb.as_str() {
+            "USER" => {
+                if let Some(name) = args.first() {
+                    self.last_user = Some(lossy(name));
+                }
+            }
+            "APOP" => {
+                let _ = self.cmd_apop(&args).await;
+            }
+            "AUTH" => {
+                let speaks_first = args.first().is_some_and(|mech| {
+                    p.auth
+                        .mechanisms
+                        .get(&lossy(mech).to_ascii_uppercase())
+                        .is_some_and(sasl::client_speaks_first)
+                });
+                if speaks_first {
+                    let _ = self.cmd_auth(&args).await;
+                }
+            }
+            _ => {}
+        }
+        let redact = matches!(self.cur.verb.as_str(), "PASS" | "AUTH" | "APOP")
+            && (self.stats.credentials > credentials || self.refused_credential(&line.content));
+        if self.quiet {
+            self.unrecorded = self.unrecorded.saturating_add(1);
+            return;
+        }
+        self.emit_command(&line.content, redact);
+    }
+
+    /// An unfinished line is never a command; a password in it is still a credential.
+    fn partial_line(&mut self, partial: &[u8]) {
+        let verb = partial.split(|&b| b == b' ').next().unwrap_or_default();
+        let verb = lossy(verb).to_ascii_uppercase();
+        let cur = std::mem::take(&mut self.cur);
+        self.cur.verb = verb;
+        let credentials = self.stats.credentials;
+        let is_login = matches!(self.cur.verb.as_str(), "PASS" | "AUTH");
+        let found = is_login && self.refused_credential(partial);
+        let raw = if found || self.stats.credentials > credentials {
+            cut_secret(&self.cur.verb, partial)
+        } else {
+            partial.to_vec()
+        };
+        self.cur = cur;
+        self.anomaly(
+            AnomalyKind::UnterminatedLine,
+            "connection closed inside a line",
+            Some(&raw),
+        );
+    }
+
+    /// Asks the policy, unless the client can no longer be answered.
+    async fn decide(&mut self, credential: &CapturedCredential) -> AuthDecision {
+        if self.stream.silent() {
+            return AuthDecision::Reject;
+        }
+        self.handler
+            .auth_policy()
+            .check(&self.conn, SERVICE, credential)
+            .await
+    }
+
+    /// Records the credential of a PASS or AUTH that was refused without reading it (no USER,
+    /// mechanism not offered, TLS required); `false` when there is none.
+    fn refused_credential(&mut self, line: &[u8]) -> bool {
+        let mut words = line.splitn(2, |&b| b == b' ').skip(1);
+        let rest = words.next().unwrap_or_default();
+        let credential = if self.cur.verb == "PASS" && !rest.is_empty() {
+            CapturedCredential {
+                mechanism: "pop3-user".into(),
+                username: self.last_user.clone(),
+                domain: None,
+                workstation: None,
+                secret: sasl::secret_from_bytes(rest.to_vec()),
+            }
+        } else if self.cur.verb == "AUTH" {
+            let mut args = rest.split(|&b| b == b' ').filter(|a| !a.is_empty());
+            let (Some(mech), Some(ir)) = (args.next(), args.next()) else {
+                return false;
+            };
+            let Some(c) = sasl::decode_b64(ir)
+                .ok()
+                .and_then(|r| sasl::carried_credential(&lossy(mech).to_ascii_uppercase(), &r))
+            else {
+                return false;
+            };
+            c
+        } else {
+            return false;
+        };
+        self.record_credential(credential, None, AuthDecision::Reject);
+        true
+    }
+
     fn emit_command(&mut self, line: &[u8], redact: bool) {
         let cur = std::mem::take(&mut self.cur);
         let raw = if redact {
-            // Keep the verb (and the mechanism / user name of AUTH and APOP).
-            let keep_words = match cur.verb.as_str() {
-                "PASS" => 1,
-                _ => 2,
-            };
-            let mut cut = line.len();
-            let mut words = 0;
-            for (i, &b) in line.iter().enumerate() {
-                if b == b' ' {
-                    words += 1;
-                    if words == keep_words {
-                        cut = i;
-                        break;
-                    }
-                }
-            }
-            let mut v = line.get(..cut).unwrap_or(&[]).to_vec();
-            if cut < line.len() {
-                v.extend_from_slice(b" ***");
-            }
-            capped(&v)
+            capped(&cut_secret(&cur.verb, line))
         } else {
             capped(line)
         };
@@ -817,6 +1095,7 @@ impl Session {
                 Err(_) => Vec::new(),
             };
             if gone.is_empty() {
+                self.release_lock().await;
                 self.ok(&p.errors.server_failure, Values::default()).await?;
                 self.flush().await?;
                 return Err(End(EndReason::Logout));
@@ -826,6 +1105,7 @@ impl Session {
                 uids: uid_ranges(&gone, 64),
             });
         }
+        self.release_lock().await;
         let (count, size) = match &self.state {
             State::Transaction(m) => m.totals(),
             State::Authorization { .. } => (0, 0),
@@ -915,6 +1195,7 @@ impl Session {
             return self.err(&p.errors.syntax_error, Values::default()).await;
         };
         let user = lossy(name);
+        self.last_user = Some(user.clone());
         if !self.capa_has("USER") {
             return self
                 .err(
@@ -946,6 +1227,9 @@ impl Session {
         decision: AuthDecision,
     ) {
         self.stats.credentials = self.stats.credentials.saturating_add(1);
+        if self.stream.silent() {
+            self.unanswered();
+        }
         self.event(MailboxEventKind::Credential {
             credential,
             authzid,
@@ -971,6 +1255,10 @@ impl Session {
 
     /// Applies a decision: opens the maildrop or sends the failure.
     async fn finish_auth(&mut self, decision: AuthDecision, user: &str, sasl: bool) -> R {
+        // Nothing is opened or locked for a client that cannot be told.
+        if self.stream.silent() {
+            return Ok(());
+        }
         let p = Arc::clone(&self.p);
         let v = Values {
             user: Some(user),
@@ -990,15 +1278,17 @@ impl Session {
                         self.state = State::Authorization { user: None };
                         return self.err(locked, v).await;
                     }
-                    self.locked = true;
+                    self.lock = Some(MaildropLock {
+                        handler: Arc::clone(&self.handler),
+                        principal: principal.clone(),
+                        holder: self.lock_holder,
+                        released: false,
+                    });
                 }
                 let snap = match store.open(&principal, MAILDROP, true).await {
                     Ok(s) => s,
                     Err(_) => {
-                        if self.locked {
-                            store.unlock_maildrop(&principal, self.lock_holder).await;
-                            self.locked = false;
-                        }
+                        self.release_lock().await;
                         return self.err(&p.errors.server_failure, v).await;
                     }
                 };
@@ -1058,11 +1348,7 @@ impl Session {
             workstation: None,
             secret: sasl::secret_from_bytes(rest.to_vec()),
         };
-        let handler = Arc::clone(&self.handler);
-        let decision = handler
-            .auth_policy()
-            .check(&self.conn, SERVICE, &credential)
-            .await;
+        let decision = self.decide(&credential).await;
         self.record_credential(credential, None, decision.clone());
         self.finish_auth(decision, &user, false).await
     }
@@ -1090,11 +1376,11 @@ impl Session {
                 crackable: Some(format!("{digest}:{ts}")),
             },
         };
-        let handler = Arc::clone(&self.handler);
-        let policy = handler.auth_policy();
-        let mut decision = policy.check(&self.conn, SERVICE, &credential).await;
+        let mut decision = self.decide(&credential).await;
         if matches!(decision, AuthDecision::Accept { .. }) {
-            let verified = policy
+            let verified = self
+                .handler
+                .auth_policy()
                 .known_password(SERVICE, &user, None)
                 .is_some_and(|pw| sasl::apop_digest(ts.as_bytes(), pw.as_bytes()) == digest);
             if !verified {
@@ -1152,7 +1438,7 @@ impl Session {
                         self.anomaly(
                             AnomalyKind::MalformedSasl,
                             "initial response is not base64",
-                            None,
+                            Some(ir),
                         );
                         return self.err(&p.auth.bad_base64, mv).await;
                     }
@@ -1206,6 +1492,9 @@ impl Session {
             } => {
                 let user = credential.username.clone().unwrap_or_default();
                 self.record_credential(credential, authzid, decision.clone());
+                if let Some(r) = self.pending_end.take() {
+                    return Err(End(r));
+                }
                 self.finish_auth(decision, &user, true).await
             }
             SaslOutcome::Cancelled { username } => {
@@ -1215,19 +1504,22 @@ impl Session {
                 });
                 self.err(&p.auth.cancelled, mv).await
             }
-            SaslOutcome::BadBase64 => {
-                self.anomaly(AnomalyKind::MalformedSasl, "response is not base64", None);
-                self.err(&p.auth.bad_base64, mv).await
-            }
+            SaslOutcome::BadBase64 => self.err(&p.auth.bad_base64, mv).await,
             SaslOutcome::Failed => {
                 self.reply(&p.auth.auth_failed, mv, false).await?;
                 self.auth_failed().await
             }
             SaslOutcome::Unsupported => self.err(&p.auth.unsupported, mv).await,
-            SaslOutcome::Stopped => Err(End(self
-                .pending_end
-                .take()
-                .unwrap_or(EndReason::ClientClosed))),
+            SaslOutcome::Stopped { username } => {
+                self.event(MailboxEventKind::AuthAborted {
+                    mechanism: mech.clone(),
+                    username,
+                });
+                Err(End(self
+                    .pending_end
+                    .take()
+                    .unwrap_or(EndReason::ClientClosed)))
+            }
         }
     }
 
@@ -1487,7 +1779,7 @@ impl SaslHost for Session {
                         self.anomaly(
                             AnomalyKind::OverLongLine,
                             format!("SASL response of {} bytes", l.length),
-                            None,
+                            Some(&l.content),
                         );
                         return Step::BadBase64;
                     }
@@ -1497,15 +1789,26 @@ impl SaslHost for Session {
                     }
                     match sasl::decode_b64(c) {
                         Ok(d) => Step::Data(d),
-                        Err(()) => Step::BadBase64,
+                        Err(()) => {
+                            self.anomaly(
+                                AnomalyKind::MalformedSasl,
+                                "response is not base64",
+                                Some(c),
+                            );
+                            Step::BadBase64
+                        }
                     }
                 }
             }
         })
     }
 
-    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String) {
-        self.anomaly(kind, detail, None);
+    fn sasl_anomaly(&mut self, kind: AnomalyKind, detail: String, raw: Option<&[u8]>) {
+        self.anomaly(kind, detail, raw);
+    }
+
+    fn answering(&self) -> bool {
+        !self.stream.silent()
     }
 }
 

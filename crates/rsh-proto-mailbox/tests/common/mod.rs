@@ -58,6 +58,113 @@ pub fn pop3_b() -> Pop3Persona {
     pop3_persona("pop3-b")
 }
 
+/// Everything the extensions need, laid over illustrative persona "A".
+pub const EXTENSIONS: &str = r#"
+capabilities:
+  authenticated: [IMAP4rev1, IMAP4rev2, SASL-IR, ID, ENABLE, IDLE, LITERAL+, NAMESPACE, UNSELECT, UIDPLUS, MOVE, CHILDREN, SPECIAL-USE, ESEARCH, SEARCHRES, SORT, THREAD=ORDEREDSUBJECT, THREAD=REFERENCES, CONDSTORE, QRESYNC, BINARY, MULTIAPPEND, QUOTA, QUOTA=RES-STORAGE, COMPRESS=DEFLATE, UTF8=ACCEPT, ACL, RIGHTS=texk, METADATA, NOTIFY]
+commands:
+  authenticated: [CAPABILITY, NOOP, LOGOUT, ID, ENABLE, NAMESPACE, LIST, LSUB, STATUS, SELECT, EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE, GETQUOTA, GETQUOTAROOT, SETQUOTA, COMPRESS, GETACL, SETACL, DELETEACL, LISTRIGHTS, MYRIGHTS, GETMETADATA, SETMETADATA, NOTIFY]
+  selected: [CAPABILITY, NOOP, LOGOUT, ID, ENABLE, NAMESPACE, LIST, LSUB, STATUS, SELECT, EXAMINE, CREATE, DELETE, RENAME, SUBSCRIBE, UNSUBSCRIBE, APPEND, IDLE, CHECK, CLOSE, UNSELECT, EXPUNGE, SEARCH, SORT, THREAD, FETCH, STORE, COPY, MOVE, UID, GETQUOTA, GETQUOTAROOT, SETQUOTA, COMPRESS, GETACL, SETACL, DELETEACL, LISTRIGHTS, MYRIGHTS, GETMETADATA, SETMETADATA, NOTIFY]
+enable:
+  enableable: [CONDSTORE, QRESYNC, UTF8=ACCEPT, IMAP4rev2]
+condstore:
+  highest_modseq: "OK [HIGHESTMODSEQ {modseq}] Highest."
+  closed: "OK [CLOSED] Previous mailbox closed."
+  modified: "OK [MODIFIED {set}] Conditional store failed."
+  expunge_ok: "OK [HIGHESTMODSEQ {modseq}] Expunged."
+quota:
+  root: ""
+  ok: "OK Quota completed."
+  no_such_root: "NO [NONEXISTENT] No such quota root: {arg}"
+  set_refused: "NO [NOPERM] Quota is fixed."
+acl:
+  rights: lrswipkxtecda
+  virtual_rights: { c: kx, d: et }
+  owner_rights: lrswipkxtea
+  owner_always: la
+  listrights_optional: [l, r, s, w, i, p, k, x, t, e, c, d, a]
+  getacl_ok: "OK Getacl complete"
+  setacl_ok: "OK Setacl complete"
+  deleteacl_ok: "OK Deleteacl complete"
+  listrights_ok: "OK Listrights completed"
+  myrights_ok: "OK Myrights complete"
+  bad_rights: "BAD Unknown right in {arg}"
+  bad_identifier: "BAD Bad identifier"
+  denied: "NO [NOPERM] Permission denied: {mailbox}"
+  refused: "NO [LIMIT] Cannot store the list"
+metadata:
+  server_entries: { /shared/comment: "Shared comment", /shared/admin: "mailto:postmaster@example.test" }
+  server_writable: false
+  read_only: [/shared/admin]
+  private: true
+  absent_as_nil: true
+  max_value: 4096
+  max_entries: 10
+  get_ok: "OK GETMETADATA complete"
+  get_longentries: "OK [METADATA LONGENTRIES {limit}] GETMETADATA complete"
+  set_ok: "OK SETMETADATA complete"
+  bad_entry: "BAD Invalid entry name"
+  denied: "NO [NOPERM] Cannot change this"
+  too_big: "NO [METADATA MAXSIZE {limit}] SETMETADATA failed"
+  too_many: "NO [METADATA TOOMANY] SETMETADATA failed"
+  no_private: "NO [METADATA NOPRIVATE] SETMETADATA failed"
+  refused: "NO [LIMIT] SETMETADATA failed"
+notify:
+  events: [MessageNew, MessageExpunge, FlagChange, MailboxName, SubscriptionChange, MailboxMetadataChange, ServerMetadataChange]
+  poll_secs: 5
+  ok: "OK NOTIFY completed"
+  bad_event: "NO [BADEVENT ({arg})] Unsupported event"
+  bad_arguments: "BAD Events may not be asked for like this"
+  too_complex: "NO [NOTIFICATIONOVERFLOW] Too many mailboxes"
+sort:
+  sort_ok: "OK Sort completed."
+  thread_ok: "OK Thread completed."
+compress:
+  ok: "OK DEFLATE active"
+  already_active: "NO [COMPRESSIONACTIVE] Compression is active."
+  unknown_algorithm: "BAD Unknown algorithm {arg}"
+append:
+  multi_ok_uidplus: "OK [APPENDUID {uid_validity} {set}] Append completed."
+  empty_message: "NO Empty message, append cancelled."
+fetch:
+  unknown_cte: "NO [UNKNOWN-CTE] Cannot decode."
+"#;
+
+fn merge(base: &mut serde_yaml_ng::Value, over: serde_yaml_ng::Value) {
+    use serde_yaml_ng::Value;
+    match (base, over) {
+        (Value::Mapping(b), Value::Mapping(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(slot) => merge(slot, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (slot, v) => *slot = v,
+    }
+}
+
+/// Persona "A" with `extra` laid over it (maps are merged, everything else replaced).
+pub fn overlaid(extra: &str) -> ImapPersona {
+    let mut v: serde_yaml_ng::Value =
+        serde_yaml_ng::from_str(&fixture("imap-a")).expect("fixture yaml");
+    merge(
+        &mut v,
+        serde_yaml_ng::from_str(extra).expect("overlay yaml"),
+    );
+    let p: ImapPersona = serde_yaml_ng::from_value(v).expect("overlaid persona parses");
+    p.validate().expect("overlaid persona validates");
+    p
+}
+
+/// Persona "A" with every extension.
+pub fn imap_ext() -> ImapPersona {
+    overlaid(EXTENSIONS)
+}
+
 pub fn seed() -> StoreSeed {
     serde_yaml_ng::from_str(&fixture("mailbox")).expect("mailbox fixture parses")
 }

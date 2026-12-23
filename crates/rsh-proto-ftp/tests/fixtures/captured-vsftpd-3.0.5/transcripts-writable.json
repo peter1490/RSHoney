@@ -1,0 +1,2791 @@
+[
+  {
+    "id": "w-store",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 117
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 8
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "213 12\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "213 {now}\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Opening BINARY mode data connection for w-store.bin (12 bytes).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 24,
+        "ch": "d",
+        "data": "hello\\nworld\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 28,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 33,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 8
+      },
+      {
+        "step": 35,
+        "ch": "c",
+        "data": "213 2\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 37,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "550 Could not get file size.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-store-empty",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 129
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 15,
+        "ch": "c",
+        "data": "213 0\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 17,
+        "ch": "c",
+        "data": "229 Entering Extended Passive Mode (|||{port}|)\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 18,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "213 3\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 31,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-store-ascii",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 119
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to ASCII mode.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 10
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "213 8\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Opening BINARY mode data connection for w-ascii.txt (8 bytes).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 24,
+        "ch": "d",
+        "data": "a\\r\\nb\\r\\nc\\n",
+        "end": "eof",
+        "ms": 6
+      },
+      {
+        "step": 25,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 10
+      },
+      {
+        "step": 27,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "w-store-errors",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 116
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "425 Use PORT or PASV first.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "425 Use PORT or PASV first.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "425 Use PORT or PASV first.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "425 Use PORT or PASV first.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 10
+      },
+      {
+        "step": 27,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 13
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 33,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 2
+      },
+      {
+        "step": 35,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 39,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 45,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 47,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 51,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "w-appe",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 127
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 17,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 19,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "213 8\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "150 Opening BINARY mode data connection for w-appe (8 bytes).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 30,
+        "ch": "d",
+        "data": "one\\ntwo\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 31,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 33,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 34,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 1
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "213 1\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 43,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 45,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 47,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "w-rest-stor",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 8
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 123
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "202 ALLO command ignored.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 11,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "350 Restart position accepted (4).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "213 10\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 31,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 33,
+        "ch": "c",
+        "data": "150 Opening BINARY mode data connection for w-rest (10 bytes).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 34,
+        "ch": "d",
+        "data": "0123ab6789",
+        "end": "eof",
+        "ms": 2
+      },
+      {
+        "step": 35,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 37,
+        "ch": "c",
+        "data": "350 Restart position accepted (2).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 45,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 47,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 48,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "150 Opening BINARY mode data connection for w-rest (11 bytes).\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 51,
+        "ch": "d",
+        "data": "0123ab6789Z",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 52,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 54,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 56,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 57,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "w-stou",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 126
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "257 \"/home/upload/w-stou\" created\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "250 Directory successfully changed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 1
+      },
+      {
+        "step": 15,
+        "ch": "c",
+        "data": "150 FILE: STOU.1\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 FILE: STOU.2\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 29,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 31,
+        "ch": "c",
+        "data": "150 FILE: named.txt\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 37,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "150 FILE: named.txt.1\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 11
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 45,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 47,
+        "ch": "c",
+        "data": "150 FILE: named.txt.2\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 52,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 53,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 55,
+        "ch": "c",
+        "data": "150 Here comes the directory listing.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 56,
+        "ch": "d",
+        "data": "STOU.1\\r\\nSTOU.2\\r\\nnamed.txt\\r\\nnamed.txt.1\\r\\nnamed.txt.2\\r\\n",
+        "end": "eof",
+        "ms": 3
+      },
+      {
+        "step": 57,
+        "ch": "c",
+        "data": "226 Directory send OK.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 59,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 60,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 62,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 65,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 66,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-mkd",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 151
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-dir\" created\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "550 Create directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "550 Create directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 Create directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-dir/sub\" created\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "550 Create directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/\"\"quoted\"\"\" created\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "550 Remove directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "550 Remove directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "550 Remove directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "550 Remove directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "550 Remove directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-x\" created\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 41,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "w-dele",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 118
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "550 Delete operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "550 Delete operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "550 Delete operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 Delete operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 15,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  },
+  {
+    "id": "w-rename",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 154
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "503 RNFR required first.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "550 RNFR command failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 RNFR command failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 15,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 17,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "250 Rename successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "213 5\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "200 NOOP ok.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "250 Rename successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "550 Rename failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "503 RNFR required first.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "550 Rename failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "503 RNFR required first.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "550 Delete operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-rd\" created\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 52,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 54,
+        "ch": "c",
+        "data": "250 Rename successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 56,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 58,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 59,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-chmod",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 7
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 123
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rw-------    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rw-r-----    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rwxr-xr-x    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rwxr-xr-x    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rwxrwxrwx    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n----------    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n----------    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n----rwxr-x    1 1000     1000            1 {date} w-mode\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "550 SITE CHMOD command failed.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 52,
+        "ch": "c",
+        "data": "550 SITE CHMOD command failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 54,
+        "ch": "c",
+        "data": "550 SITE CHMOD command failed.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 56,
+        "ch": "c",
+        "data": "500 SITE CHMOD needs 2 arguments.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 58,
+        "ch": "c",
+        "data": "500 SITE CHMOD needs 2 arguments.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 60,
+        "ch": "c",
+        "data": "214 CHMOD UMASK HELP\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 62,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-mdir\" created\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 64,
+        "ch": "c",
+        "data": "200 SITE CHMOD command ok.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 66,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\ndrwx------    2 1000     1000         4096 {date} .\\r\\ndrwx------    1 1000     1000         4096 {date} ..\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 68,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 70,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 72,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 73,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-anonymous-data",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 15
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 132
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 7,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 9,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "425 Use PORT or PASV first.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 19,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-umask",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 108
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "200 UMASK set to 022\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 11,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rw-r--r--    1 1000     1000            1 {date} w-um\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-umd\" created\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 22,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\ndrwxr-xr-x    2 1000     1000         4096 {date} .\\r\\ndrwx------    1 1000     1000         4096 {date} ..\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "200 UMASK set to 0\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rw-rw-rw-    1 1000     1000            1 {date} w-um0\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 37,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 39,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "213-Status follows:\\r\\n-rw-r--r--    1 1000     1000            5 {date} w-um\\r\\n213 End of status\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 46,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 48,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 50,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 52,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 53,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 1
+      }
+    ]
+  },
+  {
+    "id": "w-other-owner",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 5
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 121
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "550 Delete operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 10
+      },
+      {
+        "step": 12,
+        "ch": "c",
+        "data": "550 Rename failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 15,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 2
+      },
+      {
+        "step": 17,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "550 SITE CHMOD command failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "350 Ready for RNTO.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "550 Rename failed.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "550 Remove directory operation failed.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 35,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 37,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 44,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 45,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "w-stou-path",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 6
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 116
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "257 \"/home/jsmith/w-sp\" created\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 10,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 11,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 13,
+        "ch": "c",
+        "data": "150 FILE: w-sp/named\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 16,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 18,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 19,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 21,
+        "ch": "c",
+        "data": "150 FILE: w-sp/named.1\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 27,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 0
+      },
+      {
+        "step": 29,
+        "ch": "c",
+        "data": "150 FILE: reports.1\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 32,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 34,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 36,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 38,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 40,
+        "ch": "c",
+        "data": "250 Remove directory operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 42,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 43,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 0
+      }
+    ]
+  },
+  {
+    "id": "w-after-refusal",
+    "events": [
+      {
+        "step": 0,
+        "ch": "c",
+        "data": "220 (vsFTPd 3.0.5)\\r\\n",
+        "end": "reply",
+        "ms": 4
+      },
+      {
+        "step": 2,
+        "ch": "c",
+        "data": "331 Please specify the password.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 4,
+        "ch": "c",
+        "data": "230 Login successful.\\r\\n",
+        "end": "reply",
+        "ms": 121
+      },
+      {
+        "step": 6,
+        "ch": "c",
+        "data": "200 Switching to Binary mode.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 8,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 9,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 1
+      },
+      {
+        "step": 11,
+        "ch": "c",
+        "data": "553 Could not create file.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 14,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 15,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 3
+      },
+      {
+        "step": 17,
+        "ch": "c",
+        "data": "227 Entering Passive Mode (127,0,0,1,{p1},{p2}).\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 18,
+        "ch": "d",
+        "data": "",
+        "end": "connected",
+        "ms": 1
+      },
+      {
+        "step": 20,
+        "ch": "c",
+        "data": "550 Failed to open file.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 23,
+        "ch": "c",
+        "data": "150 Ok to send data.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 24,
+        "ch": "c",
+        "data": "226 Transfer complete.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 26,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 1
+      },
+      {
+        "step": 28,
+        "ch": "c",
+        "data": "250 Delete operation successful.\\r\\n",
+        "end": "reply",
+        "ms": 0
+      },
+      {
+        "step": 30,
+        "ch": "c",
+        "data": "221 Goodbye.\\r\\n",
+        "end": "reply",
+        "ms": 2
+      },
+      {
+        "step": 31,
+        "ch": "c",
+        "data": "",
+        "end": "eof",
+        "ms": 2
+      }
+    ]
+  }
+]

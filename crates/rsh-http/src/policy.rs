@@ -7,7 +7,7 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::grammar::RequestLineRules;
+use crate::grammar::{HeaderLineRules, RequestLineRules};
 use crate::head::HttpVersion;
 use crate::plan::{After, Interim, ResponsePlan};
 use crate::raw::RawBytes;
@@ -55,11 +55,32 @@ pub struct Limits {
     pub max_anomalies: usize,
     /// Most bytes asked of the stream per read.
     pub read_chunk: usize,
+    /// Longest time still spent reading from a client that can no longer be answered (a
+    /// write failed or a read error): what it had sent is read and recorded. 0 reads nothing
+    /// more.
+    pub close_grace_ms: u64,
+    /// Most bytes read from a client that can no longer be answered.
+    pub close_grace_bytes: usize,
+    /// Largest request a caller keeps as one object of its own (head and body as received),
+    /// for a later replay: a longer one is cut there. 0: requests are not kept that way. The
+    /// engine only carries the value.
+    pub stored_request_bytes: usize,
+    /// Most requests of a connection kept that way.
+    pub stored_requests: u32,
+    /// For a caller that stores and publishes a request's record behind its answer (the
+    /// farm): most records of a connection waiting before the next request waits too. The
+    /// engine only carries the value.
+    pub publish_queue: usize,
+    /// The same, for the bytes those records hold.
+    pub publish_queue_bytes: usize,
     /// Whether `max_request_line` and `max_header_line` count the line terminator (CRLF or
     /// LF). When false they bound the line content only.
     pub count_terminator: bool,
     /// How early a line that is still arriving is cut off by its limit.
     pub line_cutoff: LineCutoff,
+    /// Most empty lines skipped before a request line; one more is a limit violation
+    /// (`on_limit.leading_empty_lines`). `None`: bounded by `max_head` only.
+    pub max_leading_empty_lines: Option<usize>,
 }
 
 impl Default for Limits {
@@ -75,8 +96,15 @@ impl Default for Limits {
             max_trailers: 16 * 1024,
             max_anomalies: 64,
             read_chunk: 8 * 1024,
+            close_grace_ms: 2_000,
+            close_grace_bytes: 256 * 1024,
+            stored_request_bytes: 64 * 1024,
+            stored_requests: 1024,
+            publish_queue: 16,
+            publish_queue_bytes: 1024 * 1024,
             count_terminator: true,
             line_cutoff: LineCutoff::Exceeded,
+            max_leading_empty_lines: None,
         }
     }
 }
@@ -109,6 +137,8 @@ pub struct LimitResponses {
     pub headers: OnLimit,
     /// `limits.max_head`.
     pub head: OnLimit,
+    /// `limits.max_leading_empty_lines`.
+    pub leading_empty_lines: OnLimit,
 }
 
 /// What the engine does when a timeout fires.
@@ -209,6 +239,9 @@ pub struct Timeouts {
     /// the engine still waits for that byte, it is a header timeout (the idle timeout still
     /// applies when it is shorter).
     pub header_start: HeaderTimerStart,
+    /// What happens when the `header` timeout fires before the request line has ended
+    /// (leading empty lines do not count). `None`: the same as `header.on_fire`.
+    pub header_before_request_line: Option<OnTimeout>,
     /// Extends the header timeout with the bytes of the head received so far.
     pub header_min_rate: Option<MinRate>,
     /// Extends the body timeout with the body bytes received so far.
@@ -225,6 +258,7 @@ impl Default for Timeouts {
             send_ms: 60_000,
             max_connection_ms: 600_000,
             header_start: HeaderTimerStart::FirstByte,
+            header_before_request_line: None,
             header_min_rate: None,
             body_min_rate: None,
         }
@@ -319,6 +353,8 @@ pub struct NonHttpPolicy {
     /// [`crate::Unparseable`] with [`crate::Anomaly::RequestLineRejected`] first. `None`: no
     /// early rejection.
     pub request_line_rules: Option<RequestLineRules>,
+    /// The same for the header lines ([`crate::Anomaly::HeaderLineRejected`] first).
+    pub header_line_rules: Option<HeaderLineRules>,
 }
 
 /// What to do with bytes already received after a request.
@@ -512,6 +548,9 @@ pub struct ConnPolicy {
     pub half_close: HalfClosePolicy,
     /// Lingering-close details.
     pub linger: LingerPolicy,
+    /// Apply `last_request.edits` to the interim (1xx) responses of the last exchange too,
+    /// not only to its final response.
+    pub edit_interim_responses: bool,
 }
 
 /// A policy the engine cannot run.
@@ -521,6 +560,14 @@ pub enum PolicyError {
     ZeroLimit(&'static str),
     #[error("limits.read_chunk must be at most 1 MiB")]
     ReadChunkTooLarge,
+    #[error(
+        "limits.stored_request_bytes must be at most 16 MiB and stored_requests at most 65,536"
+    )]
+    StoredRequestsTooLarge,
+    #[error("limits.publish_queue must be 1 to 1,024 and publish_queue_bytes 1 to 64 MiB")]
+    PublishQueue,
+    #[error("limits.close_grace_ms must be at most 60000 and close_grace_bytes at most 16 MiB")]
+    CloseGrace,
     #[error("timeouts.{0} must be greater than zero")]
     ZeroTimeout(&'static str),
     #[error("max_requests must be greater than zero")]
@@ -545,6 +592,17 @@ impl ConnPolicy {
             if v == 0 {
                 return Err(PolicyError::ZeroLimit(name));
             }
+        }
+        if l.stored_request_bytes > 16 << 20 || l.stored_requests > 1 << 16 {
+            return Err(PolicyError::StoredRequestsTooLarge);
+        }
+        if !(1..=1024).contains(&l.publish_queue)
+            || !(1..=64 << 20).contains(&l.publish_queue_bytes)
+        {
+            return Err(PolicyError::PublishQueue);
+        }
+        if l.close_grace_ms > 60_000 || l.close_grace_bytes > 16 << 20 {
+            return Err(PolicyError::CloseGrace);
         }
         if l.read_chunk > 1024 * 1024 {
             return Err(PolicyError::ReadChunkTooLarge);

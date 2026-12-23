@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api/errors';
 import { HOSTILE, discoverModuleMocks } from '@/api/mock';
 import type * as S from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
@@ -104,7 +105,10 @@ describe('Miss queue', () => {
     if (!open) throw new Error('no open miss');
     renderApp({ path: `/profiles?view=misses&miss=${open.id}`, runtime: rt });
     await user.click(await screen.findByRole('button', { name: 'Replay in lab' }));
-    expect(await screen.findByText(/Replay queued: job/)).toHaveTextContent(/lrp_|job/);
+    const record = await screen.findByRole('status', { name: 'Queued replay' });
+    expect(record).toHaveTextContent(/Replay queued: job lrp_/);
+    expect(record).toHaveTextContent(/Nothing is replayed yet/);
+    expect(record).toHaveTextContent(/waits until a worker takes it/);
   });
 
   it('explains a replay the API refuses (already queued by someone else)', async () => {
@@ -168,6 +172,10 @@ describe('Miss queue', () => {
   });
 });
 
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
 describe('Profile page', () => {
   it('shows reference bytes beside decoy bytes, hostile bytes as text', async () => {
     const user = userEvent.setup();
@@ -192,6 +200,46 @@ describe('Profile page', () => {
         within(screen.getByRole('table', { name: 'Probes' })).queryByText('Matches'),
       ).toBeNull(),
     );
+  });
+
+  it('says that a version has no comparison yet, without an error', async () => {
+    const rt = runtimeFor(['viewer']);
+    const real = rt.transport.call.bind(rt.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    vi.spyOn(rt.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      if (args[0] === 'getProfileDiff')
+        throw new ApiError({
+          status: 404,
+          code: 'not_found',
+          title: 'No such object or route.',
+          detail: 'no such diff',
+        });
+      return real(...args);
+    }) as unknown as typeof rt.transport.call);
+    renderApp({ path: '/profiles/cisco-asa?tab=diff', runtime: rt });
+    expect(await screen.findByText('No comparison with the reference yet')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
+  it.each([
+    ['of nothing compared', { total: 0, passed: 0, failed: 0, ratio: 0 }, 0],
+    ['with probes left out', { total: 5, passed: 5, failed: 0, ratio: 1 }, 2],
+  ])('does not paint a comparison green %s', async (_, parity, left) => {
+    const rt = runtimeFor(['viewer']);
+    const real = rt.transport.call.bind(rt.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<{ body: unknown }>;
+    vi.spyOn(rt.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      const res = await real(...args);
+      if (args[0] !== 'getProfileDiff') return res;
+      const body = res.body as S.ProfileDiff;
+      return { ...res, body: { ...body, byte_parity: parity, not_reported: left } };
+    }) as unknown as typeof rt.transport.call);
+    renderApp({ path: '/profiles/cisco-asa?tab=diff&version=9.16.4%2Br2', runtime: rt });
+    const summary = await screen.findByText(/measured 20/);
+    expect(summary).toHaveAttribute('data-tone', 'neutral');
+    if (parity.total === 0) expect(summary).toHaveTextContent('no probe was compared');
   });
 
   it('disables promotion for a role without deception.manage, with the reason', async () => {
@@ -220,6 +268,32 @@ describe('Profile page', () => {
     expect(await screen.findByText('cisco-asa@9.16.4+lab1 promoted to canary')).toBeInTheDocument();
     const p = await profileOf(rt, 'cisco-asa');
     expect(p.versions.find((v) => v.profile === 'cisco-asa@9.16.4+lab1')?.channel).toBe('canary');
+  });
+
+  it('calls a bundle the registry does not know unknown, never unsigned', async () => {
+    const user = userEvent.setup();
+    const rt = runtimeFor();
+    const card = await rt.transport.call('getFidelityScorecard', {
+      path: { name: 'microsoft-iis' },
+    });
+    const unknown = card.body.versions.find((v) => v.profile === 'microsoft-iis@10.0+new');
+    // What the server sends for it: not measured, with why, and no signature at all.
+    expect(unknown?.gate).toEqual({
+      status: 'not_measured',
+      reasons: ['the profile registry does not know this bundle'],
+    });
+    expect(unknown?.signature ?? null).toBeNull();
+    renderApp({ path: '/profiles/microsoft-iis?tab=release', runtime: rt });
+    const row = await screen.findByRole('listitem', { name: 'microsoft-iis@10.0+new' });
+    await within(row).findByText('Signature unknown');
+    await user.click(
+      within(row).getByRole('button', { name: 'Promote microsoft-iis@10.0+new to canary' }),
+    );
+    const dialog = await screen.findByRole('dialog');
+    expect(dialog).toHaveTextContent(
+      'The gate and the signature of this bundle are not known: the profile registry does not know this bundle',
+    );
+    expect(dialog).not.toHaveTextContent('The bundle is not signed');
   });
 
   it('explains a final refusal and offers no control to bypass it', async () => {
@@ -259,7 +333,18 @@ describe('Profile page', () => {
 
     // The requester cannot execute their own request.
     await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    const card = screen.getByRole('listitem', { name: 'cisco-asa@9.16.4+r2' });
+    await waitFor(() =>
+      expect(within(card).getByLabelText(/Latest gate override of/)).toHaveTextContent(
+        /requested by \S+.*, waiting for a second person until/,
+      ),
+    );
     await router.navigate(link);
+    await waitFor(() =>
+      expect(screen.getByRole('group', { name: 'The request' })).toHaveTextContent(
+        /Requested by .*Timing regression is lab noise/,
+      ),
+    );
     await user.click(await screen.findByRole('button', { name: 'Approve and promote' }));
     expect(
       await screen.findByText(/a second person must approve and execute it/),
@@ -273,6 +358,22 @@ describe('Profile page', () => {
     expect(await screen.findByText('cisco-asa@9.16.4+r2 promoted to fleet')).toBeInTheDocument();
     const p = await profileOf(rt, 'cisco-asa');
     expect(p.fleet).toBe('9.16.4+r2');
+    // The version says it got there through an override, and what that bypassed.
+    const promoted = await screen.findByRole('listitem', { name: 'cisco-asa@9.16.4+r2' });
+    await waitFor(() =>
+      expect(within(promoted).getByLabelText(/Latest gate override of/)).toHaveTextContent(
+        /Promoted to fleet with a gate override.*Timing regression is lab noise.*It bypassed: gate: failed/,
+      ),
+    );
+  });
+
+  it('links a request that is not the latest to its approval, which holds its reason', async () => {
+    renderApp({
+      path: '/profiles/cisco-asa?tab=release&version=9.16.4%2Br2&to=fleet&override=apv_01older',
+      runtime: runtimeFor(),
+    });
+    const link = await screen.findByRole('link', { name: 'Read it on its approval' });
+    expect(link).toHaveAttribute('href', '/admin/approvals/apv_01older');
   });
 
   it('changes the vuln packs of a decoy with its tag', async () => {

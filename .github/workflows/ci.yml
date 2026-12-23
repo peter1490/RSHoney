@@ -34,6 +34,9 @@ env:
   TOOL_CARGO_CYCLONEDX: cargo-cyclonedx@0.5.10
   TOOL_JUST: just@1.59.0
   NODE_VERSION: "24.24.0"
+  # Images the container tests use (they never pull).
+  EDGE_TEST_BASE: gcr.io/distroless/base-nossl-debian13@sha256:a6d287ece9070d33e24682f426e24c95f3ee30ca5a5ffc0826d6be87aba0441b
+  TWIN_TEST_NGINX: nginx:alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
   HADOLINT_IMAGE: hadolint/hadolint:v2.16.1@sha256:e34c5043282e5d76212d5aff8e0cf002fb9348d6ccf19bd487b4a4675a16ff6d
   ACTIONLINT_IMAGE: rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
 
@@ -50,6 +53,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - run: cargo fmt --all --check
+      # `cargo fmt` follows `mod` items only: files whose module a macro declares (the
+      # modules of rsh-api) are checked here.
+      - run: git ls-files -z 'crates/*.rs' | xargs -0 -n 40 -P 4 rustfmt --edition 2024 --check
 
   clippy:
     name: clippy
@@ -65,7 +71,9 @@ jobs:
         with:
           cache-key: clippy
           save-cache: ${{ github.event_name != 'pull_request' }}
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # all-services: without it most of rsh-farm and 148 of its integration
+      # tests are not compiled at all.
+      - run: cargo clippy --workspace --all-targets --features rsh-farm/all-services --locked -- -D warnings
 
   test:
     name: test (${{ matrix.arch }})
@@ -101,10 +109,34 @@ jobs:
         with:
           cache-key: test-${{ matrix.arch }}
           save-cache: ${{ github.event_name != 'pull_request' }}
+      # rsh-tls's interop test drives Node's TLS stack.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
       # Docker is available on these runners; tests that need it and cannot
       # find it skip themselves (CLAUDE.md), so a Docker hiccup never hides
-      # a unit-test failure.
-      - run: cargo test --workspace --locked --no-fail-fast
+      # a unit-test failure. Skipped tests are listed by the next step.
+      # Performance and scale tests are left out (.github/ci/performance-tests.txt):
+      # none of them decides a build.
+      - name: cargo test
+        shell: bash
+        run: |
+          skip=()
+          while IFS=$'\t' read -r name _; do
+            case "$name" in ''|'#'*) ;; *) skip+=(--skip "$name") ;; esac
+          done < .github/ci/performance-tests.txt
+          # The PostgreSQL and S3 tests read the same variable: name their steps too.
+          RSH_STORE_STEPS=$(python3 .github/ci/store-steps.py)
+          export RSH_STORE_STEPS
+          mkdir -p target
+          cargo test --workspace --features rsh-farm/all-services --locked --no-fail-fast \
+            -- --show-output "${skip[@]}" 2>&1 | tee target/test.log
+      - name: Skipped tests
+        if: ${{ !cancelled() }}
+        run: python3 .github/ci/skips.py test target/test.log
+      - name: Disk left
+        if: ${{ always() }}
+        run: df -h /
 
   deny:
     name: cargo-deny
@@ -244,6 +276,7 @@ jobs:
         run: >-
           docker run --rm -v "$PWD:/repo:ro" -w /repo "$HADOLINT_IMAGE"
           hadolint --config deploy/docker/hadolint.yaml deploy/docker/rust.Dockerfile deploy/docker/console.Dockerfile
+          deploy/compose/rsh.Dockerfile
       - name: actionlint
         run: docker run --rm -v "$PWD:/repo:ro" -w /repo "$ACTIONLINT_IMAGE"
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
@@ -253,6 +286,191 @@ jobs:
         run: just check-pins
       - name: Dev stack compose file
         run: docker compose -f deploy/dev/compose.yaml --env-file deploy/dev/.env.example --profile monitoring --profile init config --quiet
+
+  # The store and the API on the databases they use in production: PostgreSQL,
+  # ClickHouse and S3 (and NATS for the pipeline test). The test job pulls no
+  # image, so these skip themselves there. The `load` step, a performance test,
+  # is left out; any other skip fails the job.
+  store:
+    name: store and API on real databases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      # ClickHouse needs about 1 GB: opt-in for a developer, wanted here.
+      RSH_API_DOCKER_CLICKHOUSE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: store
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      - name: Pull the images the tests start
+        shell: bash
+        run: |
+          images=$(python3 .github/ci/test-images.py crates/rsh-store/tests/common/docker.rs \
+            crates/rsh-api/tests/it/store/docker.rs crates/rsh-api/tests/it/pipeline.rs)
+          for image in $images; do docker pull -q "$image"; done
+      - name: cargo test -p rsh-store
+        shell: bash
+        run: |
+          RSH_STORE_STEPS=$(python3 .github/ci/store-steps.py)
+          export RSH_STORE_STEPS
+          skip=()
+          while IFS=$'\t' read -r name _; do
+            case "$name" in ''|'#'*) ;; *) skip+=(--skip "$name") ;; esac
+          done < .github/ci/performance-tests.txt
+          mkdir -p target
+          cargo test -p rsh-store --locked --no-fail-fast -- --show-output "${skip[@]}" 2>&1 | tee target/store.log
+      - name: cargo test -p rsh-api on the real stores
+        shell: bash
+        run: |
+          cargo test -p rsh-api --locked --no-fail-fast --test it -- --show-output \
+            store::docker:: pipeline:: 2>&1 | tee target/store-api.log
+          # A renamed module would leave the filter with nothing to run.
+          grep -q '^test store::docker::.* ok$' target/store-api.log
+          grep -q '^test pipeline::farm_to_api_on_real_backends ' target/store-api.log
+      # The bus and the workers on a real JetStream server, with the NATS image pulled above.
+      - name: cargo test of the bus and the workers on JetStream
+        shell: bash
+        run: |
+          nats=$(python3 .github/ci/test-images.py crates/rsh-api/tests/it/pipeline.rs | grep '^nats@' | head -1)
+          export RSH_BUS_NATS_IMAGE="$nats" RSH_WORKERS_NATS_IMAGE="$nats"
+          cargo test -p rsh-bus --locked --no-fail-fast --test jetstream_suite -- --show-output 2>&1 | tee target/store-bus.log
+          cargo test -p rsh-workers --locked --no-fail-fast --test it -- --show-output jetstream:: 2>&1 | tee target/store-workers.log
+          grep -q '^test jetstream::.* ok$' target/store-workers.log
+      - name: Skipped tests
+        if: ${{ !cancelled() }}
+        run: >-
+          python3 .github/ci/skips.py store target/store.log target/store-api.log
+          target/store-bus.log target/store-workers.log
+
+  netns:
+    name: network namespace tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # The scripts read the test binary's path from cargo's output, which
+      # colour codes break.
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: netns
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      # Each script builds a static test binary and runs it in a container that
+      # has only its own network namespace (netfilter, TPROXY, veth).
+      - name: rsh-fakenet
+        shell: bash
+        run: |
+          mkdir -p target
+          crates/rsh-fakenet/tests/netns.sh 2>&1 | tee target/netns-fakenet.log
+          grep -qE 'test result: ok\. [1-9]' target/netns-fakenet.log
+      - name: rsh-edge
+        shell: bash
+        run: |
+          crates/rsh-edge/tests/netns.sh --show-output 2>&1 | tee target/netns-edge.log
+          grep -qE 'test result: ok\. [1-9]' target/netns-edge.log
+      - name: Skipped tests
+        if: ${{ !cancelled() }}
+        run: python3 .github/ci/skips.py netns target/netns-*.log
+
+  edge-docker:
+    name: sensor in containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: edge-docker
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      - run: docker pull "$EDGE_TEST_BASE"
+      - name: cargo test -p rsh-edge --test docker
+        shell: bash
+        env:
+          RSH_EDGE_DOCKER: "1"
+          # No round-trip time bound: no performance test decides a build.
+          RSH_EDGE_DOCKER_NO_TIMING: "1"
+        run: |
+          mkdir -p target
+          cargo test --locked -p rsh-edge --test docker -- --show-output 2>&1 | tee target/edge-docker.log
+      - name: Skipped tests
+        if: ${{ !cancelled() }}
+        run: python3 .github/ci/skips.py edge-docker target/edge-docker.log
+
+  twin-docker:
+    name: twin containment in containers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: twin-docker
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      - name: Test images
+        run: |
+          docker pull "$TWIN_TEST_NGINX"
+          docker tag "$TWIN_TEST_NGINX" nginx:alpine
+          crates/rsh-twin/gateway/build.sh rsh-twin-gateway:latest
+      - name: cargo test -p rsh-twin --test docker_containment
+        shell: bash
+        run: |
+          mkdir -p target
+          cargo test --locked -p rsh-twin --test docker_containment -- --show-output 2>&1 | tee target/twin-docker.log
+      - name: Skipped tests
+        if: ${{ !cancelled() }}
+        run: python3 .github/ci/skips.py twin-docker target/twin-docker.log
+
+  deploy:
+    name: deployment checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: deploy
+          save-cache: ${{ github.event_name != 'pull_request' }}
+      - name: Ansible tools image
+        run: docker build -q -t rsh-deploy-tools/ansible:local -f deploy/tools/ansible-tools.Dockerfile deploy/tools
+      # Every check of deploy/, with no skip allowed: the rendered
+      # configurations are parsed by the real binaries (built here), the alert
+      # rules tested, the runbooks checked against the binaries and the API.
+      - name: deploy/validate.sh --strict
+        run: deploy/validate.sh --strict
+      - name: Disk left
+        if: ${{ always() }}
+        run: df -h /
 
   plan-images:
     name: plan images
@@ -305,6 +523,7 @@ jobs:
           file: deploy/docker/rust.Dockerfile
           build-args: |
             PACKAGE=${{ matrix.service }}
+            FEATURES=${{ matrix.service == 'rsh-farm' && 'all-services' || '' }}
             REVISION=${{ github.sha }}
           tags: rshoney/${{ matrix.service }}:ci
           push: false

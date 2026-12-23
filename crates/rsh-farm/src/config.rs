@@ -93,7 +93,7 @@ pub enum Assignment {
 }
 
 /// The label that pins a decoy to a farm node.
-pub const FARM_NODE_LABEL: &str = "rsh.farm-node";
+pub use rsh_core::fleet::catalogue::FARM_NODE_LABEL;
 
 /// Where the desired state comes from.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -246,6 +246,42 @@ pub struct CatalogConfig {
     /// Directory of `<kind>/<name>.<ext>` service descriptors.
     #[serde(default)]
     pub descriptors_dir: Option<PathBuf>,
+    /// What the control plane delivers (the signed node catalogue). Used when
+    /// `desired_state.url` and `node.state_dir` are set.
+    #[serde(default)]
+    pub delivery: DeliveryConfig,
+}
+
+/// Limits on what is pulled from the control plane beside the desired state: the personas and
+/// profile releases the signed node catalogue names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DeliveryConfig {
+    /// Pull the node catalogue and its content.
+    pub enabled: bool,
+    /// Largest single object (a persona, or one file of a release).
+    pub max_file_bytes: u64,
+    /// Largest release, all its files together.
+    pub max_release_bytes: u64,
+    /// Most files in a release.
+    pub max_files: usize,
+    /// Largest generated world.
+    pub max_world_bytes: u64,
+    /// Most bytes of delivered content kept under `node.state_dir`.
+    pub max_store_bytes: u64,
+}
+
+impl Default for DeliveryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_file_bytes: 16 * 1024 * 1024,
+            max_release_bytes: 64 * 1024 * 1024,
+            max_files: 2000,
+            max_world_bytes: 64 * 1024 * 1024,
+            max_store_bytes: 512 * 1024 * 1024,
+        }
+    }
 }
 
 impl Default for CatalogConfig {
@@ -269,6 +305,7 @@ impl Default for CatalogConfig {
             ntlm_by_profile: BTreeMap::new(),
             descriptors: BTreeMap::new(),
             descriptors_dir: None,
+            delivery: DeliveryConfig::default(),
         }
     }
 }
@@ -862,6 +899,104 @@ pub struct SafetySection {
     /// Interval of the kill-file check.
     #[serde(default)]
     pub check_interval_ms: Option<u64>,
+    /// Where the control plane's signed kill list is polled. With `desired_state.url` it is
+    /// polled even when this is absent, from `kill-switches` beside that URL.
+    #[serde(default)]
+    pub kill_list: Option<KillListSection>,
+}
+
+/// Default interval of the kill-list poll.
+pub const DEFAULT_KILL_POLL_MS: u64 = 5_000;
+/// Longest interval: with [`MAX_KILL_TIMEOUT_MS`] a switch arrives within FR-51's 60 s.
+pub const MAX_KILL_POLL_MS: u64 = 30_000;
+/// Default time allowed for one kill-list fetch.
+pub const DEFAULT_KILL_TIMEOUT_MS: u64 = 10_000;
+/// Longest time allowed for one kill-list fetch.
+pub const MAX_KILL_TIMEOUT_MS: u64 = 20_000;
+/// Default age up to which a list from the control plane is current: it may release switches,
+/// and an older one is reported stale.
+pub const DEFAULT_KILL_MAX_AGE_MS: u64 = 300_000;
+/// Default (and longest) time without a current list after which a node stops everything.
+pub const DEFAULT_KILL_DARK_AFTER_MS: u64 = 86_400_000;
+/// Default error of this node's clock that is tolerated.
+pub const DEFAULT_KILL_CLOCK_SKEW_MS: u64 = 3_600_000;
+
+/// The signed kill list. It is verified with `desired_state.trusted_keys`, fetched with
+/// `desired_state.token_file` and `ca_file`, and independent of the desired state.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KillListSection {
+    /// HTTPS URL (default: `kill-switches` beside `desired_state.url`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// A local file holding the signed list, instead of a URL.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// Interval of the poll (100 to 30 000; default 5 000).
+    #[serde(default)]
+    pub poll_interval_ms: Option<u64>,
+    /// Time allowed for one fetch (100 to 20 000; default 10 000).
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// A list signed longer ago releases nothing and is reported stale (default 300 000 for a
+    /// URL; a file is not checked unless set).
+    #[serde(default)]
+    pub max_age_ms: Option<u64>,
+    /// With `max_age_ms` in force: the node stops everything once the newest list it heard was
+    /// signed longer ago than this, and until it has heard one (1 000 to 86 400 000, default
+    /// 86 400 000).
+    #[serde(default)]
+    pub dark_after_ms: Option<u64>,
+    /// How far this node's clock may be wrong: a list signed further ahead of it releases
+    /// nothing and does not count as heard (at most 86 400 000, default 3 600 000).
+    #[serde(default)]
+    pub max_clock_skew_ms: Option<u64>,
+}
+
+impl KillListSection {
+    /// The plan of this section for `url` (else its file).
+    pub(crate) fn plan(&self, url: Option<String>) -> KillListPlan {
+        let max_age_ms = self
+            .max_age_ms
+            .or_else(|| url.is_some().then_some(DEFAULT_KILL_MAX_AGE_MS));
+        KillListPlan {
+            url,
+            file: self.file.clone(),
+            poll_interval_ms: self.poll_interval_ms.unwrap_or(DEFAULT_KILL_POLL_MS),
+            timeout_ms: self.timeout_ms.unwrap_or(DEFAULT_KILL_TIMEOUT_MS),
+            max_age_ms,
+            dark_after_ms: max_age_ms
+                .map(|_| self.dark_after_ms.unwrap_or(DEFAULT_KILL_DARK_AFTER_MS)),
+            max_clock_skew_ms: self.max_clock_skew_ms.unwrap_or(DEFAULT_KILL_CLOCK_SKEW_MS),
+        }
+    }
+}
+
+/// The URL of the kill list beside the desired state's URL.
+pub fn kill_list_url(desired: &str) -> Option<String> {
+    let desired = desired.split(['?', '#']).next().unwrap_or(desired);
+    let rest = desired.strip_prefix("https://")?;
+    let base = rest.rsplit_once('/').map_or(rest, |(base, _)| base);
+    Some(format!("https://{base}/kill-switches"))
+}
+
+/// Where the kill list comes from and how it is polled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KillListPlan {
+    /// The URL, or `None` for [`Self::file`].
+    pub url: Option<String>,
+    /// The file, or `None` for [`Self::url`].
+    pub file: Option<PathBuf>,
+    /// Poll interval, milliseconds.
+    pub poll_interval_ms: u64,
+    /// Fetch timeout, milliseconds.
+    pub timeout_ms: u64,
+    /// Age up to which a list is current, milliseconds.
+    pub max_age_ms: Option<u64>,
+    /// Age of the newest list heard at which everything is stopped, milliseconds.
+    pub dark_after_ms: Option<u64>,
+    /// Tolerated clock error, milliseconds.
+    pub max_clock_skew_ms: u64,
 }
 
 /// Ops listener.
@@ -1200,6 +1335,17 @@ impl NodeConfig {
         Ok(notes)
     }
 
+    /// The kill list to poll, if any.
+    pub fn kill_list_plan(&self) -> Option<KillListPlan> {
+        let section = self.safety.kill_list.clone().unwrap_or_default();
+        let url = match (&section.url, &section.file) {
+            (Some(url), _) => Some(url.clone()),
+            (None, Some(_)) => None,
+            (None, None) => self.desired_state.url.as_deref().and_then(kill_list_url),
+        };
+        (url.is_some() || section.file.is_some()).then(|| section.plan(url))
+    }
+
     /// Checks values that serde cannot.
     pub fn validate(&self) -> Result<(), FarmError> {
         let bad = |m: String| Err(FarmError::Config(m));
@@ -1235,6 +1381,42 @@ impl NodeConfig {
         }
         if self.desired_state.poll_interval_ms == 0 || self.desired_state.timeout_ms == 0 {
             return bad("desired_state intervals must be positive".into());
+        }
+        if let Some(k) = &self.safety.kill_list {
+            if k.url.is_some() && k.file.is_some() {
+                return bad("safety.kill_list: set `url` or `file`, not both".into());
+            }
+            if let Some(url) = &k.url {
+                if !url.starts_with("https://") {
+                    return bad("safety.kill_list.url must be https://".into());
+                }
+                if self.desired_state.token_file.is_none() {
+                    return bad("safety.kill_list.url needs desired_state.token_file".into());
+                }
+            }
+            let interval = k.poll_interval_ms.unwrap_or(DEFAULT_KILL_POLL_MS);
+            let timeout = k.timeout_ms.unwrap_or(DEFAULT_KILL_TIMEOUT_MS);
+            if !(100..=MAX_KILL_POLL_MS).contains(&interval)
+                || !(100..=MAX_KILL_TIMEOUT_MS).contains(&timeout)
+                || k.max_age_ms == Some(0)
+            {
+                return bad(format!(
+                    "safety.kill_list: poll_interval_ms 100..={MAX_KILL_POLL_MS}, timeout_ms \
+                     100..={MAX_KILL_TIMEOUT_MS}, max_age_ms above 0"
+                ));
+            }
+            let dark = k.dark_after_ms.unwrap_or(DEFAULT_KILL_DARK_AFTER_MS);
+            if !(1_000..=DEFAULT_KILL_DARK_AFTER_MS).contains(&dark)
+                || dark < interval.saturating_mul(2)
+                || k.max_clock_skew_ms
+                    .is_some_and(|s| s > DEFAULT_KILL_DARK_AFTER_MS)
+            {
+                return bad(format!(
+                    "safety.kill_list: dark_after_ms 1000..={DEFAULT_KILL_DARK_AFTER_MS} and at \
+                     least twice poll_interval_ms, max_clock_skew_ms at most \
+                     {DEFAULT_KILL_DARK_AFTER_MS}"
+                ));
+            }
         }
         let l = &self.limits;
         if l.max_sessions == 0

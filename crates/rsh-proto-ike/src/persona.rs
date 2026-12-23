@@ -660,6 +660,11 @@ pub struct V1Xauth {
     /// What ends the flow: after a rejected status is acknowledged, and in answer to any
     /// request that follows the mode-config reply (quick mode, typically).
     pub finally: Reaction,
+    /// Run XAUTH even when the farm's policy rejected the phase-1 proof, so that the user
+    /// name and password are still captured from an initiator that holds the group key;
+    /// absent: `false`, such an initiator gets `auth_rejected` at once.
+    #[serde(default)]
+    pub after_rejected_phase_1: bool,
 }
 
 /// A configuration message of a transaction exchange.
@@ -1557,9 +1562,10 @@ pub(crate) fn is_v1_psk(m: u64) -> bool {
     matches!(m, 1 | 65001 | 65002)
 }
 
-/// IKEv1 signature authentication methods whose keys do not depend on a secret.
+/// IKEv1 signature authentication methods whose keys do not depend on a secret: RSA
+/// signatures (3, XAUTH variants 65005/65006) and ECDSA (9 to 11, RFC 4754).
 pub(crate) fn is_v1_sig(m: u64) -> bool {
-    matches!(m, 3 | 65005 | 65006)
+    matches!(m, 3 | 9..=11 | 65005 | 65006)
 }
 
 impl SignatureAuth {

@@ -193,7 +193,7 @@ fictional, and the farm's egress stays at default-deny.
 
 ```sh
 just demo-up              # build, start the stack (if not running), API, workers, farm
-just demo-up --fresh      # the same, after deleting the rsh-dev volumes
+just demo-up --fresh      # the same, after deleting the rsh-dev volumes and the farm node's state
 just demo-status          # what runs and where it listens
 just demo-attack          # the scripted attack (or some steps: just demo-attack ssh ftp)
 just demo-e2e             # down, up --fresh, attack, check everything through the API, down
@@ -204,7 +204,9 @@ just demo-down            # stop what demo-up started, and nothing else
 
 Without `just`: `deploy/dev/demo/demo.sh up|status|attack|e2e|logs|down` and
 `deploy/dev/demo/console.sh`. `DEMO_SKIP_BUILD=1` reuses the last binaries;
-`DEMO_KEEP=1 just demo-e2e` leaves the demo running after the checks.
+`DEMO_KEEP=1 just demo-e2e` leaves the demo running after the checks;
+`DEMO_COMPOSE_PROJECT` names the compose project of the dev stack (default
+`rsh-dev`), so that a second stack leaves that one's volumes alone.
 Requirements: Docker, cargo, Python 3 (standard library only), openssl, curl,
 lsof; the OpenSSH client for the SSH step (without it the step is skipped
 and the SSH checks fail);
@@ -225,7 +227,9 @@ Ports are set in `demo/demo.env`. Run-time state lives in `deploy/dev/.run/`
 rendered configuration, logs, pids, copies of the binaries, attack manifests.
 `demo down` stops the components it recorded and stops the stack only when
 `demo up` started it (`.run/stack-started-by-demo`); a failed `demo up` stops
-what it started. Volumes are deleted only by `--fresh` (and by `demo-e2e`).
+what it started. Volumes are deleted only by `--fresh` (and by `demo-e2e`), together
+with the farm node's state (`.run/farm/state` and its spools): a node that kept the kill list of
+a deleted control plane would refuse the lists of the new one.
 
 Start-up order: migrations (`rsh-api --migrate`, retried while the stores
 settle), the API, the TLS front, `lib/seed.py` (registers the profile
@@ -268,13 +272,18 @@ API reserves to people (two Dex users sign in with authorization code + PKCE).
 | --- | --- |
 | `live.stream_during_attack` | `GET /api/v1/live/sessions` (server-sent events) delivered decoy sessions while the attack ran |
 | `session.<protocol>` | sessions exist for each of the seven protocols |
-| `recording.<protocol>` | the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
+| `recording.withheld_without_grant`, `recording.withheld_after_grant` | the capture of a session with a credential is refused to the development key, and again once the grant below is revoked |
+| `recording.<protocol>` | to a person of the intel role with a named grant for `credentials.cleartext`: the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
 | `credentials.captured` | every attempt the attack made is captured, right ones `accepted`, wrong ones not |
+| `credentials.one_record_per_attempt` | one stored attempt per attempt made (known gap: a MySQL plugin switch counts twice; both secrets are kept on purpose) |
+| `credentials.patterns_served`, `.directory_matches_served`, `.honey_credentials_served` | the API serves the attack's credential patterns, the directory matches of the names tried and the use of the planted credential |
 | `credentials.reveal_refused` | clear-text reveal without a named grant answers 403 `grant_required` |
 | `alerts.raised_by_rules` | alerts raised by `low.bruteforce`, `low.credential-attempt`, `med.file-dropped` and `high.honeytoken-trip`, each naming its rule |
 | `actors.clustered` | the attacking source is clustered into actors spanning several sessions |
 | `artifacts.ftp_upload` | the uploaded file is an artifact with the same SHA-256 and size, and its sample is held |
+| `feeds.pipeline_entries_served` | the pipeline's feed lists the attack's indicators and the uploaded sample |
 | `honeytoken.trip_recorded` | the honey API key's use is a token trip on that token |
+| `honeytoken.trip_names_place` | the trip read through the API names the token's placement, which is on web-01 |
 | `cli.sessions_search_and_get` | `rsh sessions search` and `rsh sessions get` work with the dev key |
 | `killswitch.engage_stops_decoy` | `POST /api/v1/kill-switches` on the web decoy: the farm stops listening within seconds and refuses connections |
 | `killswitch.release_two_person` | release requested by one person, approved by another, executed: the decoy listens again |
@@ -298,13 +307,19 @@ It does not prove:
 - the edge path (`rsh-edge`, sensors, tunnels), twins, the sandbox, sharing
   feeds, reports, integrations, retention: not exercised;
 - scale, memory under load, or behaviour across restarts of a running demo;
-- the console's pages in a browser: the launcher and the sign-in flow it uses
-  are scripted, but no page is driven (the live test covers the transport and
-  the contract of every list the pages call, not their rendering);
+- the console's pages in a browser: `demo.sh` does not drive them. Two scripts
+  of the console do, by hand, against a running demo (`console/README.md`);
 - production settings: no TLS between components except the farm's pull,
   development API key, public credentials, one host.
 
-### Verified (2026-12-16, macOS arm64, Docker 29.10.2)
+### Verified (2026-12-23, macOS arm64, Docker 29.10.2)
+
+`demo.sh e2e` from empty volumes on the merged tree: 33 passed, 0 failed, 1
+known gap (the MySQL double count), 0 skipped. On a disk that does not tell `KILL` from `kill`, as macOS's by
+default, the farm had held every decoy: its kill file and its kill directory now
+have different names.
+
+### Verified earlier (2026-12-16)
 
 `just demo-e2e` twice in a row from a clean start: 26 passed, 0 failed, 0
 gaps each time (two to three minutes each with warm build caches); afterwards no
@@ -320,7 +335,5 @@ remained. Every listener the demo starts was checked with `lsof` to bind
 - The contract describes `Surface.transport`'s default (`tcp`) in prose only,
   so `rsh fleet plan` sees a difference unless a definition spells
   `transport: tcp` out; the demo fleet does.
-- `rsh-farm` reports metrics with a doubled prefix
-  (`rsh_farm_rsh_farm_decoys_running`), and its recorder stores uploaded
-  files in the captures bucket only; the workers copy a sample into the
+- `rsh-farm`'s recorder stores uploaded files in the captures bucket only; the workers copy a sample into the
   artifacts bucket when the malware stage reads it.

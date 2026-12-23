@@ -27,11 +27,18 @@ aes = "0.9"
 aes-gcm = "0.11"
 chacha20poly1305 = "0.11"
 des = "0.9"
+aria = "0.2"
+camellia = "0.2"
+ccm = { version = "0.6", default-features = false }
 # Key exchange and signatures.
 p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
 p384 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8"] }
 rsa = { version = "0.10", default-features = false, features = ["std", "encoding", "pkcs1v15", "hazmat"] }
 x25519-dalek = { version = "3.0", features = ["static_secrets"] }
+p521 = { version = "0.14", features = ["ecdh"] }
+# X448. The stable 0.6 is a different, unmaintained crate; this is the RustCrypto one of the
+# generation the other curve crates here are on, still a prerelease, hence pinned.
+x448 = { version = "=0.14.0-pre.12", default-features = false }
 # Finite-field DH (DHE suites, RFC 7919 groups) and the ML-KEM half of the hybrid groups.
 crypto-bigint = { version = "0.7", features = ["alloc"] }
 ml-kem = "0.3"

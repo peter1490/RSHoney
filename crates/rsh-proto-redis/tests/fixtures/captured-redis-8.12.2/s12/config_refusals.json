@@ -1,0 +1,1179 @@
+{
+"config_refusals": {
+"acl-pubsub-default": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'acl-pubsub-default') - argument(s) must be one of the following: allchannels, resetchannels\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'acl-pubsub-default') - argument(s) must be one of the following: allchannels, resetchannels\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'acl-pubsub-default') - argument(s) must be one of the following: allchannels, resetchannels\\r\\n"
+},
+"aclfile": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aclfile') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aclfile') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aclfile') - can't set immutable config\\r\\n"
+},
+"acllog-max-len": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'acllog-max-len') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'acllog-max-len') - argument couldn't be parsed into an integer\\r\\n"
+},
+"active-defrag-cycle-max": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-max') - argument must be between 1 and 99 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-max') - argument must be between 1 and 99 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-max') - argument couldn't be parsed into an integer\\r\\n"
+},
+"active-defrag-cycle-min": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-min') - argument must be between 1 and 99 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-min') - argument must be between 1 and 99 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-cycle-min') - argument couldn't be parsed into an integer\\r\\n"
+},
+"active-defrag-ignore-bytes": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-ignore-bytes') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-ignore-bytes') - argument must be a memory value\\r\\n"
+},
+"active-defrag-max-scan-fields": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-max-scan-fields') - argument must be between 1 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-max-scan-fields') - argument couldn't be parsed into an integer\\r\\n"
+},
+"active-defrag-threshold-lower": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-threshold-lower') - argument must be between 0 and 1000 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-threshold-lower') - argument must be between 0 and 1000 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-threshold-lower') - argument couldn't be parsed into an integer\\r\\n"
+},
+"active-defrag-threshold-upper": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-threshold-upper') - argument must be between 0 and 1000 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-threshold-upper') - argument must be between 0 and 1000 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-defrag-threshold-upper') - argument couldn't be parsed into an integer\\r\\n"
+},
+"active-expire-effort": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'active-expire-effort') - argument must be between 1 and 10 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'active-expire-effort') - argument must be between 1 and 10 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'active-expire-effort') - argument couldn't be parsed into an integer\\r\\n"
+},
+"activedefrag": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'activedefrag') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'activedefrag') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'activedefrag') - argument must be 'yes' or 'no'\\r\\n"
+},
+"activerehashing": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'activerehashing') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'activerehashing') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'activerehashing') - argument must be 'yes' or 'no'\\r\\n"
+},
+"always-show-logo": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'always-show-logo') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'always-show-logo') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'always-show-logo') - can't set immutable config\\r\\n"
+},
+"aof-load-corrupt-tail-max-size": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof-load-corrupt-tail-max-size') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof-load-corrupt-tail-max-size') - argument couldn't be parsed into an integer\\r\\n"
+},
+"aof-load-truncated": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aof-load-truncated') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof-load-truncated') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof-load-truncated') - argument must be 'yes' or 'no'\\r\\n"
+},
+"aof-rewrite-cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aof-rewrite-cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof-rewrite-cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof-rewrite-cpulist') - can't set immutable config\\r\\n"
+},
+"aof-rewrite-incremental-fsync": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aof-rewrite-incremental-fsync') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof-rewrite-incremental-fsync') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof-rewrite-incremental-fsync') - argument must be 'yes' or 'no'\\r\\n"
+},
+"aof-timestamp-enabled": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aof-timestamp-enabled') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof-timestamp-enabled') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof-timestamp-enabled') - argument must be 'yes' or 'no'\\r\\n"
+},
+"aof-use-rdb-preamble": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aof-use-rdb-preamble') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof-use-rdb-preamble') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof-use-rdb-preamble') - argument must be 'yes' or 'no'\\r\\n"
+},
+"aof_rewrite_cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'aof_rewrite_cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'aof_rewrite_cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'aof_rewrite_cpulist') - can't set immutable config\\r\\n"
+},
+"appenddirname": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'appenddirname') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'appenddirname') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'appenddirname') - can't set immutable config\\r\\n"
+},
+"appendfilename": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'appendfilename') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'appendfilename') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'appendfilename') - can't set immutable config\\r\\n"
+},
+"appendfsync": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'appendfsync') - argument(s) must be one of the following: everysec, always, no\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'appendfsync') - argument(s) must be one of the following: everysec, always, no\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'appendfsync') - argument(s) must be one of the following: everysec, always, no\\r\\n"
+},
+"appendonly": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'appendonly') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'appendonly') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'appendonly') - argument must be 'yes' or 'no'\\r\\n"
+},
+"array-slice-size": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'array-slice-size') - argument must be between 256 and 65536 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'array-slice-size') - argument must be between 256 and 65536 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'array-slice-size') - argument couldn't be parsed into an integer\\r\\n"
+},
+"array-sparse-kmax": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'array-sparse-kmax') - argument must be between 0 and 256 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'array-sparse-kmax') - argument must be between 0 and 256 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'array-sparse-kmax') - argument couldn't be parsed into an integer\\r\\n"
+},
+"array-sparse-kmin": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'array-sparse-kmin') - argument must be between 0 and 256 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'array-sparse-kmin') - argument must be between 0 and 256 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'array-sparse-kmin') - argument couldn't be parsed into an integer\\r\\n"
+},
+"auto-aof-rewrite-min-size": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'auto-aof-rewrite-min-size') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'auto-aof-rewrite-min-size') - argument must be a memory value\\r\\n"
+},
+"auto-aof-rewrite-percentage": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'auto-aof-rewrite-percentage') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'auto-aof-rewrite-percentage') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'auto-aof-rewrite-percentage') - argument couldn't be parsed into an integer\\r\\n"
+},
+"backup-sealed-ttl": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'backup-sealed-ttl') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'backup-sealed-ttl') - argument couldn't be parsed into an integer\\r\\n"
+},
+"backupdirname": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'backupdirname') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'backupdirname') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'backupdirname') - can't set immutable config\\r\\n"
+},
+"bgsave-cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'bgsave-cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'bgsave-cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'bgsave-cpulist') - can't set immutable config\\r\\n"
+},
+"bgsave_cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'bgsave_cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'bgsave_cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'bgsave_cpulist') - can't set immutable config\\r\\n"
+},
+"bind": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses.\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'bind') - Failed to bind to specified addresses.\\r\\n"
+},
+"bind-source-addr": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"bio-cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'bio-cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'bio-cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'bio-cpulist') - can't set immutable config\\r\\n"
+},
+"bio_cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'bio_cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'bio_cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'bio_cpulist') - can't set immutable config\\r\\n"
+},
+"bitmap-default-roaring": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'bitmap-default-roaring') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'bitmap-default-roaring') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'bitmap-default-roaring') - argument must be 'yes' or 'no'\\r\\n"
+},
+"busy-reply-threshold": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'busy-reply-threshold') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'busy-reply-threshold') - argument couldn't be parsed into an integer\\r\\n"
+},
+"client-output-buffer-limit": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'client-output-buffer-limit') - Wrong number of arguments in buffer limit configuration.\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'client-output-buffer-limit') - Wrong number of arguments in buffer limit configuration.\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'client-output-buffer-limit') - Wrong number of arguments in buffer limit configuration.\\r\\n"
+},
+"client-query-buffer-limit": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'client-query-buffer-limit') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'client-query-buffer-limit') - argument must be a memory value\\r\\n"
+},
+"cluster-allow-pubsubshard-when-down": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-pubsubshard-when-down') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-pubsubshard-when-down') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-pubsubshard-when-down') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-allow-reads-when-down": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-reads-when-down') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-reads-when-down') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-reads-when-down') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-allow-replica-migration": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-replica-migration') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-replica-migration') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-allow-replica-migration') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-announce-bus-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-bus-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-bus-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-bus-port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-announce-hostname": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-hostname') - Hostnames may only contain alphanumeric characters, hyphens or dots\\r\\n"
+},
+"cluster-announce-human-nodename": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"cluster-announce-ip": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-ip') - Hostnames may only contain alphanumeric characters, hyphens or dots\\r\\n"
+},
+"cluster-announce-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-announce-tls-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-tls-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-tls-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-announce-tls-port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-bus-port-protected-mode": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-bus-port-protected-mode') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-bus-port-protected-mode') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-bus-port-protected-mode') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-compatibility-sample-ratio": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-compatibility-sample-ratio') - argument must be between 0 and 100 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-compatibility-sample-ratio') - argument must be between 0 and 100 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-compatibility-sample-ratio') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-config-file": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-config-file') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-config-file') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-config-file') - can't set immutable config\\r\\n"
+},
+"cluster-enabled": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-enabled') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-enabled') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-enabled') - can't set immutable config\\r\\n"
+},
+"cluster-link-sendbuf-limit": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-link-sendbuf-limit') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-link-sendbuf-limit') - argument must be a memory value\\r\\n"
+},
+"cluster-migration-barrier": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-migration-barrier') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-migration-barrier') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-migration-barrier') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-node-timeout": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-node-timeout') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-node-timeout') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-port') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-port') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-port') - can't set immutable config\\r\\n"
+},
+"cluster-preferred-endpoint-type": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-preferred-endpoint-type') - argument(s) must be one of the following: ip, hostname, unknown-endpoint\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-preferred-endpoint-type') - argument(s) must be one of the following: ip, hostname, unknown-endpoint\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-preferred-endpoint-type') - argument(s) must be one of the following: ip, hostname, unknown-endpoint\\r\\n"
+},
+"cluster-replica-no-failover": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-replica-no-failover') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-replica-no-failover') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-replica-no-failover') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-replica-validity-factor": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-replica-validity-factor') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-replica-validity-factor') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-replica-validity-factor') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-require-full-coverage": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-require-full-coverage') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-require-full-coverage') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-require-full-coverage') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-slave-no-failover": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slave-no-failover') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slave-no-failover') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slave-no-failover') - argument must be 'yes' or 'no'\\r\\n"
+},
+"cluster-slave-validity-factor": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slave-validity-factor') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slave-validity-factor') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slave-validity-factor') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-slot-migration-handoff-max-lag-bytes": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-migration-handoff-max-lag-bytes') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-migration-handoff-max-lag-bytes') - argument must be a memory value\\r\\n"
+},
+"cluster-slot-migration-write-pause-timeout": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-migration-write-pause-timeout') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-migration-write-pause-timeout') - argument couldn't be parsed into an integer\\r\\n"
+},
+"cluster-slot-stats-enabled": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-stats-enabled') - argument(s) must be one of the following: no, yes, cpu, net, mem\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-stats-enabled') - argument(s) must be one of the following: no, yes, cpu, net, mem\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'cluster-slot-stats-enabled') - argument(s) must be one of the following: no, yes, cpu, net, mem\\r\\n"
+},
+"crash-log-enabled": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'crash-log-enabled') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'crash-log-enabled') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'crash-log-enabled') - argument must be 'yes' or 'no'\\r\\n"
+},
+"crash-memcheck-enabled": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'crash-memcheck-enabled') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'crash-memcheck-enabled') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'crash-memcheck-enabled') - argument must be 'yes' or 'no'\\r\\n"
+},
+"daemonize": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'daemonize') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'daemonize') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'daemonize') - can't set immutable config\\r\\n"
+},
+"databases": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'databases') - can't set immutable config\\r\\n"
+},
+"dbfilename": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'dbfilename') - can't set protected config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'dbfilename') - can't set protected config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'dbfilename') - can't set protected config\\r\\n"
+},
+"dir": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'dir') - can't set protected config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'dir') - can't set protected config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'dir') - can't set protected config\\r\\n"
+},
+"disable-thp": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'disable-thp') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'disable-thp') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'disable-thp') - can't set immutable config\\r\\n"
+},
+"dynamic-hz": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'dynamic-hz') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'dynamic-hz') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'dynamic-hz') - argument must be 'yes' or 'no'\\r\\n"
+},
+"enable-debug-command": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'enable-debug-command') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'enable-debug-command') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'enable-debug-command') - can't set immutable config\\r\\n"
+},
+"enable-module-command": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'enable-module-command') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'enable-module-command') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'enable-module-command') - can't set immutable config\\r\\n"
+},
+"enable-protected-configs": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'enable-protected-configs') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'enable-protected-configs') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'enable-protected-configs') - can't set immutable config\\r\\n"
+},
+"hash-max-listpack-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-listpack-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-listpack-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hash-max-listpack-value": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-listpack-value') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-listpack-value') - argument must be a memory value\\r\\n"
+},
+"hash-max-template-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-template-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-template-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hash-max-ziplist-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-ziplist-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-ziplist-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hash-max-ziplist-value": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-ziplist-value') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-max-ziplist-value') - argument must be a memory value\\r\\n"
+},
+"hash-min-template-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-min-template-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-min-template-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hash-rdb-load-max-template-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-rdb-load-max-template-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-rdb-load-max-template-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hash-rdb-load-min-template-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-rdb-load-min-template-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-rdb-load-min-template-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hash-rdb-load-template-disassembly-threshold": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hash-rdb-load-template-disassembly-threshold') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hash-rdb-load-template-disassembly-threshold') - argument couldn't be parsed into an integer\\r\\n"
+},
+"hide-user-data-from-log": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'hide-user-data-from-log') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hide-user-data-from-log') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hide-user-data-from-log') - argument must be 'yes' or 'no'\\r\\n"
+},
+"hll-sparse-max-bytes": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hll-sparse-max-bytes') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hll-sparse-max-bytes') - argument must be a memory value\\r\\n"
+},
+"hz": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'hz') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'hz') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'hz') - argument couldn't be parsed into an integer\\r\\n"
+},
+"ignore-warnings": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"io-threads": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'io-threads') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'io-threads') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'io-threads') - can't set immutable config\\r\\n"
+},
+"io-threads-client-types": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'io-threads-client-types') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'io-threads-client-types') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'io-threads-client-types') - can't set immutable config\\r\\n"
+},
+"jemalloc-bg-thread": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'jemalloc-bg-thread') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'jemalloc-bg-thread') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'jemalloc-bg-thread') - argument must be 'yes' or 'no'\\r\\n"
+},
+"key-memory-histograms": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'key-memory-histograms') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'key-memory-histograms') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'key-memory-histograms') - argument must be 'yes' or 'no'\\r\\n"
+},
+"latency-monitor-threshold": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'latency-monitor-threshold') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'latency-monitor-threshold') - argument couldn't be parsed into an integer\\r\\n"
+},
+"latency-tracking": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'latency-tracking') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'latency-tracking') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'latency-tracking') - argument must be 'yes' or 'no'\\r\\n"
+},
+"latency-tracking-info-percentiles": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'latency-tracking-info-percentiles') - latency-tracking-info-percentiles parameters should sit between [0.0,100.0]\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'latency-tracking-info-percentiles') - latency-tracking-info-percentiles parameters should sit between [0.0,100.0]\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'latency-tracking-info-percentiles') - Invalid latency-tracking-info-percentiles parameters\\r\\n"
+},
+"lazyfree-lazy-eviction": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-eviction') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-eviction') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-eviction') - argument must be 'yes' or 'no'\\r\\n"
+},
+"lazyfree-lazy-expire": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-expire') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-expire') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-expire') - argument must be 'yes' or 'no'\\r\\n"
+},
+"lazyfree-lazy-server-del": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-server-del') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-server-del') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-server-del') - argument must be 'yes' or 'no'\\r\\n"
+},
+"lazyfree-lazy-user-del": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-user-del') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-user-del') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-user-del') - argument must be 'yes' or 'no'\\r\\n"
+},
+"lazyfree-lazy-user-flush": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-user-flush') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-user-flush') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lazyfree-lazy-user-flush') - argument must be 'yes' or 'no'\\r\\n"
+},
+"lfu-decay-time": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lfu-decay-time') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lfu-decay-time') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lfu-decay-time') - argument couldn't be parsed into an integer\\r\\n"
+},
+"lfu-log-factor": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lfu-log-factor') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lfu-log-factor') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lfu-log-factor') - argument couldn't be parsed into an integer\\r\\n"
+},
+"list-compress-depth": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'list-compress-depth') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'list-compress-depth') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'list-compress-depth') - argument couldn't be parsed into an integer\\r\\n"
+},
+"list-max-listpack-size": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'list-max-listpack-size') - argument must be between -2147483648 and 2147483647 inclusive\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'list-max-listpack-size') - argument couldn't be parsed into an integer\\r\\n"
+},
+"list-max-ziplist-size": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'list-max-ziplist-size') - argument must be between -2147483648 and 2147483647 inclusive\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'list-max-ziplist-size') - argument couldn't be parsed into an integer\\r\\n"
+},
+"locale-collate": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"logfile": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'logfile') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'logfile') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'logfile') - can't set immutable config\\r\\n"
+},
+"loglevel": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'loglevel') - argument(s) must be one of the following: debug, verbose, notice, warning, nothing\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'loglevel') - argument(s) must be one of the following: debug, verbose, notice, warning, nothing\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'loglevel') - argument(s) must be one of the following: debug, verbose, notice, warning, nothing\\r\\n"
+},
+"lookahead": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'lookahead') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lookahead') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lookahead') - argument couldn't be parsed into an integer\\r\\n"
+},
+"lua-time-limit": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'lua-time-limit') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'lua-time-limit') - argument couldn't be parsed into an integer\\r\\n"
+},
+"masterauth": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"masteruser": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"max-new-connections-per-cycle": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'max-new-connections-per-cycle') - argument must be between 1 and 1000 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'max-new-connections-per-cycle') - argument must be between 1 and 1000 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'max-new-connections-per-cycle') - argument couldn't be parsed into an integer\\r\\n"
+},
+"max-new-tls-connections-per-cycle": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'max-new-tls-connections-per-cycle') - argument must be between 1 and 1000 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'max-new-tls-connections-per-cycle') - argument must be between 1 and 1000 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'max-new-tls-connections-per-cycle') - argument couldn't be parsed into an integer\\r\\n"
+},
+"maxclients": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument must be between 1 and 4294967295 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument must be between 1 and 4294967295 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument couldn't be parsed into an integer\\r\\n"
+},
+"maxmemory": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory') - argument must be a memory value\\r\\n"
+},
+"maxmemory-clients": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-clients') - argument must be a memory or percent value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-clients') - argument must be a memory or percent value\\r\\n"
+},
+"maxmemory-eviction-tenacity": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-eviction-tenacity') - argument must be between 0 and 100 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-eviction-tenacity') - argument must be between 0 and 100 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-eviction-tenacity') - argument couldn't be parsed into an integer\\r\\n"
+},
+"maxmemory-policy": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, volatile-lrm, allkeys-lru, allkeys-lfu, allkeys-random, allkeys-lrm, noeviction\\r\\n"
+},
+"maxmemory-samples": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument must be between 1 and 64 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument must be between 1 and 64 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'maxmemory-samples') - argument couldn't be parsed into an integer\\r\\n"
+},
+"min-replicas-max-lag": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'min-replicas-max-lag') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'min-replicas-max-lag') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'min-replicas-max-lag') - argument couldn't be parsed into an integer\\r\\n"
+},
+"min-replicas-to-write": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'min-replicas-to-write') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'min-replicas-to-write') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'min-replicas-to-write') - argument couldn't be parsed into an integer\\r\\n"
+},
+"min-slaves-max-lag": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'min-slaves-max-lag') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'min-slaves-max-lag') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'min-slaves-max-lag') - argument couldn't be parsed into an integer\\r\\n"
+},
+"min-slaves-to-write": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'min-slaves-to-write') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'min-slaves-to-write') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'min-slaves-to-write') - argument couldn't be parsed into an integer\\r\\n"
+},
+"no-appendfsync-on-rewrite": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'no-appendfsync-on-rewrite') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'no-appendfsync-on-rewrite') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'no-appendfsync-on-rewrite') - argument must be 'yes' or 'no'\\r\\n"
+},
+"notify-keyspace-events": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - Invalid event class character. Use 'Ag$lshzxeKEtmdnocaSTIV'.\\r\\n"
+},
+"off-cpu-tracking": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'off-cpu-tracking') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'off-cpu-tracking') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'off-cpu-tracking') - argument must be 'yes' or 'no'\\r\\n"
+},
+"oom-score-adj": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'oom-score-adj') - argument(s) must be one of the following: no, yes, relative, absolute\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'oom-score-adj') - argument(s) must be one of the following: no, yes, relative, absolute\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'oom-score-adj') - argument(s) must be one of the following: no, yes, relative, absolute\\r\\n"
+},
+"oom-score-adj-values": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'oom-score-adj-values') - wrong number of arguments\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'oom-score-adj-values') - wrong number of arguments\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'oom-score-adj-values') - wrong number of arguments\\r\\n"
+},
+"pidfile": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'pidfile') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'pidfile') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'pidfile') - can't set immutable config\\r\\n"
+},
+"port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"preload-file": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'preload-file') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'preload-file') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'preload-file') - can't set immutable config\\r\\n"
+},
+"proc-title-template": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"propagation-error-behavior": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'propagation-error-behavior') - argument(s) must be one of the following: ignore, panic, panic-on-replicas\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'propagation-error-behavior') - argument(s) must be one of the following: ignore, panic, panic-on-replicas\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'propagation-error-behavior') - argument(s) must be one of the following: ignore, panic, panic-on-replicas\\r\\n"
+},
+"protected-mode": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'protected-mode') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'protected-mode') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'protected-mode') - argument must be 'yes' or 'no'\\r\\n"
+},
+"proto-max-bulk-len": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'proto-max-bulk-len') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'proto-max-bulk-len') - argument must be a memory value\\r\\n"
+},
+"rdb-del-sync-files": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'rdb-del-sync-files') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'rdb-del-sync-files') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'rdb-del-sync-files') - argument must be 'yes' or 'no'\\r\\n"
+},
+"rdb-save-incremental-fsync": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'rdb-save-incremental-fsync') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'rdb-save-incremental-fsync') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'rdb-save-incremental-fsync') - argument must be 'yes' or 'no'\\r\\n"
+},
+"rdbchecksum": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'rdbchecksum') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'rdbchecksum') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'rdbchecksum') - can't set immutable config\\r\\n"
+},
+"rdbcompression": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'rdbcompression') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'rdbcompression') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'rdbcompression') - argument must be 'yes' or 'no'\\r\\n"
+},
+"repl-backlog-size": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-backlog-size') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-backlog-size') - argument must be a memory value\\r\\n"
+},
+"repl-backlog-ttl": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-backlog-ttl') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-backlog-ttl') - argument couldn't be parsed into an integer\\r\\n"
+},
+"repl-compression": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-compression') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-compression') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-compression') - can't set immutable config\\r\\n"
+},
+"repl-compression-max-latency": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-compression-max-latency') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-compression-max-latency') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-compression-max-latency') - argument couldn't be parsed into an integer\\r\\n"
+},
+"repl-disable-tcp-nodelay": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-disable-tcp-nodelay') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-disable-tcp-nodelay') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-disable-tcp-nodelay') - argument must be 'yes' or 'no'\\r\\n"
+},
+"repl-diskless-load": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-load') - argument(s) must be one of the following: disabled, on-empty-db, swapdb, flushdb\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-load') - argument(s) must be one of the following: disabled, on-empty-db, swapdb, flushdb\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-load') - argument(s) must be one of the following: disabled, on-empty-db, swapdb, flushdb\\r\\n"
+},
+"repl-diskless-sync": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync') - argument must be 'yes' or 'no'\\r\\n"
+},
+"repl-diskless-sync-delay": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-delay') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-delay') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-delay') - argument couldn't be parsed into an integer\\r\\n"
+},
+"repl-diskless-sync-max-replicas": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-max-replicas') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-max-replicas') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-diskless-sync-max-replicas') - argument couldn't be parsed into an integer\\r\\n"
+},
+"repl-ping-replica-period": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-ping-replica-period') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-ping-replica-period') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-ping-replica-period') - argument couldn't be parsed into an integer\\r\\n"
+},
+"repl-ping-slave-period": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-ping-slave-period') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-ping-slave-period') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-ping-slave-period') - argument couldn't be parsed into an integer\\r\\n"
+},
+"repl-timeout": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'repl-timeout') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'repl-timeout') - argument must be between 1 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'repl-timeout') - argument couldn't be parsed into an integer\\r\\n"
+},
+"replica-announce-ip": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"replica-announce-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-announce-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-announce-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-announce-port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"replica-announced": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-announced') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-announced') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-announced') - argument must be 'yes' or 'no'\\r\\n"
+},
+"replica-full-sync-buffer-limit": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-full-sync-buffer-limit') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-full-sync-buffer-limit') - argument must be a memory value\\r\\n"
+},
+"replica-ignore-disk-write-errors": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-ignore-disk-write-errors') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-ignore-disk-write-errors') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-ignore-disk-write-errors') - argument must be 'yes' or 'no'\\r\\n"
+},
+"replica-ignore-maxmemory": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-ignore-maxmemory') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-ignore-maxmemory') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-ignore-maxmemory') - argument must be 'yes' or 'no'\\r\\n"
+},
+"replica-lazy-flush": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-lazy-flush') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-lazy-flush') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-lazy-flush') - argument must be 'yes' or 'no'\\r\\n"
+},
+"replica-priority": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-priority') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-priority') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-priority') - argument couldn't be parsed into an integer\\r\\n"
+},
+"replica-read-only": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-read-only') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-read-only') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-read-only') - argument must be 'yes' or 'no'\\r\\n"
+},
+"replica-serve-stale-data": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replica-serve-stale-data') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replica-serve-stale-data') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replica-serve-stale-data') - argument must be 'yes' or 'no'\\r\\n"
+},
+"replicaof": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'replicaof') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'replicaof') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'replicaof') - can't set immutable config\\r\\n"
+},
+"requirepass": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"sanitize-dump-payload": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'sanitize-dump-payload') - argument(s) must be one of the following: no, yes, clients\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'sanitize-dump-payload') - argument(s) must be one of the following: no, yes, clients\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'sanitize-dump-payload') - argument(s) must be one of the following: no, yes, clients\\r\\n"
+},
+"save": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'save') - Invalid save parameters\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'save') - Invalid save parameters\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'save') - Invalid save parameters\\r\\n"
+},
+"server-cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'server-cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'server-cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'server-cpulist') - can't set immutable config\\r\\n"
+},
+"server_cpulist": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'server_cpulist') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'server_cpulist') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'server_cpulist') - can't set immutable config\\r\\n"
+},
+"set-max-intset-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'set-max-intset-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'set-max-intset-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"set-max-listpack-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'set-max-listpack-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'set-max-listpack-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"set-max-listpack-value": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'set-max-listpack-value') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'set-max-listpack-value') - argument couldn't be parsed into an integer\\r\\n"
+},
+"set-proc-title": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'set-proc-title') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'set-proc-title') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'set-proc-title') - can't set immutable config\\r\\n"
+},
+"shutdown-on-sigint": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-on-sigint') - argument(s) must be one of the following: default, save, nosave, now, force\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-on-sigint') - argument(s) must be one of the following: default, save, nosave, now, force\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-on-sigint') - argument(s) must be one of the following: default, save, nosave, now, force\\r\\n"
+},
+"shutdown-on-sigterm": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-on-sigterm') - argument(s) must be one of the following: default, save, nosave, now, force\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-on-sigterm') - argument(s) must be one of the following: default, save, nosave, now, force\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-on-sigterm') - argument(s) must be one of the following: default, save, nosave, now, force\\r\\n"
+},
+"shutdown-timeout": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'shutdown-timeout') - argument couldn't be parsed into an integer\\r\\n"
+},
+"slave-announce-ip": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"slave-announce-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slave-announce-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slave-announce-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slave-announce-port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"slave-ignore-maxmemory": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slave-ignore-maxmemory') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slave-ignore-maxmemory') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slave-ignore-maxmemory') - argument must be 'yes' or 'no'\\r\\n"
+},
+"slave-lazy-flush": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slave-lazy-flush') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slave-lazy-flush') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slave-lazy-flush') - argument must be 'yes' or 'no'\\r\\n"
+},
+"slave-priority": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slave-priority') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slave-priority') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slave-priority') - argument couldn't be parsed into an integer\\r\\n"
+},
+"slave-read-only": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slave-read-only') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slave-read-only') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slave-read-only') - argument must be 'yes' or 'no'\\r\\n"
+},
+"slave-serve-stale-data": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slave-serve-stale-data') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slave-serve-stale-data') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slave-serve-stale-data') - argument must be 'yes' or 'no'\\r\\n"
+},
+"slaveof": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slaveof') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slaveof') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slaveof') - can't set immutable config\\r\\n"
+},
+"slowlog-entry-max-argc": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-argc') - argument must be between 2 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-argc') - argument must be between 2 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-argc') - argument couldn't be parsed into an integer\\r\\n"
+},
+"slowlog-entry-max-string-len": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-string-len') - argument must be between 1 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-entry-max-string-len') - argument couldn't be parsed into an integer\\r\\n"
+},
+"slowlog-log-slower-than": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-log-slower-than') - argument must be between -1 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-log-slower-than') - argument couldn't be parsed into an integer\\r\\n"
+},
+"slowlog-max-len": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument couldn't be parsed into an integer\\r\\n"
+},
+"socket-mark-id": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'socket-mark-id') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'socket-mark-id') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'socket-mark-id') - can't set immutable config\\r\\n"
+},
+"stop-writes-on-bgsave-error": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'stop-writes-on-bgsave-error') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'stop-writes-on-bgsave-error') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'stop-writes-on-bgsave-error') - argument must be 'yes' or 'no'\\r\\n"
+},
+"stream-idmp-duration": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'stream-idmp-duration') - argument must be between 1 and 86400 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'stream-idmp-duration') - argument must be between 1 and 86400 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'stream-idmp-duration') - argument couldn't be parsed into an integer\\r\\n"
+},
+"stream-idmp-maxsize": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'stream-idmp-maxsize') - argument must be between 1 and 10000 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'stream-idmp-maxsize') - argument must be between 1 and 10000 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'stream-idmp-maxsize') - argument couldn't be parsed into an integer\\r\\n"
+},
+"stream-node-max-bytes": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'stream-node-max-bytes') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'stream-node-max-bytes') - argument must be a memory value\\r\\n"
+},
+"stream-node-max-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'stream-node-max-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'stream-node-max-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"stream-stats": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'stream-stats') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'stream-stats') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'stream-stats') - argument must be 'yes' or 'no'\\r\\n"
+},
+"supervised": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'supervised') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'supervised') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'supervised') - can't set immutable config\\r\\n"
+},
+"syslog-enabled": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'syslog-enabled') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'syslog-enabled') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'syslog-enabled') - can't set immutable config\\r\\n"
+},
+"syslog-facility": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'syslog-facility') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'syslog-facility') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'syslog-facility') - can't set immutable config\\r\\n"
+},
+"syslog-ident": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'syslog-ident') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'syslog-ident') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'syslog-ident') - can't set immutable config\\r\\n"
+},
+"tcp-backlog": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tcp-backlog') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tcp-backlog') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tcp-backlog') - can't set immutable config\\r\\n"
+},
+"tcp-keepalive": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tcp-keepalive') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tcp-keepalive') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tcp-keepalive') - argument couldn't be parsed into an integer\\r\\n"
+},
+"timeout": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer\\r\\n"
+},
+"tls-auth-clients": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-auth-clients') - argument(s) must be one of the following: no, yes, optional\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-auth-clients') - argument(s) must be one of the following: no, yes, optional\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-auth-clients') - argument(s) must be one of the following: no, yes, optional\\r\\n"
+},
+"tls-auth-clients-user": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-auth-clients-user') - argument(s) must be one of the following: CN, off\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-auth-clients-user') - argument(s) must be one of the following: CN, off\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-auth-clients-user') - argument(s) must be one of the following: CN, off\\r\\n"
+},
+"tls-ca-cert-dir": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-ca-cert-file": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-cert-file": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-ciphers": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-ciphersuites": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-client-cert-file": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-client-key-file": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-client-key-file-pass": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-cluster": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-cluster') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-cluster') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-cluster') - argument must be 'yes' or 'no'\\r\\n"
+},
+"tls-dh-params-file": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-expected-peer-name": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-groups": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-key-file": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-key-file-pass": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-port": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-port') - argument must be between 0 and 65535 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-port') - argument couldn't be parsed into an integer\\r\\n"
+},
+"tls-prefer-server-ciphers": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-prefer-server-ciphers') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-prefer-server-ciphers') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-prefer-server-ciphers') - argument must be 'yes' or 'no'\\r\\n"
+},
+"tls-protocols": {
+"large": "+OK\\r\\n",
+"negative": "+OK\\r\\n",
+"word": "+OK\\r\\n"
+},
+"tls-replication": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-replication') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-replication') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-replication') - argument must be 'yes' or 'no'\\r\\n"
+},
+"tls-session-cache-size": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-cache-size') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-cache-size') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-cache-size') - argument couldn't be parsed into an integer\\r\\n"
+},
+"tls-session-cache-timeout": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-cache-timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-cache-timeout') - argument must be between 0 and 2147483647 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-cache-timeout') - argument couldn't be parsed into an integer\\r\\n"
+},
+"tls-session-caching": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-caching') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-caching') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tls-session-caching') - argument must be 'yes' or 'no'\\r\\n"
+},
+"tracking-table-max-keys": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'tracking-table-max-keys') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'tracking-table-max-keys') - argument couldn't be parsed into an integer\\r\\n"
+},
+"unixsocket": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'unixsocket') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'unixsocket') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'unixsocket') - can't set immutable config\\r\\n"
+},
+"unixsocketperm": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'unixsocketperm') - can't set immutable config\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'unixsocketperm') - can't set immutable config\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'unixsocketperm') - can't set immutable config\\r\\n"
+},
+"vset-force-single-threaded-execution": {
+"large": "-ERR CONFIG SET failed (possibly related to argument 'vset-force-single-threaded-execution') - argument must be 'yes' or 'no'\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'vset-force-single-threaded-execution') - argument must be 'yes' or 'no'\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'vset-force-single-threaded-execution') - argument must be 'yes' or 'no'\\r\\n"
+},
+"zset-max-listpack-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-listpack-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-listpack-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"zset-max-listpack-value": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-listpack-value') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-listpack-value') - argument must be a memory value\\r\\n"
+},
+"zset-max-ziplist-entries": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-ziplist-entries') - argument must be between 0 and 9223372036854775807 inclusive\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-ziplist-entries') - argument couldn't be parsed into an integer\\r\\n"
+},
+"zset-max-ziplist-value": {
+"large": "+OK\\r\\n",
+"negative": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-ziplist-value') - argument must be a memory value\\r\\n",
+"word": "-ERR CONFIG SET failed (possibly related to argument 'zset-max-ziplist-value') - argument must be a memory value\\r\\n"
+}
+}
+}

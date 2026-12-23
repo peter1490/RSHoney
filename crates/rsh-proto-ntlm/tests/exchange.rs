@@ -729,3 +729,91 @@ fn http_helpers_drive_an_exchange() {
     let challenge_header = www_authenticate("NTLM", &chal);
     assert!(challenge_header.starts_with("NTLM TlRMTVNTUAACAAAA"));
 }
+
+/// The message protection after an accepted exchange talks to a peer that negotiated the same:
+/// both directions, several messages, sealed or only signed, and nothing when the client asked
+/// for neither.
+#[test]
+fn the_security_context_protects_what_follows_the_exchange() {
+    use rsh_base::{MessageProtection, SecurityContext};
+    use rsh_proto_ntlm::Protection;
+    const SIGN: u32 = 0x10;
+    const SEAL: u32 = 0x20;
+    let cases = [
+        (MODERN_CLIENT | SEAL, Some(MessageProtection::Seal)),
+        (MODERN_CLIENT, Some(MessageProtection::Sign)),
+        (MODERN_CLIENT & !(SIGN | SEAL), None),
+    ];
+    for ((flags, expected), spnego) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let mechanism = if spnego {
+            Mechanism::Spnego
+        } else {
+            Mechanism::Ntlm
+        };
+        let policy = Arc::new(HoneyPolicy::new(&[("alice", "S3cret!")], true));
+        let f = factory(persona("illustrative-domain-member.yaml"), policy);
+        let mut ex = f.start(mechanism, "http", &ConnInfo::for_test());
+        let mut c = client(ClientMode::NtlmV2, "S3cret!");
+        c.flags = NegotiateFlags(flags);
+        assert!(ex.security_context().is_none(), "before success");
+        let mics = match spnego {
+            true => {
+                c.send_mic = true;
+                let init = encode_neg_token_init(&[ntlm_oid()], Some(&c.negotiate()), None);
+                let TokenStep::Continue(r1) = ex.step(&init) else {
+                    panic!()
+                };
+                let auth = c
+                    .authenticate(&resp_of(&r1).response_token.unwrap())
+                    .unwrap();
+                let mic = c
+                    .session_security()
+                    .unwrap()
+                    .sign(&encode_mech_type_list(&[ntlm_oid()]));
+                let step = ex.step(&encode_neg_token_resp(&NegTokenResp {
+                    response_token: Some(auth),
+                    mech_list_mic: Some(mic.to_vec()),
+                    ..NegTokenResp::default()
+                }));
+                assert!(matches!(step, TokenStep::Complete { .. }), "{step:?}");
+                1
+            }
+            false => {
+                let TokenStep::Continue(challenge) = ex.step(&c.negotiate()) else {
+                    panic!()
+                };
+                let auth = c.authenticate(&challenge).unwrap();
+                let step = ex.step(&auth);
+                assert!(matches!(step, TokenStep::Complete { .. }), "{step:?}");
+                0
+            }
+        };
+        let context = ex.security_context();
+        assert_eq!(context.as_ref().map(|s| s.protection()), expected);
+        let Some(mut server) = context else {
+            continue;
+        };
+        assert!(ex.security_context().is_none(), "handed over once");
+        let mine = c.session_security().unwrap().after(mics, mics);
+        let mut mine = Protection::negotiated(mine).unwrap();
+        for i in 0..3u8 {
+            let message = vec![i; 40 + usize::from(i)];
+            let token = mine.wrap(&message).unwrap();
+            assert_eq!(token.len(), message.len() + 16);
+            assert_eq!(
+                token.ends_with(&message),
+                expected == Some(MessageProtection::Sign)
+            );
+            assert_eq!(server.unwrap(&token), Some(message.clone()));
+            let answer = server.wrap(&message).unwrap();
+            assert_eq!(mine.unwrap(&answer), Some(message));
+        }
+        // Altered, truncated, replayed.
+        let token = mine.wrap(b"once").unwrap();
+        let mut altered = token.clone();
+        *altered.last_mut().unwrap() ^= 1;
+        assert_eq!(server.unwrap(&altered), None);
+        assert_eq!(server.unwrap(&token[..15]), None);
+        assert_eq!(server.unwrap(&token), None, "out of sequence by now");
+    }
+}

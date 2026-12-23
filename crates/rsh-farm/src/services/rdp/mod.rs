@@ -31,6 +31,7 @@ use self::descriptor::{AfterAuth, PERSONA_KIND, RdpDescriptor, ServiceLimits};
 use self::session::{Authenticated, CaptureUpgrader, QUEUE, RdpTls, SessionHandler, Telemetry};
 use crate::services::{DecoyContext, Service, ServiceInstance, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::boxed;
 use crate::shared::windows::{Bridge, any_account_for, label, load_descriptor, ntlm_factory};
 use crate::twin::{DecoyTwin, TwinManager};
 
@@ -251,28 +252,27 @@ impl RdpInstance {
         let slot = match h.manager.acquire_for(&h.decoy, &facts, &requester).await {
             Ok(s) => s,
             Err(refusal) => {
-                let event = ctx.emitter.event(Payload::Twin(TwinDetail {
+                let payload = Payload::Twin(TwinDetail {
                     pool: Some(h.decoy.pool.clone()),
                     state: Some(TwinState::Unavailable),
                     reason: Some(refusal.to_string()),
                     ..TwinDetail::default()
-                }));
-                ctx.emitter.emit(event).await;
+                });
+                boxed::emit(&ctx.emitter, boxed::event(&ctx.emitter, payload)).await;
                 return Err(io);
             }
         };
         let twin_event = |state: TwinState, reason: Option<String>| {
-            ctx.emitter.event(Payload::Twin(TwinDetail {
+            let payload = Payload::Twin(TwinDetail {
                 id: Some(slot.lease.twin_id().to_string()),
                 pool: Some(h.decoy.pool.clone()),
                 state: Some(state),
                 reason,
                 ..TwinDetail::default()
-            }))
+            });
+            boxed::event(&ctx.emitter, payload)
         };
-        ctx.emitter
-            .emit(twin_event(TwinState::Attached, None))
-            .await;
+        boxed::emit(&ctx.emitter, twin_event(TwinState::Attached, None)).await;
         let rctx = RelayContext::for_lease(
             &slot.lease,
             &h.service,
@@ -288,9 +288,7 @@ impl RdpInstance {
             },
             () = ctx.cancel.cancelled() => ("cancelled".to_owned(), "cancelled".to_owned()),
         };
-        ctx.emitter
-            .emit(twin_event(TwinState::Detached, Some(detail)))
-            .await;
+        boxed::emit(&ctx.emitter, twin_event(TwinState::Detached, Some(detail))).await;
         drop(slot);
         Ok(SessionEnd::reason(reason))
     }
@@ -316,6 +314,7 @@ impl RdpInstance {
             actor_key(&ctx),
             self.remember.clone(),
             self.limits.max_events,
+            self.limits.kept_events,
         );
         let task = tokio::spawn(telemetry.run(rx));
         let handler = Arc::new(SessionHandler {

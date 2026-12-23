@@ -42,6 +42,35 @@ pub fn parse_encrypted_body(
     })
 }
 
+/// `length` of the FIPS security header (`TS_SECURITY_HEADER2`).
+pub const FIPS_HEADER_LEN: u16 = 0x0010;
+/// `TSFIPS_VERSION1`.
+pub const FIPS_VERSION: u8 = 1;
+
+/// A PDU protected by FIPS standard security: what `TS_SECURITY_HEADER2` adds to the basic
+/// header, and the cipher text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FipsPdu<'a> {
+    pub length: u16,
+    pub version: u8,
+    pub padlen: u8,
+    pub mac: [u8; MAC_LEN],
+    pub cipher: &'a [u8],
+}
+
+/// Splits the bytes after a basic security header, or after the fast-path header, of a FIPS
+/// PDU.
+pub fn parse_fips_body(body: &[u8]) -> Result<FipsPdu<'_>, DecodeError> {
+    let mut r = Reader::new(body);
+    Ok(FipsPdu {
+        length: r.u16_le("FIPS security header length")?,
+        version: r.u8("FIPS security header version")?,
+        padlen: r.u8("FIPS security header padlen")?,
+        mac: r.array::<MAC_LEN>("FIPS security header dataSignature")?,
+        cipher: r.take_rest(),
+    })
+}
+
 /// Appends a basic security header.
 pub fn put_security_header(out: &mut Vec<u8>, flags: u16, flags_hi: u16) {
     out.put_u16_le(flags);

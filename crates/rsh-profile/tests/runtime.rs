@@ -1405,3 +1405,156 @@ async fn digest_nonces_verify_with_the_key_of_the_runtime_that_issued_them() {
         "secure-mismatch"
     );
 }
+
+// --- HEAD answered as GET ----------------------------------------------------------------------
+
+fn head_of(target: &str) -> rsh_profile::HttpRequestView {
+    rsh_profile::HttpRequestView::new("HEAD", Bytes::copy_from_slice(target.as_bytes()))
+        .with_header("Host", "gw.example.test")
+}
+
+#[tokio::test]
+async fn head_as_get_answers_a_head_with_the_get_route_and_no_body() {
+    // Off (the default): no route answers this HEAD.
+    let off = Harness::new(&[]);
+    miss(&off.send(&head_of("/api/users/7")).await);
+
+    let profile = replace_in("profile.yaml", "format:", "head_as_get: true\nformat:");
+    let on = Harness::build(load_edited(&[("profile.yaml", Some(&profile))]), &[], 7);
+    let got = on.answer(&get("/api/users/7")).await;
+    let head = on.answer(&head_of("/api/users/7")).await;
+    assert_eq!(head.annotations.route_id, "api-user");
+    assert_eq!(
+        header(&head, "Content-Length"),
+        header(&got, "Content-Length")
+    );
+    // The GET's head, byte for byte, and nothing after it.
+    assert!(head.wire_bytes().ends_with(b"\r\n\r\n"));
+    assert!(got.wire_bytes().starts_with(&head.wire_bytes()));
+    assert!(got.wire_bytes().len() > head.wire_bytes().len());
+
+    // A chunked answer sends no chunk.
+    let head = on.answer(&head_of("/api/status")).await;
+    assert_eq!(head.annotations.route_id, "api-status");
+    assert!(head.wire_bytes().ends_with(b"\r\n\r\n"));
+
+    // A miss: the degraded answer is bodiless too.
+    let o = on.send(&head_of("/no/such/page")).await;
+    let degraded = miss(&o).degraded.as_ref().expect("fallback");
+    assert!(degraded.wire_bytes().ends_with(b"\r\n\r\n"));
+    let o = on.send(&get("/no/such/page")).await;
+    let full = miss(&o).degraded.as_ref().expect("fallback");
+    assert!(!full.wire_bytes().ends_with(&degraded.wire_bytes()));
+    assert_eq!(
+        header(degraded, "Content-Length"),
+        header(full, "Content-Length")
+    );
+}
+
+// --- Request forms -----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_route_with_forms_answers_those_forms_and_no_other() {
+    let route = replace_in(
+        "routes/webserver.yaml",
+        "    match: { exact: { method: GET, target: /help.html } }\n",
+        "    match: { exact: { method: GET, target: /help.html } }\n    forms:\n      - { version: HTTP/1.1, host: name }\n      - { version: HTTP/1.1, host: name, connection: close }\n",
+    );
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&route))]);
+    let h = Harness::build(bundle, &[], 1);
+    for request in [
+        get("/help.html"),
+        get("/help.html").with_header("Connection", "Close"),
+        get("/help.html").with_header("User-Agent", "anything"),
+    ] {
+        assert_eq!(h.answer(&request).await.annotations.route_id, "help-page");
+    }
+    let mut old = get("/help.html");
+    old.version = Bytes::from_static(b"HTTP/1.0");
+    for request in [
+        old,
+        get("/help.html").with_header("Connection", "keep-alive"),
+        get("/help.html").with_header("Expect", "100-continue"),
+        get("/help.html").with_header("Content-Length", "4"),
+        rsh_profile::HttpRequestView::new("GET", "/help.html"),
+    ] {
+        let o = h.send(&request).await;
+        let m = miss(&o);
+        assert_eq!(
+            m.reason,
+            MissReason::UncapturedForm {
+                route: "help-page".to_owned()
+            },
+            "{request:?}"
+        );
+        assert_eq!(m.near, vec!["help-page".to_owned()]);
+        // The persona's rule answers, not the route.
+        assert_ne!(
+            m.degraded.as_ref().map(|d| d.annotations.route_id.as_str()),
+            Some("help-page")
+        );
+    }
+}
+
+// --- Persona facts in conditions ---------------------------------------------------------------
+
+#[tokio::test]
+async fn a_field_condition_compares_with_persona_facts() {
+    // The answer of an account the decoy has: whatever the decoy's name for it.
+    let route = replace_in(
+        "routes/webserver.yaml",
+        "routes:\n",
+        "routes:\n  - id: known-account\n    layer: webserver\n    match: { exact: { method: POST, target: /who } }\n    priority: 5\n    when: { field: { from: form, name: user, fact: [product.ssh_version, host.name] } }\n    response:\n      status: HTTP/1.1 200 OK\n      headers:\n        - [Content-Length, \"0\"]\n",
+    );
+    let bundle = load_edited(&[("routes/webserver.yaml", Some(&route))]);
+    let h = Harness::build(bundle.clone(), &[], 1);
+    let asked = |body: &'static str| {
+        let mut r = get("/who").with_header("Content-Type", "application/x-www-form-urlencoded");
+        r.method = Bytes::from_static(b"POST");
+        r.body = Bytes::from_static(body.as_bytes());
+        r
+    };
+    for known in ["user=gw-edge-01", "user=4.2", "user=gw%2Dedge%2D01&pwd=x"] {
+        let o = h.answer(&asked(known)).await;
+        assert_eq!(o.annotations.route_id, "known-account", "{known}");
+    }
+    for unknown in ["user=GW-EDGE-01", "user=root", "user=", "pwd=gw-edge-01"] {
+        let o = h.send(&asked(unknown)).await;
+        miss(&o);
+    }
+    // A decoy without the fact is refused, like for a template that reads it.
+    let env: Arc<dyn Env> = Arc::new(TestEnv::new(T0, 1));
+    let deps = RuntimeDeps::new(env.clone(), Arc::new(MemoryStateStore::new(env, 100)));
+    let mut f = facts();
+    f["host"] = serde_json::json!({ "boot_time": "2026-02-27T08:00:00Z" });
+    let cfg = DecoyConfig {
+        decoy_id: "d".into(),
+        facts: f,
+        enabled_packs: vec![],
+        state_ttls: Default::default(),
+    };
+    match Runtime::new(bundle, cfg, deps) {
+        Err(InstantiateError::MissingFacts(list)) => {
+            assert!(list.iter().any(|(p, _)| p == "host.name"), "{list:?}");
+        }
+        other => panic!("expected missing facts, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn the_degraded_answer_to_a_head_has_no_body() {
+    let h = Harness::new(&[]);
+    let mut request = get("/no-such-thing");
+    let shown = h.send(&request).await;
+    let get_body = body(miss(&shown).degraded.as_ref().expect("degraded"));
+    assert!(!get_body.is_empty());
+    request.method = Bytes::from_static(b"HEAD");
+    let o = h.send(&request).await;
+    let d = miss(&o).degraded.as_ref().expect("degraded");
+    let wire = d.message.as_ref().expect("message").wire_bytes();
+    let head_end = wire
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("a head");
+    assert_eq!(wire.len(), head_end + 4, "{}", text(&wire));
+}

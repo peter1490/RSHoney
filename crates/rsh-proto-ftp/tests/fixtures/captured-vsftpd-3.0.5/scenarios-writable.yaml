@@ -1,0 +1,491 @@
+description: |
+  Write commands of the reference with write_enable=YES, for persona-writable.yaml. Every
+  scenario works on names of its own and removes what it made where it can name it. Dates of
+  files made during the capture are masked.
+scenarios:
+  - id: w-store
+    description: STOR a new file, SIZE, MDTM, RETR, DELE
+    normalise:
+      - ['213 \d{14}', '213 {now}']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-store.bin\r\n'
+      - reply
+      - data_send: 'hello\nworld\n'
+      - data_close
+      - reply
+      - cmd: SIZE w-store.bin
+      - cmd: MDTM w-store.bin
+      - xfer: RETR w-store.bin
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-store.bin\r\n'
+      - reply
+      - data_send: 'x\n'
+      - data_close
+      - reply
+      - cmd: SIZE w-store.bin
+      - cmd: DELE w-store.bin
+      - cmd: SIZE w-store.bin
+      - quit
+  - id: w-store-empty
+    description: STOR whose data connection is closed without a byte, and STOR into a sub-directory
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-empty\r\n'
+      - reply
+      - data_close
+      - reply
+      - cmd: SIZE w-empty
+      - cmd: EPSV
+      - data_connect
+      - send: 'STOR reports/w-sub\r\n'
+      - reply
+      - data_send: 'abc'
+      - data_close
+      - reply
+      - cmd: SIZE reports/w-sub
+      - cmd: DELE reports/w-sub
+      - cmd: DELE w-empty
+      - quit
+  - id: w-store-ascii
+    description: An upload in TYPE A (ascii_upload_enable is off)
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE A
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-ascii.txt\r\n'
+      - reply
+      - data_send: 'a\r\nb\r\nc\n'
+      - data_close
+      - reply
+      - cmd: TYPE I
+      - cmd: SIZE w-ascii.txt
+      - xfer: RETR w-ascii.txt
+      - cmd: DELE w-ascii.txt
+      - quit
+  - id: w-store-errors
+    description: STOR refused for what it names
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: STOR w-nodata
+      - cmd: STOR
+      - cmd: APPE w-nodata
+      - cmd: STOU
+      - cmd: PASV
+      - cmd: STOR
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR /etc/w-denied\r\n'
+      - reply
+      - data_close
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR /etc/passwd\r\n'
+      - reply
+      - data_close
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR reports\r\n'
+      - reply
+      - data_close
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR /nonexistent/x\r\n'
+      - reply
+      - data_close
+      - cmd: PASV
+      - data_connect
+      - send: 'APPE /etc/passwd\r\n'
+      - reply
+      - data_close
+      - quit
+  - id: w-appe
+    description: APPE to an existing and to a new file
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-appe\r\n'
+      - reply
+      - data_send: 'one\n'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'APPE w-appe\r\n'
+      - reply
+      - data_send: 'two\n'
+      - data_close
+      - reply
+      - cmd: SIZE w-appe
+      - xfer: RETR w-appe
+      - cmd: PASV
+      - data_connect
+      - send: 'APPE w-appe-new\r\n'
+      - reply
+      - data_send: 'x'
+      - data_close
+      - reply
+      - cmd: SIZE w-appe-new
+      - cmd: DELE w-appe
+      - cmd: DELE w-appe-new
+      - quit
+  - id: w-rest-stor
+    description: REST before STOR and APPE, and ALLO
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: ALLO 100
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-rest\r\n'
+      - reply
+      - data_send: '0123456789'
+      - data_close
+      - reply
+      - cmd: REST 4
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-rest\r\n'
+      - reply
+      - data_send: 'ab'
+      - data_close
+      - reply
+      - cmd: SIZE w-rest
+      - xfer: RETR w-rest
+      - cmd: REST 2
+      - cmd: PASV
+      - data_connect
+      - send: 'APPE w-rest\r\n'
+      - reply
+      - data_send: 'Z'
+      - data_close
+      - reply
+      - xfer: RETR w-rest
+      - cmd: DELE w-rest
+      - quit
+  - id: w-stou
+    description: STOU without and with a name, twice each
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: TYPE I
+      - cmd: MKD w-stou
+      - cmd: CWD w-stou
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU\r\n'
+      - reply
+      - data_send: 'first'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU\r\n'
+      - reply
+      - data_send: 'second'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU named.txt\r\n'
+      - reply
+      - data_send: 'third'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU named.txt\r\n'
+      - reply
+      - data_send: 'fourth'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU named.txt\r\n'
+      - reply
+      - data_send: 'fifth'
+      - data_close
+      - reply
+      - xfer: NLST
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU /etc/w-stou\r\n'
+      - reply
+      - data_close
+      - quit
+  - id: w-mkd
+    description: MKD and RMD
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: MKD w-dir
+      - cmd: MKD w-dir
+      - cmd: MKD /etc/w-dir
+      - cmd: MKD
+      - cmd: MKD w-dir/sub
+      - cmd: MKD /nonexistent/x
+      - cmd: MKD "quoted"
+      - cmd: RMD "quoted"
+      - cmd: RMD w-dir
+      - cmd: RMD w-dir/sub
+      - cmd: RMD w-dir
+      - cmd: RMD w-dir
+      - cmd: RMD
+      - cmd: RMD /etc
+      - cmd: RMD reports/stock-2026-02.csv
+      - cmd: XMKD w-x
+      - cmd: XRMD w-x
+      - quit
+  - id: w-dele
+    description: DELE refusals
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: DELE w-missing
+      - cmd: DELE
+      - cmd: DELE reports
+      - cmd: DELE /etc/passwd
+      - quit
+  - id: w-rename
+    description: RNFR and RNTO
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: RNTO w-nothing
+      - cmd: RNFR w-missing
+      - cmd: RNFR
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-r1\r\n'
+      - reply
+      - data_send: '12345'
+      - data_close
+      - reply
+      - cmd: RNFR w-r1
+      - cmd: RNTO w-r2
+      - cmd: SIZE w-r2
+      - cmd: RNFR w-r2
+      - cmd: NOOP
+      - cmd: RNTO w-r3
+      - cmd: RNFR w-r3
+      - cmd: RNTO /etc/w-r3
+      - cmd: RNTO w-r4
+      - cmd: RNFR w-r3
+      - cmd: RNTO
+      - cmd: RNTO w-r5
+      - cmd: DELE w-r3
+      - cmd: DELE w-r5
+      - cmd: MKD w-rd
+      - cmd: RNFR w-rd
+      - cmd: RNTO w-rd2
+      - cmd: RMD w-rd2
+      - quit
+  - id: w-chmod
+    description: SITE CHMOD and what a listing shows after it
+    normalise:
+      - ['(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d\d:\d\d', '{date}']
+      # The link count of `..` is that of the lab's overlay filesystem (1 once copied up).
+      - ['\d+( +1000 +1000 +4096 \{date\} \.\.)', '{links}$1']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-mode\r\n'
+      - reply
+      - data_send: 'm'
+      - data_close
+      - reply
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD 640 w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD 0755 w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD 4755 w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD 77777 w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD 0 w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD abc w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE CHMOD 8 w-mode
+      - cmd: SITE CHMOD 75x w-mode
+      - cmd: STAT w-mode
+      - cmd: SITE chmod 644 w-mode
+      - cmd: SITE CHMOD 644 w-mode extra
+      - cmd: SITE CHMOD 644 w-missing
+      - cmd: SITE CHMOD 644 /etc/passwd
+      - cmd: SITE CHMOD 644
+      - cmd: SITE CHMOD
+      - cmd: SITE HELP
+      - cmd: MKD w-mdir
+      - cmd: SITE CHMOD 700 w-mdir
+      - cmd: STAT w-mdir
+      - cmd: RMD w-mdir
+      - cmd: DELE w-mode
+      - quit
+  - id: w-anonymous-data
+    description: Uploads refused without a data connection after PASV was used once
+    steps:
+      - reply
+      - login: upload upload2024
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-u\r\n'
+      - reply
+      - data_send: 'u'
+      - data_close
+      - reply
+      - cmd: STOR w-u2
+      - cmd: DELE w-u
+      - quit
+  - id: w-umask
+    description: Modes of new files and directories under other umasks
+    normalise:
+      - ['(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) [ \d]\d \d\d:\d\d', '{date}']
+      # The link count of `..` is that of the lab's overlay filesystem (1 once copied up).
+      - ['\d+( +1000 +1000 +4096 \{date\} \.\.)', '{links}$1']
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: SITE UMASK 022
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-um\r\n'
+      - reply
+      - data_send: 'u'
+      - data_close
+      - reply
+      - cmd: STAT w-um
+      - cmd: MKD w-umd
+      - cmd: STAT w-umd
+      - cmd: SITE UMASK 0
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-um0\r\n'
+      - reply
+      - data_send: 'u'
+      - data_close
+      - reply
+      - cmd: STAT w-um0
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR w-um\r\n'
+      - reply
+      - data_send: 'again'
+      - data_close
+      - reply
+      - cmd: STAT w-um
+      - cmd: DELE w-um
+      - cmd: DELE w-um0
+      - cmd: RMD w-umd
+      - quit
+  - id: w-other-owner
+    description: A file of another owner in /tmp (made by root before the capture)
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: DELE /tmp/w-root
+      - cmd: RNFR /tmp/w-root
+      - cmd: RNTO /tmp/w-root2
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR /tmp/w-root\r\n'
+      - reply
+      - data_close
+      - cmd: PASV
+      - data_connect
+      - send: 'APPE /tmp/w-root\r\n'
+      - reply
+      - data_close
+      - cmd: SITE CHMOD 600 /tmp/w-root
+      - cmd: RNFR /etc/passwd
+      - cmd: RNTO w-pw
+      - cmd: RMD /tmp
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR /tmp/w-mine\r\n'
+      - reply
+      - data_send: 'mine'
+      - data_close
+      - reply
+      - cmd: DELE /tmp/w-mine
+      - quit
+  - id: w-stou-path
+    description: STOU with a path argument
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: MKD w-sp
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU w-sp/named\r\n'
+      - reply
+      - data_send: 'a'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU w-sp/named\r\n'
+      - reply
+      - data_send: 'b'
+      - data_close
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'STOU reports\r\n'
+      - reply
+      - data_send: 'c'
+      - data_close
+      - reply
+      - cmd: DELE w-sp/named
+      - cmd: DELE w-sp/named.1
+      - cmd: DELE reports.1
+      - cmd: RMD w-sp
+      - quit
+  - id: w-after-refusal
+    description: Whether the passive setup survives a refused command
+    steps:
+      - reply
+      - login: jsmith Northwind2026!
+      - cmd: TYPE I
+      - cmd: PASV
+      - data_connect
+      - send: 'STOR /etc/w-x\r\n'
+      - reply
+      - data_close
+      - cmd: STOR w-again
+      - reply
+      - cmd: PASV
+      - data_connect
+      - send: 'RETR w-missing\r\n'
+      - reply
+      - data_close
+      - cmd: STOR w-again2
+      - reply
+      - cmd: DELE w-again
+      - cmd: DELE w-again2
+      - quit

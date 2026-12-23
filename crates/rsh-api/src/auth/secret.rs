@@ -1,4 +1,5 @@
-//! Bearer secrets issued by the API: API keys (`rshk_…`) and node credentials (`rshn_…`).
+//! Bearer secrets issued by the API: API keys (`rshk_…`), node credentials (`rshn_…`) and feed
+//! keys (`rshf_…`).
 //!
 //! A token is `<prefix>_<26-character identifier suffix>_<43-character secret>`: the identifier
 //! locates the stored record, the secret (256 random bits, base64url) is checked against its
@@ -13,6 +14,10 @@ use rsh_core::Sha256Digest;
 pub const API_KEY_PREFIX: &str = "rshk";
 /// Prefix of node-credential tokens.
 pub const NODE_TOKEN_PREFIX: &str = "rshn";
+/// Prefix of the keys that read the list of one feed.
+pub const FEED_KEY_PREFIX: &str = "rshf";
+/// Prefix of the keys of lab workers.
+pub const LAB_TOKEN_PREFIX: &str = "rshl";
 const SUFFIX_LEN: usize = 26;
 const SECRET_LEN: usize = 43;
 

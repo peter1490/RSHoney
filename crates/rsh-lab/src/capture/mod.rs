@@ -16,7 +16,7 @@ use rsh_base::Env;
 use crate::capture::model::{
     BlobRef, CAPTURE_SCHEMA, ClientSetup, Condition, CorpusRef, Manifest, ProbeInfo, WireRecord,
 };
-use crate::capture::rig::{RawRun, RigConfig, RunIds, run_probe};
+use crate::capture::rig::{RawRun, RigConfig, RunIds, run_isolated, run_probe};
 use crate::capture::store::CaptureWriter;
 use crate::corpus::ProbeSet;
 use crate::error::LabError;
@@ -37,6 +37,21 @@ pub struct CaptureOptions {
     pub rig: RigConfig,
     /// Capture id; generated when `None`.
     pub capture_id: Option<String>,
+    /// Gives a probe with `fresh_server` its fresh server in place of the target's restart
+    /// command (which is then never run): for a server that runs in this process.
+    pub fresh: Option<Arc<dyn FreshServer>>,
+    /// A reference without network, started for this run. Probes tagged `untrusted`
+    /// (attacker requests) are sent through it and in no other way.
+    pub isolated: Option<crate::isolation::Route>,
+    /// After the probes, scan each service that a probe reached over TLS from the first byte
+    /// with JARM (ten handshakes each) and keep the result in [`JARM_FILE`].
+    pub jarm: bool,
+}
+
+/// A server in this process that can start again from nothing.
+pub trait FreshServer: std::fmt::Debug + Send + Sync {
+    /// Drops all state the server built up since it started.
+    fn reset(&self) -> Result<(), LabError>;
 }
 
 impl CaptureOptions {
@@ -50,7 +65,69 @@ impl CaptureOptions {
             tags: Vec::new(),
             rig: RigConfig::default(),
             capture_id: None,
+            fresh: None,
+            isolated: None,
+            jarm: true,
         }
+    }
+}
+
+/// The JARM results of a capture directory.
+pub const JARM_FILE: &str = "jarm.json";
+/// Schema of [`JarmFile`].
+pub const JARM_SCHEMA: &str = "rsh-lab/jarm@1";
+
+/// [`JARM_FILE`]: one JARM hash per service.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JarmFile {
+    pub schema: String,
+    pub services: std::collections::BTreeMap<String, String>,
+}
+
+/// Longest [`scan_jarm`] waits for a name to resolve.
+const JARM_RESOLVE: Duration = Duration::from_secs(5);
+
+/// JARM of every service of `probes` that is TLS from the first byte. A service that cannot be
+/// reached is left out.
+async fn scan_jarm(
+    probes: &[&crate::corpus::Probe],
+    target: &TargetDef,
+    env: &dyn Env,
+) -> JarmFile {
+    let names: std::collections::BTreeSet<&str> = probes
+        .iter()
+        .filter(|p| !untrusted(p) && p.transport == crate::corpus::TransportKind::Tls)
+        .map(|p| p.service.as_str())
+        .collect();
+    let mut services = std::collections::BTreeMap::new();
+    for name in names {
+        let Some(svc) = target.service(name) else {
+            continue;
+        };
+        let lookup = tokio::net::lookup_host((svc.host.as_str(), svc.port));
+        let addr = tokio::time::timeout(JARM_RESOLVE, lookup)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|mut a| a.next());
+        let Some(addr) = addr else {
+            tracing::warn!(service = name, "JARM: the service address does not resolve");
+            continue;
+        };
+        let scan = rsh_fingerprint::jarm::scan(
+            &rsh_fingerprint::jarm::JarmTarget {
+                addr,
+                sni: target.sni_for(svc),
+            },
+            &rsh_fingerprint::jarm::JarmScanOptions::default(),
+            env,
+        )
+        .await;
+        services.insert(name.to_owned(), scan.fingerprint().value);
+    }
+    JarmFile {
+        schema: JARM_SCHEMA.to_owned(),
+        services,
     }
 }
 
@@ -94,7 +171,7 @@ pub fn new_capture_id(target: &TargetDef, cond: &Condition, env: &dyn Env) -> St
     ))
 }
 
-fn rfc3339(env: &dyn Env) -> String {
+pub(crate) fn rfc3339(env: &dyn Env) -> String {
     let secs = rsh_base::unix_seconds(env);
     time::OffsetDateTime::from_unix_timestamp(i64::try_from(secs).unwrap_or(0))
         .ok()
@@ -138,7 +215,6 @@ pub fn store_run(w: &mut CaptureWriter, mut raw: RawRun) -> Result<(), LabError>
     w.write_run(&raw.run)
 }
 
-/// Runs `set` against `target` and writes `<out_root>/<capture_id>/`. Returns that directory.
 /// Restarts the reference with the target's restart command (argv, no shell; lab
 /// configuration, never network input), then waits until `service` accepts a TCP connection.
 pub async fn restart_reference(
@@ -198,6 +274,53 @@ pub async fn restart_reference(
     }
 }
 
+/// What the reference of this capture runs, refused when it is not what the target declares.
+/// `None` when it is not a lab stack, or Docker cannot be asked.
+fn running_reference(
+    target: &TargetDef,
+    probes: &[&crate::corpus::Probe],
+    opts: &CaptureOptions,
+) -> Result<Option<crate::reference::RunningImage>, LabError> {
+    use crate::reference::RunningImage;
+    // Attacker requests go to a reference of their own, verified when it was started.
+    if probes.iter().any(|p| untrusted(p)) {
+        return Ok(opts.isolated.as_ref().map(|route| {
+            let v = route.verified();
+            RunningImage {
+                name: v.image,
+                id: v.image_id,
+                repo_digests: Vec::new(),
+                version: None,
+            }
+        }));
+    }
+    let lab_stack = target
+        .product
+        .as_ref()
+        .is_some_and(|p| p.pointer("/deployment/compose").is_some());
+    if !lab_stack || opts.fresh.is_some() {
+        return Ok(None);
+    }
+    let docker = match crate::isolation::DockerCli::local() {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!("what the reference runs is not confirmed: {e}");
+            return Ok(None);
+        }
+    };
+    let running = crate::reference::look_up(&docker, target)?;
+    if let Some(running) = &running {
+        crate::reference::confirm(target, running)?;
+    }
+    Ok(running)
+}
+
+/// Whether an attacker wrote what the probe sends.
+pub(crate) fn untrusted(p: &crate::corpus::Probe) -> bool {
+    p.tags.iter().any(|t| t == crate::misses::UNTRUSTED_TAG)
+}
+
+/// Runs `set` against `target` and writes `<out_root>/<capture_id>/`. Returns that directory.
 pub async fn capture(
     set: &ProbeSet,
     target: &TargetDef,
@@ -228,10 +351,12 @@ pub async fn capture(
         tool: format!("rsh-lab {}", env!("CARGO_PKG_VERSION")),
         condition: opts.condition.clone(),
         target: target.clone(),
+        running: running_reference(target, &selected, opts)?,
         corpus: CorpusRef {
             set: set.set.clone(),
             version: set.version,
             sha256: set.sha256.clone(),
+            held_out: set.held_out,
         },
         reps: opts.reps,
         interval_ms: opts.interval_ms,
@@ -244,15 +369,34 @@ pub async fn capture(
         runs: 0,
     };
     let mut runnable = Vec::new();
-    let restart = target.restart();
+    // A server reset from this process is never also restarted by command.
+    let restart = match opts.fresh {
+        Some(_) => None,
+        None => target.restart(),
+    };
     let mut w = CaptureWriter::create(out_root, manifest)?;
     for p in selected {
-        if target.service(&p.service).is_none() {
+        if untrusted(p) {
+            // Attacker requests go to the reference started for them, never to the address
+            // the target definition gives.
+            match &opts.isolated {
+                Some(route) if p.fresh_server => w.skip(
+                    &p.id,
+                    &format!("untrusted and needs a fresh server, which {route:?} cannot give"),
+                ),
+                Some(route) if route.covers(&p.service) => runnable.push(p),
+                _ => w.skip(
+                    &p.id,
+                    "untrusted request: sent only by import-misses, to a reference without \
+                     network",
+                ),
+            }
+        } else if target.service(&p.service).is_none() {
             w.skip(
                 &p.id,
                 &format!("service {:?} not in target definition", p.service),
             );
-        } else if p.fresh_server && restart.is_none() {
+        } else if p.fresh_server && restart.is_none() && opts.fresh.is_none() {
             w.skip(
                 &p.id,
                 "needs a fresh server (fresh_server: true) and the target defines no product.deployment.restart",
@@ -269,12 +413,24 @@ pub async fn capture(
                 seq,
                 rep,
             };
-            if p.fresh_server
-                && let Some(r) = &restart
-            {
-                restart_reference(r, target, &p.service).await?;
+            if p.fresh_server {
+                if let Some(server) = &opts.fresh {
+                    server.reset()?;
+                } else if let Some(r) = &restart {
+                    restart_reference(r, target, &p.service).await?;
+                }
             }
-            let raw = run_probe(p, &set.set, target, &opts.rig, env.clone(), &ids).await;
+            let raw = match opts.isolated.clone().filter(|_| untrusted(p)) {
+                Some(route) => {
+                    // A second line behind the structure: look again before every request.
+                    let again = route.clone();
+                    tokio::task::spawn_blocking(move || again.check())
+                        .await
+                        .map_err(|e| LabError::Invalid(format!("isolation check: {e}")))??;
+                    run_isolated(&route, p, &set.set, target, &opts.rig, env.clone(), &ids).await
+                }
+                None => run_probe(p, &set.set, target, &opts.rig, env.clone(), &ids).await,
+            };
             tracing::debug!(probe = %p.id, rep, outcome = ?raw.run.outcome.kind, "probe run");
             store_run(&mut w, raw)?;
             seq += 1;
@@ -284,5 +440,13 @@ pub async fn capture(
         }
     }
     w.set_probes(runnable.iter().map(|p| probe_info(p)).collect());
+    if opts.jarm {
+        let jarm = scan_jarm(&runnable, target, env.as_ref()).await;
+        if !jarm.services.is_empty() {
+            let path = w.dir().join(JARM_FILE);
+            let text = serde_json::to_string_pretty(&jarm)?;
+            std::fs::write(&path, text).map_err(|e| LabError::io(&path, e))?;
+        }
+    }
     w.finish()
 }

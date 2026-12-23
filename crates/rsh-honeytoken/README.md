@@ -2,8 +2,9 @@
 
 Mints honeytokens that look like real secrets, keeps no state it doesn't need, and finds
 them wherever they turn up later: in a captured session, a log line, a credential attempt,
-or a hit on a canary URL or DNS name. The crate is synchronous and standalone; it depends
-only on `rsh-base` and external crates.
+or a hit on a canary URL or DNS name. The crate is standalone (it depends only on `rsh-base`
+and external crates) and synchronous, but for one asynchronous entry point that runs a
+credential check on Tokio's blocking pool.
 
 ## How it works
 
@@ -80,6 +81,8 @@ let scanner = minter.scanner(env.clone())                                  // Ar
 let report: ScanReport = scanner.scan(bytes);                              // trips + ScanStats
 let mut s: ScanStream = scanner.stream(); s.feed(chunk); s.finish();       // bounded streaming
 scanner.check_credential(&captured_credential) -> Vec<TokenTrip>;          // rsh_base::CapturedCredential
+scanner.check_credential_report(&captured_credential) -> CredentialReport;  // { trips, not_all_tried }
+scanner.check_credential_async(captured_credential).await -> CredentialReport; // spawn_blocking
 scanner.decode_canary_hit("x4f…q.cdn-telemetry.example") -> Vec<TokenTrip>;
 scanner.verify_candidate(kind, role, bytes) -> Option<TokenTrip>;
 
@@ -89,20 +92,40 @@ bundle.matches(observed, now); bundle.prune_expired(now); bundle.withdrawn_since
 
 // Helpers for the decoy application
 minter.kind_secret(kind, key_id, "jwt-signing", 32)?;   // HS* key the decoy app needs to accept its JWTs
-minter.decoy_key_pair(kind, key_id)?;                   // RS*/ES* JWT kinds: DecoyKeyPair { algorithm, private_pem, public_pem, jwk }
+minter.decoy_key_pair(kind, key_id)?;                   // RS*/ES*/EdDSA JWT kinds: DecoyKeyPair { algorithm, private_pem, public_pem, jwk }
 minter.layout(kind, role) / minter.max_placement(kind) / minter.discriminator_code(key, label, bits)
 
 // Registry storage (RegistryRecord persistence)
 let reg = FileRegistry::open(path)?;                    // or open_with(path, FileRegistryLimits), MemoryRegistry::new()
 reg.put(rec)?; reg.get(&token_id)?; reg.remove(&token_id)?; reg.records()?; reg.active_set(now)?;
 reg.prune_expired(now)?; reg.by_placement(kind, placement)?; reg.compact()?;  // trait RegistryStore (compact: FileRegistry)
-scanner.with_challenge_budget(4096);                    // candidates tried per challenge-response credential
+scanner.with_challenge_budget(4096)                     // candidates tried per challenge-response credential
+    .with_derivation_budget(2_000_000)                  // key-derivation rounds one exchange may cost
+    .with_shared_derivation_budget(20_000_000, 2_000_000); // rounds of all exchanges: burst, per second
 ```
 
 `FileRegistry` is a JSON-lines journal (`{"op":"put","record":…}` / `{"op":"remove",…}`),
-mode 0600, fsync per append, a torn last line ignored on open, compacted (temporary file then
-rename) when the journal exceeds `compact_ratio` times the live records; bounded by
-`max_file_bytes` (1 GiB), `max_line_bytes` (1 MiB) and `max_records` (1 000 000).
+mode 0600, fsync per append. A torn last line (a crash mid-append) is cut off at open; any
+other malformed line is an error and the file is left alone. It is compacted (temporary file
+then rename) when it exceeds `compact_ratio` times the live records, or would pass the size
+limit; bounded by `max_file_bytes` (1 GiB, read and written), `max_line_bytes` (1 MiB, without
+the newline) and `max_records` (1 000 000).
+
+**One owner per journal.** `open` takes an exclusive advisory lock on `<journal>.lock` and,
+on Unix, on the journal itself, and holds both until the registry is dropped (which unlocks
+them explicitly: a child process being started holds duplicates of the descriptors). A second
+`open`, in the same process or another, fails with "… is in use", also when the lock file has
+been removed. `put`, `remove` and `compact` are refused once the journal or the lock file is
+no longer the file that was locked; open the registry again. The empty lock file stays.
+
+**What `open` accepts (Unix).** Journal and lock file must be regular files of the process's
+effective user, and the lock file must not be a symbolic link (the journal may be: it is
+resolved first). Access that group or others have is removed at once, and a leftover
+`<journal>.compact.tmp` is deleted. Files are opened without blocking, so a FIFO or a device
+planted there fails the open instead of hanging it. If an append fails and removing the
+partial line fails too, the next change rewrites the journal instead of appending to it.
+After a cut, the descriptor is moved to the new end: macOS holds a write against the file
+size limit from the descriptor's position, and would refuse later lines that fit.
 
 `TokenTrip { kind, class, role, placement, discriminator, key_id, key_standing, tier,
 issued_week, location { offset, length, exact }, transformations, context, method (mac |
@@ -113,11 +136,32 @@ first: `base64`, `base64_url`, `basic_auth`, `hex`, `url_encoded`, `json_escaped
 
 `check_credential` covers plaintext passwords, user names and hashes, public keys (the SSH
 blob, its base64 and its fingerprint are scanned for key carriers) and challenge–response
-captures: `cram-md5`, `apop`, `ntlmv2`/`netntlmv2`, `mysql_native_password`,
-`caching_sha2_password` and `postgres-md5`. A response is verified against candidate honey
-passwords: those re-sealed from the sibling carriers of a user name that verified by MAC, then
-the active set's passwords (unexpired), within `challenge_budget` candidates, in constant
-time.
+captures: `cram-md5`, `apop`, `ntlmv2`/`netntlmv2`, `ntlmv1`, `ntlmv1-ess`, `lm`,
+`mysql_native_password`, `caching_sha2_password`, `postgres-md5`, `scram-sha-1|256|512[-plus]`,
+`http-digest-<algorithm>` and `kerberos-pa-enc-timestamp-<etype>` (rc4-hmac, aes128/256 with
+SHA-1); the module documentation of `challenge` gives the shape of each. A response is
+verified against candidate honey passwords: those re-sealed from the sibling carriers of a
+user name that verified by MAC, then the active set's passwords (unexpired, those of records
+naming the offered user first), within `challenge_budget` candidates and `derivation_budget`
+key-derivation rounds, compared in constant time.
+
+**"No match" or "not tried".** `CredentialReport::not_all_tried` is set when a budget ran out,
+when a field scan was truncated, and when the exchange cannot be computed: an unknown scheme,
+a challenge or response over 64 KiB, SCRAM without a server-first message, with what reads as
+two (a client naming its extensions `r`, `s`, `i`) or with more than 1,000,000 iterations, HTTP Digest `qop=auth-int` or a capture that does not split into its
+fields, or one that splits in more than 64 ways (the first 64 are tried). Without the flag, an
+empty result means that no candidate the scanner knows made the response; with it, it means
+only that none of those tried did. `check_credential` returns the trips without the flag.
+
+**Cost.** A candidate costs the SCRAM iteration count, 4096 for Kerberos AES, one round per
+way of splitting a Digest capture, and one otherwise. Candidates that cost more than one round
+also draw on a token bucket that the scanner and its clones share (20,000,000 rounds at once,
+refilled at 2,000,000 per second of `Env::monotonic`), so that many requests together cannot
+take more than that; single-round schemes are not affected by it.
+
+NTLMv2 upper-cases the user name one character for one (`ß` stays), and also tries the full
+case mapping (`SS`), which impacket uses (`user.upper()` in its `NTOWFv2`). MS-NLMP 3.3.2
+writes `Uppercase(User)` there.
 
 Custom kinds implement `TokenKind` (`id`, `class`, `carriers`, `assemble`, and optionally
 `value_case_insensitive` and `extract` for kinds whose carriers aren't free text).
@@ -148,10 +192,10 @@ Kinds (`type` tag):
   `"{label}.cdn.example"`). `rules` is a `PolicyRules` (`min_length`, `max_length`,
   `require_lower/upper/digit/symbol`) checked against the format at build time.
 * `jwt`: `jti` (format), `jti_tier?`, `algorithm: HS256|HS384|HS512|RS256|RS384|RS512|
-  ES256|ES384`, `header`, `claims` (`{ name, value }` or `{ name, from: jti|issued_at|
+  ES256|ES384|EdDSA`, `header`, `claims` (`{ name, value }` or `{ name, from: jti|issued_at|
   not_before|expiry }`, in that order), `lifetime_secs`, `signing_secret?` (HS* only: its
   UTF-8 bytes are the HMAC key; otherwise derived from the platform key, see
-  `Minter::kind_secret`), `rsa_bits?` (RS* only: 2048, 3072, 4096). RS*/ES* keys are derived
+  `Minter::kind_secret`), `rsa_bits?` (RS* only: 2048, 3072, 4096). RS*/ES*/EdDSA keys are derived
   per platform key; `Minter::decoy_key_pair` hands the decoy application its key pair.
 * `private_key`: `algorithm: ed25519_pkcs8 | ed25519_openssh | rsa_pkcs1 | rsa_pkcs8 |
   rsa_openssh | ecdsa_p256_sec1 | ecdsa_p256_pkcs8 | ecdsa_p256_openssh`, `bits?` (RSA: 2048,
@@ -216,25 +260,49 @@ only to a SIEM you trust, or don't export them at all.
 
 ## Verified against a real system, and what isn't
 
-Verified:
-* `sha512_crypt` and `md5_crypt` output equals OpenSSL 3.6.3 `openssl passwd -6/-1` for the
-  same salt and password (`tests/hashes.rs`; skipped when `openssl` is missing).
-* Minted Ed25519 PEM keys parse with `openssl pkey` ("ED25519 Private-Key").
-* Minted bcrypt hashes verify with the `bcrypt` crate.
-* NTLM, MySQL 4.1 and PBKDF2-HMAC-SHA256 (RFC 7914) match their published vectors.
-* CRC-32 matches its check value, and Luhn its textbook example.
+Checked against independent implementations:
 
-**Not verified this round** (implemented, compiled, not yet run against a reference tool):
-RSA, P-256 and OpenSSH keys (`openssl pkey`, `ssh-keygen -y`), `sha256_crypt` (`openssl
-passwd -5`), yescrypt and argon2 strings (libxcrypt, `argon2` CLI), RS*/ES* JWT signatures,
-and the challenge–response verifiers against captured exchanges.
+* **Challenge–response** (`tests/credentials.rs`, `tests/fixtures/vectors.json`, 108
+  exchanges): smtplib (CRAM-MD5), poplib (APOP), impacket (NTLMv1, NTLMv1-ESS, LM, NTLMv2,
+  Kerberos RC4 and AES), PyMySQL (both MySQL plugins), passlib (PostgreSQL md5), scramp
+  (SCRAM, both capture shapes), requests (HTTP Digest).
+* **The registry's lock and file checks** (`tests/store.rs`, Linux and macOS): reopening
+  while other processes are started, a removed lock file, planted FIFOs, links and a device,
+  an append cut short by a file size limit, and a torn line that reaches past the limit.
+  The FIFOs are made with the POSIX `mkfifo` utility. The whole crate was run on macOS
+  (arm64); only this test file was also run on Linux, as a static build in a Debian 13
+  container with dash and an unprivileged user. The SHA-512-256 Digest exchanges have
+  no library: they are the RFC 7616 formula computed with Python's hashlib.
+* **Password hashes** (a unit test in `kinds/hash.rs`, 123 values): libxcrypt
+  (sha512/sha256/md5 crypt, yescrypt), argon2-cffi (all three variants), python-bcrypt,
+  passlib (PBKDF2-SHA256 Django format, MySQL 4.1), impacket (NTLM). `tests/hashes.rs` also
+  compares with `openssl passwd`.
+* **Private keys** (`tests/keys.rs`, OpenSSL 3.0.13 and `ssh-keygen`): all eight algorithms
+  parse, and the public key derived by the tool is the one the token is recognised by; RSA
+  2048 and 3072.
+* **JWT signatures** (`tests/keys.rs`): HS256/384/512, RS256/384/512, ES256/384 and EdDSA
+  verify with `openssl`, and the decoy's key pair and JWK match each other.
+* CRC-32, Luhn and PBKDF2-HMAC-SHA256 (RFC 7914) match published values.
 
-**Not verified:** every product token shape. The test kinds (`rshk_` API keys, `XKID` access
-keys, session-id lengths, connection strings, canary domains) are synthetic, and
-`tests/fixtures/illustrative-kinds.yaml` is written from memory and marked UNVERIFIED. Before
-planting a token that imitates a real product, capture that product's format from a
-reference system. The JWT claim set, `iat` placement inside the issue week, PEM line width
-and bcrypt salt-tail convention are reasonable defaults, not observed ones.
+`tests/keys.rs` and `tests/hashes.rs` skip what needs a tool that isn't installed. The
+vectors are regenerated in a container, with the command at the top of
+`tests/fixtures/make_vectors.py`.
+
+**Not verified:**
+
+* Every exchange above comes from a client library, not from a capture of a real client
+  against a real server, and the capture shapes are those of this workspace's engines.
+* Every product token shape. The test kinds (`rshk_` API keys, `XKID` access keys,
+  session-id lengths, connection strings, canary domains) are synthetic, and
+  `tests/fixtures/illustrative-kinds.yaml` is written from memory and marked UNVERIFIED.
+  Before planting a token that imitates a real product, capture that product's format from a
+  reference system. The JWT claim set, `iat` placement inside the issue week, PEM line width
+  and bcrypt salt-tail convention are reasonable defaults, not observed ones.
+* No server has been configured with a minted key or hash and logged into (sshd, a shadow
+  file).
+* The `ß` case against a Windows client; the two forms are computed by the test itself.
+* Refusing a registry file of another user is tested on the comparison only (creating such a
+  file needs root).
 
 ## Measured false-positive rate
 
@@ -247,18 +315,24 @@ From `tests/false_positive.rs`, measured on one run:
 
 ## Known gaps
 
-* The additions of this round (RSA/P-256/OpenSSH keys, `sha256_crypt`, yescrypt, argon2,
-  RS*/ES* JWTs, challenge–response and public-key checks, `FileRegistry`) compile but have no
-  tests yet and have not been run.
 * RSA key components are `num-bigint` values, which have no zeroize support: the private
   exponent and primes of decoy RSA keys stay in memory until freed (they protect nothing
   real, but the derivation secret is the platform key's). HMAC states, derived keys and
   HS* signing keys are zeroised.
-* No ES512, EdDSA JWTs, encrypted OpenSSH keys, or P-384/P-521 private keys.
-* Challenge–response: no SCRAM, NTLMv1/LM, Kerberos pre-auth or HTTP Digest. A response is
-  only matched against known candidate passwords, so a honey password of a placement whose
-  user name was not seen and that is absent from the active set is not found.
-* `FileRegistry` takes no lock: one process per file.
+* No ES512, encrypted OpenSSH keys, or P-384/P-521 private keys.
+* Challenge–response: a response is only matched against known candidate passwords, so a
+  honey password of a placement whose user name was not seen and that is absent from the
+  active set is not found. Kerberos AES assumes the default 4096 PBKDF2 iterations; the
+  SHA-2 encryption types and the FAST encrypted challenge are not supported; HTTP Digest
+  `qop=auth-int` cannot be checked (the body is not captured); SCRAM passwords are not
+  SASLprep-normalised; LM covers ASCII passwords of at most 14 characters.
+* The registry lock is advisory: it stops another `FileRegistry`, not other programs, and
+  is only as good as the file system's locking. Outside Unix there are no owner, mode or
+  file-type checks and the journal itself is not locked. The check that a file was not
+  replaced is made before each change, not atomically with it. The directory's permissions
+  are not checked.
+* Records stored `without_values` cannot be candidates for a challenge–response, and do not
+  set `not_all_tried`.
 * `max_slide` defaults to 0, so a token glued to more characters of its own alphabet
   (`abc<token>`) isn't found by MAC unless it is in the active set. Raising `max_slide` costs
   one verification per offset.

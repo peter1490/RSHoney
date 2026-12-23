@@ -7,13 +7,7 @@
   ansible.builtin.systemd_service:
     name: rsh-farm.service
     state: restarted
-  when: farm_install_binary
-
-- name: Restart networkd
-  ansible.builtin.systemd_service:
-    name: systemd-networkd
-    state: restarted
-  when: not farm_container_test
+  when: farm_install_binary and farm_restart_on_change
 
 - name: Restart rsyslog
   ansible.builtin.systemd_service:

@@ -36,6 +36,8 @@ mod compile;
 mod cond;
 mod error;
 mod extras;
+mod form;
+mod gate;
 mod generators;
 mod hooks;
 mod lit;
@@ -57,6 +59,8 @@ pub use error::{
     BundleError, Diagnostic, InstantiateError, Location, RenderError, Severity, StateError,
 };
 pub use extras::{AuthVerdict, ExternalVerdict, MAX_EXTERNAL_VERDICTS, RequestExtras};
+pub use form::{BodyForm, FormSpec, HostForm, RequestShape};
+pub use gate::{CheckVerdict, GatePolicy, GateRecorded, GateReport, content_digest, record_gate};
 pub use generators::{GenContext, Generator, GeneratorFactory, GeneratorRegistry};
 pub use hooks::{
     HandlerAnswer, HandlerCall, HandlerEffects, HandlerError, HandlerEvent, HandlerHost,
@@ -76,6 +80,10 @@ pub use request::HttpRequestView;
 pub use runtime::{
     DecoyConfig, HeadCheck, HeadOutcome, RequestContext, Runtime, RuntimeDeps, SeededFile,
     TextRequest,
+};
+pub use spec::{
+    CheckRecord, CheckState, GateCheck, GateMeasurement, MeasuredCorpus, MeasuredReference,
+    MeasuredTlsPersona,
 };
 pub use state::{FlowInstance, FlowValue, MemoryStateStore, ScopeKey, StateKey, StateStore};
 pub use template::escape_template;

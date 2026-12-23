@@ -84,6 +84,12 @@ pub enum Material {
         /// The bytes.
         bytes: Vec<u8>,
     },
+    /// The raw bytes of the server's side of an HTTP/2 connection (after TLS), from its
+    /// first frame to at least the end of its first response.
+    Http2ServerBytes {
+        /// The bytes.
+        bytes: Vec<u8>,
+    },
     /// A raw IPv4/IPv6 packet carrying a TCP SYN or SYN-ACK.
     TcpPacket {
         /// The packet, starting at the IP header.
@@ -269,6 +275,16 @@ fn builtin() -> Vec<FnComputer> {
             f: |m| match m {
                 Material::Http2Client { preface } => Some(Ok(http2::http2_fingerprint(preface))),
                 Material::Http2ClientBytes { bytes } => Some(http2::http2_fingerprint_from_bytes(
+                    bytes,
+                    &http2::Http2Limits::default(),
+                )),
+                _ => None,
+            },
+        },
+        FnComputer {
+            kind: FingerprintKind::Http2Server,
+            f: |m| match m {
+                Material::Http2ServerBytes { bytes } => Some(http2::http2_server_fingerprint(
                     bytes,
                     &http2::Http2Limits::default(),
                 )),

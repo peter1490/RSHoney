@@ -7,6 +7,7 @@ use std::time::Duration;
 use bytes::{BufMut, BytesMut};
 use rsh_base::BoxedIo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::time::Instant;
 
 use crate::events::LineEndingSeen;
 use crate::handler::SmtpHandler;
@@ -18,7 +19,7 @@ pub(crate) const READ_CHUNK: usize = 8192;
 pub(crate) const EXCERPT: usize = 512;
 
 /// Why a read or write did not produce data.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum StreamError {
     /// Nothing arrived within the timeout.
     Timeout,
@@ -45,6 +46,20 @@ pub(crate) struct Line {
     pub too_long: bool,
     /// Full content length, including discarded bytes.
     pub length: usize,
+    /// This is a piece of a split line: the rest follows.
+    pub more: bool,
+    /// The bytes past the limit that are still at hand: those of a piece of a split line.
+    pub rest: Vec<u8>,
+}
+
+/// A client that no longer takes replies. What it had already sent is still read, so that it
+/// is recorded, within these bounds.
+struct Gone {
+    /// The write that failed.
+    error: StreamError,
+    until: Instant,
+    /// Bytes that may still be read.
+    left: u64,
 }
 
 pub(crate) struct Stream {
@@ -54,7 +69,12 @@ pub(crate) struct Stream {
     handler: Arc<dyn SmtpHandler>,
     max_input: u64,
     write_timeout: Duration,
+    /// When the session ends, whatever the client does.
+    deadline: Instant,
     eof: bool,
+    grace: Duration,
+    grace_bytes: u64,
+    gone: Option<Gone>,
     pub bytes_in: u64,
     pub bytes_out: u64,
     pub peak: usize,
@@ -66,6 +86,8 @@ impl Stream {
         handler: Arc<dyn SmtpHandler>,
         max_input: u64,
         write_timeout: Duration,
+        deadline: Instant,
+        (grace, grace_bytes): (Duration, u64),
     ) -> Self {
         Self {
             io: Some(io),
@@ -74,7 +96,11 @@ impl Stream {
             handler,
             max_input,
             write_timeout,
+            deadline,
             eof: false,
+            grace,
+            grace_bytes,
+            gone: None,
             bytes_in: 0,
             bytes_out: 0,
             peak: 0,
@@ -118,13 +144,42 @@ impl Stream {
         n
     }
 
-    /// Queues reply bytes.
-    pub fn queue(&mut self, bytes: &[u8]) {
-        self.out.extend_from_slice(bytes);
+    /// The client no longer takes replies: nothing more is written to it.
+    pub fn gone(&self) -> bool {
+        self.gone.is_some()
     }
 
-    /// Writes queued bytes.
+    /// The time a gone client's input is still processed is over.
+    pub fn grace_over(&self) -> bool {
+        self.grace_left().is_some_and(|d| d.is_zero())
+    }
+
+    /// What is left of that time, once the client is gone.
+    pub fn grace_left(&self) -> Option<Duration> {
+        self.gone
+            .as_ref()
+            .map(|g| g.until.saturating_duration_since(Instant::now()))
+    }
+
+    /// The write failure that made the client [`gone`](Self::gone).
+    pub fn gone_error(&self) -> Option<StreamError> {
+        self.gone.as_ref().map(|g| g.error.clone())
+    }
+
+    /// Queues reply bytes.
+    pub fn queue(&mut self, bytes: &[u8]) {
+        if self.gone.is_none() {
+            self.out.extend_from_slice(bytes);
+        }
+    }
+
+    /// Writes queued bytes. A write that fails is not an error here: the client is then
+    /// [`gone`](Self::gone), and what it had sent is still read.
     pub async fn flush(&mut self) -> Result<(), StreamError> {
+        if self.gone.is_some() {
+            self.out.clear();
+            return Ok(());
+        }
         if self.out.is_empty() {
             return Ok(());
         }
@@ -136,25 +191,62 @@ impl Stream {
             io.write_all(&data).await?;
             io.flush().await
         };
-        match tokio::time::timeout(self.write_timeout, write).await {
-            Err(_) => Err(StreamError::WriteTimeout),
-            Ok(Err(e)) => Err(StreamError::Io(e.to_string())),
+        let error = match tokio::time::timeout(self.write_timeout, write).await {
+            Err(_) => StreamError::WriteTimeout,
+            Ok(Err(e)) => StreamError::Io(e.to_string()),
             Ok(Ok(())) => {
                 self.bytes_out = self.bytes_out.saturating_add(data.len() as u64);
-                Ok(())
+                return Ok(());
             }
-        }
+        };
+        let now = Instant::now();
+        self.gone = Some(Gone {
+            error,
+            until: now.checked_add(self.grace).unwrap_or(now),
+            left: self.grace_bytes,
+        });
+        Ok(())
     }
 
     /// Flushes, then reads once (at most [`READ_CHUNK`] bytes) into the buffer.
     pub async fn fill(&mut self, timeout: Duration) -> Result<(), StreamError> {
+        self.fill_within(Some(timeout)).await
+    }
+
+    /// Takes input that has already arrived, without waiting for any: a timeout error means
+    /// there is none.
+    pub async fn fill_arrived(&mut self) -> Result<(), StreamError> {
+        // One turn of the runtime, so that a socket's readiness has been picked up.
+        tokio::task::yield_now().await;
+        self.fill_within(None).await
+    }
+
+    async fn fill_within(&mut self, timeout: Option<Duration>) -> Result<(), StreamError> {
         self.flush().await?;
+        // The state timer starts again with every read, and a client that always has bytes ready
+        // never lets a timer fire: the session limit is checked here, on every read.
+        tokio::task::coop::consume_budget().await;
+        let now = Instant::now();
+        let left = self.deadline.saturating_duration_since(now);
+        if left.is_zero() {
+            return Err(StreamError::Timeout);
+        }
+        let mut timeout = timeout.map(|t| t.min(left));
+        let mut remaining = self.max_input.saturating_sub(self.bytes_in);
+        // A client that is gone is read for a short while and a few bytes more, no longer.
+        if let Some(g) = &self.gone {
+            let grace = g.until.saturating_duration_since(now);
+            if grace.is_zero() || g.left == 0 {
+                self.eof = true;
+            }
+            timeout = timeout.map(|t| t.min(grace));
+            remaining = remaining.min(g.left.max(1));
+        }
         if self.eof {
             return Err(StreamError::Eof {
                 partial: Vec::new(),
             });
         }
-        let remaining = self.max_input.saturating_sub(self.bytes_in);
         if remaining == 0 {
             return Err(StreamError::InputLimit);
         }
@@ -166,21 +258,41 @@ impl Stream {
             return Err(StreamError::Io("stream unavailable".into()));
         };
         let mut limited = (&mut self.buf).limit(want);
+        let arrival = async {
+            match timeout {
+                Some(t) => tokio::time::timeout(t, io.read_buf(&mut limited))
+                    .await
+                    .ok(),
+                // One poll of the read, and no other.
+                None => tokio::select! {
+                    biased;
+                    r = io.read_buf(&mut limited) => Some(r),
+                    () = std::future::ready(()) => None,
+                },
+            }
+        };
         let read = tokio::select! {
             biased;
             () = self.handler.shutdown_signal() => return Err(StreamError::Shutdown),
-            r = tokio::time::timeout(timeout, io.read_buf(&mut limited)) => r,
+            r = arrival => r,
         };
         match read {
-            Err(_) => Err(StreamError::Timeout),
-            Ok(Err(e)) => Err(StreamError::Io(e.to_string())),
-            Ok(Ok(0)) => {
+            // Nothing came within the grace a gone client is given: that is the end of it.
+            None if self.gone.is_some() => Err(StreamError::Eof {
+                partial: Vec::new(),
+            }),
+            None => Err(StreamError::Timeout),
+            Some(Err(e)) => Err(StreamError::Io(e.to_string())),
+            Some(Ok(0)) => {
                 self.eof = true;
                 Err(StreamError::Eof {
                     partial: Vec::new(),
                 })
             }
-            Ok(Ok(n)) => {
+            Some(Ok(n)) => {
+                if let Some(g) = self.gone.as_mut() {
+                    g.left = g.left.saturating_sub(n as u64);
+                }
                 self.bytes_in = self.bytes_in.saturating_add(n as u64);
                 self.peak = self.peak.max(self.buf.len());
                 Ok(())
@@ -189,19 +301,43 @@ impl Stream {
     }
 
     /// Reads one line of at most `max` content bytes. Longer lines are consumed to their end
-    /// in bounded memory and returned truncated with `too_long` set.
+    /// in bounded memory and returned truncated with `too_long` set. With `split`, a line
+    /// of more than that many bytes (terminator included) is instead cut there: the piece
+    /// comes back with `more` set and the next call reads on from the cut.
     pub async fn read_line(
         &mut self,
         max: usize,
         timeout: Duration,
         mode: LineEnding,
+        split: Option<usize>,
     ) -> Result<Line, StreamError> {
         let mut scanned = 0usize;
         let mut discarding = false;
         let mut kept: Vec<u8> = Vec::new();
         let mut dropped_total = 0usize;
         loop {
-            if let Some(end) = find_eol(&self.buf, scanned, mode) {
+            // Lines already in hand are not processed past the grace a gone client is given.
+            if self.grace_over() {
+                return Err(StreamError::Eof {
+                    partial: Vec::new(),
+                });
+            }
+            let eol = find_eol(&self.buf, scanned, mode);
+            if let Some(n) = split
+                && self.buf.len() >= n
+                && eol.is_none_or(|end| end >= n)
+            {
+                let piece = self.buf.split_to(n);
+                return Ok(Line {
+                    content: piece.get(..max.min(n)).unwrap_or(&[]).to_vec(),
+                    ending: LineEndingSeen::None,
+                    too_long: n > max,
+                    length: n,
+                    more: true,
+                    rest: piece.get(max..).unwrap_or(&[]).to_vec(),
+                });
+            }
+            if let Some(end) = eol {
                 let raw = self.buf.split_to(end.saturating_add(1));
                 let (content_len, ending) = classify(&raw);
                 let content = raw.get(..content_len).unwrap_or(&[]);
@@ -211,6 +347,8 @@ impl Stream {
                         ending,
                         too_long: true,
                         length: dropped_total.saturating_add(content_len),
+                        more: false,
+                        rest: Vec::new(),
                     });
                 }
                 if content_len > max {
@@ -219,6 +357,8 @@ impl Stream {
                         ending,
                         too_long: true,
                         length: content_len,
+                        more: false,
+                        rest: content.get(max..).unwrap_or(&[]).to_vec(),
                     });
                 }
                 return Ok(Line {
@@ -226,10 +366,13 @@ impl Stream {
                     ending,
                     too_long: false,
                     length: content_len,
+                    more: false,
+                    rest: Vec::new(),
                 });
             }
             scanned = self.buf.len();
-            if self.buf.len() > max.saturating_add(1) {
+            // With a split the buffer is bounded by it instead.
+            if split.is_none() && self.buf.len() > max.saturating_add(1) {
                 // Over-long: keep a prefix for the event, drop the rest, but keep a final CR
                 // that may start the CRLF.
                 let keep_tail = self.buf.last() == Some(&b'\r');
@@ -248,9 +391,11 @@ impl Stream {
             match self.fill(timeout).await {
                 Ok(()) => {}
                 Err(StreamError::Eof { .. }) => {
-                    let mut partial = if discarding { kept } else { self.excerpt() };
-                    if partial.is_empty() && !self.buf.is_empty() {
-                        partial = self.excerpt();
+                    // The whole of it: it may be all there is of a password. The buffer is
+                    // bounded by the line limit.
+                    let mut partial = if discarding { kept } else { self.buf.to_vec() };
+                    if partial.is_empty() {
+                        partial = self.buf.to_vec();
                     }
                     self.buf.clear();
                     return Err(StreamError::Eof { partial });

@@ -11,13 +11,13 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{HONEY_PASSWORD, HONEY_USER, persona};
+use common::{HONEY_PASSWORD, HONEY_USER, RustlsUpgrader, persona, rustls_upgrader as tls};
 use hmac::{Hmac, KeyInit, Mac};
 use md4::Md4;
 use md5::{Digest, Md5};
 use rsh_base::{
-    AuthDecision, BoxFuture, BoxedIo, CapturedCredential, CapturedSecret, ConnInfo, Mechanism,
-    TlsSummary, TlsUpgrader, TokenExchange, TokenExchangeFactory, TokenStep, UpgradeError,
+    AuthDecision, CapturedCredential, CapturedSecret, ConnInfo, Mechanism, TlsUpgrader,
+    TokenExchange, TokenExchangeFactory, TokenStep,
 };
 use rsh_proto_rdp::sealing::Rc4;
 use rsh_proto_rdp::{
@@ -35,65 +35,6 @@ fn docker_image_present() -> bool {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success())
-}
-
-// ---------------------------------------------------------------------------------------------
-// Real TLS through rustls.
-
-struct RustlsUpgrader {
-    acceptor: tokio_rustls::TlsAcceptor,
-}
-
-impl TlsUpgrader for RustlsUpgrader {
-    fn upgrade<'a>(
-        &'a self,
-        io: BoxedIo,
-        _conn: &'a ConnInfo,
-    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
-        Box::pin(async move {
-            let tls = self
-                .acceptor
-                .accept(io)
-                .await
-                .map_err(|e| UpgradeError(e.to_string()))?;
-            let (_, c) = tls.get_ref();
-            let summary = TlsSummary {
-                version: c
-                    .protocol_version()
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("?")
-                    .to_owned(),
-                cipher_suite: c
-                    .negotiated_cipher_suite()
-                    .and_then(|s| s.suite().as_str())
-                    .unwrap_or("?")
-                    .to_owned(),
-                sni: c.server_name().map(str::to_owned),
-                alpn: None,
-            };
-            Ok((Box::new(tls) as BoxedIo, summary))
-        })
-    }
-}
-
-/// A self-signed certificate; returns the upgrader and the certificate's `SubjectPublicKey`.
-// The ring provider is deprecated in rustls 0.23.48 only for lacking post-quantum key exchange,
-// which this test-only stand-in does not need (and which pure-Rust builds cannot have yet).
-#[allow(deprecated)]
-fn tls() -> (RustlsUpgrader, Vec<u8>) {
-    let ck = rcgen::generate_simple_self_signed(vec!["rdsh01.corp.example".to_owned()]).unwrap();
-    let public_key = ck.signing_key.public_key_raw().to_vec();
-    let key = rustls::pki_types::PrivateKeyDer::Pkcs8(ck.signing_key.serialize_der().into());
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![ck.cert.der().clone()], key)
-    .unwrap();
-    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
-    (RustlsUpgrader { acceptor }, public_key)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -470,16 +411,18 @@ async fn run_freerdp(password: &str) -> (RdpSummary, Vec<RdpEvent>, String) {
     };
     let name = format!("rsh-proto-rdp-freerdp-{}-{port}", std::process::id());
     let mut cmd = tokio::process::Command::new("docker");
-    cmd.args(["run", "--rm", "--name", &name])
-        .args(&network)
-        .arg(IMAGE)
-        .arg(format!("/v:{host}:{port}"))
-        .arg(format!("/u:{HONEY_USER}"))
-        .arg("/d:CORP")
-        .arg(format!("/p:{password}"))
-        .args(["/auth-only", "/cert:ignore", "/sec:nla", "/log-level:DEBUG"])
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    cmd.args([
+        "run", "--rm", "--name", &name, "--memory", "256m", "--ulimit", "core=1:1",
+    ])
+    .args(&network)
+    .arg(IMAGE)
+    .arg(format!("/v:{host}:{port}"))
+    .arg(format!("/u:{HONEY_USER}"))
+    .arg("/d:CORP")
+    .arg(format!("/p:{password}"))
+    .args(["/auth-only", "/cert:ignore", "/sec:nla", "/log-level:DEBUG"])
+    .stdin(Stdio::null())
+    .kill_on_drop(true);
     let out = tokio::time::timeout(Duration::from_secs(120), cmd.output()).await;
     let _ = std::process::Command::new("docker")
         .args(["rm", "-f", &name])

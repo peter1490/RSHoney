@@ -42,6 +42,7 @@ fn state(env: &TestEnv) -> DesiredState {
             ],
             tunnel_public_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
             state: NodeState::Active,
+            killed: false,
         }],
         farm_nodes: vec![FarmNode {
             name: "farm-1".into(),
@@ -118,9 +119,14 @@ fn state(env: &TestEnv) -> DesiredState {
             approvals: vec![
                 approval("alice", ApprovalScope::Exposure),
                 approval("bob", ApprovalScope::Exposure),
+                approval("alice", ApprovalScope::Egress),
+                approval("bob", ApprovalScope::Egress),
             ],
             labels: Default::default(),
         }],
+        twins_disabled: false,
+        internal_ranges: vec![],
+        audience: None,
     }
 }
 
@@ -156,6 +162,8 @@ fn internet_exposure_needs_two_distinct_approvers() {
         approval("alice", ApprovalScope::Exposure),
         approval("alice", ApprovalScope::Exposure),
         approval("bob", ApprovalScope::Deploy),
+        approval("alice", ApprovalScope::Egress),
+        approval("bob", ApprovalScope::Egress),
     ];
     assert_eq!(codes(&s), [FleetIssueCode::ExposureNotApproved]);
     // Not exposed yet: fine.
@@ -165,6 +173,199 @@ fn internet_exposure_needs_two_distinct_approvers() {
     s.decoys[0].lifecycle = LifecycleState::Active;
     s.decoys[0].exposure = ExposureClass::Internal;
     assert!(codes(&s).is_empty());
+}
+
+/// The class of a decoy is what somebody wrote; its addresses say who can reach it.
+#[test]
+fn a_public_address_is_internet_facing_whatever_the_class_says() {
+    for (address, internal) in [
+        ("10.1.2.3", true),
+        ("172.16.0.1", true),
+        ("172.32.0.1", false),
+        ("192.168.255.255", true),
+        ("127.0.0.1", true),
+        ("169.254.1.1", true),
+        ("192.0.2.9", true),
+        ("198.51.100.9", true),
+        ("203.0.113.9", true),
+        ("100.64.0.1", false),
+        ("8.8.8.8", false),
+        ("::1", true),
+        ("fd12::1", true),
+        ("fe80::1", true),
+        ("2001:db8::1", true),
+        ("2001:db9::1", false),
+        ("3fff:fff::1", true),
+        ("3fff:1000::1", false),
+        ("2606:4700::1", false),
+        ("::ffff:10.0.0.1", true),
+        ("::ffff:8.8.8.8", false),
+        ("64:ff9b::808:808", false),
+    ] {
+        let a: std::net::IpAddr = address.parse().unwrap();
+        assert_eq!(is_internal_address(a, &[]), internal, "{address}");
+    }
+    let env = TestEnv::default();
+    let mut s = state(&env);
+    let public: std::net::IpAddr = "8.8.8.8".parse().unwrap();
+    s.sensors[0].addresses = vec![public];
+    s.decoys[0].addresses = vec![public];
+    s.decoys[0].exposure = ExposureClass::Internal;
+    s.decoys[0]
+        .approvals
+        .retain(|a| a.scope != ApprovalScope::Exposure);
+    s.decoys[0].egress = EgressPolicy::default();
+    assert!(codes(&s).contains(&FleetIssueCode::ExposureNotApproved));
+    assert!(
+        s.validate(now())[0].message.contains("8.8.8.8"),
+        "the address is named"
+    );
+    // The organisation's own range makes it internal again.
+    s.internal_ranges = vec!["8.8.8.0/24".parse().unwrap()];
+    assert_eq!(codes(&s), []);
+    s.internal_ranges = vec!["9.0.0.0/8".parse().unwrap()];
+    assert!(codes(&s).contains(&FleetIssueCode::ExposureNotApproved));
+    s.internal_ranges = vec![];
+    for who in ["alice", "bob"] {
+        s.decoys[0]
+            .approvals
+            .push(approval(who, ApprovalScope::Exposure));
+    }
+    assert_eq!(codes(&s), []);
+}
+
+#[test]
+fn loosened_egress_needs_two_distinct_approvers() {
+    let env = TestEnv::default();
+    let mut s = state(&env);
+    s.decoys[0].approvals = vec![
+        approval("alice", ApprovalScope::Exposure),
+        approval("bob", ApprovalScope::Exposure),
+        approval("alice", ApprovalScope::Egress),
+        approval("alice", ApprovalScope::Egress),
+    ];
+    let fetch = s.decoys[0].egress.fetch_proxy.clone();
+    for (mode, fetch_proxy, path) in [
+        (EgressMode::FakeInternet, None, Some("decoys.0.egress.mode")),
+        (
+            EgressMode::DenyAll,
+            fetch,
+            Some("decoys.0.egress.fetch_proxy"),
+        ),
+        (EgressMode::DenyAll, None, None),
+    ] {
+        s.decoys[0].egress.mode = mode;
+        s.decoys[0].egress.fetch_proxy = fetch_proxy;
+        let issues: Vec<(FleetIssueCode, String)> = s
+            .validate(now())
+            .into_iter()
+            .map(|i| (i.code, i.path))
+            .collect();
+        let expected: Vec<(FleetIssueCode, String)> = path
+            .map(|p| (FleetIssueCode::EgressNotApproved, p.to_owned()))
+            .into_iter()
+            .collect();
+        assert_eq!(issues, expected);
+    }
+}
+
+/// A document signed before the twin-farm and sensor switches existed still loads, and one
+/// with both switches off is byte-for-byte what it was.
+#[test]
+fn switch_fields_are_absent_when_off() {
+    let env = TestEnv::default();
+    let mut s = state(&env);
+    let json = serde_json::to_value(&s).unwrap();
+    assert!(json.get("twins_disabled").is_none());
+    assert!(json["sensors"][0].get("killed").is_none());
+    assert_eq!(serde_json::from_value::<DesiredState>(json).unwrap(), s);
+
+    s.twins_disabled = true;
+    s.sensors[0].killed = true;
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(json["twins_disabled"], true);
+    assert_eq!(json["sensors"][0]["killed"], true);
+    assert_eq!(serde_json::from_value::<DesiredState>(json).unwrap(), s);
+}
+
+#[test]
+fn kill_list_sign_and_verify() {
+    use rsh_core::fleet::kill::*;
+    let env = TestEnv::default();
+    let key = generate_signing_key(&env);
+    let mut trusted = TrustedKeys::new();
+    trusted.insert("k1", key.verifying_key());
+    let list = KillList {
+        generation: 3,
+        issued_at: now(),
+        engaged: vec![
+            KillEntry {
+                id: "ks-1".into(),
+                scope: KillScope::SensorGroup,
+                target: Some("ams".into()),
+            },
+            KillEntry {
+                id: "ks-2".into(),
+                scope: KillScope::TwinFarm,
+                target: None,
+            },
+        ],
+    };
+    let doc = list.sign(&key, "k1").unwrap();
+    assert_eq!(doc.kind, KILL_SWITCH_KIND);
+    assert_eq!(
+        KillList::verify(&doc, &trusted, DEFAULT_MAX_KILL_PAYLOAD).unwrap(),
+        list
+    );
+    assert!(matches!(
+        KillList::verify(&doc, &trusted, 10),
+        Err(SigningError::TooLarge { .. })
+    ));
+    // Neither document passes for the other.
+    assert!(matches!(
+        DesiredState::verify(&doc, &trusted),
+        Err(SigningError::KindMismatch { .. })
+    ));
+    let desired = state(&env).sign(&key, "k1").unwrap();
+    assert!(matches!(
+        KillList::verify(&desired, &trusted, DEFAULT_MAX_KILL_PAYLOAD),
+        Err(SigningError::KindMismatch { .. })
+    ));
+}
+
+#[test]
+fn kill_list_parsing() {
+    use rsh_core::fleet::kill::KillList;
+    let parse = |s: &str| serde_json::from_str::<KillList>(s);
+    let at = "\"issued_at\":\"2026-12-14T09:00:00Z\"";
+    // A newer control plane may say more about a switch.
+    let list = parse(&format!(
+        "{{\"generation\":1,{at},\"engaged\":[{{\"id\":\"a\",\"scope\":\"global\",\"reason\":\"x\"}}]}}"
+    ))
+    .unwrap();
+    assert_eq!(list.engaged.len(), 1);
+    // A list that does not say what is engaged is not an empty list.
+    assert!(parse(&format!("{{\"generation\":1,{at}}}")).is_err());
+    // A scope this side does not know is read as such (a node stops everything for it): the
+    // other switches of the list still count.
+    let list = parse(&format!(
+        "{{\"generation\":1,{at},\"engaged\":[{{\"id\":\"a\",\"scope\":\"planet\"}},{{\"id\":\"b\",\"scope\":\"global\"}}]}}"
+    ))
+    .unwrap();
+    let scopes: Vec<_> = list.engaged.iter().map(|e| e.scope).collect();
+    assert_eq!(
+        scopes,
+        [
+            rsh_core::fleet::kill::KillScope::Unknown,
+            rsh_core::fleet::kill::KillScope::Global
+        ]
+    );
+    assert!(
+        parse(&format!(
+            "{{\"generation\":1,{at},\"engaged\":[{{\"id\":\"a\"}}]}}"
+        ))
+        .is_err()
+    );
 }
 
 #[test]
@@ -177,6 +378,9 @@ fn controlled_callback_rules() {
         max_bytes: 1 << 20,
     });
     s.decoys[0].exposure = ExposureClass::Internal;
+    s.decoys[0]
+        .approvals
+        .retain(|a| a.scope != ApprovalScope::Egress);
     let c = codes(&s);
     assert!(c.contains(&FleetIssueCode::CallbackNotApproved));
     assert!(c.contains(&FleetIssueCode::CallbackExpired));
@@ -299,4 +503,17 @@ fn tampering_and_wrong_keys_are_rejected() {
         doc.verify::<DesiredState>(DESIRED_STATE_KIND, &trusted, 10),
         Err(SigningError::TooLarge { .. })
     ));
+}
+
+#[test]
+fn a_document_says_which_node_it_is_for_only_when_it_is_for_one() {
+    let mut s = state(&TestEnv::new(1_767_225_600, 1));
+    let json = serde_json::to_string(&s).unwrap();
+    // A sensor's document, and one of an older control plane, read as before.
+    assert!(!json.contains("audience"), "{json}");
+    assert_eq!(serde_json::from_str::<DesiredState>(&json).unwrap(), s);
+    s.audience = Some("farm-1".into());
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(json.contains("\"audience\":\"farm-1\""), "{json}");
+    assert_eq!(serde_json::from_str::<DesiredState>(&json).unwrap(), s);
 }

@@ -22,12 +22,14 @@ import {
   Textarea,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useAddFeedEntries, useEvidenceSessions } from './data';
 import { KIND_LABEL, REJECTION_LABEL, SOURCE_CLASS_LABEL } from './ui';
 import styles from './sharing.module.css';
 import { paths, INDICATOR_KINDS, isSessionId, type PushedIndicator } from '@/app/paths';
+import { useClock } from '@/app/time';
 
 /** Most candidates in one submission (the API's limit). */
 export const MAX_LINES = 1000;
@@ -108,15 +110,14 @@ export function AddEntriesDialog({
   feed,
   initial,
   sessions: initialSessions,
-  now,
   onClose,
 }: {
   feed: FeedDetail;
   initial: readonly PushedIndicator[];
   sessions: readonly string[];
-  now: number;
   onClose: () => void;
 }) {
+  const clock = useClock();
   const toast = useToast();
   const access = useOperationAccess('addFeedEntries');
   const { submit, isPending } = useAddFeedEntries();
@@ -166,6 +167,7 @@ export function AddEntriesDialog({
   const send = async () => {
     if (blocked) return;
     setError(null);
+    const now = clock();
     const first = ev.firstSeen ?? iso(now);
     const last = ev.lastSeen ?? first;
     const tagList = tags
@@ -258,7 +260,7 @@ export function AddEntriesDialog({
         }}
       >
         {error !== null && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Submission refused">
+          <Banner tone="danger" label={failureTitle(error, 'Submission refused')}>
             {isApiError(error) && error.code === 'conflict'
               ? `${describeError(error)}: this feed takes no more entries.`
               : describeError(error)}

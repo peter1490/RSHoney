@@ -617,3 +617,24 @@ fn person_ids_are_checked_in_threads() {
         "participants",
     );
 }
+
+/// A password may hold anything, template syntax included.
+#[test]
+fn template_syntax_inside_a_planted_secret_is_not_residue() {
+    let mut w = base();
+    let Some(secret) = w.tokens.placements.first().map(|p| p.value.clone()) else {
+        panic!("no placement")
+    };
+    w.tokens.placements[0].value = format!("{secret}%s${{x");
+    let planted = w.tokens.placements[0].value.clone();
+    w.content.messages[0].body = format!("the password is {planted}\n");
+    let residue = |w: &World| {
+        run(w)
+            .into_iter()
+            .filter(|f| f.rule == Rule::Placeholder && f.path.contains("messages"))
+            .count()
+    };
+    assert_eq!(residue(&w), 0);
+    w.content.messages[0].body.push_str("Dear %s,\n");
+    assert_eq!(residue(&w), 1);
+}

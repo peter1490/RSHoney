@@ -1,0 +1,260 @@
+# Platform health and containment alerts (docs/07 §3 and §7).
+#
+# Used by deploy/compose (profile `monitoring`) and shipped to the cluster as the
+# ConfigMap `rsh-alert-rules`. Tested by deploy/tests/monitoring/ (`validate.sh
+# alert-rules`): every alert has a case that fires it, and the metric names are
+# checked against the crates that export them.
+#
+# Some farm gauges are matched as `rsh_farm_(rsh_farm_)?NAME`: rsh-farm once
+# prefixed its gauges twice, and the rules take either form.
+# A node with no kill list configured exports no `kill_list_*` metric: their
+# clauses then match nothing and the failed pulls of the desired state stand in.
+#
+# Signals with no metric yet, so no rule (requests to their owners):
+#   - a kill switch engaged in the control plane but not acknowledged by a node
+#     (RshFarmKillPathDown is the closest signal: the node cannot pull);
+#   - a sensor reporting "dark" or an old kill list (only in its heartbeat);
+#   - certificates and signing keys nearing expiry (RshCertificateExpiring needs
+#     a blackbox exporter; signing keys carry no expiry).
+# The disk rules need node_exporter or the kubelet's volume metrics.
+groups:
+  - name: rsh-containment
+    rules:
+      - alert: RshTwinGateClosed
+        expr: '{__name__=~"rsh_farm_(rsh_farm_)?twin_gate_open"} == 0'
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Twin gate closed on {{ $labels.instance }}: twins are refused"
+          runbook: deploy/runbooks/containment-breach.md
+      - alert: RshNodeKillEngaged
+        expr: '{__name__=~"rsh_farm_(rsh_farm_)?node_killed"} == 1'
+        labels: { severity: critical }
+        annotations:
+          summary: "A kill switch is engaged on farm node {{ $labels.instance }}"
+          runbook: deploy/runbooks/kill-switches.md
+      - alert: RshFarmKillPathDown
+        # The node polls every 30 s, or every 40 s when the pull times out. While
+        # it cannot, a new kill does not reach it within 60 s. rsh-farm counts a
+        # pull over HTTPS that fails (no answer, 5xx) as `refused`, not as
+        # `unreachable`: both count here. `changes` over 3 minutes holds for
+        # scrape intervals up to 60 s; one failed pull is not an outage.
+        expr: >-
+          changes(rsh_farm_desired_state_unreachable[3m]) >= 2
+          or changes(rsh_farm_desired_state_refused[3m]) >= 2
+          or changes(rsh_farm_kill_list_unreachable[3m]) >= 2
+          or changes(rsh_farm_kill_list_refused[3m]) >= 2
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Farm node {{ $labels.instance }} cannot pull kill switches"
+          runbook: deploy/runbooks/kill-switches.md
+      - alert: RshFarmKillListStale
+        # The age of the applied list where the node exports it (`inf` with none).
+        # A node that does not export it gets the same list with its desired
+        # state: then, pulls that failed at every minute of the last five.
+        expr: >-
+          {__name__=~"rsh_farm_(rsh_farm_)?kill_list_age_seconds"} > 300
+          or
+          (
+            (min_over_time(changes(rsh_farm_desired_state_unreachable[3m])[5m:1m]) >= 2
+             or min_over_time(changes(rsh_farm_desired_state_refused[3m])[5m:1m]) >= 2)
+            unless on (instance, job) {__name__=~"rsh_farm_(rsh_farm_)?kill_list_age_seconds"}
+          )
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "The kill list on {{ $labels.instance }} is older than 5 minutes"
+          runbook: deploy/runbooks/kill-switches.md
+      - alert: RshFarmStoppedByKillList
+        # No kill list for a day, a stored one that cannot be used (a signing key
+        # removed too early) or too many switches: the node serves nothing.
+        expr: '{__name__=~"rsh_farm_(rsh_farm_)?kill_list_stops_everything"} == 1'
+        labels: { severity: critical }
+        annotations:
+          summary: "Farm node {{ $labels.instance }} stops everything because of its kill list"
+          runbook: deploy/runbooks/kill-switches.md
+      - alert: RshDesiredStateRefused
+        expr: 'increase(rsh_farm_desired_state_refused[5m]) > 0'
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} refused a desired-state document (signature, rollback, parse), or got none: its log says which"
+          runbook: deploy/runbooks/compromised-platform-component.md
+      - alert: RshTwinsRefused
+        expr: 'increase(rsh_farm_twin_refused[5m]) > 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "Twin hand-overs refused on {{ $labels.instance }}"
+          runbook: deploy/runbooks/containment-breach.md
+      - alert: RshTwinFailures
+        expr: 'increase(rsh_farm_twin_failures[5m]) > 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "Twin relays failed on {{ $labels.instance }}"
+          runbook: deploy/runbooks/containment-breach.md
+
+  - name: rsh-evidence
+    rules:
+      - alert: RshRecorderFailing
+        expr: 'increase(rsh_farm_recorder_failures[5m]) > 0'
+        labels: { severity: critical }
+        annotations:
+          summary: "The recorder on {{ $labels.instance }} cannot store sessions"
+          runbook: deploy/runbooks/evidence-export.md
+      - alert: RshEvidenceUploadFailing
+        expr: 'increase(rsh_farm_objects_upload_failures[5m]) > 0'
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Recordings on {{ $labels.instance }} are not reaching the object store"
+          runbook: deploy/runbooks/evidence-export.md
+      - alert: RshEvidenceLost
+        expr: 'increase(rsh_farm_objects_spool_refused[5m]) > 0 or increase(rsh_farm_objects_spool_evicted[5m]) > 0'
+        labels: { severity: critical }
+        annotations:
+          summary: "The recording spool on {{ $labels.instance }} is full: evidence is being lost"
+          runbook: deploy/runbooks/evidence-export.md
+      - alert: RshEventsLost
+        expr: >-
+          increase(rsh_farm_events_rejected[5m]) > 0
+          or increase(rsh_workers_bus_rejected_full_total[5m]) > 0
+          or increase(rsh_workers_bus_dropped_oldest_total[5m]) > 0
+        labels: { severity: critical }
+        annotations:
+          summary: "Events are being dropped on {{ $labels.instance }}"
+          runbook: deploy/runbooks/control-plane-dr.md
+
+  - name: rsh-sensors
+    rules:
+      - alert: RshSensorDown
+        expr: 'increase(rsh_farm_tunnel_sensor_down[5m]) > 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "A sensor tunnel to {{ $labels.instance }} went down"
+          runbook: deploy/runbooks/replace-compromised-sensor.md
+      - alert: RshSensorsSilent
+        expr: 'rate(rsh_farm_tunnel_heartbeats[5m]) == 0 and rsh_farm_tunnel_sensors_authorised > 0'
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.instance }} has authorised sensors and hears from none"
+          runbook: deploy/runbooks/replace-compromised-sensor.md
+      - alert: RshSensorKeyRefused
+        expr: 'increase(rsh_farm_tunnel_sensors_refused[5m]) > 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "The tunnel hub on {{ $labels.instance }} refused a sensor key"
+          runbook: deploy/runbooks/replace-compromised-sensor.md
+
+  - name: rsh-pipeline
+    rules:
+      - alert: RshFarmEventBufferGrowing
+        expr: 'delta({__name__=~"rsh_farm_(rsh_farm_)?spool_bytes"}[10m]) > 0'
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "The event spool on {{ $labels.instance }} keeps growing"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshBusSpoolGrowing
+        expr: 'delta({__name__=~"rsh_(workers|api)_bus_spool_bytes"}[10m]) > 0'
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "The bus spool on {{ $labels.instance }} keeps growing"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshFarmBusDisconnected
+        expr: '{__name__=~"rsh_farm_(rsh_farm_)?bus_connected"} == 0'
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Farm node {{ $labels.instance }} is not connected to the bus"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshBusDisconnected
+        expr: '{__name__=~"rsh_(workers|api)_bus_connected"} == 0'
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "{{ $labels.instance }} is not connected to the bus"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshPipelineLag
+        expr: 'rsh_workers_bus_lag_seconds > 300'
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "The pipeline is more than 5 minutes behind"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshDeadLetters
+        expr: 'increase(rsh_workers_dead_lettered_total[10m]) > 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "Events were dead-lettered by {{ $labels.instance }}"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshSinkFailing
+        expr: 'rsh_workers_sink_failing == 1'
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Sink {{ $labels.sink }} has been failing for 5 minutes"
+          runbook: deploy/runbooks/control-plane-dr.md
+
+  - name: rsh-platform
+    rules:
+      - alert: RshProducerSilent
+        # A farm node is not scraped in production (the zone model has no flow
+        # into its zone), so this is the only sign in Z3 that one is gone. It
+        # also fires for a node whose decoys nobody touched for six hours, and a
+        # restart of the workers forgets the nodes that already were silent.
+        expr: 'sum by (producer) (increase(rsh_workers_producer_events_total[6h])) == 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "No event from {{ $labels.producer }} for 6 hours: it is gone, or its decoys were not touched"
+          runbook: deploy/runbooks/missing-signal.md
+      - alert: RshTargetDown
+        expr: 'up{job=~"rsh.*"} == 0'
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "{{ $labels.job }} on {{ $labels.instance }} cannot be scraped"
+          runbook: deploy/runbooks/missing-signal.md
+      - alert: RshWorkersNotReady
+        expr: 'rsh_workers_ready == 0'
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "rsh-workers on {{ $labels.instance }} is not ready"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshWorkerPanics
+        expr: 'increase(rsh_workers_stage_panics_total[10m]) > 0 or increase(rsh_farm_sessions_panicked[10m]) > 0'
+        labels: { severity: warning }
+        annotations:
+          summary: "Code panicked on {{ $labels.instance }} (hostile input or a defect)"
+          runbook: deploy/runbooks/compromised-platform-component.md
+      - alert: RshApiErrors
+        expr: 'increase(rsh_api_responses_total{class="5xx"}[5m]) > 10'
+        labels: { severity: warning }
+        annotations:
+          summary: "rsh-api on {{ $labels.instance }} is answering with server errors"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshDiskAlmostFull
+        expr: >-
+          node_filesystem_avail_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"}
+          / node_filesystem_size_bytes{fstype!~"tmpfs|overlay|squashfs|ramfs"} < 0.10
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Under 10 % free on {{ $labels.instance }} {{ $labels.mountpoint }}"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshVolumeAlmostFull
+        expr: 'kubelet_volume_stats_available_bytes / kubelet_volume_stats_capacity_bytes < 0.10'
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "Under 10 % free on volume {{ $labels.persistentvolumeclaim }}"
+          runbook: deploy/runbooks/control-plane-dr.md
+      - alert: RshCertificateExpiring
+        expr: 'probe_ssl_earliest_cert_expiry - time() < 14 * 24 * 3600'
+        for: 1h
+        labels: { severity: warning }
+        annotations:
+          summary: "The certificate of {{ $labels.instance }} expires within 14 days"
+          runbook: deploy/runbooks/rotate-keys.md

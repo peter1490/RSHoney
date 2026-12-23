@@ -48,6 +48,8 @@ mod crypto;
 pub mod describe;
 pub mod error;
 mod ffdhe;
+#[cfg(test)]
+mod golden_tests;
 pub mod hello;
 mod hexser;
 pub mod identity;
@@ -56,13 +58,22 @@ mod kat_tests;
 pub mod keys;
 mod kx;
 mod negotiate;
+#[cfg(test)]
+mod openssl_tests;
 pub mod persona;
 pub mod probe;
+mod psk;
+#[cfg(test)]
+mod reaction_tests;
 mod record;
+#[cfg(test)]
+mod scenario_tests;
 mod server;
 pub mod session;
 pub mod stream;
 mod suites;
+#[cfg(test)]
+mod testclient;
 mod tls12;
 mod tls13;
 mod upgrader;

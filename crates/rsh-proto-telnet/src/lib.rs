@@ -58,13 +58,13 @@ pub use events::{
 pub use handler::{EventLog, NullObserver, TelnetHandler, TelnetObserver, TelnetServices};
 pub use option::{Answer, QState, Side, TelnetOption, Verb};
 pub use persona::{
-    BareCr, BareLf, CharsetRules, DateFormat, DisabledSubneg, Echo, EmptyUsername, Field, HexBytes,
-    Identity, InbandRules, InputMode, InputRules, InterruptAction, Limits, LinemodeRules,
-    LoginRules, LoginStep, Negotiation, NonPrintable, OpeningStep, OptionPolicy, OutItem,
-    OutputRules, OverBudget, OverLong, PersonaError, SessionRules, SlcAnswer, StartTlsRules,
-    SubnegIac, SubnegReply, TelnetPersona, Terminator, Timeouts,
+    AuthenticationRules, BareCr, BareLf, CharsetRules, DateFormat, DisabledSubneg, Echo,
+    EmptyUsername, Field, HexBytes, Identity, InbandRules, InputMode, InputRules, InterruptAction,
+    Limits, LinemodeRules, LoginRules, LoginStep, Negotiation, NonPrintable, OpeningStep,
+    OptionPolicy, OutItem, OutputRules, OverBudget, OverLong, PersonaError, SessionRules,
+    SlcAnswer, StartTlsRules, SubnegIac, SubnegReply, TelnetPersona, Terminator, Timeouts,
 };
-pub use subneg::{EnvCommand, EnvKind, EnvVar, SubnegInfo};
+pub use subneg::{AuthCommand, AuthPair, EncryptCommand, EnvCommand, EnvKind, EnvVar, SubnegInfo};
 pub use template::{Template, TemplateError};
 
 /// Service name passed to [`rsh_base::AuthPolicy::check`].

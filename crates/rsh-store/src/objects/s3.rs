@@ -24,10 +24,14 @@ use rusty_s3::{Bucket, Method, UrlStyle};
 use sha2::{Digest, Sha256};
 use url::Url;
 
-use super::lifecycle::{EXPIRE_VALUE, RETENTION_TAG, lifecycle_rules, render_lifecycle_xml};
+use super::lifecycle::{
+    CAPTURES_EXPIRY_RULE, LifecycleRule, lifecycle_differences, lifecycle_rules,
+    parse_lifecycle_xml, render_lifecycle_xml,
+};
 use super::{
     ByteStream, MAX_VERSIONS, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, ObjectVersion,
-    PutOptions, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key, verifying,
+    PutOptions, SEEN_SUFFIX, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key,
+    verifying,
 };
 use crate::config::{ObjectLockMode, S3Config, SseConfig};
 use crate::error::{StoreError, StoreResult};
@@ -49,6 +53,8 @@ const COPY_PART: u64 = 1 << 30;
 const MIN_PART: u64 = 5 << 20;
 /// Largest error or XML response read.
 const MAX_XML: usize = 8 << 20;
+/// How old a re-offer mark may be and still do.
+const MARKED_LATELY: Duration = Duration::from_secs(86_400);
 
 /// Object store over the S3 API, bound to the bucket of one [`ObjectKind`].
 /// Cloning is cheap; [`S3ObjectStore::for_kind`] shares the HTTP client.
@@ -272,13 +278,36 @@ impl S3ObjectStore {
     /// Replaces the bucket's lifecycle configuration with the rules derived from `policy`
     /// (see [`lifecycle_rules`]).
     pub async fn apply_lifecycle(&self, policy: &RetentionPolicy) -> StoreResult<()> {
-        let rules = lifecycle_rules(policy, self.kind, &self.shared.cfg.key_prefix);
-        let xml = Bytes::from(render_lifecycle_xml(&rules));
+        self.put_lifecycle(&lifecycle_rules(
+            policy,
+            self.kind,
+            &self.shared.cfg.key_prefix,
+        ))
+        .await
+    }
+
+    async fn put_lifecycle(&self, rules: &[LifecycleRule]) -> StoreResult<()> {
+        let xml = Bytes::from(render_lifecycle_xml(rules));
         let req = Request::new("lifecycle", Method::Put, self.bucket.base_url().clone())
             .query("lifecycle", "")
             .header("content-md5", md5_b64(&xml))
             .body(xml);
         self.expect_success(req).await.map(drop)
+    }
+
+    /// [`ObjectStoreExt::remove_delete_rules`]: the rules of `policy`, when the bucket holds
+    /// the one an older version set to expire captures.
+    async fn drop_expiry(&self, policy: &RetentionPolicy) -> StoreResult<()> {
+        let held = self.lifecycle_xml().await?;
+        let expires = held.as_deref().is_some_and(|xml| {
+            parse_lifecycle_xml(xml)
+                .iter()
+                .any(|r| r.id == CAPTURES_EXPIRY_RULE)
+        });
+        if !expires {
+            return Ok(());
+        }
+        self.apply_lifecycle(policy).await
     }
 
     /// The bucket's lifecycle configuration document, if any.
@@ -385,7 +414,7 @@ impl S3ObjectStore {
     }
 
     /// Headers of every object write.
-    fn write_headers(&self, expirable: bool) -> Vec<(String, String)> {
+    fn write_headers(&self) -> Vec<(String, String)> {
         let cfg = &self.shared.cfg;
         let mut h = vec![(
             "content-type".to_owned(),
@@ -419,12 +448,6 @@ impl S3ObjectStore {
             h.push(("x-amz-object-lock-mode".into(), mode.into()));
             h.push(("x-amz-object-lock-retain-until-date".into(), until));
         }
-        if expirable {
-            h.push((
-                "x-amz-tagging".into(),
-                format!("{RETENTION_TAG}={EXPIRE_VALUE}"),
-            ));
-        }
         h
     }
 
@@ -450,6 +473,58 @@ impl S3ObjectStore {
         }
     }
 
+    /// The key of the marker of [`ObjectStoreExt::seen_again`].
+    fn seen_key(&self, sha256: &Sha256Digest) -> String {
+        format!("{}{SEEN_SUFFIX}", self.key(sha256))
+    }
+
+    /// Called when a capture is offered that the store already holds. Says so before the
+    /// caller is told it is stored, then looks that it is still there: retention may have been
+    /// about to take it. `false` when it has to be written: it is gone, or the mark cannot be
+    /// written (writing the object again renews its date, which retention reads as well).
+    ///
+    /// A mark of the last day is left as it is: retention reads marks over a week, and on a
+    /// versioned bucket each writing is one more version.
+    async fn found_again(&self, sha256: &Sha256Digest) -> StoreResult<bool> {
+        if self.kind != ObjectKind::Capture {
+            return Ok(true);
+        }
+        let day_ago = Timestamp::now(self.shared.env.as_ref()).checked_sub(MARKED_LATELY);
+        let lately = matches!(
+            self.head_key(&self.seen_key(sha256)).await,
+            Ok(Some((_, Some(at)))) if day_ago.is_some_and(|d| at > d)
+        );
+        if !lately {
+            let marker = Bytes::from_static(b"seen");
+            let digest = Sha256Digest::of(&marker);
+            if let Err(e) = self
+                .put_single(&self.seen_key(sha256), marker, &digest)
+                .await
+            {
+                tracing::warn!(error = %e, "the re-offer mark is refused: the object is written again");
+                return Ok(false);
+            }
+        }
+        Ok(self.head_key(&self.key(sha256)).await?.is_some())
+    }
+
+    /// Removes every version of the mark of a purged object. A mark that stays is harmless.
+    async fn purge_mark(&self, sha256: &Sha256Digest) {
+        let key = self.seen_key(sha256);
+        let removed = async {
+            for v in self.versions_of(&key).await? {
+                match &v.version_id {
+                    Some(id) => self.delete_version(&key, id).await?,
+                    None => self.delete_key(&key).await?,
+                }
+            }
+            StoreResult::Ok(())
+        };
+        if let Err(e) = removed.await {
+            tracing::warn!(error = %e, "the re-offer marker of a purged object stays");
+        }
+    }
+
     async fn require(&self, sha256: &Sha256Digest) -> StoreResult<String> {
         let key = self.key(sha256);
         if self.head_key(&key).await?.is_none() {
@@ -461,14 +536,8 @@ impl S3ObjectStore {
         Ok(key)
     }
 
-    async fn put_single(
-        &self,
-        key: &str,
-        data: Bytes,
-        sha: &Sha256Digest,
-        opts: PutOptions,
-    ) -> StoreResult<()> {
-        let mut headers = self.write_headers(opts.expirable);
+    async fn put_single(&self, key: &str, data: Bytes, sha: &Sha256Digest) -> StoreResult<()> {
+        let mut headers = self.write_headers();
         if self.shared.cfg.send_checksum {
             headers.push((
                 "x-amz-checksum-sha256".into(),
@@ -483,14 +552,14 @@ impl S3ObjectStore {
         self.expect_success(req).await.map(drop)
     }
 
-    async fn create_multipart(&self, key: &str, expirable: bool) -> StoreResult<String> {
+    async fn create_multipart(&self, key: &str) -> StoreResult<String> {
         let req = Request::new(
             "create_multipart",
             Method::Post,
             self.bucket.object_url(key),
         )
         .query("uploads", "")
-        .headers(self.write_headers(expirable));
+        .headers(self.write_headers());
         let resp = self.expect_success(req).await?;
         let text = bounded_text(resp, MAX_XML).await;
         let parsed = rusty_s3::actions::CreateMultipartUpload::parse_response(&text)
@@ -581,7 +650,7 @@ impl S3ObjectStore {
         parts: &mut Parts,
         opts: PutOptions,
     ) -> StoreResult<(Sha256Digest, u64)> {
-        let upload_id = self.create_multipart(key, opts.expirable).await?;
+        let upload_id = self.create_multipart(key).await?;
         let result = async {
             let etags = self.upload_parts(key, &upload_id, parts).await?;
             let (digest, size) = parts.finish();
@@ -607,7 +676,7 @@ impl S3ObjectStore {
 
     async fn copy(&self, from: &str, to: &str) -> StoreResult<()> {
         let headers = self
-            .write_headers(false)
+            .write_headers()
             .into_iter()
             .filter(|(k, _)| k != "content-type")
             .collect();
@@ -621,21 +690,19 @@ impl S3ObjectStore {
 
     /// Copies `from` (of `size` bytes) to `to` with a multipart upload of `UploadPartCopy`
     /// parts (objects above the 5 GiB `CopyObject` limit). The new object gets this store's
-    /// write headers (encryption, object lock, the retention tag when `expirable`). Aborts on
-    /// any failure.
-    async fn copy_multipart(
-        &self,
-        from: &str,
-        to: &str,
-        size: u64,
-        expirable: bool,
-    ) -> StoreResult<()> {
+    /// write headers (encryption, object lock). Aborts on any failure.
+    async fn copy_multipart(&self, from: &str, to: &str, size: u64) -> StoreResult<()> {
         if size == 0 {
             return Err(StoreError::invalid("multipart copy of an empty object"));
         }
         let part = COPY_PART
             .max(size.div_ceil(u64::from(MAX_PARTS)))
             .max(MIN_PART);
+        self.copy_in_parts(from, to, size, part).await
+    }
+
+    /// The multipart copy of [`Self::copy_multipart`] in parts of `part` bytes.
+    async fn copy_in_parts(&self, from: &str, to: &str, size: u64, part: u64) -> StoreResult<()> {
         if part > COPY_LIMIT {
             return Err(StoreError::LimitExceeded {
                 what: "multipart copy size",
@@ -643,7 +710,7 @@ impl S3ObjectStore {
             });
         }
         let source = format!("/{}/{}", self.bucket.name(), encode_key(from));
-        let upload_id = self.create_multipart(to, expirable).await?;
+        let upload_id = self.create_multipart(to).await?;
         let result = async {
             let mut etags = Vec::new();
             let mut start = 0u64;
@@ -764,7 +831,9 @@ impl S3ObjectStore {
         let key = self.key(&sha256);
         // Content addressing: an object of the right size under the key is this object (a
         // corrupted one is caught on read). Not rewriting it keeps object-lock versions few.
-        if self.head_key(&key).await?.is_some_and(|(s, _)| s == size) {
+        if self.head_key(&key).await?.is_some_and(|(s, _)| s == size)
+            && self.found_again(&sha256).await?
+        {
             return Ok(StoredObject { sha256, size });
         }
         if size >= cfg.multipart_threshold.max(1) && size > cfg.part_size {
@@ -775,7 +844,7 @@ impl S3ObjectStore {
             };
             self.multipart(&key, &mut parts, opts).await?;
         } else {
-            self.put_single(&key, data, &sha256, opts).await?;
+            self.put_single(&key, data, &sha256).await?;
         }
         Ok(StoredObject { sha256, size })
     }
@@ -809,7 +878,7 @@ impl S3ObjectStore {
         let mut parts = Parts::new(head.freeze(), body, cfg);
         if let Some(expected) = opts.expected {
             let key = self.key(&expected);
-            if self.head_key(&key).await?.is_some() {
+            if self.head_key(&key).await?.is_some() && self.found_again(&expected).await? {
                 // Stored already: read the body anyway to check the caller's claim.
                 let (digest, size) = parts.drain().await?;
                 if digest != expected {
@@ -827,16 +896,17 @@ impl S3ObjectStore {
         }
         // Digest unknown until the end: upload to a staging key, then copy into place (one
         // `CopyObject` up to 5 GiB, `UploadPartCopy` parts above).
-        let expirable = opts.expirable;
         let staging = self.staging_key();
         let (sha256, size) = self.multipart(&staging, &mut parts, opts).await?;
         let key = self.key(&sha256);
         let placed = async {
-            if self.head_key(&key).await?.is_some_and(|(s, _)| s == size) {
+            if self.head_key(&key).await?.is_some_and(|(s, _)| s == size)
+                && self.found_again(&sha256).await?
+            {
                 return Ok(());
             }
             if size > COPY_LIMIT {
-                return self.copy_multipart(&staging, &key, size, expirable).await;
+                return self.copy_multipart(&staging, &key, size).await;
             }
             self.copy(&staging, &key).await
         }
@@ -1008,6 +1078,41 @@ impl ObjectStore for S3ObjectStore {
 }
 
 impl ObjectStoreExt for S3ObjectStore {
+    fn apply_retention<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async move {
+            policy.validate().map_err(StoreError::invalid)?;
+            self.apply_lifecycle(policy).await
+        })
+    }
+
+    fn remove_delete_rules<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(self.drop_expiry(policy))
+    }
+
+    fn retention_drift<'a>(
+        &'a self,
+        policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async move {
+            let expected = lifecycle_rules(policy, self.kind, &self.shared.cfg.key_prefix);
+            Ok(match self.lifecycle_xml().await? {
+                Some(xml) => {
+                    lifecycle_differences(self.bucket_name(), &expected, &parse_lifecycle_xml(&xml))
+                }
+                None => vec![format!(
+                    "{}: the bucket has no lifecycle configuration",
+                    self.bucket_name()
+                )],
+            })
+        })
+    }
+
     fn put_with<'a>(
         &'a self,
         data: Bytes,
@@ -1053,6 +1158,18 @@ impl ObjectStoreExt for S3ObjectStore {
         })
     }
 
+    fn seen_again<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Option<Timestamp>>> {
+        Box::pin(async move {
+            Ok(self
+                .head_key(&self.seen_key(sha256))
+                .await?
+                .and_then(|(_, at)| at))
+        })
+    }
+
     fn delete<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
         Box::pin(async move {
             let key = self.key(sha256);
@@ -1065,6 +1182,11 @@ impl ObjectStoreExt for S3ObjectStore {
                 )));
             }
             self.delete_key(&key).await?;
+            if self.kind == ObjectKind::Capture
+                && let Err(e) = self.delete_key(&self.seen_key(sha256)).await
+            {
+                tracing::warn!(error = %e, "the re-offer marker of a deleted object stays");
+            }
             Ok(true)
         })
     }
@@ -1096,6 +1218,9 @@ impl ObjectStoreExt for S3ObjectStore {
                     None => self.delete_key(&key).await?,
                 }
                 removed = removed.saturating_add(1);
+            }
+            if self.kind == ObjectKind::Capture {
+                self.purge_mark(sha256).await;
             }
             Ok(removed)
         })
@@ -1133,44 +1258,6 @@ impl ObjectStoreExt for S3ObjectStore {
         Box::pin(async move {
             let key = self.require(sha256).await?;
             self.legal_hold_of(&key).await
-        })
-    }
-
-    fn set_expirable<'a>(
-        &'a self,
-        sha256: &'a Sha256Digest,
-        on: bool,
-    ) -> BoxFuture<'a, StoreResult<()>> {
-        Box::pin(async move {
-            let key = self.require(sha256).await?;
-            let url = self.bucket.object_url(&key);
-            let req = if on {
-                let body = Bytes::from(format!(
-                    "<Tagging xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><TagSet><Tag>\
-                     <Key>{RETENTION_TAG}</Key><Value>{EXPIRE_VALUE}</Value></Tag></TagSet>\
-                     </Tagging>"
-                ));
-                Request::new("tagging", Method::Put, url)
-                    .query("tagging", "")
-                    .header("content-md5", md5_b64(&body))
-                    .body(body)
-            } else {
-                Request::new("tagging", Method::Delete, url).query("tagging", "")
-            };
-            self.expect_success(req).await.map(drop)
-        })
-    }
-
-    fn expirable<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
-        Box::pin(async move {
-            let key = self.require(sha256).await?;
-            let req = Request::new("tagging", Method::Get, self.bucket.object_url(&key))
-                .query("tagging", "");
-            let resp = self.expect_success(req).await?;
-            let text = squeeze(&bounded_text(resp, 64 << 10).await);
-            Ok(text.contains(&format!(
-                "<Key>{RETENTION_TAG}</Key><Value>{EXPIRE_VALUE}</Value>"
-            )))
         })
     }
 
@@ -1409,6 +1496,9 @@ fn is_bucket_name(s: &str) -> bool {
 }
 
 #[cfg(test)]
+mod copy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use rsh_base::TestEnv;
@@ -1484,7 +1574,7 @@ mod tests {
             ..S3Config::default()
         };
         let s = store(cfg).unwrap();
-        let h = s.write_headers(true);
+        let h = s.write_headers();
         let get = |k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("x-amz-server-side-encryption"), Some("aws:kms"));
         assert_eq!(
@@ -1497,7 +1587,11 @@ mod tests {
             get("x-amz-object-lock-retain-until-date"),
             Some("2026-01-02T00:00:00Z")
         );
-        assert_eq!(get("x-amz-tagging"), Some("rsh-retention=expire"));
+        assert_eq!(
+            get("x-amz-tagging"),
+            None,
+            "nothing marks an object to expire"
+        );
     }
 
     #[tokio::test]

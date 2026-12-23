@@ -412,6 +412,9 @@ pub enum MissReason {
     NoRoute,
     /// Only an unvalidated class rule matches.
     UnvalidatedClass { rule: String },
+    /// `route` matches, but was not captured with a request of this form (version,
+    /// `Connection`, `Host`, `Expect`, body).
+    UncapturedForm { route: String },
     /// The matching route needs a handler host and none is configured.
     HandlerUnavailable { route: String, handler: String },
     /// The handler failed.

@@ -18,7 +18,10 @@ use crate::identity::{CertifiedKey, ServerIdentity};
 use crate::keys::PrivateKey;
 use crate::kx::{self, DhKey, Ephemeral};
 use crate::negotiate::{self as neg, Sig12};
-use crate::persona::{EmptyExtensions, ExtensionRule, RandomRule, SessionIdRule, TlsPersona, When};
+use crate::persona::{
+    EmptyExtensions, ExtensionRule, MissingSignatureAlgorithms, RandomRule, SessionIdRule,
+    TlsPersona, When,
+};
 use crate::record::{AeadKey, BlockKey, Cipher, DirState};
 use crate::server::Established;
 use crate::session::{SessionCache, SessionKey, StoredSession};
@@ -95,6 +98,8 @@ struct Hello {
     session_id: Vec<u8>,
     /// The session ID is ours (random rule) and may be cached.
     cacheable_id: bool,
+    /// When the resumed session was made (`None` for a full handshake).
+    created: Option<u64>,
     ems: bool,
     /// The opaque ticket issued in this handshake, if any.
     ticket: Option<Vec<u8>>,
@@ -284,8 +289,9 @@ fn find_session(
         cache.remove(key);
         return Ok(None);
     }
-    // RFC 6066 §3: a session is only resumed for the name it was created for.
-    if sess.sni != ch.sni {
+    // RFC 6066 §3: a session is only resumed for the name it was created for, unless the
+    // persona says its server does not hold to that.
+    if sess.sni != ch.sni && !rules.tls12_resume_under_other_name {
         return Ok(None);
     }
     let client_ems = ch.has_extension(ext::EXTENDED_MASTER_SECRET);
@@ -416,9 +422,14 @@ fn server_hello_message(
     )
 }
 
-fn new_ticket_message(persona: &TlsPersona, env: &dyn Env) -> Result<(Vec<u8>, Vec<u8>), Fail> {
-    let mut ticket = vec![0u8; usize::from(persona.sessions.ticket_len)];
-    env.fill_random(&mut ticket);
+fn new_ticket_message(ctx: &Ctx<'_>) -> Result<(Vec<u8>, Vec<u8>), Fail> {
+    let persona = ctx.persona;
+    let rules = &persona.sessions;
+    let ticket = ctx.identity.new_ticket(
+        rules.tls12_ticket_len.unwrap_or(rules.ticket_len),
+        rules.ticket_key_name_len,
+        ctx.env,
+    );
     let mut w = Writer::new();
     w.u32(persona.sessions.tls12_ticket_lifetime_hint)
         .vec16(|w| {
@@ -461,6 +472,16 @@ impl Server12 {
                 secure_reneg,
                 outs,
             );
+        }
+        // Resumption, above, needs no signature.
+        if persona.tls12_missing_signature_algorithms == MissingSignatureAlgorithms::RefuseHandshake
+            && version >= 0x0303
+            && !ch.has_extension(ext::SIGNATURE_ALGORITHMS)
+        {
+            return Err(Fail::react(
+                TlsErrorKind::NoCommonSignature,
+                &persona.reactions.no_common_signature,
+            ));
         }
         let choice = neg::select_suite_12(persona, ch, entry, version).ok_or_else(|| {
             Fail::react(
@@ -702,6 +723,7 @@ impl Server12 {
             server_random: random,
             session_id,
             cacheable_id,
+            created: None,
             ems,
             ticket: None,
             issue_ticket,
@@ -780,7 +802,7 @@ impl Server12 {
         outs.push(Out::Handshake(server_hello.clone()));
         let mut ticket = None;
         if renew {
-            let (msg, t) = new_ticket_message(persona, env)?;
+            let (msg, t) = new_ticket_message(ctx)?;
             transcript.extend_from_slice(&msg);
             outs.push(Out::Handshake(msg));
             ticket = Some(t);
@@ -815,6 +837,7 @@ impl Server12 {
             server_random: random,
             session_id,
             cacheable_id: kind == ResumeKind::Id,
+            created: Some(sess.created),
             ems: sess.ems,
             ticket,
             issue_ticket: false,
@@ -998,7 +1021,9 @@ impl Server12 {
         if !ct_eq(&client_verify, &expected) {
             return Err(Fail::react(
                 TlsErrorKind::BadFinished,
-                &persona.reactions.bad_finished,
+                persona
+                    .reactions
+                    .for_finished(client_verify.len(), expected.len()),
             ));
         }
         self.transcript.extend_from_slice(fin);
@@ -1007,7 +1032,7 @@ impl Server12 {
             Some(v) => v,
             None => {
                 if hello.issue_ticket {
-                    let (msg, ticket) = new_ticket_message(persona, ctx.env)?;
+                    let (msg, ticket) = new_ticket_message(ctx)?;
                     self.transcript.extend_from_slice(&msg);
                     outs.push(Out::Handshake(msg));
                     hello.ticket = Some(ticket);
@@ -1080,7 +1105,11 @@ impl Server12 {
             suite: hello.suite.code,
             master: master.to_vec(),
             ems: hello.ems,
-            created: rsh_base::unix_seconds(ctx.env),
+            ticket13: None,
+            // A renewed ticket keeps the age of its session.
+            created: hello
+                .created
+                .unwrap_or_else(|| rsh_base::unix_seconds(ctx.env)),
             sni: hello.sni.clone(),
         };
         if rules.tls12_session_id_resumption
@@ -1098,11 +1127,14 @@ impl Server12 {
     }
 }
 
-/// Initial TLS ≤ 1.2 handshake over `conn`.
+/// Initial TLS ≤ 1.2 handshake over `conn`. `ch_raw` is the ClientHello as the handshake
+/// hash takes it: the message with its header, or an SSL 2.0-compatible message without its
+/// record header.
 pub(crate) async fn handshake<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &ServerIdentity,
     ch: &ClientHelloInfo,
+    ch_raw: &[u8],
     version: u16,
     cache: Option<&SessionCache>,
 ) -> Result<Established, Fail> {
@@ -1114,8 +1146,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         cache,
         reneg: None,
     };
-    let ch_raw = conn.client_hello_raw.clone().unwrap_or_default();
-    let (mut machine, outs) = Server12::start(&ctx, ch, &ch_raw, version)?;
+    let (mut machine, outs) = Server12::start(&ctx, ch, ch_raw, version)?;
     apply(conn, outs).await?;
     loop {
         let msg = conn.next_message().await?;

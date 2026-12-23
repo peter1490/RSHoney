@@ -4,6 +4,12 @@
 //! handled the moment they arrive; data and editing commands are queued (bounded) for the
 //! consumer of the current stage, which may be waiting (opening pauses, failure delays,
 //! backend backlog).
+//!
+//! A client that takes nothing more (a failed write, a closed or reset connection) does not
+//! end the engine at once: what it had already sent is still read, within
+//! `limits.close_grace_ms` and `close_grace_bytes`, and recorded. Nothing is written to it,
+//! nothing more is given to the backend, and no timer of the dialogue runs. The same
+//! recording takes the input behind a dialogue the server ended itself.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -39,6 +45,12 @@ const CHARSET_REQUEST: u8 = 1;
 const CHARSET_ACCEPTED: u8 = 2;
 const CHARSET_REJECTED: u8 = 3;
 /// `LINEMODE` sub-commands and flags (RFC 1184).
+/// `AUTHENTICATION` commands (RFC 2941 §1).
+const AUTH_IS: u8 = 0;
+const AUTH_REPLY: u8 = 2;
+const AUTH_NAME: u8 = 3;
+/// Authentication tokens kept per connection.
+const AUTH_CAPTURES_MAX: u32 = 8;
 const LM_MODE: u8 = 1;
 const LM_SLC: u8 = 3;
 const LM_MODE_ACK: u8 = 4;
@@ -111,6 +123,23 @@ impl Held {
             Self::Command(_) | Self::Notify(_) => 1,
         }
     }
+}
+
+/// A client that takes nothing more. See the module documentation.
+struct Gone {
+    /// How the connection ends.
+    end: EndReason,
+    /// Reading stops here, and no policy answer is waited for past it.
+    until: Instant,
+    /// Bytes that may still be read.
+    left: u64,
+}
+
+/// Input queued for the backend, and the lines it completes: they are reported when the
+/// backend is given it, or as unserved when it never is.
+struct Pending {
+    input: BackendInput,
+    lines: Vec<Completed>,
 }
 
 #[derive(Default)]
@@ -231,7 +260,27 @@ pub(crate) struct Engine<'a> {
     /// Answers sent per `subneg_replies` rule.
     reply_counts: Vec<u32>,
     charset_answers: u32,
+    /// The server's own `CHARSET REQUEST` has no answer yet.
+    charset_requested: bool,
     linemode_answers: u32,
+    /// The user of `AUTHENTICATION NAME`, the tokens captured and the replies sent.
+    auth_name: Option<Vec<u8>>,
+    auth_captures: u32,
+    auth_answers: u32,
+    /// The `LINEMODE` mode in use, without `MODE_ACK`.
+    linemode_mode: Option<u8>,
+    /// Set once the client takes nothing more.
+    gone: Option<Gone>,
+    /// The read side has ended.
+    eof: bool,
+    /// Our side was closed because the client closed its own.
+    hung_up: bool,
+    /// The `Unanswered` event was emitted.
+    unanswered: bool,
+    /// Passwords reported behind the end of the dialogue.
+    unserved_credentials: u32,
+    /// Input queued for the backend.
+    pending: VecDeque<Pending>,
 }
 
 enum LoginNext {
@@ -316,7 +365,18 @@ impl<'a> Engine<'a> {
             tls_done: false,
             reply_counts: vec![0; p.negotiation.subneg_replies.len()],
             charset_answers: 0,
+            charset_requested: false,
             linemode_answers: 0,
+            auth_name: None,
+            auth_captures: 0,
+            auth_answers: 0,
+            linemode_mode: None,
+            gone: None,
+            eof: false,
+            hung_up: false,
+            unanswered: false,
+            unserved_credentials: 0,
+            pending: VecDeque::new(),
         }
     }
 
@@ -326,6 +386,25 @@ impl<'a> Engine<'a> {
     }
 
     fn emit(&mut self, kind: TelnetEventKind) {
+        // Before the first line or password of a client that is gone, say so.
+        if matches!(
+            kind,
+            TelnetEventKind::Line { .. } | TelnetEventKind::Credential { .. }
+        ) && let Some(reason) = self.gone.as_ref().map(|g| g.end.clone())
+        {
+            self.mark_unanswered(reason);
+        }
+        self.emit_raw(kind);
+    }
+
+    /// From here on, nothing the client had sent is served.
+    fn mark_unanswered(&mut self, reason: EndReason) {
+        if !std::mem::replace(&mut self.unanswered, true) {
+            self.emit_raw(TelnetEventKind::Unanswered { reason });
+        }
+    }
+
+    fn emit_raw(&mut self, kind: TelnetEventKind) {
         let ev = TelnetEvent {
             seq: self.seq,
             elapsed_ms: self.elapsed_ms(),
@@ -374,6 +453,9 @@ impl<'a> Engine<'a> {
     }
 
     fn send_verb(&mut self, verb: Verb, opt: u8) {
+        if self.gone.is_some() {
+            return;
+        }
         self.out.extend_from_slice(&[o::IAC, verb.byte(), opt]);
         self.emit(TelnetEventKind::Negotiation {
             direction: Direction::Sent,
@@ -404,6 +486,14 @@ impl<'a> Engine<'a> {
                     if *option == TelnetOption::START_TLS && hex.0 == [TLS_FOLLOWS] {
                         self.tls_server_follows = true;
                     }
+                    if *option == TelnetOption::CHARSET && hex.0.first() == Some(&CHARSET_REQUEST) {
+                        self.charset_requested = true;
+                    }
+                    if *option == TelnetOption::LINEMODE
+                        && let [LM_MODE, mask] = hex.0.as_slice()
+                    {
+                        self.linemode_mode = Some(mask & !LM_MODE_ACK);
+                    }
                     subneg_bytes(option.0, &hex.0, &mut self.out);
                 }
                 OutItem::Raw { hex } => self.out.extend_from_slice(&hex.0),
@@ -412,9 +502,14 @@ impl<'a> Engine<'a> {
         }
     }
 
-    async fn flush(&mut self) -> Result<(), EndReason> {
+    /// Writes what is queued. A failed write is not an error here: the client is then gone,
+    /// and what it had sent is still recorded.
+    async fn flush(&mut self) {
+        if self.gone.is_some() {
+            self.out.clear();
+        }
         if self.out.is_empty() {
-            return Ok(());
+            return;
         }
         let limit = Duration::from_secs(self.p.limits.write_timeout_secs);
         let res = timeout(limit, async {
@@ -423,14 +518,99 @@ impl<'a> Engine<'a> {
         })
         .await;
         match res {
-            Err(_) => Err(EndReason::WriteTimeout),
-            Ok(Err(e)) => Err(io_end(&e)),
+            Err(_) => self.lose(EndReason::WriteTimeout),
+            Ok(Err(e)) => self.lose(io_end(&e)),
             Ok(Ok(())) => {
                 self.c.bytes_out = self.c.bytes_out.saturating_add(self.out.len() as u64);
                 self.out.clear();
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------------------
+    // A client that takes nothing more
+    // --------------------------------------------------------------------------------------
+
+    /// The client takes nothing more: the connection will end with `end`.
+    fn lose(&mut self, end: EndReason) {
+        if self.gone.is_some() {
+            return;
+        }
+        let l = &self.p.limits;
+        let now = Instant::now();
+        self.gone = Some(Gone {
+            end,
+            until: now
+                .checked_add(Duration::from_millis(l.close_grace_ms))
+                .unwrap_or(now),
+            left: l.close_grace_bytes,
+        });
+        self.out.clear();
+    }
+
+    /// The client closed its side: ours is closed at once, not after what is left is
+    /// recorded.
+    async fn hang_up(&mut self) {
+        if !self.tls_done && !std::mem::replace(&mut self.hung_up, true) {
+            let limit = Duration::from_secs(self.p.limits.write_timeout_secs);
+            let _ = timeout(limit, self.wr.shutdown()).await;
+        }
+    }
+
+    /// Takes the result of a read. The end of the stream, and a failed read, are a client
+    /// that is gone; what had been read stays to be served or recorded.
+    async fn take_input(&mut self, r: std::io::Result<usize>) -> Result<(), EndReason> {
+        match self.ingest(r) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                self.eof = true;
+                self.lose(EndReason::ClientClosed);
+                self.hang_up().await;
+                Ok(())
+            }
+            Err(EndReason::InputLimit) => Err(EndReason::InputLimit),
+            Err(e) => {
+                self.eof = true;
+                self.lose(e);
                 Ok(())
             }
         }
+    }
+
+    /// Reads once from a client that is gone: what has arrived, and what arrives before the
+    /// grace ends. `false` when nothing more will be read.
+    async fn read_rest(&mut self) -> bool {
+        let Some(g) = &self.gone else {
+            return false;
+        };
+        let (until, left) = (g.until, g.left);
+        if self.eof || left == 0 || Instant::now() >= until {
+            return false;
+        }
+        // Every turn yields, so that a client that always has bytes ready holds nobody up.
+        tokio::task::coop::consume_budget().await;
+        let want = usize::try_from(left).map_or(self.rbuf.len(), |l| l.min(self.rbuf.len()));
+        let h = self.h;
+        let Some(space) = self.rbuf.get_mut(..want) else {
+            return false;
+        };
+        let r = tokio::select! {
+            biased;
+            () = h.shutdown_signal() => None,
+            r = tokio::time::timeout_at(until, self.rd.read(space)) => r.ok(),
+        };
+        let Some(Ok(n)) = r else {
+            self.eof = true;
+            return false;
+        };
+        if let Some(g) = self.gone.as_mut() {
+            g.left = g.left.saturating_sub(n as u64);
+        }
+        if !matches!(self.ingest(Ok(n)), Ok(true)) {
+            self.eof = true;
+            return false;
+        }
+        true
     }
 
     // --------------------------------------------------------------------------------------
@@ -450,17 +630,28 @@ impl<'a> Engine<'a> {
         if self.fp.first_input_ms.is_none() {
             self.fp.first_input_ms = Some(self.elapsed_ms());
         }
-        let mut tokens = Vec::new();
-        self.decoder.stop_on_tls_follows = self.tls_allowed();
-        if let Some(chunk) = self.rbuf.get(..n) {
-            let used = self.decoder.feed(chunk, &mut tokens);
-            if used < chunk.len() {
-                self.tls_prefix = chunk.get(used..).unwrap_or_default().to_vec();
+        let chunk = std::mem::take(&mut self.rbuf);
+        let mut at = 0usize;
+        while at < n {
+            // Stop after a FOLLOWS: whether TLS starts there depends on the tokens before it,
+            // which may have enabled the option in this same read.
+            self.decoder.stop_on_tls_follows = !self.tls_done
+                && self.p.negotiation.start_tls.is_some()
+                && self.h.tls_upgrader().is_some();
+            let mut tokens = Vec::new();
+            let used = self
+                .decoder
+                .feed(chunk.get(at..n).unwrap_or_default(), &mut tokens);
+            at = at.saturating_add(used.max(1));
+            for t in tokens {
+                self.on_token(t);
+            }
+            if self.tls_requested {
+                self.tls_prefix = chunk.get(at..n).unwrap_or_default().to_vec();
+                break;
             }
         }
-        for t in tokens {
-            self.on_token(t);
-        }
+        self.rbuf = chunk;
         if self.c.bytes_in > self.p.limits.max_input_bytes {
             self.anomaly(
                 AnomalyKind::InputLimit,
@@ -678,6 +869,10 @@ impl<'a> Engine<'a> {
                 &data,
             );
         }
+        // What a client offers as proof is kept whether or not the option is enabled.
+        if opt == TelnetOption::AUTHENTICATION && !malformed {
+            self.capture_authentication(&data);
+        }
         if !enabled {
             self.anomaly(
                 AnomalyKind::UnsolicitedSubneg,
@@ -755,7 +950,8 @@ impl<'a> Engine<'a> {
                     *c = c.saturating_add(1);
                 }
                 self.send_items(&r.reply);
-                for it in &r.reply {
+                let answered = self.gone.is_none();
+                for it in r.reply.iter().filter(|_| answered) {
                     if let OutItem::Sb { option, hex } = it {
                         self.emit(TelnetEventKind::SubnegAnswered {
                             option: *option,
@@ -769,6 +965,7 @@ impl<'a> Engine<'a> {
             return;
         }
         match TelnetOption(option) {
+            TelnetOption::AUTHENTICATION => self.answer_authentication(data),
             TelnetOption::CHARSET => self.answer_charset(data),
             TelnetOption::LINEMODE => self.answer_linemode(data),
             TelnetOption::START_TLS if data == [TLS_FOLLOWS] && self.tls_allowed() => {
@@ -779,8 +976,68 @@ impl<'a> Engine<'a> {
     }
 
     fn send_subneg(&mut self, option: TelnetOption, payload: Vec<u8>) {
+        if self.gone.is_some() {
+            return;
+        }
         subneg_bytes(option.0, &payload, &mut self.out);
         self.emit(TelnetEventKind::SubnegAnswered { option, payload });
+    }
+
+    /// The user of `AUTHENTICATION NAME` and the token of `IS`, as a credential. Nothing can
+    /// verify it, so it is never accepted and the policy is not asked.
+    fn capture_authentication(&mut self, data: &[u8]) {
+        match data {
+            [AUTH_NAME, name @ ..] => {
+                let name = name.get(..subneg::MAX_ENV_TEXT).unwrap_or(name);
+                self.auth_name = Some(name.to_vec());
+            }
+            [AUTH_IS, kind, _modifiers, token @ ..] if *kind != 0 && !token.is_empty() => {
+                if self.auth_captures >= AUTH_CAPTURES_MAX {
+                    return;
+                }
+                self.auth_captures = self.auth_captures.saturating_add(1);
+                let mechanism = subneg::auth_type_name(*kind);
+                let credential = CapturedCredential {
+                    mechanism: mechanism.clone(),
+                    username: self.auth_name.as_deref().map(lossy),
+                    domain: None,
+                    workstation: None,
+                    secret: CapturedSecret::ChallengeResponse {
+                        scheme: mechanism,
+                        challenge: Vec::new(),
+                        response: token.to_vec(),
+                        crackable: None,
+                    },
+                };
+                self.c.credentials = self.c.credentials.saturating_add(1);
+                self.emit(TelnetEventKind::Credential {
+                    step: self.step,
+                    credential,
+                    username_raw: self.auth_name.clone(),
+                    decision: AuthDecision::Reject,
+                    attempt: self.attempts,
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// `SB AUTHENTICATION REPLY <the client's type pair> <persona bytes>`.
+    fn answer_authentication(&mut self, data: &[u8]) {
+        let p = self.p;
+        let Some(rules) = &p.negotiation.authentication else {
+            return;
+        };
+        let [AUTH_IS, kind, modifiers, ..] = data else {
+            return;
+        };
+        if *kind == 0 || self.auth_answers >= rules.max_answers {
+            return;
+        }
+        self.auth_answers = self.auth_answers.saturating_add(1);
+        let mut payload = vec![AUTH_REPLY, *kind, *modifiers];
+        payload.extend_from_slice(&rules.reply.0);
+        self.send_subneg(TelnetOption::AUTHENTICATION, payload);
     }
 
     /// `CHARSET REQUEST [TTABLE] <sep> <names>`: the first accepted name the client offers.
@@ -789,9 +1046,15 @@ impl<'a> Engine<'a> {
         let Some(rules) = &p.negotiation.charset else {
             return;
         };
-        let Some((&CHARSET_REQUEST, mut rest)) = data.split_first() else {
+        let Some((&command, mut rest)) = data.split_first() else {
             return;
         };
+        if matches!(command, CHARSET_ACCEPTED | CHARSET_REJECTED) {
+            self.charset_requested = false;
+        }
+        if command != CHARSET_REQUEST {
+            return;
+        }
         if self.charset_answers >= rules.max_answers {
             return;
         }
@@ -808,12 +1071,17 @@ impl<'a> Engine<'a> {
                 .collect(),
             None => Vec::new(),
         };
-        let chosen = rules.accept.iter().find_map(|want| {
-            offered
-                .iter()
-                .find(|o| o.eq_ignore_ascii_case(want.as_bytes()))
-                .copied()
-        });
+        // RFC 2066: of two crossed requests the server refuses the client's.
+        let chosen = rules
+            .accept
+            .iter()
+            .filter(|_| !self.charset_requested)
+            .find_map(|want| {
+                offered
+                    .iter()
+                    .find(|o| o.eq_ignore_ascii_case(want.as_bytes()))
+                    .copied()
+            });
         let payload = match chosen {
             Some(name) => {
                 let mut v = vec![CHARSET_ACCEPTED];
@@ -835,11 +1103,26 @@ impl<'a> Engine<'a> {
             return;
         }
         let payload = match data {
-            [LM_MODE, mask, ..] if mask & LM_MODE_ACK == 0 => {
+            // RFC 1184 §2.2: an acknowledged mode is taken and never answered.
+            [LM_MODE, mask, ..] if mask & LM_MODE_ACK != 0 => {
+                self.linemode_mode = Some(mask & !LM_MODE_ACK);
+                return;
+            }
+            [LM_MODE, mask, ..] => {
                 let Some(allowed) = rules.mode_mask else {
                     return;
                 };
-                vec![LM_MODE, mask & allowed]
+                if self.linemode_mode == Some(*mask) {
+                    return;
+                }
+                // The whole mode is agreed with MODE_ACK; a subset is a counter-proposal.
+                let subset = mask & allowed;
+                if subset == *mask {
+                    self.linemode_mode = Some(*mask);
+                    vec![LM_MODE, mask | LM_MODE_ACK]
+                } else {
+                    vec![LM_MODE, subset]
+                }
             }
             [LM_SLC, triplets @ ..] => match &rules.slc {
                 SlcAnswer::Ignore => return,
@@ -875,6 +1158,7 @@ impl<'a> Engine<'a> {
             return false;
         };
         !self.tls_done
+            && self.gone.is_none()
             && self.table.enabled(Side::Remote, TelnetOption::START_TLS.0)
             && self.h.tls_upgrader().is_some()
             && (!rules.require_server_follows || self.tls_server_follows)
@@ -883,7 +1167,7 @@ impl<'a> Engine<'a> {
 
     /// Runs the TLS handshake if the client asked for it in the last read.
     async fn maybe_start_tls(&mut self) -> Result<(), EndReason> {
-        if !std::mem::take(&mut self.tls_requested) {
+        if !std::mem::take(&mut self.tls_requested) || self.gone.is_some() {
             return Ok(());
         }
         let p = self.p;
@@ -893,7 +1177,10 @@ impl<'a> Engine<'a> {
         };
         self.tls_done = true;
         // Replies produced so far go out in clear, before the handshake.
-        self.flush().await?;
+        self.flush().await;
+        if self.gone.is_some() {
+            return Ok(());
+        }
         let (placeholder, _peer) = tokio::io::duplex(1);
         let (prd, pwr) = tokio::io::split(Box::new(placeholder) as BoxedIo);
         let rd = std::mem::replace(&mut self.rd, prd);
@@ -932,7 +1219,8 @@ impl<'a> Engine<'a> {
                 self.decoder =
                     Decoder::new(p.limits.subneg_max).with_iac_mode(p.negotiation.subneg_iac);
                 self.send_items(&rules.after_handshake);
-                return self.flush().await;
+                self.flush().await;
+                return Ok(());
             }
             Ok(Err(e)) => e.to_string(),
             Err(_) => "TLS handshake timed out".to_owned(),
@@ -950,6 +1238,16 @@ impl<'a> Engine<'a> {
     // Waiting
     // --------------------------------------------------------------------------------------
 
+    /// Once per round of a waiting loop. A client that always has bytes ready keeps the timers
+    /// from firing, so the session limit is also checked here.
+    async fn within_session(&mut self) -> Result<(), EndReason> {
+        tokio::task::coop::consume_budget().await;
+        if Instant::now() >= self.session_deadline {
+            return Err(EndReason::SessionLimit);
+        }
+        Ok(())
+    }
+
     /// Waits until `until` (or `quiet` without input), answering negotiation and holding data.
     async fn wait_holding(
         &mut self,
@@ -959,6 +1257,14 @@ impl<'a> Engine<'a> {
         let h = self.h;
         let mut quiet_at = quiet.map(|q| Instant::now() + q);
         loop {
+            // Nothing is waited for from a client that is gone.
+            if self.gone.is_some() {
+                return Ok(());
+            }
+            self.within_session().await?;
+            if Instant::now() >= until {
+                return Ok(());
+            }
             let sd = self.session_deadline;
             let qa = quiet_at.unwrap_or(until);
             tokio::select! {
@@ -968,16 +1274,14 @@ impl<'a> Engine<'a> {
                 _ = sleep_until(until) => return Ok(()),
                 _ = sleep_until(qa), if quiet_at.is_some() => return Ok(()),
                 r = self.rd.read(&mut self.rbuf) => {
-                    if !self.ingest(r)? {
-                        return Err(EndReason::ClientClosed);
-                    }
+                    self.take_input(r).await?;
                     self.maybe_start_tls().await?;
                     if let Some(q) = quiet {
                         quiet_at = Some(Instant::now() + q);
                     }
                 }
             }
-            self.flush().await?;
+            self.flush().await;
         }
     }
 
@@ -991,7 +1295,7 @@ impl<'a> Engine<'a> {
             match step {
                 crate::persona::OpeningStep::Send(items) => {
                     self.send_items(items);
-                    self.flush().await?;
+                    self.flush().await;
                 }
                 crate::persona::OpeningStep::PauseMs(ms) => {
                     let until = Instant::now() + Duration::from_millis(*ms);
@@ -1109,7 +1413,7 @@ impl<'a> Engine<'a> {
             ),
             &[],
         );
-        let _ = self.flush().await;
+        self.flush().await;
         EndReason::OverLongLine
     }
 
@@ -1155,7 +1459,8 @@ impl<'a> Engine<'a> {
         };
         let step = self.step;
         let password = s.field == Field::Password;
-        self.line_event(Some(step), &c, password);
+        // A discarded password reaches no credential event, so its line stays readable.
+        self.line_event(Some(step), &c, password && c.fate != LineFate::Discarded);
         self.send_items(&s.after_line);
         if c.fate == LineFate::Discarded {
             if p.login.reprompt_after_discard {
@@ -1175,26 +1480,17 @@ impl<'a> Engine<'a> {
                 None => LoginNext::Continue,
             });
         }
-        let secret = match String::from_utf8(c.edited) {
-            Ok(password) => CapturedSecret::Plaintext { password },
-            Err(e) => CapturedSecret::PlaintextBytes {
-                password: e.into_bytes(),
-            },
-        };
-        let cred = CapturedCredential {
-            mechanism: s.mechanism.clone().unwrap_or_else(|| "password".into()),
-            username: self.username.as_deref().map(lossy),
-            domain: None,
-            workstation: None,
-            secret,
-        };
+        let cred = self.credential_of(s.mechanism.as_deref(), c.edited);
         // Output so far (echo, after_line items) goes out before the policy is consulted.
-        self.flush().await?;
-        let decision = self
-            .h
-            .auth_policy()
-            .check(self.conn, crate::SERVICE, &cred)
-            .await;
+        self.flush().await;
+        let policy = self.h.auth_policy().check(self.conn, crate::SERVICE, &cred);
+        // For a client that is gone, no longer than the grace: unanswered is refused.
+        let decision = match self.gone.as_ref().map(|g| g.until) {
+            Some(until) => tokio::time::timeout_at(until, policy)
+                .await
+                .unwrap_or(AuthDecision::Reject),
+            None => policy.await,
+        };
         self.c.credentials = self.c.credentials.saturating_add(1);
         self.emit(TelnetEventKind::Credential {
             step,
@@ -1220,18 +1516,35 @@ impl<'a> Engine<'a> {
                 }
                 self.send_text(&p.login.failure);
                 self.attempts = self.attempts.saturating_add(1);
-                if self.attempts >= p.login.max_attempts {
-                    self.send_opt_text(p.login.at_limit.as_ref());
-                    let _ = self.flush().await;
-                    return Err(EndReason::LoginLimit);
-                }
                 self.principal = None;
                 self.step = p.login.restart_from;
+                if self.attempts >= p.login.max_attempts {
+                    self.send_opt_text(p.login.at_limit.as_ref());
+                    self.flush().await;
+                    return Err(EndReason::LoginLimit);
+                }
                 Ok(match self.enter_step() {
                     Some(pr) => LoginNext::Done(pr),
                     None => LoginNext::Continue,
                 })
             }
+        }
+    }
+
+    /// The credential a password line makes, with the user name last typed.
+    fn credential_of(&self, mechanism: Option<&str>, password: Vec<u8>) -> CapturedCredential {
+        let secret = match String::from_utf8(password) {
+            Ok(password) => CapturedSecret::Plaintext { password },
+            Err(e) => CapturedSecret::PlaintextBytes {
+                password: e.into_bytes(),
+            },
+        };
+        CapturedCredential {
+            mechanism: mechanism.unwrap_or("password").into(),
+            username: self.username.as_deref().map(lossy),
+            domain: None,
+            workstation: None,
+            secret,
         }
     }
 
@@ -1302,7 +1615,7 @@ impl<'a> Engine<'a> {
                 self.username = Some(u);
                 self.step = 1;
                 if let Some(pr) = self.enter_step() {
-                    self.flush().await?;
+                    self.flush().await;
                     return Ok(pr);
                 }
             }
@@ -1339,7 +1652,14 @@ impl<'a> Engine<'a> {
                     Held::Notify(_) => {}
                 }
             }
-            self.flush().await?;
+            self.flush().await;
+            self.within_session().await?;
+            if let Some(end) = self.gone.as_ref().map(|g| g.end.clone()) {
+                if !self.read_rest().await {
+                    return Err(end);
+                }
+                continue;
+            }
             let sd = self.session_deadline;
             let ld = login_deadline.unwrap_or(sd);
             let idle_at = self.last_input + idle;
@@ -1349,18 +1669,16 @@ impl<'a> Engine<'a> {
                 _ = sleep_until(sd) => return Err(EndReason::SessionLimit),
                 _ = sleep_until(ld), if login_deadline.is_some() => {
                     self.send_opt_text(p.timeouts.login_text.as_ref());
-                    let _ = self.flush().await;
+                    self.flush().await;
                     return Err(EndReason::LoginTimeout);
                 }
                 _ = sleep_until(idle_at) => {
                     self.send_opt_text(p.timeouts.idle_text.as_ref());
-                    let _ = self.flush().await;
+                    self.flush().await;
                     return Err(EndReason::IdleTimeout);
                 }
                 r = self.rd.read(&mut self.rbuf) => {
-                    if !self.ingest(r)? {
-                        return Err(EndReason::ClientClosed);
-                    }
+                    self.take_input(r).await?;
                     self.maybe_start_tls().await?;
                 }
             }
@@ -1371,15 +1689,13 @@ impl<'a> Engine<'a> {
     // Session
     // --------------------------------------------------------------------------------------
 
-    /// Moves held input to the backend queue while it has room.
-    async fn drain_session(
-        &mut self,
-        pending: &mut VecDeque<BackendInput>,
-    ) -> Result<(), EndReason> {
+    /// Moves held input to the backend queue while it has room. A line is reported when the
+    /// backend is given it.
+    async fn drain_session(&mut self) -> Result<(), EndReason> {
         let p = self.p;
         let raw_mode = p.session.input_mode == InputMode::Raw;
         let cap = p.limits.backend_queue;
-        while pending.len() < cap {
+        while self.pending.len() < cap {
             let Some(item) = self.pop_held() else { break };
             match item {
                 Held::Data(d, read, ms) => {
@@ -1387,24 +1703,32 @@ impl<'a> Engine<'a> {
                         for chunk in d.chunks(p.limits.backend_chunk.max(1)) {
                             self.c.backend_in =
                                 self.c.backend_in.saturating_add(chunk.len() as u64);
-                            pending.push_back(BackendInput::Data(Bytes::copy_from_slice(chunk)));
+                            self.give(BackendInput::Data(Bytes::copy_from_slice(chunk)));
                         }
                         // Telemetry only: lines as typed, no echo.
                         let cfg = self.editor_config(true);
                         let mut rest: &[u8] = &d;
                         let mut sink = Vec::new();
+                        let mut lines = Vec::new();
                         while !rest.is_empty() {
                             let (used, stop) =
                                 self.editor
                                     .feed(rest, read, ms, Echo::None, &cfg, &mut sink);
                             rest = rest.get(used..).unwrap_or(&[]);
                             match stop {
-                                Some(Stop::Line(c)) => self.line_event(None, &c, false),
+                                Some(Stop::Line(c)) => lines.push(c),
                                 Some(Stop::Overflow) | None => {}
                             }
                             if used == 0 {
                                 break;
                             }
+                        }
+                        // Reported with the last chunk: the one that ends them.
+                        if let Some(last) = self.pending.back_mut() {
+                            last.lines.append(&mut lines);
+                        }
+                        for c in &lines {
+                            self.line_event(None, c, false);
                         }
                         continue;
                     }
@@ -1422,25 +1746,29 @@ impl<'a> Engine<'a> {
                         None => {}
                         Some(Stop::Overflow) => return Err(self.over_long_disconnect().await),
                         Some(Stop::Line(c)) => {
-                            self.line_event(None, &c, false);
-                            if c.fate != LineFate::Discarded {
+                            if c.fate == LineFate::Discarded {
+                                self.line_event(None, &c, false);
+                            } else {
                                 self.c.backend_in =
                                     self.c.backend_in.saturating_add(c.edited.len() as u64);
-                                pending.push_back(BackendInput::Line(Bytes::from(c.edited)));
+                                self.pending.push_back(Pending {
+                                    input: BackendInput::Line(Bytes::copy_from_slice(&c.edited)),
+                                    lines: vec![c],
+                                });
                             }
                         }
                     }
                 }
-                Held::Notify(n) => pending.push_back(n),
+                Held::Notify(n) => self.give(n),
                 Held::Command(c) => match c {
                     o::IP => {
                         if !raw_mode {
                             self.editor.reset();
                         }
-                        pending.push_back(BackendInput::Interrupt);
+                        self.give(BackendInput::Interrupt);
                     }
-                    o::BRK => pending.push_back(BackendInput::Break),
-                    o::XEOF => pending.push_back(BackendInput::EndOfFile),
+                    o::BRK => self.give(BackendInput::Break),
+                    o::XEOF => self.give(BackendInput::EndOfFile),
                     o::EC | o::EL if p.commands.erase_commands && !raw_mode => {
                         let echo = self.session_echo();
                         let cfg = self.editor_config(false);
@@ -1457,6 +1785,23 @@ impl<'a> Engine<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Queues `input` for the backend.
+    fn give(&mut self, input: BackendInput) {
+        self.pending.push_back(Pending {
+            input,
+            lines: Vec::new(),
+        });
+    }
+
+    /// The lines of input the backend no longer takes, reported as typed.
+    fn report_pending(&mut self) {
+        while let Some(item) = self.pending.pop_front() {
+            for c in &item.lines {
+                self.line_event(None, c, false);
+            }
+        }
     }
 
     /// Whether backend output goes unconverted (server `BINARY` on, persona says so).
@@ -1476,7 +1821,11 @@ impl<'a> Engine<'a> {
             self.send_opt_text(p.login.success.as_ref());
         }
         self.send_opt_text(p.session.motd.as_ref());
-        self.flush().await?;
+        self.flush().await;
+        // Nothing is run for a client that is already gone.
+        if let Some(g) = &self.gone {
+            return Ok(g.end.clone());
+        }
 
         let cap = p.limits.backend_queue.max(1);
         let (in_tx, in_rx) = mpsc::channel::<BackendInput>(cap);
@@ -1496,20 +1845,23 @@ impl<'a> Engine<'a> {
                 output: out_tx,
             },
         );
-        let mut pending: VecDeque<BackendInput> = VecDeque::new();
         let mut out_open = true;
         let mut in_open = true;
         let mut conv = OutConv::default();
         let idle = p.timeouts.session_idle_secs.map(Duration::from_secs);
         let h = self.h;
-        loop {
-            self.drain_session(&mut pending).await?;
+        while self.gone.is_none() {
+            self.drain_session().await?;
             if !in_open {
-                pending.clear();
+                self.report_pending();
             }
-            self.flush().await?;
-            let can_read = self.held.is_empty() && pending.len() < cap;
-            let has_pending = !pending.is_empty();
+            self.flush().await;
+            if self.gone.is_some() {
+                break;
+            }
+            self.within_session().await?;
+            let can_read = self.held.is_empty() && self.pending.len() < cap;
+            let has_pending = !self.pending.is_empty();
             let sd = self.session_deadline;
             let idle_at = idle.map(|d| self.last_input + d).unwrap_or(sd);
             tokio::select! {
@@ -1518,7 +1870,7 @@ impl<'a> Engine<'a> {
                 _ = sleep_until(sd) => return Err(EndReason::SessionLimit),
                 _ = sleep_until(idle_at), if idle.is_some() => {
                     self.send_opt_text(p.timeouts.session_idle_text.as_ref());
-                    let _ = self.flush().await;
+                    self.flush().await;
                     return Err(EndReason::SessionIdleTimeout);
                 }
                 exit = &mut fut => {
@@ -1539,7 +1891,7 @@ impl<'a> Engine<'a> {
                         bytes_in: self.c.backend_in,
                     });
                     self.send_opt_text(p.session.exit_text.as_ref());
-                    self.flush().await?;
+                    self.flush().await;
                     return Ok(EndReason::BackendExit(reason));
                 }
                 chunk = out_rx.recv(), if out_open => match chunk {
@@ -1552,20 +1904,209 @@ impl<'a> Engine<'a> {
                 },
                 permit = in_tx.reserve(), if has_pending && in_open => match permit {
                     Ok(permit) => {
-                        if let Some(item) = pending.pop_front() {
-                            permit.send(item);
+                        if let Some(item) = self.pending.pop_front() {
+                            for c in &item.lines {
+                                self.line_event(None, c, false);
+                            }
+                            permit.send(item.input);
                         }
                     }
                     Err(_) => in_open = false,
                 },
                 r = self.rd.read(&mut self.rbuf), if can_read => {
-                    if !self.ingest(r)? {
-                        let _ = in_tx.try_send(BackendInput::Eof);
-                        return Err(EndReason::ClientClosed);
-                    }
+                    self.take_input(r).await?;
                     self.maybe_start_tls().await?;
                 }
             }
+        }
+        // The client is gone: the terminal is hung up. The backend is given nothing more and
+        // a moment to end, in which what the client had sent is still read.
+        let Some((end, until)) = self.gone.as_ref().map(|g| (g.end.clone(), g.until)) else {
+            return Err(EndReason::ClientClosed);
+        };
+        let _ = in_tx.try_send(BackendInput::Eof);
+        drop(in_tx);
+        let now = Instant::now();
+        let ends = now
+            .checked_add(Duration::from_millis(p.limits.hang_up_ms))
+            .map_or(until, |t| t.min(until));
+        let mut output = 0u64;
+        let exit = {
+            let done = async {
+                loop {
+                    tokio::select! {
+                        exit = &mut fut => break exit,
+                        chunk = out_rx.recv(), if out_open => match chunk {
+                            Some(chunk) => output = output.saturating_add(chunk.len() as u64),
+                            None => out_open = false,
+                        },
+                    }
+                }
+            };
+            tokio::pin!(done);
+            let mut reading = true;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = h.shutdown_signal() => break None,
+                    exit = &mut done => break Some(exit),
+                    () = sleep_until(ends) => break None,
+                    more = self.read_rest(), if reading => {
+                        reading = more;
+                        self.record_held(&end);
+                    }
+                }
+            }
+        };
+        drop(fut);
+        self.c.backend_out = self.c.backend_out.saturating_add(output);
+        if let Some(exit) = exit {
+            let reason = match exit {
+                BackendExit::Closed => BackendExitReason::Closed,
+                BackendExit::Refused => BackendExitReason::Refused,
+                BackendExit::Error(message) => BackendExitReason::Error { message },
+            };
+            self.emit(TelnetEventKind::BackendExit {
+                reason,
+                bytes_out: self.c.backend_out,
+                bytes_in: self.c.backend_in,
+            });
+        }
+        Err(end)
+    }
+
+    // --------------------------------------------------------------------------------------
+    // What was received and is not served
+    // --------------------------------------------------------------------------------------
+
+    /// Records what was received and not served, however the connection ends: every whole
+    /// line, its password as a credential where the login dialogue would have taken one, then
+    /// the piece of a line that is left. Nothing is written, run or accepted.
+    async fn record_rest(&mut self, end: &EndReason) {
+        // Held input is taken before each read, so that it never fills and is never dropped.
+        let read_on = !matches!(end, EndReason::InputLimit | EndReason::Shutdown);
+        loop {
+            self.record_held(end);
+            if !(read_on && self.read_rest().await) {
+                break;
+            }
+        }
+        let p = self.p;
+        if let Some(c) = self.editor.take_unterminated(&p.limits.over_long) {
+            let reason = self.reason_for(end);
+            self.mark_unanswered(reason);
+            // At a password prompt, what was typed of it is a password like a whole line.
+            if self.stage == Stage::Session {
+                self.line_event(None, &c, false);
+            } else {
+                self.stage = Stage::Login;
+                self.unserved_login_line(c);
+            }
+        }
+    }
+
+    /// Why what is left is not served.
+    fn reason_for(&self, end: &EndReason) -> EndReason {
+        self.gone
+            .as_ref()
+            .map_or_else(|| end.clone(), |g| g.end.clone())
+    }
+
+    /// Records the lines that are held, and those queued for a backend that never took them.
+    fn record_held(&mut self, end: &EndReason) {
+        if self.held.is_empty() && self.pending.iter().all(|i| i.lines.is_empty()) {
+            return;
+        }
+        let reason = self.reason_for(end);
+        self.mark_unanswered(reason);
+        self.report_pending();
+        if self.stage == Stage::Opening {
+            self.stage = Stage::Login;
+        }
+        let p = self.p;
+        while let Some(item) = self.pop_held() {
+            match item {
+                Held::Data(d, read, ms) => self.unserved_data(&d, read, ms),
+                Held::Command(o::IP) => self.editor.reset(),
+                Held::Command(c @ (o::EC | o::EL)) if p.commands.erase_commands => {
+                    let cfg = self.editor_config(true);
+                    let mut sink = Vec::new();
+                    if c == o::EC {
+                        self.editor.erase_char(Echo::None, &cfg, &mut sink);
+                    } else {
+                        self.editor.kill_line(Echo::None, &cfg, &mut sink);
+                    }
+                }
+                Held::Command(_) | Held::Notify(_) => {}
+            }
+        }
+    }
+
+    /// The lines of data nobody serves.
+    fn unserved_data(&mut self, data: &[u8], read: u64, ms: u64) {
+        // Over-long lines are cut, never a reason to stop recording.
+        let cfg = self.editor_config(true);
+        let mut rest = data;
+        let mut sink = Vec::new();
+        while !rest.is_empty() {
+            let (used, stop) = self
+                .editor
+                .feed(rest, read, ms, Echo::None, &cfg, &mut sink);
+            rest = rest.get(used..).unwrap_or(&[]);
+            if let Some(Stop::Line(c)) = stop {
+                if self.stage == Stage::Login {
+                    self.unserved_login_line(c);
+                } else {
+                    self.line_event(None, &c, false);
+                }
+            }
+            if used == 0 {
+                break;
+            }
+        }
+    }
+
+    /// A line behind the end of the login dialogue: the script is followed to tell a password
+    /// from a user name. A password is reported as rejected, the policy not being asked.
+    fn unserved_login_line(&mut self, c: Completed) {
+        let p = self.p;
+        let steps = &p.login.steps;
+        let Some(s) = steps.get(self.step) else {
+            self.line_event(None, &c, false);
+            return;
+        };
+        let step = self.step;
+        let password = s.field == Field::Password;
+        let discarded = c.fate == LineFate::Discarded;
+        let report =
+            password && !discarded && self.unserved_credentials < p.limits.unserved_credentials_max;
+        // No password is left in a line event, reported or past the bound on those reported.
+        self.line_event(Some(step), &c, password && !discarded);
+        if discarded
+            || (!password
+                && c.edited.is_empty()
+                && p.login.empty_username == EmptyUsername::Reprompt)
+        {
+            return;
+        }
+        if report {
+            self.unserved_credentials = self.unserved_credentials.saturating_add(1);
+            let credential = self.credential_of(s.mechanism.as_deref(), c.edited);
+            self.c.credentials = self.c.credentials.saturating_add(1);
+            self.emit(TelnetEventKind::Credential {
+                step,
+                credential,
+                username_raw: self.username.clone(),
+                decision: AuthDecision::Reject,
+                attempt: self.attempts,
+            });
+            self.attempts = self.attempts.saturating_add(1);
+        } else if !password {
+            self.username = Some(c.edited);
+        }
+        self.step = self.step.saturating_add(1);
+        if self.step >= steps.len() {
+            self.step = p.login.restart_from.min(steps.len().saturating_sub(1));
         }
     }
 
@@ -1594,6 +2135,13 @@ impl<'a> Engine<'a> {
             hostname: self.p.identity.hostname.clone(),
         });
         let end = self.run_stages().await;
+        self.record_rest(&end).await;
+        // A write that failed, or a client that closed, is how the connection ended, whatever
+        // stopped the engine afterwards.
+        let end = match &self.gone {
+            Some(g) if end != EndReason::Shutdown => g.end.clone(),
+            _ => end,
+        };
         if self.decoder.in_subneg() {
             let (opt, n) = self.decoder.pending_subneg();
             self.anomaly(
@@ -1606,14 +2154,8 @@ impl<'a> Engine<'a> {
             );
         }
         let p = self.p;
-        if let Some(c) = self.editor.take_unterminated(&p.limits.over_long) {
-            let redacted = self.stage == Stage::Login
-                && p.login.steps.get(self.step).map(|s| s.field) == Some(Field::Password);
-            let step = (self.stage == Stage::Login).then_some(self.step);
-            self.line_event(step, &c, redacted);
-        }
-        if !matches!(end, EndReason::WriteTimeout | EndReason::ClientClosed) {
-            let _ = self.flush().await;
+        if self.gone.is_none() {
+            self.flush().await;
             let limit = Duration::from_secs(p.limits.write_timeout_secs);
             let _ = timeout(limit, self.wr.shutdown()).await;
         }

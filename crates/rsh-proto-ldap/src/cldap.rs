@@ -12,22 +12,28 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use indexmap::IndexMap;
+use rsh_base::CapturedCredential;
 
 use crate::ber::{DecodeCtx, frame_len};
 use crate::dn;
 use crate::eval::{EntryView, Evaluator, Tri};
-use crate::events::{AnomalyKind, LdapEvent};
+use crate::events::{AnomalyKind, BindEvent, LdapEvent};
 use crate::filter::Filter;
 use crate::msg::{
-    LdapMessage, LdapResult, PartialAttribute, ProtocolOp, SearchRequest, SearchResultEntry,
-    decode_message, encode_message,
+    BindAuth, BindRequest, LdapMessage, LdapResult, PartialAttribute, ProtocolOp, SearchRequest,
+    SearchResultEntry, decode_message, encode_message,
 };
 use crate::octets::Octets;
 use crate::persona::{
-    CldapDirectory, CldapPolicy, LdapPersona, MatchedDn, Outcome, PersonaError, TemplatePart,
-    expand_template,
+    CldapDirectory, CldapPolicy, ControlKind, LdapPersona, MatchedDn, Outcome, PersonaError,
+    TemplatePart, expand_template,
 };
+use crate::secrets;
+use crate::server::{Holds, holds, refused_credential, unread_event};
 use crate::store::{Attribute, DirectoryStore, Entry, EntryId, Value};
+
+/// protocolError: what a request that gets no answer is recorded with.
+const PROTOCOL_ERROR: i64 = 2;
 
 /// What the caller must do after a datagram.
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +182,96 @@ impl CldapResponder {
         }))
     }
 
+    /// Hides the passwords the filter of `req` asserts, one credential event each.
+    fn take_asserted(&self, id: i64, req: &mut SearchRequest) -> Vec<CldapAction> {
+        let mut taken = Vec::new();
+        secrets::take_from_filter(self.directory.schema(), &mut req.filter, &mut taken);
+        taken
+            .into_iter()
+            .map(|t| {
+                CldapAction::Event(Box::new(LdapEvent::PasswordWrite {
+                    message_id: id,
+                    dn: req.base.clone(),
+                    attribute: String::from_utf8_lossy(&t.attribute.0).into_owned(),
+                    credential: CapturedCredential {
+                        mechanism: "ldap-password-filter".into(),
+                        username: None,
+                        domain: None,
+                        workstation: None,
+                        secret: t.secret,
+                    },
+                }))
+            })
+            .collect()
+    }
+
+    fn holds(&self, bytes: &[u8]) -> Holds {
+        holds(bytes, self.directory.schema().password_names())
+    }
+
+    /// An anomaly about a datagram. One that can hold a secret is named by its length only,
+    /// and its bytes are kept as a credential.
+    fn anomaly(
+        &self,
+        kind: AnomalyKind,
+        detail: &str,
+        bytes: &[u8],
+        raw: Octets,
+    ) -> Vec<CldapAction> {
+        let holds = self.holds(bytes);
+        let (detail, raw, kept) = if holds == Holds::Nothing {
+            (detail.to_owned(), raw, None)
+        } else {
+            (
+                format!("{detail} ({} bytes withheld)", bytes.len()),
+                Octets::default(),
+                unread_event(holds, 0, PROTOCOL_ERROR, false, raw.0),
+            )
+        };
+        let anomaly = LdapEvent::Anomaly {
+            kind,
+            message_id: None,
+            detail,
+            deviations: Vec::new(),
+            raw,
+        };
+        [Some(anomaly), kept]
+            .into_iter()
+            .flatten()
+            .map(|e| CldapAction::Event(Box::new(e)))
+            .collect()
+    }
+
+    /// The record of a bind sent over UDP, which is never answered.
+    fn bind_event(id: i64, req: BindRequest) -> CldapAction {
+        let credential = refused_credential(&req);
+        let (method, mechanism) = match &req.auth {
+            BindAuth::Simple(_) => ("simple", None),
+            BindAuth::Sasl { mechanism, .. } => (
+                "sasl",
+                Some(String::from_utf8_lossy(mechanism).into_owned()),
+            ),
+            BindAuth::Other { tag, .. } => ("other", Some(format!("tag-{tag}"))),
+        };
+        CldapAction::Event(Box::new(LdapEvent::Bind(BindEvent {
+            message_id: id,
+            version: req.version,
+            name: req.name,
+            method: method.to_owned(),
+            mechanism,
+            leg: 1,
+            credential,
+            decision: None,
+            outcome: Outcome::ProtocolError,
+            result_code: PROTOCOL_ERROR,
+            principal: None,
+            entry_dn: None,
+            tls: false,
+            channel_binding: None,
+            layer: None,
+        })))
+    }
+
     /// Handles one datagram from `peer` received at wall-clock `now`.
     pub fn handle_datagram(
         &mut self,
@@ -188,16 +284,9 @@ impl CldapResponder {
         let cap = p.limits.max_event_bytes;
         let raw = Octets(bytes.get(..n.min(cap)).unwrap_or_default().to_vec());
         if n > self.policy.max_request_bytes {
-            return vec![
-                Self::event(peer, None, None, "refused", n, 0),
-                CldapAction::Event(Box::new(LdapEvent::Anomaly {
-                    kind: AnomalyKind::Oversized,
-                    message_id: None,
-                    detail: "cldap request".into(),
-                    deviations: Vec::new(),
-                    raw,
-                })),
-            ];
+            let mut actions = vec![Self::event(peer, None, None, "refused", n, 0)];
+            actions.extend(self.anomaly(AnomalyKind::Oversized, "cldap request", bytes, raw));
+            return actions;
         }
         if !self.allow(now, peer.ip()) {
             return vec![Self::event(peer, None, None, "rate_limited", n, 0)];
@@ -210,32 +299,43 @@ impl CldapResponder {
             None
         };
         let Some(d) = decoded else {
-            return vec![
-                Self::event(peer, None, None, "malformed", n, 0),
-                CldapAction::Event(Box::new(LdapEvent::Anomaly {
-                    kind: AnomalyKind::BadEnvelope,
-                    message_id: None,
-                    detail: "cldap datagram".into(),
-                    deviations: Vec::new(),
-                    raw,
-                })),
-            ];
+            let mut actions = vec![Self::event(peer, None, None, "malformed", n, 0)];
+            actions.extend(self.anomaly(AnomalyKind::BadEnvelope, "cldap datagram", bytes, raw));
+            return actions;
         };
         let id = d.message.message_id;
-        let ProtocolOp::SearchRequest(req) = d.message.op else {
-            return vec![Self::event(peer, Some(id), None, "refused", n, 0)];
+        let req = match d.message.op {
+            ProtocolOp::SearchRequest(req) => req,
+            op => {
+                let mut actions = vec![Self::event(peer, Some(id), None, "refused", n, 0)];
+                // The event of a refused request says nothing of what it carried.
+                actions.extend(match op {
+                    ProtocolOp::BindRequest(req) => Some(Self::bind_event(id, req)),
+                    _ => {
+                        let holds = self.holds(bytes);
+                        unread_event(holds, id, PROTOCOL_ERROR, false, raw.0)
+                            .map(|e| CldapAction::Event(Box::new(e)))
+                    }
+                });
+                return actions;
+            }
         };
         let directory = self
             .policy
             .directory
             .filter(|d| !req.base.is_empty() && req.scope >= 0 && req.scope <= d.max_scope);
+        // A password the filter asserts goes into a credential event; the search itself is
+        // answered on the filter as sent.
+        let mut shown = req.clone();
+        let mut actions = self.take_asserted(id, &mut shown);
         if directory.is_none() && (!req.base.is_empty() || req.scope != 0) {
-            return vec![Self::event(peer, Some(id), Some(&req), "refused", n, 0)];
+            actions.push(Self::event(peer, Some(id), Some(&shown), "refused", n, 0));
+            return actions;
         }
         if directory.is_some() && !p.access.anonymous.search {
-            return vec![Self::event(peer, Some(id), Some(&req), "refused", n, 0)];
+            actions.push(Self::event(peer, Some(id), Some(&shown), "refused", n, 0));
+            return actions;
         }
-        let mut actions = Vec::new();
         let (entry, payloads, tokens) = match directory {
             Some(d) => self.answer_directory(now, id, &req, d),
             None => {
@@ -256,7 +356,7 @@ impl CldapResponder {
             actions.push(Self::event(
                 peer,
                 Some(id),
-                Some(&req),
+                Some(&shown),
                 "amplification_bounded",
                 n,
                 0,
@@ -277,7 +377,7 @@ impl CldapResponder {
         actions.push(Self::event(
             peer,
             Some(id),
-            Some(&req),
+            Some(&shown),
             "answered",
             n,
             total,
@@ -591,10 +691,24 @@ impl CldapResponder {
         let mut tokens = Vec::new();
         let mut outcome = Outcome::Success;
         let mut sent = 0usize;
+        // Subentries show to base-object searches only (RFC 3672 §3).
+        let subentry_class = p.controls.iter().find_map(|s| match &s.kind {
+            ControlKind::Subentries { object_class } if req.scope != 0 => Some(object_class),
+            _ => None,
+        });
         let examine = p.limits.max_examined_entries as usize;
         for eid in cands.into_iter().take(examine) {
             let Some(e) = store.entry(eid) else { continue };
             if hidden_entry(e, eid) {
+                continue;
+            }
+            if let Some(class) = subentry_class
+                && e.get("objectclass").is_some_and(|a| {
+                    a.values
+                        .iter()
+                        .any(|v| v.bytes.eq_ignore_ascii_case(class.as_bytes()))
+                })
+            {
                 continue;
             }
             match ev.eval(

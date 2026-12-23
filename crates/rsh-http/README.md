@@ -81,8 +81,8 @@ missing or duplicate Host, invalid/duplicate/conflicting Content-Length, CL with
 ending in chunked, repeated chunked, unknown or non-canonical codings, TE in HTTP/1.0, unknown
 expectation, every size limit, every chunk-framing error, incomplete at timeout or EOF,
 non-HTTP signatures (TLS, SSLv2, SSH, TPKT, SMB, binary), pipelined data, trailing garbage,
-a request line rejected by the persona's grammar (offset, byte, part), a version accepted
-only by the lenient version syntax, a client half close, and truncation of the list itself.
+a request line or header line rejected by the persona's grammar (offset, byte, part), a
+version accepted only by the lenient version syntax, a client half close, and truncation of the list itself.
 
 ### ResponsePlan
 
@@ -110,17 +110,24 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 | `limits.line_cutoff` | When a line still arriving is cut: `exceeded` (one byte past the limit) \| `certain` (when the line can no longer fit) \| `line_end` (only once its LF arrives) |
 | `on_limit.request_line`, `header_line`, `headers`, `head` | Answer to each head limit: `{type: delegate}` (handler) \| `{type: close}` \| `{type: plan, plan}` |
 | `limits.max_headers`, `max_head` | Physical header lines; whole head |
+| `limits.max_leading_empty_lines`, `on_limit.leading_empty_lines` | Empty lines skipped before a request line (CRLF or bare LF); one more is answered as `on_limit` says. Absent: no limit |
 | `limits.max_body`, `max_body_wire` | Decoded body; body on the wire (chunk overhead) |
 | `limits.max_chunk_line`, `max_trailers` | Chunk-size line; trailer section |
 | `limits.max_anomalies`, `read_chunk` | Anomaly list cap; bytes asked per read |
+| `limits.close_grace_ms`, `close_grace_bytes` | How long, and how much, is still read from a client that can no longer be answered (default 2,000 ms and 256 KiB; 0 reads nothing more) |
+| `limits.stored_request_bytes`, `stored_requests` | For callers that keep each request as an object (the farm): most bytes of one (default 64 KiB, at most 16 MiB; 0 keeps none) and most requests of a connection (default 1,024, at most 65,536). The engine only carries them |
+| `limits.publish_queue`, `publish_queue_bytes` | For callers that record a request behind its answer (the farm): most records of a connection waiting (default 16, 1 to 1,024) and the bytes they hold (default 1 MiB, at most 64 MiB); past either, the next request waits. The engine only carries them |
 | `timeouts.initial_idle`, `keepalive_idle`, `header`, `body` | `{ after_ms, on_fire: close \| delegate \| plan{plan} }` |
 | `timeouts.send_ms`, `max_connection_ms` | Per-write bound; hard lifetime cap (take-over included) |
 | `timeouts.header_start` | Header timer starts at `first_byte` \| `accept` (first request) \| `wait_start` (every request) |
-| `timeouts.header_min_rate`, `body_min_rate` | `{ bytes_per_sec, max_ms? }`: each byte received extends the phase timeout |
+| `timeouts.header_min_rate`, `body_min_rate` | `{ bytes_per_sec, max_ms? }`: each byte received extends the phase timeout; the deadline is also checked between reads |
+| `timeouts.header_before_request_line` | What the header timer does while the request line is incomplete, instead of `header.on_fire` (absent: the same) |
 | `parse.version` | `{ case_insensitive_name, max_digits, leading_zeros }`: which version tokens parse |
-| `non_http.request_line_rules` | Request-line grammar checked byte by byte; the first rejected byte ends the exchange (`invalid_method_byte` cause): byte sets per part (`method`, `target`, `target_first`, `version`, `after_version`, separators), version prefix, bare LF/CR, missing parts, leading empty lines |
+| `non_http.request_line_rules` | Request-line grammar checked byte by byte; the first rejected byte ends the exchange (`invalid_method_byte` cause): byte sets per part (`method`, `target`, `target_first`, `version`, `after_version`, separators), version prefix, `version_pattern` (counted repetitions `[{ set, min, max? }]` after the prefix), `max_method`, `max_version`, `max_target`, `max_separators`, bare LF/CR, missing parts, leading empty lines |
+| `non_http.header_line_rules` | The same for header lines (`header_line_rejected` first, cause `invalid_method_byte`): `name_first`, `name`, `value` byte sets, `max_name`, `empty_name`, `space_before_colon`, `missing_colon`, `obs_fold`, `fold_before_first_field`, `bare_lf`, `cr_requires_lf`. Every default accepts |
 | `interim.expect_continue`, `only_with_body`, `min_version` | Interim responses sent for `Expect: 100-continue` when the handler's `before_body` gives none |
 | `last_request.edits`, `last_request.after` | On the exchange `max_requests` ends: header `set` / `remove` / `add` on the planned head; end replacing `keep_alive` |
+| `edit_interim_responses` | `last_request.edits` apply to that exchange's interim responses too (default: only the final one) |
 | `half_close.detect_ms`, `half_close.on_request` | Look for the client's FIN after each complete request; then `answer` \| `close` \| `plan{plan}` |
 | `linger.on_close`, `close_linger_ms` | Lingering for `after: close`: `never` \| `when_unread` \| `always` |
 | `linger.read_timeout_ms`, `max_bytes`, `shutdown_first` | Lingering stops after an idle read or that many bytes; FIN before or after |
@@ -137,12 +144,22 @@ strings when UTF-8 and as `{"base64": ...}` otherwise; `{"hex": ...}` is accepte
 timeouts that close silently. A product profile sets every field from captures (rule R1).
 Timeout plans and keep-alive after a timeout are treated as close.
 
+## A client that leaves
+
+A write that fails, a send timeout or a read error mean the client cannot be answered. A reset
+does not drop what the kernel had already delivered. The engine reads it, within
+`limits.close_grace_*`, and records every request and the piece left. For each of them it
+emits `unanswered` and then `request_received` or `unparseable` (and `credential`), and asks
+the handler nothing: no `respond`, no `before_body`. A body an early answer did not wait for
+is still drained and reported. An end of stream alone is not a loss: a client that closed only
+its sending side is answered as before.
+
 ## Events
 
 `HttpEvent` (serde, `event`-tagged): `request_received`, `unparseable`, `credential`
 (`Basic` and `Digest` as `CapturedCredential`), `interim_sent`, `response_sent` (bytes, first/last byte
 times, completeness, plan source), `body_drained`, `linger_discarded`, `connection_ended`
-(`HttpSummary` with the `EndReason`). Times are microseconds since connection start, from
+(`HttpSummary` with the `EndReason`), `unanswered` (see above). Times are microseconds since connection start, from
 `Env::monotonic`. The raw stream itself is recorded by the caller wrapping `io`.
 
 ## Verified and not verified
@@ -154,6 +171,16 @@ socket), take-over, `100-continue`, early response with body drain (kept alive, 
 `/usr/bin/curl` (keep-alive reuse, chunked upload with `100-continue`, chunked response with
 extensions and trailers).
 
+`tests/policy_fields.rs` covers the leading-empty-line limit, the two header-timeout
+answers, deadlines against a client whose bytes are always ready (head, body and lingering
+close), interim edits and the counted request-line grammar. The header-line rules are tested
+byte by byte against one-shot delivery, and `tests/props.rs` checks that a head reads the
+same however it is split, with small limits, the cutoff and both grammars. The cutoff and the
+grammars judge only the bytes that arrive before a size limit is noticed. The behaviours these fields are
+for (Apache skipping 2 empty lines and refusing 200; 408 after 20 s once the request line is
+complete, silence before) are known from the captures described in `crates/rsh-lab`; no
+profile sets the fields yet, so this crate's tests are not a comparison with Apache.
+
 **Not verified against any real server**: nothing in this crate encodes a product's
 behaviour, and nothing here has been compared with a reference system. Which limits,
 timeouts, cutoffs and leftover actions a given product uses must come from Golden Lab
@@ -161,16 +188,28 @@ captures. The non-HTTP signatures are protocol record layouts, not product behav
 
 ## Known gaps
 
+* A client that stays but never reads may see the connection close up to 2 s later, and the
+  byte budget of a departed client's requests has no test. Not compared with a capture.
+* Input not yet delivered when a reset arrives is lost: the client never sends it. A request
+  behind an `after: close`, `reset` or `hang` plan of a client that stayed is not read as a
+  request (the recording has its bytes if they were read).
 * Timeouts and delays use tokio's clock (`rsh_base::Env` has no timer); event timestamps use
   `Env`. Tests pause tokio's clock and use an `Env` that follows it.
 * A minimum rate only extends its phase timeout by the bytes received (capped by
-  `max_ms`); there is no separate check of the rate between reads.
+  `max_ms`). No rate is measured over a sliding window.
 * Half close is only seen when `half_close.detect_ms` gives it time to arrive after a
   complete request (or when a read already returned end of stream).
-* The request-line grammar checks bytes one at a time; it has no counted repetitions beyond
-  `max_method` / `max_version`, and header lines have no grammar.
-* `last_request.edits` work on the first 64 KiB of a raw payload; interim responses are not
-  edited.
+* The grammars check bytes one at a time, without backtracking: in `version_pattern` each
+  element takes as many bytes as its set and `max` allow. Chunk-size lines and trailers have
+  no grammar.
+* A header line rejected by its grammar is delivered with the cause `invalid_method_byte`
+  (the cause of every early rejection); the first anomaly tells them apart.
+* Signatures are looked for in the bytes read so far. When the first bytes of another
+  protocol arrive in reads too short to recognise it (1 byte of TLS), the HTTP rules judge
+  them first: a persona with `cutoff_on_invalid_method_byte` or request-line rules reports a
+  bad byte, and `\x00 a\n` is a simple request. Read whole, they are `non_http`. Give both the
+  same answer.
+* `last_request.edits` work on the first 64 KiB of a raw payload.
 * `After::Reset` is a true RST only through `serve_connection_with_abort` (the caller sets
   zero linger); `serve_connection` drops the stream.
 * `Hang` neither reads nor writes; a lingering close reads and discards (counted, not kept).

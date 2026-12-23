@@ -14,7 +14,7 @@ from `rsh_base::Env`.
 | `event` | The event envelope (ECS names plus `rshoney.*`), typed per-dataset payloads, the flat projection |
 | `schema` | JSON Schema generation (`schemas/event.schema.json`) and field-path listing |
 | `persona` | Typed persona fact sheet, YAML loading with precise errors, dotted-path facts, consistency checker |
-| `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, ed25519 signing |
+| `fleet` | Desired state (decoys, sensors, farm nodes, twin pools), validation, the kill list, ed25519 signing |
 | `ports` | Object-safe async traits `EventSink`, `ObjectStore`, `ActorStateStore` (with optional revisions and compare-and-swap), `SecretBox`, plus in-memory doubles |
 | `ocsf` | OCSF exporter driven by the mapping table (`schemas/ocsf-mapping.yaml`, bundled as `data/ocsf-mapping.yaml`) |
 | `vocab` | `Severity` (docs/05 §6), `SourceClass` (docs/06 §4.4), `ResponseSource`, `Fidelity`, `AttackStage`, `ExposureClass` |
@@ -328,17 +328,116 @@ certificates or addresses, and honey accounts without a password or a service.
 
 ## Fleet
 
-`DesiredState {generation, issued_at, decoys, sensors, farm_nodes, twin_pools}` is what the admin
+`DesiredState {generation, issued_at, decoys, sensors, farm_nodes, twin_pools, internal_ranges}` is what the admin
 backend publishes and nodes apply. `validate(now)` reports duplicates, address conflicts,
 addresses not owned by the sensor, unknown sensor groups or twin pools, surface conflicts,
-exposure or controlled callbacks without the required approvals (docs/05 §7), expired callbacks,
-inert twin policies and inverted pool sizes.
+exposure, loosened egress (a fetch proxy or a fake internet) or controlled callbacks without the
+required approvals (docs/05 §7), expired callbacks, inert twin policies and inverted pool sizes.
+
+A decoy is internet-facing when its class says so or any of its addresses is public:
+`is_internal_address` takes private, loopback, link-local, unique-local and documentation
+ranges (and the organisation's `internal_ranges`, a field of the desired state) as internal and
+everything else, carrier-grade NAT included, as public. `validate` asks for two exposure
+approvers on that basis (`Decoy::is_internet_facing`).
+
+Two fields express kill switches in the desired state, and both are absent from the JSON when
+off: `twins_disabled` (no twins, the replica keeps serving) and `Sensor.killed` (the sensor loses
+its authorisation; `state: down` keeps meaning unreachable).
+
+The kill list (`fleet::kill`): `KillList {generation, issued_at, engaged: [{id, scope, target}]}`,
+document kind `rshoney.kill-switches.v1`, scopes `session`, `decoy`, `sensor`, `sensor_group`,
+`twin_farm` and `global`. It is complete (an unlisted switch is released), `engaged` is required,
+unknown fields are ignored, and a scope a node does not know reads as `unknown`: it stops
+everything instead of refusing the list. `issued_at` is what nodes age the list by.
 
 Signing: `SignedDocument {kind, key_id, payload, signature}`. The signed message is
 `"rshoney signed document\0" + kind + "\0" + payload`, so a signature for one document kind is
 never valid for another; verification uses `verify_strict`, a trusted-key map keyed by
 `key_id_for(key)` (first 16 hex digits of the key's SHA-256) and a payload size limit (16 MiB for
 desired state).
+
+### Node catalogue
+
+The desired state names personas and profile releases. It does not carry them. The node
+catalogue does: a second signed document, published with the desired state, that names the
+content by hash. Nodes pull it and the content. The control plane never connects to a node
+(docs/02 §2).
+
+Kind `rshoney.node-catalogue.v1`, in the same `SignedDocument` envelope and under the same
+keys as the desired state (`fleet::catalogue`):
+
+```json
+{"generation": 42, "issued_at": "2026-12-22T10:00:00Z",
+ "personas": [{"id": "prs_…", "sha256": "…", "size": 1830}],
+ "releases": [{"profile": "nginx-1.30.9@1.30.9",
+               "manifest": {"sha256": "…", "size": 2210},
+               "signature": {"sha256": "…", "size": 190}}],
+ "worlds": [{"id": "<world id>", "sha256": "…", "size": 5000}]}
+```
+
+- `generation` is the generation of the desired state published with it. `issued_at` moves
+  when the publication is signed again.
+- `personas[].sha256` is the SHA-256 of the persona as compact JSON. A persona holds honey
+  passwords: it travels only over this signed, node-authenticated path.
+- `releases[].manifest` is the bundle's `manifest.yaml`. Its SHA-256 is the bundle's
+  identity (`ProfileVersion.bundle_sha256`). `signature` is `signature.yaml`, absent for an
+  unsigned bundle. The other files are the ones the manifest lists, fetched by their hash.
+- `worlds[]` name one frozen world per world id that a persona's `world:<id>/…` content roots
+  use. The object is the world's canonical JSON, so its SHA-256 is the `frozen_sha256` of the
+  generation that made it. A node also checks that the world inside has that id. Left out
+  when empty.
+
+Each farm node has its own documents. Its desired state and its catalogue hold only the
+decoys that no `rsh.farm-node` label gives to another node (`on_farm_node`), and what those
+refer to: a node's token reads nothing of the others'. Decoys without the label go to every
+node. The documents have the same kinds and keys as before, and every node's carry the
+generation of the publication they come from.
+
+Both documents name their node (`audience`, the farm node's name), and the desired state lists
+no other farm node. A node refuses a document that names another node. It takes one that names
+none until it has verified one that names it, and refuses it from then on, also after a
+restart (the stored copy says it). `DesiredState` refuses unknown fields: a node built before
+`audience` refuses the new documents, so **nodes are upgraded before the control plane**.
+
+Node endpoints, beside the desired-state URL, with the farm node's token:
+
+| Request | Answer |
+|---|---|
+| `GET …/nodes/catalogue` | The node's signed catalogue. 404: none published. |
+| `GET …/nodes/objects/{sha256}` | The bytes of one object the node's current catalogue names, or of a file of a release it names. Anything else: 404. |
+| `POST …/nodes/report` | A `NodeReport`: the generations held, the release each decoy runs, and failures. |
+
+Refusal rules of a node:
+
+1. The signature is checked first, under a pinned `desired_state.trusted_keys` key and this
+   kind. Only then is the payload parsed. Unknown fields, duplicate entries, a hash that is
+   not 64 lower-case hex digits and a size over its limit are refused.
+2. A generation older than the newest accepted one is refused. The same generation is
+   "unchanged".
+3. A refused, missing or unreachable catalogue changes nothing. The node keeps what it
+   accepted last, also across a restart, where it verifies it again from disk.
+4. An object is used only when its size and SHA-256 are the ones named. A bundle is used
+   only once it is whole: the manifest named by the catalogue, the signature under a pinned
+   `catalog.bundle_keys` key, every file, then the checks a local bundle passes. Objects whose
+   hash matches may be kept before that, so that a large bundle is completed over several
+   polls.
+5. Objects are stored by hash only, in the state directory, readable by the node alone,
+   written under a temporary name and renamed. No path of a document is used as a file path.
+6. A named entry that cannot be fetched or verified keeps the last version of that entry
+   that did verify. A node that never had one does not fall back to a local file: the decoy
+   waits and the node reports why.
+
+Which wins: for a persona, release or world the catalogue names, the delivered content
+wins over local files. Local files serve everything it does not name (a release whose bundle
+was never uploaded, a node with a file-based desired state). The control plane is where
+decoys are defined and reviewed, so a stale file on a node must not replace its content
+silently.
+
+A `NodeReport` holds codes and hashes only, never free text, so no content can leak into it.
+`labelled_only` says the node serves only the decoys labelled for it, `local_content` that it
+takes no personas or releases from the control plane. `desired_generation` is the generation a
+restart would still know, and `desired_state_problems` (`DocumentFailure`) why the node does
+not apply, or could not keep, what it was given.
 
 ## Verified against a real system, and not
 

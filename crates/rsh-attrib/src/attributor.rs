@@ -5,10 +5,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::body::Problems;
 use crate::combine::{
     Attribution, CombineConfig, Contribution, SourceKind, ToolAttribution, combine, combine_kinds,
 };
 use crate::error::RuleError;
+use crate::field;
 use crate::ids::IdsMapping;
 use crate::library::{Library, TimingSpec};
 use crate::limits::Limits;
@@ -59,6 +61,9 @@ pub struct AttributorStats {
     pub templates: usize,
     /// Matcher internals.
     pub matcher: MatcherStats,
+    /// Observations attributed so far whose request parameters were not all read, or would
+    /// be refused by a strict parser (see `http.params_incomplete`).
+    pub params_incomplete: u64,
 }
 
 /// A rule matched by one observation, with its completed sequence steps when it is a
@@ -90,6 +95,8 @@ pub struct Attributor {
     sequence_rules: HashMap<String, (u32, usize)>,
     /// Tool and indicator numbers, by identifiers.
     tool_indicators: HashMap<(String, String), (u32, u32)>,
+    /// See [`AttributorStats::params_incomplete`].
+    params_incomplete: AtomicU64,
 }
 
 impl Attributor {
@@ -174,6 +181,7 @@ impl Attributor {
             sequence_keys,
             sequence_rules,
             tool_indicators,
+            params_incomplete: AtomicU64::new(0),
         })
     }
 
@@ -194,6 +202,7 @@ impl Attributor {
             tools: self.library.tools.len(),
             templates: self.templates.templates().len(),
             matcher: self.matcher.stats(),
+            params_incomplete: self.params_incomplete.load(Ordering::Relaxed),
         }
     }
 
@@ -265,10 +274,15 @@ impl Attributor {
     /// Attributes one observation of a session whose state the caller keeps. `obs.prior` is
     /// ignored. Updates the session's stage tracking.
     pub fn attribute_in_session(&self, obs: &Observation, st: &mut SessionState) -> Attribution {
-        let (cur, matched) = self.observe(obs, st);
+        let (cur, matched, problems) = self.observe(obs, st);
         let limits = &self.cfg.limits;
         let mut contributions: Vec<Contribution> = Vec::new();
         let mut notes = Vec::new();
+        if !problems.is_empty() {
+            self.params_incomplete.fetch_add(1, Ordering::Relaxed);
+            let why: Vec<&str> = problems.names().collect();
+            notes.push(format!("parameters incomplete: {}", why.join(", ")));
+        }
 
         // (a) Signatures, with pack certainty.
         let annotated_packs: Vec<&str> = obs
@@ -426,12 +440,23 @@ impl Attributor {
     }
 
     /// Matches units, advances sequences and records tool hits. Returns the observation's
-    /// position and the signatures matched (with sequence evidence for multi-step ones).
-    fn observe(&self, obs: &Observation, st: &mut SessionState) -> (Hit, Vec<RuleOutcome>) {
+    /// position, the signatures matched (with sequence evidence for multi-step ones) and what
+    /// kept the request parameters from being read in full.
+    fn observe(
+        &self,
+        obs: &Observation,
+        st: &mut SessionState,
+    ) -> (Hit, Vec<RuleOutcome>, Problems) {
         let limits = &self.cfg.limits;
         st.sync_generation(self.generation);
         let cur = st.begin(obs.ts_ms, limits);
-        let units = self.matcher.matched_units(obs, limits);
+        // Read once, whether or not a rule asks: what cannot be read is itself reported.
+        let parsed = obs
+            .http
+            .as_ref()
+            .map(|h| field::params(h, limits, self.matcher.param_names()));
+        let problems = parsed.as_ref().map(|p| p.problems).unwrap_or_default();
+        let units = self.matcher.matched_units(obs, limits, parsed);
         let mut per_rule: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
         for u in units {
             if let Some(unit) = self.matcher.units.get(u as usize) {
@@ -504,7 +529,7 @@ impl Attributor {
                 }
             }
         }
-        (cur, matched)
+        (cur, matched, problems)
     }
 
     /// Tools for the session so far: tool-library indicators plus tools named by

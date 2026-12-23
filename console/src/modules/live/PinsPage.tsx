@@ -1,16 +1,17 @@
 import { BellPlus, Trash2 } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useLocation } from 'react-router';
-import { isApiError, type ApiError } from '@/api';
+import { isApiError, outcomeUnknown, useNotConfigured, type ApiError } from '@/api';
 import type { Pin, PinTargetKind, PinView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import {
   Button,
   Dialog,
   EmptyState,
   ErrorState,
   Field,
+  NotConfiguredNotice,
   Page,
   PageHeader,
   Select,
@@ -56,20 +57,20 @@ function changeError(error: ApiError | unknown): string {
 function CreatePinDialog({
   initialTarget,
   initialId,
-  now,
   onClose,
 }: {
   initialTarget: PinTargetKind;
   initialId: string;
-  now: number;
   onClose: () => void;
 }) {
+  const clock = useClock();
   const create = useCreatePin();
   const toast = useToast();
   const [target, setTarget] = useState<PinTargetKind>(initialTarget);
   const [targetId, setTargetId] = useState(initialId);
   const [note, setNote] = useState('');
   const [days, setDays] = useState(String(DEFAULT_DAYS));
+  const refused = useNotConfigured('pinForNotification');
   const valid = daysValid(days);
   const submit = async () => {
     if (!targetId.trim() || valid === null) return;
@@ -78,7 +79,7 @@ function CreatePinDialog({
       target_id: targetId.trim(),
       note: note.trim() === '' ? null : note,
       // The API's default lifetime is 30 days; another choice is sent explicitly.
-      expires_at: valid === DEFAULT_DAYS ? null : new Date(now + valid * DAY).toISOString(),
+      expires_at: valid === DEFAULT_DAYS ? null : new Date(clock() + valid * DAY).toISOString(),
     };
     try {
       await create.create(pin);
@@ -110,7 +111,8 @@ function CreatePinDialog({
           <Button
             variant="primary"
             loading={create.isPending}
-            disabled={!targetId.trim() || valid === null}
+            disabled={!targetId.trim() || valid === null || !!refused}
+            title={refused?.detail}
             onClick={() => void submit()}
           >
             Pin
@@ -118,6 +120,7 @@ function CreatePinDialog({
         </>
       }
     >
+      <NotConfiguredNotice operation="pinForNotification" consequence="Nothing was pinned." />
       <form
         className={styles.form}
         onSubmit={(e) => {
@@ -177,9 +180,11 @@ function CreatePinDialog({
   );
 }
 
-function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose: () => void }) {
+function EditPinDialog({ id, onClose }: { id: string; onClose: () => void }) {
+  const clock = useClock();
   const pin = usePin(id);
   const replace = useReplacePin();
+  const refused = useNotConfigured('replacePin');
   const remove = useDeletePin();
   const toast = useToast();
   const view = pin.data?.body;
@@ -194,7 +199,9 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
   const save = async () => {
     if (!view || !etag) return;
     const expires =
-      valid !== null ? new Date(now + valid * DAY).toISOString() : (view.spec.expires_at ?? null);
+      valid !== null
+        ? new Date(clock() + valid * DAY).toISOString()
+        : (view.spec.expires_at ?? null);
     try {
       await replace.replace(
         view.id,
@@ -249,7 +256,8 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
             <Button
               variant="primary"
               loading={replace.isPending}
-              disabled={!view || (days !== '' && valid === null)}
+              disabled={!view || (days !== '' && valid === null) || !!refused}
+              title={refused?.detail}
               onClick={() => void save()}
             >
               Save
@@ -257,6 +265,7 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
           </>
         }
       >
+        <NotConfiguredNotice operation="replacePin" consequence="The pin was not changed." />
         {pin.isPending ? (
           <SkeletonText lines={4} />
         ) : pin.isError ? (
@@ -339,7 +348,7 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
  */
 export function PinsPage() {
   const location = useLocation();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const toast = useToast();
   const [query, setQuery] = useSearchParamState('q', '', { replace: false });
   const [editing] = useSearchParamState('pin', '');
@@ -357,20 +366,32 @@ export function PinsPage() {
 
   const deleteMany = async (views: PinView[]) => {
     setConfirmMany(null);
-    let failed = 0;
+    const errors: unknown[] = [];
     for (const v of views) {
       try {
         await remove.remove(v);
-      } catch {
-        failed += 1;
+      } catch (err) {
+        errors.push(err);
       }
     }
+    if (errors.length) void list.refetch();
+    const unknown = errors.filter(outcomeUnknown).length;
+    const refused = errors.length - unknown;
+    const pins = (n: number) => `${n} pin${n > 1 ? 's' : ''}`;
     toast.show({
-      title: failed ? `${failed} pin${failed > 1 ? 's' : ''} could not be deleted` : 'Pins deleted',
-      description: failed
-        ? 'They changed or were deleted meanwhile; the list was reloaded.'
-        : undefined,
-      tone: failed ? 'warning' : 'success',
+      title: unknown
+        ? `${pins(unknown)}: outcome unknown`
+        : refused
+          ? `${pins(refused)} could not be deleted`
+          : 'Pins deleted',
+      description: unknown
+        ? `No answer says whether they were deleted: read the list again before trying again.${
+            refused ? ` ${refused} more could not be deleted.` : ''
+          }`
+        : refused
+          ? 'They changed or were deleted meanwhile; the list was reloaded.'
+          : undefined,
+      tone: errors.length ? 'warning' : 'success',
     });
   };
 
@@ -458,17 +479,11 @@ export function PinsPage() {
         <CreatePinDialog
           initialTarget={creating}
           initialId={prefill}
-          now={now}
           onClose={() => setParams({ new: null, target: null })}
         />
       )}
       {editing && (
-        <EditPinDialog
-          key={editing}
-          id={editing}
-          now={now}
-          onClose={() => setParams({ pin: null })}
-        />
+        <EditPinDialog key={editing} id={editing} onClose={() => setParams({ pin: null })} />
       )}
       {confirmMany && (
         <Dialog

@@ -46,6 +46,13 @@ pub struct DiffOptions {
     pub timing_min_samples: usize,
     /// Allowed relative entropy deficit of a random field.
     pub entropy_slack: f64,
+    /// Compare response times. When false no timing test runs and the report says so.
+    pub timing: bool,
+    /// Probes that send raw bytes to a TLS port and are answered with a TLS flight, with the
+    /// shapes the reference showed. Their answers are compared by shape (record types,
+    /// ServerHello fields but the random values, certificate shape, key exchange parameters):
+    /// no two servers answer a hello with the same bytes, and a decoy has its own certificate.
+    pub tls_flights: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Default for DiffOptions {
@@ -55,6 +62,8 @@ impl Default for DiffOptions {
             timing_alpha: 0.05,
             timing_min_samples: 3,
             entropy_slack: 0.25,
+            timing: true,
+            tls_flights: BTreeMap::new(),
         }
     }
 }
@@ -229,6 +238,9 @@ pub struct DiffReport {
     pub timing_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timing_procedure: Option<TimingProcedure>,
+    /// Response times were not compared at all ([`DiffOptions::timing`] off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timing_skipped: bool,
 }
 
 /// Renders a template for humans: literals escaped, fields as `⟨description⟩`.
@@ -964,6 +976,23 @@ fn merge_literals(parts: Vec<TPart>) -> Vec<TPart> {
     out
 }
 
+/// The answer to a hand-built ClientHello, by the shape of its TLS flight.
+fn compare_flight(rs: &RunState<'_>, shapes: &BTreeSet<String>, findings: &mut Vec<Finding>) {
+    let data = rs.run.step_rx(rs.step);
+    match crate::tlsref::flight_shape(data) {
+        Some(shape) if shapes.contains(&shape) => {}
+        shape => findings.push(finding(
+            Check::Structure,
+            rs,
+            None,
+            None,
+            "the TLS flight differs".into(),
+            shapes.iter().next().cloned(),
+            Some(shape.unwrap_or_else(|| escape_bytes(data, 100))),
+        )),
+    }
+}
+
 fn compare_response(
     ctx: &Ctx<'_>,
     rs: &mut RunState<'_>,
@@ -1129,6 +1158,37 @@ fn cross_run_checks(ctx: &Ctx<'_>, collected: &Collected, findings: &mut Vec<Fin
     }
 }
 
+/// What the reference writes identically in one answer (see `Field::same_as`), the candidate
+/// writes identically too: each value drawn on its own would pass its class and give the page
+/// away.
+fn compare_equal_values(ctx: &Ctx<'_>, rs: &RunState<'_>, findings: &mut Vec<Finding>) {
+    let mut ids: Vec<&String> = rs.values.keys().collect();
+    ids.sort();
+    for id in ids {
+        let Some(f) = ctx.fields.get(id.as_str()) else {
+            continue;
+        };
+        let Some(first) = &f.same_as else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (rs.values.get(first), rs.values.get(id)) else {
+            continue;
+        };
+        if a != b {
+            findings.push(Finding {
+                check: Check::Variables,
+                step: Some(f.step),
+                run: Some(rs.run.run.run.clone()),
+                segment: Some(f.segment.clone()),
+                field: Some(f.id.clone()),
+                message: format!("differs from {first}, which every reference run writes the same"),
+                expected: Some(escape_bytes(a, 60)),
+                actual: Some(escape_bytes(b, 60)),
+            });
+        }
+    }
+}
+
 fn compare_probe(
     ctx: &Ctx<'_>,
     pm: &ProbeModel,
@@ -1183,18 +1243,22 @@ fn compare_probe(
         }
         for resp in &pm.responses {
             rs.step = resp.step;
-            compare_response(
-                ctx,
-                &mut rs,
-                resp,
-                pm.transport,
-                &mut collected,
-                &mut findings,
-            );
+            match ctx.opts.tls_flights.get(&pm.probe) {
+                Some(shapes) => compare_flight(&rs, shapes, &mut findings),
+                None => compare_response(
+                    ctx,
+                    &mut rs,
+                    resp,
+                    pm.transport,
+                    &mut collected,
+                    &mut findings,
+                ),
+            }
             if let Some(us) = run.run.step(resp.step).and_then(|s| s.response_us) {
                 timing.entry(pm.route_class.clone()).or_default().push(us);
             }
         }
+        compare_equal_values(ctx, &rs, &mut findings);
     }
     cross_run_checks(ctx, &collected, &mut findings);
     let mut checks = BTreeMap::new();
@@ -1242,8 +1306,22 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
         .collect();
     let passed = probes.iter().filter(|p| p.passed).count();
     let total = probes.len();
+    // A class compares like with like: when the candidate ran some of its probes, only the
+    // reference's samples of those probes count (a probe it did not run, such as a TLS probe a
+    // TCP replay skips, adds no sample to either side; its absence fails the byte comparison
+    // instead). A class none of whose probes ran is listed with the reference's samples only.
+    let ran = |probe: &str| cand.runs.iter().any(|r| r.run.probe == probe);
+    let classes_run: std::collections::BTreeSet<&str> = an
+        .probes
+        .iter()
+        .filter(|pm| ran(&pm.probe))
+        .map(|pm| pm.route_class.as_str())
+        .collect();
     let mut ref_timing: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for pm in &an.probes {
+        if classes_run.contains(pm.route_class.as_str()) && !ran(&pm.probe) {
+            continue;
+        }
         for r in &pm.responses {
             ref_timing
                 .entry(pm.route_class.clone())
@@ -1251,7 +1329,11 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
                 .extend(r.response_us.iter().copied());
         }
     }
-    let (timing, timing_passed, timing_procedure) = timing_family(&ref_timing, &cand_timing, opts);
+    let (timing, timing_passed, timing_procedure) = if opts.timing {
+        timing_family(&ref_timing, &cand_timing, opts)
+    } else {
+        (Vec::new(), None, None)
+    };
     DiffReport {
         schema: DIFF_SCHEMA.to_owned(),
         tool: format!("rsh-lab {}", env!("CARGO_PKG_VERSION")),
@@ -1283,6 +1365,7 @@ pub fn diff(an: &Analysis, cand: &Captures, opts: &DiffOptions) -> DiffReport {
         timing,
         timing_passed,
         timing_procedure,
+        timing_skipped: !opts.timing,
     }
 }
 

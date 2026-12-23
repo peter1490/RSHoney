@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use common::*;
 use ed25519_dalek::SigningKey;
-use rsh_edge::control::{DesiredState, sign_document, verify_document};
+use rsh_edge::config::ControlConfig;
+use rsh_edge::control::{Controller, DESIRED_STATE_KIND, sign_document};
 use rsh_edge::event::{ConfigSource, EdgeEvent};
 use rsh_edge::keys::PrivateKey;
 use rsh_edge::sensor::CaptureOutcome;
@@ -17,22 +18,55 @@ use rsh_edge::tunnel::TunnelState;
 
 const NEW_DECOY: [u8; 4] = [198, 51, 100, 99];
 
-fn desired(w: &World, version: u64) -> DesiredState {
-    let cfg = w.sensor.config();
-    let mut decoys = cfg.decoys.clone();
-    decoys.push("198.51.100.99/32".parse().expect("net"));
-    DesiredState {
-        version,
-        sensor_id: cfg.sensor_id.clone(),
-        expires_at: None,
-        decoys,
-        farm_nodes: cfg.farm_nodes.clone(),
-        selection_seed: cfg.selection_seed,
-        capture_caps: None,
-        reply_caps: None,
-        claim: None,
-        path: None,
-    }
+/// A desired-state document for the running sensor, signed as the control plane signs it:
+/// the sensor's addresses plus one more, all exposed.
+fn desired(w: &World, generation: u64, key: &SigningKey) -> Vec<u8> {
+    let addresses = ["198.51.100.20", "198.51.100.99", "2001:db8::20"];
+    let state = serde_json::json!({
+        "generation": generation,
+        "issued_at": "2027-01-15T07:59:00Z",
+        "decoys": [{"addresses": addresses, "sensor_group": "dmz", "lifecycle": "active"}],
+        "sensors": [{
+            "group": "dmz", "addresses": addresses, "state": "active",
+            "tunnel_public_key": w.sensor_key.public_key().to_base64(),
+        }],
+        "farm_nodes": [{"name": "farm-a", "state": "active"}],
+    });
+    sign_document(DESIRED_STATE_KIND, state.to_string(), key, "test-key")
+}
+
+fn controller(w: &World, key: &SigningKey) -> Controller {
+    let public: String = key
+        .verifying_key()
+        .to_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let control = ControlConfig {
+        url: "https://control.example/".to_owned(),
+        trusted_keys: [("test-key".to_owned(), public)].into(),
+        token_file: "/nonexistent".into(),
+        state_file: None,
+        max_age_secs: 0,
+        max_clock_skew_secs: 300,
+        ca_file: None,
+        interval_secs: 60,
+        timeout_secs: 5,
+        max_document_bytes: 64 * 1024,
+        apply_grace_secs: 60,
+        kill_url: None,
+        kill_state_file: None,
+        kill_interval_secs: 15,
+        kill_max_age_secs: 300,
+        kill_warn_secs: 300,
+        kill_current_secs: 300,
+    };
+    Controller::new(
+        &control,
+        w.sensor.config().clone(),
+        w.sensor_key.public_key(),
+    )
+    .expect("controller")
 }
 
 #[test]
@@ -44,25 +78,22 @@ fn signed_document_is_verified_and_applied_without_reconnecting() {
     assert_eq!(w.capture(&p), CaptureOutcome::NotDecoy, "not a decoy yet");
 
     let sk = SigningKey::from_bytes(&[42u8; 32]);
-    let doc = sign_document(&desired(&w, 7), &sk);
-    let state = verify_document(
-        &doc,
-        &sk.verifying_key(),
-        64 * 1024,
-        "edge-test-1",
-        w.sensor.config_version(),
-        std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
-    )
-    .expect("valid document");
-    let candidate = state.apply_to(w.sensor.config());
+    let doc = desired(&w, 7, &sk);
+    let mut controller = controller(&w, &sk);
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let change = controller
+        .accept(&doc, w.sensor.config(), w.sensor.config_version(), now)
+        .expect("valid document")
+        .expect("a change");
+    assert!(change.widens, "a new address");
     w.sensor
-        .apply(
-            candidate,
-            state.version,
-            ConfigSource::ControlPlane,
+        .apply_change(
+            change.candidate,
+            change.generation,
             Some(Duration::from_secs(60)),
         )
         .expect("applied");
+    controller.applied(change.generation, &doc).expect("kept");
     assert_eq!(w.sensor.config_version(), 7);
     assert!(
         w.s_obs
@@ -84,17 +115,18 @@ fn signed_document_is_verified_and_applied_without_reconnecting() {
     }
     assert_eq!(w.sensor.config_version(), 7);
 
-    // The same document again is a replay: refused by version.
+    // The same document again changes nothing, an older one is refused.
     assert!(
-        verify_document(
-            &doc,
-            &sk.verifying_key(),
-            64 * 1024,
-            "edge-test-1",
-            w.sensor.config_version(),
-            std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
-        )
-        .is_err()
+        controller
+            .accept(&doc, w.sensor.config(), w.sensor.config_version(), now)
+            .expect("the applied document")
+            .is_none()
+    );
+    let older = desired(&w, 6, &sk);
+    assert!(
+        controller
+            .accept(&older, w.sensor.config(), w.sensor.config_version(), now)
+            .is_err()
     );
 }
 

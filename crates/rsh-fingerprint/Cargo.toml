@@ -11,8 +11,9 @@ publish.workspace = true
 default = []
 # JA4+ extended family (JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, JA4L/JA4LS, JA4D, JA4N). These
 # methods are published by FoxIO
-# under the FoxIO License 1.1, separate from the BSD-licensed JA4 TLS client fingerprint. The
-# licence has not been cleared for this project yet: keep this feature OFF unless it has been.
+# under the FoxIO License 1.1 (https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE), separate from
+# the BSD-licensed JA4 TLS client fingerprint. It allows internal business use only: do not turn
+# this on in anything that is sold or run as a service for others.
 ja4plus = []
 
 [dependencies]
@@ -28,6 +29,9 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+bytes = { workspace = true }
+h2 = "0.4.21"
+http = "1.6.0"
 proptest = { workspace = true }
 rcgen = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

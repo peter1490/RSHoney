@@ -8,6 +8,8 @@ description: "nginx 1.28.3, persona northwind (www.northwind-trading.example)"
 product:
   name: nginx
   version: "1.28.3"
+  # Where the image itself says its version (checked against what runs).
+  version_env: NGINX_VERSION
   server_header: nginx/1.28.3
   image: nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236
   os: "Alpine Linux 3.23.3, container"
@@ -17,6 +19,10 @@ product:
   deployment:
     compose: lab/refs/nginx-1.28.3/compose.yaml
     service: web-a
+    # fresh_server probes (corpus format 2): restart this service's container before each run.
+    # The socat gateway accepts at once, so the settle pause is what lets the server start.
+    restart: [docker, restart, rshlab-nginx-1-28-3-web-a-1]
+    restart_settle_ms: 3000
     network: rshlab-nginx-1-28-3_lab
     internal_http: web-a:80
     internal_https: web-a:443

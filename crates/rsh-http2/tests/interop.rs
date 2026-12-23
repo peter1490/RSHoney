@@ -9,7 +9,10 @@ use std::sync::Arc;
 use bytes::Bytes;
 use common::*;
 use rsh_base::ConnInfo;
-use rsh_http2::{H2Persona, Response, ResponsePlan, serve_connection};
+use rsh_http2::{
+    H2Event, H2Persona, PriorityMode, PriorityShare, PushPlacement, PushPolicy, PushPromiseSpec,
+    PushRule, Response, ResponsePlan, serve_connection,
+};
 use tokio::net::{TcpListener, TcpStream};
 
 fn app() -> Arc<TestHandler> {
@@ -133,6 +136,17 @@ async fn h2_crate_client_alpha() {
     h2_client_session(alpha()).await;
 }
 
+/// Whole bodies arrive intact when the proportional scheduler divides them.
+#[tokio::test]
+async fn h2_crate_client_proportional_sharing() {
+    for priority in [PriorityMode::Rfc7540, PriorityMode::Rfc9218] {
+        let mut p = alpha();
+        p.data.priority = priority;
+        p.data.priority_share = PriorityShare::Proportional;
+        h2_client_session(p).await;
+    }
+}
+
 #[tokio::test]
 async fn h2_crate_client_beta() {
     h2_client_session(beta()).await;
@@ -208,4 +222,41 @@ async fn curl_h2c_upgrade() {
     assert!(out.starts_with("HTTP/1.1 101 Switching Protocols"), "{out}");
     assert!(out.contains("HTTP/2 200"), "{out}");
     assert!(out.ends_with("hello /upgraded"), "{out}");
+}
+
+/// curl announces `SETTINGS_ENABLE_PUSH = 0`: a persona that pushes promises it nothing.
+#[tokio::test]
+async fn curl_is_not_pushed_to() {
+    if !curl_with_http2().await {
+        eprintln!("skipping: {CURL} with HTTP/2 support not available");
+        return;
+    }
+    let mut p = alpha();
+    p.push = Some(PushPolicy {
+        placement: PushPlacement::BeforeHeaders,
+        pseudo_order: [":method", ":scheme", ":authority", ":path"]
+            .map(String::from)
+            .to_vec(),
+        copy_headers: vec![],
+        max_per_response: 1,
+        max_per_connection: 1,
+        urgency: 3,
+        incremental: false,
+        rules: vec![PushRule {
+            path: "/*".into(),
+            method: "GET".into(),
+            statuses: vec![],
+            promises: vec![PushPromiseSpec::get("/style.css")],
+        }],
+    });
+    let h = app();
+    let addr = serve(p, Arc::clone(&h)).await;
+    let out = curl(&["--http2-prior-knowledge", &format!("http://{addr}/page")]).await;
+    assert!(out.ends_with("hello /page"), "{out}");
+    assert_eq!(h.requests().len(), 1, "no promised request was made");
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, H2Event::PushPromised { .. }))
+    );
 }

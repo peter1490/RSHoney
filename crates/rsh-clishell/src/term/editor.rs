@@ -8,6 +8,8 @@ use super::translate_newlines;
 /// Result of asking the engine to complete the word before the cursor.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompletionResult {
+    /// Bytes before the cursor to erase first (a completion that replaces the word).
+    pub erase: usize,
     /// Bytes to insert at the cursor.
     pub insert: Vec<u8>,
     /// Text to print on its own lines before the prompt and line are redrawn.
@@ -479,6 +481,9 @@ impl LineEditor {
             EditAction::Complete => {
                 let before = self.buf.get(..self.cursor).unwrap_or_default().to_vec();
                 let r = assist.complete(&before);
+                for _ in 0..r.erase.min(self.cursor) {
+                    self.erase_back(out);
+                }
                 self.insert(&r.insert, out);
                 if r.bell {
                     self.bell(out);

@@ -370,13 +370,19 @@ fn suricata(spec: &DraftSpec, rc: &RenderCtx<'_>) -> Result<String, RenderError>
                 } else {
                     http = true;
                 }
-                let bytes = condition_bytes(c).unwrap_or_default();
+                let mut bytes = condition_bytes(c).unwrap_or_default();
+                // Suricata lower-cases the `http.host` buffer and refuses a rule that looks
+                // for capitals in it or says `nocase` of it.
+                let lowered = f == DraftField::HttpHost;
+                if lowered {
+                    bytes.make_ascii_lowercase();
+                }
                 let mut o = format!(
                     "{}; content:\"{}\";",
                     suricata_buffer(f),
                     suricata_content(&bytes)
                 );
-                if c.nocase {
+                if c.nocase && !lowered {
                     o.push_str(" nocase;");
                 }
                 match c.op {

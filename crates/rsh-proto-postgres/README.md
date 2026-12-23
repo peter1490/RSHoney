@@ -17,6 +17,12 @@ pub async fn serve_connection(
 
 pub trait PgHandler: Send + Sync + 'static {
     fn on_event(&self, conn: &ConnInfo, event: &PgEvent);
+    /// A credential event: `false` when it could not be kept, and the engine then cuts its
+    /// password from nothing. Default: `on_event`, kept.
+    fn on_credential(&self, conn: &ConnInfo, event: &PgEvent) -> bool;
+    /// Awaited before the next message, within a bound: a caller whose queue is full slows
+    /// the client here instead of dropping credentials. Default: at once.
+    fn wait_for_room(&self) -> BoxFuture<'_, ()>;
     fn tls_upgrader(&self) -> Option<&dyn TlsUpgrader>;
     fn auth_policy(&self) -> &dyn AuthPolicy;
     fn responder(&self) -> &dyn QueryResponder;
@@ -50,6 +56,8 @@ pub struct FallbackResponder; pub struct MissResponder;
 pub trait UploadSink { fn open(..) -> BoxFuture<Result<Box<dyn UploadWriter>, SinkError>>; }
 pub struct MemoryUploadSink; pub struct NullUploadSink;
 pub fn default_classifier() -> Arc<Classifier>;  // heuristics/postgres.yaml
+pub fn types::text_to_binary(type_oid: u32, text: &[u8]) -> Option<Vec<u8>>;
+pub fn codec::parse_oauth_initial(data: &[u8]) -> Option<&[u8]>;   // RFC 7628 `auth` value
 ```
 
 Events (`PgEvent { seq, elapsed_ms, kind }`, serde, tagged `type`): `session_start`,
@@ -59,7 +67,30 @@ channel-binding data), `credential` (`rsh_base::CapturedCredential` + decision +
 `login_complete`, `statement` (raw, normalised, classification, outcome), `miss` (raw,
 normalised, literal-normalised, bound parameters, full session state), `prepared`, `bound`,
 `function_call`, `setting_changed`, `upload_start`/`upload` (origin, SHA-256, size, stored,
-truncated), `anomaly`, `timeout`, `session_end`.
+truncated), `anomaly`, `timeout`, `unanswered`, `session_end`.
+
+A statement's outcome is `not_run` when it was received and not run: an earlier statement of
+the same `Query` failed, the message was skipped after an error in the extended protocol, or
+the client was gone.
+
+### A client that leaves
+
+A client may send everything at once and close, or reset. A reply that cannot be written does
+not end the session: `unanswered` is emitted before the first record of what follows, and what
+had been sent is read and recorded, within `limits.close_grace_ms` (default 2000) and
+`limits.close_grace_bytes` (default 256 KiB). Nothing is written, asked of the responder or
+applied:
+
+- statements are `not_run`; `Parse` keeps the statement so that `Bind` values are recorded. A
+  statement of the extended protocol is recorded once: at its `Execute`, or, never executed, at
+  the end of the session;
+- a `function_call` says `answered: false`; `COPY` data is kept as one upload;
+- passwords are reported as credentials, and uploads are kept;
+- an unfinished `Query` or `Parse` is recorded with an `anomaly` (`malformed`);
+- an authentication round that would need an answer from the client ends the exchange.
+
+When the server ends the session itself, what it had already received behind the startup is
+recorded the same way, without reading more.
 
 Modules shared verbatim with `rsh-proto-mysql`: `sqltok` (tolerant tokenizer with
 `Dialect::POSTGRES`/`MYSQL`, statement splitter, normaliser), `template`, `upload`,
@@ -71,23 +102,34 @@ Modules shared verbatim with `rsh-proto-mysql`: `sqltok` (tolerant tokenizer wit
 |---|---|
 | `facts` | Free values for templates (`{fact.version}`) |
 | `protocol` | Minor versions offered, whether `NegotiateProtocolVersion` is sent and whether it carries the whole version (`negotiate_full_version`), default parameter type, `ParameterStatus` after a `SET` that changes nothing (`report_unchanged_settings`), tag of a resumed portal (`resumed_portal_tag`: `total` / `last_batch`) |
-| `startup` | Packet size bounds and what to do outside them, identifier truncation, special options, unknown-option error, `replication` values (physical / logical / off, invalid-value error), **ParameterStatus list in order** (templated), backend key pid range and secret length (by protocol minor: `secret_len_by_minor`) |
+| `startup` | Packet size bounds and what to do outside them, identifier truncation, special options, unknown-option error, **ParameterStatus list in order** (templated), backend key pid range and secret length (by protocol minor: `secret_len_by_minor`) |
+| `startup.replication` | Values (physical / logical / off, invalid-value error); `role_denied_error` with `roles` (superusers always may); on replication connections `extended_query_error` and `function_call_error`; on physical ones `physical_sql_error` for SQL and `commands` (the only first words offered to the responder, besides `SHOW`). Each unset key leaves that refusal off |
 | `tls` | SSLRequest answer, direct TLS (+ required ALPN), early data after the request (`reject` with error / `discard` / `carry`), repeated-request error or refusal (`refuse_repeated_requests`), GSSENCRequest answer (`gssenc.answer`: `refuse` = `N`, `accept` = `G`, then the token length is read and the connection closed: there is no GSSAPI acceptor) |
-| `auth.rules` | First match wins on connection type, databases, users, physical replication (`replication`) → `trust`, `reject`, `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, with an optional error key |
+| `auth.rules` | First match wins on connection type, databases, users, physical replication (`replication`) → `trust`, `reject`, `password`, `md5`, `scram-sha-256`, `gss`, `sspi`, `oauth`, with an optional error key |
 | `auth.scram` | Iterations (≤ 100 000), salt length, **per-decoy salt seed** (stable mock salts for unknown users), nonce length, mechanisms offered without/with TLS, `tls_server_end_point` hash (hex, RFC 5929 digest of the decoy certificate), policy when the binding cannot be verified, `saslprep` (RFC 4013 on known passwords before key derivation; falls back to the raw bytes as PostgreSQL does) |
 | `settings` | Every GUC the decoy knows: templated initial value (per user: `per_user`), read-only, reported, error for `SET` (`set_error`, unless `startup_allowed` at startup), error for roles not in `superusers` (`non_superuser_error`) and for their `SHOW` (`show_error`), keyword grammar (`keywords`: slots, canonical spellings, implied values, invalid / syntax / conflict errors) |
 | `superusers`, `custom_settings` | Roles with the superuser attribute; whether dotted (extension) setting names are accepted |
 | `databases`, `database_errors` | Databases that exist; databases refused after authentication, with their error |
-| `limits` | Message size per type class, auth message size and its own action (`auth_oversized`), oversized action, engine buffer bound and whether a message over it but within the product limit is drained (`engine_drain`), startup options, fields, statements per query, tokens, prepared statements, portals, upload cap, total input, event text size |
+| `limits` | Message size per type class, auth message size and its own action (`auth_oversized`), oversized action, engine buffer bound and whether a message over it but within the product limit is drained (`engine_drain`), startup options, fields, statements per query, tokens, prepared statements, portals, upload cap, total input, event text size, `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left) |
 | `timeouts` | Authentication, idle, idle-in-transaction (each with optional error), session |
 | `pacing` | Delay before AuthenticationOk, after a failure, per query (range) |
 | `clock` | UTC offset for `{now:…}` |
-| `cursors` | SQL cursors (`DECLARE`/`FETCH`/`MOVE`/`CLOSE`, `Execute` with a row limit on a cursor's portal): tags, errors (missing, exists, outside a block, backward on `NO SCROLL`, not a query), whether `SCROLL` is the default, `max_cursors`. Absent: cursor statements go to the responder as before |
-| `roles` | Settings that follow `SET ROLE` / `SET SESSION AUTHORIZATION`: `role_setting` (value: the role or `no_role_value`), `session_setting`, `follow_role` (re-rendered from `per_user` for the new role) |
+| `cursors` | SQL cursors (`DECLARE`/`FETCH`/`MOVE`/`CLOSE`, `Execute` with a row limit on a cursor's portal): tags, errors (missing for `FETCH` and, if different, for `CLOSE`; exists; outside a block; reading backwards on `NO SCROLL` and, if different, rewinding; not a query, with `{token}` and `{position}`), whether `SCROLL` is the default, `max_cursors`. Absent: cursor statements go to the responder |
+| `roles` | Settings that follow `SET ROLE` / `SET SESSION AUTHORIZATION`: `role_setting` (value: the role or `no_role_value`), `session_setting`, `follow_role` (re-rendered from `per_user` for the new role). `switching`: the engine answers those statements itself (roles that exist, `members`, three errors, tags). Absent: the responder answers them |
 | `auth.gss` | GSSAPI/SSPI methods: whether tokens go to the handler's token exchange, most tokens, largest token message |
+| `auth.oauth` | `oauth` method: `error_result`, the RFC 7628 JSON sent to a client with no token or a refused one (a template: write its braces `{{` `}}`), and the largest token message |
 | `errors` | Every error: ordered fields (`S V C M D H P R …`, templated), raw bytes, or a pre-3.0 text (`legacy`); `fatal`. Required keys in `REQUIRED_ERRORS`; optional keys and their fallbacks in `OPTIONAL_ERRORS` |
 
 Every field added for PostgreSQL 18.7 has a serde default that keeps the earlier behaviour.
+
+### Transactions
+
+Settings, custom settings, `SET ROLE` and `SET SESSION AUTHORIZATION` follow the transaction:
+`ROLLBACK` or an error undoes them, `SET LOCAL` ends with the block, and outside a block
+`SET LOCAL` only warns (`set_local_no_transaction`). `ParameterStatus` goes out before
+`ReadyForQuery` and only for a value that changed (unless `report_unchanged_settings`). `RESET`
+returns to what the startup packet set. A cursor or `SET LOCAL` in a `Query` of several
+statements counts as inside a block.
 
 ## Descriptor (`rsh-pg-exchanges/1`)
 
@@ -114,84 +156,118 @@ normalised → literals → prefix → pattern; a multi-statement query is first
 | `md5` | `ChallengeResponse{scheme:"postgres-md5"}`, `crackable` = `$postgres$<user>*<salt hex>*<hash hex>` (hashcat mode 11100) | against `AuthPolicy::known_password` |
 | `scram-sha-256[-plus]` | `ChallengeResponse{scheme:"scram-sha-256[-plus]"}`, challenge = AuthMessage, response = ClientProof; `crackable: None` (no standard cracking format) | proof checked against `known_password`; server signature sent only on success |
 | `gss`, `sspi` | NTLM / SPNEGO tokens: through the handler's `TokenExchangeFactory` (its credential and decision); other tokens (Kerberos): `ChallengeResponse{scheme:"gss-kerberos"…, response = token}` | exchange or policy |
+| `oauth` (OAUTHBEARER) | mechanism `oauthbearer`, the bearer token as `Plaintext` (or `PlaintextBytes`), cut to `max_event_bytes`. A discovery request (empty `auth`) records no credential | policy decides; the token is not validated |
 | GSSENCRequest accepted | first token as `ChallengeResponse{scheme:"kerberos"/"spnego"/…}`, rejected | no |
 
 Accept requires both the policy and a successful verification for challenge-response methods.
+
+### Passwords written in statements
+
+`secrets::find` finds the passwords a statement sets (`IDENTIFIED …`, `…password = '…'`, and
+connection strings and URLs inside strings). The engine reports each one as a credential and,
+when `on_credential` kept it, cuts it from its events. Literals are decoded as the manuals describe: `E'…'` escapes, `U&'…'`
+with `UESCAPE`, character set introducers (`_utf8mb4'…'`) and hexadecimal. An unquoted value
+ends at a space in a libpq connection string, at `;` in an ODBC one and at `&` in a URL query.
+These rules were not compared with a server.
+
+A caller that takes other text from a statement (a target, a file name, an object name) cuts it
+with `Found::cut_value`. A string continued over lines or comments, as the server joins it, is one password.
+A part of a concatenation (`'a' || 'b'`, `CONCAT(…)`) is not read as one: nothing is reported
+and nothing cut. A password written another way is not found.
 
 ## What is verified against real software, and what is not
 
 ### Clients
 
-`tokio-postgres` 0.7.19 logs in with SCRAM-SHA-256, MD5, clear-text and SCRAM-SHA-256-PLUS
-over TLS (`tokio-postgres-rustls`), runs simple and prepared queries with binary results and
-COPY FROM STDIN; `psql` 18 (official `postgres:18-alpine` image, client only) does the same
-plus `\bind` and `\copy`, with libpq's channel binding. SCRAM against the RFC 7677 vector; MD5
-against an independent computation.
+`tokio-postgres` 0.7 logs in with SCRAM-SHA-256, MD5, clear-text and SCRAM-SHA-256-PLUS over
+TLS (`tokio-postgres-rustls`), runs simple and prepared queries with binary results and COPY
+FROM STDIN, moves SQL cursors and switches roles over both query protocols, and cancels a
+waiting statement with its cancel token (`tests/session_features.rs`). `psql` 18 (official
+`postgres:18-alpine` image, client only) logs in the same ways, uses `\bind` and `\copy`, runs
+the cursor and role statements, shows the replication refusals, and for `oauth` reads the error
+result and goes on to fetch the discovery document it names (no issuer exists, so no token is
+ever sent by a real client). SCRAM against the RFC 7677 vector; MD5 against an independent
+computation. GSSAPI and replication refusals are tested with hand-made protocol messages; no
+Kerberos client was run.
 
 ### PostgreSQL 18.7: `tests/fixtures/captured-postgres-18.7/`
 
-The only captured product profile. `persona.yaml` and `exchanges.yaml` hold values read from
-the answers of PostgreSQL 18.7 (official `postgres:18.7-alpine3.25` image, lab reference
-`postgres-18.7`); `PROVENANCE.md` gives the image digest, the dates, the commands and what each
-value comes from. Verified:
+The only captured product profile. `persona.yaml`, `exchanges.yaml` and `binary-types.json`
+hold values read from the answers of PostgreSQL 18.7 (official `postgres:18.7-alpine3.25`
+image, lab reference `postgres-18.7`); `PROVENANCE.md` gives the image digest, the dates, the
+commands and what each value comes from. Verified:
 
-- **148 scripted conversations** (`scenarios.yaml`): every backend message is byte for byte the
+- **172 scripted conversations** (`scenarios.yaml`): every backend message is byte for byte the
   same as the reference's, after masking only what the reference varies itself (SCRAM nonce,
-  salt and signature; BackendKeyData; one table OID). Each scenario runs as `postgres`
-  (superuser) and, where roles matter, as `reporting` (ordinary role). Test:
-  `tests/captured_postgres_18_7.rs`, `engine_answers_like_the_reference`, in process, no
-  Docker. Covered:
-  - start-up: SSLRequest (`N`), GSSENCRequest (`G`, then the token length: 0 or more than
-    65 532 bytes closes, a token closes), both repeated, protocol 3.0, 3.1, 3.2 (32-byte cancel
-    key), 3.9 and `_pq_.` options (NegotiateProtocolVersion), 2.0 (pre-3.0 error text) and 4.0,
-    the version checked before the option layout, CancelRequest (3.0 and 3.2), startup packet
-    length 7 / 8 / 10 004 / 10 005, missing terminator, no user, unknown options, GUC options and
-    `-c` options of each setting context, invalid values, `replication` (every value form),
-    template0 / template1, unknown role and database;
-  - authentication: SCRAM-SHA-256 only (iterations 4096, 16-byte salt, 18-byte server nonce),
-    wrong password, unknown role (mock challenge), wrong mechanism, `-PLUS` without TLS,
-    channel-binding flags, authzid, wrong nonce, malformed message, a password message instead
-    of SASL, a query before authentication, a 1 025-byte SASL message, no added delay;
-  - after login: `ParameterStatus` set and order for each role, `SELECT version()`, `SHOW` of
-    common settings and `SHOW ALL` for each role (24 settings only a superuser may examine),
-    `SET`/`RESET` of every setting context, DateStyle and log_min_messages keywords, the psql
-    catalogue queries of `\l \dt \du \d \d shipments`, `COPY … FROM PROGRAM` / `TO PROGRAM`,
-    `CREATE EXTENSION`, `lo_import` / `lo_export` / `lo_unlink`, `pg_read_file`, `ALTER USER`,
-    `CREATE FUNCTION … LANGUAGE C`, `SET ROLE`, COPY FROM STDIN / CopyFail / TO STDOUT,
-    transaction verbs in and out of a block, an error inside a block (25P02) and recovery;
-  - extended protocol: Parse / Bind / Describe / Execute / Sync, parameter descriptions and
-    type OIDs, row descriptions, text and binary results, `Execute` with a row limit and
-    PortalSuspended, duplicate and missing statements and portals, wrong parameter count,
-    several statements in one Parse, error recovery up to Sync;
-  - limits: small messages 10 000 bytes, Query / Parse / Bind / FunctionCall / CopyData
-    0x3ffffffe, SASL messages 1 024, unknown message types, 60 s authentication timeout.
-- **Golden Lab corpus gate** (`lab/corpus/postgres`, 60 probes, 5 repetitions):
-  `rsh-lab diff` / `rsh-lab score` against the engine served by `examples/lab_candidate.rs`
-  behind a gateway like the reference's (see the latest report in `lab/out/rsh-proto-postgres/`).
-- **Real clients** (`lab-tools.yaml`, `rsh-lab tools`): psql 18.7 from the reference image as
-  each role, running the statements above, and nmap `-sV`. Reference and engine give the same
-  output (3/3).
+  salt and signature; BackendKeyData; one table OID). Test `tests/captured_postgres_18_7.rs`,
+  `engine_answers_like_the_reference`, in process, no Docker. Covered:
+  - start-up: SSLRequest (`N`), GSSENCRequest (`G`, then the token length), both repeated,
+    protocol 2.0, 3.0, 3.1, 3.2, 3.9, 4.0 and `_pq_.` options, CancelRequest, startup packet
+    length bounds, missing terminator, no user, unknown options, GUC and `-c` options of each
+    setting context, every `replication` value, template databases, unknown role and database;
+  - authentication: SCRAM-SHA-256, wrong password, unknown role, wrong mechanism, `-PLUS`
+    without TLS, channel-binding flags, authzid, wrong nonce, malformed and oversized messages;
+  - after login: `ParameterStatus`, `SHOW` / `SHOW ALL` per role, `SET` / `RESET` of every
+    setting context, the psql catalogue queries, the attack statements (`COPY … PROGRAM`,
+    `CREATE EXTENSION`, `lo_*`, `pg_read_file`, `ALTER USER`, C functions), COPY, transaction
+    verbs, errors inside a block, `SET` / `SET LOCAL` across `ROLLBACK`, `COMMIT` and errors;
+  - roles: `SET [LOCAL] ROLE` and `SET SESSION AUTHORIZATION` by a superuser and an ordinary
+    role, refusals, unknown roles, `RESET`, `current_user` and `session_user`;
+  - cursors: `DECLARE` (binary, `SCROLL`, `NO SCROLL`, `WITH HOLD`), every `FETCH` / `MOVE`
+    direction, zero counts, `CLOSE`, the errors, and over the extended protocol;
+  - extended protocol and limits, among them a message declaring 10 001 bytes after login for
+    each of the 13 frontend types (Q P B F d wait for the body, the others close).
+- **105 binary values** (`binary-types.json`), among them the geometric, network, `money`,
+  bit-string, range, multirange types and their arrays: converted to the bytes the reference
+  sent, and received as such by `tokio-postgres` for the types it knows.
+- **Refusals captured with a small client**, not in `scenarios.yaml` because the reference
+  needs a `pg_hba.conf` line for them: replication (role, SQL, extended query, function call),
+  GSSAPI failures, SASLprep, cancel. `tests/session_features.rs` checks the engine against
+  the recorded texts.
+- **Live re-capture** on 2026-12-21 on a fresh x86_64 install (`RSH_PG_LIVE=1`): 155 of the 159
+  conversations identical; the other 4 contain `version()`, which names the CPU architecture
+  (the fixture was captured on arm64). psql 18.7 as each role and nmap `-sV` give the same
+  output on engine and reference (3/3).
+- **Golden Lab corpus gate** (`lab/corpus/postgres`, 60 probes, 5 + 3 repetitions on two
+  installs). Candidate: `examples/lab_candidate.rs` built for `aarch64-unknown-linux-musl`, run
+  in a container on an internal network behind the lab's socat gateway image, so both sides
+  cross the same hops. `rsh-lab score` with byte and tool parity thresholds of 100 %: **FAIL,
+  94.0**.
+  - bytes 58/60: the two failing probes (`sasl-first`, `sasl-wrong-proof`) differ only in the
+    random SCRAM server nonce and salt. The differ splits that base64 into segments by
+    alignment, so a `/` or `+` the reference sample lacked counts as a difference. The engine's
+    values have the reference's shape (18 random bytes after the client nonce, 16-byte salt).
+    The lab is asked to treat them as whole tokens.
+  - timing 9/15 route classes pass the KS test. In five that fail (`login`, `version`,
+    `query-before-auth`, `ssl-then-startup`, `gssenc-request`, medians 2.9–4.2 ms against
+    1.1–2.3 ms), PostgreSQL is slower when it answers the first message after the corpus's
+    idle second. In the sixth (`nmap-kerberos`, inside the back-to-back nmap burst) the engine
+    is slower: 1.6 ms against 1.1 ms (`PROVENANCE.md`, "Timing"). The engine has no model for
+    idle-dependent latency.
+  - the 60 s silent close of a connection idle before or during the startup packet
+    (`idle-no-startup`, `idle-after-startup`) is byte-identical; it is the persona's
+    `timeouts.authentication`.
+  - tools 3/3.
+  Measured on 2026-12-22 on the code before the merge of 2026-12-22 (cursors, roles, settings);
+  not re-run since.
 
-Reproduce: `cargo test` (no Docker). With the reference up (`lab/up.sh postgres-18.7`) and the
-lab binary built: `RSH_PG_LIVE=1 cargo test --test captured_postgres_18_7 live` captures the
-scenarios again and runs the tools against the engine on a local port. Corpus gate:
-`cargo run --release --example lab_candidate -- --listen 127.0.0.1:18167 --persona … --exchanges …
---accounts …/lab-accounts.yaml --peer 10.231.11.2:40000`, a socat gateway to it, then `rsh-lab diff
---candidate <target.yaml> --corpus lab/corpus/postgres` and `rsh-lab score`.
+Reproduce: `cargo test`. With the reference up (`lab/up.sh postgres-18.7`) and the lab binary
+built (`RSH_LAB_BIN`): `RSH_PG_LIVE=1 cargo test --test captured_postgres_18_7 live`.
 
 **How statements are answered** with this persona:
 
 | | Statements | Source |
 |---|---|---|
-| Exact, recorded | `SELECT version()`, `current_user`, `current_database()`, `user, session_user`, `SELECT datname FROM pg_database`, `SELECT 1`, `SHOW ALL`, the psql catalogue queries, the attack statements above, `ALTER USER reporting WITH SUPERUSER`, `SET ROLE postgres`, the extended-protocol statements of the scenarios | `exchanges.yaml` (ids `001`–`078`, per role where the roles differ) |
-| Exact, persona rules | `SET` / `RESET` / `SHOW` of the 403 settings (context errors, keywords, superuser-only), transaction verbs, failed-transaction errors, extended-protocol errors, COPY FROM STDIN, protocol errors | `persona.yaml`, `exchanges.yaml` `session` |
+| Exact, recorded | `SELECT version()`, `current_user`, `current_database()`, `user, session_user`, `SELECT datname FROM pg_database`, `SELECT 1`, `SHOW ALL`, the psql catalogue queries, the attack statements above, `ALTER USER reporting WITH SUPERUSER` | `exchanges.yaml`, per role where the roles differ |
+| Exact, engine and persona | `SET` / `RESET` / `SHOW` of the settings, role switches, cursors, transaction verbs, failed-transaction errors, extended-protocol errors, COPY FROM STDIN, protocol errors | `persona.yaml`, `exchanges.yaml` `session` |
 | Heuristic | Any other statement: `ERROR 42601 syntax error at or near "<first word>"` (the reference's answer to `SELEC 1`); the classifier (`heuristics/postgres.yaml`) | `persona.yaml` `miss`; wrong for valid SQL |
-| Not covered (twin) | Every other valid SQL: queries on the `northwind` data, other functions and catalogue queries (pgAdmin, DBeaver, JDBC metadata), role switches other than the recorded one and their effect on `current_user`, large-object state | reported as `miss` events |
+| Not covered (twin) | Every other valid SQL, large-object state | reported as `miss` events |
 
 **Still assumed** (listed with reasons in `PROVENANCE.md`): `no_hba_entry` and the TLS
 mechanisms (unreachable on the reference), the pid range, the miss heuristic, details of
-SCRAM malformations other than the channel-binding flag, the engine's 1 MiB buffer (larger
-messages within PostgreSQL's limits are drained, then the connection closes).
+SCRAM malformations other than the channel-binding flag, role memberships beyond the two lab
+accounts and `pg_monitor`, the engine's 1 MiB buffer. Everything the `oauth` method sends is
+the operator's: the 18.7 image has no token validator, so nothing was captured.
 
 ### Other fixtures
 
@@ -202,26 +278,42 @@ result is sent at Parse.
 
 ## Known gaps
 
-- Uncaptured: the 18.7 persona keeps `cursors`, `roles`, `auth.gss`, `scram.saslprep` and the
-  replication refusal keys at their defaults (off). Their tags, errors and setting names must
-  be captured from PostgreSQL before they are filled in; `query_canceled` likewise.
-- GSS encryption after `G` (no acceptor: the first token is captured, the connection closed);
-  Kerberos tokens are captured, not answered (no acceptor in `rsh-base`); OAUTHBEARER.
-- Replication: only what the descriptor answers (`when.connection`, `copy_both`); no WAL
-  generation, no timeline history, no slot state.
-- Cancel: acted on only while a statement waits on pacing or the responder, and only when the
-  persona defines `query_canceled`; rows already sent are not withdrawn.
+- A client that left: only the byte budget and a zero time budget are tested, not the passing
+  of the deadline during a drain, nor what is recorded behind a session the server ends. A
+  client that stays but never reads may see the connection close up to `close_grace_ms` later.
+- Input that the network had not delivered when a connection was reset is lost.
+- Statements past `limits.max_statements` in one query are only counted.
+- A `Query` of several statements is answered statement by statement. PostgreSQL parses the
+  whole string first, so a syntax error in a later statement stops the earlier ones there but
+  not here.
+- A cancelled simple query gets the error alone; PostgreSQL may have sent the
+  `RowDescription` first. Cancel is acted on only while a statement waits on pacing or the
+  responder, and only when the persona defines `query_canceled`.
+- Savepoints and two-phase commit: `SAVEPOINT`, `RELEASE`, `ROLLBACK TO`, `PREPARE
+  TRANSACTION` and `COMMIT`/`ROLLBACK PREPARED` are misses; without a twin the error fails the
+  block.
+- Values given to `SET` (and at startup) are not checked: `client_encoding`, `TimeZone`,
+  `statement_timeout`, `work_mem` and others take what PostgreSQL refuses, and `SHOW` returns
+  the text as sent (`1000`, not `1s`). `BEGIN` ignores its isolation and read-only options.
+- Unterminated strings, identifiers and comments, and statements that end too early, get the
+  generic syntax error rather than their own texts.
 - Cursors: rows are materialised from the declared query's answer (bounded by the responder's
-  rows); `WITH HOLD` cursors survive `COMMIT`, nothing else is persisted.
-- Binary conversion: geometric, network, range, multirange, `money`, `bit` types still miss.
+  rows); `WHERE CURRENT OF` and `pg_cursors` are not modelled.
+- GSS encryption after `G` (no acceptor: the first token is captured, the connection closed);
+  Kerberos tokens are captured, not answered (no acceptor in `rsh-base`).
+- OAUTHBEARER: no captured persona.
+- Replication: no WAL generation, timeline history or slot state; `IDENTIFY_SYSTEM` has no
+  recorded answer in the 18.7 persona.
+- Binary conversion: `money` in the en_US format only; `tsvector`, `tsquery`, `xml[]`, catalog
+  `reg*` types and composite types have none.
 - `max_connections` (admission is the handler's: `PgHandler::admit`, error
   `too_many_connections`).
 
 ## Tests
 
 `cargo test` (unit, handshake, auth, query, tls, limits, descriptors, robustness proptests,
-PostgreSQL 18.7 regression, tokio-postgres interop, psql interop — skipped without Docker or
-the image; override with `RSH_PG_PSQL_IMAGE`). `RSH_PG_LIVE=1` adds the live re-capture
+session features, binary formats, PostgreSQL 18.7 regression, tokio-postgres interop, psql
+interop — the last skipped without Docker or the image; override with `RSH_PG_PSQL_IMAGE`). `RSH_PG_LIVE=1` adds the live re-capture
 (skipped without Docker, the reference or `lab/out/bin/rsh-lab`).
 
 Lab tools (examples): `lab_probe` (`run`, `compare`, `fixture`, `timing`, `derive`: scenarios

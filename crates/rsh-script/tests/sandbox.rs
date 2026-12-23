@@ -493,3 +493,222 @@ fn invalid_configuration_is_refused() {
         ));
     }
 }
+
+#[test]
+fn module_limits_decide_how_much_initial_memory_loads() {
+    // 1024 pages are 64 MiB, twice the default limit.
+    let wat = guest_wat(&manifest(&["h"]), "(i64.const 0)", "").replace(
+        r#"(memory (export "memory") 2)"#,
+        r#"(memory (export "memory") 1024)"#,
+    );
+    let with = |bytes: u64| rsh_script::ModuleLimits {
+        module: rsh_script::CallLimits {
+            max_memory_bytes: Some(bytes),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let h = host(fast_config());
+    h.upsert_with_limits(ModuleSource::new("m", wasm(&wat)), with(128 << 20))
+        .expect("a module given more memory loads");
+    // A handler held below what the module starts with could never run.
+    let mut limits = with(128 << 20);
+    limits.handlers.insert(
+        "h".into(),
+        rsh_script::CallLimits {
+            max_memory_bytes: Some(32 << 20),
+            ..Default::default()
+        },
+    );
+    let e = h
+        .upsert_with_limits(ModuleSource::new("m", wasm(&wat)), limits)
+        .unwrap_err();
+    assert!(matches!(e, LoadError::MemoryTooLarge { .. }), "{e}");
+    // A module held below the default is judged by its own limit.
+    let small = guest_wat(&manifest(&["h"]), "(i64.const 0)", "");
+    let e = h
+        .upsert_with_limits(ModuleSource::new("s", wasm(&small)), with(64 * 1024))
+        .unwrap_err();
+    assert!(matches!(e, LoadError::MemoryTooLarge { .. }), "{e}");
+}
+
+#[test]
+fn a_full_pool_makes_a_call_wait_when_asked_to() {
+    let config = HostConfig {
+        fuel_per_call: u64::MAX,
+        timeout_ms: 300,
+        pooling: Some(rsh_script::PoolingConfig {
+            max_instances: 1,
+            max_unused_warm_slots: 1,
+            max_wait_ms: 60_000,
+        }),
+        ..HostConfig::default()
+    };
+    let host = std::sync::Arc::new(host(config));
+    let looping = guest_wat(&manifest(&["h"]), "(loop $l (br $l)) (i64.const 0)", "");
+    let set = ModuleSet::new()
+        .with(ModuleSource::new("m", wasm(&looping)))
+        .with(ModuleSource::new(
+            "quick",
+            wasm(&returning(&HandlerResult::Miss)),
+        ));
+    host.install(set).expect("install");
+    // Calls that hold the only instance until the clock stops them, and quick ones beside
+    // them: every call gets its turn.
+    let threads: Vec<_> = (0..6)
+        .map(|i| {
+            let host = host.clone();
+            std::thread::spawn(move || {
+                let module = if i % 2 == 0 { "m" } else { "quick" };
+                (
+                    i,
+                    host.invoke(&HandlerRef::new(module, "h"), &Invocation::default()),
+                )
+            })
+        })
+        .collect();
+    for t in threads {
+        let (i, r) = t.join().unwrap();
+        if i % 2 == 0 {
+            assert_eq!(r, Err(ScriptError::Timeout), "call {i}");
+        } else {
+            assert_eq!(r, Ok(HandlerOutcome::Miss), "call {i}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cache_directory_others_can_write_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("made-here");
+    let config = |d: &std::path::Path| HostConfig {
+        cache_dir: Some(d.to_owned()),
+        ..fast_config()
+    };
+    let env = std::sync::Arc::new(rsh_base::TestEnv::default());
+    rsh_script::ScriptHost::new(config(&dir), env.clone()).expect("a new directory");
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o720)).unwrap();
+    let e = rsh_script::ScriptHost::new(config(&dir), env).unwrap_err();
+    assert!(e.to_string().contains("may write it"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cache_directory_others_can_replace_is_refused() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    let start = |d: std::path::PathBuf| {
+        let config = HostConfig {
+            cache_dir: Some(d),
+            ..fast_config()
+        };
+        let env = std::sync::Arc::new(rsh_base::TestEnv::default());
+        rsh_script::ScriptHost::new(config, env).map_err(|e| e.to_string())
+    };
+    let open = tmp.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    mode(&open, 0o777);
+    // Private itself, under a directory where anyone can rename it and put another there.
+    let e = start(open.join("cache")).unwrap_err();
+    assert!(e.contains("could replace it"), "{e}");
+    let e = start(open.join("cache/deeper")).unwrap_err();
+    assert!(e.contains("could replace it"), "{e}");
+    // The sticky bit prevents that.
+    mode(&open, 0o1777);
+    start(open.join("cache")).expect("under a sticky directory");
+    // A link is resolved once: what it points at is checked, and used even if the link moves.
+    let private = tmp.path().join("private");
+    std::fs::create_dir(&private).unwrap();
+    mode(&private, 0o700);
+    let shared = tmp.path().join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    mode(&shared, 0o777);
+    let link = tmp.path().join("link");
+    symlink(&shared, &link).unwrap();
+    let e = start(link.clone()).unwrap_err();
+    assert!(e.contains("may write it"), "{e}");
+    std::fs::remove_file(&link).unwrap();
+    symlink(&private, &link).unwrap();
+    let host = start(link.clone()).expect("a link to a private directory");
+    std::fs::remove_file(&link).unwrap();
+    symlink(&shared, &link).unwrap();
+    install(&host, &returning(&HandlerResult::Miss)).unwrap();
+    assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 0);
+    // Of another account (only root could write there, and then it is root's own).
+    let system = std::path::Path::new("/usr/lib");
+    let ours = std::fs::metadata(tmp.path()).unwrap().uid();
+    if ours != 0 && system.is_dir() {
+        let e = start(system.to_owned()).unwrap_err();
+        assert!(e.contains("not writable"), "{e}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_cache_that_holds_something_others_could_write_is_refused() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let tmp = tempfile::tempdir().unwrap();
+    let start_at = |dir: &std::path::Path| {
+        let config = HostConfig {
+            cache_dir: Some(dir.to_owned()),
+            ..fast_config()
+        };
+        let env = std::sync::Arc::new(rsh_base::TestEnv::default());
+        rsh_script::ScriptHost::new(config, env).map_err(|e| e.to_string())
+    };
+    let mode = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+    };
+    // Filled by a real module, then taken over as it stands.
+    let filled = tmp.path().join("filled");
+    let host = start_at(&filled).unwrap();
+    install(&host, &returning(&HandlerResult::Miss)).unwrap();
+    assert_eq!(call(&host), Ok(HandlerOutcome::Miss));
+    drop(host);
+    start_at(&filled).expect("the cache this account filled");
+    // The rest in a cache nothing was compiled into: the compiler's cleaner, which removes
+    // what it does not know, has nothing to start it there.
+    let dir = tmp.path().join("cache");
+    let start = || start_at(&dir);
+    start().expect("a new directory");
+    let refused = |what: &str| {
+        let e = start().map(|_| ()).expect_err(what);
+        assert!(e.contains("could put code in it"), "{what}: {e}");
+    };
+    // A directory inside that anyone may write, wherever it is.
+    for sub in ["modules", "modules/x/y"] {
+        let sub = dir.join(sub);
+        std::fs::create_dir_all(&sub).unwrap();
+        mode(&sub, 0o777);
+        refused("a world-writable directory");
+        mode(&sub, 0o1777);
+        refused("a sticky one too: others add files to it");
+        mode(&sub, 0o700);
+    }
+    start().expect("repaired");
+    // A file anyone may rewrite.
+    let file = dir.join("modules/x/y/compiled");
+    std::fs::write(&file, b"code").unwrap();
+    mode(&file, 0o646);
+    refused("a world-writable file");
+    std::fs::remove_file(&file).unwrap();
+    // A link leads wherever it leads.
+    let link = dir.join("modules/x/link");
+    symlink(tmp.path(), &link).unwrap();
+    refused("a link");
+    std::fs::remove_file(&link).unwrap();
+    // A group that cannot enter the directory cannot write what is below, whatever its mode
+    // (an account with umask 002 makes such files itself); one that can enter could.
+    let sub = dir.join("modules/x");
+    mode(&sub, 0o775);
+    start().expect("out of the group's reach");
+    mode(&dir, 0o750);
+    refused("a directory its group may write and reach");
+}

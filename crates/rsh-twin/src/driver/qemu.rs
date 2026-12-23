@@ -867,10 +867,17 @@ mod driver {
 
     const DRIVER: &str = "qemu";
 
+    /// A twin on record from the moment its process exists. It stays on record, its tap and
+    /// disk slot reserved, until the process is confirmed gone and its files are removed: a
+    /// failed or cancelled attempt to destroy it can be repeated, and can never be mistaken
+    /// for a success.
     struct QemuTwin {
         process: Box<dyn VmmProcess>,
-        qmp: QmpClient,
+        /// `None` until the control socket is connected and the state restored.
+        qmp: Option<QmpClient>,
         dir: PathBuf,
+        /// Taken, with the disk slot, when the reservations are released.
+        ended: bool,
         tap: Option<String>,
         slot: Option<PathBuf>,
         endpoints: Vec<ServiceEndpoint>,
@@ -884,7 +891,27 @@ mod driver {
         launcher: SharedLauncher,
         free_taps: parking_lot::Mutex<BTreeSet<String>>,
         busy_slots: parking_lot::Mutex<BTreeSet<PathBuf>>,
-        twins: AsyncMutex<HashMap<TwinId, Arc<AsyncMutex<QemuTwin>>>>,
+        /// Never locked across an `await`.
+        twins: parking_lot::Mutex<HashMap<TwinId, Arc<AsyncMutex<QemuTwin>>>>,
+    }
+
+    /// The tap, disk slot and directory of a twin that has no process yet: given back if the
+    /// preparation fails or is cancelled.
+    struct Reservation<'a> {
+        driver: &'a QemuDriver,
+        tap: Option<String>,
+        slot: Option<PathBuf>,
+        dir: Option<PathBuf>,
+    }
+
+    impl Drop for Reservation<'_> {
+        fn drop(&mut self) {
+            if let Some(dir) = self.dir.take() {
+                let _ = remove_runtime_dir(&self.driver.config.runtime_dir, &dir);
+            }
+            self.driver
+                .release_resources(self.tap.take(), self.slot.take());
+        }
     }
 
     impl std::fmt::Debug for QemuDriver {
@@ -916,7 +943,7 @@ mod driver {
                 launcher,
                 free_taps: parking_lot::Mutex::new(free_taps),
                 busy_slots: parking_lot::Mutex::new(BTreeSet::new()),
-                twins: AsyncMutex::new(HashMap::new()),
+                twins: parking_lot::Mutex::new(HashMap::new()),
             })
         }
 
@@ -924,10 +951,9 @@ mod driver {
             Duration::from_millis(ms)
         }
 
-        async fn twin(&self, id: &TwinId) -> Result<Arc<AsyncMutex<QemuTwin>>, TwinError> {
+        fn twin(&self, id: &TwinId) -> Result<Arc<AsyncMutex<QemuTwin>>, TwinError> {
             self.twins
                 .lock()
-                .await
                 .get(id)
                 .cloned()
                 .ok_or_else(|| TwinError::UnknownTwin(id.to_string()))
@@ -940,6 +966,36 @@ mod driver {
             if let Some(slot) = slot {
                 self.busy_slots.lock().remove(&slot);
             }
+        }
+
+        /// Ends a twin on record. The record and the reservations go only once the process
+        /// is gone and its files are removed.
+        async fn release(
+            &self,
+            id: &TwinId,
+            twin: Arc<AsyncMutex<QemuTwin>>,
+        ) -> Result<(), TwinError> {
+            let mut t = twin.lock().await;
+            if let Some(qmp) = t.qmp.as_mut() {
+                let _ = tokio::time::timeout(self.ms(self.config.qmp_timeout_ms), qmp.quit()).await;
+            }
+            t.process.kill().await;
+            if t.process.is_running() {
+                return Err(TwinError::driver(
+                    DRIVER,
+                    "destroy",
+                    "process still running",
+                ));
+            }
+            remove_runtime_dir(&self.config.runtime_dir, &t.dir)?;
+            if !t.ended {
+                t.ended = true;
+                let (tap, slot) = (t.tap.take(), t.slot.take());
+                self.release_resources(tap, slot);
+                // Not reached by a second caller, which finds the twin already ended.
+                self.twins.lock().remove(id);
+            }
+            Ok(())
         }
 
         fn plan_network(
@@ -1042,12 +1098,12 @@ mod driver {
             }
         }
 
-        /// Kills QEMU processes and removes runtime directories left by an earlier run of a
-        /// driver with the same runtime directory (Linux `/proc`).
+        /// Processes of this driver instance (by runtime directory), tracked or left by an
+        /// earlier run (Linux `/proc`).
         #[cfg(target_os = "linux")]
-        async fn sweep_leftovers(&self) -> Result<usize, TwinError> {
-            use crate::driver::vmm::{leftovers, runtime_dirs};
-            let runtime = self.config.runtime_dir.clone();
+        fn processes(&self) -> Vec<crate::driver::vmm::leftovers::Leftover> {
+            use crate::driver::vmm::leftovers;
+            let runtime = &self.config.runtime_dir;
             let mut programs: Vec<&std::ffi::OsStr> = Vec::new();
             if let Some(n) = self.config.qemu_binary.file_name() {
                 programs.push(n);
@@ -1066,23 +1122,57 @@ mod driver {
                         && v.to_str().is_some_and(|v| v.starts_with(&qmp)))
                 })
             };
-            let victims = leftovers::find(&programs, "-name", &id_of, &owned);
-            let mut n = leftovers::kill(&victims, Duration::from_secs(10))
+            leftovers::find(&programs, "-name", &id_of, &owned)
+        }
+
+        #[cfg(target_os = "linux")]
+        fn directories(&self) -> Result<Vec<(TwinId, PathBuf)>, TwinError> {
+            crate::driver::vmm::runtime_dirs(&self.config.runtime_dir)
+                .map_err(|e| TwinError::driver(DRIVER, "list", e.to_string()))
+        }
+
+        /// Kills QEMU processes and removes runtime directories left by an earlier run of a
+        /// driver with the same runtime directory. Twins on record are left to
+        /// [`release`](Self::release).
+        #[cfg(target_os = "linux")]
+        async fn sweep_leftovers(&self) -> Result<usize, TwinError> {
+            let tracked: BTreeSet<TwinId> = self.twins.lock().keys().cloned().collect();
+            let mut victims = self.processes();
+            victims.retain(|v| !tracked.contains(&v.twin));
+            let mut n = crate::driver::vmm::leftovers::kill(&victims, Duration::from_secs(10))
                 .await
                 .map_err(|alive| {
                     TwinError::driver(DRIVER, "sweep", format!("processes still alive: {alive:?}"))
                 })?;
-            let tracked: BTreeSet<TwinId> = self.twins.lock().await.keys().cloned().collect();
-            let dirs = runtime_dirs(&runtime)
-                .map_err(|e| TwinError::driver(DRIVER, "sweep", e.to_string()))?;
-            for (id, dir) in dirs {
+            for (id, dir) in self.directories()? {
                 if tracked.contains(&id) {
                     continue;
                 }
-                remove_runtime_dir(&runtime, &dir)?;
+                remove_runtime_dir(&self.config.runtime_dir, &dir)?;
                 n += 1;
             }
             Ok(n)
+        }
+
+        /// Ends what an earlier run left of one twin that is not on record.
+        async fn release_untracked(&self, id: &TwinId) -> Result<(), TwinError> {
+            #[cfg(target_os = "linux")]
+            {
+                let mut victims = self.processes();
+                victims.retain(|v| v.twin == *id);
+                crate::driver::vmm::leftovers::kill(&victims, Duration::from_secs(10))
+                    .await
+                    .map_err(|alive| {
+                        TwinError::driver(
+                            DRIVER,
+                            "destroy",
+                            format!("processes still alive: {alive:?}"),
+                        )
+                    })?;
+            }
+            let dir = self.config.runtime_dir.join(id.as_str());
+            remove_runtime_dir(&self.config.runtime_dir, &dir)?;
+            Ok(())
         }
 
         /// Limits a tap device's bandwidth with `tc`.
@@ -1204,6 +1294,13 @@ mod driver {
                     });
                 };
                 spec.validate()?;
+                if self.twins.lock().contains_key(id) {
+                    return Err(TwinError::driver(
+                        DRIVER,
+                        "prepare",
+                        "a twin of this id is on record",
+                    ));
+                }
                 let slot = match &q.restore {
                     QemuRestore::InternalSnapshot { slots, .. } => {
                         let mut busy = self.busy_slots.lock();
@@ -1219,17 +1316,16 @@ mod driver {
                     }
                     _ => None,
                 };
-                let (plan, endpoints) = match self.plan_network(spec) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.release_resources(None, slot);
-                        return Err(e);
-                    }
+                let mut reserved = Reservation {
+                    driver: self,
+                    tap: None,
+                    slot,
+                    dir: None,
                 };
-                let tap = match &plan {
-                    QemuNetPlan::Tap { ifname } => Some(ifname.clone()),
-                    QemuNetPlan::User { .. } => None,
-                };
+                let (plan, endpoints) = self.plan_network(spec)?;
+                if let QemuNetPlan::Tap { ifname } = &plan {
+                    reserved.tap = Some(ifname.clone());
+                }
                 let dir = self.config.runtime_dir.join(id.as_str());
                 let socket = dir.join("qmp.sock");
                 let overlay = (self.config.bounded_overlays
@@ -1243,62 +1339,59 @@ mod driver {
                         overlay_bound_bytes(spec.limits.disk_mib),
                     )
                 });
-                let staged = async {
-                    std::fs::create_dir_all(&dir)?;
-                    if let Some((path, _)) = &overlay {
-                        self.create_overlay(q, path).await?;
-                    }
-                    if let (Some(tc), Some(tap)) = (&self.config.tc_binary, &tap) {
-                        self.shape_tap(tc, tap, spec).await?;
-                    }
-                    Ok::<_, TwinError>(())
+                reserved.dir = Some(dir.clone());
+                std::fs::create_dir_all(&dir)?;
+                if let Some((path, _)) = &overlay {
+                    self.create_overlay(q, path).await?;
                 }
-                .await;
-                if let Err(e) = staged {
-                    self.release_resources(tap, slot);
-                    let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
-                    return Err(e);
+                if let (Some(tc), Some(tap)) = (&self.config.tc_binary, &reserved.tap) {
+                    self.shape_tap(tc, tap, spec).await?;
                 }
                 let args = qemu_args_with(
                     id,
                     spec,
                     q,
                     &socket,
-                    slot.as_deref(),
+                    reserved.slot.as_deref(),
                     &plan,
                     overlay.as_ref().map(|(p, _)| p.as_path()),
                 );
-                let launched = self.launcher.launch(&self.config.qemu_binary, &args);
-                let mut process = match launched {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.release_resources(tap, slot);
-                        let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
-                        return Err(TwinError::driver(DRIVER, "launch", e.to_string()));
-                    }
-                };
-                // QEMU starts paused (-S): the limit is in place before the guest writes.
-                if let Some((_, bound)) = &overlay
-                    && cfg!(target_os = "linux")
-                {
-                    let limited = process
-                        .pid()
-                        .ok_or_else(|| std::io::Error::other("no pid"))
-                        .and_then(|pid| crate::driver::vmm::limit_file_size(pid, *bound));
-                    if let Err(e) = limited {
-                        process.kill().await;
-                        self.release_resources(tap, slot);
-                        let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
-                        return Err(TwinError::driver(
-                            DRIVER,
-                            "limit disk",
-                            format!("cannot bound the overlay: {e}"),
-                        ));
-                    }
-                }
-                let connector = UnixSocketConnector::new(&socket);
-                let timeout = self.ms(self.config.qmp_timeout_ms);
+                let process = self
+                    .launcher
+                    .launch(&self.config.qemu_binary, &args)
+                    .map_err(|e| TwinError::driver(DRIVER, "launch", e.to_string()))?;
+                // On record from here on, without an `await` since the launch: whatever
+                // happens to this call, `destroy` finds the process.
+                reserved.dir = None;
+                let twin = Arc::new(AsyncMutex::new(QemuTwin {
+                    process,
+                    qmp: None,
+                    dir,
+                    ended: false,
+                    tap: reserved.tap.take(),
+                    slot: reserved.slot.take(),
+                    endpoints,
+                    overlay: overlay.clone(),
+                }));
+                self.twins.lock().insert(id.clone(), twin.clone());
                 let connected = async {
+                    // QEMU starts paused (-S): the limit is in place before the guest writes.
+                    if let Some((_, bound)) = &overlay
+                        && cfg!(target_os = "linux")
+                    {
+                        let pid = twin.lock().await.process.pid();
+                        pid.ok_or_else(|| std::io::Error::other("no pid"))
+                            .and_then(|pid| crate::driver::vmm::limit_file_size(pid, *bound))
+                            .map_err(|e| {
+                                TwinError::driver(
+                                    DRIVER,
+                                    "limit disk",
+                                    format!("cannot bound the overlay: {e}"),
+                                )
+                            })?;
+                    }
+                    let connector = UnixSocketConnector::new(&socket);
+                    let timeout = self.ms(self.config.qmp_timeout_ms);
                     wait_for_control(&connector, timeout)
                         .await
                         .map_err(|e| TwinError::driver(DRIVER, "prepare", e))?;
@@ -1310,25 +1403,18 @@ mod driver {
                 .await;
                 match connected {
                     Ok(qmp) => {
-                        let twin = QemuTwin {
-                            process,
-                            qmp,
-                            dir,
-                            tap,
-                            slot,
-                            endpoints,
-                            overlay,
-                        };
-                        self.twins
-                            .lock()
-                            .await
-                            .insert(id.clone(), Arc::new(AsyncMutex::new(twin)));
+                        let mut t = twin.lock().await;
+                        // Destroyed while it was being prepared.
+                        if t.ended {
+                            return Err(TwinError::UnknownTwin(id.to_string()));
+                        }
+                        t.qmp = Some(qmp);
                         Ok(())
                     }
                     Err(e) => {
-                        process.kill().await;
-                        self.release_resources(tap, slot);
-                        let _ = remove_runtime_dir(&self.config.runtime_dir, &dir);
+                        // A process that will not die stays on record, and the pool's own
+                        // `destroy` reports it.
+                        let _ = self.release(id, twin).await;
                         Err(e)
                     }
                 }
@@ -1337,16 +1423,16 @@ mod driver {
 
         fn start<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let twin = self.twin(id).await?;
+                let twin = self.twin(id)?;
                 let mut t = twin.lock().await;
-                t.qmp.cont().await?;
+                qmp(&mut t)?.cont().await?;
                 Ok(())
             })
         }
 
         fn health<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<TwinHealth, TwinError>> {
             Box::pin(async move {
-                let twin = self.twin(id).await?;
+                let twin = self.twin(id)?;
                 let endpoints = {
                     let mut t = twin.lock().await;
                     if !t.process.is_running() {
@@ -1354,7 +1440,7 @@ mod driver {
                             reason: "qemu process exited".into(),
                         });
                     }
-                    let status = t.qmp.query_status().await?;
+                    let status = qmp(&mut t)?.query_status().await?;
                     if !status.running {
                         return Ok(TwinHealth::Unhealthy {
                             reason: format!("vm status {}", status.status),
@@ -1390,7 +1476,7 @@ mod driver {
             id: &'a TwinId,
         ) -> BoxFuture<'a, Result<Vec<ServiceEndpoint>, TwinError>> {
             Box::pin(async move {
-                let twin = self.twin(id).await?;
+                let twin = self.twin(id)?;
                 let t = twin.lock().await;
                 Ok(t.endpoints.clone())
             })
@@ -1398,59 +1484,70 @@ mod driver {
 
         fn pause<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let twin = self.twin(id).await?;
+                let twin = self.twin(id)?;
                 let mut t = twin.lock().await;
-                t.qmp.stop().await.map_err(Into::into)
+                qmp(&mut t)?.stop().await.map_err(Into::into)
             })
         }
 
         fn resume<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let twin = self.twin(id).await?;
+                let twin = self.twin(id)?;
                 let mut t = twin.lock().await;
-                t.qmp.cont().await.map_err(Into::into)
+                qmp(&mut t)?.cont().await.map_err(Into::into)
             })
         }
 
         fn destroy<'a>(&'a self, id: &'a TwinId) -> BoxFuture<'a, Result<(), TwinError>> {
             Box::pin(async move {
-                let twin = self.twins.lock().await.remove(id);
-                let Some(twin) = twin else {
-                    let dir = self.config.runtime_dir.join(id.as_str());
-                    remove_runtime_dir(&self.config.runtime_dir, &dir)?;
-                    return Ok(());
-                };
-                let mut t = twin.lock().await;
-                let _ =
-                    tokio::time::timeout(self.ms(self.config.qmp_timeout_ms), t.qmp.quit()).await;
-                t.process.kill().await;
-                let running = t.process.is_running();
-                let (tap, slot) = (t.tap.take(), t.slot.take());
-                self.release_resources(tap, slot);
-                remove_runtime_dir(&self.config.runtime_dir, &t.dir)?;
-                if running {
-                    return Err(TwinError::driver(
-                        DRIVER,
-                        "destroy",
-                        "process still running",
-                    ));
+                let twin = self.twins.lock().get(id).cloned();
+                match twin {
+                    Some(t) => self.release(id, t).await,
+                    None => self.release_untracked(id).await,
                 }
-                Ok(())
             })
         }
 
         fn sweep(&self) -> BoxFuture<'_, Result<usize, TwinError>> {
             Box::pin(async move {
-                let ids: Vec<TwinId> = self.twins.lock().await.keys().cloned().collect();
+                let ids: Vec<TwinId> = self.twins.lock().keys().cloned().collect();
                 let n = ids.len();
+                let mut failed = 0usize;
                 for id in ids {
-                    self.destroy(&id).await?;
+                    if self.destroy(&id).await.is_err() {
+                        failed += 1;
+                    }
                 }
                 #[cfg(target_os = "linux")]
-                let n = n.saturating_add(self.sweep_leftovers().await?);
-                Ok(n)
+                let leftovers = self.sweep_leftovers().await;
+                #[cfg(not(target_os = "linux"))]
+                let leftovers: Result<usize, TwinError> = Ok(0);
+                if failed > 0 {
+                    return Err(TwinError::driver(
+                        DRIVER,
+                        "sweep",
+                        format!("{failed} twin(s) not released"),
+                    ));
+                }
+                Ok(n.saturating_add(leftovers?))
             })
         }
+
+        #[cfg(target_os = "linux")]
+        fn owned_twins(&self) -> BoxFuture<'_, Result<Option<Vec<TwinId>>, TwinError>> {
+            Box::pin(async move {
+                let mut ids: BTreeSet<TwinId> = self.twins.lock().keys().cloned().collect();
+                ids.extend(self.directories()?.into_iter().map(|(id, _)| id));
+                ids.extend(self.processes().into_iter().map(|v| v.twin));
+                Ok(Some(ids.into_iter().collect()))
+            })
+        }
+    }
+
+    fn qmp(t: &mut QemuTwin) -> Result<&mut QmpClient, TwinError> {
+        t.qmp
+            .as_mut()
+            .ok_or_else(|| TwinError::driver(DRIVER, "control", "the twin is not ready"))
     }
 }
 

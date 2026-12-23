@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{StoreError, StoreResult};
 use crate::health::HealthReport;
+use crate::retention::RetentionPolicy;
 
 pub mod lifecycle;
 mod memory;
@@ -33,7 +34,8 @@ mod s3;
 
 pub use crate::state::model::ObjectKind;
 pub use lifecycle::{
-    EXPIRE_VALUE, LifecycleRule, RETENTION_TAG, RuleAction, lifecycle_rules, render_lifecycle_xml,
+    CAPTURES_EXPIRY_RULE, LifecycleRule, RuleAction, lifecycle_rules, parse_lifecycle_xml,
+    render_lifecycle_xml,
 };
 pub use memory::MemoryObjects;
 pub use s3::S3ObjectStore;
@@ -42,6 +44,11 @@ pub use s3::S3ObjectStore;
 pub const OBJECTS_DIR: &str = "sha256/";
 /// Directory of in-flight uploads whose digest is not known yet.
 pub const STAGING_DIR: &str = "staging/";
+/// Suffix, on the key of an object, of the mark that it was offered again while it was already
+/// stored ([`ObjectStoreExt::seen_again`]); captures bucket only. The mark is next to its
+/// object so that whoever may write the object may write it; [`digest_from_key`] reads no
+/// digest from such a key, so no listing takes it for an object.
+pub const SEEN_SUFFIX: &str = ".seen";
 
 /// A stream of object bytes. Streams returned by [`ObjectStoreExt::get_stream`] verify the
 /// digest: the last item is an `Err(StoreError::Integrity)` when the bytes do not match, so a
@@ -96,8 +103,8 @@ pub struct PutOptions {
     /// Digest the caller expects: the write fails with [`StoreError::Integrity`] (and stores
     /// nothing) when the bytes differ.
     pub expected: Option<Sha256Digest>,
-    /// Tag the object `rsh-retention=expire`, so the lifecycle rule of the captures bucket may
-    /// delete it after the capture retention period. Ignored if the object already exists.
+    /// Ignored: no rule of a bucket expires objects any more (the retention pass deletes
+    /// them). Kept until the writers that set it are gone.
     pub expirable: bool,
 }
 
@@ -141,6 +148,17 @@ pub trait ObjectStoreExt: ObjectStore {
         limit: usize,
     ) -> BoxFuture<'a, StoreResult<Vec<ObjectInfo>>>;
 
+    /// When an upload last found this object already stored and did not rewrite it (content
+    /// addressed objects are written once). Retention keeps an object that was offered lately:
+    /// the session that offered it may not be known yet. `None` when never, or when the store
+    /// does not record it.
+    fn seen_again<'a>(
+        &'a self,
+        _sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Option<Timestamp>>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Sets or clears a legal hold (S3 object lock; the bucket must have it enabled).
     fn set_legal_hold<'a>(
         &'a self,
@@ -151,18 +169,49 @@ pub trait ObjectStoreExt: ObjectStore {
     /// Whether a legal hold is set. [`StoreError::NotFound`] when the object is absent.
     fn legal_hold<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>>;
 
-    /// Sets or clears the `rsh-retention=expire` tag. [`StoreError::NotFound`] when absent.
-    fn set_expirable<'a>(
-        &'a self,
-        sha256: &'a Sha256Digest,
-        on: bool,
-    ) -> BoxFuture<'a, StoreResult<()>>;
-
-    /// Whether the object carries the `rsh-retention=expire` tag.
-    fn expirable<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>>;
-
     /// Reachability of the backend and existence of the bucket.
     fn health(&self) -> BoxFuture<'_, HealthReport>;
+
+    /// Puts the retention periods of `policy` on the bucket as its lifecycle rules. A store
+    /// with no lifecycle of its own refuses.
+    fn apply_retention<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this object store applies no retention",
+            ))
+        })
+    }
+
+    /// Reads the lifecycle rules back and says how they differ from those of `policy`; empty
+    /// when the bucket holds exactly them.
+    fn retention_drift<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<Vec<String>>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this object store applies no retention",
+            ))
+        })
+    }
+
+    /// Takes the rule an older version set, which expires tagged captures, out of the bucket's
+    /// lifecycle and leaves the others (unfinished uploads, staging, old versions, storage
+    /// classes) as `policy` sets them. Nothing to do when the bucket holds no such rule. A
+    /// store with no lifecycle of its own refuses.
+    fn remove_delete_rules<'a>(
+        &'a self,
+        _policy: &'a RetentionPolicy,
+    ) -> BoxFuture<'a, StoreResult<()>> {
+        Box::pin(async {
+            Err(StoreError::invalid(
+                "this object store applies no retention",
+            ))
+        })
+    }
 
     /// Every stored version of an object, newest first, delete markers included (at most
     /// [`MAX_VERSIONS`]). A backend without versioning reports the current object as its only

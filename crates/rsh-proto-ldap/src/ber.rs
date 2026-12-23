@@ -114,10 +114,18 @@ pub enum Deviation {
     NegativeMessageId,
     /// A filter element that is not context-specific, kept as an unknown filter.
     NonContextFilter,
+    /// A substrings filter with no substrings (RFC 4511 asks for at least one).
+    EmptySubstrings,
+    /// A scalar request field (INTEGER, ENUMERATED, BOOLEAN, OCTET STRING, or the name of an
+    /// extended request) whose tag is not the one the grammar gives, read for its contents
+    /// octets as they are (as OpenLDAP's liblber reads these fields). A constructed OCTET
+    /// STRING counts as such when [`Deviation::ConstructedString`] is not tolerated: its
+    /// contents (the segments' TLVs) become the value.
+    WrongTag,
 }
 
 impl Deviation {
-    const ALL: [Deviation; 9] = [
+    const ALL: [Deviation; 11] = [
         Deviation::NonMinimalLength,
         Deviation::IndefiniteLength,
         Deviation::HighTagForm,
@@ -127,6 +135,8 @@ impl Deviation {
         Deviation::TrailingData,
         Deviation::NegativeMessageId,
         Deviation::NonContextFilter,
+        Deviation::EmptySubstrings,
+        Deviation::WrongTag,
     ];
 
     fn bit(self) -> u16 {
@@ -147,6 +157,8 @@ pub struct Tolerance {
     pub trailing_data: bool,
     pub negative_message_id: bool,
     pub non_context_filter: bool,
+    pub empty_substrings: bool,
+    pub wrong_tag: bool,
 }
 
 impl Tolerance {
@@ -162,6 +174,8 @@ impl Tolerance {
             Deviation::TrailingData => self.trailing_data,
             Deviation::NegativeMessageId => self.negative_message_id,
             Deviation::NonContextFilter => self.non_context_filter,
+            Deviation::EmptySubstrings => self.empty_substrings,
+            Deviation::WrongTag => self.wrong_tag,
         }
     }
 
@@ -177,6 +191,8 @@ impl Tolerance {
             trailing_data: true,
             negative_message_id: true,
             non_context_filter: true,
+            empty_substrings: true,
+            wrong_tag: true,
         }
     }
 }
@@ -201,6 +217,15 @@ pub struct DecodeLimits {
     pub max_values: u32,
     /// Most controls on one message.
     pub max_controls: u32,
+    /// Most octets in the long-form length of the LDAPMessage itself (the value after
+    /// `0x80 | n`); a longer one makes the stream unframeable. Lengths inside the message
+    /// may use up to 8.
+    #[serde(default = "default_message_length_octets")]
+    pub max_message_length_octets: u8,
+}
+
+fn default_message_length_octets() -> u8 {
+    8
 }
 
 impl Default for DecodeLimits {
@@ -214,6 +239,7 @@ impl Default for DecodeLimits {
             max_attributes: 512,
             max_values: 2_048,
             max_controls: 16,
+            max_message_length_octets: default_message_length_octets(),
         }
     }
 }
@@ -545,14 +571,20 @@ impl<'a, 'c> Reader<'a, 'c> {
 
     /// Declares the end of a constructed element: remaining elements are a deviation.
     pub fn finish(&mut self) -> Result<(), BerError> {
+        self.surplus().map(drop)
+    }
+
+    /// Like [`Reader::finish`], returning the remaining elements exactly as received.
+    pub fn surplus(&mut self) -> Result<Vec<&'a [u8]>, BerError> {
+        let mut rest = Vec::new();
         if !self.is_empty() {
             self.ctx.deviate(Deviation::TrailingData)?;
-            // Still walk them, so they are bounded and well-formed.
+            // Walked one by one, so they are bounded and well-formed.
             while !self.is_empty() {
-                self.read()?;
+                rest.push(self.read()?.raw);
             }
         }
-        Ok(())
+        Ok(rest)
     }
 
     /// Contents of an OCTET STRING-like element (any tag), reassembling a constructed string
@@ -626,6 +658,16 @@ pub fn integer_value(v: &[u8], ctx: &DecodeCtx) -> Result<i64, BerError> {
 /// `ctx.limits.max_message_bytes`, so an attacker cannot make the caller buffer more.
 pub fn frame_len(buf: &[u8], ctx: &DecodeCtx) -> Result<Option<usize>, BerError> {
     let max = ctx.limits.max_message_bytes;
+    if let Ok((_, p)) = parse_tag(buf, 0, ctx)
+        && let Some(&first) = buf.get(p)
+        && first > 0x80
+        && first != 0xff
+        && first & 0x7f > ctx.limits.max_message_length_octets
+    {
+        return Err(BerError::malformed(
+            "message length of length above the limit",
+        ));
+    }
     let header = parse_tag(buf, 0, ctx).and_then(|(_, p)| parse_len(buf, p, ctx).map(|l| (l, p)));
     match header {
         Err(BerError::Incomplete) => {

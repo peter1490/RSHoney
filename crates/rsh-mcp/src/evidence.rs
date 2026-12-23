@@ -140,6 +140,8 @@ pub struct CustodyArtifactOut {
     pub truncated: bool,
     /// The object store holds it.
     pub held: bool,
+    /// Why the API withholds its bytes, when it does (contract `Withheld`).
+    pub withheld: Option<&'static str>,
 }
 
 /// The recording's custody.
@@ -294,6 +296,9 @@ pub struct ReferenceOut {
     pub lab_replay: Option<String>,
     /// Patched against the targeted flaw, when known.
     pub patched: Option<bool>,
+    /// The API withholds the bytes and the differences, and why (contract `Withheld`):
+    /// there is no answer to read, not an empty one.
+    pub withheld: Option<&'static str>,
     /// Leading bytes (only with `include_bytes`).
     pub captured_bytes: Option<CapturedBytes>,
 }
@@ -704,6 +709,7 @@ impl<'a> EvidenceRenderer<'a> {
                 size: a.size,
                 truncated: a.truncated,
                 held: a.held,
+                withheld: self.known(ids::WITHHELD, a.withheld.as_deref()),
             });
         }
         RecordingOut {
@@ -764,6 +770,7 @@ impl<'a> EvidenceRenderer<'a> {
             self.bad();
         }
         let captured_bytes = match (include_bytes, served) {
+            _ if r.withheld.is_some() => None,
             (0, _) | (_, None) => None,
             (n, Some(served_bytes)) => match b64_prefix(&r.data_b64, n.min(served_bytes)) {
                 Some(bytes) => Some(CapturedBytes {
@@ -797,6 +804,7 @@ impl<'a> EvidenceRenderer<'a> {
             differences_omitted,
             lab_replay: self.id(r.lab_replay.as_deref(), ids::is_lab_replay_id),
             patched: r.patched,
+            withheld: self.known(ids::WITHHELD, r.withheld.as_deref()),
             captured_bytes,
         }
     }
@@ -984,5 +992,32 @@ impl<'a> EvidenceRenderer<'a> {
             requested_at: self.ts(Some(&c.requested_at)),
         };
         (data, link)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_withheld_answer_is_said_to_be_withheld_not_shown_as_empty() {
+        let Ok(settings) = crate::config::Config::with_api_url("https://api.example/").validate()
+        else {
+            unreachable!()
+        };
+        let (limits, links) = (Limits::default(), Links::new(&settings));
+        let mut renderer = EvidenceRenderer::new(&limits, &links, DecoyIds::Show);
+        let answer = serde_json::json!({
+            "transaction": "txn_01kc2v4m5d8y7q3w9e6r2t1y0a", "reference": "synthetic",
+            "captured_at": "2026-01-01T00:00:00Z", "media_type": "text/plain", "length": 12,
+            "sha256": "0".repeat(64), "truncated": false, "data_b64": "",
+            "withheld": "credential"
+        });
+        let Ok(answer) = serde_json::from_value::<WireReference>(answer) else {
+            unreachable!()
+        };
+        let out = renderer.reference(&answer, 64);
+        assert_eq!(out.withheld, Some("credential"));
+        assert!(out.captured_bytes.is_none());
     }
 }

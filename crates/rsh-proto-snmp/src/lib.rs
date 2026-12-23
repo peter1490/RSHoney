@@ -32,6 +32,7 @@ pub mod event;
 pub mod import;
 pub mod limits;
 pub mod message;
+pub mod mib;
 pub mod oid;
 pub mod persona;
 pub mod stats;

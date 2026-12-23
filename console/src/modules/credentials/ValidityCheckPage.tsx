@@ -1,6 +1,7 @@
 import { Check, X } from 'lucide-react';
 import { useState } from 'react';
 import { Link, useLocation, useParams } from 'react-router';
+import { useNotConfigured } from '@/api';
 import type { ValidityCheckView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useAuth, usePermission } from '@/auth';
@@ -18,6 +19,7 @@ import {
   SkeletonText,
   Textarea,
   useOperation,
+  NotConfiguredNotice,
 } from '@/components';
 import { EntityLink } from '@/investigation';
 import { formatTimestamp } from '@/lib/format';
@@ -58,6 +60,7 @@ export function ValidityCheckPage() {
   const { identity } = useAuth();
   const q = useValidityCheck(id, perm.allowed);
   const approve = useApproveValidityCheck();
+  const unavailable = useNotConfigured('approveValidityCheck');
   const reject = useRejectValidityCheck();
   const op = useOperation(() => void q.refetch());
   const [decision, setDecision] = useState<Decision | null>(null);
@@ -104,6 +107,8 @@ export function ValidityCheckPage() {
 
   const c = q.data;
   const blocker = decisionBlocker(c, perm.allowed, perm.reason, identity?.id ?? null);
+  // Approving runs the check, which needs a checker; rejecting does not.
+  const approveBlocker = blocker || (unavailable?.detail ?? '');
   const open = (d: Decision) => {
     op.reset();
     setComment('');
@@ -150,8 +155,8 @@ export function ValidityCheckPage() {
               size="sm"
               variant="primary"
               icon={<Check size={14} aria-hidden="true" />}
-              disabled={!!blocker}
-              title={blocker || undefined}
+              disabled={!!approveBlocker}
+              title={approveBlocker || undefined}
               onClick={() => open('approve')}
             >
               Approve and check…
@@ -218,6 +223,12 @@ export function ValidityCheckPage() {
             </p>
           )}
           {c.effective_status === 'pending' && (
+            <NotConfiguredNotice
+              operation="approveValidityCheck"
+              consequence="Nothing can be checked; the request can still be rejected."
+            />
+          )}
+          {c.effective_status === 'pending' && (
             <p className={styles.muted} role="note">
               A second person holding the grant approves or rejects before the request expires.
               Approving runs the check once; the API refuses if this deployment has no checker or
@@ -243,7 +254,7 @@ export function ValidityCheckPage() {
               </Button>
               <Button
                 variant={decision === 'approve' ? 'primary' : 'danger'}
-                disabled={comment.length > MAX_COMMENT}
+                disabled={comment.length > MAX_COMMENT || (decision === 'approve' && !!unavailable)}
                 loading={op.busy}
                 onClick={submit}
               >
@@ -252,6 +263,12 @@ export function ValidityCheckPage() {
             </>
           }
         >
+          {decision === 'approve' && (
+            <NotConfiguredNotice
+              operation="approveValidityCheck"
+              consequence="Nothing was checked; the request is still waiting."
+            />
+          )}
           <form
             className={styles.form}
             onSubmit={(e) => {

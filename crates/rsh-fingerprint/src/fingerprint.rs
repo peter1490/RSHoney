@@ -31,6 +31,8 @@ pub enum FingerprintKind {
     FaviconMmh3,
     /// HTTP/2 client fingerprint in the Akamai notation.
     Http2Akamai,
+    /// HTTP/2 server SETTINGS, WINDOW_UPDATE and frame order ([`crate::http2`]).
+    Http2Server,
     /// Passive TCP SYN signature (p0f v3 layout).
     TcpSyn,
     /// Passive TCP SYN-ACK signature (p0f v3 layout).
@@ -72,6 +74,7 @@ impl FingerprintKind {
             Self::HttpServerHeaders => "http_server_headers",
             Self::FaviconMmh3 => "favicon_mmh3",
             Self::Http2Akamai => "http2_akamai",
+            Self::Http2Server => "http2_server",
             Self::TcpSyn => "tcp_syn",
             Self::TcpSynAck => "tcp_syn_ack",
             Self::Ja4s => "ja4s",
@@ -148,6 +151,7 @@ mod tests {
             FingerprintKind::X509Shape,
             FingerprintKind::HasshServer,
             FingerprintKind::TcpSynAck,
+            FingerprintKind::Http2Server,
             FingerprintKind::Ja4ts,
         ] {
             let json = serde_json::to_string(&kind).unwrap_or_default();

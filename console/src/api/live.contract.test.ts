@@ -73,7 +73,9 @@ function listOperationsInModules(): Map<OperationId, Set<string>> {
 /** Path parameters of list operations nested under a parent: the parent list gives the id. */
 const PARENT: Partial<Record<OperationId, OperationId>> = {
   listActorOperations: 'listActors',
+  listCaseEvidenceExports: 'listCases',
   listFeedEntries: 'listFeeds',
+  listFeedKeys: 'listFeeds',
 };
 
 interface Meta {

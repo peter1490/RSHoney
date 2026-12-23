@@ -11,7 +11,7 @@ use crate::spec::{
     NormaliseSpec, OccurrenceSpec, OrderModeSpec, RangeSpec,
 };
 use crate::state::{FlowInstance, FlowValue};
-use crate::template::FlowNames;
+use crate::template::{FactPath, FlowNames, scalar_bytes};
 
 /// Inclusive range.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -410,6 +410,7 @@ pub(crate) enum Cond {
         name: Vec<u8>,
         present: Option<bool>,
         value: Option<BytesMatcher>,
+        facts: Vec<FactPath>,
     },
     Tls(bool),
     Sni(BytesMatcher),
@@ -538,6 +539,12 @@ pub(crate) fn compile_cond(
                 from: f.from,
                 name: f.name.as_bytes().to_vec(),
                 present: f.present,
+                facts: f
+                    .fact
+                    .iter()
+                    .map(|p| FactPath::parse(p))
+                    .collect::<Result<_, _>>()
+                    .map_err(here)?,
                 value: f
                     .value
                     .as_ref()
@@ -674,6 +681,8 @@ pub(crate) struct EvalInput<'a> {
     pub flows: &'a [FlowInstance],
     pub auth: &'a [AuthRecord],
     pub counts: RequestCounts,
+    /// The decoy's persona facts.
+    pub facts: &'a serde_json::Value,
 }
 
 fn order_matches(actual: &[&[u8]], wanted: &[Vec<u8>], mode: OrderModeSpec) -> bool {
@@ -770,6 +779,7 @@ impl Cond {
                 name,
                 present,
                 value,
+                facts,
             } => {
                 let v: Option<&[u8]> = match from {
                     FieldFromSpec::Query => RequestParts::field(i.req.query_params(), name),
@@ -783,6 +793,11 @@ impl Cond {
                 };
                 if let Some(p) = present
                     && v.is_some() != *p
+                {
+                    return false;
+                }
+                if !facts.is_empty()
+                    && !v.is_some_and(|v| facts.iter().any(|p| one_of_fact(p.lookup(i.facts), v)))
                 {
                     return false;
                 }
@@ -851,6 +866,16 @@ impl Cond {
         }
     }
 
+    /// Adds the persona facts this condition compares a field with to `out`.
+    pub(crate) fn fact_paths<'a>(&'a self, out: &mut Vec<&'a FactPath>) {
+        match self {
+            Cond::All(v) | Cond::Any(v) => v.iter().for_each(|c| c.fact_paths(out)),
+            Cond::Not(c) => c.fact_paths(out),
+            Cond::Field { facts, .. } => out.extend(facts),
+            _ => {}
+        }
+    }
+
     /// Whether evaluating this condition reads the request body.
     pub(crate) fn reads_body(&self) -> bool {
         match self {
@@ -872,6 +897,16 @@ impl Cond {
             }
             _ => {}
         }
+    }
+}
+
+/// Whether `value` is the scalar `fact`, or one of the scalars it lists.
+fn one_of_fact(fact: Option<&serde_json::Value>, value: &[u8]) -> bool {
+    let is = |f: &serde_json::Value| scalar_bytes(f).is_some_and(|f| f == value);
+    match fact {
+        Some(serde_json::Value::Array(all)) => all.iter().any(is),
+        Some(one) => is(one),
+        None => false,
     }
 }
 

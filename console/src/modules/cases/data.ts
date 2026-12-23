@@ -4,7 +4,15 @@
  */
 
 import { useMemo } from 'react';
-import { useApiInfiniteList, useApiMutation, useApiQuery, useDownload, useExport } from '@/api';
+import {
+  mayHaveBeenDone,
+  useApiInfiniteList,
+  useApiMutation,
+  useApiQuery,
+  useDownload,
+  useExport,
+  useInvalidateModules,
+} from '@/api';
 import type {
   AddCaseItem,
   CaseView,
@@ -73,6 +81,17 @@ export function useCase(id: string) {
   return useApiQuery('getCase', id ? { path: { id } } : null);
 }
 
+/**
+ * For a change that failed although it may have been made (a 503 after the record was written,
+ * no answer at all): the cases are read again, so the page shows what the server holds.
+ */
+function useReadCasesAgain() {
+  const invalidate = useInvalidateModules();
+  return (error: unknown) => {
+    if (mayHaveBeenDone(error)) void invalidate(['cases']);
+  };
+}
+
 export function useCreateCase() {
   const m = useApiMutation('createCase');
   return { ...m, create: (body: NewCase) => m.mutateAsync({ body }) };
@@ -80,7 +99,7 @@ export function useCreateCase() {
 
 /** Changes a case, sending the revision read (`If-Match`): a 412 means someone changed it. */
 export function useUpdateCase() {
-  const m = useApiMutation('updateCase');
+  const m = useApiMutation('updateCase', { onError: useReadCasesAgain() });
   return {
     ...m,
     update: (c: Pick<CaseView, 'id' | 'etag'>, body: UpdateCase) =>
@@ -90,10 +109,36 @@ export function useUpdateCase() {
 
 /** Attaches an alert, session, artifact, token trip or note (201 with the case's new tag). */
 export function useAddCaseItem() {
-  const m = useApiMutation('addCaseItem');
+  const m = useApiMutation('addCaseItem', { onError: useReadCasesAgain() });
   return {
     ...m,
     add: (caseId: string, body: AddCaseItem) => m.mutateAsync({ path: { id: caseId }, body }),
+  };
+}
+
+/** Puts a case on legal hold, or marks the stored files of a held one again. */
+export function useHoldCase() {
+  const m = useApiMutation('holdCase');
+  return {
+    ...m,
+    hold: (caseId: string, reason: string) =>
+      m.mutateAsync({ path: { id: caseId }, body: { reason } }),
+  };
+}
+
+/** Asks a second administrator to lift a hold (`admin.legal_hold_release`). */
+export function useRequestHoldRelease() {
+  const m = useApiMutation('requestAdminChange');
+  return {
+    ...m,
+    run: (caseId: string, reason: string) =>
+      m.mutateAsync({
+        body: {
+          change: { kind: 'legal_hold_release', case_id: caseId },
+          reason,
+          expires_at: null,
+        },
+      }),
   };
 }
 
@@ -105,6 +150,15 @@ export function useExportCaseEvidence() {
     start: (caseId: string, body: NewEvidenceExport) =>
       m.mutateAsync({ path: { id: caseId }, body }),
   };
+}
+
+/** Every export of a case, newest first (`evidence.download`). */
+export function useCaseEvidenceExports(caseId: string, enabled: boolean) {
+  return useApiInfiniteList(
+    'listCaseEvidenceExports',
+    { path: { id: caseId } },
+    { limit: CASE_PAGE_SIZE, enabled },
+  );
 }
 
 /** One evidence export with its manifest (an audited sensitive read: only when shown). */

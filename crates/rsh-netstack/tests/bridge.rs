@@ -238,3 +238,40 @@ async fn dropping_a_stream_closes_the_connection_and_shutdown_stops_streams() {
     .expect("in time");
     assert_eq!(w.kind(), std::io::ErrorKind::BrokenPipe);
 }
+
+/// Ordinary bytes queued before urgent ones are sent first, and the urgent pointer then
+/// designates the last urgent byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn urgent_data_crosses_the_bridge_in_order() {
+    let p = pair();
+    let mut listener = p.b.listen(PORT).await.expect("listen");
+    let server = tokio::spawn(async move {
+        let mut stream = listener.accept().await.expect("accept");
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.expect("read");
+        got
+    });
+    let mut client = timeout(
+        LIMIT,
+        p.a.connect(SocketAddr::from((A, 40_001)), SocketAddr::from((B, PORT))),
+    )
+    .await
+    .expect("in time")
+    .expect("connect");
+    let before = vec![b'a'; 40_000];
+    client.write_all(&before).await.expect("write");
+    assert_eq!(client.send_urgent(b"XYZ").await.expect("urgent"), 3);
+    assert_eq!(client.send_urgent(b"").await.expect("empty"), 0);
+    client.write_all(b"tail").await.expect("write");
+    client.shutdown().await.expect("shutdown");
+    assert!(client.send_urgent(b"late").await.is_err());
+
+    let got = timeout(LIMIT, server)
+        .await
+        .expect("in time")
+        .expect("join");
+    // Both fixtures keep urgent data inline.
+    let mut expected = before;
+    expected.extend_from_slice(b"XYZtail");
+    assert_eq!(got, expected);
+}

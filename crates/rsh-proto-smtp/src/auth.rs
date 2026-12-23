@@ -156,6 +156,18 @@ pub(crate) fn cram_crackable(challenge: &[u8], response: &[u8]) -> String {
     )
 }
 
+/// The user and the secret in a SASL response that is not acted on (mechanism not offered,
+/// wrong state), for the mechanisms that send the secret itself.
+pub(crate) fn carried_secret(mech: &str, response: &[u8]) -> Option<(Option<String>, Vec<u8>)> {
+    let oauth = |r: OAuthResponse| Some((r.user.as_deref().map(text), r.token?));
+    match mech {
+        "PLAIN" => parse_plain(response).map(|p| (Some(text(&p.authcid)), p.password)),
+        "XOAUTH2" => parse_xoauth2(response).and_then(oauth),
+        "OAUTHBEARER" => parse_oauthbearer(response).and_then(oauth),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

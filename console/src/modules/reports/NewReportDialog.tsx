@@ -11,12 +11,14 @@ import {
   Select,
   TextInput,
   useToast,
+  failureTitle,
 } from '@/components';
 import { REPORT_FORMATS, REPORT_KINDS } from './catalog';
 import { useCreateReport } from './data';
 import { FORMAT_LABEL, KIND_LABEL, SUBJECT_OF } from './ui';
 import styles from './reports.module.css';
 import { fieldErrorsOf } from '@/api';
+import { useClock } from '@/app/time';
 
 const DAY_MS = 86_400_000;
 const SPAN_DAYS: Record<ReportKind, number> = {
@@ -46,25 +48,24 @@ export interface ReportPrefill {
  */
 export function NewReportDialog({
   prefill,
-  now,
   onClose,
   onCreated,
 }: {
   prefill: ReportPrefill;
-  now: number;
   onClose: () => void;
   onCreated: (id: string) => void;
 }) {
   const toast = useToast();
   const create = useCreateReport();
   const access = useOperationAccess('createReport');
+  const clock = useClock();
   const internalsAllowed = usePermission('deception.manage');
   const [kind, setKind] = useState<ReportKind>(prefill.kind);
   const [subject, setSubject] = useState(prefill.subject ?? '');
   const [title, setTitle] = useState('');
   const [format, setFormat] = useState<ReportFormat>('html');
-  const [to, setTo] = useState(day(now));
-  const [from, setFrom] = useState(day(now - SPAN_DAYS[prefill.kind] * DAY_MS));
+  const [to, setTo] = useState(() => day(clock()));
+  const [from, setFrom] = useState(() => day(clock() - SPAN_DAYS[prefill.kind] * DAY_MS));
   const [internals, setInternals] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const errors = fieldErrorsOf(error);
@@ -93,7 +94,7 @@ export function NewReportDialog({
     if (blocked || fromMs === null || toMs === null) return;
     setError(null);
     // The period ends at the end of the "to" day, or now when that is today.
-    const end = Math.min(toMs + DAY_MS, now);
+    const end = Math.min(toMs + DAY_MS, clock());
     const body: NewReport = {
       kind,
       format,
@@ -149,7 +150,7 @@ export function NewReportDialog({
         }}
       >
         {error !== null && Object.keys(errors).length === 0 && (
-          <Banner tone="danger" label="Request refused">
+          <Banner tone="danger" label={failureTitle(error, 'Request refused')}>
             {describeError(error)}
           </Banner>
         )}

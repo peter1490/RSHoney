@@ -480,7 +480,9 @@ mod tests {
             found,
             vec![
                 "createApiKey",
+                "createFeedKey",
                 "createHoneytoken",
+                "createLabWorker",
                 "createWebhook",
                 "issueFarmNodeCredential",
                 "issueSensorCredential",

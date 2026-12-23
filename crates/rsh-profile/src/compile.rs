@@ -811,6 +811,7 @@ impl<'a> Ctx<'a> {
                 FramingTemplate::Chunked {
                     sizes: c.sizes.clone(),
                     rest: c.rest,
+                    tail: c.tail.clone(),
                     upper: c.upper,
                     width: usize::from(c.width),
                     trailers,
@@ -1274,6 +1275,9 @@ fn source_uses_request(s: &Source) -> bool {
     )
 }
 
+/// Most request forms one route lists.
+const MAX_ROUTE_FORMS: usize = 1024;
+
 /// True when the templates' variable closure reads the request.
 fn uses_request(direct_sources: &[Source], vars: &[CompiledVar]) -> bool {
     if direct_sources.iter().any(source_uses_request) {
@@ -1508,6 +1512,30 @@ pub(crate) fn compile(
                 root.child("fidelity_gate").child(name),
                 "a parity is between 0 and 1",
             );
+        }
+    }
+    if let Some(m) = &p.fidelity_gate.measured {
+        let at = root.child("fidelity_gate").child("measured");
+        if time::OffsetDateTime::parse(&m.at, &time::format_description::well_known::Rfc3339)
+            .is_err()
+        {
+            cx.diags.err(
+                at.child("at"),
+                format!("`{}` is not an RFC 3339 time", m.at),
+            );
+        }
+        if m.content_sha256.len() != 64 || !m.content_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            cx.diags
+                .err(at.child("content_sha256"), "not a SHA-256 in hex");
+        }
+        for (check, record) in &m.checks {
+            if record.value.is_some_and(|v| !v.is_finite() || v < 0.0) {
+                cx.diags.err(
+                    at.child("checks").child(check.name()).child("value"),
+                    "a measured value is a number of at least 0",
+                );
+            }
         }
     }
     for (i, s) in p.surfaces.iter().enumerate() {
@@ -2326,6 +2354,13 @@ pub(crate) fn compile(
                 }
                 None => None,
             };
+            if r.forms.len() > MAX_ROUTE_FORMS {
+                cx.diags.err(
+                    l.child("forms"),
+                    format!("more than {MAX_ROUTE_FORMS} request forms"),
+                );
+                continue;
+            }
             let seeded = pack.and_then(|pi| seeded_maps.get(pi).map(|m| (pi, m)));
             let Some((response, connection)) = cx.compile_response(
                 &r.response,
@@ -2420,6 +2455,7 @@ pub(crate) fn compile(
                 layer,
                 key,
                 when,
+                forms: r.forms.clone(),
                 priority: r.priority,
                 response,
                 connection,
@@ -2773,6 +2809,7 @@ pub(crate) fn compile(
             default_latency,
             texts,
             miss_fallback,
+            head_as_get: p.head_as_get,
             fact_refs,
             limits,
             count_scopes,

@@ -8,7 +8,7 @@ use rsh_base::{BoxFuture, Env};
 use rsh_core::fleet::signing::{
     SignedDocument, SigningError, generate_signing_key, key_id_for, sign,
 };
-use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, Sensor, TwinPoolSpec};
+use rsh_core::fleet::{Decoy, FarmNode, LifecycleState, NodeState, Sensor, TwinPoolSpec};
 use rsh_core::persona::Persona;
 use rsh_core::vocab::ExposureClass;
 use rsh_core::{PersonaId, ProfileRef, Sha256Digest, Timestamp};
@@ -16,10 +16,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::delivery::NodeContent;
+use super::{exposure, leaving, state};
 use crate::app::Ctx;
 use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
-use crate::ids::KillSwitchId;
+use crate::ids::{KillSwitchId, NodeCredentialId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
 use crate::modules::shared::{Resource, Stored, repo_of};
@@ -151,7 +153,20 @@ impl Resource for Sensor {
         });
         &SET
     }
+    fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if self.killed {
+            return Err(ApiError::invalid_field(
+                "killed",
+                "set by kill switches (POST /api/v1/kill-switches)",
+            ));
+        }
+        Ok(())
+    }
 }
+
+/// Label of a farm node that takes releases still in `development`; its value says why.
+/// Without it a node gets only `canary` and `fleet` versions through its catalogue.
+pub const DEVELOPMENT_RELEASES_LABEL: &str = "rsh.development-releases";
 
 impl Resource for FarmNode {
     const KIND: &'static str = "farm_node";
@@ -179,8 +194,57 @@ impl Resource for FarmNode {
         });
         &SET
     }
+    const WRITE_NOTE: &'static str = "A change of `state` is published at once. Retiring or deleting a node whose \
+         credential was used makes it leave: it is told `down`, keeps receiving the kill list, \
+         and is revoked once it reports that it stopped. Its other credentials are revoked \
+         before the change. A node that never answers keeps its credential until it expires or \
+         is revoked.";
     fn validate(&self, _ctx: &Ctx) -> Result<(), ApiError> {
+        if let Some(reason) = self.labels.get(DEVELOPMENT_RELEASES_LABEL)
+            && (reason.trim().is_empty() || reason.chars().count() > 500)
+        {
+            return Err(ApiError::invalid_field(
+                "labels",
+                format!("`{DEVELOPMENT_RELEASES_LABEL}` gives the reason, in 1 to 500 characters"),
+            ));
+        }
         name_ok(&self.name)
+    }
+    fn after_replace<'a>(ctx: &'a Ctx, old: &'a Self, new: &'a Self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let choice = |n: &Self| n.labels.contains_key(DEVELOPMENT_RELEASES_LABEL);
+            if old.state != new.state {
+                leaving::state_changed(ctx, &new.name, old.state, new.state).await;
+            } else if choice(old) != choice(new) {
+                state::publish_later(ctx, "a farm node's development releases changed").await;
+            }
+        })
+    }
+    // A node that is deleted or retired is told to stop before its credential goes
+    // ([`leaving`]); the record is written first, and counts only once the change is stored.
+    fn before_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            state::announce(ctx, "a farm node was removed").await;
+            leaving::open(ctx, key).await
+        })
+    }
+    // Its records count only once the deletion is marked ([`leaving`]).
+    const DELETE_OUTLIVES_REQUEST: bool = true;
+    fn after_delete<'a>(ctx: &'a Ctx, key: &'a str) -> BoxFuture<'a, ()> {
+        Box::pin(leaving::deleted(ctx, key))
+    }
+    fn before_replace<'a>(ctx: &'a Ctx, next: &'a Self) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            let current = repo_of::<Self>(ctx)?.get(&next.name).await?;
+            if current.is_none_or(|c| c.value.spec.state == next.state) {
+                return Ok(());
+            }
+            state::announce(ctx, "a farm node changed state").await;
+            if next.state != NodeState::Retired {
+                return Ok(());
+            }
+            leaving::open(ctx, &next.name).await
+        })
     }
 }
 
@@ -228,6 +292,10 @@ pub fn name_ok(name: &str) -> Result<(), ApiError> {
 }
 
 impl Resource for Persona {
+    const WRITE_NOTE: &'static str = "A persona that a deployed decoy uses goes to the farm \
+        nodes through the signed node catalogue, and they rebuild the decoys that use it. A node \
+        with a file-based desired state reads its own files. A replacement says in \
+        `publication_error` that the nodes do not have it yet; it is then tried again.";
     const KIND: &'static str = "persona";
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
@@ -328,7 +396,42 @@ pub struct ProfileVersion {
     pub notes: Option<String>,
 }
 
+/// Carries a change of a version's channel to the nodes, when a deployed decoy uses it.
+pub(crate) async fn publish_channel_change(ctx: &Ctx, version: &ProfileVersion) {
+    let used = async {
+        Ok::<_, ApiError>(
+            repo_of::<Decoy>(ctx)?
+                .scan(100_000)
+                .await?
+                .iter()
+                .any(|(_, d)| {
+                    exposure::deployed(d.value.spec.lifecycle)
+                        && d.value
+                            .spec
+                            .profiles
+                            .iter()
+                            .any(|b| b.profile == version.profile)
+                }),
+        )
+    };
+    // Not knowing, publish: that changes nothing where no decoy uses the version.
+    if used.await.unwrap_or(true) {
+        state::publish_later(ctx, "a profile version changed channel").await;
+    }
+}
+
 impl Resource for ProfileVersion {
+    fn after_replace<'a>(ctx: &'a Ctx, old: &'a Self, new: &'a Self) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            if old.channel != new.channel {
+                publish_channel_change(ctx, new).await;
+            }
+        })
+    }
+    const WRITE_NOTE: &'static str = "A record of the version. Farm nodes get the bundle once \
+        it is uploaded (`uploadProfileBundle`), a deployed decoy uses the version and it is on \
+        `canary` or `fleet` (a `development` one only where a farm node is labelled for it); \
+        otherwise they read their own files.";
     const KIND: &'static str = "profile_version";
     fn key(&self) -> String {
         self.profile.to_string()
@@ -418,13 +521,13 @@ api_enum! {
         Session => "session",
         /// One decoy (paused).
         Decoy => "decoy",
-        /// One sensor (marked down; its decoys stop answering).
+        /// One sensor (marked down and its authorisation withdrawn; its decoys stop answering).
         Sensor => "sensor",
-        /// Every decoy of a sensor group (paused).
+        /// Every decoy of a sensor group (paused) and its sensors (authorisation withdrawn).
         SensorGroup => "sensor_group",
-        /// The twin farm (farm nodes marked down).
+        /// The twin farm (no twins; the replicas go on).
         TwinFarm => "twin_farm",
-        /// Everything (every decoy paused, every farm node down).
+        /// Everything (every decoy paused, every farm node down, every sensor withdrawn).
         Global => "global",
     }
 }
@@ -460,6 +563,10 @@ pub struct KillSwitch {
     pub engaged_at: Timestamp,
     /// Objects changed when it was engaged.
     pub affected: Vec<String>,
+    /// Why operators were not notified of the last change (engaged or released); absent when
+    /// the notification was queued. The switch is in force either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notification_failure: Option<String>,
     /// Who released it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub released_by: Option<String>,
@@ -469,6 +576,183 @@ pub struct KillSwitch {
     /// Approval that released it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_approval: Option<crate::ids::ApprovalId>,
+    /// The states engaging it changed, which releasing it puts back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous: Vec<PriorState>,
+    /// The first signed kill list that carries the switch's current state; absent while no
+    /// published list does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_list_generation: Option<u64>,
+    /// Why the signed kill list could not be published at the last change. Nodes do not have
+    /// the change until a later publication (the next one, or the next node pull), which
+    /// clears this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_error: Option<String>,
+    /// Why the desired state could not be published at the last change; cleared by the next
+    /// publication. The kill list does not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub desired_state_error: Option<String>,
+    /// Records that could not be changed (or, on release, put back). What is published
+    /// follows the switches, not the records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_changed: Vec<String>,
+    /// Said when the switch covers nothing that is deployed now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+    /// Decoys that stay paused when the switch is released.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep_paused: Option<KeepPaused>,
+    /// Whether each node applies the switch's current state, from what nodes report. Filled
+    /// when the switch is served; not stored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub nodes: Vec<NodeApplication>,
+}
+
+/// Decoys a release leaves paused instead of putting back.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct KeepPaused {
+    /// Every decoy the switch paused.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+    /// These decoys (at most 10 000).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub decoys: std::collections::BTreeSet<String>,
+}
+
+impl KeepPaused {
+    /// Whether decoy `id` stays paused.
+    pub fn keeps(&self, id: &str) -> bool {
+        self.all || self.decoys.contains(id)
+    }
+
+    /// Both: what either keeps paused.
+    pub fn add(&mut self, other: &KeepPaused) {
+        self.all |= other.all;
+        self.decoys.extend(other.decoys.iter().cloned());
+    }
+}
+
+/// The state an object had before a kill switch changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PriorState {
+    /// `decoy:<id>`, `sensor:<id>` or `farm_node:<name>`.
+    pub object: String,
+    /// Lifecycle or node state it returns to.
+    pub state: String,
+}
+
+api_enum! {
+    /// Whether a node applies a kill switch's current state.
+    pub enum NodeApplicationStatus {
+        /// It reported a kill list that carries it.
+        Applied => "applied",
+        /// It polls, and has not reported such a list.
+        Pending => "pending",
+        /// Nothing was heard from it for 90 seconds, or ever; what it applied when last heard
+        /// is in `generation` and `reported_at`.
+        Silent => "silent",
+        /// It reports a list newer than the published one: the control plane was restored
+        /// from a backup or lost data. It keeps what it has and only adds; releases do not
+        /// reach it until the generation is moved past it (the runbook).
+        Ahead => "ahead",
+    }
+}
+
+/// One node's standing on a kill switch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NodeApplication {
+    /// `farm_node:<name>` or `sensor:<id>`.
+    pub node: String,
+    /// Standing.
+    pub status: NodeApplicationStatus,
+    /// Generation of the kill list it last reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// What it said of its list: `applied`, `stale`, `refused`, `unreachable`, `missing`, or
+    /// `unknown` for a word this control plane does not know (a newer node).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list_status: Option<String>,
+    /// When it last reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_at: Option<Timestamp>,
+    /// A farm node that was deleted or retired and has not stopped yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leaving: bool,
+}
+
+/// What a node last said about its kill list (stored per node).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeKillReport {
+    /// `farm_node:<name>` or `sensor:<id>`.
+    pub node: String,
+    /// Generation applied.
+    pub generation: u64,
+    /// Its standing, as it spells it.
+    pub status: String,
+    /// When.
+    pub reported_at: Timestamp,
+    /// Generation of the last desired state telling this retired or deleted sensor to stop
+    /// that it fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_document: Option<u64>,
+}
+
+/// A farm node that was deleted or retired and has not stopped yet, one record per machine,
+/// stored by its newest credential. While it lasts, the machine that holds one of the
+/// credentials is served a document that stops it, and the kill list.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FarmLeaving {
+    /// The node's name. A new node may take it meanwhile: the record is not about that one.
+    pub node: String,
+    /// The machine's credentials (two while a rotation overlaps).
+    pub credentials: Vec<NodeCredentialId>,
+    /// The record as it was.
+    pub spec: FarmNode,
+    /// When it was bound.
+    pub since: Timestamp,
+    /// The node's record is gone (not only retired): nothing undoes it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deleted: bool,
+    /// The first published generation that tells it to stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    /// What it last said of its content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<NodeContent>,
+    /// What it last said of its kill list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill: Option<NodeKillReport>,
+}
+
+/// An object of the fleet that a publication left out because it does not validate, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LeftOut {
+    /// `decoy:<id>`, `sensor:<id>`, `farm_node:<name>` or `twin_pool:<name>`.
+    pub object: String,
+    /// What was found (`address_conflict`, `callback_expired`…).
+    pub code: rsh_core::fleet::FleetIssueCode,
+    /// The finding.
+    pub message: String,
+}
+
+/// The organisation's own public ranges that count as internal (one record, changed only by
+/// two persons).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct InternalRanges {
+    /// Ranges, as `address/prefix`.
+    pub ranges: Vec<String>,
+    /// Who asked for the last change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_by: Option<String>,
+    /// Who approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_by: Option<String>,
+    /// When it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_at: Option<Timestamp>,
 }
 
 /// Filterable fields of kill switches.
@@ -513,8 +797,108 @@ pub struct Published {
     pub issued_by: String,
     /// Signing key.
     pub key_id: String,
-    /// Documents by audience: `farm` (complete state), `group:<sensor group>` (sensors).
+    /// Documents by audience: `farm` (complete state), `farm:<node>` (the state one farm
+    /// node gets), `leaving:<node>` (a removed farm node that has not stopped),
+    /// `group:<sensor group>` (sensors), `sensor:<id>` (a sensor that must stop).
     pub documents: BTreeMap<String, SignedDocument>,
+    /// The node catalogue of each farm node, by name: what the decoys of its `farm:<node>`
+    /// document refer to (`rshoney.node-catalogue.v1`). `leaving:<node>` holds an empty one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub catalogues: BTreeMap<String, SignedDocument>,
+    /// The persona documents those catalogues name, by the hex SHA-256 of their bytes. A node
+    /// gets what its catalogue names until another publication replaces it, whatever happened
+    /// to the persona record since.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub personas: BTreeMap<String, String>,
+    /// The files of each release the catalogues name, by the hex SHA-256 of its manifest.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub release_files: BTreeMap<String, Vec<Sha256Digest>>,
+    /// Farm nodes whose catalogue could not be built, and keep their previous one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stale_catalogues: Vec<String>,
+    /// When the documents were signed last, by the clock of the instance that did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_at: Option<Timestamp>,
+    /// The `issued_at` in the documents, when they were signed again after `issued_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dated_at: Option<Timestamp>,
+    /// What the desired state leaves out because it does not validate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<LeftOut>,
+    /// Kill list: the first generation that carried the stop of each retired or deleted
+    /// sensor, by sensor id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub retired: BTreeMap<String, u64>,
+    /// Desired state: the earlier publications a node may not have had time to apply, and the
+    /// newest older one, oldest first ([`Published::due`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<(u64, Timestamp)>,
+}
+
+/// How long after a publication a node is given to apply it and report it.
+const APPLY_GRACE_SECONDS: i64 = 120;
+/// Recent publications closer than this are one in the history.
+const HISTORY_STEP_SECONDS: i64 = 5;
+
+impl Published {
+    /// The newest generation published long enough before `now` for a node to hold it: a node
+    /// with an older one is behind, however often something newer is published.
+    pub(super) fn due(&self, now: Timestamp) -> Option<u64> {
+        std::iter::once((self.generation, self.issued_at))
+            .chain(self.history.iter().copied())
+            .filter(|(_, at)| age_at(*at, now) >= APPLY_GRACE_SECONDS)
+            .map(|(generation, _)| generation)
+            .max()
+    }
+
+    /// The history of the publication that follows this one, issued at `next`.
+    pub(super) fn history_before(&self, next: Timestamp) -> Vec<(u64, Timestamp)> {
+        let step = |at: Timestamp| at.unix_seconds().div_euclid(HISTORY_STEP_SECONDS);
+        let recent = |at: Timestamp| age_at(at, next) < APPLY_GRACE_SECONDS;
+        let mut out: Vec<(u64, Timestamp)> = Vec::new();
+        let entries = self.history.iter().copied();
+        for entry in entries.chain([(self.generation, self.issued_at)]) {
+            match out.last_mut() {
+                // Of the older ones the newest is enough.
+                Some(last) if !recent(entry.1) => *last = entry,
+                Some(last) if recent(last.1) && step(last.1) == step(entry.1) => *last = entry,
+                _ => out.push(entry),
+            }
+        }
+        out
+    }
+}
+
+fn age_at(at: Timestamp, now: Timestamp) -> i64 {
+    now.unix_seconds().saturating_sub(at.unix_seconds())
+}
+
+/// A publication the nodes do not have, tried again when one of them pulls.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PendingPublication {
+    /// Since when something waits.
+    pub since: Timestamp,
+    /// Who made the change that waits.
+    pub by: String,
+    /// The last attempt; none when nothing was tried yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tried_at: Option<Timestamp>,
+    /// Why it is not published.
+    pub reason: String,
+    /// Published since: nothing waits. The record stays, so that its revision only grows and
+    /// a publication never clears what was flagged after it began.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    /// Only node catalogues wait: the desired state is out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub catalogues_only: bool,
+    /// Failed attempts at those catalogues so far; each waits twice as long.
+    #[serde(default, skip_serializing_if = "u32_is_zero")]
+    pub attempts: u32,
+}
+
+fn u32_is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// Why signing failed.
@@ -632,3 +1016,50 @@ pub struct FleetPorts {
 
 /// `Stored<Decoy>` as served, documented with the mirror schema.
 pub type DecoyStored = Stored<Decoy>;
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+
+    /// However often it is published, the history stays short and `due` stays within a step of
+    /// the grace.
+    #[test]
+    fn frequent_publications_keep_a_short_history() {
+        let start = 1_700_000_000;
+        let at = |s: i64| Timestamp::from_unix_seconds(start + s).expect("a time");
+        let mut published = Published {
+            generation: 1,
+            issued_at: at(0),
+            issued_by: String::new(),
+            key_id: String::new(),
+            documents: BTreeMap::new(),
+            catalogues: BTreeMap::new(),
+            personas: BTreeMap::new(),
+            release_files: BTreeMap::new(),
+            stale_catalogues: Vec::new(),
+            signed_at: None,
+            dated_at: None,
+            left_out: Vec::new(),
+            retired: BTreeMap::new(),
+            history: Vec::new(),
+        };
+        for second in 1..=1000 {
+            let next = at(second);
+            published.history = published.history_before(next);
+            published.generation += 1;
+            published.issued_at = next;
+            assert!(published.history.len() <= 26, "{}", published.history.len());
+            // Generation g was issued at second g - 1. (The very first step is only due once
+            // it is complete.)
+            if second >= APPLY_GRACE_SECONDS + HISTORY_STEP_SECONDS {
+                let due = published.due(next).expect("something is due");
+                let age = second - (i64::try_from(due).expect("small") - 1);
+                assert!(
+                    (APPLY_GRACE_SECONDS..APPLY_GRACE_SECONDS + HISTORY_STEP_SECONDS)
+                        .contains(&age),
+                    "second {second}: due is {age} s old"
+                );
+            }
+        }
+    }
+}

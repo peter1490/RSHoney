@@ -5,6 +5,11 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use rsh_base::Env;
 
 use rsh_publish::indicator::{EvidenceRef, ExploitStage, HashAlgorithm, SourceClass};
 use rsh_publish::net::Cidr;
@@ -13,6 +18,40 @@ use rsh_publish::{IndicatorCandidate, IndicatorKind, IndicatorValue, Timestamp};
 
 /// Compile time used throughout: 2025-12-06T05:46:40Z.
 pub const T0: i64 = 1_765_000_000;
+
+/// An `Env` whose clocks follow tokio's (paused) time, with seeded randomness.
+pub struct TokioEnv {
+    start: tokio::time::Instant,
+    rng: Mutex<u64>,
+}
+
+impl TokioEnv {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            start: tokio::time::Instant::now(),
+            rng: Mutex::new(7),
+        })
+    }
+}
+
+impl Env for TokioEnv {
+    fn now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(T0 as u64) + self.monotonic()
+    }
+    fn monotonic(&self) -> Duration {
+        self.start.elapsed()
+    }
+    fn fill_random(&self, buf: &mut [u8]) {
+        let mut s = self.rng.lock();
+        for b in buf {
+            *s = s.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            *b = (z ^ (z >> 31)) as u8;
+        }
+    }
+}
 
 /// `T0 + offset` seconds.
 pub fn ts(offset_secs: i64) -> Timestamp {

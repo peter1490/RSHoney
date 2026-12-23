@@ -11,8 +11,11 @@ use std::time::Duration;
 
 use common::{Harness, Resp, relaxed};
 use http::{Method, StatusCode};
-use rsh_api::modules::fleet::model::{KillSwitchNotifier, LocalSigner, MemoryNotifier, Signer};
-use rsh_base::TestEnv;
+use rsh_api::inventory::StandInPolicy;
+use rsh_api::modules::fleet::model::{
+    KillSwitch, KillSwitchNotifier, LocalSigner, MemoryNotifier, Signer,
+};
+use rsh_base::{BoxFuture, TestEnv};
 use rsh_core::fleet::signing::TrustedKeys;
 use serde_json::{Value, json};
 
@@ -330,6 +333,25 @@ async fn decoy_lifecycle_two_person_exposure_and_desired_state() {
         .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     check(h, "cancelApproval", &r);
+    // Each record names the permission the kind asked for, not the first the caller holds.
+    let records = h.audit.records();
+    for (ids, permission) in [
+        (vec![&apv], "decoys.expose"),
+        (vec![&expiring, &stale, &rej, &can], "policy.change"),
+    ] {
+        for id in ids {
+            let named: Vec<Value> = records
+                .iter()
+                .filter(|a| a.approval.is_some_and(|x| x.to_string() == *id))
+                .map(|a| serde_json::to_value(a).unwrap())
+                .collect();
+            assert!(!named.is_empty(), "{id}");
+            for a in named {
+                assert_eq!(a["permission"], permission, "{a}");
+                assert_eq!(a["mode"], "two_person", "{a}");
+            }
+        }
+    }
 
     // Desired state: validated, signed, per group; nodes pull with their credential.
     let r = h.get("/api/v1/desired-state/preview", &ann).await;
@@ -339,16 +361,19 @@ async fn decoy_lifecycle_two_person_exposure_and_desired_state() {
         .post("/api/v1/desired-state/publish", &ann, json!({}))
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
-    // The decoy's address is not owned by a sensor of its group: refused, nothing published.
+    // The decoy's address is not owned by a sensor of its group: it is left out and reported,
+    // and the rest of the fleet is published without waiting for it.
     let r = h
         .post("/api/v1/desired-state/publish", &dee, json!({}))
         .await;
-    assert_eq!(r.code(), "policy_violation", "{}", r.text());
-    assert!(r.text().contains("address_not_owned"), "{}", r.text());
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     check(h, "publishDesiredState", &r);
+    assert_eq!(r.json["left_out"][0]["object"], format!("decoy:{dcy}"));
+    assert_eq!(r.json["left_out"][0]["code"], "address_not_owned");
+    let without = r.json["generation"].as_u64().unwrap();
     assert_eq!(
         h.get("/api/v1/desired-state", &ann).await.status,
-        StatusCode::NOT_FOUND
+        StatusCode::OK
     );
     let sp = format!("/api/v1/sensors/{sns}");
     let cur = h.get(&sp, &ann).await;
@@ -363,7 +388,8 @@ async fn decoy_lifecycle_two_person_exposure_and_desired_state() {
         .await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
     check(h, "publishDesiredState", &r);
-    assert_eq!(r.json["generation"], 1);
+    assert!(r.json.get("left_out").is_none(), "{}", r.text());
+    assert!(r.json["generation"].as_u64().unwrap() > without);
     let r = h.get("/api/v1/desired-state", &ann).await;
     check(h, "getPublishedDesiredState", &r);
     let r = h
@@ -568,10 +594,8 @@ async fn kill_switches() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     let r = h.get(&format!("/api/v1/kill-switches/{ksw}"), &vic).await;
     assert_eq!(r.json["state"], "released", "{}", r.text());
-    // Release does not resume decoys by itself; reactivation is now possible.
-    assert_eq!(h.get(&path, &ann).await.json["spec"]["lifecycle"], "paused");
-    let r = lifecycle(h, &path, &dee, "active").await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    // The two-person release puts back the state from before the switch.
+    assert_eq!(h.get(&path, &ann).await.json["spec"]["lifecycle"], "active");
     // A global switch pauses everything.
     let r = h
         .post(
@@ -772,4 +796,48 @@ async fn fleet_resources_crud() {
     check(h, "listNodeCredentials", &r);
     let r = h.get("/api/v1/decoys?q=lifecycle:active", &vic).await;
     check(h, "listDecoys", &r);
+}
+
+/// A notification channel that takes nothing, as a full delivery queue does.
+struct Refuses;
+
+impl KillSwitchNotifier for Refuses {
+    fn notify<'a>(&'a self, _: &'a KillSwitch) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("the queue is full".to_owned()) })
+    }
+}
+
+#[tokio::test]
+async fn a_kill_switch_engages_and_says_when_nobody_was_told() {
+    let full = Harness::build(relaxed(), |b| {
+        b.with_port::<dyn KillSwitchNotifier>(Arc::new(Refuses))
+    })
+    .await;
+    // A deployment without a notification receiver.
+    let unconfigured =
+        Harness::build(relaxed(), |b| b.with_stand_ins(StandInPolicy::Development)).await;
+    for (h, why) in [
+        (full, "the notification could not be queued"),
+        (
+            unconfigured,
+            "no notification channel is configured for kill switches",
+        ),
+    ] {
+        let ann = h.token("ann", &["analyst"]);
+        let r = h
+            .post(
+                "/api/v1/kill-switches",
+                &ann,
+                json!({"scope": "twin_farm", "reason": "INC-9"}),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+        check(&h, "engageKillSwitch", &r);
+        assert_eq!(r.json["state"], "engaged", "{}", r.text());
+        assert_eq!(r.json["notification_failure"], why, "{}", r.text());
+        let id = r.json["id"].as_str().unwrap();
+        let r = h.get(&format!("/api/v1/kill-switches/{id}"), &ann).await;
+        check(&h, "getKillSwitch", &r);
+        assert_eq!(r.json["notification_failure"], why, "{}", r.text());
+    }
 }

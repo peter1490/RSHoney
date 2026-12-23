@@ -104,7 +104,7 @@ struct Shared {
     /// The baseline job, when it runs.
     sink: Option<Arc<dyn DeltaSink>>,
     /// The store of the analysts' verdicts, when polled.
-    verdict_store: Option<Arc<dyn rsh_core::ports::ActorStateStore>>,
+    verdict_store: Option<Arc<dyn rsh_store::actor_state::CasActorStateStore>>,
 }
 
 impl Shared {

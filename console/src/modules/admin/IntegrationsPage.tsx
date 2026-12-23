@@ -23,9 +23,11 @@ import {
   SkeletonText,
   useToast,
   When,
+  failureTitle,
+  ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -38,6 +40,7 @@ import {
   useIntegrations,
   useReplaceIntegration,
 } from './data';
+import { ForwardingCard, forwardingState } from './ForwardingCard';
 import { INTEGRATION_KIND_LABEL, IntegrationForm } from './IntegrationForm';
 import { AdminNav, Mono, styles } from './ui';
 import { paths } from '@/app/paths';
@@ -58,8 +61,12 @@ const COLUMNS: ColumnDef<IntegrationView>[] = [
   {
     id: 'forward_audit',
     header: 'Audit log',
-    value: (i) => (i.forward_audit ? 'Forwarded' : ''),
-    width: 110,
+    value: (i) => forwardingState(i)?.label ?? '',
+    cell: (i) => {
+      const state = forwardingState(i);
+      return state ? <Badge tone={state.tone}>{state.label}</Badge> : '';
+    },
+    width: 170,
   },
   { id: 'endpoint', header: 'Endpoint', value: (i) => i.endpoint ?? null, width: 300 },
   { id: 'secrets', header: 'Secrets set', value: (i) => Object.keys(i.secrets), width: 180 },
@@ -179,15 +186,21 @@ function CreateIntegrationDialog({
           onSubmit={(s) => void submit(s)}
           onCancel={onClose}
         />
-        {create.error && errors.length === 0 && (
-          <p className={styles.errors} role="alert">
-            {create.error.detail ?? create.error.message}
-          </p>
-        )}
+        {errors.length === 0 && <ChangeError error={create.error} />}
         <FieldErrors errors={errors} />
       </div>
     </Dialog>
   );
+}
+
+/** The header's word on the audit log: "receives" only where records were taken without fault. */
+function AuditBadge({ i }: { i: IntegrationView }) {
+  const s = i.audit_forwarding;
+  if (s?.stopped) return <Badge tone="danger">Audit forwarding stopped</Badge>;
+  if (s && (s.failures > 0 || s.problem))
+    return <Badge tone="warning">Audit forwarding failing</Badge>;
+  if (s && s.last_seq > 0) return <Badge tone="info">Receives the audit log</Badge>;
+  return <Badge tone="neutral">Set to receive the audit log</Badge>;
 }
 
 /** One integration: what it is, its secrets by name, replace (If-Match) and delete. */
@@ -204,7 +217,7 @@ export function IntegrationPage() {
 
 function IntegrationBody({ id }: { id: string }) {
   const navigate = useNavigate();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const toast = useToast();
   const q = useIntegration(id);
   const replace = useReplaceIntegration();
@@ -271,7 +284,11 @@ function IntegrationBody({ id }: { id: string }) {
       if (isApiError(err) && err.code === 'approval_required')
         setRefused({ error: err, operation: 'delete' });
       else
-        toast.show({ title: 'Deletion failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Deletion failed', 'Deletion: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
     }
   };
 
@@ -285,7 +302,7 @@ function IntegrationBody({ id }: { id: string }) {
         meta={
           <>
             <Badge>{INTEGRATION_KIND_LABEL[i.kind]}</Badge>
-            {forwarding && <Badge tone="info">Receives the audit log</Badge>}
+            {forwarding && <AuditBadge i={i} />}
           </>
         }
         breadcrumbs={[
@@ -357,6 +374,7 @@ function IntegrationBody({ id }: { id: string }) {
               ]}
             />
           </Card>
+          <ForwardingCard i={i} />
           <Card title="Settings">
             {Object.keys(i.settings).length === 0 ? (
               <p className={styles.muted}>No settings.</p>

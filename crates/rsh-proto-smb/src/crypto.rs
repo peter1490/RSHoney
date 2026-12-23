@@ -17,6 +17,8 @@ use aes_gcm::aead::{Nonce, Tag};
 use aes_gcm::{AeadInOut, Aes128Gcm, Aes256Gcm};
 use ccm::consts::{U11, U16};
 use cmac::Cmac;
+use des::Des;
+use des::cipher::BlockCipherDecrypt;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256, Sha512};
 
@@ -49,6 +51,60 @@ pub(crate) fn session_key16(gss_key: &[u8]) -> [u8; 16] {
         *d = *s;
     }
     k
+}
+
+/// The key higher-level protocols (the RPC services on pipes) are given: the session key, or
+/// for SMB 3.x the application key derived from it (MS-SMB2 3.3.5.5.3).
+pub(crate) fn derive_application_key(
+    dialect: u16,
+    gss_key: &[u8],
+    preauth: Option<&[u8; 64]>,
+) -> [u8; 16] {
+    let session_key = session_key16(gss_key);
+    if dialect < 0x0300 {
+        session_key
+    } else if dialect >= 0x0311 {
+        let context: &[u8] = match preauth {
+            Some(h) => h,
+            None => &[],
+        };
+        kdf(&session_key, b"SMBAppKey\0", context)
+    } else {
+        kdf(&session_key, b"SMB2APP\0", b"SmbRpc\0")
+    }
+}
+
+/// Longest secret [`decrypt_secret`] takes.
+const MAX_SECRET: usize = 4096;
+
+/// The clear text of a secret encrypted with the session key (MS-LSAD 5.1.2): DES in ECB mode
+/// with keys taken seven bytes at a time, the first block holding the length and a version.
+pub(crate) fn decrypt_secret(data: &[u8], session_key: &[u8; 16]) -> Option<Vec<u8>> {
+    if data.len() < 8 || !data.len().is_multiple_of(8) || data.len() > MAX_SECRET {
+        return None;
+    }
+    let mut at = 0usize;
+    let mut clear = Vec::with_capacity(data.len());
+    for block in data.chunks_exact(8) {
+        let seven: [u8; 7] = session_key.get(at..at + 7)?.try_into().ok()?;
+        // Seven bytes spread over eight, the lowest bit of each being parity.
+        let bits = seven.iter().fold(0u64, |a, b| (a << 8) | u64::from(*b));
+        let key: [u8; 8] = std::array::from_fn(|i| (((bits >> (49 - 7 * i)) & 0x7F) << 1) as u8);
+        let mut out: [u8; 8] = block.try_into().ok()?;
+        <Des as KeyInit>::new(&key.into()).decrypt_block((&mut out).into());
+        clear.extend_from_slice(&out);
+        at += 7;
+        if at + 7 > session_key.len() {
+            at = 7 - (at + 7 - session_key.len());
+        }
+    }
+    let length = usize::try_from(u32::from_le_bytes(clear.get(..4)?.try_into().ok()?)).ok()?;
+    if clear.get(4..8)? != 1u32.to_le_bytes() {
+        return None;
+    }
+    clear
+        .get(8..8usize.checked_add(length)?)
+        .map(<[u8]>::to_vec)
 }
 
 /// SP800-108 KDF in counter mode with HMAC-SHA256, one iteration, L = 128.
@@ -415,6 +471,23 @@ mod tests {
         hex::decode(s).unwrap_or_default()
     }
 
+    /// The example of MS-LSAD 5.1.2: "Password123".
+    #[test]
+    fn ms_lsad_secret_example() {
+        let key: [u8; 16] = unhex("4e98c910b2a988d792fb5aa33e8ef786")
+            .try_into()
+            .unwrap_or_default();
+        let cipher = unhex("af784403fba092278c95fc7e88564ccd7cd0c241da6f14415626cda581e9223d");
+        let password: Vec<u8> = "Password123"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decrypt_secret(&cipher, &key), Some(password));
+        assert_eq!(decrypt_secret(&cipher, &[0; 16]), None);
+        assert_eq!(decrypt_secret(cipher.get(..16).unwrap_or(&[]), &key), None);
+        assert_eq!(decrypt_secret(cipher.get(..7).unwrap_or(&[]), &key), None);
+    }
+
     #[test]
     fn aes_cmac_rfc4493_vectors() {
         // RFC 4493 section 4, key 2b7e1516…, example 2 (16-byte message).
@@ -511,5 +584,56 @@ mod tests {
         expect.update([0u8; 64]);
         expect.update(b"abc");
         assert_eq!(h.to_vec(), expect.finalize().to_vec());
+    }
+
+    #[test]
+    fn transform_round_trip_every_cipher() {
+        for id in 1u16..=4 {
+            let keys = derive_cipher_keys(0x0311, &[9u8; 16], Some(&[5u8; 64]), id)
+                .unwrap_or_else(|| panic!("cipher {id}"));
+            assert_ne!(keys.server_in, keys.server_out);
+            assert_eq!(keys.server_in.len(), if id >= 3 { 32 } else { 16 });
+            // The client encrypts with what the server decrypts with.
+            let client = CipherKeys {
+                algo: keys.algo,
+                server_in: keys.server_out.clone(),
+                server_out: keys.server_in.clone(),
+            };
+            let plain = b"\xfeSMB@\0\0\0 a request".to_vec();
+            let sealed = encrypt(&client, &[0x33; 16], 0x1234, &plain)
+                .unwrap_or_else(|| panic!("seal {id}"));
+            assert_eq!(&sealed[..4], b"\xfdSMB");
+            assert_eq!(transform_session_id(&sealed), Some(0x1234));
+            // Bytes of the nonce field past the cipher's nonce length stay zero.
+            let n = keys.algo.nonce_len();
+            assert!(sealed[20 + n..36].iter().all(|b| *b == 0));
+            assert_eq!(decrypt(&keys, &sealed), Some(plain.clone()));
+            let mut bad = sealed.clone();
+            let last = bad.len() - 1;
+            bad[last] ^= 1;
+            assert_eq!(decrypt(&keys, &bad), None, "tampered body");
+            let mut bad = sealed.clone();
+            bad[44] ^= 1;
+            assert_eq!(decrypt(&keys, &bad), None, "tampered header (AAD)");
+            let mut short = sealed.clone();
+            short.truncate(TRANSFORM_LEN - 1);
+            assert_eq!(decrypt(&keys, &short), None);
+        }
+        assert!(derive_cipher_keys(0x0210, &[9u8; 16], None, 1).is_none());
+        assert!(derive_cipher_keys(0x0311, &[9u8; 16], None, 7).is_none());
+    }
+
+    #[test]
+    fn cipher_keys_30_use_the_ccm_labels() {
+        let keys =
+            derive_cipher_keys(0x0300, &[1u8; 16], None, 1).unwrap_or_else(|| panic!("keys"));
+        assert_eq!(
+            keys.server_in,
+            kdf(&[1u8; 16], b"SMB2AESCCM\0", b"ServerIn \0").to_vec()
+        );
+        assert_eq!(
+            keys.server_out,
+            kdf(&[1u8; 16], b"SMB2AESCCM\0", b"ServerOut\0").to_vec()
+        );
     }
 }

@@ -33,7 +33,10 @@ attacker ◄── reply, byte-identical ◄── sensor (AF_PACKET injection) 
 | `src/hub.rs` | `Hub` (sans-IO) and `hub::spawn` (tokio runner on a caller-provided `UdpSocket`). |
 | `src/claim.rs` | ARP and neighbour-discovery claiming of explicitly listed addresses, with a probe first and conflict detection. |
 | `src/nftables.rs` | Portable netlink message builders and a reply parser for the nftables rules. |
-| `src/config.rs`, `src/control.rs` | Serde configuration. Signed desired state (Ed25519) with atomic apply and rollback. |
+| `src/config.rs`, `src/control.rs` | Serde configuration. The control plane's signed desired state: verification, mapping to a sensor configuration, pull. |
+| `src/kill.rs` | The signed kill list, how old it is, and when a sensor goes dark (see *Kill switches*). |
+| `src/host.rs` | The host's gateways, resolvers and control plane, which no document may turn into decoys. |
+| `src/revocation.rs` | The hub's revocation list on disk. |
 | `src/heartbeat.rs`, `src/event.rs` | Heartbeat inside the tunnel; typed events and the `EdgeObserver` trait. |
 | `src/keys.rs` | Key files (permissions checked, never logged, zeroised on drop). |
 | `src/linux/` | Linux runtime: `sys.rs` (the only `unsafe`, audited), `nft.rs`, `privileges.rs`, `runtime.rs`, and `testtools.rs` (feature `test-tools`). |
@@ -49,6 +52,25 @@ core.on_capture(raw_ip_packet, &mut io) -> CaptureOutcome;
 core.on_datagram(node, from, udp_payload, &mut io);
 core.on_tick(&mut io) -> Option<Rollback>;               // every 100–250 ms
 core.apply(candidate, version, ConfigSource, grace) -> Result<(), Vec<String>>;
+core.check_change(&candidate) / core.apply_change(candidate, version, grace);   // control plane; may withdraw every decoy
+core.rolled_back() -> Option<u64>;  core.holds_back(version) -> bool;    // a revision rolled back waits
+// Control documents.
+let mut c = Controller::new(&ControlConfig, local: SensorConfig, own: PublicKey)?;
+c.set_host_addresses(addresses);                          // never taken as decoys
+c.initial(now) -> Initial;                                // Waiting | Restored | Withdrawn(.., why), each a Change
+c.accept(document, running, generation, now) -> Result<Option<Change>, ControlError>;
+c.applied(generation, document)?;                         // raises the floor, stores state_file
+c.retry_save()?;  c.unsaved() -> bool;                    // a failed write stays due
+// Kill switches.
+let mut k = KillSwitches::new(&ControlConfig)?;
+k.restore(now, monotonic)?;                               // the list an earlier run kept
+k.accept(document, now, monotonic)?;                      // Err: the sensor cannot count it as current
+k.fetch_failed(&error);                                   // changes nothing but the report
+k.save_due(monotonic)?;                                   // every few seconds: a failed write, the list's age
+k.withheld(&change.identity, monotonic) -> Withheld { dark, addresses };
+k.status(monotonic);  k.overdue(monotonic);  k.problems(&withheld, state_unsaved, monotonic);
+k.reported(monotonic) -> (generation, KillStatus);        // what the next pull says
+core.withhold(withheld) -> bool;  core.capturing() -> Vec<IpNet>;  core.set_problems(..);
 trait SensorIo { fn send_datagram(&mut self, node, endpoint, d, df: Option<DfMode>) -> Result<(), IoFailure>;
                  fn inject(&mut self, packet, &PacketInfo) -> Result<(), IoFailure>;
                  fn set_steady_df(&mut self, node, DfMode) {} }
@@ -65,12 +87,21 @@ let (handle, mut rx, task) = hub::spawn(hub, tokio_udp_socket);
 rx.recv().await -> Option<HubPacket { sensor, received_at, packet, wrapped }>;
 handle.send(sensor_id, Bytes) -> Result<(), HubSendError>;   // never waits (drop-newest)
 handle.revoke(id).await;  handle.status().await;  handle.shutdown().await;
+// With HubLimits::revocation_file, Hub::new fails (HubError::Revocations) on a list it cannot
+// read or write.
+rsh_edge::revocation::{load, store, parse, RevocationError};
 ```
 
 Events (`EdgeEvent`, serde tag `event`) include: `sensor_started/stopped`, `tunnel_up/down`,
 `node_change`, `path_report`, `address_claimed`, `address_conflict`, `cap_reached`,
-`offload_suspected`, `config_applied/rejected/rolled_back`, and on the hub `sensor_up/down`,
-`sensor_roamed`, `sensor_revoked`, `heartbeat`. Counters: `SensorCounters` (drops by
+`offload_suspected`, `config_applied/rejected/rolled_back`, `capture_withheld`,
+`health_changed`, and on the hub `sensor_up/down`,
+`sensor_roamed`, `sensor_revoked`, `revocations_not_saved`, `heartbeat`. A heartbeat carries
+the sensor's `problems` (`dark`, `killed`, `kill_list`, `kill_list_too_large`,
+`config_rolled_back`, `state_not_saved`, `kill_state_not_saved`); the field is absent when all
+is well. A hub reads a problem it does not know as `unknown`. A hub from before that refuses the
+whole heartbeat, and the sensor, never acknowledged, rolls back every change it is given:
+**upgrade hubs before sensors.** Counters: `SensorCounters` (drops by
 `DropReason`, 18 reasons), `TunnelCounters`, `HubCounters`.
 
 ## Configuration (YAML or JSON; unknown fields refused)
@@ -99,8 +130,19 @@ capture_caps: { per_source_pps: 2000, per_source_burst: 4000, ipv4_source_prefix
                 on_source_cap: { action: drop } }                 # or { action: block, secs: 60 }
 reply_caps:   { pps: 20000, burst: 40000, bytes_per_sec: 25000000, byte_burst: 50000000 }
 heartbeat:    { interval_secs: 10 }
-control: null   # { url: https://…, signing_key: <base64 Ed25519>, ca_file: null, interval_secs: 300,
-                #   timeout_secs: 20, max_document_bytes: 262144, apply_grace_secs: 60 }
+control: null   # see "Control documents" and "Kill switches"
+                # { url: https://…/api/v1/nodes/desired-state, trusted_keys: { <key id>: <64 hex> },
+                #   token_file: /etc/rsh-edge/node.token,
+                #   state_file: /var/lib/rsh-edge/desired.json,          # required
+                #   ca_file: null, interval_secs: 300, timeout_secs: 20,
+                #   max_document_bytes: 16842752,   # 16 MiB + 64 KiB: 8 MiB of payload, escaped
+                #   apply_grace_secs: 60, max_age_secs: 0, max_clock_skew_secs: 3600,
+                #   kill_url: null,           # `url` with its last segment replaced by kill-switches
+                #   kill_state_file: null,    # <state_file>.kill-switches
+                #   kill_interval_secs: 15,     # 1..=30
+                #   kill_max_age_secs: 86400,   # goes dark: 10..=86400, >= 2 intervals
+                #   kill_warn_secs: 300,        # log warning and heartbeat `kill_list`
+                #   kill_current_secs: 300 }    # a list signed within this may release; >= 2 intervals
 privileges:   { uid: 65532, gid: 65532 }
 max_decoys: 1024
 ```
@@ -108,14 +150,201 @@ max_decoys: 1024
 `validate()` reports every violation at once: decoys overlapping farm endpoints, claims that are
 not single decoy addresses, `dead_after_secs` not above twice the heartbeat interval, and so on.
 
-The **desired state** document is `{"payload": b64(JSON DesiredState), "signature": b64(Ed25519)}`.
-The sensor pulls it over HTTPS (rustls with ring, https only, no redirects, no proxy, size
-cap); nothing is ever pushed to it. It is verified with `verify_strict` against the pinned
-key. The version must increase, the `sensor_id` must match, and an optional `expires_at` is
-honoured. It replaces only `decoys`, `farm_nodes`, `selection_seed`, `capture_caps`,
-`reply_caps`, `claim` and `path`. The apply is atomic: the nftables batch runs first, then the
-core; if the core refuses, the rules are reverted. If no node is up within
-`apply_grace_secs`, the previous configuration comes back (`config_rolled_back`).
+## Control documents
+
+The sensor reads the document `rsh-api` serves to a node
+(`GET /api/v1/nodes/desired-state`). Nothing is pushed to the sensor.
+
+* **Pull.** HTTPS only (rustls with ring), no redirects, no proxy, only status 200, size cap.
+  The node credential is read from `token_file` at every pull and sent as
+  `Authorization: Bearer`; without a readable credential nothing is sent.
+* **Envelope.** `{kind, key_id, payload, signature}`, unknown fields refused. `kind` must be
+  `rshoney.desired-state.v1`; `key_id` must be one of `trusted_keys`
+  (`rsh-api --print-signing-key` prints id and key); the Ed25519 signature (hex,
+  `verify_strict`) covers `"rshoney signed document\0" + kind + "\0" + payload`.
+* **Freshness.** The generation must not go back, a pulled document must not be dated further
+  ahead than `max_clock_skew_secs`, and with `max_age_secs` set not older than that. The
+  document has no expiry of its own. The highest generation applied is also kept in
+  `<state_file>.generation`, so deleting the state file does not let an older document back
+  in. The stored document is not refused for being dated ahead: it was accepted before, and a
+  clock that has fallen behind since must not stop a restarted sensor.
+* **Mapping.** The sensor finds itself by its tunnel public key. Not listed, `down` or
+  `retired`: it captures nothing. Its decoys are those of its group in state `deploying`,
+  `active`, `burned` or `rotating` whose address is among the sensor's addresses. Excluded,
+  whatever the document says: reserved ranges, farm endpoints, and the host's own addresses,
+  gateways, resolvers and control plane (looked up for every document). The farm nodes are the local ones
+  minus those `down` or `retired` (all kept if that would leave none). The decoy set is the
+  document's, and may name addresses the local configuration does not; claims, farm
+  endpoints, keys and capture settings stay local.
+* **Nothing before the first document.** With `control` set, the local `decoys` say what the
+  sensor may capture, not what it does: it captures nothing until a valid document arrives or
+  the stored one is applied. `state_file` is required.
+* **Apply.** The nftables batch first, then the core; if the core refuses, the rules are
+  reverted. A change that widens the capture is on trial for `apply_grace_secs`: it is kept
+  only when a heartbeat sent *after* the change is acknowledged (a tunnel that already counted
+  as up proves nothing), and otherwise rolled back. Heartbeats go out every 2 s during a
+  trial. A rollback restores the previous set **minus everything withdrawn since**, by a later
+  document or a kill switch, and never re-captures a withdrawn address. A change that only
+  narrows is never rolled back. A withdrawn address stays dropped by the kernel rule while the
+  sensor runs: it goes dark, it is not handed to the sensor's own stack.
+* **A revision that was rolled back waits.** With the farm away the same document would
+  otherwise be applied and undone at every pull. It is tried again after a wait that starts at
+  `apply_grace_secs` (at least 10 s) and doubles with each failure, up to an hour, and at
+  once when the farm answers again after being silent for the grace period and for three
+  heartbeat intervals (a tunnel that the rollback itself healed does not count) or when a newer
+  generation arrives. Only additions
+  wait: what a document withdraws stayed withdrawn through the rollback, and kill switches
+  have their own path. The heartbeat reports `config_rolled_back` meanwhile.
+* **Any error keeps the last good document.** Only a document that verifies changes anything;
+  an error status (401, 403, 404 and 5xx alike), a redirect, a page from a proxy or an empty
+  answer changes nothing. A sensor that is removed is told so by a signed document (it
+  captures nothing), and the hub drops its tunnel. The applied document is kept in `state_file` and
+  applied again at start before the first frame is read, so a restart without a reachable API
+  does not widen back to the local configuration. A stored document that cannot be verified,
+  or is too old, makes the sensor capture nothing. A state file that cannot be written is
+  written again at every pull and every 5 s, and reported in the heartbeat
+  (`state_not_saved`).
+
+## Kill switches
+
+The sensor pulls `GET /api/v1/nodes/kill-switches` on its own loop (`kill_interval_secs`,
+default 15, at most 30), so that a kill arrives when the desired state cannot be published. A
+pull is given up after `timeout_secs`, and after 25 s at the latest. The document is signed like the desired state, kind `rshoney.kill-switches.v1`, payload
+`{generation, issued_at, engaged: [{id, scope, target?}]}`. The request carries
+`rsh-kill-generation` (the list applied, 0: none) and `rsh-kill-status` (`missing`,
+`applied`, `stale`, `refused`, `unreachable`, `unsaved`). While the applied list is not in the
+state file, the generation is that of the list which is, and the status is never `applied`:
+the control plane takes a sensor's credential away on that word.
+
+| Switch | What the sensor does |
+|---|---|
+| `global`; `sensor` naming it (document id or local `sensor_id`); `sensor_group` naming its group | captures nothing |
+| `decoy` | stops capturing that decoy's addresses |
+| `session`, `twin_farm` | nothing: the farm's business |
+
+### Which list releases a switch
+
+Only a **current** list releases anything: signed within `kill_current_secs` (300 s), and of a
+generation at least that of every list received before. A list that is not current, or older
+than one received before, or dated more than `max_clock_skew_secs` ahead, can only add
+switches. One of an older generation than the applied list does so only when it is current or
+was signed after the applied one (a control plane restored from a backup); otherwise it changes
+nothing, as do an unreadable, badly signed or oversized one, and no list. A switch never lifts
+because the control plane is silent. The list applied is kept in `kill_state_file` and applies
+again at start.
+
+The control plane must therefore **sign the list again when it is asked for and is old**
+(`rsh-api` should after 30 s). One that signs only when a switch changes leaves every sensor
+with a list that ages from that moment, and they go dark a day later.
+
+### Outage of the control plane
+
+A control-plane outage does not take decoys down (docs/01). A sensor that cannot reach it:
+
+| Still works | Does not |
+|---|---|
+| Capture, tunnels, forwarding and replies, under the last signed desired state and kill list, across restarts | Any change: new, changed or withdrawn decoys |
+| Kills already applied | **A new signed kill.** Use the hub-side kill, `deploy/runbooks/kill-switches.md`: it drops the tunnel and needs nothing from the sensor |
+| | Releasing a switch |
+
+After `kill_warn_secs` (300 s) without a current list the sensor logs a warning and reports
+`kill_list`. Once the newest list it heard is older than `kill_max_age_secs` (86400 s) it
+withdraws everything and says why (`capture_withheld` event, log, heartbeat `dark`): a sensor
+nobody has controlled for a day is not left running. It also captures nothing until the first
+signed list it ever receives. It comes back by itself with the next current list. An operator
+who prefers control over availability lowers `kill_max_age_secs`, but not below two minutes: the
+list is signed again only every 30 s, and capture would come and go. While the control plane
+answers, a kill is applied within `kill_interval_secs` (or a pull, if that took longer) plus the
+next pull: at most 40 s with the defaults and 55 s with any setting.
+
+How long a killed decoy can stay up: [For the operator](#for-the-operator).
+
+**A sensor without a `control` section receives no signed kill at all** (an internal sensor,
+whose only flow is its tunnel). For it the hub-side kill is the only one.
+
+### A control plane restored from a backup
+
+It holds an older generation than the sensor. A list it signs now counts as heard (the sensor
+does not go dark) and any kill it names is applied, but it releases nothing, and the sensor
+reports `kill_list`. Therefore:
+
+1. **Engage again every switch that was engaged after the backup was taken.** The sensors
+   still hold them; the restored control plane does not know them.
+2. To get releases working again, raise the control plane's generation past what the nodes
+   hold: `deploy/runbooks/control-plane-dr.md`, step 7 (a two-person approval). Do step 1
+   first: the new list releases whatever it does not contain.
+
+### The clock
+
+A list is aged by the monotonic clock from the moment it is heard, and only a list signed
+later than every one before is heard anew. Once the sensor has seen the signer sign again,
+it compares lists with each other, and believes its wall clock only beyond the tolerated error:
+a list older than `max_clock_skew_secs` (an hour) by it is old, so that lists somebody recorded
+and plays back at their own pace release nothing and keep no sensor alive. The signer's clock
+may be put right, or drift: the sensor follows within two days. What the wall clock is still
+needed for:
+
+* **TLS.** The control plane's certificate must be valid by the sensor's clock.
+* **A list dated more than `max_clock_skew_secs` ahead does not count as heard.** A sensor
+  further behind than that applies the kills in it, releases nothing and goes dark after a day.
+  One whose clock is ahead by more than that releases nothing either; if it is ahead by more
+  than a day, it goes dark within a day.
+* **The first list after a start** is as old as the wall clock says. A clock that is fast by
+  more than `kill_current_secs` delays releases until the list is signed again; a clock fast
+  by more than `kill_max_age_secs` keeps the sensor dark until then.
+* **The stored list after a restart** is as old as the wall clock says (the monotonic clock
+  starts again), and at least as old as it was when the file was last written, which is every
+  `kill_current_secs` of a run: a machine that starts with the same wrong time after every power
+  cut does go dark, unless none of its runs lasts that long. With a clock behind its signing time by more than `max_clock_skew_secs` its
+  age cannot be told, and the sensor captures nothing until its clock is right and a list signed
+  later has arrived.
+
+Time a machine spends suspended is not counted by the monotonic clock. Lists that somebody on
+the path delays by less than `max_clock_skew_secs`, every one in order, cannot be told from live
+ones; TLS keeps them off the path.
+
+## For the operator
+
+**Upgrade in this order: control plane, hubs, sensors.**
+
+1. The control plane must serve a signed kill list from a sensor's first pull on, also when no
+   switch was ever engaged, and **sign it again regularly** (meant: once it is 30 s old). A sensor
+   with a `control` section captures nothing until its first list, releases nothing with one
+   older than 5 minutes and goes dark a day after the last. An `rsh-api` that signs only when a
+   switch changes does neither: sensors upgraded before it stop capturing.
+2. Hubs (`rsh-farm`). One from before refuses the heartbeat of a sensor that has something to
+   report, and that sensor then rolls back every change it is given.
+3. Sensors.
+
+**The longest a killed decoy stays up**, with the default settings, on a sensor that has not
+received the kill. A kill once applied stays through all of these.
+
+| Situation | At most |
+|---|---|
+| Control plane reachable | 40 s after the kill (55 s with any setting) |
+| Control plane unreachable (outage) | 24 h after the last list received |
+| Somebody past TLS holds the lists back | 25 h after the kill |
+| ... and the sensor's clock is 1 h behind | 26 h |
+| ... and the sensor's clock is X behind, X more than 1 h | 25 h + X |
+
+Do not wait for any of these: the hub-side kill (`deploy/runbooks/kill-switches.md`) drops the
+tunnel at once and needs nothing from the sensor.
+
+**A wrong clock.** A signed kill that arrives is applied whatever the sensor's clock says.
+
+* Sensor more than 1 h behind: releases nothing, goes dark a day after the last list it could
+  count. After a restart it is dark at once, until the clock is right.
+* Sensor more than about 65 min ahead: releases nothing, and goes dark early by its error less
+  an hour. More than 25 h ahead: dark.
+* Control plane more than 1 h ahead: sensors go dark after a day. More than about 65 min behind:
+  nothing is released.
+* Control plane clock put back, by up to an hour: releases can lag by up to two days.
+
+**After a restart** the stored list applies before the first frame. Its age is what the wall
+clock says, and at least what the file says, which is written every 5 minutes of running. Time
+the machine was off or suspended counts only as far as its wall clock shows it. A machine whose
+clock stands still and that restarts more often than every 5 minutes never ages its list: only
+the hub-side kill stops that one.
 
 ## How capture and injection work on Linux
 
@@ -145,7 +374,14 @@ core; if the core refuses, the rules are reverted. If no node is up within
   is a decoy, and drops frames the host sent or that were for other hosts, so non-decoy
   traffic is no longer copied to user space (`not_decoy` and `skipped_outgoing` then stay
   near zero). If the program cannot be built (over 4,096 instructions) or attached, the
-  socket stays unfiltered and the user-space checks apply as before.
+  guard filter takes its place and the user-space checks apply; a filter for an earlier decoy
+  set is never left in place. The capture socket receives nothing until it is bound, with a
+  filter, to the capture interface.
+* **VLAN tags.** The kernel removes one VLAN tag before packet sockets see a frame, so a
+  tagged frame looks native to an unfiltered socket, and the reply would leave untagged. A
+  guard filter is therefore always attached, with or without `socket_filter`: frames with a
+  non-zero VLAN id are dropped (id 0, priority tagging, passes). To serve a VLAN, capture on
+  its VLAN interface.
 * **Receive offload.** GRO/LRO coalesce segments before the taps. A coalesced frame exceeds
   the configured size, is dropped as `oversize` and raises `offload_suspected`. Disable
   offload on the capture interface (`ethtool -K <if> gro off lro off`).
@@ -176,15 +412,20 @@ no extra framing.
 3. Each verdict is reported as a `path_report` event with a plain-language message, for
    example: "path carries at most 1440 inner bytes unfragmented; 1500-byte inner packets
    travel as fragmented 1560-byte outer datagrams".
-4. With `path.reprobe_interval_s` set, the probe runs again that long after each verdict
-   while the tunnel is up. The previous verdict (eligibility and steady DF mode) stays in
-   force until the new one, which is applied and reported like the first.
+4. The probe runs again when a tunnel comes back up (unless `path.assume` is set), when the
+   hub tells the sensor its address changed (a roam), at most every 30 s for those, every
+   300 s while a node is refused as `insufficient`, and, with `path.reprobe_interval_s` set,
+   that long after each verdict. The previous verdict (eligibility and steady DF mode) stays
+   in force until the new one. The steady DF mode is set as soon as the verdict is known,
+   before the size search ends.
 
 ## Timing, queues and drop policies
 
 * There is no batching and no timer on the packet path. A captured packet is classified,
   encrypted and handed to the kernel within the same wake-up. The single-threaded loop reads
   at most 64 frames per wake-up.
+* At each wake-up the loop takes control documents first, then the clock, the tunnel and the
+  capture socket, so a flood of captured frames cannot delay a withdrawal.
 * Measured in-process, per packet, in the workspace test profile (dependencies at opt-level
   1) on an M-series Mac:
   capture to encrypted datagram 2.2 µs p50 and 2.4 µs p99; hub send to sensor injection
@@ -206,6 +447,16 @@ no extra framing.
   * A capture whose source is a decoy, a farm address or the control prefix.
   * A reply whose source is not a decoy, or whose destination is a decoy, a farm address, the
     control prefix, unspecified, loopback, multicast or broadcast.
+
+## Revocation
+
+`Hub::revoke` takes effect at once. With `HubLimits::revocation_file` (in the farm
+configuration, `frontend.tunnel.hub.revocation_file`) the revoked keys are written to that
+file, atomically, mode 0600, and read at start: a configured sensor whose key is listed is not
+admitted. The hub does not start on a list it cannot read, parse or write; a missing file in an
+existing directory is an empty list. A revocation that cannot be saved stays in force, is
+reported (`revocations_not_saved`) and saved again every 10 s; `unrevoke` and `reinstate` are
+refused while the list cannot be written. Without the setting, a restarted hub forgets.
 
 ## Capabilities
 
@@ -238,16 +489,20 @@ that signals the sensor after the uid switch needs `CAP_KILL`.
 
 ```sh
 cd crates/rsh-edge
-cargo test                                     # 57 unit, 17 transport, 5 property, 1 async hub, 4 lifecycle
+cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
-# Linux lint from macOS (no cross C toolchain needed: ring's C compiles freestanding):
-CC_aarch64_unknown_linux_gnu=clang \
-CFLAGS_aarch64_unknown_linux_gnu="--target=aarch64-unknown-linux-gnu -DRING_CORE_NOSTDLIBINC=1 -ffreestanding" \
-  cargo clippy --target aarch64-unknown-linux-gnu --all-targets [--features test-tools] -- -D warnings
-# Docker integration (opt-in; never pulls; needs the pinned distroless base locally):
+# Filter and runtime on a real kernel, in a container with its own network namespace
+# (--network none, NET_ADMIN and NET_RAW; needs Docker, a static glibc and alpine:3):
+tests/netns.sh
+# Docker end to end (opt-in; never pulls):
 RSH_EDGE_DOCKER=1 cargo test --test docker -- --nocapture
-#   RSH_EDGE_LINUX_BIN=<static binary> skips the cross build; RSH_EDGE_DOCKER_ARTIFACTS=<dir> keeps logs.
+# On a Linux host without the cross tool chain or the pinned distroless base:
+RUSTFLAGS="-C target-feature=+crt-static" cargo build --features test-tools --target x86_64-unknown-linux-gnu
+RSH_EDGE_DOCKER=1 RSH_EDGE_LINUX_BIN=<that rsh-edge> RSH_EDGE_DOCKER_BASE=alpine:3 \
+  RSH_EDGE_DOCKER_NO_TIMING=1 cargo test --test docker -- --nocapture
+#   RSH_EDGE_DOCKER_SOCKET_FILTER=1 runs the sensor with capture.socket_filter on;
+#   RSH_EDGE_DOCKER_ARTIFACTS=<dir> keeps logs.
 ```
 
 * **Transport** (`tests/transport.rs`): sensor and hub run in-process over a simulated link
@@ -263,6 +518,37 @@ RSH_EDGE_DOCKER=1 cargo test --test docker -- --nocapture
   strategy randomises every header field, including the protocol number.
 * **Lifecycle** (`tests/lifecycle.rs`): a signed document is applied without reconnecting;
   refused candidates change nothing; automatic rollback; hub liveness.
+* **Containment** (`tests/containment.rs`): rollback after a withdrawal; confirmation only by
+  a later heartbeat; the wait of a rolled-back revision; host addresses; the generation floor
+  and write retries; every kill-switch scope; older, stale, replayed, forged and oversized
+  lists, the largest one `rsh-api` signs; outages, answers that are no document, wrong clocks
+  and restarts, lists in unusual orders, state files of every shape and the worst cases of
+  the operator's table.
+* **Kill list model** (`tests/kill_model.rs`): random histories of kills, releases, restarts,
+  wrong clocks, restored backups and recorded lists, judged by the true time.
+  `RSH_EDGE_MODEL_RUNS=1500` for a thorough run.
+* **Control** (`tests/control.rs`): a fixture signed by `rsh-core`'s signer
+  (`tests/fixtures/illustrative-desired-state.txt`); wrong key, kind, signature, shape,
+  generation and date refused; every state of sensor, decoy and farm node; the stored document
+  at start; the pull against a local TLS server (credential, status, redirect, size, plain
+  HTTP).
+* **Filter** (`tests/bpf.rs`): both programs run by a small interpreter against crafted
+  frames and arbitrary bytes.
+* **Real kernel** (`tests/netns.rs`, run by `tests/netns.sh`): the decoy and guard filters on
+  packet sockets, tagged and VLAN-interface frames; and the whole runtime against a hub and a
+  TLS control server in the test process: capture follows the documents, a forged one changes
+  nothing, withdrawn addresses stay in the nftables table, decoy and group switches take
+  addresses away and their release gives them back, refusals (403) change nothing, the table is
+  gone after SIGTERM, a restart without the control server keeps the last document, and goes
+  dark once the kill list is too old; under a flood on a decoy the pulls go on, a kill
+  arrives, the go-dark timer fires and SIGTERM stops the sensor; a rolled-back document is
+  applied when the farm returns, without another pull, and until then no pull applies it while
+  a kill still finds the decoys it named; the go-dark timer fires, and the age is written, while
+  the control server hangs; a pull that fails or is too large is reported; state files that
+  cannot be written are reported and written once they can be.
+* **Re-probe and revocation** (`tests/reprobe.rs`, `tests/revocation.rs`): reconnect, roam,
+  outage during a probe, insufficient paths; restart, corrupt, unreadable and unwritable
+  lists, limits.
 * **Docker** (`tests/docker.rs`): three 64 MB containers (`rsh-edge-client`,
   `rsh-edge-sensor`, `rsh-edge-hub`) and two internal networks, all removed afterwards. The
   binary is cross-built statically on the host by `tests/docker/build.sh` (clang, rust-lld and
@@ -276,58 +562,82 @@ RSH_EDGE_DOCKER=1 cargo test --test docker -- --nocapture
     from the client, and from the sensor host's own outgoing frames);
   * the credentials listed under *Capabilities*;
   * the nftables table is present while running and gone after SIGTERM; exit code 0.
-* The test binaries also pass on Linux. They were cross-built with `cargo test --no-run
-  --target aarch64-unknown-linux-musl` (build.sh's environment) and run in a container: 61
-  unit tests, including those of `linux::runtime`.
+## Running under systemd
+
+The unit is the deploy package's (`deploy/ansible/roles/sensor/templates/rsh-edge.service.j2`).
+What the sensor needs:
+
+```ini
+User=rsh-edge                     # any unprivileged user
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+ReadWritePaths=/var/lib/rsh-edge  # the DIRECTORY of state_file and kill_state_file: files are
+                                  # replaced through a temporary file beside them
+RestrictAddressFamilies=AF_PACKET AF_NETLINK AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service  # must keep capset
+```
+
+and what it must **not** have: `ProcSubset=pid`. It hides `/proc/net/route` and
+`/proc/net/ipv6_route` (the gateways would not be kept from becoming decoys; a warning says
+so) and `/proc/sys` (the check that forwarding is off would pass without having looked). No
+`ReadOnlyPaths=` over the state directory; one over the key file inside it is fine.
+
+It may keep: `NoNewPrivileges=yes`, `SecureBits=noroot-locked`, `ProtectSystem=strict`,
+`ProtectHome=yes`, `ReadOnlyPaths=` on the configuration directory and the key file,
+`PrivateTmp`, `PrivateDevices`, `ProtectKernelTunables`, `ProtectKernelModules`,
+`ProtectKernelLogs`, `ProtectControlGroups`, `ProtectClock`, `ProtectHostname`,
+`ProtectProc=invisible`, `RestrictNamespaces`, `RestrictRealtime`, `RestrictSUIDSGID`,
+`LockPersonality`, `MemoryDenyWriteExecute`, `RemoveIPC`, `UMask=0077`,
+`SystemCallArchitectures=native`,
+`SystemCallFilter=~@mount @debug @reboot @swap @cpu-emulation @obsolete @raw-io @module @clock`,
+`MemoryMax=` (512M is ample, also for the largest kill list) and `TasksMax=`.
+Use `LimitCORE=1`, not 0: with 0 the kernel still hands a dump of this process, tunnel key
+included, to a program named in `kernel.core_pattern`; 1 is the value for which it does not.
 
 ## Verified against a real system, and what is assumed
 
-Verified on a Linux 7.0 kernel (Docker Desktop, arm64), as listed above:
-* ARP and neighbour-discovery claiming;
+Verified on Linux 7.0 (Docker Desktop, arm64) and Linux 7.2 (x86_64), in containers:
+* ARP and neighbour-discovery claiming, AF_PACKET injection, the capability state and the
+  path probe over a real UDP path (Docker test; on x86_64 with an `alpine:3` base and without
+  its timing report, with and without the capture filter);
 * the netdev-ingress drop, the owner-flag table and its removal;
-* AF_PACKET injection;
-* the capability state;
-* the path probe over a real UDP path (verdict `fragmented` at 1,500 MTU).
+* the decoy and guard BPF filters on packet sockets, the kernel's removal of VLAN tags before
+  them, and the runtime's control-document and kill-list paths (`tests/netns.sh`, x86_64).
 
 Assumed, not verified:
-* Interoperability with other WireGuard implementations: boringtun speaks standard WireGuard,
-  but only boringtun at both ends was exercised.
-* Behaviour on kernels before 5.12 (the ownerless-table path).
-* Physical NICs with offloads.
-* VLAN-tagged capture interfaces.
-* x86_64: build.sh supports it; it was not run.
-* The control-plane fetch against a real HTTPS server. Verification and apply are tested;
-  the HTTP client is not exercised by any test.
+* The sensor against a running `rsh-api`: the document formats are taken from its source (and,
+  for the kill list, from the `rsh-core` and `rsh-farm` kill-switch work) and the desired-state
+  fixture is signed by `rsh-core`'s signer, but no test runs the two together.
+* Interoperability with other WireGuard implementations: only boringtun at both ends.
+* Kernels before 5.12 (the ownerless-table path), physical NICs with offloads, a real 802.1Q
+  trunk.
 * Timer-driven rekey after 120 s: it relies on boringtun's own clock. Forced rekey is tested.
 * The ARP/ND reply formats follow RFC 826, RFC 4861 and RFC 5227. They were not compared with
   captures from a particular operating system.
 
 ## Known gaps and follow-ups
 
-* The path re-probe is periodic only (`reprobe_interval_s`); a reconnect or a roam does not
-  trigger one by itself. The re-probe, the BPF filter program and its attachment compile on
-  both targets but have no tests of their own yet, and the filter has not run on a real
-  kernel.
+* The desired state has no expiry, and `max_age_secs` is off by default: an attacker who can
+  answer the pull with an old document of the current generation cannot widen it, but can
+  keep the sensor from learning of a newer one. The kill list is not affected: an old one does
+  not count as current.
+* A wait after a rollback is not kept across a restart: the stored document is tried once
+  more.
+* The host's own addresses, gateways, resolvers and control plane are looked up when a new
+  document arrives: an address the host takes on later is left out from the next generation.
 * GRO/LRO is detected (`offload_suspected`), not disabled by the sensor.
 * On-link claims expose the interface MAC (its OUI is a fingerprint). Set a suitable MAC on
   the interface; the sensor does not change link settings.
 * boringtun keeps its own monotonic clock and uses `OsRng` internally. Session timing is
   therefore outside `rsh_base::Env`; everything the sensor itself decides uses `Env`.
-* Single-threaded runtime: enough for the measured µs-scale per-packet cost, not tuned for
-  multi-Gbit/s.
+* Single-threaded runtime: not tuned for multi-Gbit/s.
 * The hub never sends cookie replies under load. It drops handshakes instead, because sending
   anything would make it visible.
 * The control pull is a second, distinct flow from the sensor (HTTPS). Leave `control` off
   where only the tunnel may leave the network.
 * The reverse path of probes (hub to sensor) is not probed separately; the hub's kernel
   fragments its replies when needed.
-* Without `capture.socket_filter` the capture socket sees all traffic on the capture
-  interface; non-decoy packets are classified and ignored (`not_decoy`). The filter's
-  `SO_ATTACH_FILTER` call lives in `src/linux/sys.rs` under the same audit rules as the other
-  socket options. VLAN-tagged frames are not matched by the filter.
+* Without `capture.socket_filter` the capture socket sees all untagged traffic on the capture
+  interface; non-decoy packets are classified and ignored (`not_decoy`).
 * `rsh-edge run` reads `privileges.uid/gid`. Pre-shared key files changed at run time must be
-  readable by that uid.
-* Revocation is in memory on the hub: `Hub::unrevoke` / `HubHandle::unrevoke` lift it (the key
-  can be authorised again; `reinstate` lifts it and authorises in one step), but a hub
-  restarted from its configuration forgets both revocations and reinstatements; persisting
-  them belongs to the control plane. Neither path has tests yet.
+  readable by that uid (otherwise the key read at start stays in use); the node token is read at every pull, after the identity switch.

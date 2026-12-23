@@ -213,6 +213,33 @@ pub struct KdcPersona {
     pub lockout: Option<Lockout>,
     /// Password-change service (port 464).
     pub kpasswd: KpasswdConfig,
+    /// FX-FAST with an armor key (RFC 6113). Absent: FAST requests are captured and answered
+    /// with `as_exchange.fast` (or `unsupported_preauth`), and TGS armor is ignored.
+    #[serde(default)]
+    pub fast: Option<FastConfig>,
+}
+
+/// How armored (FAST) requests are served.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FastConfig {
+    /// PA-DATA inside the armor of every armored error, in order. Exactly one `fx_error` entry
+    /// marks where PA-FX-ERROR goes.
+    pub error_padata: Vec<PaHint>,
+    /// Appended to `error_padata` for `preauth_required` and `preauth_failed`.
+    pub preauth_padata: Vec<PaHint>,
+    /// Appended to `as_exchange.reply_padata` inside the armor of a successful AS-REP (the
+    /// KDC's encrypted challenge is added after it when the client answered one).
+    pub reply_padata: Vec<PaHint>,
+    /// Mix a fresh strengthen-key into the reply key.
+    pub strengthen_key: bool,
+    /// Serve armored TGS requests (implicit armor).
+    pub tgs: bool,
+    /// Outcome when the armor cannot be used (foreign or expired armor ticket, no subkey, bad
+    /// request checksum, undecryptable request).
+    pub invalid_armor: Outcome,
+    /// Outcome for a critical FAST option the façade does not implement.
+    pub unsupported_option: Outcome,
 }
 
 /// Realm configuration.
@@ -418,7 +445,8 @@ pub struct AsConfig {
     #[serde(default)]
     pub pkinit: Option<Outcome>,
     /// Whether an AS-REQ may obtain a ticket for a service other than the ticket-granting
-    /// service (refused with `policy` otherwise).
+    /// service (refused with `policy` otherwise). `kadmin/changepw` is exempt when kpasswd
+    /// is served: password-change clients get that ticket from the AS.
     pub service_tickets: bool,
     /// PA-DATA of the AS-REP, in order.
     pub reply_padata: Vec<PaHint>,
@@ -537,6 +565,13 @@ pub enum PacBuffer {
     ServerChecksum,
     /// KDC signature (type 7), keyed with the decoy's ticket-granting key.
     KdcChecksum,
+    /// Ticket signature (type 16) over the ticket without its PAC, keyed with the decoy's
+    /// ticket-granting key. Written in service tickets only (not for `krbtgt` or
+    /// `kadmin/changepw`).
+    TicketChecksum,
+    /// Full PAC signature (type 19), keyed with the decoy's ticket-granting key. Written in
+    /// service tickets only.
+    FullChecksum,
     /// Any buffer, verbatim (for example captured claims).
     Raw {
         /// ulType.
@@ -621,6 +656,22 @@ pub struct TgsConfig {
     /// encrypted-pa-data of the TGS-REP enc-part. Absent: omitted.
     #[serde(default)]
     pub encrypted_pa_data: Option<Vec<PaHint>>,
+    /// Cross-realm referrals: requests for hosts of `domain` (with the canonicalize option), or
+    /// for `krbtgt/<realm>`, get a referral ticket for `realm`, encrypted with the planted key
+    /// of the directory principal `krbtgt/<realm>`.
+    #[serde(default)]
+    pub referrals: Vec<ServiceReferral>,
+}
+
+/// One trusted realm the KDC refers clients to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceReferral {
+    /// DNS domain whose hosts belong to the realm (matched ignoring ASCII case, on label
+    /// boundaries).
+    pub domain: String,
+    /// The trusted realm.
+    pub realm: String,
 }
 
 /// Fields of KRB-ERROR that are present or not.
@@ -809,6 +860,18 @@ pub enum PaHint {
     },
     /// An empty padata-value.
     Empty {
+        /// padata-type.
+        pa_type: i32,
+    },
+    /// Where an armored error carries PA-FX-ERROR (only in `fast.error_padata`).
+    FxError {
+        /// padata-type.
+        pa_type: i32,
+    },
+    /// The checksum of the AS-REQ with the reply key (RFC 6806 §11), written when the client
+    /// sent this padata type; the ticket then carries the enc-pa-rep flag (only in
+    /// `as_exchange.encrypted_pa_data`). Clients use it to learn that FAST is available.
+    ReqEncPaRep {
         /// padata-type.
         pa_type: i32,
     },
@@ -1090,6 +1153,25 @@ pub struct KpasswdConfig {
     /// per this section (the password is never changed). Absent: they get `auth_error`.
     #[serde(default)]
     pub change: Option<KpasswdChange>,
+    /// What the KDC does differently for the `kadmin/changepw` ticket. Absent: nothing, it is
+    /// a service ticket like any other.
+    #[serde(default)]
+    pub ticket: ChangepwTicket,
+}
+
+/// The KDC's rules for the `kadmin/changepw` ticket, each off by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ChangepwTicket {
+    /// Outcome of a TGS request for it (a renewal of the ticket itself is not concerned).
+    /// Absent: issued like any service ticket. MIT refuses it with its policy error.
+    pub tgs: Option<Outcome>,
+    /// An AS request for it succeeds, after pre-authentication, for a principal whose
+    /// password has expired: that is how such a user changes it. `false`: the principal
+    /// gets `password_expired` like for any other service.
+    pub expired_password: bool,
+    /// Longest lifetime of the ticket, seconds. Absent: `tickets.service_lifetime_secs`.
+    pub lifetime_secs: Option<u32>,
 }
 
 /// How the result of an authenticated password change is carried.
@@ -1110,11 +1192,17 @@ pub struct KpasswdChange {
     pub result: KpasswdResult,
     /// How it is carried.
     pub reply: KpasswdReplyForm,
-    /// Write the decoy's address as the KRB-PRIV `s-address`.
+    /// Write the decoy's address as the KRB-PRIV `s-address`. RFC 4120 requires the field;
+    /// `false` omits it, and MIT clients then reject the whole reply. Absent: `true`.
+    #[serde(default = "yes")]
     pub s_address: bool,
     /// Result when the ticket verifies but the authenticator or KRB-PRIV does not decrypt or
     /// decode.
     pub undecryptable: KpasswdResult,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn check_hex(path: &str, hex: &str, max: usize) -> Result<(), PersonaError> {
@@ -1141,7 +1229,15 @@ fn check_delay(path: &str, d: &Delay) -> Result<(), PersonaError> {
     Ok(())
 }
 
-fn check_hints(path: &str, hints: &[PaHint]) -> Result<(), PersonaError> {
+/// Where a list of hints is used (some entries exist only in one place).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HintPlace {
+    Ordinary,
+    FastError,
+    AsEncryptedPaData,
+}
+
+fn check_hints_in(path: &str, hints: &[PaHint], place: HintPlace) -> Result<(), PersonaError> {
     if hints.len() > 32 {
         return Err(perr(path, "more than 32 entries"));
     }
@@ -1150,10 +1246,23 @@ fn check_hints(path: &str, hints: &[PaHint]) -> Result<(), PersonaError> {
         match h {
             PaHint::Raw { hex, .. } => check_hex(&p, hex, 4096)?,
             PaHint::Der { value, .. } => value.check(&p, 0)?,
+            PaHint::FxError { .. } if place != HintPlace::FastError => {
+                return Err(perr(p, "fx_error belongs in fast.error_padata"));
+            }
+            PaHint::ReqEncPaRep { .. } if place != HintPlace::AsEncryptedPaData => {
+                return Err(perr(
+                    p,
+                    "req_enc_pa_rep belongs in as_exchange.encrypted_pa_data",
+                ));
+            }
             _ => {}
         }
     }
     Ok(())
+}
+
+fn check_hints(path: &str, hints: &[PaHint]) -> Result<(), PersonaError> {
+    check_hints_in(path, hints, HintPlace::Ordinary)
 }
 
 impl KdcPersona {
@@ -1268,11 +1377,67 @@ impl KdcPersona {
         }
         check_hints("as_exchange.reply_padata", &self.as_exchange.reply_padata)?;
         if let Some(h) = &self.as_exchange.encrypted_pa_data {
-            check_hints("as_exchange.encrypted_pa_data", h)?;
+            check_hints_in(
+                "as_exchange.encrypted_pa_data",
+                h,
+                HintPlace::AsEncryptedPaData,
+            )?;
         }
         check_hints("tgs_exchange.reply_padata", &self.tgs_exchange.reply_padata)?;
         if let Some(h) = &self.tgs_exchange.encrypted_pa_data {
             check_hints("tgs_exchange.encrypted_pa_data", h)?;
+        }
+        if let Some(f) = &self.fast {
+            check_hints_in("fast.error_padata", &f.error_padata, HintPlace::FastError)?;
+            let errors = f
+                .error_padata
+                .iter()
+                .filter(|h| matches!(h, PaHint::FxError { .. }))
+                .count();
+            if errors != 1 {
+                return Err(perr("fast.error_padata", "exactly one fx_error entry"));
+            }
+            check_hints("fast.preauth_padata", &f.preauth_padata)?;
+            check_hints("fast.reply_padata", &f.reply_padata)?;
+            for (path, o) in [
+                ("fast.invalid_armor", f.invalid_armor),
+                ("fast.unsupported_option", f.unsupported_option),
+            ] {
+                if matches!(
+                    o,
+                    Outcome::ResponseTooBig
+                        | Outcome::RateLimited
+                        | Outcome::RequestTooLarge
+                        | Outcome::LengthHighBit
+                ) {
+                    return Err(perr(path, "not a request outcome"));
+                }
+            }
+        }
+        if self.tgs_exchange.referrals.len() > 32 {
+            return Err(perr("tgs_exchange.referrals", "more than 32 entries"));
+        }
+        for (i, r) in self.tgs_exchange.referrals.iter().enumerate() {
+            let path = format!("tgs_exchange.referrals[{i}]");
+            if r.domain.is_empty() || r.domain.len() > 255 || r.domain.starts_with('.') {
+                return Err(perr(
+                    format!("{path}.domain"),
+                    "1..255 characters, no leading dot",
+                ));
+            }
+            if r.realm.is_empty()
+                || r.realm.len() > 255
+                || !r
+                    .realm
+                    .bytes()
+                    .all(|b| (0x21..0x7f).contains(&b) && b != b'/')
+                || r.realm == self.realm.name
+            {
+                return Err(perr(
+                    format!("{path}.realm"),
+                    "another realm, 1..255 printable ASCII characters",
+                ));
+            }
         }
         let t = &self.tickets;
         if t.tgt_lifetime_secs == 0 || t.service_lifetime_secs == 0 {
@@ -1305,6 +1470,12 @@ impl KdcPersona {
                 return Err(perr(
                     "tickets.pac.buffers",
                     "exactly one server_checksum and one kdc_checksum",
+                ));
+            }
+            if count(&PacBuffer::TicketChecksum) > 1 || count(&PacBuffer::FullChecksum) > 1 {
+                return Err(perr(
+                    "tickets.pac.buffers",
+                    "at most one ticket_checksum and one full_checksum",
                 ));
             }
             for (i, b) in pac.buffers.iter().enumerate() {
@@ -1431,6 +1602,9 @@ impl KdcPersona {
             && text.len() > 1024
         {
             return Err(perr("kpasswd.error_text", "longer than 1024"));
+        }
+        if self.kpasswd.ticket.lifetime_secs == Some(0) {
+            return Err(perr("kpasswd.ticket.lifetime_secs", "must be positive"));
         }
         Ok(())
     }

@@ -20,6 +20,7 @@ import {
   type TimelineItem,
 } from '@/investigation';
 import { utf8 } from '@/lib/bytes';
+import { expectWithin } from '@/test/timing';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -40,7 +41,7 @@ describe('RawBytesViewer', () => {
     for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31) & 0xff;
     const t0 = performance.now();
     const { container } = render(<RawBytesViewer bytes={bytes} label="Body" />);
-    expect(performance.now() - t0).toBeLessThan(2000);
+    expectWithin(performance.now() - t0, 2000);
     expect(container.querySelectorAll('[data-o]').length).toBeLessThan(2 * 16 * 60);
     expect(screen.getAllByText(/1\.0 MB/).length).toBeGreaterThan(0);
   });

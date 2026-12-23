@@ -5,9 +5,12 @@
 //! and the two ICMP echoes `IE`). They were written from that documentation, not from Nmap's
 //! source. For the two illustrative personas the computed lines agree field by field with what
 //! Nmap 7.98 itself reported when it scanned the stack over a TUN device (see
-//! `tests/fixtures/nmap-7.98-*.txt`). Not computed: `SP`, the `SCAN` line, and the hop-distance
-//! correction of `T`/`TG` (probes are assumed to arrive with zero hops). The purpose is to drive
-//! a stack, or a reference system in the lab, with the same probes and compare the replies.
+//! `tests/fixtures/nmap-7.98-*.txt`). Of the `SCAN` line only the values that describe the
+//! target are computed (`OT`, `CT`, `CU`, `PV`, `DS`, `DC`), not those that describe the
+//! scanner. The purpose is to drive a stack, or a reference system in the lab, with the same
+//! probes and compare the replies.
+//!
+//! [`passive_signature`] reads one SYN-ACK the way a passive fingerprinter does.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
@@ -15,7 +18,7 @@ use std::time::Duration;
 
 use crate::stack::Stack;
 use crate::wire::tcp::{self, TcpFlags, TcpOut};
-use crate::wire::{icmp, ipv4, udp};
+use crate::wire::{icmp, ipv4, ipv6, udp};
 
 /// Probe names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -398,6 +401,177 @@ fn quoted_matches(quoted: &[u8], probe: &[u8]) -> bool {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Passive reading of a SYN-ACK
+// ---------------------------------------------------------------------------------------------
+
+/// The signature of a SYN-ACK (an IPv4 or IPv6 packet) in the layout of p0f 3 `raw_sig`:
+/// `ver:ittl+dist:olen:mss:wsize,scale:olayout:quirks:pclass`. `None` for anything else.
+///
+/// The window is written as `mss*N` or `mtu*N` when it is such a multiple.
+pub fn passive_signature(packet: &[u8]) -> Option<String> {
+    let mut quirks: Vec<&str> = Vec::new();
+    let (version, ttl, ip_options, l4) = match packet.first()? >> 4 {
+        4 => {
+            let p = ipv4::parse(packet).ok()?;
+            if p.header.protocol != ipv4::proto::TCP || p.header.is_fragment() {
+                return None;
+            }
+            let flags = packet.get(6).copied().unwrap_or(0);
+            if p.header.df() {
+                quirks.push("df");
+                if p.header.id != 0 {
+                    quirks.push("id+");
+                }
+            } else if p.header.id == 0 {
+                quirks.push("id-");
+            }
+            if p.header.tos & 3 != 0 {
+                quirks.push("ecn");
+            }
+            if flags & 0x80 != 0 {
+                quirks.push("0+");
+            }
+            let options = usize::from(packet.first()? & 0x0f).saturating_sub(5) * 4;
+            (4u8, p.header.ttl, options, p.payload)
+        }
+        6 => {
+            let p = ipv6::parse(packet).ok()?;
+            if p.next_header != ipv6::next::TCP {
+                return None;
+            }
+            if p.flow_label != 0 {
+                quirks.push("flow");
+            }
+            if p.traffic_class & 3 != 0 {
+                quirks.push("ecn");
+            }
+            (6u8, p.hop_limit, 0, p.payload)
+        }
+        _ => return None,
+    };
+    let s = tcp::parse(l4).ok()?;
+    let h = s.header;
+    if !h.flags.has(TcpFlags::SYN | TcpFlags::ACK) || h.flags.any(TcpFlags::RST | TcpFlags::FIN) {
+        return None;
+    }
+
+    let mut layout: Vec<String> = Vec::new();
+    let (mut mss, mut scale, mut bad, mut excess_scale) = (0u16, 0u8, false, false);
+    let (mut own_ts_zero, mut trailing) = (false, false);
+    let o = s.options;
+    let mut at = 0usize;
+    while let Some(&kind) = o.get(at) {
+        match kind {
+            0 => {
+                let pad = o.get(at + 1..).unwrap_or(&[]);
+                layout.push(format!("eol+{}", pad.len()));
+                trailing = pad.iter().any(|b| *b != 0);
+                break;
+            }
+            1 => {
+                layout.push("nop".into());
+                at += 1;
+                continue;
+            }
+            _ => {}
+        }
+        let len = o.get(at + 1).copied().map(usize::from);
+        let Some(body) = len.filter(|l| *l >= 2).and_then(|l| o.get(at + 2..at + l)) else {
+            bad = true;
+            break;
+        };
+        match kind {
+            2 => {
+                layout.push("mss".into());
+                match body {
+                    [a, b] => mss = u16::from_be_bytes([*a, *b]),
+                    _ => bad = true,
+                }
+            }
+            3 => {
+                layout.push("ws".into());
+                match body {
+                    [w] => {
+                        scale = *w;
+                        excess_scale = *w > 14;
+                    }
+                    _ => bad = true,
+                }
+            }
+            4 => layout.push("sok".into()),
+            5 => layout.push("sack".into()),
+            8 => {
+                layout.push("ts".into());
+                match body.get(..4) {
+                    Some(v) => own_ts_zero = v == [0; 4],
+                    None => bad = true,
+                }
+            }
+            other => layout.push(format!("?{other}")),
+        }
+        at += 2 + body.len();
+    }
+
+    let ece_cwr = h.flags.any(TcpFlags::ECE | TcpFlags::CWR) || h.x2 & 1 != 0;
+    if ece_cwr && !quirks.contains(&"ecn") {
+        quirks.push("ecn");
+    }
+    for (set, quirk) in [
+        (h.seq == 0, "seq-"),
+        (h.ack == 0, "ack-"),
+        (h.urgent != 0 && !h.flags.any(TcpFlags::URG), "uptr+"),
+        (h.flags.any(TcpFlags::URG), "urgf+"),
+        (h.flags.any(TcpFlags::PSH), "pushf+"),
+        (own_ts_zero, "ts1-"),
+        (trailing, "opt+"),
+        (excess_scale, "exws"),
+        (bad, "bad"),
+    ] {
+        if set {
+            quirks.push(quirk);
+        }
+    }
+
+    let initial: u8 = match ttl {
+        0..=32 => 32,
+        33..=64 => 64,
+        65..=128 => 128,
+        _ => 255,
+    };
+    let window = window_form(h.window, mss, layout.iter().any(|l| l == "ts"), version);
+    Some(format!(
+        "{version}:{ttl}+{}:{ip_options}:{mss}:{window},{scale}:{}:{}:{}",
+        initial - ttl,
+        layout.join(","),
+        quirks.join(","),
+        if s.payload.is_empty() { "0" } else { "+" },
+    ))
+}
+
+fn window_form(window: u16, mss: u16, timestamps: bool, version: u8) -> String {
+    let w = u32::from(window);
+    let mss = u32::from(mss);
+    if w == 0 || mss < 100 {
+        return w.to_string();
+    }
+    let headers = if version == 4 { 40 } else { 60 };
+    let by_mss = [
+        Some(mss),
+        timestamps.then(|| mss - 12),
+        Some(1500 - headers),
+        Some(1500 - headers - 12),
+    ];
+    if let Some(d) = by_mss.into_iter().flatten().find(|d| w % d == 0) {
+        return format!("mss*{}", w / d);
+    }
+    let by_mtu = [Some(mss + headers), Some(1500)];
+    if let Some(d) = by_mtu.into_iter().flatten().find(|d| w % d == 0) {
+        return format!("mtu*{}", w / d);
+    }
+    w.to_string()
+}
+
+// ---------------------------------------------------------------------------------------------
 // Test values
 // ---------------------------------------------------------------------------------------------
 
@@ -447,7 +621,7 @@ impl fmt::Display for TestLine {
 /// The test lines computed from a probe run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct OsFingerprint {
-    /// Lines in order: SEQ, OPS, WIN, ECN, T1..T7, U1, IE.
+    /// Lines in order: SCAN, SEQ, OPS, WIN, ECN, T1..T7, U1, IE.
     pub lines: Vec<TestLine>,
 }
 
@@ -539,7 +713,7 @@ fn find(results: &[ProbeResult], name: ProbeName) -> Option<&ProbeResult> {
     results.iter().find(|r| r.name == name)
 }
 
-fn tcp_line(name: &str, r: Option<&ProbeResult>, with_ttl: bool) -> TestLine {
+fn tcp_line(name: &str, r: Option<&ProbeResult>, hops: Option<u8>) -> TestLine {
     let mut l = TestLine::new(name);
     let reply = r.and_then(|r| r.reply.as_ref().map(|rep| (r, rep)));
     let Some((res, rep)) = reply else {
@@ -558,9 +732,7 @@ fn tcp_line(name: &str, r: Option<&ProbeResult>, with_ttl: bool) -> TestLine {
     let ph = pseg.header;
     l.put("R", "Y");
     l.put("DF", if ip.header.df() { "Y" } else { "N" });
-    if with_ttl {
-        l.put("T", hex(ip.header.ttl));
-    }
+    l.put("T", hex(initial_ttl(ip.header.ttl, hops)));
     l.put("W", hex(h.window));
     let s = if h.seq == 0 {
         "Z".to_owned()
@@ -671,10 +843,71 @@ fn reply_ids(results: &[ProbeResult], names: &[ProbeName]) -> Vec<u16> {
         .collect()
 }
 
+/// Hops to the target, from the TTL the probe had left when the ICMP error to `U1` quoted it.
+fn distance(results: &[ProbeResult]) -> Option<u8> {
+    let r = find(results, ProbeName::U1)?;
+    let reply = ipv4::parse(r.reply.as_ref()?).ok()?;
+    let quoted = *icmp::parse(reply.payload).ok()?.data.get(8)?;
+    let sent = ipv4::parse(&r.probe).ok()?.header.ttl;
+    sent.checked_sub(quoted)?.checked_add(1)
+}
+
+/// The initial TTL of a reply seen `distance` hops away.
+fn initial_ttl(seen: u8, distance: Option<u8>) -> u8 {
+    seen.saturating_add(distance.unwrap_or(1).saturating_sub(1))
+}
+
+/// `SP`: how unpredictable the initial sequence numbers are, from their rates of increase.
+fn sequence_predictability(rates: &[f64], gcd: u32) -> u64 {
+    let divisor = if gcd > 9 { f64::from(gcd) } else { 1.0 };
+    let n = rates.len() as f64;
+    let mean = rates.iter().sum::<f64>() / n / divisor;
+    let variance = rates
+        .iter()
+        .map(|r| (r / divisor - mean).powi(2))
+        .sum::<f64>()
+        / (n - 1.0);
+    let deviation = variance.sqrt();
+    if deviation <= 1.0 {
+        0
+    } else {
+        (deviation.log2() * 8.0).round() as u64
+    }
+}
+
+/// The target part of the `SCAN` line.
+fn scan_line(results: &[ProbeResult]) -> Option<TestLine> {
+    let port = |name| -> Option<(u16, Ipv4Addr)> {
+        let r = find(results, name)?;
+        r.reply.as_ref()?;
+        let ip = ipv4::parse(&r.probe).ok()?;
+        let at = |i: usize| ip.payload.get(i).copied();
+        Some((u16::from_be_bytes([at(2)?, at(3)?]), ip.header.dst))
+    };
+    let (open, target) = port(ProbeName::Seq(1))?;
+    let mut l = TestLine::new("SCAN");
+    l.put("OT", open.to_string());
+    if let Some((closed, _)) = port(ProbeName::T(5)) {
+        l.put("CT", closed.to_string());
+    }
+    if let Some((closed, _)) = port(ProbeName::U1) {
+        l.put("CU", closed.to_string());
+    }
+    let private = target.is_private() || target.is_link_local();
+    l.put("PV", if private { "Y" } else { "N" });
+    if let Some(d) = distance(results) {
+        l.put("DS", hex(d));
+        l.put("DC", "I");
+    }
+    Some(l)
+}
+
 /// Computes test lines from a probe run.
 pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
     let mut fp = OsFingerprint::default();
     let samples = seq_samples(results);
+    let hops = distance(results);
+    fp.lines.extend(scan_line(results));
 
     // SEQ.
     let mut seq = TestLine::new("SEQ");
@@ -684,7 +917,6 @@ pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
             .map(|w| w[1].isn.wrapping_sub(w[0].isn))
             .collect();
         let g = diffs.iter().fold(0u32, |a, d| gcd(a, *d));
-        seq.put("GCD", hex(g));
         let rates: Vec<f64> = samples
             .windows(2)
             .zip(&diffs)
@@ -693,6 +925,11 @@ pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
                 if dt > 0.0 { f64::from(*d) / dt } else { 0.0 }
             })
             .collect();
+        // Defined from four responses on.
+        if samples.len() >= 4 {
+            seq.put("SP", hex(sequence_predictability(&rates, g)));
+        }
+        seq.put("GCD", hex(g));
         let avg = rates.iter().sum::<f64>() / rates.len().max(1) as f64;
         let isr = if avg < 1.0 {
             0.0
@@ -792,7 +1029,7 @@ pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
             Ok(seg) => {
                 ecn.put("R", "Y");
                 ecn.put("DF", if ip.header.df() { "Y" } else { "N" });
-                ecn.put("T", hex(ip.header.ttl));
+                ecn.put("T", hex(initial_ttl(ip.header.ttl, hops)));
                 ecn.put("W", hex(seg.header.window));
                 ecn.put("O", option_string(seg.options));
                 let e = seg.header.flags.any(TcpFlags::ECE);
@@ -823,12 +1060,12 @@ pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
 
     // T1..T7.
     fp.lines
-        .push(tcp_line("T1", find(results, ProbeName::Seq(1)), true));
+        .push(tcp_line("T1", find(results, ProbeName::Seq(1)), hops));
     for n in 2..=7u8 {
         fp.lines.push(tcp_line(
             &format!("T{n}"),
             find(results, ProbeName::T(n)),
-            true,
+            hops,
         ));
     }
 
@@ -840,7 +1077,7 @@ pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
             (Ok(ip), Ok(pip)) => {
                 u1.put("R", "Y");
                 u1.put("DF", if ip.header.df() { "Y" } else { "N" });
-                u1.put("T", hex(ip.header.ttl));
+                u1.put("T", hex(initial_ttl(ip.header.ttl, hops)));
                 u1.put("IPL", hex(ip.header.total_length));
                 let msg = icmp::parse(ip.payload).ok();
                 let un = msg
@@ -936,7 +1173,7 @@ pub fn fingerprint(results: &[ProbeResult]) -> OsFingerprint {
             "O"
         };
         ie.put("DFI", dfi);
-        ie.put("T", hex(pairs[0].2));
+        ie.put("T", hex(initial_ttl(pairs[0].2, hops)));
         let cd = if pairs.iter().all(|p| p.3 == 0) {
             "Z".to_owned()
         } else if pairs.iter().all(|p| p.3 == p.4) {

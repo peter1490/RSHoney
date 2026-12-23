@@ -27,18 +27,20 @@ use rsh_proto_mailbox::{
     StoreLimits, StoreSeed,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use crate::services::{DecoyContext, SessionCtx, SessionEnd};
 use crate::shared::auth::HoneyAuth;
+use crate::shared::credentials::credential_event;
 use crate::shared::mail::check_hostname;
 use crate::shared::mail::{
     BridgeLimits, CapturedMessage, EVENT_QUEUE, EventPump, MessageCapture, ObjectSlot, StartTls,
     SurfaceOverride, SurfaceTls, TlsRef, aborted_credential, anomaly_event, any_account_for,
-    close_reason, count_request, credential_event, descriptor_text, file_event, implicit_handshake,
+    capped_str, close_reason, count_request, descriptor_text, file_event, implicit_handshake,
     jsonify, label, line_event, load_descriptor, lossy_capped, ntlm_factory, parse_descriptor,
     resolve_tls, split_command,
 };
+use crate::shared::redact::{Held, is_auth_verb};
 
 /// Descriptor kind of mailbox seeds (`rsh_proto_mailbox::StoreSeed` documents).
 pub const SEED_KIND: &str = "mailbox-seed";
@@ -555,6 +557,10 @@ impl AppendWriter for AppendMessage {
 struct State {
     sequence: u64,
     effects: Vec<Value>,
+    /// Anomalies of the command being read.
+    held: Held,
+    /// The engine said that what follows is not answered.
+    unanswered: bool,
 }
 
 /// The engine's handler for one session.
@@ -572,8 +578,16 @@ impl MailboxSession {
         self.inst.proto.service()
     }
 
+    /// Publishes the held anomalies; `secret`: their command carried a password.
+    fn release(&self, secret: bool) {
+        let reported = self.ctx.emitter.reported();
+        let held = self.state.lock().held.release(secret, reported);
+        held.into_iter().for_each(|e| self.pump.push(e));
+    }
+
     /// Effects reported after the last command (the connection ended first).
     fn finish(&self) {
+        self.release(false);
         let effects = std::mem::take(&mut self.state.lock().effects);
         if effects.is_empty() {
             return;
@@ -613,6 +627,7 @@ impl MailboxSession {
         let seq = st.sequence;
         st.sequence = st.sequence.saturating_add(1);
         let effects = std::mem::take(&mut st.effects);
+        let unanswered = st.unanswered;
         drop(st);
         let mut line = LineDetail {
             protocol: Some(self.service().into()),
@@ -636,6 +651,9 @@ impl MailboxSession {
         if redacted {
             extra.insert("redacted".into(), Value::Bool(true));
         }
+        if unanswered {
+            extra.insert("answered".into(), Value::Bool(false));
+        }
         if !effects.is_empty() {
             extra.insert("effects".into(), Value::Array(effects));
         }
@@ -655,28 +673,44 @@ impl MailboxSession {
                 literals,
                 status,
                 code,
-            } => self.command(
-                tag.as_ref(),
-                verb,
-                raw,
-                *length,
-                *redacted,
-                *literals,
-                status.as_ref(),
-                code.as_ref(),
-            ),
+            } => {
+                self.release(*redacted || is_auth_verb(verb));
+                self.command(
+                    tag.as_ref(),
+                    verb,
+                    raw,
+                    *length,
+                    *redacted,
+                    *literals,
+                    status.as_ref(),
+                    code.as_ref(),
+                );
+            }
             MailboxEventKind::Credential {
                 credential,
                 authzid,
                 decision,
-            } => self.pump.push(credential_event(
-                ctx,
-                &self.inst.auth,
-                service,
-                credential,
-                Some(decision),
-                authzid.as_deref(),
-            )),
+            } => {
+                let unanswered = self.state.lock().unanswered;
+                let mut extra = Map::new();
+                if let Some(z) = authzid {
+                    extra.insert("authzid".into(), Value::String(capped_str(z)));
+                }
+                if unanswered {
+                    extra.insert("answered".into(), Value::Bool(false));
+                }
+                // Nothing was decided for a client that could not be answered.
+                let decision = (!unanswered).then_some(decision);
+                self.pump.push(credential_event(
+                    ctx,
+                    &self.inst.auth,
+                    service,
+                    credential,
+                    decision,
+                    extra,
+                ));
+            }
+            MailboxEventKind::Unanswered { .. } => self.state.lock().unanswered = true,
             MailboxEventKind::AuthAborted {
                 mechanism,
                 username,
@@ -688,7 +722,7 @@ impl MailboxSession {
                         service,
                         &aborted_credential(mechanism, u),
                         None,
-                        None,
+                        Map::new(),
                     ));
                 }
             }
@@ -702,13 +736,17 @@ impl MailboxSession {
                 kind: anomaly,
                 detail,
                 raw,
-            } => self.pump.push(anomaly_event(
-                ctx,
-                service,
-                &label(anomaly),
-                detail,
-                raw.as_deref(),
-            )),
+            } => {
+                let event = anomaly_event(ctx, service, &label(anomaly), detail, raw.as_deref());
+                let now =
+                    self.state
+                        .lock()
+                        .held
+                        .hold(event, raw.as_deref(), self.ctx.emitter.reported());
+                if let Some(e) = now {
+                    self.pump.push(e);
+                }
+            }
             MailboxEventKind::ErrorLimitReached { errors } => self.pump.push(anomaly_event(
                 ctx,
                 service,

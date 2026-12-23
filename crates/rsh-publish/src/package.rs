@@ -426,6 +426,16 @@ impl EvidencePackageBuilder {
         self.push(name, media_type, content, false)
     }
 
+    /// Adds a file the caller has already scrubbed; the manifest flags it as redacted.
+    pub fn add_redacted_file(
+        &mut self,
+        name: &str,
+        media_type: &str,
+        content: Vec<u8>,
+    ) -> Result<&mut Self, PackageError> {
+        self.push(name, media_type, content, true)
+    }
+
     /// Adds a JSON document, redacted when a policy is set.
     pub fn add_json(&mut self, name: &str, doc: &Value) -> Result<&mut Self, PackageError> {
         let (doc, redacted) = match &self.redaction {

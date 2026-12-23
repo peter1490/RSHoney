@@ -8,7 +8,7 @@
  * called by nodes, never by the console.
  */
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   useApiInfiniteList,
   useApiMutation,
@@ -17,7 +17,10 @@ import {
   useSecretMutation,
 } from '@/api';
 import type { CallArgs } from '@/api/contract';
-import type { FieldCatalog } from '@/api/schemas';
+import type { FieldCatalog, KillSwitch } from '@/api/schemas';
+import { useClock } from '@/app/time';
+import { useAuth } from '@/auth';
+import { refreshInterval } from '@/domain/killStanding';
 import type { FieldDescriptor } from '@/lib/query';
 import { quoteValue } from '@/lib/query';
 
@@ -110,6 +113,11 @@ export function useDeleteDecoy() {
   return useApiMutation('deleteDecoy');
 }
 
+/** The organisation's own ranges that count as internal (`getInternalRanges`). */
+export function useInternalRanges() {
+  return useApiQuery('getInternalRanges', undefined);
+}
+
 // --- Health and desired state --------------------------------------------------------------
 
 export function useFleetHealth() {
@@ -143,23 +151,90 @@ export function useChangedSince<
 
 // --- Kill switches -------------------------------------------------------------------------
 
+/** The history of switches, followed, so that it does not contradict what is read above it. */
 export function useKillSwitches(search: ListSearch) {
-  return useApiInfiniteList('listKillSwitches', listArgs(search), { limit: FLEET_PAGE_SIZE });
-}
-
-/** Engaged switches (a decoy page shows the ones covering it). */
-export function useEngagedKillSwitches() {
-  return useApiQuery('listKillSwitches', {
-    query: { q: 'state:engaged', limit: LOOKUP_LIMIT },
+  return useApiInfiniteList('listKillSwitches', listArgs(search), {
+    limit: FLEET_PAGE_SIZE,
+    refetchInterval: 30_000,
   });
 }
 
+/** How often a list of switches is read again: the most pressing of them decides. */
+export function engagedInterval(items: readonly KillSwitch[], now: number): number {
+  return Math.min(30_000, ...items.map((k) => refreshInterval(k, now)));
+}
+
+/** Whether the API holds more than it answered. */
+export function isCut(list: {
+  items: readonly unknown[];
+  total?: number | null;
+  next_cursor?: string | null;
+}): boolean {
+  return list.next_cursor != null || (list.total ?? 0) > list.items.length;
+}
+
+function useSwitchList(q: string) {
+  const clock = useClock();
+  return useApiQuery(
+    'listKillSwitches',
+    { query: { q, sort: '-engaged_at', limit: LOOKUP_LIMIT } },
+    {
+      staleTime: 0,
+      // A tab left in the background stops polling: read again as soon as it is looked at.
+      refetchOnWindowFocus: true,
+      refetchInterval: (query) => engagedInterval(query.state.data?.body.items ?? [], clock()),
+    },
+  );
+}
+
+/**
+ * Engaged switches other than session switches, newest first (a decoy page shows the ones
+ * covering it). Session switches are never released: asked for together, they would push the
+ * others out of the page read.
+ */
+export function useEngagedKillSwitches() {
+  return useSwitchList('state:engaged -scope:session');
+}
+
+/** Engaged session switches, newest first: each is over 24 hours after it was engaged. */
+export function useSessionKillSwitches() {
+  return useSwitchList('state:engaged scope:session');
+}
+
 export function useKillSwitch(id: string) {
-  return useApiQuery('getKillSwitch', id ? { path: { id } } : null);
+  const clock = useClock();
+  return useApiQuery('getKillSwitch', id ? { path: { id } } : null, {
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+    refetchInterval: (query) => refreshInterval(query.state.data?.body, clock()),
+  });
 }
 
 export function useEngageKillSwitch() {
   return useApiMutation('engageKillSwitch');
+}
+
+/**
+ * What a farm node last said of its kill list, from the newest switch the API lists: every
+ * switch carries each node's latest report. `null`: no switch exists, or it does not list the
+ * node.
+ */
+export function useNodeKillStanding(name: string) {
+  const q = useApiQuery(
+    'listKillSwitches',
+    { query: { sort: '-engaged_at', limit: 1 } },
+    { staleTime: 0, refetchInterval: 30_000 },
+  );
+  const nodes = q.data?.items[0]?.nodes ?? [];
+  return {
+    ...q,
+    standing: nodes.find((n) => n.node === `farm_node:${name}` && !n.leaving) ?? null,
+  };
+}
+
+/** Leaves decoys paused when a switch is released. Only keeps more stopped: one person. */
+export function useKeepPaused() {
+  return useApiMutation('keepPausedOnRelease');
 }
 
 // --- Sensors, farm nodes, twin pools, credentials ------------------------------------------
@@ -283,6 +358,9 @@ export function useReplaceProfileVersion() {
 export function useDeleteProfileVersion() {
   return useApiMutation('deleteProfileVersion');
 }
+export function useUploadProfileBundle() {
+  return useApiMutation('uploadProfileBundle');
+}
 
 // The fidelity scorecard (`getFidelityScorecard`) is read by `FidelityGate` in the
 // investigation layer, shared with the approval page.
@@ -294,12 +372,18 @@ export function useCampaignTemplates(search: ListSearch) {
     limit: FLEET_PAGE_SIZE,
   });
 }
+/** One template with the entity tag a change of it sends back. */
 export function useCampaignTemplate(name: string) {
-  const q = useApiQuery(
-    'listCampaignTemplates',
-    name ? { query: { q: `name:${quoteValue(name)}`, limit: 1 } } : null,
-  );
-  return { ...q, data: q.data?.items[0] ?? null };
+  return useApiResource('getCampaignTemplate', name ? { path: { id: name } } : null);
+}
+export function useCreateCampaignTemplate() {
+  return useApiMutation('createCampaignTemplate');
+}
+export function useReplaceCampaignTemplate() {
+  return useApiMutation('replaceCampaignTemplate');
+}
+export function useDeleteCampaignTemplate() {
+  return useApiMutation('deleteCampaignTemplate');
 }
 export function useApplyCampaignTemplate() {
   return useApiMutation('applyCampaignTemplate');
@@ -309,12 +393,14 @@ export function useApplyCampaignTemplate() {
 
 /** Approval requests about one object (decoy or kill switch), newest first. */
 export function useApprovalsFor(objectId: string, enabled: boolean) {
+  // Who may file or decide no two-person request is refused the list: it is not asked for.
+  const allowed = useAuth().decideOperation('listApprovals').allowed;
   return useApiQuery(
     'listApprovals',
     objectId
       ? { query: { q: `object_id:${quoteValue(objectId)}`, sort: '-requested_at', limit: 20 } }
       : null,
-    { enabled, retry: false },
+    { enabled: enabled && allowed, retry: false },
   );
 }
 
@@ -325,7 +411,11 @@ export const DEGRADED_LOOKBACK_MS = 30 * 24 * 3600_000;
  * The last session of a decoy that received a degraded answer (docs/05 W5: the session that
  * most likely identified it), over the last 30 days.
  */
-export function useLastDegradedSession(decoyId: string, now: number, enabled: boolean) {
+export function useLastDegradedSession(decoyId: string, enabled: boolean) {
+  const clock = useClock();
+  // Fixed while the page is open, so that the query does not change under it; no end, so that a
+  // read made later still sees what came since.
+  const [from] = useState(() => new Date(clock() - DEGRADED_LOOKBACK_MS).toISOString());
   return useApiQuery(
     'searchSessions',
     decoyId
@@ -334,8 +424,7 @@ export function useLastDegradedSession(decoyId: string, now: number, enabled: bo
             q: `decoy:${quoteValue(decoyId)} AND event.rshoney.response.fidelity:degraded`,
             sort: '-started_at',
             limit: 1,
-            from: new Date(now - DEGRADED_LOOKBACK_MS).toISOString(),
-            to: new Date(now + 60_000).toISOString(),
+            from,
           },
         }
       : null,

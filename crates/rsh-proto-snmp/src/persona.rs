@@ -30,6 +30,12 @@ pub enum Octets {
     },
 }
 
+impl Default for Octets {
+    fn default() -> Self {
+        Octets::Text(String::new())
+    }
+}
+
 impl Octets {
     /// The octets.
     pub fn to_bytes(&self) -> Result<Vec<u8>, PersonaError> {
@@ -558,10 +564,14 @@ fn default_outstanding_informs() -> usize {
 pub struct SendDesc {
     /// Receiver (a trap sink of the decoy's configuration).
     pub to: std::net::SocketAddr,
-    /// Message version: v1 (Trap-PDU) or v2c (SNMPv2-Trap or InformRequest).
+    /// Message version: v1 (Trap-PDU), v2c or v3 (SNMPv2-Trap or InformRequest).
     pub version: Version,
-    /// Community of the message.
+    /// Community of a v1 or v2c message.
+    #[serde(default)]
     pub community: Octets,
+    /// The USM parameters of a v3 message.
+    #[serde(default)]
+    pub v3: Option<V3SendDesc>,
     /// Trap or inform.
     pub kind: SendKind,
     /// First sending, seconds after the agent starts.
@@ -609,6 +619,23 @@ pub enum SendKind {
         /// Resendings after the first.
         retries: u32,
     },
+}
+
+/// SNMPv3 (USM) parameters of a scheduled trap or inform. For a trap the agent is the
+/// authoritative engine; for an inform the receiver is (RFC 3414 §1.5.1).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V3SendDesc {
+    /// A user of `v3.users`: its protocols and keys protect the message.
+    pub user: Octets,
+    /// Security level of the message.
+    pub level: SecurityLevel,
+    /// contextName.
+    #[serde(default)]
+    pub context: Octets,
+    /// Informs only: the receiver's snmpEngineID in hex. `None`: discovered (RFC 3414 §4).
+    #[serde(default)]
+    pub receiver_engine_id: Option<String>,
 }
 
 /// The v1 Trap-PDU fields.
@@ -1019,13 +1046,73 @@ impl SnmpPersona {
         Ok(p)
     }
 
+    /// A v3 scheduled notification names a user that can protect it at its level.
+    fn validate_v3_send(
+        &self,
+        i: usize,
+        kind: SendKind,
+        m: &V3SendDesc,
+    ) -> Result<(), PersonaError> {
+        let inv = |what: &str| {
+            Err(PersonaError::Invalid(format!(
+                "notifications.send[{i}].v3: {what}"
+            )))
+        };
+        let Some(v3) = self.v3.as_ref().filter(|_| self.versions.v3) else {
+            return inv("SNMPv3 is not configured");
+        };
+        let name = m.user.to_bytes()?;
+        let mut users = v3.users.iter();
+        let Some(user) = users.find(|u| u.name.to_bytes().is_ok_and(|n| n == name)) else {
+            return inv("unknown user");
+        };
+        if m.context.to_bytes()?.len() > 255 {
+            return inv("context longer than 255 octets");
+        }
+        let auth = m.level >= SecurityLevel::AuthNoPriv;
+        let private = m.level == SecurityLevel::AuthPriv;
+        if (auth && user.auth.is_none()) || (private && user.privacy.is_none()) {
+            return inv("the user has no key for this level");
+        }
+        let inform = matches!(kind, SendKind::Inform { .. });
+        if let Some(id) = &m.receiver_engine_id {
+            if !inform {
+                return inv("receiver_engine_id is for informs");
+            }
+            if !(5..=32).contains(&parse_hex(id)?.len()) {
+                return inv("receiver_engine_id must be 5..=32 octets");
+            }
+        }
+        // Keys for another engine are derived from the pass phrase or the master key.
+        let localized = |k: &KeyDesc| matches!(k, KeyDesc::Localized { .. });
+        if inform
+            && ((auth && user.auth.as_ref().is_some_and(|a| localized(&a.key)))
+                || (private && user.privacy.as_ref().is_some_and(|p| localized(&p.key))))
+        {
+            return inv("an inform needs a pass phrase or a master key, not a localized key");
+        }
+        Ok(())
+    }
+
     /// Checks internal consistency. Returns warnings that do not prevent use.
     pub fn validate(&self) -> Result<Vec<String>, PersonaError> {
         let inv = |m: String| Err(PersonaError::Invalid(m));
         let mut warnings = Vec::new();
         let view_ok = |v: &str| self.views.contains_key(v);
         for (i, n) in self.notifications.send.iter().enumerate() {
-            n.community.to_bytes()?;
+            if n.version != Version::V3 && n.community.to_bytes()?.is_empty() {
+                return inv(format!(
+                    "notifications.send[{i}]: v1 and v2c need a community"
+                ));
+            }
+            if (n.version == Version::V3) != n.v3.is_some() {
+                return inv(format!(
+                    "notifications.send[{i}]: the v3 fields go with version v3"
+                ));
+            }
+            if let Some(m) = &n.v3 {
+                self.validate_v3_send(i, n.kind, m)?;
+            }
             if n.to.ip().is_unspecified() || n.to.port() == 0 {
                 return inv(format!("notifications.send[{i}].to must be a full address"));
             }
@@ -1035,9 +1122,9 @@ impl SnmpPersona {
                         return inv(format!("notifications.send[{i}]: v1 needs the v1 fields"));
                     }
                 }
-                (Version::V2c, SendKind::Trap) => {}
+                (Version::V2c | Version::V3, SendKind::Trap) => {}
                 (
-                    Version::V2c,
+                    Version::V2c | Version::V3,
                     SendKind::Inform {
                         timeout_ms,
                         retries,
@@ -1050,9 +1137,7 @@ impl SnmpPersona {
                     }
                 }
                 _ => {
-                    return inv(format!(
-                        "notifications.send[{i}]: traps over v1 or v2c, informs over v2c"
-                    ));
+                    return inv(format!("notifications.send[{i}]: informs over v2c or v3"));
                 }
             }
             if n.every_secs == Some(0) {

@@ -99,6 +99,13 @@ async fn cli(port: u16, user: &str, pw: &str, extra: &[&str], script: &str) -> O
     );
     let port = port.to_string();
     let password = format!("--password={pw}");
+    // The server listens on loopback. Docker Desktop forwards host.docker.internal there; on
+    // Linux that name is the bridge address, so the client container shares the host network.
+    let (network, host) = if cfg!(target_os = "linux") {
+        ("host", "--host=127.0.0.1")
+    } else {
+        ("bridge", "--host=host.docker.internal")
+    };
     let mut args: Vec<&str> = vec![
         "run",
         "--rm",
@@ -108,15 +115,17 @@ async fn cli(port: u16, user: &str, pw: &str, extra: &[&str], script: &str) -> O
         "--memory",
         "512m",
         "--network",
-        "bridge",
-        "--add-host=host.docker.internal:host-gateway",
+        network,
     ];
+    if network == "bridge" {
+        args.push("--add-host=host.docker.internal:host-gateway");
+    }
     let image = image();
     let bin = bin();
     args.extend([
         image.as_str(),
         bin.as_str(),
-        "--host=host.docker.internal",
+        host,
         "--port",
         &port,
         "--user",

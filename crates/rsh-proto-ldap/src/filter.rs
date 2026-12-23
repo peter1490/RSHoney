@@ -6,6 +6,7 @@ use std::fmt::{self, Write as _};
 use serde::{Deserialize, Serialize};
 
 use crate::ber::{self, BerError, Class, LengthForm, Reader, Tag, Tlv};
+use crate::msg::{self, Surplus, SurplusSite};
 use crate::octets::Octets;
 
 /// An attribute value assertion.
@@ -37,7 +38,9 @@ pub struct Extensible {
     pub rule: Option<Octets>,
     pub attribute: Option<Octets>,
     pub value: Octets,
-    pub dn_attributes: bool,
+    /// `None` when the element was not sent. `Some(false)` is the default sent explicitly,
+    /// which means the same and is kept so that the message re-encodes as received.
+    pub dn_attributes: Option<bool>,
 }
 
 /// A search filter.
@@ -106,6 +109,10 @@ pub struct FilterLimits {
 struct Budget {
     limits: FilterLimits,
     items: u32,
+    /// Filter nodes entered so far: the pre-order index of the next one.
+    nodes: u32,
+    /// What nodes carried beyond their grammar.
+    surplus: Vec<Surplus>,
 }
 
 impl Budget {
@@ -119,6 +126,11 @@ impl Budget {
         }
         Ok(())
     }
+
+    /// Ends filter node `node`, read by `r`, keeping what its grammar does not define.
+    fn finish(&mut self, node: u32, r: &mut Reader<'_, '_>) -> Result<(), BerError> {
+        msg::keep(&mut self.surplus, SurplusSite::Filter(node), r)
+    }
 }
 
 fn read_octets(r: &mut Reader<'_, '_>, what: &str) -> Result<Octets, BerError> {
@@ -131,63 +143,151 @@ fn read_octets(r: &mut Reader<'_, '_>, what: &str) -> Result<Octets, BerError> {
     r.octets(&t).map(Octets)
 }
 
-fn read_ava(r: &Reader<'_, '_>, tlv: &Tlv<'_>) -> Result<Ava, BerError> {
+fn read_ava(
+    r: &Reader<'_, '_>,
+    tlv: &Tlv<'_>,
+    node: u32,
+    budget: &mut Budget,
+) -> Result<Ava, BerError> {
     let mut c = r.child(tlv)?;
     let attribute = read_octets(&mut c, "attribute description")?;
     let value = read_octets(&mut c, "assertion value")?;
-    c.finish()?;
+    budget.finish(node, &mut c)?;
     Ok(Ava { attribute, value })
 }
 
 /// Decodes a filter element.
-pub fn decode_filter(
-    r: &Reader<'_, '_>,
-    tlv: &Tlv<'_>,
+pub fn decode_filter<'a>(
+    r: &Reader<'a, '_>,
+    tlv: &Tlv<'a>,
     limits: FilterLimits,
 ) -> Result<Filter, BerError> {
-    let mut budget = Budget { limits, items: 0 };
-    decode_inner(r, tlv, 0, &mut budget)
+    decode_filter_keeping(r, tlv, limits, &mut Vec::new())
 }
 
-fn decode_inner(
-    r: &Reader<'_, '_>,
-    tlv: &Tlv<'_>,
-    depth: u16,
+/// [`decode_filter`], adding to `surplus` what filter nodes carried beyond their grammar.
+pub(crate) fn decode_filter_keeping<'a>(
+    r: &Reader<'a, '_>,
+    tlv: &Tlv<'a>,
+    limits: FilterLimits,
+    surplus: &mut Vec<Surplus>,
+) -> Result<Filter, BerError> {
+    let mut budget = Budget {
+        limits,
+        items: 0,
+        nodes: 0,
+        surplus: Vec::new(),
+    };
+    let filter = decode_tree(r, tlv, &mut budget)?;
+    surplus.append(&mut budget.surplus);
+    Ok(filter)
+}
+
+/// Which operator an unfinished filter element is.
+enum Operator {
+    And,
+    Or,
+    Not { node: u32 },
+}
+
+/// An AND, OR or NOT whose operands are still being read.
+struct Open<'a, 'c> {
+    operator: Operator,
+    reader: Reader<'a, 'c>,
+    operands: Vec<Filter>,
+}
+
+/// One element of a filter: a whole one, or the start of an operator.
+enum Node<'a, 'c> {
+    Leaf(Filter),
+    Open(Open<'a, 'c>),
+}
+
+/// Decodes the filter at `tlv` with a stack of its own, so that the nesting a client sends
+/// costs heap, not call stack.
+fn decode_tree<'a, 'c>(
+    r: &Reader<'a, 'c>,
+    tlv: &Tlv<'a>,
     budget: &mut Budget,
 ) -> Result<Filter, BerError> {
+    let mut open: Vec<Open<'a, 'c>> = Vec::new();
+    let mut node = decode_node(r, tlv, 0, budget)?;
+    loop {
+        match node {
+            Node::Open(frame) => open.push(frame),
+            Node::Leaf(f) => match open.last_mut() {
+                None => return Ok(f),
+                Some(parent) => parent.operands.push(f),
+            },
+        }
+        // Close every operator that has its operands, then read the next one.
+        node = loop {
+            let depth = u16::try_from(open.len()).unwrap_or(u16::MAX);
+            let Some(top) = open.last_mut() else {
+                return Err(BerError::malformed("filter without an element"));
+            };
+            let complete = match top.operator {
+                Operator::Not { .. } => !top.operands.is_empty(),
+                Operator::And | Operator::Or => top.reader.is_empty(),
+            };
+            if !complete {
+                let t = top.reader.read()?;
+                break decode_node(&top.reader, &t, depth, budget)?;
+            }
+            let Some(mut done) = open.pop() else {
+                return Err(BerError::malformed("filter without an element"));
+            };
+            let f = match done.operator {
+                Operator::And => Filter::And(done.operands),
+                Operator::Or => Filter::Or(done.operands),
+                Operator::Not { node } => {
+                    budget.finish(node, &mut done.reader)?;
+                    let Some(inner) = done.operands.pop() else {
+                        return Err(BerError::malformed("NOT without an operand"));
+                    };
+                    Filter::Not(Box::new(inner))
+                }
+            };
+            match open.last_mut() {
+                None => return Ok(f),
+                Some(parent) => parent.operands.push(f),
+            }
+        };
+    }
+}
+
+fn decode_node<'a, 'c>(
+    r: &Reader<'a, 'c>,
+    tlv: &Tlv<'a>,
+    depth: u16,
+    budget: &mut Budget,
+) -> Result<Node<'a, 'c>, BerError> {
     budget.take(depth)?;
+    let node = budget.nodes;
+    budget.nodes = budget.nodes.saturating_add(1);
     let tag = tlv.tag;
     if tag.class != Class::Context {
         if r.ctx().deviate(ber::Deviation::NonContextFilter).is_err() {
             return Err(BerError::malformed("filter choice is not context-specific"));
         }
-        return Ok(Filter::unknown(tlv));
+        return Ok(Node::Leaf(Filter::unknown(tlv)));
     }
     let f = match (tag.number, tag.constructed) {
-        (0 | 1, true) => {
-            let mut c = r.child(tlv)?;
-            let mut items = Vec::new();
-            while !c.is_empty() {
-                let t = c.read()?;
-                items.push(decode_inner(&c, &t, depth + 1, budget)?);
-            }
-            if tag.number == 0 {
-                Filter::And(items)
-            } else {
-                Filter::Or(items)
-            }
+        (number @ 0..=2, true) => {
+            return Ok(Node::Open(Open {
+                operator: match number {
+                    0 => Operator::And,
+                    1 => Operator::Or,
+                    _ => Operator::Not { node },
+                },
+                reader: r.child(tlv)?,
+                operands: Vec::new(),
+            }));
         }
-        (2, true) => {
-            let mut c = r.child(tlv)?;
-            let t = c.read()?;
-            let inner = decode_inner(&c, &t, depth + 1, budget)?;
-            c.finish()?;
-            Filter::Not(Box::new(inner))
-        }
-        (3, true) => Filter::Equality(read_ava(r, tlv)?),
-        (5, true) => Filter::GreaterOrEqual(read_ava(r, tlv)?),
-        (6, true) => Filter::LessOrEqual(read_ava(r, tlv)?),
-        (8, true) => Filter::Approx(read_ava(r, tlv)?),
+        (3, true) => Filter::Equality(read_ava(r, tlv, node, budget)?),
+        (5, true) => Filter::GreaterOrEqual(read_ava(r, tlv, node, budget)?),
+        (6, true) => Filter::LessOrEqual(read_ava(r, tlv, node, budget)?),
+        (8, true) => Filter::Approx(read_ava(r, tlv, node, budget)?),
         (4, true) => {
             let mut c = r.child(tlv)?;
             let attribute = read_octets(&mut c, "attribute description")?;
@@ -208,10 +308,10 @@ fn decode_inner(
                     _ => return Err(BerError::malformed("substring choice")),
                 });
             }
-            if parts.is_empty() {
+            if parts.is_empty() && r.ctx().deviate(ber::Deviation::EmptySubstrings).is_err() {
                 return Err(BerError::malformed("empty substrings"));
             }
-            c.finish()?;
+            budget.finish(node, &mut c)?;
             Filter::Substrings(Substrings { attribute, parts })
         }
         (7, false) => Filter::Present(Octets(tlv.value.to_vec())),
@@ -230,11 +330,11 @@ fn decode_inner(
                 return Err(BerError::malformed("extensible match value"));
             }
             let value = Octets(c.octets(&v)?);
-            let mut dn_attributes = false;
+            let mut dn_attributes = None;
             if let Some(t) = c.read_if(Tag::ctx(4, false))? {
-                dn_attributes = c.boolean(&t)?;
+                dn_attributes = Some(c.boolean(&t)?);
             }
-            c.finish()?;
+            budget.finish(node, &mut c)?;
             if rule.is_none() && attribute.is_none() {
                 return Err(BerError::malformed("extensible match without rule or type"));
             }
@@ -247,36 +347,65 @@ fn decode_inner(
         }
         _ => Filter::unknown(tlv),
     };
-    Ok(f)
+    Ok(Node::Leaf(f))
 }
 
-fn push_ava(out: &mut Vec<u8>, n: u32, ava: &Ava, form: LengthForm) {
+fn ava_content(ava: &Ava, form: LengthForm) -> Vec<u8> {
     let mut c = Vec::new();
     ber::push_tlv(&mut c, Tag::OCTET_STRING, &ava.attribute, form);
     ber::push_tlv(&mut c, Tag::OCTET_STRING, &ava.value, form);
-    ber::push_tlv(out, Tag::ctx(n, true), &c, form);
+    c
 }
 
 /// Appends the BER encoding of `f`.
 pub fn encode_filter(out: &mut Vec<u8>, f: &Filter, form: LengthForm) {
+    encode_filter_keeping(out, f, form, &[]);
+}
+
+/// [`encode_filter`], putting back what `surplus` says its nodes carried.
+pub(crate) fn encode_filter_keeping(
+    out: &mut Vec<u8>,
+    f: &Filter,
+    form: LengthForm,
+    surplus: &[Surplus],
+) {
+    encode_node(out, f, form, surplus, &mut 0);
+}
+
+fn encode_node(
+    out: &mut Vec<u8>,
+    f: &Filter,
+    form: LengthForm,
+    surplus: &[Surplus],
+    nodes: &mut u32,
+) {
+    let node = *nodes;
+    *nodes = nodes.saturating_add(1);
+    let site = SurplusSite::Filter(node);
+    let ava = |out: &mut Vec<u8>, n: u32, a: &Ava| {
+        let mut c = ava_content(a, form);
+        msg::put_back(&mut c, surplus, site);
+        ber::push_tlv(out, Tag::ctx(n, true), &c, form);
+    };
     match f {
         Filter::And(items) | Filter::Or(items) => {
             let mut c = Vec::new();
             for i in items {
-                encode_filter(&mut c, i, form);
+                encode_node(&mut c, i, form, surplus, nodes);
             }
             let n = if matches!(f, Filter::And(_)) { 0 } else { 1 };
             ber::push_tlv(out, Tag::ctx(n, true), &c, form);
         }
         Filter::Not(inner) => {
             let mut c = Vec::new();
-            encode_filter(&mut c, inner, form);
+            encode_node(&mut c, inner, form, surplus, nodes);
+            msg::put_back(&mut c, surplus, site);
             ber::push_tlv(out, Tag::ctx(2, true), &c, form);
         }
-        Filter::Equality(a) => push_ava(out, 3, a, form),
-        Filter::GreaterOrEqual(a) => push_ava(out, 5, a, form),
-        Filter::LessOrEqual(a) => push_ava(out, 6, a, form),
-        Filter::Approx(a) => push_ava(out, 8, a, form),
+        Filter::Equality(a) => ava(out, 3, a),
+        Filter::GreaterOrEqual(a) => ava(out, 5, a),
+        Filter::LessOrEqual(a) => ava(out, 6, a),
+        Filter::Approx(a) => ava(out, 8, a),
         Filter::Substrings(s) => {
             let mut parts = Vec::new();
             for p in &s.parts {
@@ -290,6 +419,7 @@ pub fn encode_filter(out: &mut Vec<u8>, f: &Filter, form: LengthForm) {
             let mut c = Vec::new();
             ber::push_tlv(&mut c, Tag::OCTET_STRING, &s.attribute, form);
             ber::push_tlv(&mut c, Tag::SEQUENCE, &parts, form);
+            msg::put_back(&mut c, surplus, site);
             ber::push_tlv(out, Tag::ctx(4, true), &c, form);
         }
         Filter::Present(a) => ber::push_tlv(out, Tag::ctx(7, false), a, form),
@@ -302,9 +432,11 @@ pub fn encode_filter(out: &mut Vec<u8>, f: &Filter, form: LengthForm) {
                 ber::push_tlv(&mut c, Tag::ctx(2, false), a, form);
             }
             ber::push_tlv(&mut c, Tag::ctx(3, false), &e.value, form);
-            if e.dn_attributes {
-                ber::push_tlv(&mut c, Tag::ctx(4, false), &[0xff], form);
+            if let Some(dn) = e.dn_attributes {
+                let v = [if dn { 0xff } else { 0x00 }];
+                ber::push_tlv(&mut c, Tag::ctx(4, false), &v, form);
             }
+            msg::put_back(&mut c, surplus, site);
             ber::push_tlv(out, Tag::ctx(9, true), &c, form);
         }
         Filter::Unknown {
@@ -433,7 +565,7 @@ impl Filter {
                 if let Some(a) = &e.attribute {
                     attr_text(out, a);
                 }
-                if e.dn_attributes {
+                if e.dn_attributes == Some(true) {
                     out.push_str(":dn");
                 }
                 if let Some(r) = &e.rule {
@@ -468,7 +600,12 @@ impl Filter {
         let mut p = Parser {
             s: s.as_bytes(),
             pos: 0,
-            budget: Budget { limits, items: 0 },
+            budget: Budget {
+                limits,
+                items: 0,
+                nodes: 0,
+                surplus: Vec::new(),
+            },
         };
         let f = p.filter(0)?;
         if p.pos != p.s.len() {
@@ -644,7 +781,7 @@ impl Parser<'_> {
                         rule,
                         attribute: (!attribute.is_empty()).then_some(attribute),
                         value: Octets(v),
-                        dn_attributes,
+                        dn_attributes: dn_attributes.then_some(true),
                     }));
                 }
                 let word = self.attr();

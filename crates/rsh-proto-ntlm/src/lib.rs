@@ -13,6 +13,7 @@
 //! * [`verify`] — honey-account verification, session keys and MIC (MS-NLMP §3.3–3.4);
 //! * [`checks`] — NTLMv2 timestamp window, channel bindings (EPA) and `MsvAvSingleHost`;
 //! * [`krb`] — recognition of Kerberos AP-REQ tokens offered to the NTLM acceptor;
+//! * [`negoex`] — recognition of NegoEx tokens, never accepted;
 //! * [`session`] — signing and sealing after authentication;
 //! * [`spnego`] — minimal DER for NegTokenInit / NegTokenInit2 / NegTokenResp;
 //! * [`server`] — the synchronous acceptor state machine;
@@ -33,6 +34,7 @@ pub mod flags;
 pub mod http;
 pub mod krb;
 pub mod messages;
+pub mod negoex;
 pub mod persona;
 pub mod server;
 pub mod session;
@@ -57,6 +59,10 @@ pub use messages::{
     NtlmV2Response, NtlmVersion, SingleHostData, parse_authenticate, parse_authenticate_with,
     parse_challenge, parse_challenge_with, parse_negotiate, parse_negotiate_with,
 };
+pub use negoex::{
+    NegoExBody, NegoExExtension, NegoExKind, NegoExMessage, NegoExToken, is_negoex_token,
+    parse_negoex,
+};
 pub use persona::{
     AuthenticateChecks, AvTemplate, ChallengeHeader, ChallengeLayout, ChannelBindingEnforcement,
     ChannelBindingPolicy, CheckAction, ConnectionlessPolicy, EmitWhen, EmptyOffset, FieldMaxLen,
@@ -65,7 +71,7 @@ pub use persona::{
     TargetType, TimestampCheck, VersionField,
 };
 pub use server::{AuthOutcome, NtlmServer, ServerStep};
-pub use session::{Role, SessionSecurity};
+pub use session::{Protection, Role, SessionSecurity};
 pub use spnego::{
     NegState, NegTokenInit, NegTokenResp, NegotiationToken, Oid, neg_token_init2_hint,
 };

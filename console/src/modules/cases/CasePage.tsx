@@ -2,9 +2,10 @@ import { FileArchive, Pencil, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { isApiError } from '@/api';
-import type { CaseView } from '@/api/schemas';
+import type { AlertSessionCoverage, CaseView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
+  Badge,
   Banner,
   Button,
   Card,
@@ -20,12 +21,15 @@ import {
   TabPanel,
   Tabs,
   useToast,
+  failureTitle,
+  NotConfiguredNotice,
 } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { ExportDialog, SyncDialog } from './case/CaseDialogs';
 import { EditCaseDialog } from './case/EditCaseDialog';
 import { EvidencePanel, exportsOf } from './case/EvidencePanel';
+import { HoldPanel } from './case/HoldPanel';
 import { ItemsPanel, addBlocked } from './case/ItemsPanel';
 import { TimelinePanel } from './case/TimelinePanel';
 import { useAddCaseItem, useCase } from './data';
@@ -35,7 +39,15 @@ import { paths, parseAttach, type AttachTarget } from '@/app/paths';
 
 type CaseTab = 'items' | 'timeline' | 'evidence';
 
-function AttachBanner({ c, target }: { c: CaseView; target: AttachTarget }) {
+function AttachBanner({
+  c,
+  target,
+  onAttached,
+}: {
+  c: CaseView;
+  target: AttachTarget;
+  onAttached: (coverage: AlertSessionCoverage | null) => void;
+}) {
   const add = useAddCaseItem();
   const toast = useToast();
   const setParams = useSetSearchParams();
@@ -44,14 +56,20 @@ function AttachBanner({ c, target }: { c: CaseView; target: AttachTarget }) {
   const already = (c.items ?? []).some((i) => i.kind === target.kind && i.ref_id === target.ref);
   const label = ITEM_KIND_LABEL[target.kind].toLowerCase();
   const attach = async () => {
+    onAttached(null);
     try {
-      await add.add(c.id, { kind: target.kind, ref_id: target.ref });
+      const r = await add.add(c.id, { kind: target.kind, ref_id: target.ref });
+      onAttached(r.body.evidence_sessions ?? null);
       toast.show({ title: `${ITEM_KIND_LABEL[target.kind]} attached`, tone: 'success' });
       setParams({ attach: null });
     } catch (err) {
       if (isApiError(err) && err.code === 'already_exists') setParams({ attach: null });
       toast.show({
-        title: `The ${label} was not attached`,
+        title: failureTitle(
+          err,
+          `The ${label} was not attached`,
+          `Attaching the ${label}: outcome unknown`,
+        ),
         description: describeError(err),
         tone: 'danger',
       });
@@ -163,6 +181,8 @@ export function CasePage() {
   const [attachParam] = useSearchParamState('attach', '');
   const setParams = useSetSearchParams();
   const [dialog, setDialog] = useState<'edit' | 'sync' | 'export' | null>(null);
+  // `evidence_sessions` of the alert attached last: kept here, past the banner that attached it.
+  const [coverage, setCoverage] = useState<AlertSessionCoverage | null>(null);
   const canEdit = useOperationAccess('updateCase');
   const canSync = useOperationAccess('syncCase');
   const canExport = useOperationAccess('exportCaseEvidence');
@@ -207,6 +227,7 @@ export function CasePage() {
         meta={
           <span className={styles.headerMeta}>
             <StatusBadge status={c.status} />
+            {c.legal_hold && <Badge tone="warning">Legal hold</Badge>}
             {c.severity && <SeverityBadge severity={c.severity} />}
             <span className="mono">{c.assignee ?? 'Unassigned'}</span>
             {c.external && <span className="mono">{c.external.key}</span>}
@@ -245,12 +266,13 @@ export function CasePage() {
           </>
         }
       />
-      {attach && <AttachBanner c={c} target={attach} />}
+      <NotConfiguredNotice operation="syncCase" consequence="This case is not synchronised." />
+      {attach && <AttachBanner c={c} target={attach} onAttached={setCoverage} />}
       <div className={styles.split}>
         <div>
           <Tabs label="Case views" idPrefix="case" tabs={tabs} value={tab} onChange={setTab} />
           <TabPanel idPrefix="case" tabId={tab}>
-            {tab === 'items' && <ItemsPanel c={c} />}
+            {tab === 'items' && <ItemsPanel c={c} coverage={coverage} onAttached={setCoverage} />}
             {tab === 'timeline' && <TimelinePanel c={c} />}
             {tab === 'evidence' && (
               <EvidencePanel
@@ -261,7 +283,17 @@ export function CasePage() {
             )}
           </TabPanel>
         </div>
-        <Details c={c} />
+        <div className={styles.side}>
+          <Details c={c} />
+          <HoldPanel
+            c={c}
+            reread={async () => {
+              const fresh = await q.refetch();
+              // A failed read keeps the old answer: that is not a fresh one.
+              return fresh.isError ? null : (fresh.data ?? null);
+            }}
+          />
+        </div>
       </div>
       {dialog === 'edit' && (
         <EditCaseDialog

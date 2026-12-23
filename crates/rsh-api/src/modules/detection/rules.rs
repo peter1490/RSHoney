@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use axum::response::Response;
+use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
 use rsh_core::vocab::Severity;
 use schemars::JsonSchema;
@@ -20,10 +21,16 @@ use serde_json::{Map, Value, json};
 use crate::app::{ApiJson, ApiPath, Ctx};
 use crate::audit::AuditEvent;
 use crate::error::{ApiError, ErrorCode, FieldProblem, Location};
+use crate::etag::ViewMeta;
 use crate::list::FieldSet;
-use crate::modules::shared::{Resource, load};
+use crate::modules::shared::{Resource, Stored, load};
+use crate::store::{Repository, Versioned};
 
-use super::jobs::{BacktestRequest, JobKind, Progress, RuleTester, accepted, new_job, store_job};
+use super::backtest::BacktestRun;
+use super::jobs::{
+    BacktestRequest, JobKind, JobState, Progress, RuleTester, accepted, jobs, new_job, store_job,
+};
+use super::live::{LiveAlertConfig, refusal};
 use super::routing::{cidr_contains, parse_cidr};
 
 fn yes() -> bool {
@@ -725,8 +732,59 @@ impl RuleValidator for StructuralRuleValidator {
     }
 }
 
+/// An alert rule as served. Filter fields point into this shape (`/spec/…`, `/meta/…`), which
+/// is also the stored shape, so filters and exports agree; `enforced` is added when it is
+/// served.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AlertRuleView {
+    /// Identifier.
+    pub id: String,
+    /// Specification.
+    pub spec: AlertRule,
+    /// Revision, entity tag, creation and change.
+    pub meta: ViewMeta,
+    /// Whether the alert engine that raises alerts has reported that it runs this revision of
+    /// the rule. `false` when nothing applies the console's rules to it: the rule is stored
+    /// (it can be back-tested) and raises nothing.
+    pub enforced: bool,
+    /// Why the running engines refuse what the console holds, naming the record at fault
+    /// (not necessarily this rule). Until that record is fixed or deleted, nothing written
+    /// since the last configuration they took is in force. Absent when they take it, or when
+    /// nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
 impl Resource for AlertRule {
+    fn enforced<'a>(
+        ctx: &'a Ctx,
+        items: &'a [(String, Versioned<Stored<Self>>)],
+    ) -> BoxFuture<'a, Option<Vec<bool>>> {
+        Box::pin(async move {
+            // No adapter, or one that cannot say: nothing is known to be in force.
+            let loaded = match ctx.port::<dyn LiveAlertConfig>() {
+                Ok(live) => live.loaded().await.unwrap_or_else(|e| {
+                    tracing::warn!(error = ?e, "what the alert engine runs is not known");
+                    None
+                }),
+                Err(_) => None,
+            };
+            Some(
+                items
+                    .iter()
+                    .map(|(id, v)| {
+                        loaded
+                            .as_ref()
+                            .is_some_and(|l| l.runs(id, v.revision, v.value.meta.updated_at))
+                    })
+                    .collect(),
+            )
+        })
+    }
     const KIND: &'static str = "alert_rule";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     fn key(&self) -> String {
         self.id.clone()
     }
@@ -1018,11 +1076,32 @@ pub(super) async fn backtest(
             tracing::warn!(error = %e, "rule tester failed");
             ApiError::unavailable().detail("the rule tester is unavailable")
         })?;
-    let finished = matches!(progress, Progress::Done(_));
-    if let Progress::Done(s) = progress {
-        job.backtest = Some(s);
-    }
-    let stored = store_job(&ctx, job, finished).await?;
+    let stored = match progress {
+        Progress::Done(s) => {
+            job.backtest = Some(s);
+            store_job(&ctx, job, true).await?
+        }
+        Progress::Pending => {
+            // The job first: whoever takes the run up writes its result there.
+            let runs = ctx.port::<dyn Repository<BacktestRun>>()?;
+            let stored = store_job(&ctx, job, false).await?;
+            if let Err(e) = runs
+                .insert(&req.job.to_string(), BacktestRun::of(&req))
+                .await
+            {
+                // Nobody will ever take the job up: do not leave it waiting.
+                let mut lost = stored.value;
+                lost.state = JobState::Failed;
+                lost.finished_at = Some(ctx.now());
+                lost.failure = Some("the back-test could not be queued".to_owned());
+                jobs(&ctx)?
+                    .update(&req.job.to_string(), stored.revision, lost)
+                    .await?;
+                return Err(e.into());
+            }
+            stored
+        }
+    };
     Ok(accepted(stored.value))
 }
 
@@ -1032,6 +1111,30 @@ mod tests {
 
     fn rule(v: Value) -> AlertRule {
         serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn the_engine_validator_takes_the_engines_rule_keys() {
+        let mut v = serde_json::json!({
+            "id": "t.brute", "version": 1, "severity": "high", "title": "t", "when": true,
+            "threshold": {"window": "10m", "by": ["source.ip"], "gte": 3,
+                          "fire": "once_per_window"},
+            "exclusive": {"group": "brute", "by": ["source.ip"]},
+        });
+        assert!(EngineRuleValidator.validate(&rule(v.clone())).is_empty());
+        v["threshold"]["fire"] = "sometimes".into();
+        let refused = EngineRuleValidator.validate(&rule(v.clone()));
+        assert!(
+            refused.iter().any(|p| p.location == "threshold.fire"),
+            "{refused:?}"
+        );
+        v["threshold"]["fire"] = "every_event".into();
+        v["exclusive"] = serde_json::json!({"group": "brute", "per": []});
+        let refused = EngineRuleValidator.validate(&rule(v));
+        assert!(
+            refused.iter().any(|p| p.location.starts_with("exclusive")),
+            "{refused:?}"
+        );
     }
 
     #[test]

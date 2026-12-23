@@ -38,6 +38,7 @@ mod persona;
 pub mod pop3;
 mod sasl;
 mod search;
+mod sortthread;
 mod store;
 mod stream;
 mod template;
@@ -56,9 +57,9 @@ pub use handler::{
 pub use persona::*;
 pub use search::{SearchKey, SeqNum, SeqSet, matches as search_matches};
 pub use store::{
-    AppendResult, CopyResult, FlagUpdates, FolderInfo, FolderSeed, FolderSnapshot, FolderStatus,
-    MailDate, MailStore, MailboxSeed, MemoryStore, MessageMeta, MessageSeed, SearchLimits,
-    SearchOutcome, StoreError, StoreLimits, StoreResult, StoreSeed,
+    Acl, Annotations, AppendMessage, AppendResult, CopyResult, FlagUpdates, FolderInfo, FolderSeed,
+    FolderSnapshot, FolderStatus, MailDate, MailStore, MailboxSeed, MemoryStore, MessageMeta,
+    MessageSeed, SearchLimits, SearchOutcome, StoreError, StoreLimits, StoreResult, StoreSeed,
 };
 pub use template::{Template, TemplateError};
 

@@ -2,14 +2,18 @@
 //! and notes; evidence export with hashes and a custody record; two-way synchronisation with
 //! the organisation's case tool. Detection links alerts to cases through [`CaseDirectory`].
 //!
+//! * A legal hold keeps what a case refers to from retention and erasure; one administrator sets
+//!   it (`holdCase`), two lift it (an admin change of kind `legal_hold_release`).
 //! * Every write is audited with the case before and after (without its items and timeline,
 //!   which only grow); attaching an item audits the item.
 //! * Exporting evidence and reading an export are audited sensitive reads (`download`).
 //! * Long work (packaging evidence) runs through the [`ports::EvidencePackager`] port and
 //!   answers with a job reference.
 
+pub mod archive;
 pub mod model;
 pub mod ports;
+pub mod sync;
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -18,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
-use rsh_core::{AlertId, ArtifactId, CaseId, SessionId, Timestamp};
+use rsh_core::{AlertId, CaseId, SessionId, Timestamp};
 use schemars::JsonSchema;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -32,6 +36,9 @@ use crate::etag::{IfMatch, etag};
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId, TokenTripId};
 use crate::list::eval::select;
 use crate::list::{ListQuery, ListSpec, NoParams, PageOut};
+use crate::modules::admin::settings::{
+    AlertSessionCoverage, RetentionGuard, Shield, settings_in_force,
+};
 use crate::modules::detection::alerts::Alert;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::repo_source;
@@ -40,8 +47,8 @@ use crate::modules::sharing::opsec::OpsecInventory;
 use crate::store::{Repository, StoreError, Versioned};
 use model::*;
 use ports::{
-    CaseToolSync, EvidenceItem, EvidenceJob, EvidencePackager, EvidenceRequest, MemoryCaseTool,
-    MemoryEvidencePackager, RemoteCase,
+    ArtifactNames, CaseToolSync, EvidenceItem, EvidenceJob, EvidencePackager, EvidenceRequest,
+    MemoryCaseTool, MemoryEvidencePackager, RemoteCase,
 };
 
 /// Module description.
@@ -151,6 +158,8 @@ impl CaseDirectory for RepoCaseDirectory {
                 external: None,
                 resolution: None,
                 closed_at: None,
+                retain_until: None,
+                legal_hold: None,
                 created_by: case.by.clone(),
                 created_at: case.at,
                 updated_by: case.by.clone(),
@@ -166,6 +175,7 @@ impl CaseDirectory for RepoCaseDirectory {
                     text: None,
                     added_by: case.by.clone(),
                     added_at: case.at,
+                    sessions_total: None,
                 });
                 c.record(
                     case.at,
@@ -186,6 +196,7 @@ impl CaseDirectory for RepoCaseDirectory {
 const READ: Access = Access::Permission(Permission::Read);
 const WRITE: Access = Access::Permission(Permission::CasesWrite);
 const DOWNLOAD: Access = Access::Permission(Permission::Download);
+const HOLD: Access = Access::Permission(Permission::AdminManage);
 
 /// A case as served.
 #[derive(Serialize, JsonSchema)]
@@ -240,6 +251,9 @@ pub struct CaseRow {
     /// Closing time.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<Timestamp>,
+    /// Legal hold, when one is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legal_hold: Option<LegalHold>,
     /// Revision.
     pub revision: u64,
     /// Entity tag.
@@ -264,6 +278,7 @@ impl CaseRow {
             created_at: c.created_at,
             updated_at: c.updated_at,
             closed_at: c.closed_at,
+            legal_hold: c.legal_hold,
         }
     }
 }
@@ -292,11 +307,11 @@ pub struct SyncResult {
 
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
-    let cases =
-        r.repository::<Case>("case", 100_000);
+    let cases = r.repository::<Case>("case", 100_000);
     let env = r.env();
     r.port(|| Arc::new(RepoCaseDirectory::new(cases, env)) as Arc<dyn CaseDirectory>);
     r.repository::<EvidenceExport>("evidence_export", 100_000);
+    r.repository::<sync::CaseSyncState>(sync::SYNC_STATE, 100_000);
     r.port(|| Arc::new(MemoryCaseTool::default()) as Arc<dyn CaseToolSync>);
     r.port(|| Arc::new(MemoryEvidencePackager::default()) as Arc<dyn EvidencePackager>);
 
@@ -351,9 +366,9 @@ pub fn register(r: &mut Registrar) {
         Op::post("/api/v1/cases/{id}/items", "addCaseItem", WRITE)
             .summary("Attach an alert, session, artifact or note")
             .describe(
-                "Alerts and sessions must exist; artifacts are named by `art_…` or by SHA-256, \
-                 token trips by `trp_…`. The same object is attached once. A closed case takes \
-                 no item.",
+                "Alerts and sessions must exist; artifacts are named by their SHA-256 (or the \
+                 `art_` id of a stored file event, kept as its SHA-256), token \
+                 trips by `trp_…`. The same object is attached once. A closed case takes no item.",
             )
             .path_param::<CaseId>("id", id)
             .body::<AddCaseItem>()
@@ -361,6 +376,24 @@ pub fn register(r: &mut Registrar) {
             .ok::<CaseItemAdded>(201, "The item.")
             .errors(&[ErrorCode::AlreadyExists, ErrorCode::Conflict]),
         add_item,
+    );
+    r.add(
+        Op::post("/api/v1/cases/{id}/legal-hold", "holdCase", HOLD)
+            .summary("Set a legal hold on a case")
+            .describe(
+                "What the case refers to (events, stored objects, captures) is exempt from \
+                 retention and erasure until the hold is lifted. Lifting takes two people: \
+                 request an admin change of kind `legal_hold_release`. Repeating the request on \
+                 a held case marks the stored objects again.",
+            )
+            .path_param::<CaseId>("id", id)
+            .body::<NewLegalHold>()
+            .body_example(json!({"reason": "Police complaint: keep until the ruling."}))
+            .ok::<CaseView>(200, "The case, held.")
+            .etag()
+            .error(ErrorCode::Conflict)
+            .error(ErrorCode::NotConfigured),
+        hold_case,
     );
     r.add(
         Op::post(
@@ -373,7 +406,9 @@ pub fn register(r: &mut Registrar) {
             "Packages the case and the objects it references (session summaries with their \
              capture digests, alerts) with a SHA-256 manifest and a custody record, through the \
              evidence packager. An audited sensitive read. `redact_internals` scrubs decoy \
-             addresses, sensor identities and internal host names from the documents.",
+             addresses, sensor identities and internal host names from the documents. When the \
+             package is stored, `status.archive_sha256` names the archive (the documents, \
+             `custody.json` and `manifest.json`), served by `downloadObject`.",
         )
         .path_param::<CaseId>("id", id)
         .body::<NewEvidenceExport>()
@@ -423,7 +458,8 @@ pub fn register(r: &mut Registrar) {
             .path_param::<CaseId>("id", id)
             .ok::<SyncResult>(202, "The case and its state in the case tool.")
             .etag()
-            .error(ErrorCode::Conflict),
+            .error(ErrorCode::Conflict)
+            .error(crate::error::ErrorCode::NotConfigured),
         sync_case,
     );
 }
@@ -541,6 +577,8 @@ async fn create_case(ctx: Ctx, ApiJson(body): ApiJson<NewCase>) -> Result<Respon
         external: None,
         resolution: None,
         closed_at: None,
+        retain_until: None,
+        legal_hold: None,
         created_by: by.clone(),
         created_at: now,
         updated_by: by.clone(),
@@ -555,16 +593,89 @@ async fn create_case(ctx: Ctx, ApiJson(body): ApiJson<NewCase>) -> Result<Respon
 }
 
 async fn get_case(ctx: Ctx, ApiPath(id): ApiPath<CaseId>) -> Result<Response, ApiError> {
-    let v = CaseView::of(load(&ctx, id).await?);
+    let mut v = CaseView::of(load(&ctx, id).await?);
+    // An alert that grew since it was attached may list only some of its sessions now.
+    for item in &mut v.case.items {
+        if item.kind == CaseItemKind::Alert
+            && let Some(r) = item.ref_id.as_deref()
+            && let Some(alert) = alert_of(&ctx, r).await?
+            && alert.sessions_total.is_some()
+        {
+            item.sessions_total = alert.sessions_total;
+        }
+    }
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 
-/// Applies `body` to `case`, recording each change; whether anything changed.
+/// The alert `id`, where this server keeps alerts.
+async fn alert_of(ctx: &Ctx, id: &str) -> Result<Option<Alert>, ApiError> {
+    let Some(alerts) = ctx.state.port::<dyn Repository<Alert>>() else {
+        return Ok(None);
+    };
+    Ok(alerts.get(id).await?.map(|v| v.value))
+}
+
+/// What a case keeps of the sessions of `alert`, to say when the alert lists only some of them.
+pub(crate) async fn session_coverage(ctx: &Ctx, alert: &Alert) -> Option<AlertSessionCoverage> {
+    if alert.sessions_cut != Some(true) {
+        return None;
+    }
+    let listed = u64::try_from(alert.sessions.len()).unwrap_or(u64::MAX);
+    // What is known without asking: the listed ones are kept, the rest may not be.
+    let listed_only = AlertSessionCoverage {
+        sessions_total: alert.sessions_total.unwrap_or(listed).max(listed),
+        sessions_kept: listed,
+        complete: false,
+    };
+    let Some(guard) = ctx.state.port::<dyn RetentionGuard>() else {
+        return Some(listed_only);
+    };
+    Some(match guard.alert_sessions(alert.id).await {
+        Ok(found) => found.unwrap_or(listed_only),
+        Err(e) => {
+            tracing::warn!(error = %e, "the sessions of an alert cannot be counted");
+            listed_only
+        }
+    })
+}
+
+/// Why the case `id` keeps its evidence whatever one person says: on legal hold, or closed and
+/// inside its legal period.
+pub(crate) async fn kept_evidence(ctx: &Ctx, id: CaseId) -> Result<Option<&'static str>, ApiError> {
+    let Some(case) = repo(ctx)?.get(&id.to_string()).await?.map(|v| v.value) else {
+        return Ok(None);
+    };
+    if case.legal_hold.is_some() {
+        return Ok(Some("on legal hold"));
+    }
+    if case.status != CaseStatus::Closed {
+        return Ok(None);
+    }
+    let until = match (case.retain_until, case.closed_at) {
+        (Some(until), _) => Some(until),
+        // Closed before the date was recorded: the period runs from the closure.
+        (None, Some(closed)) => kept_until(closed, settings_in_force(ctx).await?.case_legal_days),
+        (None, None) => None,
+    };
+    Ok(until
+        .is_none_or(|until| until > ctx.now())
+        .then_some("closed and inside its legal period"))
+}
+
+/// Until when the evidence of a case closed at `closed` is kept.
+fn kept_until(closed: Timestamp, legal_days: u32) -> Option<Timestamp> {
+    let period = std::time::Duration::from_secs(u64::from(legal_days).saturating_mul(86_400));
+    closed.checked_add(period)
+}
+
+/// Applies `body` to `case`, recording each change; whether anything changed. A case closed
+/// here records that its evidence is kept `legal_days` more.
 fn apply_update(
     case: &mut Case,
     body: UpdateCase,
     now: Timestamp,
     by: &str,
+    legal_days: u32,
 ) -> Result<bool, ApiError> {
     let before = case.clone();
     if let Some(t) = body.title {
@@ -613,10 +724,12 @@ fn apply_update(
             };
             case.resolution = Some(r.trim().to_owned());
             case.closed_at = Some(now);
+            case.retain_until = kept_until(now, legal_days);
         }
         (_, s) => {
             case.resolution = None;
             case.closed_at = None;
+            case.retain_until = None;
             case.status = s;
         }
     }
@@ -660,9 +773,13 @@ async fn update_case(
     let key = id.to_string();
     if_match.check(&etag("case", &key, cur.revision))?;
     let mut next = cur.value.clone();
-    if !apply_update(&mut next, body, ctx.now(), &ctx.principal().id)? {
+    let legal_days = settings_in_force(&ctx).await?.case_legal_days;
+    if !apply_update(&mut next, body, ctx.now(), &ctx.principal().id, legal_days)? {
         return Err(ApiError::invalid_field("body", "nothing to change"));
     }
+    // A case reopened is evidence again. A case closed releases nothing now.
+    let reopened = cur.value.status == CaseStatus::Closed && next.status != CaseStatus::Closed;
+    let shielded = if reopened { shield(&ctx).await? } else { None };
     ctx.audit_write(
         AuditEvent::object("case", &key)
             .before(&head(&cur.value))
@@ -670,7 +787,136 @@ async fn update_case(
     )
     .await?;
     let v = CaseView::of(repo(&ctx)?.update(&key, cur.revision, next).await?);
+    cover(shielded, id).await?;
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+/// What keeps the stores from deleting while evidence is being recorded.
+pub(crate) type Shielded = Option<(Arc<dyn RetentionGuard>, Shield)>;
+
+/// Before a change that makes data a case's evidence is stored: from here on no rule of a
+/// store deletes it. `None` where nothing can delete (no store behind this server). On an
+/// error nothing is to be stored.
+pub(crate) async fn shield(ctx: &Ctx) -> Result<Shielded, ApiError> {
+    let Some(guard) = ctx.state.port::<dyn RetentionGuard>() else {
+        return Ok(None);
+    };
+    match guard.shield().await {
+        Ok(shield) => Ok(Some((guard, shield))),
+        Err(e) => {
+            tracing::error!(error = %e, "the stores cannot be told to keep evidence");
+            Err(ApiError::unavailable()
+                .detail("the stores could not be told to keep this evidence: nothing changed"))
+        }
+    }
+}
+
+/// Once the change of `case` is stored: the holds and tags of its stored files.
+pub(crate) async fn cover(shielded: Shielded, case: CaseId) -> Result<(), ApiError> {
+    let Some((guard, _shield)) = shielded else {
+        return Ok(());
+    };
+    guard.cover(case).await.map_err(|e| {
+        tracing::error!(error = %e, %case, "a change of a case is stored but not fully protected");
+        let what = e.detail.map(|d| format!(": {d}")).unwrap_or_default();
+        ApiError::unavailable().detail(format!(
+            "the change is recorded and the passes keep the evidence, but the {} failed while \
+             protecting it{what}; `holdCase` does that again for a case on hold",
+            e.store
+        ))
+    })
+}
+
+async fn hold_case(
+    ctx: Ctx,
+    ApiPath(id): ApiPath<CaseId>,
+    ApiJson(body): ApiJson<NewLegalHold>,
+) -> Result<Response, ApiError> {
+    check_text("reason", &body.reason, 1, 1000)?;
+    // Before the record says so: nothing would carry it to the stores.
+    ctx.port::<dyn RetentionGuard>()?;
+    let cur = load(&ctx, id).await?;
+    let key = id.to_string();
+    // Said again on a held case: the hold stays as it is, its objects are marked again.
+    let held = cur.value.legal_hold.is_some();
+    let now = ctx.now();
+    let by = ctx.principal().id.clone();
+    let mut next = cur.value.clone();
+    if !held {
+        next.legal_hold = Some(LegalHold {
+            set_by: by.clone(),
+            set_at: now,
+            reason: body.reason.trim().to_owned(),
+        });
+        next.record(
+            now,
+            &by,
+            "legal_hold_set",
+            Some(body.reason.trim().to_owned()),
+        );
+    }
+    let shielded = shield(&ctx).await?;
+    ctx.audit_write(
+        AuditEvent::object("case", &key)
+            .action("cases.hold.set")
+            .after(&next.legal_hold)
+            .detail(json!({ "reason": body.reason.trim() })),
+    )
+    .await?;
+    let v = if held {
+        cur
+    } else {
+        repo(&ctx)?
+            .update(&key, cur.revision, next)
+            .await
+            .map_err(changed)?
+    };
+    cover(shielded, id).await?;
+    let v = CaseView::of(v);
+    Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
+}
+
+/// The revision of the hold of case `id` (the time it was set), for the request that lifts it.
+pub(crate) async fn hold_revision(ctx: &Ctx, id: CaseId) -> Result<Option<u64>, ApiError> {
+    Ok(repo(ctx)?
+        .get(&id.to_string())
+        .await?
+        .and_then(|c| c.value.legal_hold)
+        .map(|h| u64::try_from(h.set_at.unix_millis()).unwrap_or(0)))
+}
+
+/// Lifts the hold of revision `hold` on case `id`; the caller has had it approved and audited.
+/// The stored objects are released first, while the case still reads as held: a release that
+/// fails leaves the case held. What the lifted hold kept goes with a later pass.
+pub(crate) async fn release_hold(ctx: &Ctx, id: CaseId, hold: u64) -> Result<(), ApiError> {
+    let guard = ctx.port::<dyn RetentionGuard>()?;
+    let cur = load(ctx, id).await?;
+    if hold_revision(ctx, id).await? != Some(hold) {
+        return Err(ApiError::new(ErrorCode::PreconditionFailed));
+    }
+    if let Err(e) = guard.unmark(id).await {
+        tracing::error!(error = %e, "stored objects of a case could not be released");
+        hold_again(guard.as_ref(), id).await;
+        return Err(ApiError::unavailable()
+            .detail("the stored objects could not be released: the hold stays"));
+    }
+    let now = ctx.now();
+    let by = ctx.principal().id.clone();
+    let mut next = cur.value.clone();
+    next.legal_hold = None;
+    next.record(now, &by, "legal_hold_lifted", None);
+    if let Err(e) = repo(ctx)?.update(&id.to_string(), cur.revision, next).await {
+        hold_again(guard.as_ref(), id).await;
+        return Err(changed(e));
+    }
+    Ok(())
+}
+
+/// Puts the hold back on the stored objects after a release that was not recorded.
+async fn hold_again(guard: &dyn RetentionGuard, id: CaseId) {
+    if let Err(e) = guard.cover(id).await {
+        tracing::error!(error = %e, "stored objects of a held case are not marked");
+    }
 }
 
 /// Checks the reference of an item to attach and returns it in canonical form.
@@ -703,13 +949,28 @@ async fn check_ref(ctx: &Ctx, kind: CaseItemKind, r: Option<&str>) -> Result<Str
             Ok(id.to_string())
         }
         CaseItemKind::Artifact => {
+            // Kept by digest: retention has to find the stored file.
             if r.len() == 64 && r.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Ok(r.to_ascii_lowercase());
             }
-            let id: ArtifactId = r
-                .parse()
-                .map_err(|_| bad("an artifact identifier or a SHA-256"))?;
-            Ok(id.to_string())
+            let Ok(id) = r.parse::<rsh_core::ids::ArtifactId>() else {
+                return Err(bad(
+                    "an artifact is named by its SHA-256 (64 hexadecimal characters)",
+                ));
+            };
+            let found = match ctx.state.port::<dyn ArtifactNames>() {
+                Some(names) => names.digest_of(id).await.map_err(|e| {
+                    tracing::warn!(error = %e, "the file of an artifact cannot be looked up");
+                    ApiError::unavailable().detail("the events store cannot be read")
+                })?,
+                None => None,
+            };
+            found.map(|sha| sha.to_hex()).ok_or_else(|| {
+                bad(
+                    "no stored event names a file by this identifier: paste the file's SHA-256 \
+                     (64 hexadecimal characters) instead",
+                )
+            })
         }
         CaseItemKind::TokenTrip => {
             let id: TokenTripId = r.parse().map_err(|_| bad("not a token trip identifier"))?;
@@ -763,6 +1024,10 @@ async fn add_item(
     }
     let now = ctx.now();
     let by = ctx.principal().id.clone();
+    let alert = match (body.kind, ref_id.as_deref()) {
+        (CaseItemKind::Alert, Some(r)) => alert_of(&ctx, r).await?,
+        _ => None,
+    };
     let item = CaseItem {
         id: CaseItemId::generate(ctx.env()),
         kind: body.kind,
@@ -771,6 +1036,7 @@ async fn add_item(
         text: text.map(|t| t.trim().to_owned()),
         added_by: by.clone(),
         added_at: now,
+        sessions_total: alert.as_ref().and_then(|a| a.sessions_total),
     };
     let mut next = cur.value.clone();
     next.items.push(item.clone());
@@ -780,6 +1046,10 @@ async fn add_item(
     };
     next.record(now, &by, "item_added", Some(detail));
     let key = id.to_string();
+    let shielded = match item.kind {
+        CaseItemKind::Note => None,
+        _ => shield(&ctx).await?,
+    };
     ctx.audit_write(
         AuditEvent::object("case", &key)
             .after(&item)
@@ -790,11 +1060,17 @@ async fn add_item(
         .update(&key, cur.revision, next)
         .await
         .map_err(changed)?;
+    cover(shielded, id).await?;
+    let evidence_sessions = match &alert {
+        Some(alert) => session_coverage(&ctx, alert).await,
+        None => None,
+    };
     let out = CaseItemAdded {
         case_id: id,
         item,
         case_etag: etag("case", &key, v.revision),
         case_revision: v.revision,
+        evidence_sessions,
     };
     Ok((StatusCode::CREATED, axum::Json(out)).into_response())
 }
@@ -854,6 +1130,7 @@ async fn export_evidence(
     let export_id = EvidenceExportId::generate(ctx.env());
     let reason = body.reason.trim().to_owned();
     let key = id.to_string();
+    let packager = ctx.port::<dyn EvidencePackager>()?;
     ctx.audit(
         AuditEvent::object("case", &key)
             .action("cases.evidence.export")
@@ -866,8 +1143,7 @@ async fn export_evidence(
             })),
     )
     .await?;
-    let job = ctx
-        .port::<dyn EvidencePackager>()?
+    let job = packager
         .enqueue(EvidenceRequest {
             export_id,
             case: cur.value.clone(),
@@ -908,11 +1184,7 @@ async fn export_evidence(
             }
         }
     }
-    let status = ctx
-        .port::<dyn EvidencePackager>()?
-        .status(&export.job)
-        .await
-        .map_err(port_down)?;
+    let status = packager.status(&export.job).await.map_err(port_down)?;
     let view = EvidenceExportView { export, status };
     Ok((StatusCode::ACCEPTED, axum::Json(view)).into_response())
 }
@@ -989,82 +1261,16 @@ async fn get_export(
 }
 
 async fn sync_case(ctx: Ctx, ApiPath(id): ApiPath<CaseId>) -> Result<Response, ApiError> {
-    let cur = load(&ctx, id).await?;
-    let tool = ctx.port::<dyn CaseToolSync>()?;
-    let system = tool.system();
-    let now = ctx.now();
-    let by = ctx.principal().id.clone();
-    let tool_actor = format!("system:{system}");
-    let mut next = cur.value.clone();
-    let mut applied = Vec::new();
-    let link_key = cur
-        .value
-        .external
-        .as_ref()
-        .filter(|l| l.system == system)
-        .map(|l| l.key.clone());
-    if let Some(k) = &link_key
-        && let Some(remote) = tool.pull(k).await.map_err(port_down)?
-        && remote.updated_at > cur.value.updated_at
-    {
-        if let Some(s) = remote.status
-            && s != next.status
-        {
-            if s == CaseStatus::Closed {
-                next.closed_at = Some(now);
-                if next.resolution.is_none() {
-                    next.resolution = Some(format!("Closed in {system}."));
-                }
-            } else {
-                next.closed_at = None;
-                next.resolution = None;
-            }
-            next.status = s;
-            next.record(now, &tool_actor, "status", Some(s.as_str().to_owned()));
-            applied.push("status".to_owned());
-        }
-        if let Some(a) = &remote.assignee
-            && next.assignee.as_ref() != Some(a)
-        {
-            if check_assignee(a).is_ok() {
-                next.assignee = Some(a.clone());
-                next.record(now, &tool_actor, "assigned", Some(a.clone()));
-                applied.push("assignee".to_owned());
-            } else {
-                tracing::warn!(case = %id, "assignee from the case tool not understood; kept ours");
-            }
-        }
-    }
-    let key = id.to_string();
-    ctx.audit(
-        AuditEvent::object("case", &key)
-            .before(&head(&cur.value))
-            .after(&head(&next))
-            .action("cases.sync")
-            .detail(json!({"system": system, "key": link_key, "applied": applied})),
-    )
-    .await?;
-    let remote = tool
-        .push(&next, link_key.as_deref())
-        .await
-        .map_err(port_down)?;
-    next.external = Some(ExternalLink {
-        system: system.clone(),
-        key: crate::error::clip(&remote.key, 200),
-        url: remote.url.as_deref().map(|u| crate::error::clip(u, 2000)),
-        synced_at: now,
-    });
-    next.record(now, &by, "synced", Some(format!("{system} {}", remote.key)));
-    let v = repo(&ctx)?
-        .update(&key, cur.revision, next)
-        .await
-        .map_err(changed)?;
-    let case = CaseView::of(v);
+    // A person asked: push even when neither side moved.
+    let Some(done) = sync::synchronise(&ctx, id, false).await? else {
+        return Err(ApiError::internal());
+    };
+    let case = CaseView::of(done.version);
     let tag = case.etag.clone();
     let out = SyncResult {
         case,
-        remote,
-        applied,
+        remote: done.remote,
+        applied: done.applied,
     };
     Ok(tagged(StatusCode::ACCEPTED, &tag, &out))
 }
@@ -1089,6 +1295,8 @@ mod tests {
             external: None,
             resolution: None,
             closed_at: None,
+            retain_until: None,
+            legal_hold: None,
             created_by: "user:a".into(),
             created_at: t,
             updated_by: "user:a".into(),
@@ -1104,22 +1312,31 @@ mod tests {
             status: Some(CaseStatus::Closed),
             ..UpdateCase::default()
         };
-        assert!(apply_update(&mut c, close, now, "user:b").is_err());
+        assert!(apply_update(&mut c, close, now, "user:b", 395).is_err());
         let close = UpdateCase {
             status: Some(CaseStatus::Closed),
             resolution: Some("done".into()),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, close, now, "user:b").ok(), Some(true));
+        assert_eq!(
+            apply_update(&mut c, close, now, "user:b", 395).ok(),
+            Some(true)
+        );
         assert_eq!(c.status, CaseStatus::Closed);
         assert_eq!(c.closed_at, Some(now));
+        assert_eq!(c.retain_until, kept_until(now, 395));
+        assert!(c.retain_until > c.closed_at);
         let reopen = UpdateCase {
             status: Some(CaseStatus::Investigating),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, reopen, now, "user:b").ok(), Some(true));
+        assert_eq!(
+            apply_update(&mut c, reopen, now, "user:b", 395).ok(),
+            Some(true)
+        );
         assert_eq!(c.resolution, None);
         assert_eq!(c.closed_at, None);
+        assert_eq!(c.retain_until, None);
         assert_eq!(
             c.timeline
                 .iter()
@@ -1131,12 +1348,15 @@ mod tests {
             status: Some(CaseStatus::Investigating),
             ..UpdateCase::default()
         };
-        assert_eq!(apply_update(&mut c, same, now, "user:b").ok(), Some(false));
+        assert_eq!(
+            apply_update(&mut c, same, now, "user:b", 395).ok(),
+            Some(false)
+        );
         let stray = UpdateCase {
             resolution: Some("x".into()),
             ..UpdateCase::default()
         };
-        assert!(apply_update(&mut c, stray, now, "user:b").is_err());
+        assert!(apply_update(&mut c, stray, now, "user:b", 395).is_err());
     }
 
     #[test]

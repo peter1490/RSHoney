@@ -2,10 +2,12 @@
 //! `rsh-alert`'s engine configuration), maintenance windows (its `maintenance`), and the
 //! known-scanner list (its `known_scanner` suppression list, and an allow-list for blocking).
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use rsh_base::BoxFuture;
 use rsh_core::Timestamp;
 use rsh_core::vocab::Severity;
 use schemars::JsonSchema;
@@ -13,12 +15,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::Ctx;
 use crate::error::ApiError;
+use crate::etag::ViewMeta;
 use crate::ids::{IntegrationId, KnownScannerId, MaintenanceWindowId, NotificationRouteId};
-use crate::list::FieldSet;
+use crate::list::{FieldSet, ListQuery};
 use crate::macros::api_enum;
-use crate::modules::shared::Resource;
+use crate::modules::shared::{Resource, repo_of};
 
+use super::live::{LiveAlertConfig, refusal};
 use super::rules::parse_duration;
+use rsh_alert::console::values;
 
 /// A network: address and prefix length.
 pub type Cidr = (IpAddr, u8);
@@ -146,11 +151,13 @@ pub struct NotificationRoute {
     /// Identifier (assigned when absent).
     #[serde(default)]
     pub id: Option<NotificationRouteId>,
-    /// Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`.
+    /// Destination name in the alert engine (`siem`, `chat-soc`): 1–64 of `a-z 0-9 _ -`. The
+    /// workers need a destination of this name for alerts, of a kind `channel` can use.
     pub name: String,
     /// Kind of destination.
     pub channel: RouteChannel,
-    /// Integration holding the endpoint and its secrets (administration module).
+    /// Not used: the workers deliver through the destination of their own configuration that
+    /// is called `name`, with its endpoint and secrets. A route that sets it is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integration: Option<IntegrationId>,
     /// Lowest severity sent.
@@ -164,7 +171,8 @@ pub struct NotificationRoute {
     /// Never these rules.
     #[serde(default)]
     pub exclude_rules: Vec<String>,
-    /// Enabled (default true).
+    /// Enabled (default true). A disabled route is not the same as none: its destination gets
+    /// nothing at all while it is stored disabled.
     #[serde(default = "yes")]
     pub enabled: bool,
     /// At most so many notifications per window (`rate_limit` of an `rsh-alert` destination);
@@ -175,6 +183,27 @@ pub struct NotificationRoute {
     /// `rsh-alert` destination).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub digest: Option<RouteDigest>,
+}
+
+/// A notification route as served.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct NotificationRouteView {
+    /// Identifier.
+    pub id: String,
+    /// Specification.
+    pub spec: NotificationRoute,
+    /// Revision, entity tag, creation and change.
+    pub meta: ViewMeta,
+    /// Why the running engines refuse what the console holds, naming the record at fault
+    /// (not necessarily this one). Until that record is fixed or deleted, nothing written
+    /// since the last configuration they took is in force. Absent when they take it, or when
+    /// nothing can say.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+    /// What a reader should know although every route was accepted: no alert destination is
+    /// left enabled, so that nothing is notified. The same on every route. To be shown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
 }
 
 api_enum! {
@@ -221,11 +250,7 @@ pub struct RouteDigest {
 /// Validation through `rsh-alert`'s own loader: the value goes into an engine configuration
 /// (`destinations` or `maintenance`, one entry) that `rsh_alert::Engine::with_config` must
 /// accept. Every problem the engine reports is returned, its location relative to the entry.
-fn engine_accepts(
-    ctx: &Ctx,
-    section: &str,
-    entry: serde_json::Value,
-) -> Result<(), ApiError> {
+fn engine_accepts(ctx: &Ctx, section: &str, entry: serde_json::Value) -> Result<(), ApiError> {
     let doc = serde_json::json!({ section: [entry] });
     let config: rsh_alert::EngineConfig = match serde_json::from_value(doc) {
         Ok(c) => c,
@@ -267,32 +292,127 @@ fn engine_accepts(
 }
 
 impl NotificationRoute {
-    /// The route as an `rsh-alert` destination (`DestinationSpec`'s serde form).
+    /// The route as an `rsh-alert` destination (`DestinationSpec`'s serde form): the form
+    /// the workers load it in.
     pub fn engine_destination(&self) -> serde_json::Value {
-        serde_json::json!({
-            "name": self.name,
-            "enabled": self.enabled,
-            "min_severity": self.min_severity,
-            "notify_on": self.notify_on,
-            "rules": if self.rules.is_empty() { None } else { Some(&self.rules) },
-            "exclude_rules": self.exclude_rules,
-            "rate_limit": self.rate_limit.as_ref().map(|r| serde_json::json!({
-                "max": r.max,
-                "per": r.per,
-                "overflow": r.overflow.unwrap_or(RateOverflow::Digest),
-                "exempt_min_severity": r.exempt_min_severity,
-            })),
-            "digest": self.digest.as_ref().map(|d| serde_json::json!({
-                "every": d.every,
-                "immediate_min_severity": d.immediate_min_severity,
-                "max_items": d.max_items.unwrap_or(100),
-            })),
-        })
+        rsh_alert::console::destination_of(&serde_json::to_value(self).unwrap_or_default())
     }
 }
 
+impl RouteChannel {
+    /// Whether a workers' destination of sink kind `sink` carries this channel.
+    fn delivers_through(self, sink: &str) -> bool {
+        match self {
+            RouteChannel::Siem => matches!(sink, "intake" | "syslog"),
+            RouteChannel::Syslog => sink == "syslog",
+            RouteChannel::Chat => sink == "chat",
+            RouteChannel::Email => false,
+            RouteChannel::Paging => sink == "paging",
+            RouteChannel::Webhook => sink == "webhook",
+        }
+    }
+}
+
+/// Most routes looked through for one of the same name.
+const MAX_ROUTES: usize = 1000;
+
 impl Resource for NotificationRoute {
     const KIND: &'static str = "notification_route";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
+    const MAY_BE_NOT_CONFIGURED: bool = true;
+    const WRITE_NOTE: &'static str = "Alerts are delivered by the workers, through the destination \
+         of their configuration that has the route's name; from then on that destination gets \
+         what the route asks for. An enabled route is refused while no running worker has such \
+         a destination. A disabled route silences its destination, which gets nothing until \
+         the route is enabled or deleted; while that leaves no alert destination enabled, every \
+         route read or written says so in `warning`.";
+    fn warning(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(async move {
+            // What cannot be read is not warned about.
+            let loaded = ctx
+                .port::<dyn LiveAlertConfig>()
+                .ok()?
+                .loaded()
+                .await
+                .ok()??;
+            if loaded.channels.is_empty() {
+                return None;
+            }
+            let routes = repo_of::<Self>(ctx)
+                .ok()?
+                .list(&ListQuery::all(Self::fields(), MAX_ROUTES))
+                .await
+                .ok()?;
+            let silenced: BTreeSet<&str> = routes
+                .items
+                .iter()
+                .filter(|(_, r)| !r.value.spec.enabled)
+                .map(|(_, r)| r.value.spec.name.as_str())
+                .collect();
+            loaded
+                .channels
+                .keys()
+                .all(|name| silenced.contains(name.as_str()))
+                .then(|| {
+                    "no destination receives alerts: every alert destination of the running \
+                     workers has a disabled route. Enable or delete one."
+                        .to_owned()
+                })
+        })
+    }
+    /// The route can be delivered: a destination of its name and kind exists in every running
+    /// worker (a disabled route sends nothing and is not checked), and no other route has the
+    /// name.
+    fn check_reachable<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Result<(), ApiError>> {
+        Box::pin(async move {
+            if self.integration.is_some() {
+                return Err(ApiError::invalid_field(
+                    "integration",
+                    "not used: the workers deliver through their own destination of this name",
+                ));
+            }
+            if self.channel == RouteChannel::Email {
+                return Err(ApiError::invalid_field(
+                    "channel",
+                    "no component sends alerts by e-mail",
+                ));
+            }
+            let routes = repo_of::<Self>(ctx)?
+                .list(&ListQuery::all(Self::fields(), MAX_ROUTES))
+                .await?;
+            let key = self.key();
+            if routes
+                .items
+                .iter()
+                .any(|(id, r)| *id != key && r.value.spec.name == self.name)
+            {
+                return Err(ApiError::invalid_field(
+                    "name",
+                    "another route has this name",
+                ));
+            }
+            if !self.enabled {
+                return Ok(());
+            }
+            let loaded = ctx.port::<dyn LiveAlertConfig>()?.loaded().await?;
+            match loaded.as_ref().and_then(|l| l.channels.get(&self.name)) {
+                None => Err(ApiError::invalid_field(
+                    "name",
+                    "no running worker delivers alerts to a destination of this name",
+                )),
+                Some(sink) if !self.channel.delivers_through(sink) => Err(ApiError::invalid_field(
+                    "channel",
+                    format!("the workers' destination of this name is of kind `{sink}`"),
+                )),
+                Some(_) => Ok(()),
+            }
+        })
+    }
+    fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
+        ctx.port::<dyn LiveAlertConfig>().map(drop)
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }
@@ -358,7 +478,10 @@ impl Resource for NotificationRoute {
         if let Some(r) = &self.rate_limit
             && r.per.len() > 32
         {
-            return Err(ApiError::invalid_field("rate_limit.per", "a duration (`10m`)"));
+            return Err(ApiError::invalid_field(
+                "rate_limit.per",
+                "a duration (`10m`)",
+            ));
         }
         if let Some(d) = &self.digest
             && d.every.len() > 32
@@ -464,26 +587,25 @@ pub struct MaintenanceCalendar {
 }
 
 impl MaintenanceWindow {
-    /// The window as an `rsh-alert` maintenance spec (`MaintenanceSpec`'s serde form).
+    /// The window as an `rsh-alert` maintenance spec (`MaintenanceSpec`'s serde form): the
+    /// form the workers load it in.
     pub fn engine_maintenance(&self) -> serde_json::Value {
-        serde_json::json!({
-            "id": self.key(),
-            "reason": self.reason,
-            "decoys": self.decoys,
-            "sensors": self.sensors,
-            "sensor_groups": self.sensor_groups,
-            "start": self.start,
-            "end": self.end,
-            "repeat_every": self.repeat_every,
-            "until": self.until,
-            "max_severity": self.max_severity,
-            "calendar": self.calendar,
-        })
+        rsh_alert::console::maintenance_of(
+            &serde_json::to_value(self).unwrap_or_default(),
+            &self.key(),
+        )
     }
 }
 
 impl Resource for MaintenanceWindow {
     const KIND: &'static str = "maintenance_window";
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
+    const MAY_BE_NOT_CONFIGURED: bool = true;
+    fn check_applicable(ctx: &Ctx) -> Result<(), ApiError> {
+        ctx.port::<dyn LiveAlertConfig>().map(drop)
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }
@@ -558,11 +680,21 @@ impl MaintenanceWindow {
                      until",
                 ));
             }
-            if c.at.len() > 8 || c.duration.len() > 32 || c.utc_offset.as_ref().is_some_and(|o| o.len() > 8) {
-                return Err(ApiError::invalid_field("calendar", "malformed time, duration or offset"));
+            if c.at.len() > 8
+                || c.duration.len() > 32
+                || c.utc_offset.as_ref().is_some_and(|o| o.len() > 8)
+            {
+                return Err(ApiError::invalid_field(
+                    "calendar",
+                    "malformed time, duration or offset",
+                ));
             }
-            if c.months.len() > 12 || c.days.len() > 62 || c.weekdays.len() > 7 || c.nth.len() > 10 {
-                return Err(ApiError::invalid_field("calendar", "too many selector entries"));
+            if c.months.len() > 12 || c.days.len() > 62 || c.weekdays.len() > 7 || c.nth.len() > 10
+            {
+                return Err(ApiError::invalid_field(
+                    "calendar",
+                    "too many selector entries",
+                ));
             }
             return match self.end.duration_since(self.start) {
                 Some(d) if !d.is_zero() && d <= MAX_SERIES => Ok(()),
@@ -645,14 +777,50 @@ pub struct KnownScanner {
 }
 
 impl KnownScanner {
-    /// Parsed networks.
+    /// The networks, as the workers read them: both readings of an IPv4-mapped value stored
+    /// before such a value was refused.
     pub fn parsed(&self) -> Vec<Cidr> {
-        self.networks.iter().filter_map(|n| parse_cidr(n)).collect()
+        self.networks
+            .iter()
+            .flat_map(|n| listed_networks(n))
+            .collect()
+    }
+
+    /// Whether what it lists is not wholly known: a network that cannot be read, or none. It
+    /// might then list any address.
+    pub fn unreadable(&self) -> bool {
+        self.networks.is_empty() || self.networks.iter().any(|n| values::covered(n).is_none())
     }
 }
 
+/// The networks a stored value of the lists covers ([`rsh_alert::console::values::covered`]);
+/// none when it cannot be told.
+pub fn listed_networks(value: &str) -> Vec<Cidr> {
+    values::covered(value)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| (n.addr, n.prefix))
+        .collect()
+}
+
 impl Resource for KnownScanner {
+    const WRITE_NOTE: &'static str = "Workers on the same state store read it within one \
+        reload (their `store.console` settings): sessions from these networks are labelled as \
+        a research scanner's, the engine's default `known-scanners` suppression list hides \
+        their alerts up to `high`, and none of their addresses is published to a blocking \
+        feed. `block_source` refuses the source.";
     const KIND: &'static str = "known_scanner";
+    const LIMIT: Option<usize> = Some(values::MAX_LIST_ENTRIES);
+    fn canonicalise(&mut self) {
+        for n in &mut self.networks {
+            if let Ok(read) = values::network(n) {
+                *n = read.to_string();
+            }
+        }
+    }
+    fn refused(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
+        Box::pin(refusal(ctx))
+    }
     fn key(&self) -> String {
         self.id.map(|i| i.to_string()).unwrap_or_default()
     }
@@ -690,12 +858,9 @@ impl Resource for KnownScanner {
             return Err(ApiError::invalid_field("networks", "1 to 1024 networks"));
         }
         for (i, n) in self.networks.iter().enumerate() {
-            let Some((ip, len)) = parse_cidr(n) else {
-                return Err(ApiError::invalid_field(
-                    format!("networks[{i}]"),
-                    "an address or a network",
-                ));
-            };
+            let read = values::network(n)
+                .map_err(|e| ApiError::invalid_field(format!("networks[{i}]"), e.to_string()))?;
+            let (ip, len) = (read.addr, read.prefix);
             let min = if ip.is_ipv4() {
                 MIN_PREFIX_V4
             } else {

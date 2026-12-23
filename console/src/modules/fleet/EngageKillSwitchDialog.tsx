@@ -1,9 +1,11 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
+import { ANSWER_TIMEOUT_MS, mayHaveBeenDone, useInvalidateModules } from '@/api';
 import type { KillSwitch, KillSwitchScope } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
 import {
+  Banner,
   Button,
   ChangeError,
   Dialog,
@@ -13,8 +15,18 @@ import {
   Textarea,
   TextInput,
 } from '@/components';
+import { refreshInterval } from '@/domain/killStanding';
+import { StaleWarning, SwitchProblems, useOutOfDate, Verdict } from '@/investigation';
 import { formatInt } from '@/lib/format';
-import { useDecoyLookup, useEngageKillSwitch, useFleetHealth, useSensorLookup } from './data';
+import { useOverdue } from '@/lib/hooks/useOverdue';
+import {
+  useDecoyLookup,
+  useEngageKillSwitch,
+  useFleetHealth,
+  useKillSwitch,
+  useSensorLookup,
+  LOOKUP_LIMIT,
+} from './data';
 import { sensorGroups } from './placement';
 import { PermissionLine, styles } from './ui';
 import {
@@ -25,6 +37,7 @@ import {
   scopeNeedsTarget,
 } from './vocab';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 
 /** An affected object (`decoy:<id>`, `sensor:<id>`, `farm_node:<name>`) as a link. */
 export function AffectedLink({ entry }: { entry: string }) {
@@ -60,37 +73,41 @@ export interface EngageKillSwitchDialogProps {
  * after engagement the state it left: the objects it stopped. Releasing takes two people.
  */
 export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDialogProps) {
-  const location = useLocation();
   const access = useOperationAccess('engageKillSwitch');
   const engage = useEngageKillSwitch();
+  const invalidate = useInvalidateModules();
   const decoys = useDecoyLookup();
   const sensors = useSensorLookup();
   const health = useFleetHealth();
   const [scope, setScope] = useState<KillSwitchScope>(initial?.scope ?? 'decoy');
   const [target, setTarget] = useState(initial?.target ?? '');
   const [reason, setReason] = useState('');
-  const [engaged, setEngaged] = useState<KillSwitch | null>(null);
+  const [engaged, setEngaged] = useState<{ k: KillSwitch; at: number } | null>(null);
 
   const exposed = (decoys.data?.items ?? []).filter(
     (d) => isExposedState(d.spec.lifecycle) || d.spec.lifecycle === 'approved',
   );
-  const groups = sensorGroups(sensors.data?.items ?? []);
-  const farmNodes = (health.data?.nodes ?? []).filter((n) => n.kind === 'farm_node').length;
-  const reach =
-    scope === 'decoy'
-      ? target
-        ? 1
-        : 0
-      : scope === 'sensor_group'
-        ? exposed.filter((d) => d.spec.sensor_group === target).length
-        : scope === 'global'
-          ? exposed.length
-          : null;
+  const allSensors = sensors.data?.items ?? [];
+  const groups = sensorGroups(allSensors);
+  const reach = reachOf(scope, target, exposed, allSensors, {
+    farmNodes: (health.data?.nodes ?? []).filter((n) => n.kind === 'farm_node').length,
+    atLeast: (decoys.data?.items.length ?? 0) >= LOOKUP_LIMIT,
+    read: !!decoys.data && !!sensors.data,
+  });
+  // No answer, a success that could not be read, a failure after the server took the request, or
+  // a conflict (the server answers 409 only once the switch is recorded): it may be engaged.
+  const unsure =
+    engage.error !== null && (mayHaveBeenDone(engage.error) || engage.error.status === 409);
   const needsTarget = scopeNeedsTarget(scope);
   const ready = access.allowed && reason.trim().length > 0 && (!needsTarget || !!target.trim());
+  // Sent and not answered: closing the dialog takes nothing back.
+  const overdue = useOverdue(engage.isPending, ANSWER_TIMEOUT_MS);
+  // Held here because `isPending` follows a moment later, after a second Enter.
+  const sending = useRef(false);
 
   const submit = async () => {
-    if (!ready) return;
+    if (!ready || sending.current) return;
+    sending.current = true;
     try {
       const res = await engage.mutateAsync({
         body: {
@@ -99,55 +116,17 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
           ...(needsTarget ? { target: target.trim() } : {}),
         },
       });
-      setEngaged(res.body);
-    } catch {
-      // Shown from the mutation's error.
+      setEngaged({ k: res.body, at: Date.now() });
+    } catch (error) {
+      // Shown from the mutation's error. It may be engaged: read the switches again.
+      if (mayHaveBeenDone(error)) void invalidate(['fleet']);
+    } finally {
+      sending.current = false;
     }
   };
 
   if (engaged)
-    return (
-      <Dialog
-        open
-        onClose={onClose}
-        title="Kill switch engaged"
-        size="md"
-        footer={
-          <Button variant="primary" onClick={onClose}>
-            Close
-          </Button>
-        }
-      >
-        <div className={styles.stack} role="status" aria-label="Kill switch state">
-          <KeyValues
-            label="Engaged"
-            items={[
-              ['Scope', SCOPE_LABEL[engaged.scope]],
-              ['Target', engaged.target ? <span className="mono">{engaged.target}</span> : '—'],
-              ['State', engaged.state === 'engaged' ? 'Engaged' : 'Released'],
-              ['Objects stopped', formatInt(engaged.affected.length)],
-            ]}
-          />
-          {engaged.affected.length > 0 && (
-            <ul className={styles.list} aria-label="Objects stopped">
-              {engaged.affected.slice(0, 50).map((a) => (
-                <li key={a}>
-                  <AffectedLink entry={a} />
-                </li>
-              ))}
-            </ul>
-          )}
-          <p className={styles.small} style={{ margin: 0 }}>
-            {engaged.scope === 'session'
-              ? 'The session was cut off; there is nothing to release.'
-              : 'Releasing it takes a two-person request.'}{' '}
-            <Link to={withGlobalParams(paths.killSwitch(engaged.id), location.search)}>
-              Open the kill switch
-            </Link>
-          </p>
-        </div>
-      </Dialog>
-    );
+    return <Engaged key="engaged" initial={engaged.k} answeredAt={engaged.at} onClose={onClose} />;
 
   const targetControl = (() => {
     switch (scope) {
@@ -206,13 +185,14 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
-            Cancel
+            {engage.isPending ? 'Close' : 'Cancel'}
           </Button>
           <Button
             variant="danger"
             disabled={!ready}
             title={access.allowed ? undefined : access.reason}
             loading={engage.isPending}
+            keepFocus
             onClick={() => void submit()}
           >
             Engage
@@ -245,9 +225,7 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
         )}
         <p className={styles.notice} style={{ margin: 0 }} aria-label="Effect">
           {SCOPE_EFFECT[scope]}
-          {reach !== null && ` ${formatInt(reach)} exposed decoys would stop answering.`}
-          {(scope === 'twin_farm' || scope === 'global') &&
-            ` ${formatInt(farmNodes)} farm nodes would be marked down.`}
+          {reach && ` ${reach}`}
         </p>
         <Field label="Reason (recorded in the audit log)" hint="1 to 1000 characters">
           <Textarea
@@ -257,8 +235,140 @@ export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDia
             maxLength={1000}
           />
         </Field>
-        <ChangeError error={engage.error} label="Kill switch refused" />
+        {engage.isPending &&
+          (overdue ? (
+            <Banner tone="danger" label="No answer yet">
+              <span>
+                <strong>No answer after {ANSWER_TIMEOUT_MS / 1000} seconds.</strong> The request was
+                sent and may still take effect. Check the list of kill switches before engaging
+                again.
+              </span>
+            </Banner>
+          ) : (
+            <p className={styles.notice} style={{ margin: 0 }} role="status">
+              The request was sent and may still take effect: closing this does not cancel it.
+            </p>
+          ))}
+        {unsure ? (
+          <Banner tone="danger" label="Outcome unknown">
+            <span>
+              <strong>The switch may or may not have been engaged.</strong> Check the list of kill
+              switches before trying again.
+            </span>
+            <span>{engage.error?.message}</span>
+          </Banner>
+        ) : (
+          <ChangeError error={engage.error} label="Kill switch refused" />
+        )}
       </form>
+    </Dialog>
+  );
+}
+
+/** What the chosen scope stops now, from what the console read; null when nothing is to count. */
+function reachOf(
+  scope: KillSwitchScope,
+  target: string,
+  exposed: readonly { id: string; spec: { sensor_group: string; addresses: string[] } }[],
+  sensors: readonly { id: string; spec: { group: string; addresses: string[] } }[],
+  read: { farmNodes: number; atLeast: boolean; read: boolean },
+): string | null {
+  if (scope === 'session' || scope === 'twin_farm') return null;
+  if (scopeNeedsTarget(scope) && !target) return null;
+  if (!read.read) return 'How much this would stop is not known yet.';
+  const covered = sensors.filter((s) =>
+    scope === 'global' ? true : scope === 'sensor' ? s.id === target : s.spec.group === target,
+  );
+  const addresses = new Set(covered.flatMap((s) => s.spec.addresses));
+  const onSensor = (d: (typeof exposed)[number]) => d.spec.addresses.some((a) => addresses.has(a));
+  const decoys =
+    scope === 'global'
+      ? exposed.length
+      : scope === 'decoy'
+        ? 1
+        : exposed.filter(
+            (d) => (scope === 'sensor_group' && d.spec.sensor_group === target) || onSensor(d),
+          ).length;
+  const bound = read.atLeast ? 'At least ' : '';
+  const parts = [`${bound}${formatInt(decoys)} exposed decoys would stop answering.`];
+  if (scope !== 'decoy')
+    parts.push(`${formatInt(covered.length)} sensors would lose their authorisation.`);
+  if (scope === 'global')
+    parts.push(`${formatInt(read.farmNodes)} farm nodes would be marked down.`);
+  return parts.join(' ');
+}
+
+/**
+ * The switch just recorded. Recorded is not applied: the verdict on the nodes comes first and is
+ * read again until it is confirmed.
+ */
+function Engaged({
+  initial,
+  answeredAt,
+  onClose,
+}: {
+  initial: KillSwitch;
+  /** When the engagement answered: what it said is the reading until a newer one. */
+  answeredAt: number;
+  onClose: () => void;
+}) {
+  const location = useLocation();
+  const q = useKillSwitch(initial.id);
+  const k = q.data ?? initial;
+  const now = useNowTicking();
+  const asOf = useOutOfDate(
+    { dataUpdatedAt: q.dataUpdatedAt || answeredAt, isError: q.isError },
+    refreshInterval(k, now),
+  );
+  const released = k.state === 'released';
+  return (
+    <Dialog
+      open
+      onClose={onClose}
+      title={released ? 'Kill switch released' : 'Kill switch engaged'}
+      description={
+        released
+          ? 'It was released since. Whether the nodes apply the release is shown below.'
+          : 'Recorded. Whether the nodes apply it is shown below and read again until they do.'
+      }
+      size="md"
+      footer={
+        <Button variant="primary" onClick={onClose}>
+          Close
+        </Button>
+      }
+    >
+      <div className={styles.stack} role="group" aria-label="Kill switch state">
+        {typeof asOf === 'number' && <StaleWarning at={asOf} reason={q.error?.message} />}
+        <Verdict k={k} asOf={asOf} />
+        <SwitchProblems k={k} />
+        <KeyValues
+          label="Engaged"
+          items={[
+            ['Scope', SCOPE_LABEL[k.scope]],
+            ['Target', k.target ? <span className="mono">{k.target}</span> : '—'],
+            ['State', k.state === 'engaged' ? 'Engaged' : 'Released'],
+            ['Objects stopped', formatInt(k.affected.length)],
+          ]}
+        />
+        {k.affected.length > 0 && (
+          <ul className={styles.list} aria-label="Objects stopped">
+            {k.affected.slice(0, 50).map((a) => (
+              <li key={a}>
+                <AffectedLink entry={a} />
+              </li>
+            ))}
+          </ul>
+        )}
+        <p className={styles.small} style={{ margin: 0 }}>
+          {k.scope === 'session'
+            ? 'There is nothing to release.'
+            : 'Releasing it takes a two-person request.'}{' '}
+          <Link to={withGlobalParams(paths.killSwitch(k.id), location.search)}>
+            Open the kill switch and every node
+          </Link>
+        </p>
+      </div>
     </Dialog>
   );
 }

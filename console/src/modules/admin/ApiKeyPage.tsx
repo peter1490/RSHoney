@@ -15,8 +15,9 @@ import {
   SkeletonText,
   useToast,
   When,
+  failureTitle,
 } from '@/components';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { quoteValue } from '@/lib/query';
 import { useApiKey, useRevokeApiKey } from './data';
 import { AdminNav, CredentialStateBadge, Mono, styles } from './ui';
@@ -36,7 +37,7 @@ export function ApiKeyPage() {
 }
 
 function KeyBody({ id }: { id: string }) {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useApiKey(id);
   const revoke = useRevokeApiKey();
   const canRevoke = useOperationAccess('revokeApiKey');
@@ -78,7 +79,11 @@ function KeyBody({ id }: { id: string }) {
           tone: 'warning',
         });
       } else
-        toast.show({ title: 'Revocation failed', description: describeError(err), tone: 'danger' });
+        toast.show({
+          title: failureTitle(err, 'Revocation failed', 'Revocation: outcome unknown'),
+          description: describeError(err),
+          tone: 'danger',
+        });
     }
   };
 

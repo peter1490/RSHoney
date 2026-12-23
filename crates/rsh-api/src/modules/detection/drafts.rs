@@ -405,7 +405,10 @@ pub fn validate_spec(spec: &DraftSpec) -> Result<(), ApiError> {
 pub fn derive_conditions(format: DraftFormat, rec: &SessionRecord) -> Vec<DraftCondition> {
     let mut out = Vec::new();
     for t in &rec.transactions {
-        let doc = serde_json::to_value(&t.event).unwrap_or(Value::Null);
+        // A draft is read by who reads drafts: nothing marked goes into one.
+        let mut event = t.event.clone();
+        crate::modules::sessions::marks::without_marked_text(&mut event);
+        let doc = serde_json::to_value(&event).unwrap_or(Value::Null);
         let path = doc
             .pointer("/url/path")
             .and_then(Value::as_str)
@@ -498,10 +501,13 @@ pub fn session_matches(spec: &DraftSpec, rec: &SessionRecord) -> bool {
                     // Bodies and files are not in events; the in-memory tester cannot see them.
                     _ => return false,
                 };
+                // The exported Suricata rule reads hosts without regard to case.
+                let nocase =
+                    c.nocase || (spec.format == DraftFormat::Suricata && f == DraftField::HttpHost);
                 docs.iter().any(|d| {
                     d.pointer(pointer)
                         .and_then(Value::as_str)
-                        .is_some_and(|s| bytes_match(s.as_bytes(), &needle, c.op, c.nocase))
+                        .is_some_and(|s| bytes_match(s.as_bytes(), &needle, c.op, nocase))
                 })
             }
         }
@@ -771,6 +777,7 @@ pub(super) async fn export(
         sha256: sha,
         receipt: None,
     });
+    let repository = ctx.port::<dyn RuleRepository>()?;
     ctx.audit(
         AuditEvent::object(KIND, id)
             .before(&cur.value)
@@ -779,8 +786,7 @@ pub(super) async fn export(
             .detail(json!({"job": job.id, "sha256": sha.to_hex(), "path": req.path})),
     )
     .await?;
-    let progress = ctx
-        .port::<dyn RuleRepository>()?
+    let progress = repository
         .export(&req)
         .await
         .map_err(|e| unavailable("rule repository", &e))?;

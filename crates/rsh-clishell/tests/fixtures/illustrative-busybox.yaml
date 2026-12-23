@@ -44,9 +44,12 @@ terminal:
 prompt: "{{ user }}@{{ hostname }}:{{ cwd_tilde }}{{ '#' if uid == 0 else '$' }} "
 banner: "\n\nBusyBox v1.00-illustrative built-in shell (ash)\n\n"
 shell_name: sh
+# UNVERIFIED, as everything here.
+continuation_prompt: "> "
 grammar:
   posix: true
   ansi_c_quotes: true
+  amp_redirect: true
   bash_parameter_ops: true
   background_jobs: true
 bin_dirs: [/bin, /sbin, /usr/bin, /usr/sbin]
@@ -60,6 +63,9 @@ env:
   PWD: "{{ cwd }}"
 commands:
   cd: {kind: builtin}
+  getopts: {kind: builtin}
+  mapfile: {kind: builtin}
+  readarray: {kind: builtin}
   pwd: {kind: builtin}
   echo: {kind: builtin}
   printf: {kind: builtin}
@@ -109,6 +115,7 @@ commands:
   ":": {kind: builtin, impl: "true"}
   read: {kind: builtin}
   local: {kind: builtin}
+  readonly: {kind: builtin}
   return: {kind: builtin}
   shift: {kind: builtin}
   set: {kind: builtin}
@@ -120,6 +127,28 @@ commands:
   wait: {kind: builtin}
   seq: {kind: builtin}
   expr: {kind: builtin}
+  trap: {kind: builtin}
+  kill: {kind: builtin}
+  exec: {kind: builtin}
+  declare: {kind: builtin}
+  typeset: {kind: builtin, impl: declare}
+  fg: {kind: builtin}
+  bg: {kind: builtin}
+  stat: {kind: builtin}
+  dd: {kind: builtin}
+  tee: {kind: builtin}
+  xargs: {kind: builtin}
+  sed: {kind: builtin}
+  md5sum: {kind: builtin}
+  sha1sum: {kind: builtin}
+  sha256sum: {kind: builtin}
+  od: {kind: builtin}
+  hexdump: {kind: builtin}
+  umask: {kind: builtin}
+  ulimit: {kind: builtin}
+  alias: {kind: builtin}
+  unalias: {kind: builtin}
+  date: {kind: builtin}
   ll: {kind: alias, to: [ls, -l]}
   whoami:
     kind: template
@@ -177,10 +206,17 @@ templates:
     {{ c.proto|ljust(5) }} {{ '0'|rjust(6) }} {{ '0'|rjust(6) }} {{ c.local|ljust(23) }} {{ c.remote|ljust(23) }} {{ c.state }}
     {% endfor %}
 texts:
+  exhausted: "Killed\n"
   command_not_found: "-sh: {{ name }}: not found\n"
   syntax_error: "-sh: syntax error: unexpected \"{{ token }}\"\n"
   unterminated: "-sh: syntax error: unterminated {{ what }}\n"
   ambiguous_redirect: "-sh: {{ path }}: ambiguous redirect\n"
+  getopts.illegal_option: "Illegal option -{{ option }}\n"
+  getopts.missing_argument: "No arg for -{{ option }} option\n"
+  select.item: "{{ n }}) {{ word }}\n"
+  select.prompt: "#? "
+  select.eof: "\n"
+  bad_descriptor: "-sh: {{ fd }}: Bad file descriptor\n"
   exec_not_found: "-sh: {{ path }}: not found\n"
   exec_is_directory: "-sh: {{ path }}: Permission denied\n"
   exec_permission_denied: "-sh: {{ path }}: Permission denied\n"
@@ -201,6 +237,7 @@ texts:
   file_exists: "{{ cmd }}: {{ path }}: File exists\n"
   directory_not_empty: "{{ cmd }}: {{ path }}: Directory not empty\n"
   no_space: "{{ cmd }}: {{ path }}: No space left on device\n"
+  write_error: "{{ cmd }}: write error: No space left on device\n"
   symlink_loop: "{{ cmd }}: {{ path }}: Too many levels of symbolic links\n"
   file_too_large: "{{ cmd }}: {{ path }}: File too large\n"
   invalid_argument: "{{ cmd }}: {{ path }}: Invalid argument\n"
@@ -307,6 +344,12 @@ texts:
   break.loop_count: "-sh: break: Illegal number: {{ arg }}\n"
   continue.loop_count: "-sh: continue: Illegal number: {{ arg }}\n"
   local.not_in_function: "-sh: local: not in a function\n"
+  readonly_variable: "-sh: {{ name }}: is read only\n"
+  unset.readonly_variable: "-sh: unset: {{ name }}: is read only\n"
+  export.readonly_variable: "-sh: export: {{ name }}: is read only\n"
+  read.readonly_variable: "-sh: read: {{ name }}: is read only\n"
+  local.readonly_variable: "-sh: local: {{ name }}: is read only\n"
+  readonly.line: "readonly {{ name }}{{ \"='\" ~ value ~ \"'\" if set }}\n"
   invalid_identifier: "-sh: {{ cmd }}: {{ name }}: bad variable name\n"
   shift.out_of_range: "-sh: shift: can't shift that many\n"
   shift.numeric_required: "-sh: shift: Illegal number: {{ arg }}\n"
@@ -319,11 +362,93 @@ texts:
   seq.zero_increment: "seq: invalid increment\n"
   expr.division_by_zero: "expr: division by zero\n"
   expr.non_integer: "expr: non-numeric argument\n"
+  trap.line: "trap -- '{{ command }}' {{ signal }}\n"
+  trap.bad_signal: "-sh: trap: {{ signal }}: bad trap\n"
+  trap.usage: "-sh: trap: usage: trap [action] condition ...\n"
+  kill.bad_signal: "kill: bad signal name '{{ signal }}'\n"
+  kill.usage: "BusyBox v1.00-illustrative multi-call binary.\n\nUsage: kill [-SIG] PID...\n"
+  kill.no_such_process: "-sh: can't kill pid {{ pid }}: No such process\n"
+  kill.not_permitted: "-sh: can't kill pid {{ pid }}: Operation not permitted\n"
+  fg.line: "{{ command }}\n"
+  no_job_control: "-sh: {{ cmd }}: no job control\n"
+  no_such_job: "-sh: {{ cmd }}: {{ job }}: no such job\n"
+  bg.already: "-sh: bg: job {{ n }} already in background\n"
+  job_killed: "[{{ n }}]{{ mark }}  Terminated                 {{ command }}\n"
+  bad_subscript: "-sh: {{ name }}[{{ subscript }}]: bad array subscript\n"
+  mv.same_file: "mv: '{{ path }}' and '{{ dest }}' are the same file\n"
+  cp.same_file: "cp: '{{ path }}' and '{{ dest }}' are the same file\n"
+  stat.default: "  File: {{ file }}{% if target %} -> '{{ target }}'{% endif %}\n  Size: {{ size }}\tBlocks: {{ blocks }}\t{{ kind }}\nInode: {{ inode }}\tLinks: {{ nlink }}\nAccess: ({{ mode_octal }}/{{ mode_string }})  Uid: ({{ uid }}/{{ owner }})   Gid: ({{ gid }}/{{ group }})\nModify: {{ time }}\n"
+  stat.kind_file: "regular file"
+  stat.kind_empty_file: "regular empty file"
+  stat.kind_dir: "directory"
+  stat.kind_symlink: "symbolic link"
+  stat.kind_char_device: "character special file"
+  stat.kind_block_device: "block special file"
+  stat.kind_fifo: "fifo"
+  stat.kind_socket: "socket"
+  stat.quoted_name: "'{{ file }}'{% if target %} -> '{{ target }}'{% endif %}"
+  stat.no_birth: "-"
+  # Layouts and words of the commands below were compared with BusyBox 1.37.0 where
+  # README.md says so; the rest is written from memory.
+  dd.records: "{{ in_full }}+{{ in_partial }} records in\n{{ out_full }}+{{ out_partial }} records out\n"
+  dd.summary: "{{ bytes }} bytes ({{ short }}) copied, {{ seconds_fixed }} seconds, {{ rate_short }}/s\n"
+  dd.no_such_file: "dd: can't open '{{ path }}': No such file or directory\n"
+  dd.invalid_number: "dd: invalid number '{{ arg }}'\n"
+  dd.invalid_conversion: "dd: invalid argument '{{ arg }}' to 'conv'\n"
+  dd.unrecognized: "BusyBox v1.00-illustrative multi-call binary.\n\nUsage: dd [if=FILE] [of=FILE] ...\n"
+  dd.no_space: "dd: error writing '{{ path }}': No space left on device\n"
+  xargs.unmatched_single: "xargs: unmatched single quote\n"
+  xargs.unmatched_double: "xargs: unmatched double quote\n"
+  xargs.not_found: "xargs: {{ name }}: No such file or directory\n"
+  sed.bad_flag: "sed: bad option in substitution expression\n"
+  sed.unknown_command: "sed: unsupported command {{ command }}\n"
+  sed.unterminated_command: "sed: unmatched '/'\n"
+  sed.unterminated_address: "sed: unmatched '/'\n"
+  sed.bad_regex: "sed: bad regex\n"
+  sed.bad_reference: "sed: bad backreference\n"
+  sed.missing_command: "sed: missing command\n"
+  sed.extra_characters: "sed: extra characters after command\n"
+  sed.unexpected_comma: "sed: unexpected ','\n"
+  sed.no_such_file: "sed: {{ path }}: No such file or directory\n"
+  md5sum.no_such_file: "md5sum: can't open '{{ path }}': No such file or directory\n"
+  md5sum.is_a_directory: "md5sum: can't read '{{ path }}': Is a directory\n"
+  sha1sum.no_such_file: "sha1sum: can't open '{{ path }}': No such file or directory\n"
+  sha256sum.no_such_file: "sha256sum: can't open '{{ path }}': No such file or directory\n"
+  umask.value: "{{ mask }}\n"
+  umask.symbolic: "u={{ u }},g={{ g }},o={{ o }}\n"
+  umask.invalid: "-sh: umask: line 0: illegal mode: {{ arg }}\n"
+  ulimit.not_permitted: "-sh: error setting limit: Operation not permitted\n"
+  ulimit.invalid_number: "-sh: ulimit: invalid number '{{ arg }}'\n"
+  ulimit.all: |
+    core file size (blocks)         (-c) {{ v.c }}
+    data seg size (kb)              (-d) {{ v.d }}
+    scheduling priority             (-e) {{ v.e }}
+    file size (blocks)              (-f) {{ v.f }}
+    pending signals                 (-i) {{ v.i }}
+    max locked memory (kb)          (-l) {{ v.l }}
+    max memory size (kb)            (-m) {{ v.m }}
+    open files                      (-n) {{ v.n }}
+    POSIX message queues (bytes)    (-q) {{ v.q }}
+    real-time priority              (-r) {{ v.r }}
+    stack size (kb)                 (-s) {{ v.s }}
+    cpu time (seconds)              (-t) {{ v.t }}
+    max user processes              (-u) {{ v.u }}
+    virtual memory (kb)             (-v) {{ v.v }}
+    file locks                      (-x) {{ v.x }}
+  alias.line: "{{ name }}='{{ quoted }}'\n"
+  alias.not_found: "alias: {{ name }} not found\n"
+  unalias.not_found: "unalias: {{ name }} not found\n"
+  type.alias: "{{ name }} is an alias for {{ value }}\n"
+  command.alias: "alias {{ name }}='{{ quoted }}'\n"
+  stat.no_such_file: "stat: can't stat '{{ path }}': No such file or directory\n"
 statuses:
+  readonly_variable: 2
   command_not_found: 127
   syntax_error: 2
   syntax_error_eof: 2
   interrupted: 130
+  # A line that used up the engine's work or memory budget ends like a killed process.
+  exhausted: 137
   unterminated: 2
   exec_not_found: 127
   exec_script_other: 127
@@ -339,15 +464,26 @@ statuses:
   curl.connection_refused: 7
   curl.timed_out: 28
   busybox.applet_not_found: 127
+  umask.invalid: 2
+  ulimit.not_permitted: 1
+  ulimit.invalid_number: 2
+  xargs.not_found: 127
 options:
-  type.builtins: [cd, echo, export, unset, exit, history, type, command, true, false, pwd, printf, ., source, test, "[", ":", read, local, return, shift, set, break, continue, eval, let, jobs, wait]
+  date.format: "%a %b %e %H:%M:%S %Z %Y"
+  dd.bytes_per_second: 200000000
+  ulimit.values: {c: "0", d: unlimited, e: "0", f: unlimited, i: "3000", l: "64", m: unlimited, n: "1024", q: "819200", r: "0", s: "8192", t: unlimited, u: unlimited, v: unlimited, x: unlimited}
+  ulimit.max: {n: 1048576}
+  stat.time_format: "%Y-%m-%d %H:%M:%S.000000000 +0000"
+  readonly_exits: true
+  read.readonly_exits: false
+  type.builtins: [cd, echo, export, readonly, getopts, mapfile, readarray, unset, exit, history, type, command, true, false, pwd, printf, ., source, test, "[", ":", read, local, return, shift, set, break, continue, eval, let, jobs, wait, umask, ulimit, alias, unalias]
   base64.wrap: 76
   nohup.file: nohup.out
   uniq.count_format: "%7d "
   wget.existing: error
   wget.delay_ms: 400
   wget.jitter_ms: 200
-  busybox.applets: [ls, cat, echo, wget, tftp, ftpget, sh, ash, cp, mv, rm, mkdir, chmod, ps, uname, id, hostname, sleep, grep, head, tail, wc, sort, uniq, cut, tr, awk, base64, touch, ln, rmdir, pwd, env, true, false, netstat, uptime, nohup, whoami]
+  busybox.applets: [ls, cat, echo, wget, tftp, ftpget, sh, ash, cp, mv, rm, mkdir, chmod, ps, uname, id, hostname, sleep, grep, head, tail, wc, sort, uniq, cut, tr, awk, base64, touch, ln, rmdir, pwd, env, true, false, netstat, uptime, nohup, whoami, dd, tee, xargs, sed, md5sum, sha1sum, sha256sum, od, hexdump, date]
 ls:
   long_template: ls_long
   date_recent: "%b %e %H:%M"
@@ -363,3 +499,4 @@ echo:
   escapes_by_default: false
   options: true
   hex_escapes: true
+  octal_without_zero: true

@@ -1,6 +1,7 @@
 # rsh-workers (zone z3_workers): enrichment and outputs. Talks to the bus,
 # the stores, the object store and the SOC's tools (flows api-*, workers-*).
-# Nothing reaches it except metrics scraping. ASSUMED health path /healthz on 9464.
+# Nothing reaches it except metrics scraping and probes on 9464
+# (ops.listen in rsh-workers-config.yaml: /healthz, /readyz, /metrics).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -56,9 +57,28 @@ spec:
           image: registry.example.net/rsh/rsh-workers@sha256:0000000000000000000000000000000000000000000000000000000000000000
           imagePullPolicy: IfNotPresent
           args:
-            - "run"
             - "--config"
             - "/etc/rsh/workers/workers.yaml"
+            - "run"
+          env:
+            - name: RSH_DATABASE_URL_FILE
+              value: /var/run/secrets/rsh/postgres/uri
+            - name: RSH_CLICKHOUSE_URL
+              value: https://clickhouse-rsh-events.rsh-data.svc.cluster.local:8443
+            - name: RSH_CLICKHOUSE_DATABASE
+              value: rsh
+            - name: RSH_CLICKHOUSE_USER
+              value: rsh_workers
+            - name: RSH_CLICKHOUSE_PASSWORD_FILE
+              value: /var/run/secrets/rsh/stores/clickhouse-password
+            - name: RSH_S3_ENDPOINT
+              value: https://objects.example.net
+            - name: RSH_S3_REGION
+              value: eu-example-1
+            - name: RSH_S3_ACCESS_KEY_ID_FILE
+              value: /var/run/secrets/rsh/stores/s3-access-key-id
+            - name: RSH_S3_SECRET_ACCESS_KEY_FILE
+              value: /var/run/secrets/rsh/stores/s3-secret-access-key
           ports:
             - name: metrics
               containerPort: 9464
@@ -84,7 +104,7 @@ spec:
             periodSeconds: 10
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: metrics
             periodSeconds: 5
           volumeMounts:
@@ -96,6 +116,15 @@ spec:
             - name: nats
               mountPath: /var/run/secrets/rsh/nats
               readOnly: true
+            - name: config
+              mountPath: /etc/rsh/workers
+              readOnly: true
+            - name: workers-keys
+              mountPath: /var/run/secrets/rsh/workers-keys
+              readOnly: true
+            - name: stores
+              mountPath: /var/run/secrets/rsh/stores
+              readOnly: true
       volumes:
         - name: tmp
           emptyDir:
@@ -103,9 +132,22 @@ spec:
         - name: postgres
           secret:
             secretName: rsh-state-app
+            defaultMode: 0440
         - name: nats
           secret:
             secretName: rsh-workers-nats
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: rsh-workers-config
+        - name: workers-keys
+          secret:
+            secretName: rsh-workers-keys
+            defaultMode: 0440
+        - name: stores
+          secret:
+            secretName: rsh-workers-stores
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service

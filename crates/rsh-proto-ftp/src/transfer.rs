@@ -16,6 +16,7 @@ use crate::control::StreamError;
 use crate::events::{
     AnomalyKind, DataDirection, DataOutcome, EndReason, FtpEventKind, LineEndingSeen,
 };
+use crate::framing::{Decoder, Encoder};
 use crate::fs::{DirEntry, FileWriter, FsError, WriteMode};
 use crate::listing::{self, MlsKind};
 use crate::path::{self, FtpPath};
@@ -23,7 +24,7 @@ use crate::persona::{
     AsciiDownload, AsciiUpload, ForeignPeers, ListArgument, OverCap, TransferReplies,
 };
 use crate::reply::Reply;
-use crate::session::{DataSetup, Extra, Flow, Session, XferType, peer_matches, stream_end};
+use crate::session::{Change, DataSetup, Extra, Flow, Session, XferType, peer_matches, stream_end};
 use crate::template::RenderContext;
 use crate::upload::{HashingUpload, UploadInfo};
 
@@ -84,6 +85,7 @@ enum Step<T> {
     },
     Broken(String),
     Stalled,
+    SessionLimit,
     Shutdown,
 }
 
@@ -114,6 +116,7 @@ enum Ended {
     Broken,
     Stalled,
     OverCap(Reply),
+    SessionLimit,
     Shutdown,
 }
 
@@ -156,7 +159,7 @@ impl Session {
         let telnet = command::strip_telnet(&content, p.wire.telnet);
         let parsed = command::split(&telnet.cleaned, &p.wire);
         let verb = parsed.verb.map(|v| p.aliases.get(&v).cloned().unwrap_or(v));
-        if verb.as_deref() == Some("ABOR") && p.commands.abor.is_some() {
+        if verb.as_deref() == Some("ABOR") && p.commands.abor.is_some() && p.transfer.watch_abor {
             let ending = if total.saturating_sub(content.len()) >= 2 {
                 LineEndingSeen::Crlf
             } else {
@@ -222,6 +225,7 @@ impl Session {
             redacted: false,
             line_ending: ending,
             replies: codes,
+            served: true,
         });
         self.commands = self.commands.saturating_add(1);
         if let Flow::Close(reason) = flow {
@@ -270,7 +274,13 @@ impl Session {
             let period = Duration::from_secs(self.persona.timeouts.data_stall_secs);
             w.next_check = Some(Instant::now() + period);
         }
-        if !self.persona.transfer.watch_abor {
+        let stat_answered = self
+            .persona
+            .commands
+            .stat
+            .as_ref()
+            .is_some_and(|s| s.during_transfer.is_some());
+        if !self.persona.transfer.watch_abor && !stat_answered {
             // Commands wait in the buffer until the transfer ends.
             w.stopped = true;
             return (w, None);
@@ -309,7 +319,12 @@ impl Session {
         let mut off = 0usize;
         let sleep = tokio::time::sleep_until(self.stall_deadline(w));
         tokio::pin!(sleep);
+        let session_end = self.deadline;
         loop {
+            tokio::task::coop::consume_budget().await;
+            if Instant::now() >= session_end {
+                return Step::SessionLimit;
+            }
             if let Some((raw, ending)) = self.buffered_signal(w).await {
                 return Step::Abort { raw, ending };
             }
@@ -339,6 +354,7 @@ impl Session {
                         return Step::Abort { raw, ending };
                     }
                 }
+                () = tokio::time::sleep_until(session_end) => return Step::SessionLimit,
                 () = &mut sleep => {
                     if self.stall_fired(w) {
                         return Step::Stalled;
@@ -360,7 +376,12 @@ impl Session {
         let mut shutdown = handler.shutdown_signal();
         let sleep = tokio::time::sleep_until(self.stall_deadline(w));
         tokio::pin!(sleep);
+        let session_end = self.deadline;
         loop {
+            tokio::task::coop::consume_budget().await;
+            if Instant::now() >= session_end {
+                return Step::SessionLimit;
+            }
             if let Some((raw, ending)) = self.buffered_signal(w).await {
                 return Step::Abort { raw, ending };
             }
@@ -384,6 +405,7 @@ impl Session {
                         return Step::Abort { raw, ending };
                     }
                 }
+                () = tokio::time::sleep_until(session_end) => return Step::SessionLimit,
                 () = &mut sleep => {
                     if self.stall_fired(w) {
                         return Step::Stalled;
@@ -649,6 +671,7 @@ impl Session {
         replies: &TransferReplies,
         x: &Extra<'_>,
         w: Watch,
+        upload: bool,
     ) -> Flow {
         let p = Arc::clone(&self.persona);
         let flow = match ended {
@@ -678,6 +701,7 @@ impl Session {
                             redacted: false,
                             line_ending: ending,
                             replies: codes,
+                            served: true,
                         });
                         self.commands = self.commands.saturating_add(1);
                         flow
@@ -687,7 +711,11 @@ impl Session {
             }
             Ended::Broken => {
                 drop(data);
-                self.reply(&p.transfer.aborted, x).await
+                let r = match &p.transfer.upload_aborted {
+                    Some(r) if upload => r,
+                    _ => &p.transfer.aborted,
+                };
+                self.reply(r, x).await
             }
             Ended::Stalled => {
                 drop(data);
@@ -701,6 +729,12 @@ impl Session {
             Ended::OverCap(r) => {
                 drop(data);
                 self.reply(&r, x).await
+            }
+            Ended::SessionLimit => {
+                drop(data);
+                return self
+                    .reply_then_close(p.replies.session_limit.as_ref(), EndReason::SessionLimit)
+                    .await;
             }
             Ended::Shutdown => {
                 drop(data);
@@ -722,13 +756,52 @@ impl Session {
     /// Streams an in-memory body (a listing).
     async fn send_body(&mut self, data: &mut BoxedIo, body: &[u8], w: &mut Watch) -> Ended {
         let chunk = self.persona.limits.data_chunk_bytes;
+        let mut encoder = self.encoder();
         for part in body.chunks(chunk.max(1)) {
-            match self.write_watched(data, part, w).await {
+            match self.send_piece(data, part, encoder.as_mut(), w).await {
                 Step::Done(()) => {}
                 other => return step_end(other),
             }
         }
-        Ended::Complete
+        self.send_end(data, encoder, w).await
+    }
+
+    /// The encoder of the representation in force, when it is not the plain stream.
+    fn encoder(&self) -> Option<Encoder> {
+        let form = self.form();
+        (!form.is_plain()).then(|| Encoder::new(form))
+    }
+
+    async fn send_piece(
+        &mut self,
+        data: &mut BoxedIo,
+        piece: &[u8],
+        encoder: Option<&mut Encoder>,
+        w: &mut Watch,
+    ) -> Step<()> {
+        match encoder {
+            Some(e) => {
+                let wire = e.push(piece);
+                self.write_watched(data, &wire, w).await
+            }
+            None => self.write_watched(data, piece, w).await,
+        }
+    }
+
+    /// Writes what marks the end of the file, after the last piece.
+    async fn send_end(
+        &mut self,
+        data: &mut BoxedIo,
+        encoder: Option<Encoder>,
+        w: &mut Watch,
+    ) -> Ended {
+        let Some(mut e) = encoder else {
+            return Ended::Complete;
+        };
+        match self.write_watched(data, &e.finish(), w).await {
+            Step::Done(()) => Ended::Complete,
+            other => step_end(other),
+        }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -800,7 +873,8 @@ impl Session {
             entries,
             bytes: body.len() as u64,
         });
-        self.finish_transfer(data, ended, &replies, &x, w).await
+        self.finish_transfer(data, ended, &replies, &x, w, false)
+            .await
     }
 
     /// Resolves a listing argument; `None` path when it cannot exist.
@@ -854,7 +928,8 @@ impl Session {
         let (Some(dir), Some(fs)) = (dir, fs) else {
             return Some(no_match().map_or_else(|| Ok(GlobMatches::default()), Err));
         };
-        if !self.may_reach(fs.as_ref(), &dir).await {
+        let readable = fs.stat(&dir).await.is_ok_and(|m| self.may(&m, 4));
+        if !readable || !self.may_reach(fs.as_ref(), &dir).await {
             return Some(no_match().map_or_else(|| Ok(GlobMatches::default()), Err));
         }
         let entries = fs
@@ -863,24 +938,31 @@ impl Session {
             .unwrap_or_default();
         let entries = listing::prepare(&p.listing, entries, all);
         let mut matches = Vec::new();
+        // Lines still to be listed: matches and expanded entries share one limit.
+        let mut left = p.limits.max_listing_entries;
         for e in entries {
+            if left == 0 {
+                break;
+            }
             if !crate::dirlist::glob_match_with(pat, &e.name, g.braces) {
                 continue;
             }
             let children = if g.expand_directories && e.meta.is_dir() {
                 let child = dir.join(&e.name);
-                let list = fs
-                    .list(&child, p.limits.max_listing_entries)
-                    .await
-                    .unwrap_or_default();
-                Some(listing::prepare(&p.listing, list, all))
+                let list = if self.may(&e.meta, 4) {
+                    fs.list(&child, left).await.unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                let mut list = listing::prepare(&p.listing, list, all);
+                list.truncate(left);
+                left = left.saturating_sub(list.len());
+                Some(list)
             } else {
+                left = left.saturating_sub(1);
                 None
             };
             matches.push((e, children));
-            if matches.len() >= p.limits.max_listing_entries {
-                break;
-            }
         }
         if matches.is_empty()
             && let Some(r) = no_match()
@@ -1002,9 +1084,10 @@ impl Session {
         let target = self.resolve_listing(args.path.as_deref());
         let fs = self.fs();
         let meta = match (&target, &fs) {
-            (Some(t), Some(fs)) => fs.stat(t).await.ok(),
+            (Some(t), Some(fs)) if self.may_reach(fs.as_ref(), t).await => fs.stat(t).await.ok(),
             _ => None,
         };
+        let meta = meta.filter(|m| !m.is_dir() || args.directory || self.may(m, 4));
         let (Some(t), Some(fs), Some(meta)) = (&target, fs, meta) else {
             if let Some(r) = &p.listing.missing {
                 return Err(r.clone());
@@ -1068,6 +1151,9 @@ impl Session {
         };
         if !meta.is_dir() {
             return Err(m.mlsd_not_dir.clone());
+        }
+        if !self.may(&meta, 4) || !self.may_reach(fs.as_ref(), &t).await {
+            return Err(m.not_found.clone());
         }
         let writable_dir = self.can_write(&t.join(b"x"), true);
         let eol = p.listing.line_ending.bytes();
@@ -1198,6 +1284,7 @@ impl Session {
         let mut pos = offset;
         let mut read = 0u64;
         let mut last_cr = false;
+        let mut encoder = self.encoder();
         let (mut w, mut pre) = self.start_watch();
         let ended = loop {
             if let Some(abort) = pre.take() {
@@ -1208,16 +1295,18 @@ impl Session {
                 Err(_) => break Ended::Broken,
             };
             if bytes.is_empty() {
-                break Ended::Complete;
+                break self.send_end(&mut data, encoder.take(), &mut w).await;
             }
             hasher.update(&bytes);
             read = read.saturating_add(bytes.len() as u64);
             pos = pos.saturating_add(bytes.len() as u64);
             let step = if convert {
                 let out = lf_to_crlf(&bytes, &mut last_cr);
-                self.write_watched(&mut data, &out, &mut w).await
+                self.send_piece(&mut data, &out, encoder.as_mut(), &mut w)
+                    .await
             } else {
-                self.write_watched(&mut data, &bytes, &mut w).await
+                self.send_piece(&mut data, &bytes, encoder.as_mut(), &mut w)
+                    .await
             };
             if !matches!(step, Step::Done(())) {
                 break step_end(step);
@@ -1238,7 +1327,8 @@ impl Session {
             bytes: Some(read),
             ..x
         };
-        self.finish_transfer(data, ended, &replies, &x, w).await
+        self.finish_transfer(data, ended, &replies, &x, w, false)
+            .await
     }
 
     // -----------------------------------------------------------------------------------------
@@ -1317,7 +1407,8 @@ impl Session {
             let base = target.name().map(<[u8]>::to_vec).unwrap_or_default();
             let parent = target.parent();
             let mut free = None;
-            for i in 0..n.max_tries {
+            let first = u32::from(n.suffix_default && stou_given.is_none());
+            for i in first..n.max_tries.saturating_add(first) {
                 let candidate = if i == 0 {
                     target.clone()
                 } else {
@@ -1347,15 +1438,30 @@ impl Session {
             }
         }
         let shown = self.display(&target);
+        // With `stou_naming`, `{arg}` in the STOU replies is the name the file gets.
+        let chosen = (mode == WriteMode::Unique && naming.is_some()).then(|| name_raw.clone());
         let x = Extra {
             path: Some(&shown),
             offset: Some(offset),
+            arg: chosen.as_deref().or(x.arg),
             ..x
         };
         if !self.can_write(&target, true) {
             let r = p.replies.permission_denied.clone();
             return self.reply(&r, &x).await;
         }
+        if !self
+            .unix_allows(fs.as_ref(), &target, Change::Content)
+            .await
+        {
+            return self.reply(&p.transfer.upload_denied, &x).await;
+        }
+        // The file as it was, where that matters afterwards.
+        let before = if p.unix_writes || p.transfer.rest_stor_keeps_tail {
+            fs.stat(&target).await.ok()
+        } else {
+            None
+        };
         let now = self.now_unix();
         let mut fs_writer: Option<Box<dyn FileWriter>> =
             match fs.open_write(&target, mode, offset, now).await {
@@ -1394,26 +1500,46 @@ impl Session {
             self.xtype == XferType::Ascii && p.transfer.ascii_upload == AsciiUpload::CrlfToLf;
         let mut buf = vec![0u8; p.limits.data_chunk_bytes.max(1)];
         let mut pending_cr = false;
+        let mut decoder = {
+            let form = self.form();
+            (!form.is_plain()).then(|| Decoder::new(form))
+        };
+        let mut decoded = Vec::new();
         let mut fs_ok = fs_writer.is_some();
+        let mut written = 0u64;
         let (mut w, mut pre) = self.start_watch();
         let ended = loop {
             if let Some(abort) = pre.take() {
                 break abort;
             }
             let n = match self.read_watched(&mut data, &mut buf, &mut w).await {
+                // Block mode and record structure mark the end of a file themselves.
+                Step::Done(0) if decoder.as_ref().is_some_and(|d| !d.may_end()) => {
+                    break Ended::Broken;
+                }
                 Step::Done(0) => break Ended::Complete,
                 Step::Done(n) => n,
                 other => break step_end(other),
             };
-            let chunk = buf.get(..n).unwrap_or(&[]);
+            let mut chunk = buf.get(..n).unwrap_or(&[]);
+            let mut marked_end = false;
+            let mut broken = false;
+            if let Some(d) = decoder.as_mut() {
+                decoded.clear();
+                broken = d.push(chunk, &mut decoded).is_err();
+                marked_end = d.done();
+                chunk = &decoded;
+            }
             let kept = upload.write(chunk).await;
             if let Some(fw) = fs_writer.as_mut()
                 && !kept.is_empty()
             {
                 let res = if convert {
                     let out = crlf_to_lf(kept, &mut pending_cr);
+                    written = written.saturating_add(out.len() as u64);
                     fw.write(&out).await
                 } else {
+                    written = written.saturating_add(kept.len() as u64);
                     fw.write(kept).await
                 };
                 if res.is_err() {
@@ -1426,15 +1552,45 @@ impl Session {
             {
                 break Ended::OverCap(reply.clone());
             }
+            if broken {
+                break Ended::Broken;
+            }
+            if marked_end {
+                break Ended::Complete;
+            }
         };
         let mut stored_in_fs = false;
         if let Some(mut fw) = fs_writer.take() {
-            let tail_ok = if pending_cr {
+            let mut tail_ok = if pending_cr {
+                written = written.saturating_add(1);
                 fw.write(b"\r").await.is_ok()
             } else {
                 true
             };
+            if p.transfer.rest_stor_keeps_tail
+                && mode == WriteMode::Store
+                && offset > 0
+                && let Some(old) = &before
+            {
+                // The old content is still there until the writer is finished.
+                let end = old.size.min(p.limits.max_upload_bytes);
+                let mut at = offset.saturating_add(written);
+                while tail_ok && at < end {
+                    let want = usize::try_from((end - at).min(64 * 1024)).unwrap_or(0);
+                    match fs.read(&target, at, want).await {
+                        Ok(chunk) if !chunk.is_empty() => {
+                            at = at.saturating_add(chunk.len() as u64);
+                            tail_ok = fw.write(&chunk).await.is_ok();
+                        }
+                        _ => break,
+                    }
+                }
+            }
             stored_in_fs = fw.finish().await.is_ok() && tail_ok && fs_ok;
+            if stored_in_fs && before.is_none() {
+                self.claim_new(fs.as_ref(), &target, 0o666).await;
+                self.touch_parent(fs.as_ref(), &target).await;
+            }
         }
         let complete = matches!(ended, Ended::Complete);
         let (outcome, stored_in_sink) = upload.finish(complete).await;
@@ -1455,7 +1611,8 @@ impl Session {
             size: Some(received),
             ..x
         };
-        self.finish_transfer(data, ended, &replies, &x, w).await
+        self.finish_transfer(data, ended, &replies, &x, w, true)
+            .await
     }
 }
 
@@ -1468,6 +1625,7 @@ fn step_end<T>(s: Step<T>) -> Ended {
             Ended::Broken
         }
         Step::Stalled => Ended::Stalled,
+        Step::SessionLimit => Ended::SessionLimit,
         Step::Shutdown => Ended::Shutdown,
     }
 }

@@ -122,6 +122,27 @@ impl Value {
         }
     }
 
+    /// The payload bytes of the value and of everything in it: never more than its wire
+    /// encoding takes. Reads lengths only.
+    pub(crate) fn payload_len(&self) -> usize {
+        fn all<'a>(v: impl Iterator<Item = &'a Value>) -> usize {
+            v.fold(0usize, |n, x| n.saturating_add(x.payload_len()))
+        }
+        // Every value takes a type byte and CRLF.
+        3usize.saturating_add(match self {
+            Value::Simple(b) | Value::Error(b) | Value::Bulk(b) | Value::BulkError(b) => b.len(),
+            Value::Verbatim { text, .. } => text.len(),
+            Value::Double(s) | Value::BigNumber(s) => s.len(),
+            Value::Array(v) | Value::Set(v) | Value::Push(v) => all(v.iter()),
+            Value::Map(kv) | Value::Attribute(kv) => all(kv.iter().flat_map(|(k, v)| [k, v])),
+            Value::Integer(_)
+            | Value::NullBulk
+            | Value::NullArray
+            | Value::Null
+            | Value::Boolean(_) => 0,
+        })
+    }
+
     /// Appends the wire encoding.
     pub fn encode(&self, out: &mut Vec<u8>) {
         fn line(out: &mut Vec<u8>, prefix: u8, body: &[u8]) {
@@ -792,6 +813,42 @@ mod tests {
             max_inline_len: 256,
             max_depth: 8,
         }
+    }
+
+    #[test]
+    fn payload_len_is_never_more_than_the_encoding() {
+        use proptest::prelude::*;
+        let leaf = prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..20).prop_map(Value::bulk),
+            "[a-z]{0,9}".prop_map(Value::simple),
+            "[a-z]{0,9}".prop_map(Value::error),
+            any::<i64>().prop_map(Value::Integer),
+            "[a-z]{0,9}".prop_map(Value::Double),
+            "[a-z]{0,9}".prop_map(|t| Value::Verbatim {
+                format: *b"txt",
+                text: Bytes::from(t),
+            }),
+            Just(Value::Null),
+            Just(Value::NullBulk),
+            Just(Value::NullArray),
+            any::<bool>().prop_map(Value::Boolean),
+        ];
+        let value = leaf.prop_recursive(3, 40, 6, |v| {
+            prop_oneof![
+                proptest::collection::vec(v.clone(), 0..6).prop_map(Value::Array),
+                proptest::collection::vec(v.clone(), 0..6).prop_map(Value::Set),
+                proptest::collection::vec((v.clone(), v), 0..4).prop_map(Value::Map),
+            ]
+        });
+        proptest!(|(v in value, proto in 2u8..=3)| {
+            let len = v.payload_len();
+            let wire = v.for_protocol(proto).to_bytes().len();
+            prop_assert!(len <= wire, "{} > {}", len, wire);
+        });
+        // And it counts what is inside.
+        let big = Value::bulk(vec![0u8; 1000]);
+        let nested = Value::Map(vec![(Value::text("k"), Value::Array(vec![big; 50]))]);
+        assert!(nested.payload_len() > 50_000);
     }
 
     #[test]

@@ -1,10 +1,12 @@
 //! Native `lsarpc` (MS-LSAD, MS-LSAT) and `samr` (MS-SAMR) calls, NDR32, answered from
-//! `rpc.directory`: the calls RID cycling, user and group enumeration and password-policy
-//! queries use. Every other operation number faults as the persona says.
+//! `rpc.directory`: the calls RID cycling, user, group and alias enumeration and membership,
+//! and password-policy queries use. Every other operation number faults as the persona says.
 
 use super::{HANDLE_LEN, NdrIn, NdrOut, Outcome, RpcCaller, RpcPipe};
 use crate::events::SessionKind;
-use crate::persona::{AccountKind, DirectoryAccount, DirectoryPersona, Sid, UnmappedName};
+use crate::persona::{
+    AccountKind, DirectoryAccount, DirectoryPersona, RpcRefusal, Sid, UnmappedName,
+};
 use crate::wire::{Put, from_utf16le};
 
 /// What a context handle stands for.
@@ -14,6 +16,8 @@ pub(super) enum DirHandle {
     SamServer,
     Domain { builtin: bool },
     User { builtin: bool, rid: u32 },
+    Group { builtin: bool, rid: u32 },
+    Alias { builtin: bool, rid: u32 },
 }
 
 /// `SID_NAME_USE` values (MS-LSAT 2.2.13).
@@ -25,6 +29,10 @@ const SID_TYPE_UNKNOWN: u16 = 8;
 
 /// `USER_WORKSTATION_TRUST_ACCOUNT | USER_SERVER_TRUST_ACCOUNT` (MS-SAMR 2.2.1.12).
 const MACHINE_ACCOUNT: u32 = 0x0000_0080 | 0x0000_0100;
+/// `DOMAIN_USER_RID_GUEST` (MS-SAMR 2.2.1.14).
+const GUEST_RID: u32 = 501;
+/// The `RelativeId` of a name that is a domain (MS-LSAT 3.1.4.7).
+const NO_RID: u32 = u32::MAX;
 
 /// Zeroed outputs of a call refused for its handle, before the status.
 const Z_PTR: [u8; 4] = [0; 4];
@@ -33,6 +41,7 @@ const Z_ENUM: [u8; 12] = [0; 12];
 const Z_LOOKUP: [u8; 16] = [0; 16];
 const Z_ARRAYS: [u8; 16] = [0; 16];
 const Z_HANDLE: [u8; HANDLE_LEN] = [0; HANDLE_LEN];
+const Z_SIDS: [u8; 8] = [0; 8];
 
 /// Zeroed outputs of a refused `SamrQueryDisplayInformation`: sizes, `class`, empty buffer.
 fn zero_display(class: u16) -> [u8; 20] {
@@ -59,12 +68,12 @@ fn units(s: &str) -> Vec<u16> {
 }
 
 impl NdrIn<'_> {
-    fn u16(&mut self) -> Option<u16> {
+    pub(super) fn u16(&mut self) -> Option<u16> {
         self.r.align(2)?;
         self.r.u16()
     }
 
-    fn handle(&mut self) -> Option<[u8; HANDLE_LEN]> {
+    pub(super) fn handle(&mut self) -> Option<[u8; HANDLE_LEN]> {
         self.r.align(4)?;
         self.r.array::<HANDLE_LEN>()
     }
@@ -121,7 +130,7 @@ impl NdrIn<'_> {
 }
 
 impl NdrOut {
-    fn u16(&mut self, v: u16) {
+    pub(super) fn u16(&mut self, v: u16) {
         self.b.pad_to(2);
         self.b.put_u16(v);
     }
@@ -138,7 +147,7 @@ impl NdrOut {
         self.b.put_u64(v);
     }
 
-    fn handle(&mut self, h: &[u8; HANDLE_LEN]) {
+    pub(super) fn handle(&mut self, h: &[u8; HANDLE_LEN]) {
         self.b.pad_to(4);
         self.b.put_slice(h);
     }
@@ -218,6 +227,7 @@ struct Translation {
     sid_type: u16,
     name: Option<String>,
     rid: u32,
+    sid: Option<Sid>,
     /// Referenced domain: name and SID.
     domain: Option<(String, Sid)>,
 }
@@ -228,6 +238,7 @@ impl Translation {
             sid_type: SID_TYPE_UNKNOWN,
             name: None,
             rid: 0,
+            sid: None,
             domain,
         }
     }
@@ -305,6 +316,7 @@ fn translate_sid(d: &DirectoryPersona, sid: &Sid) -> Translation {
                 sid_type: SID_TYPE_DOMAIN,
                 name: Some(name.to_owned()),
                 rid: 0,
+                sid: Some(ds.clone()),
                 domain: dom,
             };
         }
@@ -316,6 +328,7 @@ fn translate_sid(d: &DirectoryPersona, sid: &Sid) -> Translation {
                     sid_type: kind_type(a.kind),
                     name: Some(a.name.clone()),
                     rid,
+                    sid: Some(sid.clone()),
                     domain: dom,
                 },
                 None => Translation::unknown(dom),
@@ -327,6 +340,7 @@ fn translate_sid(d: &DirectoryPersona, sid: &Sid) -> Translation {
             sid_type: w.sid_type,
             name: Some(w.name.clone()),
             rid: sid.sub_authorities.last().copied().unwrap_or(0),
+            sid: Some(w.sid.clone()),
             domain: Some((w.domain.clone(), w.domain_sid.clone())),
         },
         None => Translation::unknown(None),
@@ -346,7 +360,8 @@ fn translate_name(d: &DirectoryPersona, full: &str) -> Translation {
             return Translation {
                 sid_type: SID_TYPE_DOMAIN,
                 name: Some(dname.to_owned()),
-                rid: 0,
+                rid: NO_RID,
+                sid: Some(ds.clone()),
                 domain: Some((dname.to_owned(), ds.clone())),
             };
         }
@@ -360,6 +375,7 @@ fn translate_name(d: &DirectoryPersona, full: &str) -> Translation {
                 sid_type: kind_type(a.kind),
                 name: Some(a.name.clone()),
                 rid: a.rid,
+                sid: Some(with_rid(ds, a.rid)),
                 domain: Some((dname.to_owned(), ds.clone())),
             };
         }
@@ -373,9 +389,116 @@ fn translate_name(d: &DirectoryPersona, full: &str) -> Translation {
             sid_type: w.sid_type,
             name: Some(w.name.clone()),
             rid: w.sid.sub_authorities.last().copied().unwrap_or(0),
+            sid: Some(w.sid.clone()),
             domain: Some((w.domain.clone(), w.domain_sid.clone())),
         },
-        None => Translation::unknown(None),
+        // A name not found in a domain that is known still references the domain.
+        None => Translation::unknown(
+            domains(d)
+                .into_iter()
+                .find(|(dname, _, _)| qualifier.is_some_and(|q| q.eq_ignore_ascii_case(dname)))
+                .map(|(dname, ds, _)| (dname.to_owned(), ds.clone())),
+        ),
+    }
+}
+
+fn with_rid(domain: &Sid, rid: u32) -> Sid {
+    let mut s = domain.clone();
+    s.sub_authorities.push(rid);
+    s
+}
+
+/// An `LSAPR_SID_ENUM_BUFFER`, or `None` within it for more SIDs than `max`.
+#[allow(clippy::option_option)]
+fn parse_sids(n: &mut NdrIn<'_>, max: u32) -> Option<Option<Vec<Option<Sid>>>> {
+    let entries = n.u32()?;
+    if entries > max {
+        return Some(None);
+    }
+    let mut sids = Vec::new();
+    if n.ptr()? != 0 {
+        if n.u32()? != entries {
+            return None;
+        }
+        let mut ptrs = Vec::new();
+        for _ in 0..entries {
+            ptrs.push(n.ptr()?);
+        }
+        for p in ptrs {
+            sids.push(if p == 0 { None } else { Some(n.sid()?) });
+        }
+    }
+    Some(Some(sids))
+}
+
+/// `Count` and a conformant array of `RPC_UNICODE_STRING`, or `None` within it for more names
+/// than `max`.
+#[allow(clippy::option_option)]
+fn parse_names(n: &mut NdrIn<'_>, max: u32) -> Option<Option<Vec<String>>> {
+    let count = n.u32()?;
+    if count > max {
+        return Some(None);
+    }
+    if n.u32()? != count {
+        return None;
+    }
+    let mut heads = Vec::new();
+    for _ in 0..count {
+        heads.push(n.ustr_head()?);
+    }
+    let mut names = Vec::with_capacity(heads.len());
+    for has in heads {
+        names.push(if has { n.ustr_body()? } else { String::new() });
+    }
+    Some(Some(names))
+}
+
+/// The user and domain `LsarGetUserName` reports for a session.
+fn caller_name(d: &DirectoryPersona, caller: &RpcCaller<'_>) -> Option<(String, String)> {
+    let account_domain = &d.account_domain.name;
+    match caller.kind {
+        SessionKind::Authenticated => {
+            let presented = caller.user.as_deref()?;
+            let name = d
+                .accounts
+                .iter()
+                .find(|a| a.kind == AccountKind::User && a.name.eq_ignore_ascii_case(presented))
+                .map_or(presented, |a| a.name.as_str());
+            Some((name.to_owned(), account_domain.clone()))
+        }
+        SessionKind::Guest => d
+            .accounts
+            .iter()
+            .find(|a| a.kind == AccountKind::User && a.rid == GUEST_RID)
+            .map(|a| (a.name.clone(), account_domain.clone())),
+        SessionKind::Anonymous => d
+            .well_known
+            .iter()
+            // `NT AUTHORITY\ANONYMOUS LOGON`, S-1-5-7 (MS-DTYP 2.4.2.4).
+            .find(|w| w.sid.authority == 5 && w.sid.sub_authorities == [7])
+            .map(|w| (w.name.clone(), w.domain.clone())),
+    }
+}
+
+/// A call this engine never serves, refused as the persona says; its outputs, `zero`, empty.
+fn refuse(
+    caller: &mut RpcCaller<'_>,
+    how: RpcRefusal,
+    operation: &'static str,
+    detail: String,
+    zero: &[u8],
+) -> Outcome {
+    match how {
+        RpcRefusal::Fault { status } => Outcome::Fault {
+            status,
+            operation: Some(operation),
+        },
+        RpcRefusal::Status { status } => {
+            let mut o = caller.ndr_out(0);
+            o.b.put_slice(zero);
+            o.u32(status);
+            reply(o, operation, detail, status)
+        }
     }
 }
 
@@ -681,27 +804,7 @@ impl RpcPipe {
                 } else {
                     "LsarLookupSids2"
                 };
-                let parsed = (|| {
-                    let h = n.handle()?;
-                    let entries = n.u32()?;
-                    if entries > d.max_lookup {
-                        return Some((h, None));
-                    }
-                    let mut sids = Vec::new();
-                    if n.ptr()? != 0 {
-                        if n.u32()? != entries {
-                            return None;
-                        }
-                        let mut ptrs = Vec::new();
-                        for _ in 0..entries {
-                            ptrs.push(n.ptr()?);
-                        }
-                        for p in ptrs {
-                            sids.push(if p == 0 { None } else { Some(n.sid()?) });
-                        }
-                    }
-                    Some((h, Some(sids)))
-                })();
+                let parsed = (|| Some((n.handle()?, parse_sids(&mut n, d.max_lookup)?)))();
                 let Some((h, sids)) = parsed else {
                     return Some(Err(operation));
                 };
@@ -766,32 +869,14 @@ impl RpcPipe {
                 o.u32(status);
                 reply(o, operation, sids_detail(&sids), status)
             }
-            // LsarLookupNames, LsarLookupNames2
-            14 | 58 => {
-                let operation = if opnum == 14 {
-                    "LsarLookupNames"
-                } else {
-                    "LsarLookupNames2"
+            // LsarLookupNames, LsarLookupNames2, LsarLookupNames3
+            14 | 58 | 68 if opnum != 68 || d.lookup_names3 => {
+                let operation = match opnum {
+                    14 => "LsarLookupNames",
+                    58 => "LsarLookupNames2",
+                    _ => "LsarLookupNames3",
                 };
-                let parsed = (|| {
-                    let h = n.handle()?;
-                    let count = n.u32()?;
-                    if count > d.max_lookup {
-                        return Some((h, None));
-                    }
-                    if n.u32()? != count {
-                        return None;
-                    }
-                    let mut heads = Vec::new();
-                    for _ in 0..count {
-                        heads.push(n.ustr_head()?);
-                    }
-                    let mut names = Vec::with_capacity(heads.len());
-                    for has in heads {
-                        names.push(if has { n.ustr_body()? } else { String::new() });
-                    }
-                    Some((h, Some(names)))
-                })();
+                let parsed = (|| Some((n.handle()?, parse_names(&mut n, d.max_lookup)?)))();
                 let Some((h, names)) = parsed else {
                     return Some(Err(operation));
                 };
@@ -818,7 +903,7 @@ impl RpcPipe {
                         mapped += 1;
                     }
                     let idx = refs.index(&t.domain);
-                    rows.push((t.sid_type, t.rid, idx));
+                    rows.push((t.sid_type, t.rid, t.sid, idx));
                 }
                 let status = lookup_status(d, mapped, names.len());
                 refs.put(&mut o, d.referenced_domains_max_entries);
@@ -829,18 +914,92 @@ impl RpcPipe {
                 } else {
                     o.ptr();
                     o.u32(count);
-                    for (t, rid, idx) in &rows {
+                    for (t, rid, sid, idx) in &rows {
+                        // Every row starts on the alignment of its widest member.
+                        o.b.pad_to(4);
                         o.u16(*t);
-                        o.u32(*rid);
+                        match (opnum, sid) {
+                            (68, Some(_)) => o.ptr(),
+                            (68, None) => o.u32(0),
+                            _ => o.u32(*rid),
+                        }
                         o.u32(*idx);
-                        if opnum == 58 {
+                        if opnum != 14 {
                             o.u32(0);
+                        }
+                    }
+                    if opnum == 68 {
+                        for sid in rows.iter().filter_map(|r| r.2.as_ref()) {
+                            o.sid(sid);
                         }
                     }
                 }
                 o.u32(u32::try_from(mapped).unwrap_or(0));
                 o.u32(status);
                 reply(o, operation, names_detail(&names), status)
+            }
+            // LsarGetUserName
+            45 if d.get_user_name => {
+                let operation = "LsarGetUserName";
+                let parsed = (|| {
+                    let _system = n.unique_wstr()?;
+                    // `UserName` is a pointer to a string pointer, `DomainName` a unique
+                    // pointer to one; what they hold on input is ignored.
+                    if n.ptr()? != 0 {
+                        n.ustr()?;
+                    }
+                    let wants_domain = n.ptr()? != 0;
+                    if wants_domain && n.ptr()? != 0 {
+                        n.ustr()?;
+                    }
+                    Some(wants_domain)
+                })();
+                let Some(wants_domain) = parsed else {
+                    return Some(Err(operation));
+                };
+                let who = caller_name(d, caller);
+                let status = if let Some((user, domain)) = &who {
+                    o.ptr();
+                    o.ustr_head(user);
+                    o.ustr_body(user);
+                    if wants_domain {
+                        o.ptr();
+                        o.ptr();
+                        o.ustr_head(domain);
+                        o.ustr_body(domain);
+                    } else {
+                        o.u32(0);
+                    }
+                    0
+                } else {
+                    o.u32(0);
+                    o.u32(0);
+                    d.status.access_denied
+                };
+                o.u32(status);
+                reply(o, operation, String::new(), status)
+            }
+            // LsarLookupSids3, LsarLookupNames4: they take a binding handle, not a policy
+            76 | 77 => {
+                let how = d.netlogon_lookups?;
+                let (operation, detail) = if opnum == 76 {
+                    (
+                        "LsarLookupSids3",
+                        parse_sids(&mut n, d.max_lookup)
+                            .map(|s| s.map_or_else(|| "too many SIDs".into(), |s| sids_detail(&s))),
+                    )
+                } else {
+                    (
+                        "LsarLookupNames4",
+                        parse_names(&mut n, d.max_lookup).map(|s| {
+                            s.map_or_else(|| "too many names".into(), |s| names_detail(&s))
+                        }),
+                    )
+                };
+                let Some(detail) = detail else {
+                    return Some(Err(operation));
+                };
+                refuse(caller, how, operation, detail, &Z_LOOKUP)
             }
             _ => return None,
         }))
@@ -1448,6 +1607,210 @@ impl RpcPipe {
                     status,
                 )
             }
+            // SamrOpenGroup, SamrOpenAlias
+            19 | 27 if d.membership.is_some() => {
+                let (operation, kind, missing) = if opnum == 19 {
+                    ("SamrOpenGroup", AccountKind::Group, d.status.no_such_group)
+                } else {
+                    ("SamrOpenAlias", AccountKind::Alias, d.status.no_such_alias)
+                };
+                let parsed = (|| Some((n.handle()?, n.u32()?, n.u32()?)))();
+                let Some((h, access, rid)) = parsed else {
+                    return Some(Err(operation));
+                };
+                let k = match self.expect_handle(d, &h, is_domain, operation, &Z_HANDLE) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Ok(e)),
+                };
+                let builtin = builtin_of(k);
+                let exists = accounts(builtin)
+                    .iter()
+                    .any(|a| a.rid == rid && a.kind == kind);
+                let status = if exists {
+                    let object = if kind == AccountKind::Group {
+                        DirHandle::Group { builtin, rid }
+                    } else {
+                        DirHandle::Alias { builtin, rid }
+                    };
+                    let h = self.dir_new_handle(object, caller, d.max_handles);
+                    o.handle(&h);
+                    0
+                } else {
+                    o.handle(&[0; HANDLE_LEN]);
+                    missing
+                };
+                o.u32(status);
+                reply(
+                    o,
+                    operation,
+                    format!("rid={rid} access={access:#010x}"),
+                    status,
+                )
+            }
+            // SamrGetMembersInGroup
+            25 => {
+                let attributes = d.membership?.group_attributes;
+                let operation = "SamrGetMembersInGroup";
+                let Some(h) = n.handle() else {
+                    return Some(Err(operation));
+                };
+                let is_group = |k| matches!(k, DirHandle::Group { .. });
+                let k = match self.expect_handle(d, &h, is_group, operation, &Z_PTR) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Ok(e)),
+                };
+                let DirHandle::Group { builtin, rid } = k else {
+                    return Some(Err(operation));
+                };
+                let members: &[u32] = accounts(builtin)
+                    .iter()
+                    .find(|a| a.rid == rid && a.kind == AccountKind::Group)
+                    .map_or(&[], |a| &a.members);
+                let count = u32::try_from(members.len()).unwrap_or(0);
+                o.ptr();
+                o.u32(count);
+                if members.is_empty() {
+                    o.u32(0);
+                    o.u32(0);
+                } else {
+                    o.ptr();
+                    o.ptr();
+                    o.u32(count);
+                    for m in members {
+                        o.u32(*m);
+                    }
+                    o.u32(count);
+                    for _ in members {
+                        o.u32(attributes);
+                    }
+                }
+                o.u32(0);
+                reply(o, operation, format!("rid={rid}"), 0)
+            }
+            // SamrGetMembersInAlias
+            33 if d.membership.is_some() => {
+                let operation = "SamrGetMembersInAlias";
+                let Some(h) = n.handle() else {
+                    return Some(Err(operation));
+                };
+                let is_alias = |k| matches!(k, DirHandle::Alias { .. });
+                let k = match self.expect_handle(d, &h, is_alias, operation, &Z_SIDS) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Ok(e)),
+                };
+                let DirHandle::Alias { builtin, rid } = k else {
+                    return Some(Err(operation));
+                };
+                let members: &[Sid] = accounts(builtin)
+                    .iter()
+                    .find(|a| a.rid == rid && a.kind == AccountKind::Alias)
+                    .map_or(&[], |a| &a.member_sids);
+                let count = u32::try_from(members.len()).unwrap_or(0);
+                o.u32(count);
+                if members.is_empty() {
+                    o.u32(0);
+                } else {
+                    o.ptr();
+                    o.u32(count);
+                    for _ in members {
+                        o.ptr();
+                    }
+                    for m in members {
+                        o.sid(m);
+                    }
+                }
+                o.u32(0);
+                reply(o, operation, format!("rid={rid}"), 0)
+            }
+            // SamrGetGroupsForUser
+            39 => {
+                let attributes = d.membership?.group_attributes;
+                let operation = "SamrGetGroupsForUser";
+                let Some(h) = n.handle() else {
+                    return Some(Err(operation));
+                };
+                let is_user = |k| matches!(k, DirHandle::User { .. });
+                let k = match self.expect_handle(d, &h, is_user, operation, &Z_PTR) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Ok(e)),
+                };
+                let DirHandle::User { builtin, rid } = k else {
+                    return Some(Err(operation));
+                };
+                let list = accounts(builtin);
+                let mut groups: Vec<u32> = list
+                    .iter()
+                    .filter(|a| a.kind == AccountKind::Group && a.members.contains(&rid))
+                    .map(|a| a.rid)
+                    .collect();
+                let primary = list
+                    .iter()
+                    .find(|a| a.rid == rid)
+                    .and_then(|a| a.primary_group)
+                    .unwrap_or(d.default_primary_group);
+                if !groups.contains(&primary) {
+                    groups.push(primary);
+                }
+                let count = u32::try_from(groups.len()).unwrap_or(0);
+                o.ptr();
+                o.u32(count);
+                o.ptr();
+                o.u32(count);
+                for g in &groups {
+                    o.u32(*g);
+                    o.u32(attributes);
+                }
+                o.u32(0);
+                reply(o, operation, format!("rid={rid}"), 0)
+            }
+            // SamrGetAliasMembership
+            16 if d.membership.is_some() => {
+                let operation = "SamrGetAliasMembership";
+                let parsed = (|| {
+                    let h = n.handle()?;
+                    let count = n.u32()?;
+                    if count > d.max_lookup {
+                        return Some((h, None));
+                    }
+                    let mut sids = Vec::new();
+                    if n.ptr()? != 0 {
+                        if n.u32()? != count {
+                            return None;
+                        }
+                        let mut ptrs = Vec::new();
+                        for _ in 0..count {
+                            ptrs.push(n.ptr()?);
+                        }
+                        for p in ptrs {
+                            sids.push(if p == 0 { None } else { Some(n.sid()?) });
+                        }
+                    }
+                    Some((h, Some(sids)))
+                })();
+                let Some((h, sids)) = parsed else {
+                    return Some(Err(operation));
+                };
+                let k = match self.expect_handle(d, &h, is_domain, operation, &Z_SIDS) {
+                    Ok(k) => k,
+                    Err(e) => return Some(Ok(e)),
+                };
+                let Some(sids) = sids else {
+                    o.ulong_array(&[]);
+                    let status = d.status.invalid_parameter;
+                    o.u32(status);
+                    return Some(Ok(reply(o, operation, "too many SIDs".into(), status)));
+                };
+                let asked: std::collections::HashSet<&Sid> = sids.iter().flatten().collect();
+                let rids: Vec<u32> = accounts(builtin_of(k))
+                    .iter()
+                    .filter(|a| a.kind == AccountKind::Alias)
+                    .filter(|a| a.member_sids.iter().any(|m| asked.contains(m)))
+                    .map(|a| a.rid)
+                    .collect();
+                o.ulong_array(&rids);
+                o.u32(0);
+                reply(o, operation, sids_detail(&sids), 0)
+            }
             // SamrGetUserDomainPasswordInformation
             44 => {
                 let operation = "SamrGetUserDomainPasswordInformation";
@@ -1587,6 +1950,182 @@ fn put_user_all(o: &mut NdrOut, d: &DirectoryPersona, a: &DirectoryAccount, prim
         o.u32(u32::from(bytes));
         for _ in 0..bytes {
             o.b.put_u8(0xFF);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persona::SmbPersona;
+    use proptest::prelude::*;
+
+    /// The base fixture with the directory of the directory overlay.
+    fn persona() -> SmbPersona {
+        let mut p: SmbPersona = serde_yaml_ng::from_str(include_str!(
+            "../../tests/fixtures/illustrative-windows-file-server.yaml"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        let v: serde_yaml_ng::Value = serde_yaml_ng::from_str(include_str!(
+            "../../tests/fixtures/illustrative-directory-overlay.yaml"
+        ))
+        .unwrap_or_else(|e| panic!("{e}"));
+        p.rpc.directory = v
+            .get("rpc")
+            .and_then(|r| r.get("directory"))
+            .map(|d| serde_yaml_ng::from_value(d.clone()).unwrap_or_else(|e| panic!("{e}")));
+        assert!(p.rpc.directory.is_some());
+        p
+    }
+
+    /// Runs one call with a handle of every kind open, `stub` following handle `lead` if any.
+    fn call(
+        persona: &SmbPersona,
+        kind: SessionKind,
+        samr: bool,
+        opnum: u16,
+        lead: Option<usize>,
+        stub: &[u8],
+    ) -> Outcome {
+        let mut alloc = || 1u32;
+        let mut n = 0u8;
+        let mut rnd = |b: &mut [u8]| {
+            n = n.wrapping_add(1);
+            b.fill(n);
+        };
+        let mut caller = RpcCaller {
+            persona,
+            assoc_group: &mut alloc,
+            random: &mut rnd,
+            home: None,
+            share_uses: Vec::new(),
+            kind,
+            user: Some("HONEY".into()),
+            host: None,
+        };
+        let mut pipe = RpcPipe::new(0);
+        let handles: Vec<[u8; HANDLE_LEN]> = [
+            DirHandle::Policy,
+            DirHandle::SamServer,
+            DirHandle::Domain { builtin: false },
+            DirHandle::Domain { builtin: true },
+            DirHandle::User {
+                builtin: false,
+                rid: 1001,
+            },
+            DirHandle::Group {
+                builtin: false,
+                rid: 513,
+            },
+            DirHandle::Alias {
+                builtin: true,
+                rid: 544,
+            },
+        ]
+        .into_iter()
+        .map(|h| pipe.dir_new_handle(h, &mut caller, 64))
+        .collect();
+        let mut bytes = lead
+            .and_then(|i| handles.get(i % handles.len()))
+            .map_or_else(Vec::new, |h| h.to_vec());
+        bytes.extend_from_slice(stub);
+        pipe.directory(samr, opnum, &bytes, &mut caller)
+    }
+
+    fn fault_of(o: &Outcome) -> Option<u32> {
+        match o {
+            Outcome::Fault { status, .. } => Some(*status),
+            Outcome::Reply { .. } | Outcome::Start(_) => None,
+        }
+    }
+
+    #[test]
+    fn optional_operations_are_unimplemented_unless_the_persona_has_them() {
+        let mut p = persona();
+        if let Some(d) = p.rpc.directory.as_mut() {
+            d.membership = None;
+            d.get_user_name = false;
+            d.lookup_names3 = false;
+            d.netlogon_lookups = None;
+        }
+        let un = p.rpc.fault_unimplemented;
+        let ops = [16u16, 19, 25, 27, 33, 39]
+            .map(|o| (true, o))
+            .into_iter()
+            .chain([45u16, 68, 76, 77].map(|o| (false, o)));
+        for (samr, opnum) in ops {
+            for lead in [None, Some(0), Some(2), Some(4), Some(5), Some(6)] {
+                let o = call(&p, SessionKind::Authenticated, samr, opnum, lead, &[0; 64]);
+                assert_eq!(fault_of(&o), Some(un), "samr={samr} opnum={opnum}");
+            }
+        }
+    }
+
+    #[test]
+    fn get_user_name_reports_each_session_kind() {
+        let p = persona();
+        // No server name, no user name on input, no domain wanted.
+        let stub = [0u8; 12];
+        for (kind, name) in [
+            (SessionKind::Authenticated, Some("honey")),
+            (SessionKind::Guest, Some("Guest")),
+            (SessionKind::Anonymous, Some("ANONYMOUS LOGON")),
+        ] {
+            let Outcome::Reply { stub, werror, .. } = call(&p, kind, false, 45, None, &stub) else {
+                panic!("fault");
+            };
+            assert_eq!(werror, 0);
+            let wide: Vec<u8> = name
+                .into_iter()
+                .flat_map(|n| n.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect();
+            assert!(stub.windows(wide.len()).any(|w| w == wide), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn a_domain_has_no_rid_and_an_unknown_name_keeps_its_domain() {
+        let p = persona();
+        let Some(d) = p.rpc.directory.as_ref() else {
+            panic!("directory");
+        };
+        let t = translate_name(d, "FS-EXAMPLE");
+        assert_eq!((t.sid_type, t.rid), (SID_TYPE_DOMAIN, u32::MAX));
+        let t = translate_name(d, "fs-example\\nosuch");
+        assert!(!t.mapped());
+        assert_eq!(
+            t.domain.map(|(name, _)| name).as_deref(),
+            Some("FS-EXAMPLE")
+        );
+        assert!(translate_name(d, "ELSEWHERE\\nosuch").domain.is_none());
+        assert!(translate_name(d, "nosuch").domain.is_none());
+    }
+
+    /// Stubs made of small counts and pointers, which reach deeper than arbitrary bytes.
+    fn words() -> impl Strategy<Value = Vec<u8>> {
+        proptest::collection::vec(
+            prop_oneof![4 => 0u32..6, 1 => Just(0x0002_0000), 1 => Just(1001), 1 => any::<u32>()],
+            0..80,
+        )
+        .prop_map(|w| w.into_iter().flat_map(u32::to_le_bytes).collect())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2000))]
+
+        #[test]
+        fn hostile_directory_calls_never_panic(
+            samr in any::<bool>(),
+            opnum in 0u16..140,
+            lead in proptest::option::of(0usize..7),
+            stub in prop_oneof![words(), proptest::collection::vec(any::<u8>(), 0..600)],
+        ) {
+            let p = persona();
+            let o = call(&p, SessionKind::Authenticated, samr, opnum, lead, &stub);
+            if let Outcome::Reply { stub: out, .. } = o {
+                prop_assert!(out.len() < 64 * 1024);
+            }
         }
     }
 }

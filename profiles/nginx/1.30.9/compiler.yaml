@@ -9,3 +9,8 @@ profile:
   version: 1.30.9
   build: nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce
   platform: linux
+# The TLS persona captured for this product (profiles/tls/), named in the https surface.
+tls_persona: nginx/1.30.9
+# A request whose form no capture holds is answered like this captured one, and counted as a miss.
+miss:
+  answer: http-core/get-404-fixed

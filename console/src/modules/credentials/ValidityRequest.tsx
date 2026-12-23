@@ -1,10 +1,11 @@
 import { ShieldQuestion } from 'lucide-react';
+import { useNotConfigured } from '@/api';
 import { useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import type { CredentialAttempt, ValidityCheckView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { usePermission } from '@/auth';
-import { Button, Card, ReasonDialog, useOperation } from '@/components';
+import { Button, Card, ReasonDialog, useOperation, NotConfiguredNotice } from '@/components';
 import { formatTimestamp } from '@/lib/format';
 import { useRequestValidityCheck } from './data';
 import styles from './credentials.module.css';
@@ -32,7 +33,9 @@ export function ValidityRequest({ attempt }: { attempt: CredentialAttempt }) {
   const op = useOperation();
   const [open, setOpen] = useState(false);
   const [filed, setFiled] = useState<ValidityCheckView | null>(null);
-  const blocker = validityBlocker(attempt, perm.allowed, perm.reason);
+  // A server with no checker says so before anything is asked.
+  const missing = useNotConfigured('checkCredentialValidity');
+  const blocker = validityBlocker(attempt, perm.allowed, perm.reason) || (missing?.detail ?? '');
 
   return (
     <Card
@@ -54,6 +57,7 @@ export function ValidityRequest({ attempt }: { attempt: CredentialAttempt }) {
       }
     >
       <div className={styles.form}>
+        <NotConfiguredNotice operation="checkCredentialValidity" />
         <p className={styles.muted} role="note">
           Validity checks are off unless the deployment enables them with a recorded approval. The
           API refuses a request while they are off, and nothing is checked. When they are on, a
@@ -81,6 +85,7 @@ export function ValidityRequest({ attempt }: { attempt: CredentialAttempt }) {
           maxReason={1000}
           busy={op.busy}
           error={op.error}
+          disabledReason={op.notConfigured}
           fieldErrors={op.fieldErrors}
           onClose={() => setOpen(false)}
           onConfirm={(reason) =>

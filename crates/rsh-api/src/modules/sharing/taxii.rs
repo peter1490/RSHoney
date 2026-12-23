@@ -16,9 +16,17 @@
 //! collection, the number of objects and bytes); a refused or failed one is recorded by the
 //! middleware with its status. Reads are not audited, like the feed reads.
 //!
-//! **Store.** [`TaxiiMount::store`] is a [`TaxiiWriteStore`]; the default is `rsh-publish`'s
-//! in-memory store, bounded by [`TaxiiWriteConfig`] (objects per request, object size, objects
-//! per collection, statuses).
+//! **Feeds as collections.** Every published feed of format `stix` (the API's and the
+//! pipeline's) is a collection of the default API root (the first one without `default_root`),
+//! its identifier the feed's UUID. Its objects are rendered from the feed at each request
+//! ([`super::serve`]), so a withdrawal, an expiry or an allow-list entry applies at once; it is
+//! read with `data.read` and written by no one.
+//!
+//! **Store.** Objects written to the configured collections and their status resources are kept
+//! in the `taxii_object` and `taxii_status` repositories (the state store on the store back
+//! end), bounded by [`TaxiiWriteConfig`] and the repository capacities. A write is answered
+//! only once it is stored; each request reads what it needs from there, so several API
+//! processes serve the same collections.
 //!
 //! **Errors.** Without a `[taxii]` configuration every TAXII route answers the API's own
 //! `404 not_found` (`application/problem+json`, like every other API error). With one, the
@@ -31,26 +39,66 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri, header};
-use parking_lot::Mutex;
 use rsh_publish::taxii::{
-    CollectionConfig, MemoryStore, TAXII_MEDIA_TYPE, TaxiiAuth, TaxiiConfig, TaxiiHttpRequest,
-    TaxiiPrincipal, TaxiiResponse, TaxiiWriteConfig, TaxiiWriteStore, handle_request,
+    CollectionConfig, MemoryStore, StoredObject, TAXII_MEDIA_TYPE, TaxiiAuth, TaxiiConfig,
+    TaxiiHttpRequest, TaxiiPrincipal, TaxiiResponse, TaxiiStatus, TaxiiStore, TaxiiWriteConfig,
+    TaxiiWriteStore, handle_request,
 };
+use rsh_publish::timestamp::Timestamp as PublishTime;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use super::model::{Feed, FeedFormat, FeedOrigin, PublicationState};
+use super::serve::{MAX_SERVED, Suppression, stix_objects};
+use super::{engine, feeds, pipeline, pipeline_feeds, port_down};
 use crate::app::{Ctx, Registrar};
 use crate::audit::AuditEvent;
 use crate::authz::{Access, Permission};
 use crate::contract::Op;
 use crate::error::{ApiError, ErrorCode};
+use crate::store::{Repository, StoreError};
 
 /// Where the TAXII server is mounted.
 pub const MOUNT: &str = "/taxii2";
 /// Most collection permission entries.
 pub const MAX_COLLECTION_PERMISSIONS: usize = 1000;
+/// Most feeds served as collections.
+pub const MAX_FEED_COLLECTIONS: usize = 1000;
+/// Most written objects kept over all collections.
+pub const MAX_WRITTEN_OBJECTS: usize = 100_000;
+/// Most status resources kept over all API roots (`max_statuses` bounds each root).
+pub const MAX_STATUS_RECORDS: usize = 50_000;
+
+/// One object written to a collection.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaxiiObjectRecord {
+    /// API root.
+    pub root: String,
+    /// Collection.
+    pub collection: Uuid,
+    /// When the server added it.
+    pub date_added: PublishTime,
+    /// STIX identifier.
+    pub id: String,
+    /// STIX type.
+    pub stix_type: String,
+    /// Version (empty: a cyber-observable, which has none).
+    pub version: String,
+    /// The object.
+    pub object: serde_json::Value,
+}
+
+/// The status resource of one write.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaxiiStatusRecord {
+    /// API root.
+    pub root: String,
+    /// The status.
+    pub status: TaxiiStatus,
+}
 
 /// The permissions of one collection.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,13 +120,11 @@ fn default_read() -> Permission {
     Permission::Read
 }
 
-/// The mounted server: its configuration, write limits, collection permissions and store.
+/// The mounted server: its configuration, write limits and collection permissions.
 pub struct TaxiiMount {
     config: Option<TaxiiConfig>,
     write: TaxiiWriteConfig,
     permissions: Vec<CollectionPermission>,
-    /// The objects and statuses.
-    pub store: Mutex<Box<dyn TaxiiWriteStore>>,
 }
 
 impl Default for TaxiiMount {
@@ -99,18 +145,16 @@ impl TaxiiMount {
             config: None,
             write: TaxiiWriteConfig::default(),
             permissions: Vec::new(),
-            store: Mutex::new(Box::new(MemoryStore::new())),
         }
     }
 
-    /// The server of `config` over `store`. The discovery path becomes [`MOUNT`]`/` and API
+    /// The server of `config`. The discovery path becomes [`MOUNT`]`/` and API
     /// roots are announced under it (after `public_base_url` when set); `max_content_length`
     /// is at most `max_body_bytes`, the API's body limit.
     pub fn new(
         mut config: TaxiiConfig,
         write: TaxiiWriteConfig,
         permissions: Vec<CollectionPermission>,
-        store: Box<dyn TaxiiWriteStore>,
         max_body_bytes: usize,
     ) -> Result<Self, TaxiiConfigError> {
         let fail = |m: String| Err(TaxiiConfigError(m));
@@ -121,10 +165,9 @@ impl TaxiiMount {
         for root in &config.api_roots {
             let ok = !root.name.is_empty()
                 && root.name.len() <= 64
-                && root
-                    .name
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+                && root.name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'
+                });
             if !ok {
                 return fail(format!(
                     "taxii.server: API root name {:?} must be 1-64 characters of [a-z0-9_-]",
@@ -186,7 +229,6 @@ impl TaxiiMount {
             config: Some(config),
             write,
             permissions,
-            store: Mutex::new(store),
         })
     }
 
@@ -223,6 +265,8 @@ pub struct ApiTaxiiAuth<'a> {
     mount: &'a TaxiiMount,
     principal: String,
     held: BTreeSet<Permission>,
+    /// Collections filled from feeds: nothing is written to them.
+    feeds: BTreeSet<Uuid>,
 }
 
 impl TaxiiAuth for ApiTaxiiAuth<'_> {
@@ -239,13 +283,15 @@ impl TaxiiAuth for ApiTaxiiAuth<'_> {
     }
 
     fn can_write(&self, _who: &TaxiiPrincipal, root: &str, collection: &CollectionConfig) -> bool {
-        self.mount
-            .write_permission(root, &collection.id)
-            .is_some_and(|p| self.held.contains(&p))
+        !self.feeds.contains(&collection.id)
+            && self
+                .mount
+                .write_permission(root, &collection.id)
+                .is_some_and(|p| self.held.contains(&p))
     }
 
     fn challenge(&self) -> String {
-        "Bearer realm=\"rshoney\"".to_owned()
+        "Bearer realm=\"api\"".to_owned()
     }
 }
 
@@ -260,6 +306,8 @@ pub struct TaxiiEnvelopeIn {
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     r.port(|| Arc::new(TaxiiMount::disabled()));
+    r.repository::<TaxiiObjectRecord>("taxii_object", MAX_WRITTEN_OBJECTS);
+    r.repository::<TaxiiStatusRecord>("taxii_status", MAX_STATUS_RECORDS);
     let auth = Access::Authenticated;
     let reads: [(&str, &str, &str, &str); 8] = [
         (
@@ -419,7 +467,11 @@ fn header_str(headers: &HeaderMap, name: header::HeaderName) -> Option<&str> {
 
 /// `(root, collection)` of a write path (`/{root}/collections/{id}/objects/`).
 fn write_target(path: &str) -> Option<(&str, Uuid)> {
-    let segs: Vec<&str> = path.strip_prefix('/')?.strip_suffix('/')?.split('/').collect();
+    let segs: Vec<&str> = path
+        .strip_prefix('/')?
+        .strip_suffix('/')?
+        .split('/')
+        .collect();
     match segs.as_slice() {
         [root, "collections", id, "objects"] => Some((root, Uuid::parse_str(id).ok()?)),
         _ => None,
@@ -436,21 +488,266 @@ fn collection_of(path: &str) -> Option<(&str, Uuid)> {
     Some((root, Uuid::parse_str(segs.next()?).ok()?))
 }
 
-async fn serve(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
-    let mount = match ctx.port::<TaxiiMount>() {
-        Ok(m) => m,
-        Err(e) => return e.into_response(),
+/// A store of one request, noting what the request adds so that it can be kept.
+#[derive(Default)]
+struct Recording {
+    store: MemoryStore,
+    objects: Vec<(String, Uuid, StoredObject)>,
+    statuses: Vec<(String, TaxiiStatus)>,
+}
+
+impl TaxiiStore for Recording {
+    fn objects(&self, root: &str, collection: &Uuid) -> Option<&[StoredObject]> {
+        self.store.objects(root, collection)
+    }
+
+    fn status(&self, root: &str, id: &Uuid) -> Option<TaxiiStatus> {
+        self.store.status(root, id)
+    }
+}
+
+impl TaxiiWriteStore for Recording {
+    fn add_objects(
+        &mut self,
+        root: &str,
+        collection: &Uuid,
+        objects: Vec<StoredObject>,
+        max_objects: usize,
+    ) -> Vec<Result<bool, String>> {
+        let offered = objects.clone();
+        let out = self
+            .store
+            .add_objects(root, collection, objects, max_objects);
+        for (object, added) in offered.into_iter().zip(&out) {
+            if matches!(added, Ok(true)) {
+                self.objects.push((root.to_owned(), *collection, object));
+            }
+        }
+        out
+    }
+
+    fn put_status(&mut self, root: &str, status: TaxiiStatus, max_statuses: usize) {
+        self.statuses.push((root.to_owned(), status.clone()));
+        self.store.put_status(root, status, max_statuses);
+    }
+
+    fn next_sequence(&mut self) -> u64 {
+        self.store.next_sequence()
+    }
+}
+
+/// The published feeds of format `stix`, the API's first.
+async fn stix_feeds(ctx: &Ctx) -> Result<Vec<Feed>, ApiError> {
+    let now = ctx.now();
+    let mut all: Vec<Feed> = feeds(ctx)?
+        .scan(MAX_SERVED)
+        .await?
+        .into_iter()
+        .map(|(_, v)| v.value)
+        .collect();
+    all.extend(pipeline_feeds(ctx).await?);
+    all.retain(|f| {
+        f.format == FeedFormat::Stix && f.effective_publication(now) == PublicationState::Active
+    });
+    all.truncate(MAX_FEED_COLLECTIONS);
+    Ok(all)
+}
+
+/// `config` with a collection for every feed, in the default root.
+fn with_feeds(config: &TaxiiConfig, feeds: &[Feed]) -> (TaxiiConfig, Option<String>) {
+    let mut config = config.clone();
+    let default = config.default_root.clone();
+    let root = match &default {
+        Some(d) => config.api_roots.iter_mut().find(|r| &r.name == d),
+        None => config.api_roots.first_mut(),
     };
+    let Some(root) = root else {
+        return (config, None);
+    };
+    for f in feeds {
+        let id = f.id.uuid();
+        if root.collections.iter().all(|c| c.id != id) {
+            root.collections.push(CollectionConfig {
+                id,
+                title: f.name.clone(),
+                description: f.description.clone(),
+                can_read: true,
+            });
+        }
+    }
+    let name = root.name.clone();
+    (config, Some(name))
+}
+
+/// The objects of a feed's collection, as they are now.
+async fn fill_from_feed(
+    ctx: &Ctx,
+    store: &mut MemoryStore,
+    root: &str,
+    feed: &Feed,
+    producer: &str,
+) -> Result<(), ApiError> {
+    let now = ctx.now();
+    let (entries, tombstones) = match (feed.origin, pipeline(ctx)) {
+        (FeedOrigin::Pipeline, Some(p)) => (
+            p.all(feed.id, MAX_SERVED).await.map_err(port_down)?,
+            Vec::new(),
+        ),
+        _ => {
+            let eng = engine(ctx)?;
+            (
+                eng.all(feed.id, MAX_SERVED).await.map_err(port_down)?,
+                eng.tombstones(feed.id, now).await.map_err(port_down)?,
+            )
+        }
+    };
+    let Some(entries) = entries else {
+        return Err(ApiError::unavailable().detail(format!(
+            "the feed holds more than {MAX_SERVED} entries and is not served cut short"
+        )));
+    };
+    let suppression = Suppression::load(ctx).await?;
+    let at = |t: rsh_core::Timestamp| PublishTime::from_unix_millis(t.unix_millis());
+    let mut objects = Vec::new();
+    for (added, object) in stix_objects(feed, producer, &entries, &tombstones, &suppression, now) {
+        let text = |k: &str| {
+            object
+                .get(k)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        objects.push(StoredObject {
+            date_added: at(added),
+            id: text("id"),
+            stix_type: text("type"),
+            version: text("modified"),
+            object,
+        });
+    }
+    store.add_objects(root, &feed.id.uuid(), objects, usize::MAX);
+    Ok(())
+}
+
+/// The written objects of a collection and the statuses of its API root.
+async fn fill_written(
+    ctx: &Ctx,
+    store: &mut MemoryStore,
+    root: &str,
+    collection: Option<Uuid>,
+    max_statuses: usize,
+) -> Result<(), ApiError> {
+    if let Some(collection) = collection {
+        let prefix = format!("{root}/{collection}/");
+        let objects: Vec<StoredObject> = ctx
+            .port::<dyn Repository<TaxiiObjectRecord>>()?
+            .scan(MAX_WRITTEN_OBJECTS)
+            .await?
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .map(|(_, v)| StoredObject {
+                date_added: v.value.date_added,
+                id: v.value.id,
+                stix_type: v.value.stix_type,
+                version: v.value.version,
+                object: v.value.object,
+            })
+            .collect();
+        store.add_objects(root, &collection, objects, usize::MAX);
+    }
+    let prefix = format!("{root}/");
+    for (k, v) in ctx
+        .port::<dyn Repository<TaxiiStatusRecord>>()?
+        .scan(MAX_STATUS_RECORDS)
+        .await?
+    {
+        if k.starts_with(&prefix) {
+            store.put_status(root, v.value.status, max_statuses);
+        }
+    }
+    Ok(())
+}
+
+/// Stores what a write added: its objects, then its status.
+async fn keep(ctx: &Ctx, recorded: Recording, max_statuses: usize) -> Result<(), ApiError> {
+    let objects = ctx.port::<dyn Repository<TaxiiObjectRecord>>()?;
+    for (root, collection, o) in recorded.objects {
+        let digest = Sha256::digest(format!("{}|{}", o.id, o.version).as_bytes());
+        let key = format!("{root}/{collection}/{}", hex::encode(digest));
+        let record = TaxiiObjectRecord {
+            root,
+            collection,
+            date_added: o.date_added,
+            id: o.id,
+            stix_type: o.stix_type,
+            version: o.version,
+            object: o.object,
+        };
+        match objects.insert(&key, record).await {
+            Ok(_) | Err(StoreError::AlreadyExists) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let statuses = ctx.port::<dyn Repository<TaxiiStatusRecord>>()?;
+    for (root, status) in recorded.statuses {
+        let prefix = format!("{root}/");
+        let key = format!("{prefix}{}", status.id);
+        // The oldest of the root make room.
+        let mut held: Vec<_> = statuses
+            .scan(MAX_STATUS_RECORDS)
+            .await?
+            .into_iter()
+            .filter(|(k, _)| k.starts_with(&prefix))
+            .collect();
+        held.sort_by_key(|(_, v)| v.value.status.request_timestamp);
+        let excess = held
+            .len()
+            .saturating_add(1)
+            .saturating_sub(max_statuses.max(1));
+        for (k, v) in held.into_iter().take(excess) {
+            match statuses.delete(&k, v.revision).await {
+                Ok(()) | Err(StoreError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        match statuses
+            .insert(&key, TaxiiStatusRecord { root, status })
+            .await
+        {
+            Ok(_) | Err(StoreError::AlreadyExists) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+async fn serve(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap, body: Bytes) -> Response {
+    match serve_taxii(&ctx, method, uri, headers, body).await {
+        Ok(resp) => resp,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn serve_taxii(
+    ctx: &Ctx,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let mount = ctx.port::<TaxiiMount>()?;
     // No TAXII server here: the API itself answers, in its own problem form, like any route
     // whose resource does not exist. TAXII's error form is for the server's own answers.
     let Some(config) = &mount.config else {
-        return ApiError::new(ErrorCode::NotFound)
-            .detail("TAXII is not configured on this deployment")
-            .into_response();
+        return Err(
+            ApiError::new(ErrorCode::NotFound).detail("TAXII is not configured on this deployment")
+        );
     };
     let Some(path) = uri.path().strip_prefix(MOUNT) else {
-        return taxii_error(StatusCode::NOT_FOUND, "Not found", "");
+        return Ok(taxii_error(StatusCode::NOT_FOUND, "Not found", ""));
     };
+    let feeds = stix_feeds(ctx).await?;
+    let (config, feed_root) = with_feeds(config, &feeds);
     let held: BTreeSet<Permission> = mount
         .named_permissions()
         .into_iter()
@@ -460,9 +757,11 @@ async fn serve(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap, body: Byt
         mount: &mount,
         principal: ctx.principal().id.clone(),
         held,
+        feeds: feeds.iter().map(|f| f.id.uuid()).collect(),
     };
     if method == Method::POST
         && let Some((root, coll)) = write_target(path)
+        && !auth.feeds.contains(&coll)
         && mount
             .write_permission(root, &coll)
             .is_some_and(|p| auth.held.contains(&p))
@@ -470,16 +769,41 @@ async fn serve(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap, body: Byt
         let declared = serde_json::from_slice::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| v.get("objects").and_then(|o| o.as_array()).map(Vec::len));
-        let audited = ctx
-            .audit(
-                AuditEvent::object("taxii_collection", format!("{root}/{coll}")).detail(json!({
-                    "objects": declared,
-                    "bytes": body.len(),
-                })),
-            )
-            .await;
-        if let Err(e) = audited {
-            return e.into_response();
+        ctx.audit(
+            AuditEvent::object("taxii_collection", format!("{root}/{coll}")).detail(json!({
+                "objects": declared,
+                "bytes": body.len(),
+            })),
+        )
+        .await?;
+    }
+    let mut recording = Recording::default();
+    let target = collection_of(path);
+    let feed = target.and_then(|(root, coll)| {
+        feeds
+            .iter()
+            .find(|f| f.id.uuid() == coll && feed_root.as_deref() == Some(root))
+    });
+    match (feed, target) {
+        (Some(feed), Some((root, _))) => {
+            // Only a caller who may read it has the feed rendered for it.
+            if auth
+                .held
+                .contains(&mount.read_permission(root, &feed.id.uuid()))
+            {
+                fill_from_feed(ctx, &mut recording.store, root, feed, &config.title).await?;
+            }
+        }
+        (None, Some((root, coll))) => {
+            let statuses = mount.write.max_statuses;
+            fill_written(ctx, &mut recording.store, root, Some(coll), statuses).await?;
+        }
+        (_, None) => {
+            let mut segs = path.trim_start_matches('/').split('/');
+            if let (Some(root), Some("status")) = (segs.next(), segs.next()) {
+                let statuses = mount.write.max_statuses;
+                fill_written(ctx, &mut recording.store, root, None, statuses).await?;
+            }
         }
     }
     let req = TaxiiHttpRequest {
@@ -491,29 +815,33 @@ async fn serve(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap, body: Byt
         authorization: None,
         body: &body,
     };
-    let now = rsh_publish::timestamp::Timestamp::now(ctx.env());
-    let resp = {
-        let mut store = mount.store.lock();
-        handle_request(config, &mount.write, store.as_mut(), &auth, &req, now)
-    };
+    let now = PublishTime::now(ctx.env());
+    let resp = handle_request(&config, &mount.write, &mut recording, &auth, &req, now);
     if method == Method::POST && resp.status == 202 {
+        // Answered only once stored.
+        keep(ctx, recording, mount.write.max_statuses).await?;
         tracing::info!(principal = %auth.principal, path = %crate::error::clip(path, 256), "TAXII objects added");
     }
     // A read refused on a collection is recorded like any refused permission (writes are
     // recorded by the framework, as every failed audited operation).
     if method == Method::GET
         && resp.status == 403
-        && let Some((root, coll)) = collection_of(path)
+        && let Some((root, coll)) = target
     {
         let _ = ctx.require(mount.read_permission(root, &coll)).await;
     }
-    to_response(resp)
+    Ok(to_response(resp))
 }
 
 async fn serve_get(ctx: Ctx, method: Method, uri: Uri, headers: HeaderMap) -> Response {
     serve(ctx, method, uri, headers, Bytes::new()).await
 }
 
-async fn serve_post(ctx: Ctx, uri: Uri, headers: HeaderMap, body: Bytes) -> Result<Response, ApiError> {
+async fn serve_post(
+    ctx: Ctx,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
     Ok(serve(ctx, Method::POST, uri, headers, body).await)
 }

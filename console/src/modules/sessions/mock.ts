@@ -2,8 +2,9 @@
  * UNVERIFIED — not captured from a reference system.
  *
  * Mock of the `sessions` API module over the shared world: search with the filter grammar,
- * session detail, replay frames, evidence download (recordings only, captured content refused
- * as the API refuses it), session actions (202) and saved searches with entity tags; the
+ * session detail, replay frames, evidence download (the sealed manifest and the packet capture it
+ * lists, the capture withheld as the API withholds it when the session holds a credential;
+ * captured content refused), session actions (202) and saved searches with entity tags; the
  * custody record (a sealed manifest whose seal is "valid, key not pinned"), lab evidence (one
  * completed replay for HTTP sessions whose first answer differs on the unpatched reference) and
  * the SIEM hunt of a session, artifact or directory match (built with the console's own hunt
@@ -25,7 +26,7 @@ import {
 import { decidePermission } from '@/api/access';
 import { whoAmIFor } from '@/api/mock/mockTransport';
 import { serveObject } from '@/api/mock/objects';
-import type { MockSession } from '@/api/mock/world';
+import { pcapDigestOf, type MockSession } from '@/api/mock/world';
 import type * as S from '@/api/schemas';
 import { fromBase64, toBase64, utf8 } from '@/lib/bytes';
 import { buildHunt } from '@/lib/hunt';
@@ -34,11 +35,28 @@ import { SAVED_SEARCH_CATALOG, SESSION_CATALOG } from './catalog';
 
 const DAY = 86_400_000;
 
+/** Whether the capture of a session is withheld from this caller: it holds a credential. */
+function captureWithheld(
+  ctx: MockContext,
+  principal: MockPrincipal | null | undefined,
+  row: MockSession,
+): boolean {
+  if ((row.summary.credential_count ?? 0) === 0) return false;
+  const who = principal ? whoAmIFor(principal, ctx.now) : null;
+  return !decidePermission(who, 'credentials.cleartext', ctx.now).allowed;
+}
+
 /** The custody record of a session: its recording manifest, seal, chain and audit trail. */
-function custodyOf(ctx: MockContext, row: MockSession, detail: S.SessionDetail): S.SessionCustody {
+function custodyOf(
+  ctx: MockContext,
+  row: MockSession,
+  detail: S.SessionDetail,
+  withheld: boolean,
+): S.SessionCustody {
   const id = row.summary.id;
+  // The link the API calls `capture` is the sealed manifest; no link, no recording.
   const capture = detail.links.find((l) => l.kind === 'capture');
-  const manifest = sha256Hex(utf8(`${ctx.seed}:manifest:${id}`));
+  const manifest = capture?.sha256 ?? '';
   const sequence = Math.abs(hashOf(id)) % 400;
   const at = Date.parse(row.summary.started_at);
   const audit: S.CustodyEvent[] = [
@@ -67,7 +85,7 @@ function custodyOf(ctx: MockContext, row: MockSession, detail: S.SessionDetail):
     generated_at: iso(ctx.now),
     audit,
     audit_truncated: false,
-    recording: {
+    recording: capture && {
       manifest_sha256: manifest,
       held: true,
       digest_verified: true,
@@ -96,19 +114,19 @@ function custodyOf(ctx: MockContext, row: MockSession, detail: S.SessionDetail):
             previous_links: sequence === 0 ? null : true,
           }
         : null,
-      artifacts: capture
-        ? [
-            {
-              name: 'capture.pcap',
-              kind: 'pcap',
-              media_type: 'application/vnd.tcpdump.pcap',
-              sha256: capture.sha256,
-              size: 4_096,
-              held: true,
-              truncated: false,
-            },
-          ]
-        : [],
+      // The bytes served for it are an illustrative classic pcap.
+      artifacts: [
+        {
+          name: 'wire.pcapng',
+          kind: 'packet_capture',
+          media_type: 'application/x-pcapng',
+          sha256: pcapDigestOf(manifest),
+          size: 4_096,
+          held: true,
+          truncated: false,
+          ...(withheld ? { withheld: 'credential_session' as const } : {}),
+        },
+      ],
       artifacts_truncated: false,
     },
   };
@@ -184,6 +202,14 @@ function labOf(
         references: ['ref-unpatched', 'ref-patched'],
         reference_misbehaved: false,
         detail: 'illustrative replay of the first request',
+        worker: { id: typedId(ctx.rng(`lab-worker:${id}`), 'lbw'), name: 'lab-bench-1.example' },
+        provenance: {
+          reference: 'ref-unpatched',
+          image: 'registry.example/reference/http',
+          image_digest: `sha256:${sha256Hex(utf8('illustrative reference image'))}`,
+          capture_ids: ['capture-http-1'],
+          corpora: [],
+        },
         transactions: references.map((r) => ({
           transaction: r.transaction,
           reference: r.reference,
@@ -362,7 +388,11 @@ export default defineMock((ctx) => {
           .filter((f) => kind === null || f.kind === kind)
           .map((f, index) => ({ ...f, index }));
         const from = req.query.from ?? 0;
-        const limit = Math.min(req.query.limit || 200, 1000);
+        const limit = req.query.limit ?? 100;
+        if (limit < 1 || limit > 500)
+          problem('invalid_parameter', 'limit: between 1 and 500', {
+            errors: [{ location: 'query', field: 'limit', message: 'between 1 and 500' }],
+          });
         const frames = all.slice(from, from + limit);
         return {
           status: 200,
@@ -377,13 +407,20 @@ export default defineMock((ctx) => {
       },
 
       // One handler for every object (recordings, and what other modules register).
-      downloadObject: serveObject,
+      downloadObject: (req, ctx) => {
+        const owner = ctx.world.pcapOwner(req.path.sha256);
+        const row = owner ? ctx.world.session(owner) : undefined;
+        if (row && captureWithheld(ctx, req.principal, row))
+          problem('grant_required', 'withheld: a capture of a session that holds a credential');
+        return serveObject(req, ctx);
+      },
 
       getSessionCustody: (req) => {
         const row = ctx.world.session(req.path.id);
         const m = ctx.world.material(req.path.id);
         if (!row || !m) problem('not_found', 'no such session');
-        return { status: 200, body: custodyOf(ctx, row, m.detail) };
+        const withheld = captureWithheld(ctx, req.principal, row);
+        return { status: 200, body: custodyOf(ctx, row, m.detail, withheld) };
       },
 
       getSessionLabEvidence: (req) => {
@@ -513,7 +550,24 @@ export default defineMock((ctx) => {
           case 'watch':
             return { status: 202, body: { ...base, status: 'done', pin: typedId(actions, 'pin') } };
           case 'replay_in_lab':
-            return { status: 202, body: { ...base, lab_replay: typedId(actions, 'lrp') } };
+            return {
+              status: 202,
+              body: {
+                ...base,
+                lab_replay: typedId(actions, 'lrp'),
+                lab: { worker_last_seen: iso(ctx.now - 2 * 60_000) },
+              },
+            };
+          case 'end_session': {
+            if (!ctx.endSession) problem('not_configured', 'no kill switches on this server');
+            const k = ctx.endSession(row.summary.id, reason, req.principal?.id ?? 'unknown');
+            if (k.publication_error)
+              problem(
+                'unavailable',
+                `kill switch ${k.id} is recorded, but the kill list could not be published: ${k.publication_error}`,
+              );
+            return { status: 202, body: { ...base, command: k.id } };
+          }
           default:
             return { status: 202, body: { ...base, command: `cmd-${actions.id(12)}` } };
         }

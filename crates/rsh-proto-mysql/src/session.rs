@@ -13,9 +13,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::Instant;
 
 use crate::auth::{
-    ED25519_NONCE_LEN, ED25519_SIGNATURE_LEN, caching_sha2_response, ct_eq, ed25519_verify,
-    native_crackable, native_response, rsa_password,
+    ED25519_NONCE_LEN, ED25519_SIGNATURE_LEN, PARSEC_NONCE_LEN, caching_sha2_response, ct_eq,
+    ed25519_verify, native_crackable, native_response, parsec_salt, parsec_verify, rsa_password,
 };
+use crate::budget::Charge;
 use crate::classify::{Classification, truncate_str};
 use crate::codec::{
     BinParam, ChangeUser, ClientHello, CodecError, ColumnDef, Command, HandshakeResponse,
@@ -30,14 +31,16 @@ use crate::events::{
 use crate::handler::{Admission, MyHandler};
 use crate::io::PrefixedIo;
 use crate::persona::{
-    AccountMatch, AdmissionPoint, BulkInsertId, ChangeUserAuth, CommandReply, ConnType, EarlyData,
-    FactorAnswer, FastAuth, Field, Item, LimitAction, MalformedScramble, MyPersona, OutOfOrderSeq,
-    Plugin, PrepareMiss, SetOptionReply, SwitchScramble, TlsResponseCaps, UnitValue,
+    AccountMatch, AdmissionPoint, BulkConfig, BulkInsertId, ChangeUserAuth, CommandReply, ConnType,
+    EarlyData, FactorAnswer, FastAuth, Field, Item, LimitAction, MalformedScramble, MyPersona,
+    OutOfOrderSeq, Plugin, PrepareMiss, SetOptionReply, SwitchScramble, TlsResponseCaps, UnitValue,
+    Variable,
 };
 use crate::responder::{
     Answer, Cell, Effect, ErrorOut, PreparedInfo, QueryPath, QueryRequest, SessionState, Statement,
     StatementResult,
 };
+use crate::secrets::{self, Reports as _};
 use crate::sqltok::{Dialect, TokenKind, normalize, split_statements, tokenize};
 use crate::upload::{UploadMeta, UploadOrigin, UploadStream};
 use crate::{MySummary, SERVICE};
@@ -106,6 +109,18 @@ enum Wait {
     Command,
 }
 
+/// The client takes no more replies: what it had sent is still read and recorded.
+struct Gone {
+    /// What it was lost to.
+    end: EndReason,
+    /// Nothing is read after this.
+    until: Instant,
+    /// Bytes still read at most.
+    left: u64,
+    /// The `Unanswered` event was sent.
+    announced: bool,
+}
+
 enum ReadOutcome {
     Read(std::io::Result<usize>),
     Timeout,
@@ -121,6 +136,8 @@ struct Track {
 }
 
 pub(crate) struct Session {
+    /// Packet bytes held before login, against the shared budget.
+    pre_auth: Charge,
     io: Option<BoxedIo>,
     rbuf: BytesMut,
     plain: BytesMut,
@@ -160,11 +177,16 @@ pub(crate) struct Session {
     auth_rounds: usize,
     rsa: Option<(rsa::PrivateKey, rsa::PublicKey)>,
     logged_in: bool,
+    /// The passwords credential events reported: the only ones cut out of other events.
+    passwords: secrets::Reported,
     track: Track,
     /// Conditions in the diagnostics area (see `persona.session.diagnostics`).
     diag: u16,
     /// A fatal error was sent in the command phase: end after flushing.
     pending_end: Option<String>,
+    gone: Option<Gone>,
+    /// A login request was read: what follows can be read as commands.
+    responded: bool,
     /// The statement being answered names tables (with autocommit off it opens a
     /// transaction).
     touches_tables: bool,
@@ -235,6 +257,37 @@ fn default_of(e: &Effect) -> bool {
     matches!(e, Effect::SetVariable { value: None, .. })
 }
 
+/// Passwords reported from one statement; all of them are cut out of its events.
+const MAX_STATEMENT_SECRETS: usize = 256;
+
+/// A statement as events show it.
+struct Shown {
+    raw: String,
+    normalized: String,
+    normalized_literals: String,
+    params: Vec<BinParam>,
+    found: secrets::Found,
+}
+
+/// A command body as events show it: a replica's registration carries its password.
+fn shown_body(code: u8, body: &[u8]) -> Vec<u8> {
+    let password = crate::codec::parse_replication(code, body)
+        .and_then(|c| c.password)
+        .filter(|p| !p.is_empty());
+    let Some(password) = password else {
+        return body.to_vec();
+    };
+    match body.windows(password.len()).rposition(|w| w == password) {
+        Some(at) => {
+            let mut out = body.get(..at).unwrap_or_default().to_vec();
+            out.extend_from_slice(secrets::REDACTED.as_bytes());
+            out.extend_from_slice(body.get(at + password.len()..).unwrap_or_default());
+            out
+        }
+        None => body.to_vec(),
+    }
+}
+
 fn secret_of(pw: Vec<u8>) -> CapturedSecret {
     match String::from_utf8(pw) {
         Ok(password) => CapturedSecret::Plaintext { password },
@@ -299,6 +352,7 @@ impl Session {
             zstd: false,
             conn,
             persona,
+            pre_auth: Charge::new(handler.pre_auth_budget()),
             handler,
             env,
             start_mono,
@@ -325,9 +379,12 @@ impl Session {
             auth_rounds: 0,
             rsa,
             logged_in: false,
+            passwords: secrets::Reported::default(),
             track: Track::default(),
             diag: 0,
             pending_end: None,
+            gone: None,
+            responded: false,
             touches_tables: true,
             ext_caps: 0,
             last_prepared: None,
@@ -344,13 +401,36 @@ impl Session {
         u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
     }
 
-    fn emit(&mut self, kind: MyEventKind) {
+    fn event(&mut self, kind: MyEventKind) -> MyEvent {
         let ev = MyEvent {
             seq: self.ev_seq,
             elapsed_ms: self.elapsed_ms(),
             kind,
         };
         self.ev_seq += 1;
+        ev
+    }
+
+    fn emit(&mut self, kind: MyEventKind) {
+        // The first record of something sent by a client that is gone says so first.
+        let sent = matches!(
+            kind,
+            MyEventKind::Command { .. }
+                | MyEventKind::Statement { .. }
+                | MyEventKind::Credential { .. }
+                | MyEventKind::ChangeUser { .. }
+                | MyEventKind::Prepared { .. }
+                | MyEventKind::UploadStart { .. }
+        );
+        if sent
+            && let Some(g) = &mut self.gone
+            && !std::mem::replace(&mut g.announced, true)
+        {
+            let reason = g.end.clone();
+            let ev = self.event(MyEventKind::Unanswered { reason });
+            self.handler.on_event(&self.conn, &ev);
+        }
+        let ev = self.event(kind);
         self.handler.on_event(&self.conn, &ev);
     }
 
@@ -437,7 +517,13 @@ impl Session {
         out
     }
 
+    /// Writes what is queued. A failed write does not end the session here: the client is then
+    /// gone, and what it had sent is still recorded.
     async fn flush(&mut self) -> Flow {
+        if self.gone.is_some() {
+            self.out.clear();
+            return Ok(());
+        }
         if self.out.is_empty() {
             return Ok(());
         }
@@ -459,15 +545,31 @@ impl Session {
         match res {
             Ok(Ok(())) => {
                 self.stats.bytes_out = self.stats.bytes_out.saturating_add(data.len() as u64);
-                Ok(())
             }
-            Ok(Err(e)) => Err(EndReason::Io {
+            Ok(Err(e)) => self.lose(EndReason::Io {
                 error: e.to_string(),
             }),
-            Err(_) => Err(EndReason::Timeout {
+            Err(_) => self.lose(EndReason::Timeout {
                 state: "session".into(),
             }),
         }
+        Ok(())
+    }
+
+    /// The client is gone for `end`: from now on nothing is written or run, and reading stops
+    /// after the grace of the persona.
+    fn lose(&mut self, end: EndReason) {
+        if self.gone.is_some() {
+            return;
+        }
+        let l = &self.persona.limits;
+        self.gone = Some(Gone {
+            end,
+            until: Instant::now() + Duration::from_millis(l.close_grace_ms),
+            left: l.close_grace_bytes,
+            announced: false,
+        });
+        self.out.clear();
     }
 
     async fn sleep_ms(ms: u64) {
@@ -531,7 +633,15 @@ impl Session {
 
     /// Reads once into the transport buffer (`plain == false`) or the packet buffer.
     async fn read_some(&mut self, wait: Wait, plain: bool) -> Flow {
-        let (deadline, state) = self.deadline(wait);
+        let (deadline, state) = match &self.gone {
+            Some(g) => {
+                if g.left == 0 || Instant::now() >= g.until {
+                    return Err(EndReason::ClientClosed);
+                }
+                (g.until, "gone")
+            }
+            None => self.deadline(wait),
+        };
         let handler = self.handler.clone();
         let shutdown = handler.shutdown_signal();
         let Some(io) = self.io.as_mut() else {
@@ -549,6 +659,7 @@ impl Session {
             _ = shutdown => ReadOutcome::Shutdown,
         };
         match res {
+            ReadOutcome::Timeout if state == "gone" => Err(EndReason::ClientClosed),
             ReadOutcome::Timeout => Err(self.on_timeout(state).await),
             ReadOutcome::Shutdown => {
                 if self.persona.errors.contains_key("shutdown") {
@@ -564,6 +675,9 @@ impl Session {
             ReadOutcome::Read(Ok(0)) => Err(EndReason::ClientClosed),
             ReadOutcome::Read(Ok(k)) => {
                 self.stats.bytes_in = self.stats.bytes_in.saturating_add(k as u64);
+                if let Some(g) = &mut self.gone {
+                    g.left = g.left.saturating_sub(k as u64);
+                }
                 self.stats.peak_buffered = self
                     .stats
                     .peak_buffered
@@ -681,10 +795,19 @@ impl Session {
                 });
                 return Err(self.oversized().await);
             }
+            if !self.logged_in && !self.pre_auth.hold(total) {
+                let limit = self.pre_auth.limit() as u64;
+                self.anomaly(AnomalyKind::PreAuthBudget {
+                    length: total as u64,
+                    limit,
+                });
+                return Err(self.oversized().await);
+            }
             self.fill_plain(4 + len, wait).await?;
             let pkt = self.plain.split_to(4 + len);
             payload.extend_from_slice(pkt.get(4..).unwrap_or_default());
             if len < MAX_PACKET_PAYLOAD {
+                self.handler.wait_for_room().await;
                 return Ok(payload);
             }
         }
@@ -994,6 +1117,9 @@ impl Session {
             Err(r) => r,
         };
         let _ = self.flush().await;
+        self.record_rest(&reason).await;
+        // What the client was lost to, not how reading it ended.
+        let reason = self.gone.as_ref().map_or(reason, |g| g.end.clone());
         self.finish_all_long_data().await;
         if let Some(io) = self.io.as_mut() {
             let _ = tokio::time::timeout(Duration::from_millis(100), io.shutdown()).await;
@@ -1247,6 +1373,7 @@ impl Session {
     }
 
     async fn login(&mut self, h: HandshakeResponse, raw: &[u8]) -> Flow {
+        self.responded = true;
         let persona = self.persona.clone();
         self.client_caps = h.caps;
         self.hello_seen = true;
@@ -1321,6 +1448,7 @@ impl Session {
         self.put_ok();
         self.flush().await?;
         self.logged_in = true;
+        self.pre_auth.release();
         if self.caps & caps::COMPRESS != 0 {
             self.compressed = true;
             self.rbuf = self.plain.split();
@@ -1453,6 +1581,14 @@ impl Session {
             self.anomaly(AnomalyKind::TooManyAuthRounds);
             return Err(self.fail("access_denied", &[]).await);
         }
+        if self.gone.is_some() {
+            // No reply to this round can come: a packet that starts a new exchange is a
+            // command sent behind the login, not the answer.
+            self.fill_plain(4, Wait::Auth).await?;
+            if self.plain.get(3) == Some(&0) {
+                return Err(EndReason::ClientClosed);
+            }
+        }
         self.read_packet(Wait::Auth).await
     }
 
@@ -1491,12 +1627,25 @@ impl Session {
         path: Option<PasswordPath>,
     ) {
         self.stats.credentials += 1;
-        self.emit(MyEventKind::Credential {
+        let ev = self.event(MyEventKind::Credential {
             credential,
             decision,
             verified,
             path,
         });
+        // A password whose event was not kept is in no event: it is cut nowhere.
+        if !self.handler.on_credential(&self.conn, &ev) {
+            return;
+        }
+        let MyEventKind::Credential { credential, .. } = &ev.kind else {
+            return;
+        };
+        match &credential.secret {
+            CapturedSecret::Plaintext { password } => self.passwords.note(password.as_bytes()),
+            CapturedSecret::PlaintextBytes { password } => self.passwords.note(password),
+            CapturedSecret::Hash { value, .. } => self.passwords.note(value.as_bytes()),
+            _ => {}
+        }
     }
 
     /// A scramble response, verified against the honey password when one is known.
@@ -1624,10 +1773,11 @@ impl Session {
             switch_scramble
         };
         let can_switch = self.client_caps & caps::PLUGIN_AUTH != 0;
-        // The ed25519 plugin writes its nonce first, which is always an authentication
-        // switch after the greeting (MariaDB sql_acl.cc, server_mpvio_write_packet).
+        // The ed25519 and parsec plugins write a nonce first, which is always an
+        // authentication switch after the greeting (MariaDB sql_acl.cc,
+        // server_mpvio_write_packet; captured-mariadb-11.8, parsec-salt-again).
         let mismatch = force_switch
-            || plugin == Plugin::Ed25519
+            || matches!(plugin, Plugin::Ed25519 | Plugin::Parsec)
             || client_plugin.as_deref() != Some(plugin.name());
         self.emit(MyEventKind::AuthPlugin {
             plugin,
@@ -1653,7 +1803,8 @@ impl Session {
         }
         let (data, scramble) = if mismatch {
             let scr = match (plugin, switch_scramble) {
-                (Plugin::Ed25519, _) => {
+                (Plugin::Ed25519 | Plugin::Parsec, _) => {
+                    // Both nonces are 32 bytes.
                     let mut n = vec![0u8; ED25519_NONCE_LEN];
                     self.env.fill_random(&mut n);
                     n
@@ -1671,7 +1822,7 @@ impl Session {
             match plugin {
                 Plugin::Clear => {}
                 // The plugin's data as written: the nonce, without a terminator.
-                Plugin::Ed25519 => p.extend_from_slice(&scr),
+                Plugin::Ed25519 | Plugin::Parsec => p.extend_from_slice(&scr),
                 _ => {
                     p.extend_from_slice(&scr);
                     p.push(0);
@@ -1691,6 +1842,7 @@ impl Session {
             Plugin::CachingSha2 => self.auth_caching_sha2(&scramble, data).await?,
             Plugin::Sha256 => self.auth_sha256(&scramble, data).await?,
             Plugin::Clear => self.auth_clear(data).await,
+            Plugin::Parsec => self.auth_parsec(&scramble, data).await?,
             Plugin::Reject => None,
         };
         match outcome {
@@ -1832,6 +1984,69 @@ impl Session {
         }
     }
 
+    /// `parsec`: `data` is the request for the account's salt (empty); the salt is sent and
+    /// the client's nonce and signature are read, verified against the honey password when
+    /// one is known. Anything else is refused.
+    async fn auth_parsec(&mut self, nonce: &[u8], data: Vec<u8>) -> Flow<Option<String>> {
+        let persona = self.persona.clone();
+        let Some(cfg) = persona.auth.parsec.as_ref() else {
+            return Ok(None);
+        };
+        if !data.is_empty() {
+            self.refuse_parsec(&data);
+            return Ok(None);
+        }
+        let seed = hex::decode(&cfg.salt_seed_hex).unwrap_or_default();
+        let salt = parsec_salt(&seed, &self.state.user);
+        // 0x01, `P` for PBKDF2-HMAC-SHA512, the iteration factor, the salt.
+        let mut p = vec![0x01, b'P', cfg.iteration_factor];
+        p.extend_from_slice(&salt);
+        self.put(&p);
+        self.flush().await?;
+        let answer = self.read_auth().await?;
+        if answer.len() != PARSEC_NONCE_LEN + ED25519_SIGNATURE_LEN {
+            self.refuse_parsec(&answer);
+            return Ok(None);
+        }
+        let (client, signature) = answer.split_at(PARSEC_NONCE_LEN);
+        let verified = self
+            .known_password()
+            .map(|pw| parsec_verify(pw.as_bytes(), &salt, cfg.iteration_factor, nonce, &answer));
+        let cred = self.credential(
+            Plugin::Parsec.name(),
+            CapturedSecret::ChallengeResponse {
+                scheme: Plugin::Parsec.name().to_owned(),
+                // What was signed.
+                challenge: [nonce, client].concat(),
+                response: signature.to_vec(),
+                crackable: None,
+            },
+        );
+        let mut decision = self.decide(&cred).await;
+        if verified != Some(true) {
+            decision = AuthDecision::Reject;
+        }
+        self.record_credential(cred, decision.clone(), verified, None);
+        Ok(match decision {
+            AuthDecision::Accept { principal } => Some(principal),
+            AuthDecision::Reject => None,
+        })
+    }
+
+    /// Records a `parsec` message of the wrong shape.
+    fn refuse_parsec(&mut self, data: &[u8]) {
+        self.anomaly(AnomalyKind::MalformedAuthResponse {
+            plugin: Plugin::Parsec,
+        });
+        let cred = self.credential(
+            Plugin::Parsec.name(),
+            CapturedSecret::PlaintextBytes {
+                password: self.truncate(data),
+            },
+        );
+        self.record_credential(cred, AuthDecision::Reject, None, None);
+    }
+
     /// Clear-text password with the policy's verdict; a known honey password must match.
     async fn plaintext_verdict(
         &mut self,
@@ -1950,16 +2165,28 @@ impl Session {
         }
         self.put(&[MORE_DATA, PERFORM_FULL_AUTH]);
         self.flush().await?;
-        let reply = self.read_auth().await?;
-        match self
-            .full_password(
-                Plugin::CachingSha2,
-                scramble,
-                reply,
-                CACHING_SHA2_KEY_REQUEST,
-            )
-            .await?
-        {
+        let full = match self.read_auth().await {
+            Ok(reply) => {
+                self.full_password(
+                    Plugin::CachingSha2,
+                    scramble,
+                    reply,
+                    CACHING_SHA2_KEY_REQUEST,
+                )
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        let full = match full {
+            Ok(full) => full,
+            Err(e) => {
+                // A client without TLS that may not ask for the public key leaves here: its
+                // scramble response is all it gives, and it can be cracked.
+                self.record_credential(cred, AuthDecision::Reject, verified, None);
+                return Err(e);
+            }
+        };
+        match full {
             Some((pw, path)) => {
                 let principal = self.plaintext_verdict(Plugin::CachingSha2, pw, path).await;
                 if principal.is_some() && self.persona.auth.fast_auth == FastAuth::Cached {
@@ -2037,14 +2264,16 @@ impl Session {
                     }
                     .name(),
                 };
-                let raw = self.truncate(p.get(1..).unwrap_or_default());
+                let raw = self.truncate(&shown_body(code, p.get(1..).unwrap_or_default()));
                 self.emit(MyEventKind::Command {
                     command: name.clone(),
                     raw,
                 });
                 self.put_error(key, &[("command", name)]);
                 self.flush().await?;
-                if let Some(k) = self.pending_end.take() {
+                if let Some(k) = self.pending_end.take()
+                    && self.gone.is_none()
+                {
                     return Ok(EndReason::FatalError { error: k });
                 }
                 continue;
@@ -2063,7 +2292,7 @@ impl Session {
                     };
                     let fatal = self.put_error(key, &[("command", code.to_string())]);
                     self.flush().await?;
-                    if fatal {
+                    if fatal && self.gone.is_none() {
                         return Ok(EndReason::FatalError { error: key.into() });
                     }
                     continue;
@@ -2082,14 +2311,109 @@ impl Session {
                 self.diag = 0;
             }
             let body = p.get(1..).unwrap_or_default();
+            if self.gone.is_some() {
+                self.record_unserved(cmd, body).await?;
+                continue;
+            }
             if let Some(r) = self.dispatch(cmd, body).await? {
                 return Ok(r);
             }
             self.flush().await?;
-            if let Some(k) = self.pending_end.take() {
+            if let Some(k) = self.pending_end.take()
+                && self.gone.is_none()
+            {
                 return Ok(EndReason::FatalError { error: k });
             }
         }
+    }
+
+    /// The session is over. What the client had sent behind its login and the server does not
+    /// serve is recorded: the packets already received, and, when the client is gone, those
+    /// that arrive within the grace.
+    async fn record_rest(&mut self, reason: &EndReason) {
+        if !self.responded {
+            return;
+        }
+        match reason {
+            // The framing is broken: the rest cannot be told apart.
+            EndReason::Oversized | EndReason::InputLimit | EndReason::TlsFailed { .. } => return,
+            EndReason::FatalError { error } if error == "packets_out_of_order" => return,
+            EndReason::ClientClosed | EndReason::Io { .. } => self.lose(reason.clone()),
+            // The server ends the session: nothing more is read, so that the close is the
+            // same.
+            _ => {
+                if self.gone.is_none() {
+                    self.gone = Some(Gone {
+                        end: reason.clone(),
+                        until: Instant::now(),
+                        left: 0,
+                        announced: false,
+                    });
+                }
+            }
+        }
+        self.pending_end = None;
+        let _ = self.command_loop().await;
+        self.record_partial().await;
+    }
+
+    /// The message a client that is gone did not finish.
+    async fn record_partial(&mut self) {
+        let rest = std::mem::take(&mut self.plain);
+        let Some(payload) = rest.get(4..).filter(|p| !p.is_empty()) else {
+            return;
+        };
+        self.anomaly(AnomalyKind::Malformed {
+            phase: "command".into(),
+            error: CodecError::InsufficientData,
+        });
+        let max = self.persona.limits.max_params;
+        if let Ok(Command::Query { text, .. }) = parse_command(payload, self.caps, max)
+            && !text.is_empty()
+        {
+            self.report_secrets(&text);
+            let (st, _) = self.statement(&text);
+            let c = self.classify(&st);
+            self.record_statement(QueryPath::Query, &st, c, &[], StatementOutcome::NotRun);
+        }
+    }
+
+    /// A command of a client that is gone: recorded as it would have been, and not run.
+    async fn record_unserved(&mut self, cmd: Command, body: &[u8]) -> Flow {
+        match cmd {
+            // A new login cannot be completed: what was sent for it is the credential.
+            Command::ChangeUser(c) => {
+                let user = cut(&c.user, MAX_IDENTIFIER);
+                let database = (!c.database.is_empty()).then(|| cut(&c.database, MAX_IDENTIFIER));
+                self.emit(MyEventKind::ChangeUser {
+                    user: user.clone(),
+                    database: database.clone(),
+                    plugin: c.plugin.as_deref().map(lossy),
+                    attributes: Self::attributes(&c.attrs),
+                });
+                if !c.auth.is_empty() {
+                    let previous = std::mem::replace(&mut self.state.user, user);
+                    let plugin = c.plugin.as_deref().map(lossy);
+                    self.capture_initial(plugin.as_deref(), &c.auth);
+                    self.state.user = previous;
+                }
+            }
+            // An execution of a statement the server never prepared has no text to record.
+            Command::StmtExecute { stmt, .. }
+                if !self.prepared.contains_key(&self.resolve_stmt(stmt)) =>
+            {
+                self.emit(MyEventKind::Command {
+                    command: "stmt_execute".into(),
+                    raw: self.truncate(body),
+                });
+            }
+            // The rest runs as usual: whatever would be asked of the responder or written is
+            // left out where it happens.
+            cmd => {
+                let _ = self.dispatch(cmd, body).await?;
+            }
+        }
+        Ok(())
     }
 
     /// Reports a replication command (anomaly, and the registration password as a
@@ -2125,7 +2449,10 @@ impl Session {
     }
 
     fn command_event(&mut self, cmd: &Command, body: &[u8]) {
-        let raw = self.truncate(body);
+        let raw = match cmd {
+            Command::Other { code, body: rest } => self.truncate(&shown_body(*code, rest)),
+            _ => self.truncate(body),
+        };
         self.emit(MyEventKind::Command {
             command: cmd.name(),
             raw,
@@ -2149,7 +2476,10 @@ impl Session {
                 let db = cut(db, MAX_IDENTIFIER);
                 match self.database_refusal(&db) {
                     None => {
-                        self.apply_effects(&[Effect::Use(db)]);
+                        // Nothing takes effect for a client that is gone.
+                        if self.gone.is_none() {
+                            self.apply_effects(&[Effect::Use(db)]);
+                        }
                         self.put_command_ok();
                     }
                     Some(key) => {
@@ -2254,6 +2584,15 @@ impl Session {
                 });
                 self.bulk_execute(bulk).await?;
             }
+            Command::Other {
+                code: COM_STMT_BULK_EXECUTE,
+                ..
+            } if self.not_negotiated_bulk().is_some() => {
+                self.command_event(&cmd, body);
+                if let Some(key) = self.not_negotiated_bulk() {
+                    self.put_error(&key, &[("op", "stmt_bulk_execute".into())]);
+                }
+            }
             Command::Other { code, .. } => {
                 self.command_event(&cmd, body);
                 let reply = self
@@ -2333,6 +2672,9 @@ impl Session {
         let Some(principal) = self.authenticate(client_plugin, c.auth, force).await? else {
             return Ok(Some(EndReason::AuthFailed));
         };
+        if !self.further_factors().await? {
+            return Ok(Some(EndReason::AuthFailed));
+        }
         if let Some(db) = self.state.database.clone()
             && let Some(key) = self.database_refusal(&db)
         {
@@ -2355,10 +2697,60 @@ impl Session {
     }
 
     fn unknown_statement(&mut self, id: u32, command: &str) {
+        // `{op}` is the command without the `mysql_` of its usual name.
+        let op = command.strip_prefix("mysql_").unwrap_or(command);
         self.put_error(
             "unknown_statement",
-            &[("name", id.to_string()), ("command", command.to_owned())],
+            &[
+                ("name", id.to_string()),
+                ("command", command.to_owned()),
+                ("op", op.to_owned()),
+            ],
         );
+    }
+
+    /// The error key for a bulk command the client did not negotiate, when the persona has
+    /// bulk and names one.
+    fn not_negotiated_bulk(&self) -> Option<String> {
+        if self.ext_caps & ext_caps::STMT_BULK_OPERATIONS != 0 {
+            return None;
+        }
+        self.persona
+            .mariadb
+            .bulk
+            .as_ref()?
+            .not_negotiated_error
+            .clone()
+    }
+
+    /// The message of a combined bulk OK.
+    fn bulk_info(
+        &self,
+        cfg: &BulkConfig,
+        st: &Statement,
+        rows: usize,
+        affected: u64,
+        warnings: u16,
+        last: String,
+    ) -> String {
+        let word = st.normalized.split_whitespace().next().unwrap_or_default();
+        let mut mine = cfg
+            .info
+            .iter()
+            .filter(|i| i.statement.eq_ignore_ascii_case(word))
+            .peekable();
+        if mine.peek().is_none() {
+            return last;
+        }
+        let Some(found) = mine.find(|i| rows >= i.min_rows) else {
+            return String::new();
+        };
+        let vars = [
+            ("rows", rows.to_string()),
+            ("affected", affected.to_string()),
+            ("warnings", warnings.to_string()),
+        ];
+        found.message.render(&|n, a| self.var(n, a, &vars))
     }
 
     // -----------------------------------------------------------------------------------------
@@ -2380,6 +2772,132 @@ impl Session {
             },
             partial,
         )
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Passwords in statements
+    // -----------------------------------------------------------------------------------------
+
+    fn secrets_in(&self, text: &[u8]) -> secrets::Found {
+        secrets::find(text, &D, self.persona.limits.max_tokens)
+    }
+
+    /// `text` as events show it: without the passwords that were reported.
+    fn hidden(&self, text: &str) -> String {
+        let found = self.secrets_in(text.as_bytes());
+        if found.is_empty() {
+            return text.to_owned();
+        }
+        lossy(&found.redact(text.as_bytes(), &self.passwords))
+    }
+
+    /// Reports the passwords written in a statement's text.
+    fn report_secrets(&mut self, text: &[u8]) {
+        let found = self.secrets_in(text);
+        let written = found.secrets.iter().filter(|s| s.is_written());
+        for s in written.clone().take(MAX_STATEMENT_SECRETS) {
+            self.report_secret(s, &s.value);
+        }
+        self.not_reported(written.count().saturating_sub(MAX_STATEMENT_SECRETS));
+    }
+
+    fn not_reported(&mut self, count: usize) {
+        if count > 0 {
+            let count = u32::try_from(count).unwrap_or(u32::MAX);
+            self.anomaly(AnomalyKind::PasswordsNotReported { count });
+        }
+    }
+
+    /// Reports the passwords bound to a prepared statement's placeholders, and those of the
+    /// connection strings bound to any parameter.
+    fn report_bound_secrets(&mut self, st: &Statement, params: &[BinParam]) {
+        let found = self.secrets_in(st.raw.as_bytes());
+        let mut seen = Vec::new();
+        for s in &found.secrets {
+            if seen.len() < MAX_STATEMENT_SECRETS
+                && let Some(i) = s.param
+                && !seen.contains(&i)
+                && let Some(value) = params.get(i).and_then(|p| p.value.as_deref())
+            {
+                seen.push(i);
+                self.report_secret(s, value);
+            }
+        }
+        let others = params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !seen.contains(i))
+            .filter_map(|(_, p)| p.value.as_deref());
+        let mut left = MAX_STATEMENT_SECRETS.saturating_sub(seen.len());
+        for value in others {
+            for s in secrets::connection_passwords(value)
+                .secrets
+                .iter()
+                .take(left)
+            {
+                left -= 1;
+                self.report_secret(s, &s.value);
+            }
+        }
+    }
+
+    fn report_secret(&mut self, s: &secrets::Secret, value: &[u8]) {
+        let value = self.truncate(value);
+        let secret = match &s.scheme {
+            Some(scheme) => CapturedSecret::Hash {
+                scheme: scheme.clone(),
+                value: lossy(&value),
+            },
+            None => secret_of(value),
+        };
+        let mut cred = self.credential("mysql_statement", secret);
+        if let Some(account) = &s.account {
+            cred.username = Some(self.truncate_text(account));
+        }
+        self.record_credential(
+            cred,
+            AuthDecision::Reject,
+            None,
+            Some(PasswordPath::Statement),
+        );
+    }
+
+    /// A statement's text forms and bound values with passwords cut out, and what was cut.
+    fn shown(&self, st: &Statement, params: &[BinParam]) -> Shown {
+        let found = self.secrets_in(st.raw.as_bytes());
+        let mut params = params.to_vec();
+        let passwords = found.bound_params();
+        for (i, p) in params.iter_mut().enumerate() {
+            let Some(value) = &p.value else { continue };
+            let bound = passwords.contains(&i);
+            let shown = if bound && self.passwords.reports(value) {
+                Some(secrets::REDACTED.as_bytes().to_vec())
+            } else {
+                let cut = secrets::connection_passwords(value).redact(value, &self.passwords);
+                (cut != *value).then_some(cut)
+            };
+            if let Some(shown) = shown {
+                p.display = Some(lossy(&shown));
+                p.value = Some(shown);
+            }
+        }
+        let (raw, normalized, normalized_literals) = if found.is_empty() {
+            (
+                st.raw.clone(),
+                st.normalized.clone(),
+                st.normalized_literals.clone(),
+            )
+        } else {
+            let (clean, _) = self.statement(&found.redact(st.raw.as_bytes(), &self.passwords));
+            (clean.raw, clean.normalized, clean.normalized_literals)
+        };
+        Shown {
+            raw,
+            normalized,
+            normalized_literals,
+            params,
+            found,
+        }
     }
 
     fn classify(&self, st: &Statement) -> Classification {
@@ -2413,7 +2931,7 @@ impl Session {
         let meta = UploadMeta {
             origin,
             index: self.upload_index,
-            statement: statement.map(|s| truncate_str(s, 1024).to_owned()),
+            statement: statement.map(|s| truncate_str(&self.hidden(s), 1024).to_owned()),
             label,
         };
         self.upload_index = self.upload_index.saturating_add(1);
@@ -2448,7 +2966,7 @@ impl Session {
         &mut self,
         path: QueryPath,
         st: &Statement,
-        c: Classification,
+        mut c: Classification,
         params: &[BinParam],
         outcome: StatementOutcome,
     ) {
@@ -2457,29 +2975,40 @@ impl Session {
         for cl in &c.classes {
             self.state.history.insert(*cl);
         }
-        let raw = self.truncate(st.raw.as_bytes());
-        let normalized = self.truncate_text(&st.normalized);
+        let shown = self.shown(st, params);
+        let max_tokens = self.persona.limits.max_tokens;
+        for value in c.targets.iter_mut().chain(c.paths.iter_mut()) {
+            if let Some(cut) = shown
+                .found
+                .cut_value(value, &D, max_tokens, &self.passwords)
+            {
+                *value = cut;
+            }
+        }
+        let raw = self.truncate(shown.raw.as_bytes());
+        let normalized = self.truncate_text(&shown.normalized);
         self.emit(MyEventKind::Statement {
             path,
             raw,
             normalized,
             classification: c,
-            params: params.to_vec(),
+            params: shown.params,
             outcome,
         });
     }
 
     fn record_miss(&mut self, path: QueryPath, st: &Statement, params: &[BinParam]) {
         self.stats.misses += 1;
-        let raw = self.truncate(st.raw.as_bytes());
-        let normalized = self.truncate_text(&st.normalized);
-        let normalized_literals = self.truncate_text(&st.normalized_literals);
+        let shown = self.shown(st, params);
+        let raw = self.truncate(shown.raw.as_bytes());
+        let normalized = self.truncate_text(&shown.normalized);
+        let normalized_literals = self.truncate_text(&shown.normalized_literals);
         self.emit(MyEventKind::Miss {
             path,
             raw,
             normalized,
             normalized_literals,
-            params: params.to_vec(),
+            params: shown.params,
             session: Box::new(self.state.clone()),
         });
     }
@@ -2521,7 +3050,7 @@ impl Session {
 
     async fn pace(&mut self) {
         let (lo, hi) = self.persona.pacing.query_ms;
-        if hi == 0 {
+        if hi == 0 || self.gone.is_some() {
             return;
         }
         let ms = self.random_in(lo, hi);
@@ -2530,6 +3059,8 @@ impl Session {
 
     /// `COM_QUERY` (and the commands answered as statements).
     async fn query(&mut self, text: &[u8], attrs: Vec<BinParam>, path: QueryPath) -> Flow {
+        // Before anything is answered: statements after a failing one are never reached.
+        self.report_secrets(text);
         let persona = self.persona.clone();
         let toks = tokenize(text, &D, persona.limits.max_tokens);
         let spans = split_statements(text, &toks, &D);
@@ -2547,7 +3078,7 @@ impl Session {
             self.anomaly(AnomalyKind::TooManyStatements { count });
             pieces.truncate(persona.limits.max_statements);
         }
-        if pieces.len() > 1 {
+        if pieces.len() > 1 && self.gone.is_none() {
             let (whole, _) = self.statement(text);
             if let Answer::Results(rs) = self.ask(path, &whole, true, Some(&attrs)).await {
                 let c = self.classify(&whole);
@@ -2565,7 +3096,10 @@ impl Session {
             }
         }
         let n = pieces.len();
-        for (i, range) in pieces.into_iter().enumerate() {
+        let mut pieces = pieces.into_iter().enumerate();
+        // Set once a statement stops the query: those behind it are recorded, not run.
+        let mut stopped = false;
+        for (i, range) in pieces.by_ref() {
             let last = i + 1 == n;
             let (st, partial) = self.statement(text.get(range).unwrap_or_default());
             if partial {
@@ -2573,6 +3107,10 @@ impl Session {
             }
             let c = self.classify(&st);
             self.embedded_uploads(&st).await;
+            if stopped || self.gone.is_some() {
+                self.record_statement(path, &st, c, &attrs, StatementOutcome::NotRun);
+                continue;
+            }
             if let Some(file) = local_infile(&st) {
                 self.emit(MyEventKind::FileRequest {
                     kind: FileRequestKind::LocalInfile,
@@ -2588,7 +3126,8 @@ impl Session {
                     &attrs,
                     StatementOutcome::Refused { error: key.into() },
                 );
-                return Ok(());
+                stopped = true;
+                continue;
             }
             self.pace().await;
             match self.ask(path, &st, false, Some(&attrs)).await {
@@ -2596,7 +3135,7 @@ impl Session {
                     self.record_miss(path, &st, &attrs);
                     self.record_statement(path, &st, c, &attrs, StatementOutcome::Miss);
                     self.miss_error(&st);
-                    return Ok(());
+                    stopped = true;
                 }
                 Answer::Results(rs) => {
                     let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
@@ -2609,9 +3148,8 @@ impl Session {
                         StatementOutcome::Answered { source, error },
                     );
                     if error {
-                        return Ok(());
-                    }
-                    if !last {
+                        stopped = true;
+                    } else if !last {
                         self.flush().await?;
                     }
                 }
@@ -2761,6 +3299,14 @@ impl Session {
                     self.put_error("miss", &[]);
                     return true;
                 };
+                let bytes = rows
+                    .iter()
+                    .map(Vec::len)
+                    .fold(0usize, usize::saturating_add);
+                let open = cursor.filter(|id| self.prepared.contains_key(id));
+                let open = open.filter(|_| self.cursor_room(bytes));
+                let materialised = open.map(|_| self.materialised(cols));
+                let cols = materialised.as_ref().unwrap_or(cols);
                 let mut cnt = Vec::new();
                 put_lenenc(&mut cnt, cols.len() as u64);
                 let (meta, eof_if_skipped) = match self.metadata_follows() {
@@ -2777,14 +3323,7 @@ impl Session {
                         self.put(&p);
                     }
                 }
-                let bytes = rows
-                    .iter()
-                    .map(Vec::len)
-                    .fold(0usize, usize::saturating_add);
-                if let Some(id) = cursor
-                    && self.prepared.contains_key(&id)
-                    && self.cursor_room(bytes)
-                {
+                if let Some(id) = open {
                     // The column definitions end with the EOF (or its OK form) that says
                     // a cursor is open; the rows wait for COM_STMT_FETCH.
                     let track = self.take_track();
@@ -2846,11 +3385,19 @@ impl Session {
                             !global_of(e) && !v.set_error_exempt.contains(&self.state.user)
                         });
                         let no_default = v.default_error.as_ref().filter(|_| default_of(e));
-                        if let Some(key) = refused.or(no_default) {
+                        let only_session = v.global_error.as_ref().filter(|_| global_of(e));
+                        if let Some(key) = only_session.or(refused).or(no_default) {
                             return Some(ErrorOut::Persona {
                                 key: key.clone(),
                                 vars: vec![("name".into(), v.name.clone())],
                             });
+                        }
+                        if let Effect::SetVariable {
+                            value: Some(value), ..
+                        } = e
+                            && let Some(error) = self.value_refusal(v, value)
+                        {
+                            return Some(error);
                         }
                     }
                 },
@@ -2858,6 +3405,40 @@ impl Session {
             }
         }
         None
+    }
+
+    /// Why `SET` may not give `v` the value written as `value`: not a value of the
+    /// variable, or one the client did not announce it can receive.
+    fn value_refusal(&self, v: &Variable, value: &str) -> Option<ErrorOut> {
+        let written = value.trim().to_ascii_lowercase();
+        let stored = v.values.get(&written);
+        let refuse = |key: &str| ErrorOut::Persona {
+            key: key.to_owned(),
+            vars: vec![
+                ("name".into(), v.name.clone()),
+                ("value".into(), self.truncate_text(value.trim())),
+            ],
+        };
+        // Only a literal can be judged: `@saved` or an expression is stored as written.
+        let literal = value
+            .trim()
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if let (Some(key), None, true) = (&v.invalid_error, stored, literal) {
+            return Some(refuse(key));
+        }
+        let spec = self.persona.session.optional_metadata.as_ref()?;
+        let key = spec.unsupported_error.as_ref()?;
+        if self.caps & caps::OPTIONAL_RESULTSET_METADATA != 0
+            || !spec.variable.eq_ignore_ascii_case(&v.name)
+        {
+            return None;
+        }
+        let new = stored.map_or(value.trim(), String::as_str);
+        spec.none
+            .iter()
+            .any(|n| n.eq_ignore_ascii_case(new))
+            .then(|| refuse(key))
     }
 
     fn apply_effects(&mut self, effects: &[Effect]) {
@@ -2972,6 +3553,10 @@ impl Session {
         let (st, _) = self.statement(text.as_bytes());
         let c = self.classify(&st);
         let path = QueryPath::FieldList;
+        if self.gone.is_some() {
+            self.record_statement(path, &st, c, &[], StatementOutcome::NotRun);
+            return Ok(());
+        }
         match self.ask(path, &st, false, None).await {
             Answer::Miss => {
                 self.record_miss(path, &st, &[]);
@@ -3018,10 +3603,18 @@ impl Session {
     // -----------------------------------------------------------------------------------------
 
     async fn prepare(&mut self, text: &[u8]) -> Flow {
+        // Before anything may refuse it.
+        self.report_secrets(text);
         let persona = self.persona.clone();
         let path = QueryPath::Prepare;
         // Any outcome but success leaves statement id -1 unknown (MariaDB pipelining).
         self.last_prepared = None;
+        // A server-wide number is taken whether or not the prepare succeeds.
+        let shared = if persona.mariadb.server_statement_ids {
+            self.handler.statement_id(&self.conn)
+        } else {
+            None
+        };
         if self.prepared.len() >= persona.limits.max_prepared {
             self.anomaly(AnomalyKind::TooManyPrepared);
             self.put_error(
@@ -3046,6 +3639,10 @@ impl Session {
         }
         let c = self.classify(&st);
         self.embedded_uploads(&st).await;
+        if self.gone.is_some() {
+            self.record_statement(path, &st, c, &[], StatementOutcome::NotRun);
+            return Ok(());
+        }
         let params = st.param_count();
         if params > persona.limits.max_params {
             self.put_error(
@@ -3100,8 +3697,15 @@ impl Session {
                 (first.columns.clone(), first.source.clone())
             }
         };
-        let id = self.next_stmt;
-        self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
+        // 0 and 0xFFFFFFFF are never ids: the latter names the last one prepared.
+        let id = match shared {
+            Some(n) if n != 0 && n != u32::MAX && !self.prepared.contains_key(&n) => n,
+            _ => {
+                let n = self.next_stmt;
+                self.next_stmt = self.next_stmt.wrapping_add(1).max(1);
+                n
+            }
+        };
         let ncols = columns.as_ref().map_or(0, Vec::len);
         let (nc, np) = (
             u16::try_from(ncols).unwrap_or(u16::MAX),
@@ -3143,7 +3747,7 @@ impl Session {
         self.state.prepared.insert(
             id,
             PreparedInfo {
-                query: self.truncate_text(&st.raw),
+                query: self.truncate_text(&self.hidden(&st.raw)),
                 params,
                 columns: ncols,
             },
@@ -3248,6 +3852,24 @@ impl Session {
         }
     }
 
+    /// The column definitions of a cursor's result, as the persona says a server changes
+    /// them when it materialises the rows.
+    fn materialised(&self, cols: &[ColumnDef]) -> Vec<ColumnDef> {
+        let spec = self.persona.session.cursors.as_ref();
+        let clear = spec.map_or(0, |c| c.clear_column_flags);
+        let from_alias = spec.is_some_and(|c| c.original_name_from_alias);
+        cols.iter()
+            .map(|c| {
+                let mut c = c.clone();
+                c.flags &= !clear;
+                if from_alias && !c.org_name.is_empty() {
+                    c.org_name.clone_from(&c.name);
+                }
+                c
+            })
+            .collect()
+    }
+
     /// `COM_STMT_FETCH` on an open cursor: up to `n` rows, then the end packet. Reading past
     /// the last row closes the cursor and says so (`LAST_ROW_SENT`); a fetch that ends
     /// exactly on the last row does not yet.
@@ -3273,10 +3895,13 @@ impl Session {
         for row in rows {
             self.put(&row);
         }
-        let mut extra = status::CURSOR_EXISTS;
-        if last {
-            extra |= status::LAST_ROW_SENT;
-        }
+        // `LAST_ROW_SENT` replaces `CURSOR_EXISTS`: the cursor is closed (captured-mysql-8.4.13,
+        // cursor-fetch).
+        let extra = if last {
+            status::LAST_ROW_SENT
+        } else {
+            status::CURSOR_EXISTS
+        };
         self.put_end(0, extra, None);
     }
 
@@ -3366,9 +3991,14 @@ impl Session {
                     .await;
             }
         }
+        self.report_bound_secrets(&st, &params);
         let cursor = ex.flags & 0x07 != 0;
         if cursor {
             self.anomaly(AnomalyKind::CursorRequested { flags: ex.flags });
+        }
+        if self.gone.is_some() {
+            self.record_statement(path, &st, c, &params, StatementOutcome::NotRun);
+            return Ok(());
         }
         self.pace().await;
         match self.ask(path, &st, false, Some(&params)).await {
@@ -3380,6 +4010,14 @@ impl Session {
             Answer::Results(rs) => {
                 let source = rs.first().map(|r| r.source.clone()).unwrap_or_default();
                 let has_rows = rs.first().is_some_and(|r| r.columns.is_some());
+                // A server that refuses a cursor on a statement without a result set does
+                // so before running it: nothing takes effect.
+                let refused = cursor
+                    && persona.session.cursors.is_some()
+                    && persona.errors.contains_key("cursor_without_result")
+                    && rs
+                        .first()
+                        .is_some_and(|r| r.columns.is_none() && r.error.is_none());
                 self.current_stmt = Some(stmt);
                 let error = match &persona.session.cursors {
                     Some(_) if cursor && has_rows && rs.len() == 1 => {
@@ -3391,6 +4029,10 @@ impl Session {
                     }
                     None if cursor && has_rows => {
                         self.put_error("cursor_unsupported", &[("name", stmt.to_string())]);
+                        true
+                    }
+                    Some(_) if refused => {
+                        self.put_error("cursor_without_result", &[("name", stmt.to_string())]);
                         true
                     }
                     _ => self.send_results(rs, false, true).await?,
@@ -3468,15 +4110,20 @@ impl Session {
         {
             pre.types = Some(bulk.types.clone());
         }
-        let unit = bulk.flags & bulk_flags::SEND_UNIT_RESULTS != 0
-            && self.ext_caps & ext_caps::BULK_UNIT_RESULTS != 0;
+        // The flag counts whether or not `bulk_unit_results` was negotiated
+        // (captured-mariadb-11.8, maria-bulk-unit-without-extension).
+        let unit = bulk.flags & bulk_flags::SEND_UNIT_RESULTS != 0;
+        let row_count = bulk.rows.len();
         let c = self.classify(&st);
         let mut per_row: Vec<(u64, u64)> = Vec::with_capacity(bulk.rows.len());
         let (mut affected, mut warnings) = (0u64, 0u16);
         let mut insert_id = 0u64;
         let mut info = String::new();
+        // Set once a row fails: those behind it are recorded, not run.
+        let mut stopped = false;
         for mut params in bulk.rows {
             self.truncate_params(&mut params);
+            self.report_bound_secrets(&st, &params);
             for p in &params {
                 if let Some(v) = &p.value
                     && v.len() >= self.handler.classifier().min_embedded_binary()
@@ -3491,19 +4138,25 @@ impl Session {
                     .await;
                 }
             }
+            if stopped || self.gone.is_some() {
+                self.record_statement(path, &st, c.clone(), &params, StatementOutcome::NotRun);
+                continue;
+            }
             self.pace().await;
             let rs = match self.ask(path, &st, false, Some(&params)).await {
                 Answer::Miss => {
                     self.record_miss(path, &st, &params);
-                    self.record_statement(path, &st, c, &params, StatementOutcome::Miss);
+                    self.record_statement(path, &st, c.clone(), &params, StatementOutcome::Miss);
                     self.miss_error(&st);
-                    return Ok(());
+                    stopped = true;
+                    continue;
                 }
                 Answer::Results(rs) => rs,
             };
             let Some(r) = rs.into_iter().next() else {
                 self.miss_error(&st);
-                return Ok(());
+                stopped = true;
+                continue;
             };
             let source = r.source.clone();
             let refusal = if let Some(e) = &r.error {
@@ -3521,14 +4174,15 @@ impl Session {
                 self.record_statement(
                     path,
                     &st,
-                    c,
+                    c.clone(),
                     &params,
                     StatementOutcome::Answered {
                         source,
                         error: true,
                     },
                 );
-                return Ok(());
+                stopped = true;
+                continue;
             }
             self.apply_effects(&r.effects);
             affected = affected.saturating_add(r.ok.affected_rows);
@@ -3548,6 +4202,9 @@ impl Session {
                     error: false,
                 },
             );
+        }
+        if stopped || self.gone.is_some() {
+            return Ok(());
         }
         match cfg.unit_results.as_ref().filter(|_| unit) {
             Some(cols) => {
@@ -3571,6 +4228,7 @@ impl Session {
                 self.send_result_to(r, false, true, None);
             }
             None => {
+                let info = self.bulk_info(cfg, &st, row_count, affected, warnings, info);
                 let track = self.take_track();
                 self.put_ok_full(
                     0x00,

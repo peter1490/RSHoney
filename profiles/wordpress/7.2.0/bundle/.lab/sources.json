@@ -10,14 +10,19 @@
       "platform": "linux",
       "captured": null
     },
-    "allow_literals": [],
+    "tls_persona": "wordpress/7.2.0",
+    "allow_literals": [
+      "about",
+      "contact",
+      "61626f7574"
+    ],
     "generalise": {
       "parametric": true,
       "class_rules": true,
       "holdout": 0.34,
       "min_members": 3
     },
-    "partial": false,
+    "partial": true,
     "inline_body_max": 256,
     "gate": {
       "tool_parity": 1.0,
@@ -25,7 +30,22 @@
       "detector_hits": 0,
       "consistency_contradictions": 0,
       "fingerprints_equal": true,
-      "timing_test": true
+      "timing_test": true,
+      "held_out_parity": 1.0
+    },
+    "forms": {
+      "enabled": true,
+      "body_classes": [
+        0,
+        1024,
+        65536,
+        1048576,
+        16777216,
+        1073741824
+      ]
+    },
+    "miss": {
+      "answer": "wordpress/http-404"
     },
     "leftover_min_len": 4,
     "idle_close_ms": 1000
@@ -35,9 +55,27 @@
       "set": "wordpress",
       "version": 1,
       "sha256": "995ca4eb4f389785c6fee61c4fcceb11553978884903fe9946c4172d0873d8f5",
-      "analysis": "lab/out/work/wp720/analysis.json",
+      "analysis": "lab/out/work/wordpress-r4/analysis-wordpress.json",
       "captures": [
-        "lab/out/captures/wordpress-7.2.0-A-immediate-20261217T152532Z-0616"
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T220051Z-2316"
+      ]
+    },
+    {
+      "set": "wordpress-forms",
+      "version": 3,
+      "sha256": "998032c0f831ef618152974ea2c4ea45f8ad37901c54be8d9c3826ff60e97adf",
+      "analysis": "lab/out/work/wordpress-r4/analysis-wordpress-forms.json",
+      "captures": [
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T220131Z-7bfc"
+      ]
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "version": 3,
+      "sha256": "b009b319828f0b7e4a46013f137e18d4f4afab62da4443cca1653340ef6d64b3",
+      "analysis": "lab/out/work/wordpress-r4/analysis-wordpress-forms-tls.json",
+      "captures": [
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T224747Z-1feb"
       ]
     }
   ]

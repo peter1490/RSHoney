@@ -23,6 +23,45 @@ kinds_file = "${DEMO}/honeytokens/illustrative-kinds.yaml"
 [signing]
 key_file = "${RUN}/api/fleet-signing.key"
 
+[sealing]
+key_file = "${RUN}/api/sealing.key"
+
+[detection]
+rule_export_dir = "${RUN}/api/rules"
+
+[evidence]
+recorder_keys_file = "${RUN}/api/recorder-keys.yaml"
+
+# apply = true puts the retention settings on ClickHouse (TTL) and the buckets (lifecycle) and
+# deletes expired rows every interval_secs. Off: it deletes data (crates/rsh-api/README.md).
+[retention]
+apply = false
+interval_secs = 3600
+
+# Exposure correlation: an export of the organisation's assets and the operator's product
+# mapping (schema in crates/rsh-api/README.md). Not set: the capability answers not_configured.
+# [inventory]
+# path = "${RUN}/api/inventory.json"
+# mapping_file = "${RUN}/api/inventory-mapping.yaml"
+# interval_secs = 3600
+# max_age_days = 14
+
+# CTI sharing: one connector per partner of [[sharing.destinations]] (kind taxii or misp).
+# [cti]
+# producer_name = "Example CERT"
+# [[cti.connectors]]
+# destination = "partner"
+# url = "https://taxii.example.test/api1/collections/<id>/objects/"
+# token_file = "${RUN}/api/partner-token"
+# send_samples = false
+
+# The organisation's case tool; the template format is in crates/rsh-api/README.md.
+# [case_tool]
+# url = "https://tracker.example.test"
+# template_file = "${RUN}/api/case-template.yaml"
+# token_file = "${RUN}/api/case-token"
+# poll_secs = 300
+
 [dev]
 development = true
 api_key_file = "${RUN}/api-key"

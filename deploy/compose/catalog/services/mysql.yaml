@@ -1,0 +1,24 @@
+# UNVERIFIED — not captured from a reference system
+#
+# db-01: the captured MySQL 8.4.13, engine and answers. Its TLS behaviour is illustrative
+# (none is captured). Statements of the listed classes are kept as evidence.
+persona: captured-mysql-8.4.13
+dialect: captured-mysql-8.4.13
+tls:
+  tls_persona: illustrative-modern
+  certificate: db
+captured:
+  store: [command_execution, file_read, file_write, binary_function_creation,
+          extension_creation, outbound_connection]
+  max_statement_bytes: 65536
+  max_per_session: 32
+  rules: []
+limits:
+  max_statements: 1000
+  statements_exceeded_error: access_denied
+bridge:
+  event_queue: 8192
+  cancel_grace_ms: 2000
+server:
+  first_connection_id: 9
+  auth_cache_capacity: 1024

@@ -2,9 +2,10 @@
 //! dispatches them onto the first segment within the in-flight limits, and injects ticks and
 //! checkpoint barriers.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::Mutex;
 use rsh_base::Env;
@@ -18,7 +19,7 @@ use super::merge::{BarrierInfo, Closed, Router};
 use super::tracker::{AckTracker, DoneAction, Registered};
 use crate::item::WorkItem;
 use crate::metrics::Metrics;
-use crate::source::{Fetched, Incoming};
+use crate::source::{Fetched, Incoming, MessageId};
 
 /// Requests to the running pipeline.
 #[derive(Debug)]
@@ -46,7 +47,19 @@ pub(crate) struct Front {
     pub fetch_resp: mpsc::Receiver<FetchResult>,
     pub cancel: CancellationToken,
     pub next_checkpoint: u64,
-    pub draining: Arc<std::sync::atomic::AtomicBool>,
+    pub draining: Arc<AtomicBool>,
+    /// The last fetch found nothing.
+    pub source_idle: Arc<SourceIdle>,
+    /// When the fetch being waited for was asked for.
+    pub fetch_asked: SystemTime,
+    /// The stamps still to come.
+    pub bus_time: BusTime,
+    /// Until this (monotonic) time messages an earlier run did not acknowledge may come back
+    /// behind newer ones.
+    pub restored_until: Duration,
+    /// Until this (monotonic) time the bus may hold messages it will deliver again, so an
+    /// idle source says nothing about what it has left.
+    pub redelivery_until: Duration,
     // Runtime state.
     pub outstanding: Option<u64>,
     pub requested: Vec<oneshot::Sender<Result<u64, String>>>,
@@ -165,6 +178,7 @@ impl Front {
             Some(tx) => {
                 if tx.send(max).await.is_ok() {
                     self.fetching = true;
+                    self.fetch_asked = self.env.now();
                 } else {
                     self.source_ended = true;
                 }
@@ -177,12 +191,14 @@ impl Front {
         match r {
             None => self.end_of_source(),
             Some(Err(e)) => {
+                self.source_idle.busy();
                 tracing::warn!(error = %e, "source fetch failed; backing off");
                 self.fetch_backoff_until = Some(Instant::now() + Duration::from_millis(500));
             }
             Some(Ok(Fetched::End)) => self.end_of_source(),
-            Some(Ok(Fetched::Idle)) => {}
+            Some(Ok(Fetched::Idle)) => self.source_idle.idle(self.fetch_asked),
             Some(Ok(Fetched::Messages(v))) => {
+                self.source_idle.busy();
                 for inc in v {
                     self.admit(inc).await;
                 }
@@ -199,9 +215,9 @@ impl Front {
     }
 
     async fn admit(&mut self, inc: Incoming) {
-        let m = &self.metrics;
+        let metrics = self.metrics.clone();
+        let m = &metrics;
         let len = inc.payload.len();
-        m.received.fetch_add(1, Ordering::Relaxed);
         m.received_bytes.fetch_add(len as u64, Ordering::Relaxed);
         m.producer_events.add(&[&inc.producer], 1);
         m.producer_bytes.add(&[&inc.producer], len as u64);
@@ -220,7 +236,13 @@ impl Front {
             id,
             settle,
         } = inc;
+        let known = id.clone();
+        let stamp_ms = origin.published.and_then(unix_ms);
+        let put_off_here = self.bus_time.fetched(known.as_ref(), stamp_ms);
+        let replayed = origin.delivery_count > 1 && !put_off_here;
         let registered = self.tracker.lock().register(id, settle);
+        // Counted once the tracker holds it: whoever sees the count sees it in flight.
+        m.received.fetch_add(1, Ordering::Release);
         match registered {
             Registered::Folded => {
                 m.redelivered_in_flight.fetch_add(1, Ordering::Relaxed);
@@ -243,7 +265,21 @@ impl Front {
                     if let Some(h) = h
                         && let Some(h) = h.lock().await.take()
                     {
-                        let _ = h.nak(self.admission.defer_delay()).await;
+                        let delay = self.admission.defer_delay();
+                        // The message comes back after `delay`: until then, and a little
+                        // longer, an idle source still has it.
+                        self.redelivery_until = self.redelivery_until.max(
+                            self.env
+                                .monotonic()
+                                .saturating_add(delay.saturating_mul(2))
+                                .saturating_add(Duration::from_secs(1)),
+                        );
+                        if let (Some(id), Some(ms)) = (known, stamp_ms) {
+                            let wait = Duration::from_millis(self.cfg.redelivery_wait_ms);
+                            let until = self.redelivery_until.saturating_add(wait);
+                            self.bus_time.defer(id, ms, until, !replayed);
+                        }
+                        let _ = h.nak(delay).await;
                     }
                     return;
                 }
@@ -252,6 +288,8 @@ impl Front {
                     payload,
                     origin,
                     producer,
+                    stamp_ms,
+                    replayed,
                 });
                 m.in_flight
                     .store(self.tracker.lock().in_flight() as i64, Ordering::Relaxed);
@@ -275,6 +313,7 @@ impl Front {
                     vec![c, b]
                 }
             };
+            let floor = self.bus_floor();
             let Some(q) = self.admission.pop() else {
                 break;
             };
@@ -282,13 +321,16 @@ impl Front {
                 .in_flight_bytes
                 .fetch_add(len as i64, Ordering::Relaxed);
             self.tracker.lock().attach_permits(q.ticket, permits);
-            let item = WorkItem::from_message(
+            let bus_floor_ms = q.stamp_ms.map(|_| floor);
+            let mut item = WorkItem::from_message(
                 q.ticket,
                 q.payload,
                 Some(q.origin),
                 q.producer,
                 self.env.monotonic(),
             );
+            item.bus_floor_ms = bus_floor_ms;
+            item.replayed = q.replayed;
             self.dirty = true;
             let router = self.router.as_mut().ok_or(Closed)?;
             router.item(item).await?;
@@ -395,6 +437,16 @@ impl Front {
         Ok(())
     }
 
+    /// The bus time everything not yet dispatched has reached; unknown (`i64::MIN`) until the
+    /// messages an earlier run left unacknowledged have come back.
+    fn bus_floor(&mut self) -> i64 {
+        let now = self.env.monotonic();
+        if now < self.restored_until {
+            return i64::MIN;
+        }
+        self.bus_time.floor(self.admission.oldest_ms(), now)
+    }
+
     async fn tick(&mut self) -> Result<(), Closed> {
         // Nothing may follow the final barrier: the commit task stops once it is committed, so
         // what a later tick emitted would be dropped unwritten, or fail the merger in front of
@@ -403,12 +455,19 @@ impl Front {
         if self.final_sent {
             return Ok(());
         }
+        let bus_floor = self.bus_floor();
         let Some(router) = self.router.as_mut() else {
             return Ok(());
         };
+        let floor = tick_floor(
+            (self.source_idle.holds() && self.admission.is_empty())
+                .then(|| (self.env.monotonic(), self.env.now())),
+            self.redelivery_until,
+            bus_floor,
+        );
         let seq = self.tracker.lock().ticket();
         self.dirty = true;
-        router.tick(seq).await
+        router.tick(seq, floor).await
     }
 
     async fn on_timer(&mut self) -> Result<(), Closed> {
@@ -424,6 +483,157 @@ impl Front {
             self.next_rates = now + Duration::from_secs(1);
         }
         Ok(())
+    }
+}
+
+fn unix_ms(t: std::time::SystemTime) -> Option<i64> {
+    let since = t.duration_since(UNIX_EPOCH).ok()?;
+    i64::try_from(since.as_millis()).ok()
+}
+
+/// What is known of the stamps still to be dispatched. The bus hands out new messages in the
+/// order it stored them; admission serves producers in turn and defers some, so that a
+/// producer with little to deliver is ahead of one with a backlog.
+#[derive(Debug)]
+pub(crate) struct BusTime {
+    /// Latest stamp fetched: a message not seen yet is not older.
+    fetched_ms: i64,
+    /// Deferred messages, oldest first, and until when each is expected back.
+    deferred: BTreeSet<(i64, MessageId)>,
+    due: HashMap<MessageId, Due>,
+    floor_ms: i64,
+}
+
+/// A deferred message: its stamp, until when it is expected back, and whether this process
+/// saw its first delivery (so no earlier run processed it).
+#[derive(Debug)]
+struct Due {
+    stamp_ms: i64,
+    until: Duration,
+    first_seen_here: bool,
+}
+
+impl Default for BusTime {
+    fn default() -> Self {
+        Self {
+            fetched_ms: i64::MIN,
+            deferred: BTreeSet::new(),
+            due: HashMap::new(),
+            floor_ms: i64::MIN,
+        }
+    }
+}
+
+impl BusTime {
+    /// A message came in. `true` when it is one this process deferred after seeing its
+    /// first delivery.
+    fn fetched(&mut self, id: Option<&MessageId>, stamp_ms: Option<i64>) -> bool {
+        self.fetched_ms = self.fetched_ms.max(stamp_ms.unwrap_or(i64::MIN));
+        id.is_some_and(|id| self.settled(id))
+    }
+
+    fn settled(&mut self, id: &MessageId) -> bool {
+        self.due.remove(id).is_some_and(|due| {
+            self.deferred.remove(&(due.stamp_ms, id.clone()));
+            due.first_seen_here
+        })
+    }
+
+    fn defer(&mut self, id: MessageId, stamp_ms: i64, until: Duration, first_seen_here: bool) {
+        self.deferred.insert((stamp_ms, id.clone()));
+        let due = Due {
+            stamp_ms,
+            until,
+            first_seen_here,
+        };
+        self.due.insert(id, due);
+    }
+
+    /// The oldest stamp still to come, with `queued` the oldest at admission; never goes back.
+    fn floor(&mut self, queued: Option<i64>, now: Duration) -> i64 {
+        // A message that did not come back in time is gone from the bus.
+        while let Some((_, id)) = self.deferred.first().cloned() {
+            if self.due.get(&id).is_some_and(|due| due.until > now) {
+                break;
+            }
+            self.deferred.pop_first();
+            self.due.remove(&id);
+        }
+        let deferred = self.deferred.first().map(|(ms, _)| *ms);
+        let oldest = [queued, deferred].into_iter().flatten().min();
+        let ahead = oldest.map_or(self.fetched_ms, |ms| ms.min(self.fetched_ms));
+        self.floor_ms = self.floor_ms.max(ahead);
+        self.floor_ms
+    }
+}
+
+/// Whether the source had nothing more to give, for as long as that can be believed.
+///
+/// An answer counts from when its fetch was asked for, and only for a while: after a pause of
+/// the process (stopped, or the machine suspended) the answer at hand says nothing about what
+/// reached the bus meanwhile, and a tick that took the present for its floor would close
+/// sessions whose next messages are waiting there. A running worker asks again after each
+/// answer, so what it holds is at most two waits old.
+pub(crate) struct SourceIdle {
+    env: Arc<dyn Env>,
+    /// How long after asking an idle answer is believed.
+    trust: Duration,
+    /// Wall-clock microseconds at which the fetch answered `Idle` was asked for;
+    /// [`SourceIdle::BUSY`] otherwise.
+    asked_us: AtomicU64,
+}
+
+impl SourceIdle {
+    const BUSY: u64 = u64::MAX;
+
+    pub fn new(env: Arc<dyn Env>, fetch_wait: Duration) -> Self {
+        Self {
+            env,
+            trust: fetch_wait
+                .saturating_mul(2)
+                .saturating_add(Duration::from_secs(5)),
+            asked_us: AtomicU64::new(Self::BUSY),
+        }
+    }
+
+    fn micros(t: SystemTime) -> u64 {
+        t.duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_micros()).ok())
+            .unwrap_or(0)
+    }
+
+    fn idle(&self, asked: SystemTime) {
+        self.asked_us.store(Self::micros(asked), Ordering::SeqCst);
+    }
+
+    fn busy(&self) {
+        self.asked_us.store(Self::BUSY, Ordering::SeqCst);
+    }
+
+    /// The source was idle, recently enough to be believed now.
+    pub fn holds(&self) -> bool {
+        let asked = self.asked_us.load(Ordering::SeqCst);
+        let age = Duration::from_micros(Self::micros(self.env.now()).saturating_sub(asked));
+        asked != Self::BUSY && age <= self.trust
+    }
+}
+
+/// The bus time every item dispatched from now on has reached: the present when the source
+/// has nothing left (`idle`: the monotonic and wall clocks) and nothing is to be delivered
+/// again, else the oldest stamp still to come.
+fn tick_floor(
+    idle: Option<(Duration, std::time::SystemTime)>,
+    redelivery_until: Duration,
+    bus_floor_ms: i64,
+) -> i64 {
+    match idle {
+        Some((monotonic, now)) if monotonic >= redelivery_until => now
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_millis()).ok())
+            .map_or(bus_floor_ms, |ms| ms.max(bus_floor_ms)),
+        _ => bus_floor_ms,
     }
 }
 
@@ -465,5 +675,62 @@ pub(crate) async fn run_heartbeat(
                 }
             })
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bus_floor_is_the_oldest_stamp_still_to_come() {
+        let secs = Duration::from_secs;
+        let id = |seq| MessageId {
+            stream: "EVENTS".into(),
+            sequence: seq,
+        };
+        let mut t = BusTime::default();
+        assert_eq!(t.floor(None, secs(0)), i64::MIN);
+        t.fetched(Some(&id(1)), Some(1_000));
+        t.fetched(Some(&id(2)), Some(9_000));
+        // A producer with a backlog holds it back, whatever was served before.
+        assert_eq!(t.floor(Some(1_000), secs(0)), 1_000);
+        // So does a deferred message, until it is back or given up.
+        t.defer(id(2), 9_000, secs(40), true);
+        assert!(!t.fetched(Some(&id(3)), Some(20_000)));
+        assert_eq!(t.floor(Some(20_000), secs(0)), 9_000);
+        // Back from a deferral this process asked for, after a first delivery it saw: no
+        // earlier run processed it.
+        assert!(t.fetched(Some(&id(2)), Some(9_000)));
+        assert_eq!(t.floor(Some(9_000), secs(1)), 9_000);
+        assert_eq!(t.floor(None, secs(1)), 20_000);
+        t.defer(id(4), 21_000, secs(40), false);
+        assert!(!t.fetched(Some(&id(5)), Some(30_000)));
+        assert_eq!(t.floor(None, secs(39)), 21_000);
+        assert_eq!(t.floor(None, secs(40)), 30_000);
+        // It never goes back.
+        assert_eq!(t.floor(Some(5_000), secs(41)), 30_000);
+    }
+
+    #[test]
+    fn the_tick_floor_follows_the_bus_until_the_source_is_idle() {
+        let at = |s: u64| UNIX_EPOCH + Duration::from_secs(s);
+        let secs = Duration::from_secs;
+        // Behind, or waiting for redeliveries: only what was dispatched counts.
+        assert_eq!(tick_floor(None, secs(0), i64::MIN), i64::MIN);
+        assert_eq!(tick_floor(None, secs(0), 5_000), 5_000);
+        assert_eq!(
+            tick_floor(Some((secs(29), at(100))), secs(30), 5_000),
+            5_000
+        );
+        // Caught up: the present.
+        assert_eq!(
+            tick_floor(Some((secs(30), at(100))), secs(30), 5_000),
+            100_000
+        );
+        assert_eq!(
+            tick_floor(Some((secs(0), at(100))), secs(0), i64::MIN),
+            100_000
+        );
     }
 }

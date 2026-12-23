@@ -8,7 +8,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use rsh_proto_ike::crypto::HashAlg;
 use rsh_proto_ike::event::CloseReason;
+use rsh_proto_ike::persona::{SpiInput, SpiMethod};
 use rsh_proto_ike::responder::Rate;
 use rsh_proto_ike::{Action, DropReason, IkeEvent, Limits};
 use support::*;
@@ -219,6 +221,17 @@ fn ikev2_retransmission_and_half_open_expiry() {
     assert_eq!(h.r.state_sizes().half_open, 0);
 }
 
+/// A driver that polls late does not send what was due during an exchange that is over.
+#[test]
+fn nothing_is_retransmitted_after_the_lifetime() {
+    let mut h = Harness::new("gateway-a", 6);
+    let mut c = V2Client::new(6, v2_sa(vec![v2_cbc_proposal(19)]), 19);
+    c.vids = vec![vec![0x42; 300]];
+    one_send(&h.send(PEER, LOCAL, &c.sa_init()));
+    assert!(sends(&h.advance(Duration::from_secs(31))).is_empty());
+    assert_eq!(h.r.state_sizes().half_open, 0);
+}
+
 /// Bytes sent in answer to each request never exceed the persona's factor, including
 /// retransmissions, for a battery of small probes.
 #[test]
@@ -280,4 +293,54 @@ fn tracked_sources_are_bounded_by_lru() {
     }
     assert_eq!(h.r.state_sizes().tracked_sources, 8);
     assert_eq!(h.r.counters().dropped(DropReason::TooShort), 100);
+}
+
+/// A responder SPI that is a function of the peer and its SPI alone would give two exchanges
+/// the same key: the second gets another one, and the first is left alone.
+#[test]
+fn a_second_exchange_under_a_keyed_spi_leaves_the_first_alone() {
+    let mut p = persona("gateway-a");
+    p.responder_spi.method = SpiMethod::KeyedHash {
+        hash: HashAlg::Sha256,
+        inputs: vec![
+            SpiInput::PeerAddress,
+            SpiInput::PeerPort,
+            SpiInput::InitiatorSpi,
+        ],
+    };
+    let mut cfg = config();
+    cfg.limits.max_half_open = 8;
+    let mut h = Harness::with(p, cfg, 1, Arc::new(TestAuth::default()));
+    let mut c = V1Client::new(1, &[V1_AES128_SHA1_PSK_G2]);
+    c.vids = vec![hex::decode("4a131c81070358455c5728f20e95452f").unwrap()];
+    let first = c.mm1();
+    let second = one_send(&h.send(PEER, LOCAL, &first));
+    // The exchange goes on from another port.
+    let mm3 = c.mm3(&second, None);
+    let mm4 = one_send(&h.send(PEER_FLOAT, LOCAL, &mm3));
+    // A late repeat of its first message from where it came from: not a new exchange.
+    assert!(h.send(PEER, LOCAL, &first).is_empty());
+    assert_eq!(h.r.state_sizes().half_open, 1);
+    // Another first message with the same SPI from there: a second exchange, its SPI its own.
+    let mut other = V1Client::new(1, &[V1_AES128_SHA1_PSK_G2]);
+    other.vids = vec![b"another".to_vec()];
+    let answer = one_send(&h.send(PEER, LOCAL, &other.mm1()));
+    assert_eq!(h.r.state_sizes().half_open, 2);
+    assert_ne!(
+        parse(&answer).header.responder_spi,
+        parse(&second).header.responder_spi
+    );
+    // The first one is where it was.
+    assert_eq!(one_send(&h.send(PEER_FLOAT, LOCAL, &mm3)), mm4);
+    assert!(
+        !h.events()
+            .iter()
+            .any(|e| matches!(e, IkeEvent::SaClosed(_)))
+    );
+    let probe = V1Client::new(4, &[V1_AES128_SHA1_PSK_G2]).mm1();
+    for i in 0..64u32 {
+        h.send(&spoofed(i), LOCAL, &with_spi(&probe, i));
+        h.env.advance(Duration::from_millis(1));
+        assert!(h.r.state_sizes().half_open <= 8, "{:?}", h.r.state_sizes());
+    }
 }

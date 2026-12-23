@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<methodResponse>
+  <params>
+    <param>
+      <value>
+      <struct>
+  <member><name>xmlrpc</name><value><struct>
+  <member><name>specUrl</name><value><string>https://xmlrpc.com/spec.md</string></value></member>
+  <member><name>specVersion</name><value><int>1</int></value></member>
+</struct></value></member>
+  <member><name>faults_interop</name><value><struct>
+  <member><name>specUrl</name><value><string>https://web.archive.org/web/20240416231938/https://xmlrpc-epi.sourceforge.net/specs/rfc.fault_codes.php</string></value></member>
+  <member><name>specVersion</name><value><int>20010516</int></value></member>
+</struct></value></member>
+  <member><name>system.multicall</name><value><struct>
+  <member><name>specUrl</name><value><string>https://web.archive.org/web/20060624230303/http://www.xmlrpc.com/discuss/msgReader$1208?mode=topic</string></value></member>
+  <member><name>specVersion</name><value><int>1</int></value></member>
+</struct></value></member>
+</struct>
+      </value>
+    </param>
+  </params>
+</methodResponse>

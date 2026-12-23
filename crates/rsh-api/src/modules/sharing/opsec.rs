@@ -9,16 +9,20 @@
 //! * [`OpsecFilter`] scrubs text and JSON: sensitive strings, platform identifiers (`dcy_…`,
 //!   `sns_…`, `prs_…`), addresses inside decoy networks or internal ranges, and host names
 //!   under an internal suffix become `[redacted]`. It mirrors `rsh_publish::opsec`'s
-//!   `scrub` behaviour (sensor networks and sensitive strings anywhere, keys included).
+//!   `scrub` behaviour (sensor networks and sensitive strings anywhere, keys included), and
+//!   both read a text through [`rsh_publish::spellings`], so that defanging, percent
+//!   encoding, reverse names and numeric forms do not get a protected value out.
 
 use std::collections::BTreeSet;
 use std::net::IpAddr;
+use std::ops::Range;
 use std::sync::Arc;
 
 use parking_lot::RwLock;
 use rsh_base::BoxFuture;
 use rsh_core::fleet::{Decoy, Sensor};
 use rsh_core::persona::Persona;
+use rsh_publish::spellings::{Reading, address_spans, needle_spans, redact};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -282,41 +286,28 @@ impl OpsecFilter {
         self.scrub(text).1 > 0
     }
 
-    /// Scrubs `text`; returns the result and the number of redactions.
+    /// Scrubs `text`; returns the result and the number of redactions. The text is also read
+    /// with its escaping undone, and protected addresses are recognised in their unusual
+    /// forms ([`rsh_publish::spellings`]); what is found either way is cut from the original.
     pub fn scrub(&self, text: &str) -> (String, u32) {
-        let (step1, n1) = self.scrub_strings(text);
-        let (step2, n2) = self.scrub_tokens(&step1);
-        (step2, n1.saturating_add(n2))
-    }
-
-    fn scrub_strings(&self, text: &str) -> (String, u32) {
-        if self.strings.is_empty() {
-            return (text.to_owned(), 0);
-        }
-        let lower = text.to_ascii_lowercase();
-        let hay = lower.as_bytes();
-        let src = text.as_bytes();
-        let mut out: Vec<u8> = Vec::with_capacity(src.len());
-        let mut count = 0u32;
-        let mut i = 0usize;
-        'outer: while i < hay.len() {
-            for needle in &self.strings {
-                if let Some(end) = i.checked_add(needle.len())
-                    && hay.get(i..end) == Some(needle.as_slice())
-                {
-                    out.extend_from_slice(REDACTED.as_bytes());
-                    count = count.saturating_add(1);
-                    i = end;
-                    continue 'outer;
-                }
+        let mut spans = Vec::new();
+        for reading in Reading::all(text) {
+            let read = reading.text();
+            let mut found = needle_spans(read, &self.strings);
+            found.extend(self.token_spans(read));
+            if !self.networks.is_empty() {
+                found.extend(address_spans(read, &|address, prefix, form| {
+                    Cidr::new(address, prefix).is_some_and(|net| {
+                        self.networks.iter().any(|n| {
+                            n.overlaps(&net)
+                                && form.counts(address.is_ipv4(), n.prefix(), n.addr() == address)
+                        })
+                    })
+                }));
             }
-            if let Some(b) = src.get(i) {
-                out.push(*b);
-            }
-            i = i.saturating_add(1);
+            spans.extend(found.into_iter().filter_map(|r| reading.origin(r)));
         }
-        // Needles are whole UTF-8 sequences matched byte for byte, so cuts fall on boundaries.
-        (String::from_utf8_lossy(&out).into_owned(), count)
+        redact(text, spans, REDACTED)
     }
 
     fn token_is_sensitive(&self, token: &str) -> bool {
@@ -341,43 +332,82 @@ impl OpsecFilter {
             && self.is_internal_name(&lower)
     }
 
-    fn scrub_tokens(&self, text: &str) -> (String, u32) {
-        let mut out = String::with_capacity(text.len());
-        let mut count = 0u32;
-        let mut token = String::new();
-        let flush = |token: &mut String, out: &mut String, count: &mut u32| {
-            if token.is_empty() {
-                return;
-            }
-            let start = token
-                .find(|c: char| !matches!(c, '.' | ':' | '-' | '_' | '[' | ']'))
-                .unwrap_or(token.len());
-            let end = token
-                .rfind(|c: char| !matches!(c, '.' | ':' | '-' | '_' | '[' | ']'))
-                .map(|i| i.saturating_add(1))
-                .unwrap_or(start)
-                .max(start);
-            let core = token.get(start..end).unwrap_or("");
-            if !core.is_empty() && self.token_is_sensitive(core) {
-                out.push_str(token.get(..start).unwrap_or(""));
-                out.push_str(REDACTED);
-                out.push_str(token.get(end..).unwrap_or(""));
-                *count = count.saturating_add(1);
-            } else {
-                out.push_str(token);
-            }
-            token.clear();
+    /// The sensitive addresses, names and identifiers that stand as words of `text`.
+    fn token_spans(&self, text: &str) -> Vec<Range<usize>> {
+        let part_of_a_word = |c: char| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']' | '%')
         };
-        for c in text.chars() {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | ':' | '-' | '_' | '[' | ']' | '%') {
-                token.push(c);
-            } else {
-                flush(&mut token, &mut out, &mut count);
-                out.push(c);
+        let mut out = Vec::new();
+        let mut start = None;
+        for (i, c) in text
+            .char_indices()
+            .chain(std::iter::once((text.len(), ' ')))
+        {
+            if part_of_a_word(c) {
+                start.get_or_insert(i);
+            } else if let Some(from) = start.take() {
+                self.spans_in_token(from, text.get(from..i).unwrap_or_default(), &mut out);
             }
         }
-        flush(&mut token, &mut out, &mut count);
-        (out, count)
+        out
+    }
+
+    fn spans_in_token(&self, at: usize, token: &str, out: &mut Vec<Range<usize>>) {
+        let edge = |c: char| matches!(c, '.' | ':' | '-' | '_' | '[' | ']');
+        let start = token.find(|c| !edge(c)).unwrap_or(token.len());
+        let end = token
+            .rfind(|c| !edge(c))
+            .map_or(start, |i| i.saturating_add(1))
+            .max(start);
+        let core = token.get(start..end).unwrap_or_default();
+        if core.is_empty() {
+            return;
+        }
+        if self.token_is_sensitive(core) {
+            out.push(at.saturating_add(start)..at.saturating_add(end));
+            return;
+        }
+        // Dotted addresses and internal names glued to other text in one word
+        // (`10.0.0.1-10.0.0.9`, `tcp:10.0.0.1`, `%2F10.0.0.1`).
+        let bytes = token.as_bytes();
+        // A percent escape ends whatever is before it and is no part of what follows.
+        let escape = |i: usize| {
+            bytes.get(i) == Some(&b'%')
+                && [1usize, 2].iter().all(|n| {
+                    i.checked_add(*n)
+                        .and_then(|k| bytes.get(k))
+                        .is_some_and(u8::is_ascii_hexdigit)
+                })
+        };
+        let mut piece = |from: usize, to: usize| {
+            let core = token.get(from..to).unwrap_or_default().trim_matches('.');
+            let hit = !core.is_empty()
+                && (self.token_is_sensitive(core)
+                    || core
+                        .split(['-', '_'])
+                        .any(|p| p.parse::<IpAddr>().is_ok() && self.token_is_sensitive(p)));
+            if hit {
+                out.push(at.saturating_add(from)..at.saturating_add(to));
+            }
+        };
+        let mut from = 0usize;
+        let mut i = 0usize;
+        // Words hold ASCII only (see `token_spans`).
+        while let Some(&b) = bytes.get(i) {
+            let cut = if escape(i) {
+                3
+            } else {
+                usize::from(matches!(b, b':' | b'%' | b'[' | b']'))
+            };
+            if cut > 0 {
+                piece(from, i);
+                i = i.saturating_add(cut);
+                from = i;
+            } else {
+                i = i.saturating_add(1);
+            }
+        }
+        piece(from, bytes.len());
     }
 
     /// Scrubs every string (and key) of a document; returns it and the number of redactions.
@@ -463,6 +493,10 @@ pub async fn authorise_internals(ctx: &Ctx, include: bool) -> Result<(), ApiErro
 
 #[cfg(test)]
 mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use proptest::prelude::*;
+
     use super::*;
 
     fn filter() -> OpsecFilter {
@@ -489,6 +523,39 @@ mod tests {
         assert!(!t.contains("fe80"), "{t}");
         assert!(t.contains("203.0.113.7"), "attacker addresses stay: {t}");
         assert!(t.ends_with("[redacted]"), "{t}");
+    }
+
+    /// Text of an attacker holds the decoy's address in many forms, glued to other text.
+    #[test]
+    fn scrubs_addresses_and_names_glued_to_other_text() {
+        let f = filter();
+        for t in [
+            "u=http%3A%2F%2F198.51.100.10%2Fx",
+            "%2F198.51.100.10",
+            "198.51.100.10-198.51.100.20",
+            "ip-198.51.100.10",
+            "user:198.51.100.10",
+            "tcp:198.51.100.10:443",
+            "x_198.51.100.10_y",
+            "::ffff:198.51.100.10",
+            "https%3A%2F%2F10.20.30.40%2F",
+            "a.corp.example.com:443",
+            "%2F%2Fa.corp.example.com",
+        ] {
+            let (o, n) = f.scrub(t);
+            assert!(n > 0, "{t} -> {o}");
+            for gone in ["198.51.100.10", "10.20.30.40", "corp.example.com"] {
+                assert!(!o.contains(gone), "{t} -> {o}");
+            }
+        }
+        for t in [
+            "http%3A%2F%2F203.0.113.7%2Fx",
+            "203.0.113.7-203.0.113.9",
+            "%zz:%4",
+            "a:b:c",
+        ] {
+            assert_eq!(f.scrub(t), (t.to_owned(), 0));
+        }
     }
 
     #[test]
@@ -523,5 +590,276 @@ mod tests {
         let f = filter();
         let (t, _) = f.scrub("héllo FS-PARIS-01 — ünïcode");
         assert_eq!(t, "héllo [redacted] — ünïcode");
+    }
+
+    /// The ways an IPv4 address gets written, each as (the whole text, the part of it that
+    /// gives the address away).
+    fn v4_spellings(address: Ipv4Addr) -> Vec<(String, String)> {
+        let [a, b, c, d] = address.octets();
+        let n = u32::from(address);
+        let dotted = address.to_string();
+        let same = |s: String| (s.clone(), s);
+        let in_a = |whole: String, part: &str| (whole, part.to_owned());
+        let defanged = format!("{a}[.]{b}[.]{c}[.]{d}");
+        let dashed = format!("{a}-{b}-{c}-{d}");
+        let escaped: String = dotted.bytes().map(|x| format!("%{x:02X}")).collect();
+        let wide: String = dotted.chars().map(|c| format!("{c}\\x00")).collect();
+        let wide_part = wide.strip_suffix("\\x00").unwrap_or_default().to_owned();
+        let mut out = vec![
+            same(dotted.clone()),
+            in_a(format!("%00{dotted}%00"), &dotted),
+            in_a(format!("%0d%0a{dotted}"), &dotted),
+            in_a(format!("\\u0027{dotted}\\u0027"), &dotted),
+            in_a(format!("\\x00{dotted}\\x04"), &dotted),
+            in_a(format!("\\n{dotted}\\r\\n"), &dotted),
+            same(format!("{a}\\u002e{b}\\x2E{c}%u002e{d}")),
+            same(format!("{a}&#46;{b}&#x2E;{c}&period;{d}")),
+            same(format!("{a}.\u{200b}{b}.{c}\u{2060}.{d}")),
+            in_a(wide, &wide_part),
+            in_a(
+                format!("PORT {a},{b},{c},{d},4,1"),
+                &format!("{a},{b},{c},{d}"),
+            ),
+            same(format!("{a}.{b}.{c}.0/24")),
+            same(format!("{a}[.]{b}.{c}.{d}")),
+            same(defanged.clone()),
+            same(format!("{a}(.){b}(.){c}(.){d}")),
+            same(format!("{a}[dot]{b}[DOT]{c}{{dot}}{d}")),
+            same(format!("{a} [.] {b}[ . ]{c}[.]{d}")),
+            in_a(format!("hxxp://{defanged}/x"), &defanged),
+            in_a(format!("{dashed}.rev.example.net"), &dashed),
+            in_a(format!("host-{dashed}"), &dashed),
+            in_a(
+                format!("ec2-{a}_{b}_{c}_{d}.example.net"),
+                &format!("{a}_{b}_{c}_{d}"),
+            ),
+            same(format!("{d}.{c}.{b}.{a}.in-addr.arpa")),
+            same(format!("{d}.{c}.{b}.{a}.IN-ADDR.ARPA")),
+            same(format!("{c}.{b}.{a}.in-addr.arpa")),
+            in_a(
+                format!("{d}.{c}.{b}.{a}.zen.example.net"),
+                &format!("{d}.{c}.{b}.{a}"),
+            ),
+            same(format!("0{a:o}.0{b:o}.0{c:o}.0{d:o}")),
+            same(format!("0x{a:02x}.0x{b:02x}.0x{c:02x}.0x{d:02x}")),
+            same(format!("0X{a:02X}.0X{b:02X}.0X{c:02X}.0X{d:02X}")),
+            same(format!("{n}")),
+            same(format!("0x{n:08x}")),
+            same(format!("0{n:o}")),
+            same(format!("{a}.0x{b:02X}.0{c:o}.{d}")),
+            same(format!("{a}.{b}.{}", u32::from(c) * 256 + u32::from(d))),
+            same(format!("{a}.{}", n & 0x00ff_ffff)),
+            same(format!("{a:03}.{b:03}.{c:03}.{d:03}")),
+            same(format!("{a}%2E{b}%2e{c}%2E{d}")),
+            same(format!("{a}%252E{b}%252E{c}%252E{d}")),
+            same(escaped.clone()),
+            same(escaped.replace('%', "%25")),
+            same(format!("{a}\u{3002}{b}\u{ff0e}{c}\u{ff61}{d}")),
+            same(format!("{a}\\.{b}\\.{c}\\.{d}")),
+            same(format!("::ffff:{dotted}")),
+            same(format!("::FFFF:{:x}:{:x}", n >> 16, n & 0xffff)),
+            same(format!("0:0:0:0:0:ffff:{:04x}:{:04x}", n >> 16, n & 0xffff)),
+            same(format!("64:ff9b::{:x}:{:x}", n >> 16, n & 0xffff)),
+            same(format!("2002:{:x}:{:x}::1", n >> 16, n & 0xffff)),
+            in_a(format!("http%3A%2F%2F{dotted}%2Fx"), &dotted),
+            in_a(format!("tcp:{dotted}"), &dotted),
+        ];
+        out.push(same(format!(
+            "http%253A%252F%252F{a}%255B%252E%255D{b}.{c}.{d}"
+        )));
+        out
+    }
+
+    /// The same for an IPv6 address.
+    fn v6_spellings(address: Ipv6Addr) -> Vec<(String, String)> {
+        let groups = address.segments();
+        let n = u128::from(address);
+        let short = address.to_string();
+        let full = groups.map(|g| format!("{g:04x}")).join(":");
+        let nibbles: Vec<String> = (0..32)
+            .map(|i| format!("{:x}", (n >> (4 * i)) & 0xf))
+            .collect();
+        let same = |s: String| (s.clone(), s);
+        let in_a = |whole: String, part: &str| (whole, part.to_owned());
+        let zone = |from: usize| format!("{}.ip6.arpa", nibbles.get(from..).unwrap().join("."));
+        vec![
+            same(short.clone()),
+            same(short.to_uppercase()),
+            same(full.clone()),
+            same(full.to_uppercase()),
+            same(groups.map(|g| format!("{g:x}")).join(":")),
+            same(short.replace(':', "[:]")),
+            same(short.replace(':', "\\u003a")),
+            same(short.replace(':', "&#58;")),
+            in_a(format!("{full}.443"), &full),
+            in_a(format!("{full}:443"), &full),
+            same(short.replace(':', "%3A")),
+            same(short.replace(':', "%253a")),
+            same(format!("[{short}]")),
+            same(format!("{}.ipv6-literal.net", short.replace(':', "-"))),
+            same(zone(0)),
+            same(zone(0).to_uppercase()),
+            same(zone(16)),
+            same(format!("0x{n:032x}")),
+            same(format!("{n:032X}")),
+            same(n.to_string()),
+        ]
+    }
+
+    const BEFORE: &[&str] = &[
+        "", "seen ", "u=", "(", "\"", "GET /?h=", "addr:", "x\n", "é ",
+    ];
+    const AFTER: &[&str] = &["", " ok", ")", "/path", "\"", "\n", ",", "."];
+
+    /// A filter protecting exactly `address` (and, through it, nothing else).
+    fn protecting(address: IpAddr) -> OpsecFilter {
+        OpsecFilter::new(&OpsecSnapshot {
+            networks: vec![Cidr::host(address)],
+            strings: Vec::new(),
+            internal_suffixes: Vec::new(),
+        })
+    }
+
+    fn gone(
+        filter: &OpsecFilter,
+        (whole, part): &(String, String),
+        before: &str,
+        after: &str,
+    ) -> Result<(), TestCaseError> {
+        let text = format!("{before}{whole}{after}");
+        let (out, n) = filter.scrub(&text);
+        prop_assert!(n > 0, "nothing found in {text:?}");
+        prop_assert!(
+            !out.to_lowercase().contains(&part.to_lowercase()),
+            "{part:?} left {text:?} as {out:?}"
+        );
+        // What is left holds nothing a second pass would find.
+        prop_assert_eq!(filter.scrub(&out).1, 0, "{:?} -> {:?}", text, out);
+        Ok(())
+    }
+
+    /// Words that hold nothing protected, however they are put together.
+    const HARMLESS: &[&str] = &[
+        "GET ",
+        "443",
+        "v1.2.3",
+        "2026-12-22T03:12:44Z",
+        "203.0.113.7",
+        "203.0.113.7-203.0.113.9",
+        "1.0.168.192.in-addr.arpa",
+        "%2F",
+        "%252E",
+        "[.]",
+        "[dot]",
+        "(.)",
+        "hxxp://",
+        "0x1f",
+        "0755",
+        "3325256713",
+        "0xc633640b",
+        "2a01:4f8::1235",
+        "edge-fw-02",
+        " ",
+        ".",
+        ":",
+        "-",
+        "_",
+        "\\.",
+        "é",
+        "\u{3002}",
+        "%",
+        "%zz",
+        "[",
+        "]",
+        "()",
+        "example.net",
+    ];
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn no_spelling_of_a_protected_address_survives(
+            octets in (11u8..=223, any::<u8>(), any::<u8>(), any::<u8>()),
+            before in proptest::sample::select(BEFORE),
+            after in proptest::sample::select(AFTER),
+        ) {
+            let address = Ipv4Addr::new(octets.0, octets.1, octets.2, octets.3);
+            let filter = protecting(IpAddr::V4(address));
+            for spelling in v4_spellings(address) {
+                gone(&filter, &spelling, before, after)?;
+            }
+        }
+
+        #[test]
+        fn no_spelling_of_a_protected_ipv6_address_survives(
+            host in any::<u64>(),
+            subnet in any::<u16>(),
+            before in proptest::sample::select(BEFORE),
+            after in proptest::sample::select(AFTER),
+        ) {
+            let address =
+                Ipv6Addr::from((0x2a01_04f8u128 << 96) | (u128::from(subnet) << 64) | u128::from(host));
+            let filter = protecting(IpAddr::V6(address));
+            for spelling in v6_spellings(address) {
+                gone(&filter, &spelling, before, after)?;
+            }
+        }
+
+        #[test]
+        fn no_spelling_of_a_protected_name_survives(
+            name in "[g-z]{3,8}-[g-z]{2,4}-[0-9]{2}(\\.[g-z]{3,6}\\.example)?",
+            before in proptest::sample::select(BEFORE),
+            after in proptest::sample::select(AFTER),
+        ) {
+            let filter = OpsecFilter::new(&OpsecSnapshot {
+                networks: Vec::new(),
+                strings: vec![name.clone()],
+                internal_suffixes: Vec::new(),
+            });
+            let escaped: String = name.bytes().map(|b| format!("%{b:02x}")).collect();
+            let spellings = [
+                name.clone(),
+                name.to_uppercase(),
+                name.replace('-', "%2D"),
+                name.replace('-', "%252D").replace('.', "%2E"),
+                escaped.clone(),
+                escaped.replace('%', "%25"),
+                name.replace('.', "[.]"),
+                name.replace('.', "[dot]"),
+                name.replace('.', "(.)"),
+                name.replace('.', "\\."),
+                name.replace('.', "\u{3002}"),
+                name.replace('-', "\\u002d"),
+                name.replace('-', "&#45;"),
+                name.replace('-', "\u{ad}-"),
+                name.chars().map(|c| format!("{c}\\x00")).collect(),
+            ];
+            for spelling in spellings {
+                gone(&filter, &(spelling.clone(), spelling), before, after)?;
+            }
+        }
+
+        #[test]
+        fn text_without_protected_values_is_unchanged(
+            words in proptest::collection::vec(proptest::sample::select(HARMLESS), 0..24),
+        ) {
+            let filter = OpsecFilter::new(&OpsecSnapshot {
+                networks: vec![
+                    Cidr::host("45.155.205.99".parse().unwrap()),
+                    Cidr::host("2a01:4f8::1234".parse().unwrap()),
+                ],
+                strings: vec!["edge-fw-01".into()],
+                internal_suffixes: vec!["corp.example.com".into()],
+            });
+            let text = words.concat();
+            prop_assert_eq!(filter.scrub(&text), (text.clone(), 0));
+        }
+
+        #[test]
+        fn any_text_is_scrubbed_without_panic(text in any::<String>()) {
+            let filter = filter();
+            let _ = filter.scrub(&text);
+        }
     }
 }

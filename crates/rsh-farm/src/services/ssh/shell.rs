@@ -10,13 +10,11 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
 
 use parking_lot::Mutex;
 use rsh_base::{ConnInfo, Env};
 use rsh_clishell::cli::{CliDialect, CliPersona, CompiledCli};
 use rsh_clishell::cmd::{CmdDialect, CmdPersona, CompiledCmd};
-use rsh_clishell::engine::Stream;
 use rsh_clishell::event::TermSize;
 use rsh_clishell::hooks::{DenyFetch, FetchOutcome, HoneytokenHook, NoHoneytokens, SecretRequest};
 use rsh_clishell::shell::{CompiledShell, ShellDialect, ShellPersona};
@@ -26,15 +24,17 @@ use rsh_clishell::{
 };
 use rsh_profile::{ScopeKey, StateKey, StateStore};
 use serde_json::Value;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{Notify, OnceCell, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::actorfs::{SharedFs, Workspace, World};
+use super::departed::Gone;
 use super::descriptor::{
     CaptureSpec, EngineChoice, KIND_CLI_CONFIG, KIND_CLI_DIALECT, KIND_CMD_DIALECT,
     KIND_SHELL_DIALECT, KIND_SHELL_FS, KIND_VFS_MANIFEST, ServiceDescriptor, parse_octal,
 };
+use super::input::Holding;
 use super::telemetry::{HoneytokenPaths, Note, Telemetry, TokenCtx};
 use crate::services::DecoyContext;
 use crate::shared::auth::HoneyAuth;
@@ -70,6 +70,8 @@ enum Prepared {
 /// The command line of one service instance.
 pub struct CommandLine {
     engine: Prepared,
+    /// By account, in place of the shell engine's umask.
+    account_umasks: BTreeMap<String, u32>,
     facts: Value,
     limits: Limits,
     download: FetchOutcome,
@@ -302,6 +304,7 @@ impl CommandLine {
         }
         Ok(Self {
             engine,
+            account_umasks: BTreeMap::new(),
             facts,
             limits,
             download: spec.download_outcome.clone(),
@@ -346,10 +349,18 @@ impl CommandLine {
         self.world.as_ref().map(|w| w.max_bytes()).unwrap_or(0)
     }
 
-    /// The file-creation mask of the shell engine.
-    pub fn umask(&self) -> Option<u32> {
+    /// The umasks the protocol persona states by account: a session that runs as one of
+    /// them has it in place of the descriptor's, in the shell and the file transfers.
+    pub fn set_account_umasks(&mut self, masks: BTreeMap<String, u32>) {
+        self.account_umasks = masks;
+    }
+
+    /// The file-creation mask of a shell engine's session that runs as `login`.
+    pub fn umask_of(&self, login: &str) -> Option<u32> {
         match &self.engine {
-            Prepared::Shell { umask, .. } => Some(*umask),
+            Prepared::Shell { umask, .. } => {
+                Some(self.account_umasks.get(login).copied().unwrap_or(*umask))
+            }
             Prepared::Cli { .. } | Prepared::Cmd { .. } => None,
         }
     }
@@ -663,11 +674,17 @@ impl ConnRuntime {
                 }
                 let mut last = String::from("no login");
                 for login in candidates {
+                    let umask = self
+                        .cmd
+                        .account_umasks
+                        .get(&login)
+                        .copied()
+                        .unwrap_or(*umask);
                     let persona = ShellPersona {
                         facts: self.cmd.facts.clone(),
                         login,
                         cwd: cwd.clone(),
-                        umask: *umask,
+                        umask,
                         pid: None,
                     };
                     let params = SessionParams {
@@ -766,6 +783,19 @@ impl ConnRuntime {
         }
     }
 
+    /// A command line cut because it went on too long after its client had left.
+    fn overstayed(&self, channel: u32) -> RunEnd {
+        self.telemetry.send(Note::Anomaly {
+            protocol: "service",
+            code: "command_outlived_its_client".into(),
+            detail: format!(
+                "channel {channel}: still running when the time it has without its client \
+                 was up"
+            ),
+        });
+        RunEnd::Cancelled
+    }
+
     /// Runs an interactive session over `input` and `output` until it ends or the
     /// connection is cancelled.
     pub async fn interactive<R, W>(
@@ -781,15 +811,45 @@ impl ConnRuntime {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
+        self.interactive_outliving(channel, username, pty, window, None, None, input, output)
+            .await
+    }
+
+    /// [`ConnRuntime::interactive`] for a session that, with `gone`, outlives its client: it
+    /// is told when that has left and ends once it has read what the client sent. What it
+    /// holds of that is accounted in `held`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn interactive_outliving<R, W>(
+        &self,
+        channel: u32,
+        username: &str,
+        pty: Option<TermSize>,
+        window: Option<watch::Receiver<TermSize>>,
+        gone: Option<Gone>,
+        held: Option<Holding>,
+        input: R,
+        output: W,
+    ) -> Result<RunEnd, String>
+    where
+        R: AsyncRead + Unpin + Send,
+        W: AsyncWrite + Unpin + Send,
+    {
         if self.cancel.is_cancelled() {
             return Ok(RunEnd::Cancelled);
         }
         let _guard = self.active.enter();
         // The command line's futures are large: keep them on the heap.
         let mut session = Box::pin(self.open(channel, username, pty, window)).await?;
+        if let Some(gone) = &gone {
+            session.outlive(gone.left.clone());
+        }
+        if let Some(held) = held {
+            session.allow_input(Box::new(held));
+        }
         let end = tokio::select! {
             _ = Box::pin(session.run(input, output)) => RunEnd::Done(None),
             () = self.cancel.cancelled() => RunEnd::Cancelled,
+            () = Gone::overstayed(gone) => self.overstayed(channel),
         };
         self.keep_config(&session);
         self.telemetry.send(Note::Flush {
@@ -799,17 +859,26 @@ impl ConnRuntime {
         Ok(end)
     }
 
-    /// Runs one command and writes its output (with the dialect's delays) to `stdout` and
-    /// `stderr`.
-    pub async fn exec<W1, W2>(
+    /// Runs one command with `input` as its standard input, writing its output (with the
+    /// dialect's delays) to `stdout` and `stderr`. With `pty` (`ssh -t host command`) the
+    /// input goes through the terminal and both streams go to `stdout`, the terminal, with
+    /// the dialect's line endings. With `gone` (no terminal) the command outlives its
+    /// client.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn exec<R, W1, W2>(
         &self,
         channel: u32,
         username: &str,
         command: &[u8],
+        pty: Option<TermSize>,
+        gone: Option<Gone>,
+        held: Holding,
+        input: R,
         stdout: &mut W1,
         stderr: &mut W2,
     ) -> Result<RunEnd, String>
     where
+        R: AsyncRead + Unpin + Send,
         W1: AsyncWrite + Unpin + Send,
         W2: AsyncWrite + Unpin + Send,
     {
@@ -817,30 +886,17 @@ impl ConnRuntime {
             return Ok(RunEnd::Cancelled);
         }
         let _guard = self.active.enter();
-        let mut session = Box::pin(self.open(channel, username, None, None)).await?;
-        let max_delay = self.cmd.limits.max_delay_ms;
-        let work = async {
-            let result = Box::pin(session.exec(command)).await;
-            for chunk in &result.chunks {
-                let delay = chunk.delay_ms.min(max_delay);
-                if delay > 0 {
-                    tokio::time::sleep(Duration::from_millis(delay)).await;
-                }
-                let w: &mut (dyn AsyncWrite + Unpin + Send) = match chunk.stream {
-                    Stream::Stdout => stdout,
-                    Stream::Stderr => stderr,
-                };
-                if w.write_all(&chunk.bytes).await.is_err() {
-                    break;
-                }
-            }
-            let _ = stdout.flush().await;
-            let _ = stderr.flush().await;
-            result.exit_status
-        };
+        let mut session = Box::pin(self.open(channel, username, pty, None)).await?;
+        if let Some(gone) = &gone {
+            session.outlive(gone.left.clone());
+        }
+        session.allow_input(Box::new(held));
         let end = tokio::select! {
-            code = Box::pin(work) => RunEnd::Done(Some(code)),
+            r = Box::pin(session.exec_with_input(command, input, stdout, stderr)) => {
+                RunEnd::Done(Some(r.exit_status))
+            }
             () = self.cancel.cancelled() => RunEnd::Cancelled,
+            () = Gone::overstayed(gone) => self.overstayed(channel),
         };
         self.keep_config(&session);
         self.telemetry.send(Note::Flush {

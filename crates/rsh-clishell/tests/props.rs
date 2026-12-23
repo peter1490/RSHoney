@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use common::*;
 use proptest::prelude::*;
+use rsh_clishell::cmd;
 use rsh_clishell::shell::builtins::{apply_mode, parse_opts};
 use rsh_clishell::shell::syntax::{self, ParseLimits};
 use rsh_clishell::shell::{VPath, fnmatch, net, printf, text};
@@ -219,4 +220,320 @@ fn huge_globs_and_substitutions_are_bounded() {
     let input = format!("echo /*/*/*/* /*/* * * * * * * * *\n{nested}echo end\n").into_bytes();
     let (n, _) = run_session(s, input);
     assert!(n < 1 << 20);
+}
+
+/// Token soup from the shell language: every construct, unbalanced and nested at will.
+fn hostile_language() -> impl Strategy<Value = Vec<u8>> {
+    const TOKENS: &[&str] = &[
+        "[[",
+        "]]",
+        "((",
+        "))",
+        "<(",
+        ">(",
+        "$(",
+        "${",
+        "}",
+        "(",
+        ")",
+        "{",
+        "=(",
+        "+=(",
+        "[",
+        "]",
+        "]=",
+        "a",
+        "a[",
+        "${a[",
+        "${#a[",
+        "${!a[",
+        "@]}",
+        "*",
+        "?",
+        " ",
+        " ",
+        " ",
+        "\n",
+        ";",
+        ";;",
+        ";&",
+        "&",
+        "&&",
+        "||",
+        "|",
+        "<",
+        ">",
+        ">>",
+        "<<E\n",
+        "\nE\n",
+        "<<<",
+        "2>&1",
+        "=",
+        "==",
+        "=~",
+        "!=",
+        "-v",
+        "-z",
+        "-eq",
+        "!",
+        "'",
+        "\"",
+        "`",
+        "\\",
+        "$",
+        "#",
+        "~",
+        ",",
+        "..",
+        ":",
+        "%",
+        "/",
+        "^",
+        "if ",
+        "then ",
+        "fi",
+        "for ",
+        "in ",
+        "do ",
+        "done",
+        "while ",
+        "case ",
+        "esac",
+        "f() ",
+        "function ",
+        "declare -A ",
+        "local ",
+        "export ",
+        "unset ",
+        "read ",
+        "-r ",
+        "-a ",
+        "trap ",
+        "EXIT",
+        "INT",
+        "ERR",
+        "kill ",
+        "$$",
+        "%1",
+        "exec ",
+        "eval ",
+        "set -eux",
+        "IFS=",
+        "echo ",
+        "cat ",
+        "sleep 1",
+        "fg",
+        "bg",
+        "jobs",
+        "wait",
+        "printf ",
+        "stat -c ",
+        "%10n",
+        "sh -c ",
+        ". ",
+        "1",
+        "0",
+        "x",
+    ];
+    let token = prop_oneof![
+        8 => prop::sample::select(TOKENS).prop_map(|t| t.as_bytes().to_vec()),
+        1 => any::<u8>().prop_map(|b| vec![b]),
+    ];
+    prop::collection::vec(token, 0..80).prop_map(|v| v.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2048, .. ProptestConfig::default() })]
+
+    #[test]
+    fn extended_parser_never_panics(input in hostile_language(), depth in 0usize..24) {
+        let options = syntax::ParseOptions {
+            grammar: bash_like().dialect.grammar,
+            max_depth: depth,
+        };
+        let _ = syntax::parse_with(&input, ParseLimits { max_tokens: 512, max_commands: 64 }, &options);
+        let _ = syntax::parse_report(&input, ParseLimits { max_tokens: 512, max_commands: 64 }, &options);
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, .. ProptestConfig::default() })]
+
+    #[test]
+    fn extended_shell_survives_arbitrary_scripts(input in hostile_language()) {
+        let (h, _) = hooks();
+        let mut p = params(h);
+        p.limits = small_limits();
+        let limits = p.limits.clone();
+        let s = ShellSession::shell(bash_like(), shell_persona("root"), Box::new(fs()), p, opts(false)).expect("session");
+        let (n, commands) = run_session(s, input.clone());
+        prop_assert!(commands <= limits.max_commands_per_session);
+        prop_assert!(n <= bound(&input, &limits));
+    }
+}
+
+/// Text biased towards what matters to the `cmd` parser and built-ins.
+fn hostile_cmd() -> impl Strategy<Value = Vec<u8>> {
+    const TOKENS: &[&str] = &[
+        "&",
+        "&&",
+        "||",
+        "|",
+        "(",
+        ")",
+        "<",
+        ">",
+        ">>",
+        "2>",
+        "2>&1",
+        "1>&2",
+        "^",
+        "\"",
+        "'",
+        "`",
+        "%",
+        "%%",
+        "!",
+        "~",
+        ":",
+        "=",
+        "==",
+        "/",
+        "\\",
+        "*",
+        "?",
+        ".",
+        "..\\",
+        ",",
+        ";",
+        " ",
+        " ",
+        " ",
+        "\r",
+        "\r",
+        "\x03",
+        "C:",
+        "D:",
+        "nul",
+        "con",
+        "if ",
+        "not ",
+        "/i ",
+        "exist ",
+        "defined ",
+        "errorlevel ",
+        "equ ",
+        "gtr ",
+        "else ",
+        "for ",
+        "in ",
+        "do ",
+        "/f ",
+        "/r ",
+        "/l ",
+        "/d ",
+        "\"tokens=1* delims=, skip=1\" ",
+        "usebackq ",
+        "%i",
+        "%%a",
+        "%~i",
+        "(1,1,5)",
+        "echo ",
+        "set ",
+        "set /a ",
+        "set /p ",
+        "x",
+        "x=",
+        "cmd /c ",
+        "cmd /v:on /c ",
+        "dir ",
+        "/s ",
+        "/b ",
+        "type ",
+        "copy ",
+        "del ",
+        "/q ",
+        "md ",
+        "more ",
+        "findstr ",
+        "/r ",
+        "/c:",
+        "where ",
+        "cd ",
+        "exit ",
+        "/b ",
+        "net user ",
+        "whoami",
+        "ping 127.0.0.1",
+        "%CD:~0,-99%",
+        "%PATH:;=%",
+        "!x:*a=b!",
+        "0x",
+        "08",
+        "2147483647",
+        "<<",
+        ">>=",
+        "+=",
+        "/=",
+        "-",
+        "+",
+        "1",
+        "0",
+        "a",
+        "goto ",
+        "call ",
+        ":label",
+    ];
+    let token = prop_oneof![
+        8 => prop::sample::select(TOKENS).prop_map(|t| t.as_bytes().to_vec()),
+        1 => any::<u8>().prop_map(|b| vec![b]),
+    ];
+    prop::collection::vec(token, 0..80).prop_map(|v| v.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 2048, .. ProptestConfig::default() })]
+
+    #[test]
+    fn cmd_parser_never_panics(input in hostile_cmd(), depth in 0usize..24, max in 0usize..256) {
+        let text = String::from_utf8_lossy(&input).into_owned();
+        let lookup = |n: &str| n.len().is_multiple_of(2).then(|| format!("é{n}é"));
+        for delim in ['%', '!'] {
+            let out = cmd::parse::expand(&text, delim, &lookup, max);
+            prop_assert!(out.len() <= max);
+        }
+        let _ = cmd::parse::parse(&text, depth, 64);
+        let _ = cmd::parse::split_args(&text, depth % 2 == 0);
+        let _ = cmd::parse::split_name(&text, &|n| n.eq_ignore_ascii_case("echo"));
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, .. ProptestConfig::default() })]
+
+    #[test]
+    fn cmd_sessions_survive_arbitrary_input(input in hostile_cmd(), pty in any::<bool>()) {
+        let (h, _) = hooks();
+        let mut p = params(h);
+        p.limits = small_limits();
+        let limits = p.limits.clone();
+        let dialect = cmd::CmdDialect::from_yaml(&fixture("illustrative-cmd.yaml"))
+            .expect("parse cmd")
+            .compile(limits.template_fuel)
+            .expect("compile cmd");
+        let persona = cmd::CmdPersona {
+            facts: serde_json::json!({"hostname": "web01", "domain": "CORP", "users": []}),
+            user: "websvc".into(),
+            cwd: r"C:\inetpub\wwwroot".into(),
+            uid: 1000,
+            gid: 1000,
+        };
+        let spec: rsh_clishell::shell::FsSpec =
+            serde_yaml_ng::from_str(&fixture("illustrative-windows-fs.yaml")).expect("fs spec");
+        let files = rsh_clishell::shell::MemFs::from_spec(&spec, 8 << 20, 2_000).expect("fs");
+        let s = ShellSession::cmd(dialect, persona, Box::new(files), p, opts(pty)).expect("session");
+        let (n, commands) = run_session(s, input.clone());
+        prop_assert!(commands <= limits.max_commands_per_session);
+        prop_assert!(n <= bound(&input, &limits));
+    }
 }

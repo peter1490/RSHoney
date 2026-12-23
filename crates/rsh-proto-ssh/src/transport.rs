@@ -11,7 +11,8 @@ use crate::persona::PaddingFill;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DecodeError {
     BadLength(u32),
-    BadPadding,
+    /// `padding_length` as received.
+    BadPadding(u8),
     Mac,
     Compression,
 }
@@ -41,19 +42,20 @@ pub(crate) struct Compression {
 }
 
 impl Compression {
+    /// Starts a new stream. RFC 4253 §6.2: the context is initialised after each key
+    /// exchange, so a stream that is running is replaced, not continued.
     pub(crate) fn activate_inflate(&mut self) {
-        if self.stream.is_none() {
-            self.stream = Some(Zlib::Inflate(Box::new(flate2::Decompress::new(true))));
-        }
+        self.delayed = false;
+        self.stream = Some(Zlib::Inflate(Box::new(flate2::Decompress::new(true))));
     }
 
+    /// The same for the outgoing direction.
     pub(crate) fn activate_deflate(&mut self) {
-        if self.stream.is_none() {
-            self.stream = Some(Zlib::Deflate(Box::new(flate2::Compress::new(
-                flate2::Compression::new(6),
-                true,
-            ))));
-        }
+        self.delayed = false;
+        self.stream = Some(Zlib::Deflate(Box::new(flate2::Compress::new(
+            flate2::Compression::new(6),
+            true,
+        ))));
     }
 }
 
@@ -217,15 +219,15 @@ impl Decoder {
                 OpenError::Mac => DecodeError::Mac,
                 OpenError::Length => DecodeError::BadLength(len),
             })?;
-        let pad_u8 = *packet.get(4).ok_or(DecodeError::BadPadding)?;
+        let pad_u8 = *packet.get(4).ok_or(DecodeError::BadPadding(0))?;
         let pad = usize::from(pad_u8);
         if pad < 4 || pad.checked_add(1).is_none_or(|p| p > body_len) {
-            return Err(DecodeError::BadPadding);
+            return Err(DecodeError::BadPadding(pad_u8));
         }
         let payload_end = packet_end.saturating_sub(pad);
         let payload = packet
             .get(5..payload_end)
-            .ok_or(DecodeError::BadPadding)?
+            .ok_or(DecodeError::BadPadding(pad_u8))?
             .to_vec();
         buf.advance(total);
         let seq = self.seq;
@@ -394,6 +396,49 @@ mod tests {
         }
     }
 
+    /// RFC 4253 §6.2: each key exchange starts a new context, which a client that starts one
+    /// too must be able to read.
+    #[test]
+    fn a_key_exchange_starts_a_new_compression_context() {
+        let env = TestEnv::default();
+        let mut e = Encoder::new(PaddingFill::Random, 0);
+        let mut d = Decoder::new(35_000);
+        for round in 0..3u8 {
+            e.compression.activate_deflate();
+            d.compression.activate_inflate();
+            let mut fresh = Decoder::new(35_000);
+            fresh.compression.activate_inflate();
+            for i in 0..3u8 {
+                let payload = [round, i].repeat(300);
+                let mut out = Vec::new();
+                e.encode(&payload, &env, &mut out).expect("encode");
+                for reader in [&mut d, &mut fresh] {
+                    let mut buf = BytesMut::from(&out[..]);
+                    let got = reader.decode(&mut buf).expect("decode").expect("packet");
+                    assert_eq!(got.payload, payload, "{round} {i}");
+                }
+            }
+        }
+    }
+
+    /// A small packet may not inflate beyond the packet limit, by one byte or by a thousandfold.
+    #[test]
+    fn a_compressed_payload_is_held_to_the_packet_limit() {
+        for (size, ok) in [(35_000, true), (35_001, false), (30_000_000, false)] {
+            let mut e = Encoder::new(PaddingFill::Random, 0);
+            let mut d = Decoder::new(35_000);
+            e.compression.activate_deflate();
+            d.compression.activate_inflate();
+            let mut out = Vec::new();
+            e.encode(&vec![0; size], &TestEnv::default(), &mut out)
+                .expect("encode");
+            assert!(out.len() < 35_000);
+            let got = d.decode(&mut BytesMut::from(&out[..]));
+            assert_eq!(got.is_ok(), ok, "{size}");
+            assert!(ok || got == Err(DecodeError::Compression));
+        }
+    }
+
     #[test]
     fn compression_round_trip() {
         let env = TestEnv::default();
@@ -420,6 +465,6 @@ mod tests {
         assert!(matches!(d.decode(&mut buf), Err(DecodeError::BadLength(_))));
         let mut d = Decoder::new(35_000);
         let mut buf = BytesMut::from(&[0, 0, 0, 12, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..]);
-        assert_eq!(d.decode(&mut buf), Err(DecodeError::BadPadding));
+        assert_eq!(d.decode(&mut buf), Err(DecodeError::BadPadding(2)));
     }
 }

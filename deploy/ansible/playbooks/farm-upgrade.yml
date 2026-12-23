@@ -1,7 +1,14 @@
 ---
-# Rolling upgrade of farm nodes and twin hosts, one host at a time, with a
-# drain (deploy/runbooks/farm-upgrade.md). Sensors fail over to the other farm
-# nodes of their farm_nodes list while a node is drained.
+# Rolling upgrade of farm nodes and twin hosts, one host at a time
+# (deploy/runbooks/farm-upgrade.md). A farm node is stopped with SIGTERM, on
+# which rsh-farm drains: it stops accepting, lets sessions finish until
+# limits.drain_deadline_ms, cancels the rest and flushes its events. Sensors
+# move its sources to the other nodes of their farm_nodes list.
+#
+# Order of a release: the control plane first, then this playbook for the farm
+# nodes (they are the sensors' tunnel hub), then new sensor images in the same
+# window, then the twin hosts. A hub refuses a heartbeat that names a problem
+# it does not know, so hub and sensors move together, the hub first.
 #   ansible-playbook playbooks/farm-upgrade.yml --limit farm
 - name: Rolling upgrade
   hosts: farm:twin_host
@@ -9,27 +16,29 @@
   serial: 1
   max_fail_percentage: 0
   vars:
-    # ASSUMED interface of rsh-farm / rsh-twin (cross-crate request): a drain
-    # command that stops accepting new sessions and a status command that
-    # prints the number of active sessions.
-    upgrade_drain_cmd: "{{ ('farm' in group_names) | ternary('/usr/local/bin/rsh-farm drain', '/usr/local/bin/rsh-twin-agent drain') }}"
-    upgrade_sessions_cmd: "{{ ('farm' in group_names) | ternary('/usr/local/bin/rsh-farm sessions --count', '/usr/local/bin/rsh-twin-agent sessions --count') }}"
-    upgrade_drain_timeout: 900
+    # ops.listen of the farm role, and the agent the twin_host role gates.
+    upgrade_farm_ops: 127.0.0.1:9101
+    # The drained node is started once, after the reboot, and then checked.
+    farm_restart_on_change: false
+    upgrade_twin_agent: "{{ twin_host_agent_unit | default('rsh-twin-agent.service') }}"
   tasks:
-    - name: Drain (no new sessions)
-      ansible.builtin.command:
-        cmd: "{{ upgrade_drain_cmd }}"
-      changed_when: true
+    - name: Stop the farm node (it drains first)
+      when: "'farm' in group_names"
+      ansible.builtin.systemd_service:
+        name: rsh-farm.service
+        state: stopped
 
-    - name: Wait for active sessions to end
-      ansible.builtin.command:
-        cmd: "{{ upgrade_sessions_cmd }}"
-      register: upgrade_sessions
-      changed_when: false
-      until: upgrade_sessions.stdout | trim == '0'
-      retries: "{{ (upgrade_drain_timeout / 15) | int }}"
-      delay: 15
-      failed_when: false
+    # The agent is not part of this repository yet: a host without it has
+    # nothing to stop.
+    - name: Look for the twin agent
+      when: "'twin_host' in group_names"
+      ansible.builtin.service_facts:
+
+    - name: Stop the twin agent
+      when: "'twin_host' in group_names and upgrade_twin_agent in ansible_facts.services"
+      ansible.builtin.systemd_service:
+        name: "{{ upgrade_twin_agent }}"
+        state: stopped
 
     - name: Upgrade packages
       ansible.builtin.apt:
@@ -41,6 +50,11 @@
         name: "{{ item }}"
       loop: "{{ ['base'] + (('farm' in group_names) | ternary(['farm'], ['twin_host'])) }}"
 
+    # Left to the end of the play, a handler would restart a service after the
+    # checks below and nothing would look at it again.
+    - name: Apply what the roles changed before the reboot
+      ansible.builtin.meta: flush_handlers
+
     - name: Reboot
       ansible.builtin.reboot:
         reboot_timeout: 900
@@ -51,7 +65,30 @@
         cmd: /usr/local/sbin/rsh-twin-egress-selftest /etc/rsh/twin/selftest.conf
       changed_when: false
 
-    - name: Services are up
+    - name: Start the farm node
+      when: "'farm' in group_names"
       ansible.builtin.systemd_service:
-        name: "{{ ('farm' in group_names) | ternary('rsh-farm.service', 'rsh-twin-agent.service') }}"
+        name: rsh-farm.service
+        state: started
+
+    - name: Wait until the farm node serves again
+      when: "'farm' in group_names"
+      ansible.builtin.uri:
+        url: "http://{{ upgrade_farm_ops }}/readyz"
+      register: upgrade_ready
+      until: upgrade_ready.status | default(0) == 200
+      retries: 30
+      delay: 5
+
+    - name: Replace the sensors in this window
+      when: "'farm' in group_names and inventory_hostname == ansible_play_hosts_all | select('in', groups['farm']) | list | last"
+      ansible.builtin.debug:
+        msg: >-
+          The farm nodes (the tunnel hubs) are upgraded. Replace the sensors now,
+          if this release changes rsh-edge (runbooks/farm-upgrade.md).
+
+    - name: Start the twin agent
+      when: "'twin_host' in group_names and upgrade_twin_agent in ansible_facts.services"
+      ansible.builtin.systemd_service:
+        name: "{{ upgrade_twin_agent }}"
         state: started

@@ -1,5 +1,5 @@
-//! TLS 1.3 server handshake (RFC 8446), full (EC)DHE handshake with optional
-//! HelloRetryRequest. PSK resumption and 0-RTT are refused (tickets may still be issued).
+//! TLS 1.3 server handshake (RFC 8446): (EC)DHE, optional HelloRetryRequest, and PSK
+//! resumption (`psk_dhe_ke`) when the persona asks for it. 0-RTT is refused.
 
 use crate::codec::{Writer, handshake_message};
 use crate::codes::ExtensionType;
@@ -11,9 +11,11 @@ use crate::hello::ClientHelloInfo;
 use crate::identity::ServerIdentity;
 use crate::kx;
 use crate::negotiate as neg;
-use crate::persona::{CompatCcs, Preference, SniAck, TlsPersona, When};
+use crate::persona::{CompatCcs, ExtensionRule, Preference, Reaction, SniAck, TlsPersona, When};
+use crate::psk;
 use crate::record::{AeadKey, Cipher, DirState};
 use crate::server::{Established, Tls13Keys};
+use crate::session::{SessionCache, SessionKey, StoredSession, Ticket13};
 use crate::suites::{Bulk, SuiteInfo};
 
 /// `ServerHello.random` of a HelloRetryRequest (SHA-256 of "HelloRetryRequest").
@@ -22,23 +24,24 @@ pub(crate) const HRR_RANDOM: [u8; 32] = [
     0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2, 0xc8, 0xa8, 0x33, 0x9c,
 ];
 
-/// Handshake-stage secrets of the RFC 8446 §7.1 key schedule (no PSK).
+/// Handshake-stage secrets of the RFC 8446 §7.1 key schedule.
 pub(crate) struct HandshakeSecrets {
     pub handshake_secret: Vec<u8>,
     pub client: Vec<u8>,
     pub server: Vec<u8>,
 }
 
-/// Derives the handshake secret and both handshake traffic secrets from the (EC)DHE shared
-/// secret and the transcript hash through ServerHello.
+/// Derives the handshake secret and both handshake traffic secrets from the PSK (when
+/// resuming), the (EC)DHE shared secret and the transcript hash through ServerHello.
 pub(crate) fn handshake_secrets(
     hash: HashAlg,
+    psk: Option<&[u8]>,
     shared: &[u8],
     th_server_hello: &[u8],
 ) -> HandshakeSecrets {
     let zeros = vec![0u8; hash.output_len()];
     let empty_hash = hash.hash(&[]);
-    let early = hkdf_extract(hash, &[], &zeros);
+    let early = hkdf_extract(hash, &[], psk.unwrap_or(&zeros));
     let derived = derive_secret(hash, &early, b"derived", &empty_hash);
     let handshake_secret = hkdf_extract(hash, &derived, shared);
     let client = derive_secret(hash, &handshake_secret, b"c hs traffic", th_server_hello);
@@ -143,12 +146,14 @@ fn missing(persona: &TlsPersona, t: u16) -> Fail {
 }
 
 fn check_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    // A hello that may resume needs signature_algorithms only if it does not.
+    let may_resume = persona.sessions.tls13_psk_resumption && ch.has_extension(ext::PRE_SHARED_KEY);
     for t in [
         ext::SUPPORTED_GROUPS,
         ext::KEY_SHARE,
         ext::SIGNATURE_ALGORITHMS,
     ] {
-        if !ch.has_extension(t) {
+        if !ch.has_extension(t) && !(may_resume && t == ext::SIGNATURE_ALGORITHMS) {
             return Err(missing(persona, t));
         }
     }
@@ -193,14 +198,27 @@ fn server_hello_message(
     handshake_message(hs::SERVER_HELLO, &w.finish()?)
 }
 
+/// RFC 8446 §5.1: a message that is followed by a change of keys ends its record. A hello that
+/// does not is refused before anything is answered, a HelloRetryRequest included, as OpenSSL
+/// 3.0.13 does.
+fn ends_its_record<S: rsh_base::Io>(conn: &Conn<'_, S>) -> Result<(), Fail> {
+    if conn.hs_buf.is_empty() {
+        Ok(())
+    } else {
+        Err(conn.unexpected(content::HANDSHAKE, None))
+    }
+}
+
 pub(crate) async fn handshake<S: rsh_base::Io>(
     conn: &mut Conn<'_, S>,
     identity: &ServerIdentity,
     first: ClientHelloInfo,
+    cache: Option<&SessionCache>,
 ) -> Result<Established, Fail> {
     let persona = conn.persona;
     let env = conn.env;
     conn.version = Some(0x0304);
+    ends_its_record(conn)?;
     check_hello(persona, &first)?;
 
     let suite: &'static SuiteInfo = neg::select_suite_13(persona, &first).ok_or_else(|| {
@@ -265,6 +283,9 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             conn.flush().await?;
             hello_retry = true;
             initial_client_hello_raw = Some(ch_raw.clone());
+            if ch.has_extension(ext::EARLY_DATA) {
+                conn.early_data_budget = persona.limits.max_early_data;
+            }
 
             // Second ClientHello (a compatibility CCS may precede it).
             let raw2 = loop {
@@ -287,8 +308,10 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                         &persona.reactions.malformed_hello,
                     )
                 })?;
+            conn.early_data_budget = 0;
             conn.client_hello = Some(Box::new(ch2.clone()));
             conn.client_hello_raw = Some(raw2.clone());
+            ends_its_record(conn)?;
             check_hello(persona, &ch2)?;
             let bad = || {
                 Fail::react(
@@ -316,16 +339,38 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             g
         }
     };
+    let resumption = if persona.sessions.tls13_psk_resumption {
+        psk::select(&psk::Offer {
+            persona,
+            cache,
+            env,
+            hello: &ch,
+            hello_raw: &ch_raw,
+            transcript: &conn.transcript,
+            suite,
+        })?
+    } else {
+        None
+    };
     conn.transcript.extend_from_slice(&ch_raw);
 
     let (entry, sni_matched) = neg::select_identity(conn, identity, &ch)?;
     let alpn = neg::select_alpn(conn, &ch)?;
-    let (sig_scheme, cert) = neg::select_sig_13(persona, &ch, entry).ok_or_else(|| {
-        Fail::react(
-            TlsErrorKind::NoCommonSignature,
-            &persona.reactions.no_common_signature,
-        )
-    })?;
+    // A resumed handshake proves knowledge of the PSK instead of holding a certificate.
+    let auth = match resumption {
+        Some(_) => None,
+        None => {
+            if !ch.has_extension(ext::SIGNATURE_ALGORITHMS) {
+                return Err(missing(persona, ext::SIGNATURE_ALGORITHMS));
+            }
+            Some(neg::select_sig_13(persona, &ch, entry).ok_or_else(|| {
+                Fail::react(
+                    TlsErrorKind::NoCommonSignature,
+                    &persona.reactions.no_common_signature,
+                )
+            })?)
+        }
+    };
 
     let share = ch
         .key_shares
@@ -367,6 +412,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                 w.finish().ok()
             }
             ext::COOKIE => None,
+            ext::PRE_SHARED_KEY => resumption.as_ref().map(|r| r.index.to_be_bytes().to_vec()),
             _ => Some(data.unwrap_or_default()),
         }
     });
@@ -386,7 +432,12 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         handshake_secret: hs_secret,
         client: c_hs,
         server: s_hs,
-    } = handshake_secrets(hash, &shared, &th_sh);
+    } = handshake_secrets(
+        hash,
+        resumption.as_ref().map(|r| r.psk.as_slice()),
+        &shared,
+        &th_sh,
+    );
     let s_state = traffic_state(hash, suite.bulk, &s_hs)
         .ok_or_else(|| Fail::internal("key setup", persona))?;
     let c_state = traffic_state(hash, suite.bulk, &c_hs)
@@ -394,19 +445,21 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     conn.set_write(s_state)?;
 
     // EncryptedExtensions.
+    let ee_rules: &[ExtensionRule] = resumption
+        .as_ref()
+        .and(persona.encrypted_extensions_resumption.as_deref())
+        .unwrap_or(&persona.encrypted_extensions);
     let mfl = neg::max_fragment_code(&ch).filter(|_| {
-        persona
-            .encrypted_extensions
+        ee_rules
             .iter()
             .any(|r| r.ext_type.0 == ext::MAX_FRAGMENT_LENGTH)
     });
     let rsl = neg::client_record_size_limit(&ch).filter(|_| {
-        persona
-            .encrypted_extensions
+        ee_rules
             .iter()
             .any(|r| r.ext_type.0 == ext::RECORD_SIZE_LIMIT)
     });
-    let ee_exts = neg::build_extensions(&persona.encrypted_extensions, &ch, |rule| {
+    let ee_exts = neg::build_extensions(ee_rules, &ch, |rule| {
         let data = rule.data.clone();
         match rule.ext_type.0 {
             ext::SERVER_NAME => {
@@ -455,78 +508,81 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
     )?;
     conn.queue_handshake(ee);
 
-    // Certificate. The leaf entry carries, in persona order, the OCSP staple and the SCT
-    // list the client asked for.
-    let mut leaf_exts: Vec<(u16, Vec<u8>)> = Vec::new();
-    for rule in &persona.encrypted_extensions {
-        let t = rule.ext_type.0;
-        if !matches!(t, ext::STATUS_REQUEST | ext::SCT) || !neg::offered(&ch, t) {
-            continue;
+    let sig_scheme = auth.as_ref().map(|(scheme, _)| *scheme);
+    if let Some((sig_scheme, cert)) = auth {
+        // Certificate. The leaf entry carries, in persona order, the OCSP staple and the SCT
+        // list the client asked for.
+        let mut leaf_exts: Vec<(u16, Vec<u8>)> = Vec::new();
+        for rule in &persona.encrypted_extensions {
+            let t = rule.ext_type.0;
+            if !matches!(t, ext::STATUS_REQUEST | ext::SCT) || !neg::offered(&ch, t) {
+                continue;
+            }
+            if t == ext::STATUS_REQUEST
+                && let Some(ocsp) = &cert.ocsp_response
+            {
+                let mut b = Writer::new();
+                b.u8(1).vec24(|w| {
+                    w.bytes(ocsp);
+                });
+                leaf_exts.push((t, enc(b.finish(), persona, "CertificateStatus")?));
+            }
+            if t == ext::SCT
+                && let Some(list) = rule.data.as_ref().or(cert.sct_list.as_ref())
+            {
+                leaf_exts.push((t, list.clone()));
+            }
         }
-        if t == ext::STATUS_REQUEST
-            && let Some(ocsp) = &cert.ocsp_response
-        {
-            let mut b = Writer::new();
-            b.u8(1).vec24(|w| {
-                w.bytes(ocsp);
-            });
-            leaf_exts.push((t, enc(b.finish(), persona, "CertificateStatus")?));
-        }
-        if t == ext::SCT
-            && let Some(list) = rule.data.as_ref().or(cert.sct_list.as_ref())
-        {
-            leaf_exts.push((t, list.clone()));
-        }
-    }
-    let mut w = Writer::new();
-    w.u8(0).vec24(|w| {
-        for (i, c) in cert.chain.iter().enumerate() {
-            w.vec24(|w| {
-                w.bytes(c);
-            });
-            w.vec16(|w| {
-                if i == 0 {
-                    for (t, body) in &leaf_exts {
-                        w.u16(*t).vec16(|w| {
-                            w.bytes(body);
-                        });
+        let mut w = Writer::new();
+        w.u8(0).vec24(|w| {
+            for (i, c) in cert.chain.iter().enumerate() {
+                w.vec24(|w| {
+                    w.bytes(c);
+                });
+                w.vec16(|w| {
+                    if i == 0 {
+                        for (t, body) in &leaf_exts {
+                            w.u16(*t).vec16(|w| {
+                                w.bytes(body);
+                            });
+                        }
                     }
-                }
-            });
-        }
-    });
-    let certificate = enc(
-        handshake_message(hs::CERTIFICATE, &enc(w.finish(), persona, "Certificate")?),
-        persona,
-        "Certificate",
-    )?;
-    conn.queue_handshake(certificate);
+                });
+            }
+        });
+        let certificate = enc(
+            handshake_message(hs::CERTIFICATE, &enc(w.finish(), persona, "Certificate")?),
+            persona,
+            "Certificate",
+        )?;
+        conn.queue_handshake(certificate);
 
-    // CertificateVerify.
-    let mut signed = vec![0x20u8; 64];
-    signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
-    signed.extend_from_slice(&conn.transcript_hash(hash));
-    let sig = cert.key.sign(sig_scheme, &signed, env).map_err(|e| {
-        Fail::react(
-            TlsErrorKind::Unimplemented {
-                what: format!("signature: {e}"),
-            },
-            &persona.reactions.no_common_signature,
-        )
-    })?;
-    let mut w = Writer::new();
-    w.u16(sig_scheme).vec16(|w| {
-        w.bytes(&sig);
-    });
-    let cv = enc(
-        handshake_message(
-            hs::CERTIFICATE_VERIFY,
-            &enc(w.finish(), persona, "CertificateVerify")?,
-        ),
-        persona,
-        "CertificateVerify",
-    )?;
-    conn.queue_handshake(cv);
+        // CertificateVerify.
+        let mut signed = vec![0x20u8; 64];
+        signed.extend_from_slice(b"TLS 1.3, server CertificateVerify\x00");
+        signed.extend_from_slice(&conn.transcript_hash(hash));
+        let sig = cert.key.sign(sig_scheme, &signed, env).map_err(|e| {
+            Fail::react(
+                TlsErrorKind::Unimplemented {
+                    what: format!("signature: {e}"),
+                },
+                &persona.reactions.no_common_signature,
+            )
+        })?;
+        let mut w = Writer::new();
+        w.u16(sig_scheme).vec16(|w| {
+            w.bytes(&sig);
+        });
+        let cv = enc(
+            handshake_message(
+                hs::CERTIFICATE_VERIFY,
+                &enc(w.finish(), persona, "CertificateVerify")?,
+            ),
+            persona,
+            "CertificateVerify",
+        )?;
+        conn.queue_handshake(cv);
+    }
 
     // Finished.
     let s_verify = finished_verify_data(hash, &s_hs, &conn.transcript_hash(hash));
@@ -545,17 +601,35 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         exporter,
         ..
     } = app_secrets(hash, &hs_secret, &th_sf);
+    // Everything after the server's Finished, alerts about the client's flight included, is
+    // under the application keys (RFC 8446 §7.3).
+    conn.set_write(
+        traffic_state(hash, suite.bulk, &s_ap)
+            .ok_or_else(|| Fail::internal("key setup", persona))?,
+    )?;
 
     // Client Finished.
     conn.read = c_state;
     if ch.has_extension(ext::EARLY_DATA) {
         conn.early_data_budget = persona.limits.max_early_data;
     }
-    let mut ccs_seen = 0u8;
+    let mut ccs_seen = 0u32;
     let fin = loop {
         match conn.next_message().await? {
-            Msg::Ccs if ccs_seen == 0 => ccs_seen = 1,
-            Msg::Ccs => return Err(conn.unexpected(content::CHANGE_CIPHER_SPEC, None)),
+            Msg::Ccs => {
+                ccs_seen = ccs_seen.saturating_add(1);
+                if ccs_seen > 1 {
+                    let unexpected = || conn.unexpected(content::CHANGE_CIPHER_SPEC, None);
+                    match &persona.reactions.tls13_repeated_ccs {
+                        Some(Reaction::Continue)
+                            if ccs_seen <= persona.limits.max_empty_records => {}
+                        Some(Reaction::Continue) | None => return Err(unexpected()),
+                        Some(reaction) => {
+                            return Err(Fail::react(unexpected().kind, reaction));
+                        }
+                    }
+                }
+            }
             Msg::Handshake {
                 typ: hs::FINISHED,
                 raw,
@@ -566,29 +640,41 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         }
     };
     conn.early_data_budget = 0;
+    // The application keys follow the Finished: nothing else may share its record.
+    ends_its_record(conn)?;
     let c_verify = finished_verify_data(hash, &c_hs, &th_sf);
-    if !ct_eq(fin.get(4..).unwrap_or(&[]), &c_verify) {
+    let sent = fin.get(4..).unwrap_or(&[]);
+    if !ct_eq(sent, &c_verify) {
         return Err(Fail::react(
             TlsErrorKind::BadFinished,
-            &persona.reactions.bad_finished,
+            persona.reactions.for_finished(sent.len(), c_verify.len()),
         ));
     }
     conn.transcript.extend_from_slice(&fin);
 
     conn.read = traffic_state(hash, suite.bulk, &c_ap)
         .ok_or_else(|| Fail::internal("key setup", persona))?;
-    conn.set_write(
-        traffic_state(hash, suite.bulk, &s_ap)
-            .ok_or_else(|| Fail::internal("key setup", persona))?,
-    )?;
 
-    // NewSessionTicket messages. Resumption is not accepted, so the tickets are opaque random
-    // bytes of the persona's length.
-    for i in 0..persona.sessions.tls13_ticket_count {
+    // NewSessionTicket messages. The tickets are opaque random bytes of the persona's length;
+    // with resumption on, each names a session in the cache.
+    let rules = &persona.sessions;
+    let ticket_count = resumption
+        .as_ref()
+        .and(rules.tls13_ticket_count_on_resumption)
+        .unwrap_or(rules.tls13_ticket_count);
+    let store = cache.filter(|_| rules.tls13_psk_resumption && rules.tls13_ticket_lifetime > 0);
+    let resumption_master =
+        psk::resumption_master_secret(hash, &hs_secret, &conn.transcript_hash(hash));
+    let issued_ms = psk::unix_millis(env);
+    let origin_ms = resumption.as_ref().map_or(issued_ms, |r| r.origin_ms);
+    for i in 0..ticket_count {
         let mut age_add = [0u8; 4];
         env.fill_random(&mut age_add);
-        let mut ticket = vec![0u8; usize::from(persona.sessions.ticket_len)];
-        env.fill_random(&mut ticket);
+        let ticket = identity.new_ticket(
+            persona.sessions.ticket_len,
+            persona.sessions.ticket_key_name_len,
+            env,
+        );
         let nonce_len = usize::from(persona.sessions.tls13_ticket_nonce_len);
         let counter = u64::from(i).to_be_bytes();
         let mut nonce = vec![0u8; nonce_len];
@@ -614,6 +700,25 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             "NewSessionTicket",
         )?;
         conn.queue_handshake(nst);
+        if let Some(cache) = store {
+            cache.insert(
+                SessionKey::Ticket13(&ticket),
+                StoredSession {
+                    persona: persona.name.clone(),
+                    version: 0x0304,
+                    suite: suite.code,
+                    master: psk::ticket_psk(hash, &resumption_master, &nonce),
+                    ems: false,
+                    ticket13: Some(Ticket13 {
+                        age_add: u32::from_be_bytes(age_add),
+                        issued_ms,
+                        origin_ms,
+                    }),
+                    created: rsh_base::unix_seconds(env),
+                    sni: ch.sni.clone(),
+                },
+            );
+        }
     }
     conn.flush().await?;
 
@@ -646,7 +751,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         version: 0x0304,
         suite: suite.code,
         group: Some(group),
-        sig_scheme: Some(sig_scheme),
+        sig_scheme,
         alpn,
         sni_matched,
         ems: false,
@@ -661,7 +766,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             server_secret: s_ap,
         }),
         max_fragment,
-        resumed: false,
+        resumed: resumption.is_some(),
         secure_renegotiation: false,
         client_verify: Vec::new(),
         server_verify: Vec::new(),

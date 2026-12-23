@@ -17,6 +17,12 @@ pub enum ArithError {
     DivisionByZero { token: String },
     #[error("expression recursion level exceeded")]
     TooDeep,
+    /// An unset variable where [`ArithEnv::require_set`] says it is an error.
+    #[error("{name}: unbound variable")]
+    Unbound { name: String },
+    /// [`ArithEnv::charge`] refused: the evaluation ends without a message of its own.
+    #[error("evaluation abandoned")]
+    Exhausted,
 }
 
 impl ArithError {
@@ -26,6 +32,8 @@ impl ArithError {
             Self::Syntax { .. } => "syntax_error",
             Self::DivisionByZero { .. } => "division_by_zero",
             Self::TooDeep => "recursion_limit",
+            Self::Unbound { .. } => "unbound",
+            Self::Exhausted => "exhausted",
         }
     }
 
@@ -33,7 +41,8 @@ impl ArithError {
     pub fn token(&self) -> &str {
         match self {
             Self::Syntax { token } | Self::DivisionByZero { token } => token,
-            Self::TooDeep => "",
+            Self::TooDeep | Self::Exhausted => "",
+            Self::Unbound { name } => name,
         }
     }
 }
@@ -44,12 +53,31 @@ pub trait ArithEnv {
     fn get_var(&mut self, name: &str) -> Option<String>;
     /// Assigns a variable.
     fn set_var(&mut self, name: &str, value: i64);
+    /// Whether `name[…]` takes its subscript as a string.
+    fn is_assoc(&mut self, _name: &str) -> bool {
+        false
+    }
+    /// Value of `name[key]`.
+    fn get_element(&mut self, _name: &str, _key: &str) -> Option<String> {
+        None
+    }
+    /// Assigns `name[key]`.
+    fn set_element(&mut self, _name: &str, _key: &str, _value: i64) {}
+    /// Whether reading an unset variable is an error (`set -u`).
+    fn require_set(&self) -> bool {
+        false
+    }
+    /// Told of `n` units of work before it is done; `false` stops the evaluation.
+    fn charge(&mut self, _n: u64) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum T {
     Num(i64),
-    Name(String),
+    /// A variable, with the text of its subscript.
+    Name(String, Option<String>),
     Op(&'static str),
 }
 
@@ -147,8 +175,28 @@ fn lex(src: &str) -> Result<Vec<Tok>, ArithError> {
             {
                 j += 1;
             }
+            let name = src.get(i..j).unwrap_or_default().to_owned();
+            let mut sub = None;
+            if b.get(j) == Some(&b'[') {
+                let mut depth = 0usize;
+                let close = b.iter().enumerate().skip(j).find(|(_, c)| {
+                    match c {
+                        b'[' => depth += 1,
+                        b']' => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let Some((close, _)) = close else {
+                    return Err(ArithError::Syntax {
+                        token: rest.to_owned(),
+                    });
+                };
+                sub = Some(src.get(j + 1..close).unwrap_or_default().to_owned());
+                j = close + 1;
+            }
             out.push(Tok {
-                t: T::Name(src.get(i..j).unwrap_or_default().to_owned()),
+                t: T::Name(name, sub),
                 at: i,
             });
             i = j;
@@ -220,11 +268,34 @@ impl P<'_, '_> {
         self.depth = self.depth.saturating_sub(1);
     }
 
-    fn var_value(&mut self, name: &str) -> R {
+    /// Turns the subscript of `name[…]` into the element's key, once per use.
+    fn key(&mut self, name: &str, sub: Option<&str>) -> Result<Option<String>, ArithError> {
+        let Some(sub) = sub else {
+            return Ok(None);
+        };
+        if self.noeval > 0 || self.env.is_assoc(name) {
+            return Ok(Some(sub.to_owned()));
+        }
+        self.enter()?;
+        let r = eval_inner(sub, &mut *self.env, self.max_depth, self.depth);
+        self.leave();
+        Ok(Some(r?.to_string()))
+    }
+
+    fn var_value(&mut self, name: &str, key: Option<&str>) -> R {
         if self.noeval > 0 {
             return Ok(0);
         }
-        let Some(v) = self.env.get_var(name) else {
+        let v = match key {
+            None => self.env.get_var(name),
+            Some(k) => self.env.get_element(name, k),
+        };
+        let Some(v) = v else {
+            if self.env.require_set() {
+                return Err(ArithError::Unbound {
+                    name: name.to_owned(),
+                });
+            }
             return Ok(0);
         };
         if v.trim().is_empty() {
@@ -240,9 +311,12 @@ impl P<'_, '_> {
         r
     }
 
-    fn set(&mut self, name: &str, v: i64) {
+    fn set(&mut self, name: &str, key: Option<&str>, v: i64) {
         if self.noeval == 0 {
-            self.env.set_var(name, v);
+            match key {
+                None => self.env.set_var(name, v),
+                Some(k) => self.env.set_element(name, k, v),
+            }
         }
     }
 
@@ -262,8 +336,12 @@ impl P<'_, '_> {
     }
 
     fn assign_inner(&mut self) -> R {
-        if let (Some(Tok { t: T::Name(n), .. }), Some(Tok { t: T::Op(op), .. })) =
-            (self.toks.get(self.i), self.toks.get(self.i + 1))
+        if let (
+            Some(Tok {
+                t: T::Name(n, sub), ..
+            }),
+            Some(Tok { t: T::Op(op), .. }),
+        ) = (self.toks.get(self.i), self.toks.get(self.i + 1))
         {
             let op: &'static str = op;
             let compound = match op {
@@ -281,18 +359,19 @@ impl P<'_, '_> {
                 _ => None,
             };
             if let Some(bin) = compound {
-                let name = n.clone();
+                let (name, sub) = (n.clone(), sub.clone());
                 let op_at = self.i + 1;
                 self.i += 2;
                 let rhs = self.assign()?;
+                let key = self.key(&name, sub.as_deref())?;
                 let v = match bin {
                     None => rhs,
                     Some(b) => {
-                        let cur = self.var_value(&name)?;
+                        let cur = self.var_value(&name, key.as_deref())?;
                         self.binop(b, cur, rhs, op_at)?
                     }
                 };
-                self.set(&name, v);
+                self.set(&name, key.as_deref(), v);
                 return Ok(v);
             }
         }
@@ -475,18 +554,22 @@ impl P<'_, '_> {
             }
             Some(op @ ("++" | "--")) => {
                 self.i += 1;
-                let Some(Tok { t: T::Name(n), .. }) = self.toks.get(self.i) else {
+                let Some(Tok {
+                    t: T::Name(n, sub), ..
+                }) = self.toks.get(self.i)
+                else {
                     return Err(self.err_here());
                 };
-                let n = n.clone();
+                let (n, sub) = (n.clone(), sub.clone());
                 self.i += 1;
-                let cur = self.var_value(&n)?;
+                let key = self.key(&n, sub.as_deref())?;
+                let cur = self.var_value(&n, key.as_deref())?;
                 let v = if op == "++" {
                     cur.wrapping_add(1)
                 } else {
                     cur.wrapping_sub(1)
                 };
-                self.set(&n, v);
+                self.set(&n, key.as_deref(), v);
                 Ok(v)
             }
             _ => self.postfix(),
@@ -499,17 +582,20 @@ impl P<'_, '_> {
                 self.i += 1;
                 Ok(n)
             }
-            Some(Tok { t: T::Name(n), .. }) => {
+            Some(Tok {
+                t: T::Name(n, sub), ..
+            }) => {
                 self.i += 1;
-                let cur = self.var_value(&n)?;
+                let key = self.key(&n, sub.as_deref())?;
+                let cur = self.var_value(&n, key.as_deref())?;
                 match self.peek_op() {
                     Some("++") => {
                         self.i += 1;
-                        self.set(&n, cur.wrapping_add(1));
+                        self.set(&n, key.as_deref(), cur.wrapping_add(1));
                     }
                     Some("--") => {
                         self.i += 1;
-                        self.set(&n, cur.wrapping_sub(1));
+                        self.set(&n, key.as_deref(), cur.wrapping_sub(1));
                     }
                     _ => {}
                 }
@@ -543,6 +629,11 @@ fn ipow(mut base: i64, mut exp: i64) -> i64 {
 fn eval_inner(src: &str, env: &mut dyn ArithEnv, max_depth: usize, depth: usize) -> R {
     if depth > max_depth {
         return Err(ArithError::TooDeep);
+    }
+    // A variable's value is evaluated wherever it is named, so the same text can be read
+    // very many times over.
+    if !env.charge((src.len() as u64).saturating_mul(2).saturating_add(64)) {
+        return Err(ArithError::Exhausted);
     }
     let toks = lex(src)?;
     if toks.is_empty() {

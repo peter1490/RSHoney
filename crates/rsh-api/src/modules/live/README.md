@@ -21,7 +21,7 @@ address and the decoy, never attacker text. The session action `watch` creates a
 
 | Port | Default | Production |
 |---|---|---|
-| `dyn PinNotifier` | `MemoryPinNotifier` (keeps notifications) | delivery engine of `rsh-publish` (chat, e-mail) |
+| `dyn PinNotifier` | `MemoryPinNotifier` (keeps notifications) | the outbound queue (`crate::outbound`), posting to the `[delivery.notifications]` receiver; `not_configured` without one |
 | `Repository<Stored<Pin>>` | memory (100 000) | `rsh-store` |
 
 ## Tests

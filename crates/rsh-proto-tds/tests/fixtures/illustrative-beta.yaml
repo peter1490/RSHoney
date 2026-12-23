@@ -25,7 +25,7 @@ prelogin:
     - { token: 1, value: encryption }
     - { token: 2, value: { hex: "4245544100" } }        # instance "BETA"
     - { token: 3, value: { random: { len: 4 } }, when: client_sent }
-    - { token: 4, value: { hex: "00" } }
+    - { token: 4, value: { hex: "00" }, when: client_sent }
     - { token: 6, value: { hex: "00" }, when: client_sent }
   max_options: 16
   on_malformed:
@@ -56,7 +56,7 @@ login:
   malformed: { close: true }
   versions:
     - { min_client: 0x74000004, answer: 0x74000004 }
-    - { min_client: 0x71000001, answer: 0x71000001 }
+    - { min_client: 0x71000000, answer: 0x71000001 }
   login_ack: { interface: 1, prog_name: "Beta Example DB", prog_version: "07070707" }
   success:
     - env_change: { type: 1, new: "{database}", old: "{database}" }

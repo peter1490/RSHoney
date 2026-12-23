@@ -146,10 +146,12 @@ passive:
   epsv_all: { code: 200, text: "EPSV ALL ok." }
   after_epsv_all: { code: 550, text: "Permission denied." }
   epsv_all_allows_eprt: true
-  # Unobservable: a listener that cannot open, a data connection from another address.
+  # Unobservable: a listener that cannot open.
   unavailable: { code: 425, text: "Failed to establish connection." }
-  check_peer: false
-  bad_peer: { code: 425, text: "Failed to establish connection." }
+  # vsftpd compares the data connection's address with the control connection's and closes
+  # the listener at the first foreign one.
+  check_peer: true
+  bad_peer: { code: 425, text: "Security: Bad IP connecting." }
 active:
   port: { code: 200, text: "PORT command successful. Consider using PASV." }
   eprt: { code: 200, text: "EPRT command successful. Consider using EPSV." }

@@ -4,7 +4,10 @@
 mod common;
 
 use common::*;
-use rsh_proto_snmp::import::{import_walk, render_value, render_walk};
+use proptest::prelude::*;
+use rsh_proto_snmp::import::{
+    NameMap, import_walk, import_walk_with_names, render_value, render_walk,
+};
 use rsh_proto_snmp::store::Scalar;
 use rsh_proto_snmp::{ObjectStore, Oid, TreeDescriptor, Value, ValueType};
 
@@ -171,4 +174,95 @@ fn illustrative_walk_parsing_and_flags() {
         response_pdu(&resp).varbinds[0].value,
         Value::IpAddress(bytes::Bytes::from_static(&[192, 0, 2, 8]))
     );
+}
+
+#[test]
+fn textual_identifiers_resolve_through_the_name_map() {
+    let (names, bad) = NameMap::parse(
+        "# from snmptranslate -Tz\n\"mib-2\"\t\t\"1.3.6.1.2.1\"\n\"ifDescr\"\t\"1.3.6.1.2.1.2.2.1.2\"\n\"broken\"\n\"x\"\t\"y\"\n",
+    );
+    assert_eq!((names.len(), bad), (2, vec![4, 5]));
+    for (text, want) in [
+        ("IF-MIB::ifDescr.1", "1.3.6.1.2.1.2.2.1.2.1"),
+        ("ifDescr[1][7]", "1.3.6.1.2.1.2.2.1.2.1.7"),
+        ("mib-2.99.\"ab\"", "1.3.6.1.2.1.99.2.97.98"),
+        // A full path (`-Of`): the last name decides.
+        ("iso.org.dod.ifDescr.3", "1.3.6.1.2.1.2.2.1.2.3"),
+        // The roots of the registration tree need no entry.
+        ("iso.3.6", "1.3.6"),
+        ("ccitt.0", "0.0"),
+        ("joint-iso-ccitt.5", "2.5"),
+    ] {
+        assert_eq!(
+            names.resolve(text).expect(text).0.to_string(),
+            want,
+            "{text}"
+        );
+    }
+    for text in ["nosuch.1", "1.2.x", "ifDescr.1.nosuch", "[1]"] {
+        assert!(names.resolve(text).is_err(), "{text}");
+    }
+    // Without MIBs net-snmp writes `iso.3.6…`, which needs no map at all.
+    let text =
+        "iso.3.6.1.2.1.1.2.0 = OID: iso.3.6.1.4.1.32473.1\niso.3.6.1.2.1.1.7.0 = INTEGER: 6\n";
+    let (d, r) = import_walk(text, "bare");
+    assert_eq!((r.imported, r.skipped.len()), (2, 0), "{r:?}");
+    assert_eq!(d.instances[0].oid, oid("1.3.6.1.2.1.1.2.0"));
+    assert_eq!(
+        d.instances[0].value,
+        Some(Scalar::Text("1.3.6.1.4.1.32473.1".into()))
+    );
+    // net-snmp writes a zero-length OID as `.0` with -On and as `ccitt` with MIBs loaded.
+    for body in [".0", "ccitt"] {
+        let text = format!(".1.3.6.1.2.1.1.2.0 = OID: {body}\n");
+        let (d, r) = import_walk_with_names(&text, "zero", &names);
+        assert_eq!(
+            d.instances[0].value,
+            Some(Scalar::Text(String::new())),
+            "{body}: {r:?}"
+        );
+        assert_eq!(r.flagged.len(), 1, "{body}");
+    }
+}
+
+/// Pieces that walk and name-map lines are made of.
+fn line_noise() -> impl Strategy<Value = String> {
+    let piece = prop_oneof![
+        "[ -~]{0,12}",
+        "[0-9]{1,30}",
+        Just("::".to_owned()),
+        Just(".".to_owned()),
+        Just("[".to_owned()),
+        Just("]".to_owned()),
+        Just("\"".to_owned()),
+        Just("\\".to_owned()),
+        Just(" = ".to_owned()),
+        Just("STRING: ".to_owned()),
+        Just("Hex-STRING: ".to_owned()),
+        Just("OID: ".to_owned()),
+        Just("INTEGER: ".to_owned()),
+        Just("Timeticks: (".to_owned()),
+        Just("mib-2".to_owned()),
+        Just("é€\u{1f600}".to_owned()),
+        Just("\n".to_owned()),
+    ];
+    prop::collection::vec(piece, 0..60).prop_map(|v| v.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 512, ..ProptestConfig::default() })]
+
+    #[test]
+    fn hostile_text_never_panics_the_name_map_or_the_importer(table in line_noise(), walk in line_noise()) {
+        let (mut names, bad) = NameMap::parse(&table);
+        prop_assert!(bad.len() <= table.lines().count());
+        names.insert("mib-2", oid("1.3.6.1.2.1"));
+        for line in walk.lines() {
+            if let Ok((o, _)) = names.resolve(line) {
+                prop_assert!(o.arcs().len() <= 128 || line.len() > 128);
+            }
+        }
+        let (d, r) = import_walk_with_names(&walk, "noise", &names);
+        prop_assert_eq!(d.instances.len(), r.imported);
+    }
 }

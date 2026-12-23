@@ -1,0 +1,13 @@
+---
+# One role's files (tasks/render.yml of the role), in a throw-away container, as
+# the role would install them. Run by check.py.
+- name: Render a role's files
+  hosts: "{{ rsh_host }}"
+  connection: local
+  gather_facts: false
+  become: false
+  tasks:
+    - name: Render
+      ansible.builtin.include_role:
+        name: "{{ rsh_role }}"
+        tasks_from: render

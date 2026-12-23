@@ -59,6 +59,9 @@ pub struct EngineConfig {
     pub seed_raw_bytes: usize,
     /// Recent observation ids remembered to ignore exact duplicates.
     pub dedup_window: usize,
+    /// Suppressions in force at once. Each is compared with every observation; further ones
+    /// are refused. A restored snapshot keeps all of its own.
+    pub max_suppressions: usize,
 }
 
 impl Default for EngineConfig {
@@ -76,6 +79,7 @@ impl Default for EngineConfig {
             max_seeds: 4_096,
             seed_raw_bytes: 16 * 1024,
             dedup_window: 4_096,
+            max_suppressions: 1_024,
         }
     }
 }
@@ -511,7 +515,9 @@ impl Engine {
             source_class: ctx.source_class,
             features: features.clone(),
             suppression,
+            truncated: p.truncated || obs.cut,
         };
+        let truncated = inputs.truncated;
         Analysis {
             template,
             features,
@@ -519,7 +525,7 @@ impl Engine {
             lengths,
             introduced,
             references: refs,
-            truncated: p.truncated,
+            truncated,
         }
     }
 
@@ -719,6 +725,7 @@ impl Engine {
             products,
             decoys,
             score: example.score.clone(),
+            truncated: example.inputs.truncated,
             feature_kinds: example.inputs.features.iter().map(|f| f.kind).collect(),
             best: example,
             history,
@@ -827,6 +834,7 @@ impl Engine {
         }
         capped_insert(&mut c.decoys, &ctx.decoy, qc.max_decoys);
         c.feature_kinds.extend(a.features.iter().map(|f| f.kind));
+        c.truncated |= a.truncated;
         if sc.total > c.best.score.total {
             c.best = make_example(obs, &a.inputs, sc, qc.max_example_bytes);
         }
@@ -1188,6 +1196,7 @@ impl Engine {
                     created_by: Some(v.id.clone()),
                 };
                 s.validate()?;
+                self.check_suppression_room(&s.id)?;
                 Some(s)
             }
             None => None,
@@ -1279,6 +1288,7 @@ impl Engine {
         s: Suppression,
     ) -> Result<Vec<CandidateUpdate>, NoveltyError> {
         s.validate()?;
+        self.check_suppression_room(&s.id)?;
         let at = s.created_at;
         let id = s.id.clone();
         self.feedback.suppressions.insert(id.clone(), s);
@@ -1286,6 +1296,15 @@ impl Engine {
         self.spread_suppression(&id, at, &mut updates);
         self.refresh_all(at, "suppression added", &mut updates);
         Ok(updates)
+    }
+
+    /// Refuses a suppression that would exceed the limit; replacing one is always allowed.
+    fn check_suppression_room(&self, id: &str) -> Result<(), NoveltyError> {
+        let all = &self.feedback.suppressions;
+        if all.len() >= self.cfg.max_suppressions && !all.contains_key(id) {
+            return Err(NoveltyError::SuppressionLimit(self.cfg.max_suppressions));
+        }
+        Ok(())
     }
 
     /// Removes a suppression descriptor; candidates it closed automatically are reopened.

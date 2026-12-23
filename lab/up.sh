@@ -24,6 +24,9 @@ done
 
 lab_require_docker
 DIR="$(lab_ref_dir "$REF")"
+# The project name is the same in every checkout: never take over another one's stack.
+FOREIGN="$(lab_foreign "$(lab_project "$REF")")"
+[[ -z "$FOREIGN" ]] || lab_die "$(lab_project "$REF") is running from another checkout ($(echo "$FOREIGN" | tr '\n' ' ')): stop it there first"
 
 if [[ -x "$DIR/prepare.sh" ]]; then
   lab_log "$REF: prepare"

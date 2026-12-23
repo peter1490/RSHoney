@@ -6,23 +6,30 @@ use crate::support;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
+
 use proptest::prelude::*;
-use rsh_base::{Env, TestEnv};
+use rsh_base::{BoxFuture, Env, TestEnv};
 use rsh_bus::memory::MemoryBus;
 use rsh_bus::{
     ConsumerSource, ConsumerSpec, OutboundMessage, Provisioner, Publisher, StorageKind, StreamSpec,
     Telemetry, Topology,
 };
 use rsh_core::event::{ConnectionDetail, ConnectionPhase};
+use rsh_core::ports::{ActorStateStore, PortError};
 use rsh_core::{AttackStage, Dataset, Event, Severity};
+use rsh_store::actor_state::MemoryCasActorStateStore;
 use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
 use rsh_workers::pipeline::{Pipeline, PipelineBuilder, PipelineConfig};
 use rsh_workers::records::DerivedRecord;
 use rsh_workers::registry::StageSelection;
 use rsh_workers::sinks::{MemoryDerivedStore, MemoryEventStore, MemoryPublisher, Sinks};
 use rsh_workers::source::BusSource;
+use rsh_workers::stage::Services;
+use rsh_workers::stages::alert::AlertStateStore;
 use rsh_workers::state::{MemoryStateBackend, StateBackend};
 use serde_json::{Value, json};
 
@@ -108,6 +115,41 @@ async fn alerts_are_published_with_their_severity_and_deduplicated() {
     let derived = sa::alerts(&h.derived());
     assert_eq!(derived.len(), 2);
     assert_eq!(sa::counter(&h, "alerts_opened"), 2);
+    h.finish().await.unwrap();
+}
+
+/// rsh-store finds the sessions a cut alert does not list by computing the engine's grouping
+/// digest from the values the alert does list: both must render it alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_store_recognises_the_grouping_the_engine_wrote() {
+    let env = support::test_env(103);
+    let mut h = sa::builder(env.clone(), sa::config(json!({})))
+        .start()
+        .await
+        .unwrap();
+    let decoy = support::decoy_id(&env);
+    let sources = ["192.0.2.10", "2001:db8::7"];
+    for (n, ip) in (0i64..).zip(sources) {
+        let sid = support::session_id(&env);
+        let seq = n.unsigned_abs() + 1;
+        let ev = sa::internal(sa::event(Dataset::Http, &sid, ip, &decoy, n, seq));
+        h.send_event(&ev, FARM).await.unwrap();
+    }
+    h.settle().await.unwrap();
+
+    let published = h.published();
+    let raised = sa::of_rule(&published, "crit.internal-decoy");
+    let digests: BTreeSet<String> = raised
+        .iter()
+        .filter_map(|(_, a)| a.dedup_key.rsplit_once('/'))
+        .map(|(_, digest)| digest.to_owned())
+        .collect();
+    // The pack groups this rule by decoy, then source.
+    let expected: BTreeSet<String> = sources
+        .iter()
+        .map(|ip| rsh_store::jobs::alert_key_digest(&[&decoy, ip]))
+        .collect();
+    assert_eq!(digests, expected, "{raised:#?}");
     h.finish().await.unwrap();
 }
 
@@ -1271,6 +1313,274 @@ async fn without_rules_the_stage_changes_nothing() {
     for h in [without, empty, disabled] {
         h.finish().await.unwrap();
     }
+}
+
+/// A keyed-document store that can be taken down.
+struct Outage {
+    inner: MemoryCasActorStateStore,
+    down: AtomicBool,
+}
+
+impl Outage {
+    fn answer(&self) -> Result<(), PortError> {
+        if self.down.load(Ordering::SeqCst) {
+            return Err(PortError::Unavailable("down".into()));
+        }
+        Ok(())
+    }
+}
+
+impl ActorStateStore for Outage {
+    fn get<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        Box::pin(async move {
+            self.answer()?;
+            self.inner.get(ns, key).await
+        })
+    }
+    fn put<'a>(
+        &'a self,
+        ns: &'a str,
+        key: &'a str,
+        value: Bytes,
+        ttl: Option<Duration>,
+    ) -> BoxFuture<'a, Result<(), PortError>> {
+        Box::pin(async move {
+            self.answer()?;
+            self.inner.put(ns, key, value, ttl).await
+        })
+    }
+    fn delete<'a>(&'a self, ns: &'a str, key: &'a str) -> BoxFuture<'a, Result<bool, PortError>> {
+        Box::pin(async move {
+            self.answer()?;
+            self.inner.delete(ns, key).await
+        })
+    }
+    fn keys<'a>(
+        &'a self,
+        ns: &'a str,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<String>, PortError>> {
+        Box::pin(async move {
+            self.answer()?;
+            self.inner.keys(ns, limit).await
+        })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn first_seen_memory_outlives_the_checkpoints_through_the_store() {
+    let env = support::test_env(61);
+    let decoy = support::decoy_id(&env);
+    let docs = Arc::new(Outage {
+        inner: MemoryCasActorStateStore::new(env.clone()),
+        down: AtomicBool::new(false),
+    });
+    let run = |state: MemoryStateBackend| {
+        sa::builder(env.clone(), sa::config(json!({})))
+            .services(Services::new().with(AlertStateStore(docs.clone())))
+            .state(state)
+    };
+    let used = |tool: &str, n: u64| {
+        let session = support::session_id(&env);
+        let mut ev = sa::event(Dataset::Http, &session, "192.0.2.50", &decoy, n as i64, n);
+        ev.attribution_mut().tool = Some(Some(tool.into()));
+        ev
+    };
+    // Sends one use of `tool`; whether it was reported as new.
+    let new_tool = async |h: &mut Harness, tool: &str, n: u64| {
+        h.send_event(&used(tool, n), FARM).await.unwrap();
+        h.settle().await.unwrap();
+        !sa::of_rule(&h.derived(), "high.new-tool").is_empty()
+    };
+
+    let mut h = run(MemoryStateBackend::new()).start().await.unwrap();
+    assert!(new_tool(&mut h, "illustrative-tool-a", 1).await);
+    h.finish().await.unwrap();
+
+    // No checkpoint at all (a new pipeline name, a discarded state): the store remembers.
+    let mut h = run(MemoryStateBackend::new()).start().await.unwrap();
+    assert!(!new_tool(&mut h, "illustrative-tool-a", 2).await);
+    assert!(sa::counter(&h, "state_reloaded") >= 1);
+    h.finish().await.unwrap();
+
+    // The store is down while a second tool is first seen, and the worker is killed: the
+    // write is in the checkpoint and goes out after the restart.
+    let state = MemoryStateBackend::new();
+    let mut h = run(state.clone()).start().await.unwrap();
+    docs.down.store(true, Ordering::SeqCst);
+    assert!(new_tool(&mut h, "illustrative-tool-b", 3).await);
+    h.checkpoint().await.unwrap();
+    h.checkpoint().await.unwrap();
+    h.kill().await;
+    docs.down.store(false, Ordering::SeqCst);
+    let h = run(state).start().await.unwrap();
+    h.checkpoint().await.unwrap();
+    h.finish().await.unwrap();
+
+    let mut h = run(MemoryStateBackend::new()).start().await.unwrap();
+    assert!(!new_tool(&mut h, "illustrative-tool-b", 4).await);
+    h.finish().await.unwrap();
+
+    // Without the store's memory the tool is new again (the checks above mean something).
+    let empty = Arc::new(MemoryCasActorStateStore::new(env.clone()));
+    let mut h = run(MemoryStateBackend::new())
+        .services(Services::new().with(AlertStateStore(empty)))
+        .start()
+        .await
+        .unwrap();
+    assert!(new_tool(&mut h, "illustrative-tool-b", 5).await);
+    h.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn held_notifications_are_released_as_digests_once_across_restarts() {
+    let env = support::test_env(62);
+    let decoy = support::decoy_id(&env);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("engine.yaml");
+    // One destination over its rate limit, one on a daily schedule.
+    std::fs::write(
+        &engine,
+        "destinations:\n\
+         - { name: siem, min_severity: low, rate_limit: { max: 1, per: 10m } }\n\
+         - { name: mail, min_severity: low, digest: { every: 1d } }\n",
+    )
+    .unwrap();
+    let state = MemoryStateBackend::new();
+    let (events, derived, published) = (
+        MemoryEventStore::new(10_000),
+        MemoryDerivedStore::new(10_000),
+        MemoryPublisher::new(10_000),
+    );
+    let harness = || {
+        let cfg = sa::config(json!({
+            "engine_file": engine,
+            "digests": { "flush_every_secs": 3600 },
+        }));
+        sa::builder(env.clone(), cfg)
+            .state(state.clone())
+            .sinks(events.clone(), derived.clone(), published.clone())
+            .configure(|c| c.lanes = 1)
+    };
+    let digests = || {
+        sa::alerts(&derived.records())
+            .into_iter()
+            .filter(|(_, a)| a.rule == "pipeline.alert-digest")
+            .map(|(_, a)| {
+                let destination = a
+                    .reasons
+                    .iter()
+                    .find_map(|r| r.strip_prefix("destination: "))
+                    .unwrap_or_default()
+                    .to_owned();
+                (destination, a.count)
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    let tick = async |h: &Harness| {
+        h.tick().await.unwrap();
+        h.checkpoint().await.unwrap();
+    };
+
+    let mut h = harness().start().await.unwrap();
+    for n in 0..4u64 {
+        let session = support::session_id(&env);
+        let mut ev = sa::event(
+            Dataset::Http,
+            &session,
+            "192.0.2.60",
+            &decoy,
+            n as i64,
+            n + 1,
+        );
+        ev.attribution_mut().tool = Some(Some(format!("illustrative-tool-{n}")));
+        h.send_event(&ev, FARM).await.unwrap();
+    }
+    h.settle().await.unwrap();
+    tick(&h).await;
+    assert_eq!(digests(), BTreeSet::new(), "both windows are open");
+    h.finish().await.unwrap();
+
+    // The held notifications come back with the engine state.
+    let h = harness().start().await.unwrap();
+    env.advance(Duration::from_secs(1200));
+    tick(&h).await;
+    let rate_limited: BTreeSet<(String, u64)> = [("siem".to_owned(), 3)].into();
+    assert!(
+        sa::wait_until(|| digests() == rate_limited).await,
+        "{:?}",
+        digests()
+    );
+    // The hourly release does not wait for the destination's own schedule.
+    env.advance(Duration::from_secs(3600));
+    tick(&h).await;
+    let both: BTreeSet<(String, u64)> = [("siem".to_owned(), 3), ("mail".to_owned(), 4)].into();
+    assert!(
+        sa::wait_until(|| digests() == both).await,
+        "{:?}",
+        digests()
+    );
+    h.finish().await.unwrap();
+
+    let h = harness().start().await.unwrap();
+    env.advance(Duration::from_secs(7200));
+    tick(&h).await;
+    assert_eq!(digests(), both);
+    assert_eq!(sa::counter(&h, "digests_released"), 0);
+    h.finish().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alert_muted_at_opening_is_raised_once_the_mute_is_over() {
+    let env = support::test_env(120);
+    let dir = tempfile::tempdir().unwrap();
+    let engine = dir.path().join("muted-engine.yaml");
+    let base = std::fs::read_to_string(sa::fixture("illustrative-engine.yaml")).unwrap();
+    // Silent for the first ten minutes of the test clock.
+    std::fs::write(
+        &engine,
+        format!(
+            "{base}mutes:\n  - id: quiet\n    reason: test\n    scope: global\n    \
+             silent: true\n    expires_at: \"2026-12-14T03:25:00Z\"\n"
+        ),
+    )
+    .unwrap();
+    // Even with re-notifications left out, the alert's first notification is raised.
+    let cfg = sa::config(json!({ "engine_file": engine, "emit": { "renotified": false } }));
+    let mut h = sa::builder(env.clone(), cfg).start().await.unwrap();
+    let decoy = support::decoy_id(&env);
+    let touch = |secs: i64, n: u64| {
+        let sid = support::session_id(&env);
+        sa::internal(sa::event(
+            Dataset::Http,
+            &sid,
+            "192.0.2.10",
+            &decoy,
+            secs,
+            n,
+        ))
+    };
+    let muted = |h: &Harness| -> Vec<(String, bool)> {
+        sa::of_rule(&h.derived(), "crit.internal-decoy")
+            .into_iter()
+            .map(|(k, a)| (k.rsplit(':').next().unwrap().to_owned(), a.muted))
+            .collect()
+    };
+    h.send_event(&touch(1, 1), FARM).await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(muted(&h), [("opened".to_owned(), true)]);
+    env.advance(Duration::from_secs(700));
+    h.send_event(&touch(700, 2), FARM).await.unwrap();
+    h.settle().await.unwrap();
+    assert_eq!(
+        muted(&h),
+        [("opened".to_owned(), true), ("1".to_owned(), false)]
+    );
+    h.finish().await.unwrap();
 }
 
 #[tokio::test]

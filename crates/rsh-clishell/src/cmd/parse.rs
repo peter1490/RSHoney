@@ -34,7 +34,7 @@ pub fn expand(
             Some(v) => {
                 let v = match modifier {
                     None => Some(v),
-                    Some(m) => apply_modifier(&v, m),
+                    Some(m) => apply_modifier(&v, m, max),
                 };
                 match v {
                     Some(v) => {
@@ -63,6 +63,97 @@ pub fn expand(
     out
 }
 
+/// The parameter modifiers of `%~…N` and `%%~…v`.
+pub const MODIFIERS: &str = "fdpnxsatz";
+
+/// Percent expansion as a batch file does it: `%%` → `%`, `%N`, `%*`, `%~modifiersN`,
+/// `%NAME%` (with modifiers); an undefined variable and a lone `%` disappear.
+/// `param(None, "")` is `%*`; `param(Some(n), letters)` is `%~lettersN` (`letters` empty
+/// and `tilde` false for a plain `%N`).
+pub fn expand_batch(
+    line: &str,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    param: &dyn Fn(Option<usize>, Option<&str>) -> String,
+    max: usize,
+) -> String {
+    let c: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while let Some(&ch) = c.get(i) {
+        if out.len() > max {
+            break;
+        }
+        if ch != '%' {
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        match c.get(i + 1).copied() {
+            Some('%') => {
+                out.push('%');
+                i += 2;
+            }
+            Some('*') => {
+                out.push_str(&param(None, None));
+                i += 2;
+            }
+            Some(d) if d.is_ascii_digit() => {
+                let n = d.to_digit(10).and_then(|n| usize::try_from(n).ok());
+                out.push_str(&param(n, None));
+                i += 2;
+            }
+            Some('~') => {
+                let mut j = i + 2;
+                while c
+                    .get(j)
+                    .is_some_and(|m| MODIFIERS.contains(m.to_ascii_lowercase()))
+                {
+                    j += 1;
+                }
+                match c.get(j).and_then(|d| d.to_digit(10)) {
+                    Some(n) => {
+                        let letters: String = c.get(i + 2..j).unwrap_or_default().iter().collect();
+                        let letters = letters.to_ascii_lowercase();
+                        out.push_str(&param(usize::try_from(n).ok(), Some(&letters)));
+                        i = j + 1;
+                    }
+                    None => {
+                        out.push('%');
+                        i += 1;
+                    }
+                }
+            }
+            _ => {
+                let start = i + 1;
+                let end = c
+                    .get(start..)
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|x| *x == '%')
+                    .map(|p| start + p);
+                let Some(end) = end else {
+                    i += 1;
+                    continue;
+                };
+                let spec: String = c.get(start..end).unwrap_or_default().iter().collect();
+                let (name, modifier) = match spec.split_once(':') {
+                    Some((n, m)) => (n, Some(m)),
+                    None => (spec.as_str(), None),
+                };
+                if let Some(v) = lookup(name) {
+                    match modifier {
+                        None => out.push_str(&v),
+                        Some(m) => out.push_str(&apply_modifier(&v, m, max).unwrap_or(v)),
+                    }
+                }
+                i = end + 1;
+            }
+        }
+    }
+    truncate_utf8(&mut out, max);
+    out
+}
+
 fn truncate_utf8(s: &mut String, max: usize) {
     if s.len() > max {
         let mut cut = max;
@@ -74,8 +165,9 @@ fn truncate_utf8(s: &mut String, max: usize) {
 }
 
 /// `~start[,len]` (negative values count from the end) or `old=new` (`*old` replaces up to
-/// the first match). `None` when the modifier is malformed.
-fn apply_modifier(v: &str, m: &str) -> Option<String> {
+/// the first match). `None` when the modifier is malformed. A replacement stops growing past
+/// `max` bytes: the caller cuts it there.
+fn apply_modifier(v: &str, m: &str, max: usize) -> Option<String> {
     let chars: Vec<char> = v.chars().collect();
     let n = i64::try_from(chars.len()).unwrap_or(i64::MAX);
     if let Some(sub) = m.strip_prefix('~') {
@@ -128,6 +220,9 @@ fn apply_modifier(v: &str, m: &str) -> Option<String> {
         out.push_str(v.get(i..i + p).unwrap_or_default());
         out.push_str(new);
         i += p + ol.len();
+        if out.len() > max {
+            return Some(out);
+        }
     }
     out.push_str(v.get(i..).unwrap_or_default());
     Some(out)
@@ -213,14 +308,19 @@ pub enum ForKind {
     Lines(String),
 }
 
-/// `for [kind] %v in (set) do body`. The body is kept as text: it is substituted and parsed
-/// again at every iteration, as `cmd` does.
+/// `for [kind] %v in (set) do body`. The body is parsed once, with the line: `cmd`
+/// substitutes the variable after it has found redirections and `&` (the documented order
+/// of its phases, never compared with a real `cmd` here), so a value holding `&`, `>` or a
+/// digit before `>` stays part of the argument it was put into.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForCmd {
     pub kind: ForKind,
     pub var: char,
     pub set: String,
+    /// The body as written, for reports.
     pub body: String,
+    /// The body as parsed; each iteration substitutes into its words.
+    pub node: Node,
 }
 
 /// A command.
@@ -300,7 +400,15 @@ impl Parser<'_> {
         self.c.get(self.pos.saturating_add(n)).copied()
     }
 
+    /// Skips blanks, not line ends (which separate the commands of a batch block).
     fn skip_spaces(&mut self) {
+        while self.peek().is_some_and(|c| is_space(c) && c != '\n') {
+            self.pos += 1;
+        }
+    }
+
+    /// Skips blanks and line ends.
+    fn skip_lines(&mut self) {
         while self.peek().is_some_and(is_space) {
             self.pos += 1;
         }
@@ -344,9 +452,14 @@ impl Parser<'_> {
         loop {
             chains.push(self.chain()?);
             self.skip_spaces();
-            if self.peek() == Some('&') && self.at(1) != Some('&') {
+            let line_end = self.peek() == Some('\n');
+            if line_end || (self.peek() == Some('&') && self.at(1) != Some('&')) {
                 self.pos += 1;
-                self.skip_spaces();
+                if line_end {
+                    self.skip_lines();
+                } else {
+                    self.skip_spaces();
+                }
                 if self.peek().is_none() || (self.peek() == Some(')') && self.parens > 0) {
                     break;
                 }
@@ -412,7 +525,7 @@ impl Parser<'_> {
                 self.pos += 1;
                 self.parens += 1;
                 let node = self.list()?;
-                self.skip_spaces();
+                self.skip_lines();
                 if self.peek() != Some(')') {
                     return Err(ParseError::Syntax {
                         key: "unbalanced_parenthesis",
@@ -449,7 +562,9 @@ impl Parser<'_> {
         }
         if self.keyword("rem", &['/']) {
             // The rest of the line is a comment, operators included.
-            self.pos = self.c.len();
+            while self.peek().is_some_and(|c| c != '\n') {
+                self.pos += 1;
+            }
             return Ok(Cmd::Empty);
         }
         self.simple()
@@ -480,6 +595,9 @@ impl Parser<'_> {
         let mut redirs = Vec::new();
         let mut quoted = false;
         while let Some(c) = self.peek() {
+            if c == '\n' {
+                break;
+            }
             if quoted {
                 text.push(c);
                 self.pos += 1;
@@ -558,10 +676,12 @@ impl Parser<'_> {
 
     /// A word: a quoted string (quotes kept) or characters up to a space or `stop`.
     fn word(&mut self, stop: &[char]) -> String {
-        let start = self.pos;
         let mut quoted = false;
         let mut w = String::new();
         while let Some(c) = self.peek() {
+            if c == '\n' {
+                break;
+            }
             if quoted {
                 w.push(c);
                 self.pos += 1;
@@ -587,7 +707,6 @@ impl Parser<'_> {
             w.push(c);
             self.pos += 1;
         }
-        let _ = start;
         w
     }
 
@@ -683,6 +802,9 @@ impl Parser<'_> {
         let mut quoted = false;
         let mut w = String::new();
         while let Some(c) = self.peek() {
+            if c == '\n' {
+                break;
+            }
             if quoted {
                 w.push(c);
                 self.pos += 1;
@@ -811,7 +933,7 @@ impl Parser<'_> {
             return Err(syntax("do"));
         }
         let body_start = self.pos;
-        self.body()?;
+        let (node, _) = self.body()?;
         let body = self.text(body_start, self.pos);
         self.nest -= 1;
         Ok(Cmd::For(Box::new(ForCmd {
@@ -819,6 +941,7 @@ impl Parser<'_> {
             var,
             set,
             body,
+            node,
         })))
     }
 }

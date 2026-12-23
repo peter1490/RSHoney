@@ -1,7 +1,7 @@
 //! Encryption (CBC modes, AES-CTR, AES-GCM and ChaCha20-Poly1305) and integrity transforms.
 
 use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit};
-use aes_gcm::aead::{AeadInOut, KeyInit};
+use aes_gcm::aead::{AeadInOut, KeyInit, consts::U12};
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 
@@ -187,6 +187,8 @@ pub fn cbc_decrypt(
     }
 }
 
+type Aes192Gcm = aes_gcm::AesGcm<aes::Aes192, U12>;
+
 fn gcm_nonce(key: &[u8], key_bytes: usize, iv: &[u8]) -> Result<[u8; 12], CryptoError> {
     let salt = key
         .get(key_bytes..key_bytes.saturating_add(4))
@@ -239,6 +241,7 @@ pub fn gcm_seal(
     let k = key.get(..kb).ok_or(CryptoError::Invalid("GCM key"))?;
     match key_bits {
         128 => gcm_with!(aes_gcm::Aes128Gcm, k, nonce, aad, data, seal),
+        192 => gcm_with!(Aes192Gcm, k, nonce, aad, data, seal),
         256 => gcm_with!(aes_gcm::Aes256Gcm, k, nonce, aad, data, seal),
         _ => Err(CryptoError::Unsupported("AES-GCM key length")),
     }
@@ -262,6 +265,7 @@ pub fn gcm_open(
     let k = key.get(..kb).ok_or(CryptoError::Invalid("GCM key"))?;
     match key_bits {
         128 => gcm_with!(aes_gcm::Aes128Gcm, k, nonce, aad, data, tag),
+        192 => gcm_with!(Aes192Gcm, k, nonce, aad, data, tag),
         256 => gcm_with!(aes_gcm::Aes256Gcm, k, nonce, aad, data, tag),
         _ => Err(CryptoError::Unsupported("AES-GCM key length")),
     }

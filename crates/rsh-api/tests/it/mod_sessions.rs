@@ -126,6 +126,69 @@ fn act(id: SessionId, action: &str) -> String {
     format!("/api/v1/sessions/{id}/actions/{action}")
 }
 
+/// What the farm says of a request it kept whole.
+fn whole_request_kept() -> Value {
+    json!({"request_sha256": "ab".repeat(32), "request_form": "exact",
+           "request_truncated": false})
+}
+
+/// The lab is given the whole request as the client sent it, or nothing: never the body alone,
+/// a cut request or a rebuilt one.
+#[tokio::test]
+async fn a_replay_takes_only_a_whole_exact_request() {
+    let t = setup().await;
+    let w = &t.w;
+    let c = w.h.contract();
+    let dec = w.h.token("dec", &["deception"]);
+    let whole = "ab".repeat(32);
+    let body = "cd".repeat(32);
+    let with = |capture: Value| {
+        w.session_with(Spec::http(PUBLIC, "/login"), |doc| {
+            doc["rshoney"]["capture"] = capture
+        })
+    };
+    let mut truncated = whole_request_kept();
+    truncated["request_truncated"] = json!(true);
+    let mut rebuilt = whole_request_kept();
+    rebuilt["request_form"] = json!("rebuilt");
+    for (capture, why) in [
+        (
+            json!({"request_body_sha256": body}),
+            "no complete request was kept",
+        ),
+        (
+            json!({"request_body_sha256": body, "request_not_kept": "budget"}),
+            "no room",
+        ),
+        (truncated, "truncated"),
+        (rebuilt, "rebuilt"),
+    ] {
+        let sid = with(capture);
+        let r = w.h.post(&act(sid, "replay_in_lab"), &dec, json!({})).await;
+        assert_eq!(r.code(), "conflict", "{why}: {}", r.text());
+        c.check("runSessionAction", &r);
+        assert!(
+            r.json["detail"].as_str().unwrap().contains(why),
+            "{}",
+            r.text()
+        );
+    }
+    assert!(t.lab.queued.lock().is_empty());
+
+    let mut capture = whole_request_kept();
+    capture["request_body_sha256"] = json!(body);
+    let sid = with(capture);
+    let r = w.h.post(&act(sid, "replay_in_lab"), &dec, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    c.check("runSessionAction", &r);
+    assert!(r.json.get("refused").is_none(), "{}", r.text());
+    let queued = t.lab.queued.lock();
+    assert_eq!(
+        queued[0].requests[0].request_sha256.map(|s| s.to_hex()),
+        Some(whole)
+    );
+}
+
 #[tokio::test]
 async fn each_action_needs_its_own_permission() {
     let t = setup().await;
@@ -164,7 +227,10 @@ async fn each_action_needs_its_own_permission() {
         ("hand_over_to_twin", reason.clone(), &deception, &analyst),
     ];
     for (action, body, allowed, refused) in table {
-        let sid = w.session(Spec::http(PUBLIC, "/remote/logincheck").stage(AttackStage::Trigger));
+        let sid = w.session_with(
+            Spec::http(PUBLIC, "/remote/logincheck").stage(AttackStage::Trigger),
+            |doc| doc["rshoney"]["capture"] = whole_request_kept(),
+        );
         if !std::ptr::eq(allowed, refused) {
             let r = w.h.post(&act(sid, action), refused, body.clone()).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{action}: {}", r.text());
@@ -399,7 +465,25 @@ async fn ending_and_handing_over_follow_the_session_and_the_twin_policy() {
             .await;
     assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
     assert_eq!(r.json["status"], "queued");
-    assert!(r.json["command"].is_string());
+    // What ends it: a session switch in the signed list, which sensors and farm nodes apply.
+    let switch = r.json["command"].as_str().unwrap().to_owned();
+    let got =
+        w.h.get(&format!("/api/v1/kill-switches/{switch}"), &ana)
+            .await;
+    assert_eq!(got.status, StatusCode::OK, "{}", got.text());
+    assert_eq!(got.json["scope"], "session");
+    assert_eq!(got.json["target"], sid.to_string());
+    assert_eq!(got.json["state"], "engaged");
+    let published =
+        w.h.app
+            .port::<dyn Repository<rsh_api::modules::fleet::model::Published>>()
+            .unwrap()
+            .get(rsh_api::modules::fleet::state::KILL_KEY)
+            .await
+            .unwrap()
+            .expect("no kill list published");
+    let list = &published.value.documents["all"].payload;
+    assert!(list.contains(&sid.to_string()), "{list}");
     let r =
         w.h.post(&act(sid, "end_session"), &ana, reason.clone())
             .await;
@@ -605,6 +689,22 @@ async fn replay_serves_attacker_bytes_only_as_data() {
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
 }
 
+/// The sealed manifest of a session with nothing marked.
+pub(crate) async fn sealed_manifest(sid: SessionId) -> Bytes {
+    use rsh_recorder::{ManifestSigner, MemorySink, NullObserver, Recorder, RecorderConfig};
+    let recorder = Recorder::new(
+        RecorderConfig::default(),
+        Arc::new(MemorySink::new()),
+        Arc::new(NullObserver),
+        Arc::new(rsh_base::TestEnv::new(common::START, 8)),
+        ManifestSigner::from_seed([7; 32], "test"),
+    );
+    let mut conn = rsh_base::ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    let session = recorder.start_session(conn);
+    session.finish().await.unwrap().manifest_json
+}
+
 #[tokio::test]
 async fn downloads_never_hand_a_browser_something_to_run() {
     let t = setup().await;
@@ -622,12 +722,15 @@ async fn downloads_never_hand_a_browser_something_to_run() {
             .await
     };
 
-    // A session whose capture is a recording and whose bodies are captured content.
-    let pcap = put(b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00recording").await;
-    let request = put(b"POST /x HTTP/1.1\r\n\r\n<html><script>alert(1)</script>").await;
-    let response = put(b"plain text that looks harmless").await;
+    // A session whose capture is a recording (its sealed manifest, as the recorder writes
+    // it: a manifest that cannot be read is treated as marked) and whose bodies are captured
+    // content.
     let env = rsh_base::TestEnv::new(common::START, 31);
     let sid = SessionId::generate(&env);
+    let recording = sealed_manifest(sid).await;
+    let pcap = w.objects.put(recording.clone()).await.unwrap().sha256;
+    let request = put(b"POST /x HTTP/1.1\r\n\r\n<html><script>alert(1)</script>").await;
+    let response = put(b"plain text that looks harmless").await;
     let mut e = Event::new(
         Timestamp::from_unix_seconds(common::START as i64).unwrap(),
         Dataset::Http,
@@ -669,7 +772,7 @@ async fn downloads_never_hand_a_browser_something_to_run() {
     let r = get(pcap, ann.clone()).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     c.check("downloadObject", &r);
-    assert_eq!(r.bytes, b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00recording");
+    assert_eq!(r.bytes, recording);
     let hd = |n: &str| {
         r.headers
             .get(n)
@@ -734,6 +837,7 @@ async fn downloads_never_hand_a_browser_something_to_run() {
     }
     // An encrypted package (what the artifacts module builds) is served.
     let zip = put(b"PK\x03\x04\x14\x00\x01\x00encrypted").await;
+    common::built(&w.h, zip).await;
     assert_eq!(get(zip, ann.clone()).await.status, StatusCode::OK);
     // Every refusal is recorded as a failed sensitive read; no refused byte left.
     let failed: Vec<Value> = w
@@ -773,8 +877,11 @@ async fn catalogued_captures_and_samples_are_refused_even_when_they_look_inert()
             .await
     };
 
-    // An archive is not something a browser runs: served while nobody says what it is...
+    // An object nobody can say anything about is given only to who reads clear passwords.
     let jar = put(b"PK\x03\x04META-INF/MANIFEST.MF").await;
+    assert_eq!(get(jar).await.code(), "forbidden");
+    // A file the platform built is served...
+    common::built(h, jar).await;
     assert_eq!(get(jar).await.status, StatusCode::OK);
     // ... and refused once the catalog knows an attacker sent it.
     assert!(catalog.register(jar, ObjectKind::CapturedContent));
@@ -815,11 +922,14 @@ async fn catalogued_captures_and_samples_are_refused_even_when_they_look_inert()
     c.check("downloadObject", &r);
     assert!(r.text().contains("/archive"), "{}", r.text());
 
-    // The platform's own recordings are served whatever their first bytes (the response is
-    // still an opaque, sandboxed attachment).
+    // What the platform built is served whatever its first bytes (the response is still an
+    // opaque, sandboxed attachment). A catalogue that only calls it a recording does not
+    // identify it.
     let keylog = put(b"<?xml version=\"1.0\"?><keylog/>").await;
     assert_eq!(get(keylog).await.code(), "policy_violation");
     assert!(catalog.register(keylog, ObjectKind::Recording));
+    assert_eq!(get(keylog).await.code(), "policy_violation");
+    common::built(h, keylog).await;
     let r = get(keylog).await;
     assert_eq!(r.status, StatusCode::OK);
     c.check("downloadObject", &r);

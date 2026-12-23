@@ -26,6 +26,8 @@ pub enum LineEndingSeen {
     Crlf,
     /// LF without CR.
     Lf,
+    /// Not terminated: the line was cut at `limits.command_line_split` and goes on.
+    None,
 }
 
 /// Why the connection ended.
@@ -152,9 +154,10 @@ pub enum SmtpEventKind {
         /// Upper-case verb, or empty for an empty line.
         verb: String,
         /// Raw line without terminator (truncated for over-long lines). For AUTH, the
-        /// initial response is removed (it is reported as a credential instead).
+        /// initial response is removed (it is reported as a credential instead), and the
+        /// later pieces of a cut AUTH line are empty.
         raw: Vec<u8>,
-        /// Whether `raw` had an AUTH initial response removed.
+        /// Whether `raw` had an AUTH argument removed.
         redacted: bool,
         /// Line terminator.
         line_ending: LineEndingSeen,

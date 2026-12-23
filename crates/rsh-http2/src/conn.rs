@@ -26,8 +26,8 @@ use crate::http1::{self, Sniff};
 use crate::persona::{
     ClientGoawayReaction, EmptyBodyPolicy, EndStreamPlacement, FlushPolicy, H2Persona,
     Http1Reaction, LastStreamPolicy, LocalSettings, NameCase, PrefaceFrame, PrefaceTiming,
-    PriorityMode, PriorityShare, PseudoPlacement, PushPlacement, RateLimit, Reaction, RfcDefault,
-    Scheduling, Violation, WindowUpdatePolicy,
+    PriorityMode, PriorityShare, PseudoPlacement, PushPlacement, PushPromiseSpec, RateLimit,
+    Reaction, RfcDefault, Scheduling, Violation, WindowUpdatePolicy,
 };
 use crate::stream::{BodyChunk, Ctl, RequestBodyStream, ResponseWriter, StreamingRequest};
 use crate::types::{
@@ -90,6 +90,8 @@ struct Rates {
     window_update: Window,
     empty: Window,
     reset: Window,
+    /// The client's RST_STREAMs on streams already closed (`limits.reset_flood`).
+    late_reset: Window,
 }
 
 struct Stream {
@@ -123,6 +125,8 @@ struct Stream {
     incremental: bool,
     /// What a promised request copies from this request (persona `push`).
     push_source: Option<PushSource>,
+    /// Promises planned for this stream (bounded by `push.max_per_response`).
+    promised: u32,
 }
 
 /// The parts of a request that its promised requests reuse.
@@ -260,6 +264,9 @@ struct Engine {
     peer_max_concurrent: u32,
     /// Next promised stream identifier.
     next_push_id: u32,
+    /// RFC 9218 `(urgency, incremental)` signalled for streams the client has not opened yet
+    /// (bounded by `limits.max_concurrent_streams`, open streams included).
+    early_priorities: BTreeMap<u32, (u8, bool)>,
     /// Promises planned on this connection (bounded by `push.max_per_connection`).
     pushes_planned: u32,
     /// Virtual time of the proportional scheduler.
@@ -300,6 +307,10 @@ struct Engine {
     fp: FpBuilder,
     settings_count: u32,
     unknown_count: u32,
+    /// RST_STREAMs on closed streams and GOAWAYs reported, each kind bounded by
+    /// `limits.max_telemetry_items`: any number of either frame is legal to send.
+    late_resets_reported: u32,
+    goaways_reported: u32,
     summary: H2Summary,
 
     started: Instant,
@@ -345,6 +356,7 @@ impl Engine {
             peer_max_concurrent: u32::MAX,
             next_push_id: 2,
             pushes_planned: 0,
+            early_priorities: BTreeMap::new(),
             vtime: 0,
             send_conn_window: i64::from(frame::DEFAULT_INITIAL_WINDOW),
             recv_conn_window: i64::from(frame::DEFAULT_INITIAL_WINDOW),
@@ -373,6 +385,8 @@ impl Engine {
             fp: FpBuilder::default(),
             settings_count: 0,
             unknown_count: 0,
+            late_resets_reported: 0,
+            goaways_reported: 0,
             summary: H2Summary::default(),
             started: now,
             last_input: now,
@@ -423,6 +437,14 @@ impl Engine {
             if !self.flush(wr).await || self.stop.is_some() {
                 return;
             }
+            // Input that is always ready can keep the timer below from being polled.
+            tokio::task::coop::consume_budget().await;
+            if now >= self.started + ms(self.persona.timeouts.lifetime_ms) {
+                self.on_timer(now);
+                if self.stop.is_some() {
+                    continue;
+                }
+            }
             let deadline = self.next_deadline(now);
             let reading = !self.peer_eof;
             let has_handlers = !self.handlers.is_empty();
@@ -470,6 +492,10 @@ impl Engine {
                     },
                     _ = tokio::time::sleep_until(until) => break,
                 }
+                if Instant::now() >= until {
+                    break;
+                }
+                tokio::task::coop::consume_budget().await;
             }
         }
         if !self.write_failed {
@@ -507,6 +533,12 @@ impl Engine {
         tmp: &mut [u8],
         deadline: Instant,
     ) -> ReadResult {
+        // The timer is only looked at when a read has to wait: input that is always ready must
+        // not get past the deadline, nor keep other tasks waiting.
+        tokio::task::coop::consume_budget().await;
+        if Instant::now() >= deadline {
+            return ReadResult::Timeout;
+        }
         match tokio::time::timeout_at(deadline, rd.read(tmp)).await {
             Err(_) => ReadResult::Timeout,
             Ok(Ok(0)) => ReadResult::Eof,
@@ -590,8 +622,13 @@ impl Engine {
     {
         let max_head = self.persona.limits.max_http1_head_bytes as usize;
         let mut complete = false;
+        let mut found = None;
+        let mut searched = 0;
         loop {
-            if http1::head_end(&self.rbuf).is_some_and(|e| e <= max_head) {
+            // The empty line may have begun in what was searched before.
+            found = found.or_else(|| http1::head_end_from(&self.rbuf, searched));
+            searched = self.rbuf.len().saturating_sub(2);
+            if found.is_some_and(|e| e <= max_head) {
                 complete = true;
                 break;
             }
@@ -617,7 +654,7 @@ impl Engine {
                 }
             }
         }
-        let end = http1::head_end(&self.rbuf)
+        let end = found
             .filter(|_| complete)
             .unwrap_or_else(|| self.rbuf.len().min(max_head));
         let raw = self.rbuf.split_to(end).freeze();
@@ -826,6 +863,19 @@ impl Engine {
 
     fn drop_stream(&mut self, sid: u32) {
         if let Some(s) = self.streams.remove(&sid) {
+            if self.keeps_tree() {
+                // §5.3.4: what depended on a closed stream depends on its parent.
+                let parent = s.priority.map_or(0, |p| p.dependency);
+                for p in self
+                    .streams
+                    .values_mut()
+                    .filter_map(|s| s.priority.as_mut())
+                {
+                    if p.dependency == sid {
+                        p.dependency = parent;
+                    }
+                }
+            }
             self.buffered_body = self.buffered_body.saturating_sub(s.body.len() as u64);
             if let Some(a) = s.abort {
                 a.abort();
@@ -910,8 +960,16 @@ impl Engine {
             for end in cuts.iter().copied().chain(std::iter::once(data.len())) {
                 let end = end.min(data.len());
                 if end > start {
-                    wr.write_all(data.get(start..end).unwrap_or_default())
-                        .await?;
+                    let mut rest = data.get(start..end).unwrap_or_default();
+                    while !rest.is_empty() {
+                        // Lets the limit and other tasks run however small the writes are.
+                        tokio::task::coop::consume_budget().await;
+                        let n = wr.write(rest).await?;
+                        if n == 0 {
+                            return Err(std::io::ErrorKind::WriteZero.into());
+                        }
+                        rest = rest.get(n..).unwrap_or_default();
+                    }
                     wr.flush().await?;
                     start = end;
                 }
@@ -996,6 +1054,7 @@ impl Engine {
             urgency: 3,
             incremental: false,
             push_source: None,
+            promised: 0,
         }
     }
 
@@ -1396,11 +1455,20 @@ impl Engine {
             }
             Frame::Unknown {
                 kind,
-                stream_id: 0,
+                stream_id,
                 payload,
                 ..
             } if kind == PRIORITY_UPDATE && self.persona.data.priority == PriorityMode::Rfc9218 => {
-                self.on_priority_update(&payload);
+                if stream_id == 0 {
+                    self.on_priority_update(&payload);
+                } else {
+                    self.violation(
+                        Violation::StreamIdForbidden,
+                        None,
+                        format!("PRIORITY_UPDATE on stream {stream_id}"),
+                        false,
+                    );
+                }
             }
             Frame::Unknown {
                 kind,
@@ -1590,11 +1658,15 @@ impl Engine {
             code,
             debug: debug.clone(),
         });
-        self.emit(H2Event::ClientGoaway {
-            last_stream_id,
-            code,
-            debug,
-        });
+        self.summary.client_goaways = self.summary.client_goaways.saturating_add(1);
+        if self.goaways_reported < self.persona.limits.max_telemetry_items {
+            self.goaways_reported += 1;
+            self.emit(H2Event::ClientGoaway {
+                last_stream_id,
+                code,
+                debug,
+            });
+        }
         match self.persona.goaway.on_client_goaway.clone() {
             ClientGoawayReaction::Close => self.stop_with(CloseReason::ClientGoaway),
             ClientGoawayReaction::FinishStreams => {
@@ -1690,11 +1762,33 @@ impl Engine {
             return;
         }
         self.summary.client_resets += 1;
+        let open = self.streams.contains_key(&sid);
+        if !open {
+            // Legal when it crosses the end of the stream, so only the rate is a violation.
+            let now = self.env.monotonic();
+            if self
+                .rates
+                .late_reset
+                .hit(now, self.persona.limits.reset_flood)
+            {
+                self.violation(
+                    Violation::ResetFlood,
+                    None,
+                    "too many resets of closed streams".into(),
+                    false,
+                );
+                return;
+            }
+            if self.late_resets_reported >= self.persona.limits.max_telemetry_items {
+                return;
+            }
+            self.late_resets_reported += 1;
+        }
         self.emit(H2Event::StreamReset {
             stream_id: sid,
             code,
         });
-        if self.streams.contains_key(&sid) {
+        if open {
             self.drop_stream(sid);
             // A cancelled push is not a client-opened stream: no rapid-reset accounting.
             if sid.is_multiple_of(2) {
@@ -1746,6 +1840,61 @@ impl Engine {
                 spec,
             });
         }
+        self.set_dependency(sid, spec);
+    }
+
+    /// Whether the RFC 7540 dependency tree decides bandwidth shares (and is kept as §5.3
+    /// describes it); otherwise each stream just holds what the client last sent.
+    fn keeps_tree(&self) -> bool {
+        self.persona.data.priority == PriorityMode::Rfc7540
+            && self.persona.data.priority_share == PriorityShare::Proportional
+    }
+
+    /// The parent of an open stream in the dependency tree (0: the root).
+    fn parent_of(&self, sid: u32) -> u32 {
+        self.streams
+            .get(&sid)
+            .and_then(|s| s.priority)
+            .map_or(0, |p| p.dependency)
+    }
+
+    /// Makes `sid` depend on `spec.dependency`. Only streams the engine holds are in the tree.
+    fn set_dependency(&mut self, sid: u32, spec: PrioritySpec) {
+        if !self.streams.contains_key(&sid) {
+            return;
+        }
+        if self.keeps_tree() {
+            // §5.3.3: a new parent that depends on `sid` first takes `sid`'s old place.
+            let old = self.parent_of(sid);
+            let mut cur = spec.dependency;
+            for _ in 0..self.streams.len() {
+                cur = self.parent_of(cur);
+                if cur == sid {
+                    if let Some(p) = self
+                        .streams
+                        .get_mut(&spec.dependency)
+                        .and_then(|s| s.priority.as_mut())
+                    {
+                        p.dependency = old;
+                    }
+                    break;
+                }
+            }
+            // §5.3.1: an exclusive dependency adopts the parent's other children.
+            if spec.exclusive {
+                for (&id, s) in self.streams.iter_mut() {
+                    let parent = s.priority.map_or(0, |p| p.dependency);
+                    if id != sid && parent == spec.dependency {
+                        let weight = s.priority.map_or(15, |p| p.weight);
+                        s.priority = Some(PrioritySpec {
+                            exclusive: false,
+                            dependency: sid,
+                            weight,
+                        });
+                    }
+                }
+            }
+        }
         if let Some(s) = self.streams.get_mut(&sid) {
             s.priority = Some(spec);
         }
@@ -1777,15 +1926,63 @@ impl Engine {
             return;
         };
         let sid = u32::from_be_bytes(id) & 0x7fff_ffff;
-        let value = payload.get(4..).unwrap_or_default();
-        if let Some(s) = self.streams.get_mut(&sid) {
-            if let Some(u) = urgency(value) {
-                s.urgency = u;
-            }
-            if let Some(i) = incremental(value) {
-                s.incremental = i;
-            }
+        if sid == 0 {
+            self.violation(
+                Violation::StreamIdRequired,
+                None,
+                "PRIORITY_UPDATE for stream 0".into(),
+                false,
+            );
+            return;
         }
+        // The frame carries the whole set: an absent parameter takes its default (RFC 9218 §7).
+        let value = payload.get(4..).unwrap_or_default();
+        let signal = (
+            urgency(value).unwrap_or(3),
+            incremental(value).unwrap_or(false),
+        );
+        if let Some(s) = self.streams.get_mut(&sid) {
+            (s.urgency, s.incremental) = signal;
+            return;
+        }
+        if !self.is_idle(sid) {
+            return; // The stream is over.
+        }
+        if sid.is_multiple_of(2) {
+            self.violation(
+                Violation::FrameOnIdleStream,
+                None,
+                format!("PRIORITY_UPDATE for push stream {sid}, not yet promised"),
+                false,
+            );
+            return;
+        }
+        let open = self.streams.keys().filter(|k| *k % 2 == 1).count();
+        // RFC 9218 §7.1 counts against the advertised setting. Without one any number is
+        // allowed, and the engine's own limit applies; either way the memory is bounded.
+        let limits = &self.persona.limits;
+        let own = limits.max_concurrent_streams;
+        let cap = self
+            .persona
+            .preface
+            .settings
+            .iter()
+            .rev()
+            .find(|e| e.id == SettingId::MAX_CONCURRENT_STREAMS)
+            .map_or(own, |e| e.value)
+            .min(limits.max_streams_per_connection.max(own)) as usize;
+        if !self.early_priorities.contains_key(&sid)
+            && open.saturating_add(self.early_priorities.len()) >= cap
+        {
+            self.violation(
+                Violation::FrameOnIdleStream,
+                None,
+                format!("PRIORITY_UPDATE for more idle streams than {cap} allows"),
+                false,
+            );
+            return;
+        }
+        self.early_priorities.insert(sid, signal);
     }
 
     fn empty_frame(&mut self) -> bool {
@@ -2051,8 +2248,13 @@ impl Engine {
             if let Some(i) = values().filter_map(|f| incremental(&f.value)).next_back() {
                 s.incremental = i;
             }
+            // A PRIORITY_UPDATE that came first wins over the field; those for lower ids are
+            // for streams that can no longer open.
+            if let Some(signal) = self.early_priorities.remove(&sid) {
+                (s.urgency, s.incremental) = signal;
+            }
+            self.early_priorities.retain(|&k, _| k > sid);
         }
-        s.priority = p.priority;
         if decoded.truncated {
             problems.push((
                 Violation::HeaderListTooLarge,
@@ -2063,6 +2265,9 @@ impl Engine {
         s.fields = decoded.fields;
         self.highest_accepted = sid;
         self.streams.insert(sid, s);
+        if let Some(spec) = p.priority {
+            self.set_dependency(sid, spec);
+        }
         for (v, detail) in problems {
             match self.violation(v, Some(sid), detail, false) {
                 Outcome::Continue { deliver } => {
@@ -2505,6 +2710,14 @@ impl Engine {
                     .steps
                     .push_back(Step::Rst(code));
             }
+            Ctl::Promise { sid, spec } => {
+                if !self.streams.get(&sid).is_some_and(|s| s.local_open) {
+                    return;
+                }
+                for step in self.promise_steps(sid, &[&spec]) {
+                    self.jobs.entry(sid).or_default().steps.push_back(step);
+                }
+            }
         }
     }
 
@@ -2855,8 +3068,40 @@ impl Engine {
         false
     }
 
-    /// The PUSH_PROMISE steps for the response `r` on `sid` (persona `push`).
+    /// The PUSH_PROMISE steps for the response `r` on `sid`: the promises of the first
+    /// matching push rule of the persona, then those of the response.
     fn plan_pushes(&mut self, sid: u32, r: &Response) -> Vec<Step> {
+        let persona = Arc::clone(&self.persona);
+        let Some(push) = persona.push.as_ref() else {
+            return Vec::new();
+        };
+        let Some(src) = self.streams.get(&sid).and_then(|s| s.push_source.as_ref()) else {
+            return Vec::new();
+        };
+        let path_matches = |pattern: &str| match pattern.strip_suffix('*') {
+            Some(prefix) => src.path.starts_with(prefix.as_bytes()),
+            None => src.path.as_ref() == pattern.as_bytes(),
+        };
+        let rule = push.rules.iter().find(|rule| {
+            src.method.as_ref() == rule.method.as_bytes()
+                && path_matches(&rule.path)
+                && if rule.statuses.is_empty() {
+                    r.status == 200
+                } else {
+                    rule.statuses.contains(&r.status)
+                }
+        });
+        let specs: Vec<&PushPromiseSpec> = rule
+            .map(|rule| rule.promises.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .chain(&r.promises)
+            .collect();
+        self.promise_steps(sid, &specs)
+    }
+
+    /// The steps promising `specs` on `sid`, within what the client and the limits allow.
+    fn promise_steps(&mut self, sid: u32, specs: &[&PushPromiseSpec]) -> Vec<Step> {
         let Some(push) = self.persona.push.as_ref() else {
             return Vec::new();
         };
@@ -2868,30 +3113,18 @@ impl Engine {
         {
             return Vec::new();
         }
-        let Some(src) = self.streams.get(&sid).and_then(|s| s.push_source.as_ref()) else {
+        let Some(stream) = self.streams.get(&sid) else {
             return Vec::new();
         };
-        let path_matches = |pattern: &str| match pattern.strip_suffix('*') {
-            Some(prefix) => src.path.starts_with(prefix.as_bytes()),
-            None => src.path.as_ref() == pattern.as_bytes(),
-        };
-        let Some(rule) = push.rules.iter().find(|rule| {
-            src.method.as_ref() == rule.method.as_bytes()
-                && path_matches(&rule.path)
-                && if rule.statuses.is_empty() {
-                    r.status == 200
-                } else {
-                    rule.statuses.contains(&r.status)
-                }
-        }) else {
+        let Some(src) = stream.push_source.as_ref() else {
             return Vec::new();
         };
         let room = push
             .max_per_connection
             .saturating_sub(self.pushes_planned)
-            .min(push.max_per_response) as usize;
+            .min(push.max_per_response.saturating_sub(stream.promised)) as usize;
         let mut steps = Vec::new();
-        for p in rule.promises.iter().take(room) {
+        for p in specs.iter().filter(|p| p.check().is_ok()).take(room) {
             let mut fields = Vec::with_capacity(4 + src.copied.len() + p.headers.len());
             for name in &push.pseudo_order {
                 let value = match name.as_str() {
@@ -2918,7 +3151,11 @@ impl Engine {
                 path: p.path.clone(),
             });
         }
-        self.pushes_planned = self.pushes_planned.saturating_add(steps.len() as u32);
+        let n = u32::try_from(steps.len()).unwrap_or(u32::MAX);
+        self.pushes_planned = self.pushes_planned.saturating_add(n);
+        if let Some(s) = self.streams.get_mut(&sid) {
+            s.promised = s.promised.saturating_add(n);
+        }
         steps
     }
 
@@ -3287,8 +3524,8 @@ fn urgency(value: &[u8]) -> Option<u8> {
     value
         .split(|&b| b == b',')
         .filter_map(|member| {
-            let m = member.trim_ascii();
-            let v = m.strip_prefix(b"u=")?;
+            let m = member.split(|&b| b == b';').next().unwrap_or_default();
+            let v = m.trim_ascii().strip_prefix(b"u=")?;
             match v {
                 [d @ b'0'..=b'7'] => Some(d.saturating_sub(b'0')),
                 _ => None,
@@ -3559,6 +3796,29 @@ mod tests {
             vec![10]
         );
         assert!(split_body(&Bytes::new(), &BodyFraming::PolicyDefault, 4).is_empty());
+    }
+
+    /// RFC 9218 §4: a value out of range or of another type counts as absent.
+    #[test]
+    fn priority_field_values() {
+        for (value, expected) in [
+            ("u=0", Some(0)),
+            ("i, u=7", Some(7)),
+            ("u=1;x, u=4", Some(4)),
+            ("u=8", None),
+            ("u=10", None),
+            ("u", None),
+        ] {
+            assert_eq!(urgency(value.as_bytes()), expected, "{value}");
+        }
+        for (value, expected) in [
+            ("u=1, i", Some(true)),
+            ("i=?1", Some(true)),
+            ("i, i=?0", Some(false)),
+            ("i=1", None),
+        ] {
+            assert_eq!(incremental(value.as_bytes()), expected, "{value}");
+        }
     }
 
     #[test]

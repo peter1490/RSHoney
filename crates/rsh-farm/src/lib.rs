@@ -12,7 +12,9 @@
 //!    response-source annotations ([`events`]), a summary event for every session;
 //! 4. hosts the protocol services ([`services`]), today the complete HTTP/HTTPS service backed
 //!    by the profile runtime, with miss handling and twin hand-over ([`twin`]);
-//! 5. enforces safety: kill switches and the fail-closed twin gate ([`safety`]);
+//! 5. enforces safety: the kill switches of FR-51, from the control plane's signed kill list
+//!    ([`kill_list`], polled on its own loop), the desired state and local files, and the
+//!    fail-closed twin gate ([`safety`]);
 //! 6. exposes metrics, health and readiness on a separate loopback listener ([`ops`]).
 //!
 //! [`node::Node`] ties these together; `main.rs` is a thin command-line wrapper.
@@ -30,6 +32,7 @@ pub mod error;
 pub mod events;
 pub mod frontend;
 pub mod handover;
+pub mod kill_list;
 pub mod logging;
 pub mod metrics;
 pub mod node;

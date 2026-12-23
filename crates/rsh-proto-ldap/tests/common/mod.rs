@@ -34,6 +34,21 @@ pub const PASSWD_OID: &str = "1.3.6.1.4.1.4203.1.11.1";
 pub const BASE: &str = "dc=corp,dc=example";
 pub const ALICE: &str = "uid=alice,ou=people,dc=corp,dc=example";
 
+/// The name a test container uses for this machine. Linux shares the host network. Docker Desktop
+/// on macOS does not, so the container names the host instead.
+pub const DOCKER_HOST: &str = if cfg!(target_os = "macos") {
+    "host.docker.internal"
+} else {
+    "127.0.0.1"
+};
+
+/// The `docker run` arguments that make [`DOCKER_HOST`] reach this machine.
+pub const DOCKER_NET: [&str; 2] = if cfg!(target_os = "macos") {
+    ["--add-host", "host.docker.internal:host-gateway"]
+} else {
+    ["--network", "host"]
+};
+
 pub fn fixture(name: &str) -> String {
     let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
     std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
@@ -76,6 +91,8 @@ impl Passwords {
             map.insert(u.to_owned(), format!("{cap}-Pass-1"));
         }
         map.insert("svc-backup".into(), "Backup-Pass-1".into());
+        // The root identity of the reference comparison (tests/docker_ref.rs).
+        map.insert("admin".into(), "Admin-Pass-1".into());
         Self { map }
     }
 
@@ -203,12 +220,15 @@ pub fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 /// A throw-away self-signed TLS server.
 pub struct RustlsTls {
     acceptor: tokio_rustls::TlsAcceptor,
+    /// The certificate presented, in DER.
+    pub certificate: Vec<u8>,
 }
 
 impl RustlsTls {
     pub fn new() -> Self {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
         let cert = ck.cert.der().clone();
+        let certificate = cert.to_vec();
         let key = rustls::pki_types::PrivateKeyDer::try_from(ck.signing_key.serialize_der())
             .expect("key");
         let config = rustls::ServerConfig::builder_with_provider(provider())
@@ -219,6 +239,7 @@ impl RustlsTls {
             .expect("server config");
         Self {
             acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+            certificate,
         }
     }
 }

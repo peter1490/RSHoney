@@ -62,11 +62,25 @@ Verification: `verify_manifest_json(bytes, &[TrustedKey])`, `verify_manifest`,
 (any order; a crash duplicate is reported in `orphans` rather than as a fork),
 `verify_artifacts(&manifest, &dyn ObjectSource)`, `manifest_sha256`, `to_canonical_json`.
 
+Retention: `manifest_refs(bytes) -> Result<ManifestRefs, RefsError>` returns the session id
+and the digests of the stored artifacts a manifest names, and nothing else of it. It takes at
+most `MAX_MANIFEST_BYTES` and `MAX_MANIFEST_ARTIFACTS`, refuses other formats and unknown
+fields, does not check the signature, and skips timestamps (`time` 0.3 panics on some of them
+in builds with overflow checks).
+
 Lower-level building blocks, all public: `pcapng::PcapngBuffer` (SHB/IDB/EPB/DSB encoder,
 sans-IO), `synth::TcpSynth` (lazy per-packet TCP synthesis), `synth::udp_datagram`,
 `synth::MergeByTime`, `synth::SynthCursor` (`TcpSynth::cursor`, `TcpSynth::resume`: continue a
 conversation over items recorded later), `packet::{tcp_packet, udp_packet, internet_checksum}`,
 `sink::{ObjectWriter, rehash}`, `MemorySink`, `DirSink`.
+
+A sink that wants to keep room for captures and manifests overrides
+`ObjectSink::begin_body(media_type, from)`: the recorder calls it, and only it, for bodies and
+files (bytes a client sent), with the client's address; `begin` serves everything else. A sink
+declines an object under its own limits with `StorageError::Refused`, at its start or at any
+later step: the body is not stored, the manifest records a `bodies` limit hit, and it is not a
+storage failure, so it never stops a fail-closed session. A sink that wraps another forwards
+`begin_body`.
 
 ## Behaviour
 

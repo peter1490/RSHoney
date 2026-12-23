@@ -1,9 +1,13 @@
 //! Standard RDP security ([MS-RDPBCGR] 5.3): the RSA decryption of the client random, the
-//! session key derivation, RC4 encryption with key updates, and the MAC of protected PDUs.
+//! session key derivation, RC4 encryption with key updates and the MAC of protected PDUs
+//! ([`StandardSecurity`], 40-, 56- and 128-bit), and Triple DES with HMAC-SHA1
+//! ([`FipsSecurity`]).
 //!
-//! Only the non-FIPS methods (40-, 56- and 128-bit RC4) are implemented. Everything here runs
-//! on attacker-supplied lengths: no panics, no unchecked indexing.
+//! Everything here runs on attacker-supplied lengths: no panics, no unchecked indexing.
 
+use des::TdesEde3;
+use des::cipher::{Block, BlockCipherDecrypt, BlockCipherEncrypt};
+use hmac::{Hmac, KeyInit, Mac};
 use md5::{Digest as _, Md5};
 use num_bigint::BigUint;
 use sha1::Sha1;
@@ -25,9 +29,13 @@ const KEY_UPDATE_INTERVAL: u32 = 4096;
 const REDUCED_KEY_SALT: [u8; 3] = [0xD1, 0x26, 0x9E];
 const PAD1: [u8; 40] = [0x36; 40];
 const PAD2: [u8; 48] = [0x5C; 48];
+/// Initialisation vector of the FIPS Triple DES streams (5.3.6.2).
+const FIPS_IV: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF];
+/// Triple DES block length.
+const BLOCK: usize = 8;
 
 /// Constant-time equality of two byte strings of equal public length.
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
@@ -409,6 +417,159 @@ impl StandardSecurity {
     }
 }
 
+/// A 160-bit hash and its first byte as a 192-bit Triple DES key with odd parity (5.3.5.2).
+pub fn expand_des_key(t: &[u8; 20]) -> [u8; 24] {
+    // The 168 bits, every byte reversed.
+    let mut bits = [0u8; 21];
+    for (d, s) in bits.iter_mut().zip(t.iter().chain(t.iter().take(1))) {
+        *d = s.reverse_bits();
+    }
+    let mut out = [0u8; 24];
+    for (i, o) in out.iter_mut().enumerate() {
+        // Seven bits from bit 7*i on, followed by a zero bit, the byte then reversed.
+        let at = i.saturating_mul(7);
+        let byte = |n: usize| bits.get(n).copied().unwrap_or(0);
+        let window = u16::from_be_bytes([byte(at / 8), byte((at / 8).saturating_add(1))]);
+        let [seven, _] = (window << (at % 8)).to_be_bytes();
+        let b = (seven & 0xFE).reverse_bits() & 0xFE;
+        *o = b | u8::from(b.count_ones() % 2 == 0);
+    }
+    out
+}
+
+/// One direction of the FIPS stream: CBC whose chaining value carries over from PDU to PDU.
+#[derive(Clone)]
+struct CbcStream {
+    cipher: TdesEde3,
+    chain: [u8; BLOCK],
+    /// PDUs processed so far (the MAC's `EncryptionCount`).
+    total: u32,
+}
+
+impl CbcStream {
+    fn new(hash: &[u8; 20]) -> Self {
+        Self {
+            cipher: TdesEde3::new(&expand_des_key(hash).into()),
+            chain: FIPS_IV,
+            total: 0,
+        }
+    }
+
+    /// Encrypts whole blocks in place.
+    fn encrypt(&mut self, data: &mut [u8]) {
+        for chunk in data.chunks_exact_mut(BLOCK) {
+            let mut block = Block::<TdesEde3>::default();
+            for ((b, p), c) in block.iter_mut().zip(chunk.iter()).zip(self.chain) {
+                *b = *p ^ c;
+            }
+            self.cipher.encrypt_block(&mut block);
+            chunk.copy_from_slice(&block);
+            self.chain.copy_from_slice(&block);
+        }
+        self.total = self.total.saturating_add(1);
+    }
+
+    /// Decrypts whole blocks in place.
+    fn decrypt(&mut self, data: &mut [u8]) {
+        for chunk in data.chunks_exact_mut(BLOCK) {
+            let mut block = Block::<TdesEde3>::default();
+            block.copy_from_slice(chunk);
+            self.cipher.decrypt_block(&mut block);
+            let previous = self.chain;
+            self.chain.copy_from_slice(chunk);
+            for ((p, b), c) in chunk.iter_mut().zip(block.iter()).zip(previous) {
+                *p = *b ^ c;
+            }
+        }
+        self.total = self.total.saturating_add(1);
+    }
+}
+
+/// Why a FIPS PDU was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FipsError {
+    /// Not whole blocks, or more padding than a block.
+    Length,
+    /// The MAC did not verify.
+    Mac,
+}
+
+/// Server-side FIPS security state after a successful Security Exchange. Keys are never
+/// updated (5.3.7.2).
+#[derive(Clone)]
+pub struct FipsSecurity {
+    hmac_key: [u8; 20],
+    enc: CbcStream,
+    dec: CbcStream,
+}
+
+impl std::fmt::Debug for FipsSecurity {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FipsSecurity").finish_non_exhaustive()
+    }
+}
+
+impl FipsSecurity {
+    /// Session state from the two randoms (5.3.5.2).
+    pub fn new(client_random: &[u8; RANDOM_LEN], server_random: &[u8; RANDOM_LEN]) -> Self {
+        let (client_first, client_last) = client_random.split_at(RANDOM_LEN / 2);
+        let (server_first, server_last) = server_random.split_at(RANDOM_LEN / 2);
+        let decrypt = sha1(&[client_last, server_last]);
+        let encrypt = sha1(&[client_first, server_first]);
+        Self {
+            hmac_key: sha1(&[&encrypt, &decrypt]),
+            enc: CbcStream::new(&encrypt),
+            dec: CbcStream::new(&decrypt),
+        }
+    }
+
+    /// The first eight bytes of `HMAC-SHA1(key, data + count)`.
+    fn mac(&self, data: &[u8], count: u32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        // HMAC takes a key of any length.
+        if let Ok(mut mac) = <Hmac<Sha1> as KeyInit>::new_from_slice(&self.hmac_key) {
+            mac.update(data);
+            mac.update(&count.to_le_bytes());
+            for (d, s) in out.iter_mut().zip(mac.finalize().into_bytes()) {
+                *d = s;
+            }
+        }
+        out
+    }
+
+    /// Decrypts a client PDU, drops its `padlen` padding bytes and verifies its MAC.
+    pub fn decrypt(
+        &mut self,
+        mac: &[u8; 8],
+        cipher: &[u8],
+        padlen: u8,
+    ) -> Result<Vec<u8>, FipsError> {
+        let pad = usize::from(padlen);
+        if !cipher.len().is_multiple_of(BLOCK) || pad >= BLOCK || pad > cipher.len() {
+            return Err(FipsError::Length);
+        }
+        let count = self.dec.total;
+        let mut plain = cipher.to_vec();
+        self.dec.decrypt(&mut plain);
+        plain.truncate(plain.len().saturating_sub(pad));
+        if ct_eq(&self.mac(&plain, count), mac) {
+            Ok(plain)
+        } else {
+            Err(FipsError::Mac)
+        }
+    }
+
+    /// Encrypts a server PDU; returns its MAC, the padding length and the cipher text.
+    pub fn encrypt(&mut self, plain: &[u8]) -> ([u8; 8], u8, Vec<u8>) {
+        let mac = self.mac(plain, self.enc.total);
+        let pad = (BLOCK - plain.len() % BLOCK) % BLOCK;
+        let mut out = plain.to_vec();
+        out.resize(plain.len().saturating_add(pad), 0);
+        self.enc.encrypt(&mut out);
+        (mac, u8::try_from(pad).unwrap_or(0), out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -499,5 +660,31 @@ mod tests {
         );
         expected_be.reverse();
         assert_eq!(hex::encode(&parsed.modulus_be), hex::encode(&expected_be));
+    }
+
+    /// The key expansion example of [MS-RDPBCGR] 5.3.5.2 (it shows the first five bytes).
+    #[test]
+    fn ms_rdpbcgr_des_key_expansion_example() {
+        let mut t = [0u8; 20];
+        for (d, s) in t.iter_mut().zip([0xD1, 0x5E, 0xC4, 0x7E, 0xDA]) {
+            *d = s;
+        }
+        let key = expand_des_key(&t);
+        assert_eq!(hex::encode(&key[..5]), "513d107626");
+        assert!(key.iter().all(|b| b.count_ones() % 2 == 1));
+    }
+
+    #[test]
+    fn fips_refuses_what_is_not_whole_blocks() {
+        let mut s = FipsSecurity::new(&[1; RANDOM_LEN], &[2; RANDOM_LEN]);
+        for (cipher, pad) in [(&[0u8; 7][..], 0), (&[0u8; 8][..], 8), (&[][..], 1)] {
+            assert_eq!(s.decrypt(&[0; 8], cipher, pad), Err(FipsError::Length));
+        }
+        assert_eq!(s.decrypt(&[0; 8], &[0; 16], 3), Err(FipsError::Mac));
+        for len in 0..40 {
+            let (_, pad, cipher) = s.encrypt(&vec![7; len]);
+            assert_eq!(cipher.len(), len + usize::from(pad));
+            assert!(pad < 8 && cipher.len() % 8 == 0);
+        }
     }
 }

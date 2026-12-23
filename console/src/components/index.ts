@@ -28,7 +28,13 @@ export { Card } from './Card';
 export type { CardProps } from './Card';
 export { StatTile } from './StatTile';
 export type { StatTileProps } from './StatTile';
-export { EmptyState, ErrorState, describeApiError, describeError } from './EmptyState';
+export {
+  EmptyState,
+  ErrorState,
+  describeApiError,
+  describeError,
+  failureTitle,
+} from './EmptyState';
 export type { EmptyStateProps, ErrorStateProps } from './EmptyState';
 export { Skeleton, SkeletonText } from './Skeleton';
 export { Pagination, pageItems } from './Pagination';
@@ -41,6 +47,7 @@ export { CopyButton } from './CopyButton';
 export { Banner } from './Banner';
 export type { BannerProps } from './Banner';
 export { ChangeError, FieldErrors } from './ChangeError';
+export { CUT_ALERT_RULE, coverageSentence, SessionCoverageNote } from './SessionCoverage';
 export type { ChangeErrorProps, FieldErrorsProps } from './ChangeError';
 export { ConfirmDialog } from './ConfirmDialog';
 export type { ConfirmDialogProps } from './ConfirmDialog';
@@ -50,6 +57,8 @@ export { ListEditor } from './ListEditor';
 export type { ListEditorProps } from './ListEditor';
 export { LoadMore } from './LoadMore';
 export type { LoadMoreProps } from './LoadMore';
+export { NotConfigured, NotConfiguredNotice } from './NotConfigured';
+export type { NotConfiguredProps } from './NotConfigured';
 export { ReasonDialog } from './ReasonDialog';
 export type { ReasonDialogProps } from './ReasonDialog';
 export { Stepper } from './Stepper';

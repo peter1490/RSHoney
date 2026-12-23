@@ -26,12 +26,14 @@ use crate::hashing::md5_hex;
 mod frames;
 mod hpack;
 mod hpack_tables;
+mod server;
 
 pub use frames::{
     CLIENT_MAGIC, Http2FrameSummary, Http2Limits, ParsedHttp2Client, frame_type,
     parse_client_preface,
 };
 pub use hpack::{HpackDecoder, HpackLimits, HpackRepresentation, Http2HeaderField};
+pub use server::{ParsedHttp2Server, http2_server_fingerprint, parse_server_stream, server_string};
 
 /// One PRIORITY frame (or HEADERS priority block) as seen on the wire.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -57,9 +57,14 @@ export const GRANT_MAX_DAYS = 30;
 /** Retention floors (docs/06 §8; `RetentionFloors::default`). */
 export const RETENTION_FLOORS: S.RetentionFloors = {
   events_hot_days: 90,
-  events_total_days: 395,
+  events_total_days: 365,
   credentials_days: 90,
   captures_days: 30,
+  internal_events_days: 365,
+  source_rollup_days: 365,
+  aggregates_days: 1825,
+  staging_days: 1,
+  case_legal_days: 365,
 };
 export const AUDIT_MIN_DAYS = 395;
 /** Widest roll-up rebuild, days (`MAX_REBUILD_DAYS`, `admin/pipeline.rs` of the API). */
@@ -70,13 +75,14 @@ const DEFAULT_QUARANTINES = 100;
 /** `RetentionPolicy::default` (crates/rsh-store/src/retention.rs). */
 export const DEFAULT_RETENTION: S.RetentionSettings = {
   events_hot_days: 90,
-  events_total_days: 395,
+  events_total_days: 365,
   events_cold_volume: null,
   internal_events_days: null,
   credentials_days: 90,
   aggregates_days: 1825,
-  source_rollup_days: 395,
+  source_rollup_days: 365,
   captures_days: 30,
+  case_legal_days: 365,
   audit_min_days: 395,
   staging_days: 1,
   objects_transition: null,
@@ -497,11 +503,12 @@ export function retentionProblems(s: S.RetentionSettings): S.FieldProblem[] {
     'credentials_days',
     'source_rollup_days',
     'captures_days',
+    'case_legal_days',
     'staging_days',
     'downsample_lag_hours',
   ] as const) {
     const v = s[name];
-    if (v === 0 || v > 36_500) bad(name, 'between 1 and 36500');
+    if (v !== undefined && (v === 0 || v > 36_500)) bad(name, 'between 1 and 36500');
   }
   if (s.events_hot_days > s.events_total_days) bad('events_hot_days', 'at most events_total_days');
   if (s.credentials_days > s.events_total_days)
@@ -519,8 +526,8 @@ export function retentionProblems(s: S.RetentionSettings): S.FieldProblem[] {
   if (s.audit_min_days < AUDIT_MIN_DAYS || s.audit_min_days > 36_500)
     bad('audit_min_days', 'the audit log is kept at least 395 days (13 months)');
   const vol = s.events_cold_volume;
-  if (vol !== null && vol !== undefined && !/^[A-Za-z0-9_-]{1,64}$/.test(vol))
-    bad('events_cold_volume', '1 to 64 of `A-Za-z0-9_-`');
+  if (vol !== null && vol !== undefined && !/^[a-z_][a-z0-9_]{0,62}$/.test(vol))
+    bad('events_cold_volume', '1 to 63 of `a-z0-9_`, not starting with a digit');
   const t = s.objects_transition;
   if (t) {
     if (t.days === 0 || t.days > 36_500) bad('objects_transition.days', 'between 1 and 36500');
@@ -530,11 +537,65 @@ export function retentionProblems(s: S.RetentionSettings): S.FieldProblem[] {
   return p;
 }
 
-/** Fields below their floor (`below_floor`). */
+/** Fields below their floor (`below_floor`); an absent period is the longest. */
 export function belowFloor(s: S.RetentionSettings, f = RETENTION_FLOORS): string[] {
-  return (['events_hot_days', 'events_total_days', 'credentials_days', 'captures_days'] as const)
-    .filter((k) => s[k] < f[k])
-    .map((k) => k);
+  return (
+    [
+      'events_hot_days',
+      'events_total_days',
+      'credentials_days',
+      'captures_days',
+      'internal_events_days',
+      'source_rollup_days',
+      'aggregates_days',
+      'staging_days',
+      'case_legal_days',
+    ] as const
+  ).filter((k) => {
+    const v = s[k];
+    return v !== null && v !== undefined && v < f[k];
+  });
+}
+
+/** Whether any period of `now` is shorter than in `before` (`Periods::shorter_than`). */
+export function shorterPeriods(now: S.RetentionSettings, before: S.RetentionSettings): boolean {
+  return (
+    [
+      'events_total_days',
+      'internal_events_days',
+      'credentials_days',
+      'aggregates_days',
+      'source_rollup_days',
+      'captures_days',
+      'case_legal_days',
+    ] as const
+  ).some((k) => {
+    const a = now[k];
+    const b = before[k];
+    return a !== null && a !== undefined && (b === null || b === undefined || a < b);
+  });
+}
+
+/**
+ * What a pass under `next` would delete where `current` is what has been applied: the data
+ * between the two periods. Recordings are never counted, as no component records them for
+ * expiry, and roll-ups are aggregates the server does not count.
+ */
+export function wouldDelete(
+  next: S.RetentionSettings,
+  current: S.RetentionSettings,
+): S.RetentionCounts {
+  const gone = (a: number | null | undefined, b: number | null | undefined) =>
+    Math.max(0, (b ?? current.events_total_days) - (a ?? next.events_total_days));
+  const events = gone(next.events_total_days, current.events_total_days);
+  const credentials = gone(next.credentials_days, current.credentials_days);
+  const internal = gone(next.internal_events_days, current.internal_events_days);
+  return {
+    events: events * 4_100 + credentials * 37 + internal * 12,
+    credential_records: credentials * 21,
+    captures: 0,
+    more: false,
+  };
 }
 
 function ssoProblems(s: S.SsoSettings): S.FieldProblem[] {
@@ -809,6 +870,30 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     updated_by: 'dev-soc.lead',
     age: 80 * DAY,
   });
+  /** Where forwarding stands, by integration (the server's `audit_cursor`). */
+  const cursors = new Map<string, S.ForwardingStatus>();
+  const siem = [...integrations.values()].find((i) => i.forward_audit)?.id;
+  if (siem)
+    cursors.set(
+      siem,
+      ctx.hasFault('audit_log_broken')
+        ? {
+            last_seq: 4_790,
+            sent_at: iso(now - 3 * HOUR),
+            failures: 0,
+            problem:
+              'the chain does not continue at record 4791: a reset that accepts the break ' +
+              'there sends it and what follows',
+            stopped: true,
+            broken_at: 4_791,
+          }
+        : { last_seq: 4_812, sent_at: iso(now - 40_000), failures: 0, stopped: false },
+    );
+  /** A destination as `getIntegration` and `listIntegrations` serve it. */
+  const withForwarding = (i: S.IntegrationView): S.IntegrationView => {
+    const at = i.forward_audit ? cursors.get(i.id) : undefined;
+    return at ? { ...i, audit_forwarding: at } : i;
+  };
   const loadIntegration = (id: string) => {
     const i = integrations.get(id);
     if (!i) problem('not_found', 'no such integration');
@@ -868,14 +953,52 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     },
     revision: 0,
   };
+  // A server that applies no retention runs no pass and keeps none.
+  const recordings: S.RecordingsView = {
+    unreadable: 1,
+    unnamed: { objects: 1240, bytes: 73_400_320, counted_at: iso(now - 5 * HOUR) },
+  };
+  let lastPass: S.RetentionPassView | null = ctx.hasCapability('retention')
+    ? {
+        finished_at: iso(now - 25 * MINUTE),
+        counted_only: false,
+        counts: { events: 1_843, credential_records: 212, captures: 0, more: false },
+        held: true,
+        problems: [],
+        recordings,
+      }
+    : null;
+  /** The pass a change wakes: it only counts when a period got shorter. */
+  const passAfter = (before: S.RetentionSettings, after: S.RetentionSettings) => {
+    if (!ctx.hasCapability('retention')) return;
+    const counted = shorterPeriods(after, before);
+    lastPass = {
+      finished_at: iso(now),
+      counted_only: counted,
+      counts: counted
+        ? wouldDelete(after, before)
+        : { events: 0, credential_records: 0, captures: 0, more: false },
+      held: true,
+      problems: [],
+      recordings,
+    };
+  };
+  ctx.caseLegalDays = () => retention.value.settings.case_legal_days ?? 365;
   const retentionView = (): S.RetentionView => ({
     settings: retention.value.settings,
+    enforced:
+      ctx.hasCapability('retention') &&
+      lastPass !== null &&
+      !lastPass.counted_only &&
+      !lastPass.counts.more &&
+      lastPass.problems.length === 0,
     floors: RETENTION_FLOORS,
     revision: retention.revision,
     etag: etagFor('retention', retention.revision),
     ...(retention.value.updated_at ? { updated_at: retention.value.updated_at } : {}),
     ...(retention.value.updated_by ? { updated_by: retention.value.updated_by } : {}),
     ...(retention.value.approval ? { approval: retention.value.approval } : {}),
+    ...(lastPass ? { last_pass: lastPass } : {}),
   });
 
   // Single sign-on ---------------------------------------------------------------------------
@@ -943,6 +1066,8 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         return retention.revision;
       case 'audit_forwarding':
         return integrations.get(c.integration)?.revision ?? null;
+      case 'legal_hold_release':
+        return ctx.caseHolds?.revision(c.case_id) ?? null;
     }
   };
   const checkChange = (c: S.AdminChange): number => {
@@ -972,6 +1097,11 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
             'this integration does not forward the audit log: change it directly',
           );
         return i.revision;
+      }
+      case 'legal_hold_release': {
+        const revision = ctx.caseHolds?.revision(c.case_id) ?? null;
+        if (revision === null) invalid('change.case_id', 'no case with a legal hold');
+        return revision;
       }
     }
   };
@@ -1130,10 +1260,14 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         };
         return;
       case 'retention':
+        passAfter(retention.value.settings, c.settings);
         retention = {
           value: { settings: c.settings, updated_at: iso(now), updated_by: who, approval: r.id },
           revision: retention.revision + 1,
         };
+        return;
+      case 'legal_hold_release':
+        ctx.caseHolds?.lift(c.case_id, who);
         return;
       case 'audit_forwarding': {
         const i = integrations.get(c.integration);
@@ -1467,9 +1601,51 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     },
 
     // Integrations
-    listIntegrations: (req) => listPage(req, [...integrations.values()], INTEGRATION_SPEC),
+    listIntegrations: (req) =>
+      listPage(req, [...integrations.values()].map(withForwarding), INTEGRATION_SPEC),
     getIntegration: (req) => {
-      const v = loadIntegration(req.path.id);
+      const v = withForwarding(loadIntegration(req.path.id));
+      return { status: 200, body: v, etag: v.etag };
+    },
+    resetAuditForwarding: (req) => {
+      textOk('reason', req.body.reason, 1, 500);
+      const i = loadIntegration(req.path.id);
+      if (!forwarding(i)) problem('conflict', 'this integration does not forward the audit log');
+      const before = cursors.get(i.id);
+      let accepted = [...(before?.accepted_breaks ?? [])];
+      const at = req.body.accept_break_at;
+      if (at !== null && at !== undefined) {
+        if (before?.broken_at !== at)
+          problem(
+            'conflict',
+            'forwarding has not stopped at a break at that record: see `broken_at`',
+          );
+        accepted = accepted.filter((seq) => seq !== at);
+        if (accepted.length >= 100)
+          problem('conflict', 'too many breaks of this log were accepted already');
+        accepted.push(at);
+      }
+      log(
+        req.principal,
+        'integrations.audit_forwarding.reset',
+        'POST /api/v1/admin/integrations/{id}/audit-forwarding/reset',
+        { kind: 'integration', id: i.id },
+        {
+          detail: {
+            reason: req.body.reason.trim(),
+            accept_break_at: at ?? null,
+            was: before ?? null,
+          },
+        },
+      );
+      // The log goes again from its first record.
+      cursors.set(i.id, {
+        last_seq: 0,
+        failures: 0,
+        stopped: false,
+        ...(accepted.length ? { accepted_breaks: accepted } : {}),
+      });
+      const v = withForwarding(i);
       return { status: 200, body: v, etag: v.etag };
     },
     createIntegration: (req) => {
@@ -1543,6 +1719,7 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
           'approval_required',
           `${low.join(', ')} below the documented floor: request the change with \`requestAdminChange\` (kind \`retention\`); a second administrator approves it`,
         );
+      passAfter(retention.value.settings, req.body);
       retention = {
         value: {
           settings: req.body,
@@ -1558,6 +1735,34 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
       });
       const v = retentionView();
       return { status: 200, body: v, etag: v.etag };
+    },
+
+    previewRetention: (req) => {
+      const q = req.query;
+      const settings = { ...retention.value.settings };
+      if (q.events_total_days !== undefined && q.events_total_days !== null) {
+        const total = q.events_total_days;
+        settings.events_total_days = total;
+        // A shorter total takes the periods that may not exceed it with it.
+        settings.events_hot_days = Math.min(settings.events_hot_days, total);
+        settings.credentials_days = Math.min(settings.credentials_days, total);
+        if (settings.internal_events_days !== null && settings.internal_events_days !== undefined)
+          settings.internal_events_days = Math.min(settings.internal_events_days, total);
+      }
+      if (q.internal_events_days !== undefined && q.internal_events_days !== null)
+        settings.internal_events_days = q.internal_events_days;
+      settings.credentials_days = q.credentials_days ?? settings.credentials_days;
+      settings.captures_days = q.captures_days ?? settings.captures_days;
+      settings.case_legal_days = q.case_legal_days ?? settings.case_legal_days;
+      const p = retentionProblems(settings);
+      if (p.length) problem('validation_failed', 'the settings do not validate', { errors: p });
+      return {
+        status: 200,
+        body: {
+          settings,
+          would_delete: wouldDelete(settings, retention.value.settings),
+        },
+      };
     },
 
     // Single sign-on
@@ -1653,6 +1858,8 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         changes.set(id, { value: { ...cur.value, status: 'expired' }, revision: cur.revision + 1 });
         problem('approval_expired', 'the request has expired', { approvalId: id });
       }
+      // The adapter may be gone since the request was approved.
+      ctx.requireFor('executeAdminChange', cur.value.change.kind);
       const claimed = { ...cur.value, executed_by: me, executed_at: iso(now) };
       if (currentRevision(cur.value.change) !== cur.value.base_revision) {
         changes.set(id, {
@@ -1834,6 +2041,27 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
           days,
           requested_by: by(req.principal),
           completed_at: iso(now),
+        },
+      };
+    },
+    resealSecrets: (req) => {
+      log(
+        req.principal,
+        'resealSecrets',
+        'POST /api/v1/admin/secrets/reseal',
+        { kind: 'secrets', id: 'sealed' },
+        {},
+      );
+      // Illustrative: no key was rotated in the mock, so every value is already current.
+      return {
+        status: 200,
+        body: {
+          sealing_key_id: 'illustrative-key-1',
+          resealed: 0,
+          current: integrations.size,
+          conflicts: 0,
+          unreadable_count: 0,
+          unreadable: [],
         },
       };
     },

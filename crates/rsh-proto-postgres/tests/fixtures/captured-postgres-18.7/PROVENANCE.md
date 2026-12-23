@@ -14,11 +14,11 @@ still assumed.
 | Configuration | image defaults: `listen_addresses '*'`, pg_hba `host all all all scram-sha-256`, `ssl = off`, 100 connections |
 | Roles, database | `postgres` (superuser, `LabPg-2026`), `reporting` (`reporting-2026`), database `northwind` (`initdb/10-northwind.sql`); fictional (Northwind Trading) |
 | Network | reached through the lab gateway on `127.0.0.1:18160`; the server sees every client as `10.231.11.2` |
-| Host | arm64, Docker Desktop |
+| Host | arm64, Docker Desktop (2026-12-16); x86_64 Linux, Docker Engine (2026-12-21) |
 
 ## Captures
 
-All on 2026-12-16 (UTC). Each install is a fresh `lab/down.sh postgres-18.7; lab/up.sh
+Installs 0 to 4 on 2026-12-16, install 5 on 2026-12-22 (UTC). Each install is a fresh `lab/down.sh postgres-18.7; lab/up.sh
 postgres-18.7`: a new data directory, so new SCRAM salts.
 
 | Install | Up | Captured |
@@ -28,6 +28,37 @@ postgres-18.7`: a new data directory, so new SCRAM salts.
 | 2 | 10:33 | corpus, 3 repetitions (180 runs, condition `persona-variant`); the first 88 scenarios of `scenarios.yaml`, 3 repetitions; the boundary probes (`startup-len-*`, `sync-len-*`, `p-len-*`, `q-len-*`, `repl-*`), 1 repetition; the too-many-connections probe |
 | 3 | 10:57 | `postgres-transactions`, `nmap-*-startup`, `startup-proto-*-bad-layout`, 3 repetitions |
 | 4 | 11:17 | real-client parity (`lab-tools.yaml`) and the live test: all 148 scenarios captured again, identical to `reference-transcripts.json` |
+| 5 | 09:00 | message-type limit probes `msg-len-10001-*` (a message declaring 10 001 bytes after login, for each of the 13 frontend types), 1 repetition |
+
+### 2026-12-21: cursors, roles, cancel, replication, GSSAPI, SASLprep, binary formats
+
+Same image, on an x86_64 Linux host (`SELECT version()` then names x86_64; nothing below
+depends on it). Fresh installs; nothing added to the reference survives `lab/down.sh`.
+
+- `lab_probe run` (2 repetitions, no unstable ones) and `lab_probe fixture`: the scenarios
+  `cursor-motion`, `cursor-errors`, `cursor-hold`, `cursor-binary`, `cursor-extended`,
+  `cursor-no-scroll`, `cursor-zero`, `roles-superuser`, `roles-ordinary`,
+  `settings-transaction` and `settings-startup-reset`. One step pair of
+  `settings-transaction` is left out: `SET application_name = 'a'; SELEC 1` in one `Query`
+  runs nothing on the reference, which parses the whole string first; the engine works
+  statement by statement and would report the `SET`.
+- "Replication": the line `host replication all all scram-sha-256` added to `pg_hba.conf`,
+  then `replication=true` / `replication=database` logins as `postgres` and `reporting`, and on
+  them: `IDENTIFY_SYSTEM`, `SHOW`, SQL, a `Parse`, a `FunctionCall`.
+- "GSSAPI": the line `host all gssuser all gss` and a role `gssuser`; after
+  `AuthenticationGSS`, `p` messages of 0 to 100000 bytes of junk, then a `Query` and a
+  `Terminate` instead. The image has no keytab, so only failures are observable.
+- "SASLprep": `CREATE ROLE prep LOGIN PASSWORD E'pa\u00ADss\u00A0w'`; SCRAM with the ASCII
+  password `pass w` succeeds, with the unprepared bytes it fails.
+- "Cancel": `CancelRequest` during `SELECT pg_sleep(5)`, simple and extended, inside and
+  outside a transaction block, and while idle. A simple query gets its `RowDescription`
+  before the error on the reference; the engine sends the error alone.
+- Roles (`persona.yaml`, `roles.switching`): `SELECT oid, rolname, rolsuper, rolcanlogin,
+  rolreplication FROM pg_roles ORDER BY oid` and `pg_auth_members`.
+- `binary-types.json`: `SELECT '<input>'::<type>` over the extended protocol with result
+  format 0 and 1.
+- OAUTHBEARER: not captured. The image ships no OAuth validator library, so the server cannot
+  be made to offer the mechanism.
 
 Raw captures stay under `lab/out/rsh-proto-postgres/` (not committed). The checked-in
 `reference-transcripts.json` holds the normalised transcripts only.
@@ -119,8 +150,19 @@ cases. A 1–5 ms delay before the startup answer (whole-millisecond timers) was
 overshot (login 5.0 ms against 3.4 ms) and was removed. Authentication results add no delay
 (`auth_ok_ms`, `auth_failure_ms`, `query_ms` are 0), as on the reference.
 
+## Malformed messages
+
+Read on 2026-12-22 from the same image (`postgres@sha256:160c9d77…`, a fresh container) with a
+raw client after a SCRAM login: a `Query` without its NUL (`invalid_string`), a `Query` with
+bytes after it and a `Sync` with a body (`invalid_message_format`), an `Execute` and a
+`FunctionCall` cut short (`insufficient_data`), and a second `Bind` to a named portal
+(`portal_exists`). Each is an `ERROR` and the connection goes on.
+
 ## Not verified (assumed)
 
+- A `Bind` whose formats do not match its parameters gets `invalid_message_format`; the
+  reference has a text of its own (`bind message has 2 parameter formats but 1 parameters`), as
+  it has for an unknown `Describe` or `Close` kind and for a result format other than 0 and 1.
 - `no_hba_entry`, `mechanisms_tls`, `tls_server_end_point`: no rule of this persona reaches the
   first, and the reference has TLS off.
 - `default_param_type` (25): an untyped `$n` in an unrecorded statement is a miss anyway.
@@ -137,8 +179,11 @@ overshot (login 5.0 ms against 3.4 ms) and was removed. Authentication results a
 - `engine_message_max` (1 MiB) is an engine bound. Larger messages within PostgreSQL's limits
   are read and discarded, then the connection is closed silently. The reference would run the
   statement.
-- Role switching: only `SET ROLE postgres` and `SET session_authorization TO postgres` are
-  recorded; `current_user` does not change after them.
+- Role switching: memberships of roles other than the two lab accounts and `pg_monitor`,
+  `SET ROLE` to a predefined role (`pg_database_owner` in particular) and the settings of a
+  role other than `is_superuser` were not probed.
+- Cursors: `WITH HOLD` across `ROLLBACK` of the declaring block, `FETCH` on a cursor whose
+  query failed, and `pg_cursors` were not probed.
 - `SHOW` of a superuser-only setting through the extended protocol, and settings that
   `SHOW ALL` never lists (other than `is_superuser`, `session_authorization`, `role`): not
   probed.

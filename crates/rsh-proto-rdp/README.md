@@ -6,13 +6,13 @@ RDP server engine for RSHoney. It negotiates the way a specific Windows build wo
 |---|---|
 | X.224 | Parse the Connection Request: `mstshash` cookie or routing token, `RDP_NEG_REQ`, correlation info. Persona rules choose the protocol, and the engine answers with a Connection Confirm (`RDP_NEG_RSP` or `RDP_NEG_FAILURE`) or a silent close. |
 | TLS | In-band upgrade through the caller's `rsh_base::TlsUpgrader` (skipped when standard RDP security is selected). |
-| RDSTLS | Capabilities PDU, the client's Authentication Request (redirection user, domain and password blob, or an auto-reconnect cookie), Authentication Response with a persona result code. |
+| RDSTLS | Capabilities PDU, the client's Authentication Request (redirection user, domain and password blob, or an auto-reconnect cookie, checked against the handler's store), Authentication Response with a persona result code. |
 | CredSSP / NLA | `TSRequest` exchange. Raw NTLMSSP or SPNEGO tokens go through `rsh_base::TokenExchangeFactory`; the engine never parses NTLM. For an accepted honey account the engine also does the public-key binding (legacy for v2–4, nonce hash for v5–6) and decrypts `TSCredentials` (password, smart card or Remote Guard). Failures are reported with an `errorCode` or a disconnect, depending on the persona and the client's version. |
 | HYBRID_EX | Sends the Early User Authorization Result. |
 | MCS / GCC | Parses the Connect Initial and all client data blocks, then sends a Connect Response with persona-ordered server blocks. Handles Erect Domain, Attach User and Channel Join. |
-| Standard RDP security | `SC_SECURITY` with a server random and the persona's certificate; the Security Exchange PDU is decrypted with the persona's RSA key; session keys, RC4 (with the 4096-packet key update) and the MAC (plain or salted) protect every later PDU in both directions. |
-| Client Info | Captures user, domain, password, client address and directory, and decodes the auto-reconnect cookie (logon id, verifier). Without NLA, `rsh_base::AuthPolicy` decides. |
-| Activation | Optional: Demand Active with persona capability sets, the client's Confirm Active (capability sets recorded), and the finalisation PDUs the persona plays after each client PDU (Synchronize, Control, Persistent Key List, Font List). No graphics. |
+| Standard RDP security | `SC_SECURITY` with a server random and the persona's certificate; the Security Exchange PDU is decrypted with the persona's RSA key; session keys, RC4 (with the 4096-packet key update) and the MAC (plain or salted), or FIPS (Triple DES-CBC and HMAC-SHA1), protect every later PDU in both directions. |
+| Client Info | Captures user, domain, password, client address and directory, and decodes the auto-reconnect cookie (logon id, verifier). Without NLA, `rsh_base::AuthPolicy` decides; a cookie that verifies gives the session back whatever the password. |
+| Activation | Optional: Demand Active with persona capability sets, the client's Confirm Active (capability sets recorded), and the finalisation PDUs the persona plays after each client PDU (Synchronize, Control, Persistent Key List, Font List), including a Save Session Info PDU with a fresh auto-reconnect cookie. No graphics. |
 | Ending | Licence Error PDU (or skip), Set Error Info PDU, Disconnect Provider Ultimatum. Each step comes from the persona. |
 
 A graphical session is out of scope. When policy wants one, the caller relays the TCP connection to a VM before this engine is involved.
@@ -36,7 +36,17 @@ pub trait RdpHandler: Send + Sync + 'static {
     fn auth_policy(&self) -> Arc<dyn AuthPolicy>;                         // default: reject all
     fn server_public_key(&self, conn: &ConnInfo) -> Option<Vec<u8>>;    // SubjectPublicKey of the TLS cert
     fn session_security(&self, mech: &Mechanism, key: &[u8]) -> Option<Box<dyn SessionSecurity>>; // default: NTLM
+    fn reconnect_store(&self) -> Option<Arc<dyn ReconnectStore>>;       // default: none, no cookie is issued or accepted
 }
+
+pub trait ReconnectStore: Send + Sync {
+    fn issue(&self, principal: &str, client: IpAddr, random: [u8; 16], first_logon_id: u32) -> u32;  // logon id
+    fn lookup(&self, logon_id: u32) -> Option<IssuedCookie>;             // principal and random
+    fn flush(&self, principal: &str);                                    // a client connected: cookie dead
+}
+pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one cookie per principal;
+                                  // per source (IPv4 address, IPv6 /64) at most n, default capacity/4;
+                                  // a source at its limit displaces only its own
 ```
 
 - `RdpEvent` is serde, internally tagged with `event`. The variants are:
@@ -57,17 +67,18 @@ pub trait RdpHandler: Send + Sync + 'static {
   - `rdstls`: the RDSTLS redirection credential; the password blob is opaque and reported as `Hash { scheme: "rdstls-redirection-password", value: hex }`.
   - `credssp_ts_credentials`: the clear-text password after NLA.
   - `client_info`: clear text without NLA. After NLA it is informational, with decision `None`.
-- `RdpExtensionEvent` (serde, tag `event`), through `on_extension_event`: `standard_security_selected` (client methods, chosen method and level, server random), `security_exchange` (encrypted and decrypted client random), `mac_mismatch`, `rdstls_capabilities`, `rdstls_auth_request` (user, domain, GUID, password length, auto-reconnect cookie), `rdstls_auth_response`, `demand_active_sent`, `confirm_active` (every capability set, general capability OS fields), `activation_pdu`, `fast_path_pdu`, `activation_complete`. New stages: `rdstls`, `activation`.
+- `RdpExtensionEvent` (serde, tag `event`), through `on_extension_event`: `standard_security_selected` (client methods, chosen method and level, server random), `security_exchange` (encrypted and decrypted client random), `mac_mismatch`, `rdstls_capabilities`, `rdstls_auth_request` (user, domain, GUID, password length, auto-reconnect cookie), `rdstls_auth_response`, `demand_active_sent`, `confirm_active` (every capability set, general capability OS fields), `activation_pdu`, `fast_path_pdu`, `activation_complete`, `auto_reconnect_cookie_issued` (logon id), `auto_reconnect_checked` (logon id, `valid` / `bad_verifier` / `unknown_logon_id` / `malformed`, owner of a valid one). Stages also include `rdstls` and `activation`.
 - `ConnectionRequest.routing` interprets the routing token: `msts` (target IPv4 address and port decoded from `Cookie: msts=`), `tsv` (Connection Broker URL and collection), `cookie` or `opaque`. `ExtendedInfo.auto_reconnect_cookie` decodes `ARC_CS_PRIVATE_PACKET`.
 - `RdpSummary` holds the last stage, the disconnect reason, cookie, requested protocols, negotiation result, TLS summary, CredSSP client version, number of credentials and anomalies, authenticated principal, client name and build, duration, the standard-security method and whether the activation completed.
 - `codec::*` exposes the PDU codecs (TPKT, X.224, BER, PER, MCS, GCC, Client Info, licensing, Share Data, TSRequest and TSCredentials, Security Exchange, RDSTLS, Demand/Confirm Active and finalisation PDUs) for tests and for other crates.
-- `stdsec` implements standard RDP security: proprietary-certificate parsing, raw RSA decryption of the client random, key derivation (40/56/128-bit), RC4 with key update, MAC and salted MAC.
+- `stdsec` implements standard RDP security: proprietary-certificate parsing, raw RSA decryption of the client random, key derivation (40/56/128-bit), RC4 with key update, MAC and salted MAC (`StandardSecurity`), and FIPS key derivation, Triple DES-CBC and HMAC-SHA1 (`FipsSecurity`).
+- `reconnect` holds the auto-reconnect store and `security_verifier` (HMAC-MD5 of the client random; 32 zero bytes under enhanced security).
 - `sealing::NtlmSessionSecurity` implements NTLM session security with extended session security, following [MS-NLMP] 3.4. It is used to unseal `pubKeyAuth` and `authInfo`.
 - `client_binding` and `server_binding` compute the CredSSP binding values.
 
 ## Persona reference (`RdpPersona`, serde, unknown keys rejected)
 
-Two illustrative fixtures live under `tests/fixtures/`: `illustrative-windows-server-nla.yaml` and `illustrative-windows-server-tls.yaml`. `RdpPersona::validate()` runs at the start of every connection.
+Three illustrative fixtures live under `tests/fixtures/`: `illustrative-windows-server-nla.yaml`, `-tls.yaml` and `-standard.yaml`. `RdpPersona::validate()` runs at the start of every connection.
 
 | Section | Fields |
 |---|---|
@@ -80,11 +91,24 @@ Two illustrative fixtures live under `tests/fixtures/`: `illustrative-windows-se
 | `licensing` | `{mode: error_alert, security_flags, security_flags_hi, preamble_flags, error_code, state_transition, blob_type}` or `{mode: skip}`. |
 | `endings` | `accepted` and `rejected`, each `{error_info?, disconnect_reason?}`. |
 | `timeouts` | In milliseconds: `connection_request_ms`, `tls_handshake_ms`, `credssp_message_ms`, `mcs_message_ms`, `session_total_ms`, `hang_ms`, `shutdown_ms`. |
-| `limits` | `max_credssp_message_len`, `max_credssp_rounds`, `max_mcs_pdus`, `max_rdstls_field_len` (default 4096). |
-| `standard_security` | Optional, required when a rule selects `rdp`: `method_preference` (`[2, 8, 1]`-style list of `0x01`/`0x02`/`0x08`), `encryption_level` (0–3), `use_ext_encryption_methods`, `server_certificate` (hex, sent verbatim: proprietary or X.509 chain), `private_key: {modulus, private_exponent}` (big-endian hex; checked against a proprietary certificate), `secure_checksum`, `low_level_server_header` (flags or null), `license_encryption` (`never`, `always`, `when_client_requests`). |
+| `limits` | `max_credssp_message_len`, `max_credssp_rounds`, `max_mcs_pdus`, `max_rdstls_field_len` (default 4096), `close_grace_ms` (default 2000) and `close_grace_bytes` (default 262144), for [a client that leaves](#a-client-that-leaves). |
+| `standard_security` | Optional, required when a rule selects `rdp`: `method_preference` (`[2, 8, 1]`-style list of `0x01`/`0x02`/`0x08`, or `[0x10]`), `encryption_level` (0–3; 4 is FIPS and goes with `0x10` only), `use_ext_encryption_methods`, `server_certificate` (hex, sent verbatim: proprietary or X.509 chain), `private_key: {modulus, private_exponent}` (big-endian hex; checked against a proprietary certificate), `secure_checksum`, `low_level_server_header` (flags or null), `license_encryption` (`never`, `always`, `when_client_requests`). |
 | `rdstls` | Optional, required when a rule selects `rdstls`: `version`, `supported_versions`, `accepted_result`, `rejected_result`, `close_after_rejection`. |
-| `activation` | Optional: `only_when_accepted`, `share_id`, `pdu_source`, `source_descriptor` (hex), `pad2_octets`, `capability_sets: [{capability_type, data (hex)}]`, `session_id`, `finalisation: [{after, send}]` where `after` is `confirm_active`, `synchronize`, `control_cooperate`, `control_request_control`, `persistent_key_list` or `font_list` and `send` is `{pdu: synchronize, message_type, target_user}`, `{pdu: control, action, grant_id, control_id}`, `{pdu: font_map, ...}` or `{pdu: raw, pdu_type2, payload}` (ids are `{mode: fixed, value}`, `user_channel`, `server_initiator` or `io_channel`); `complete_after`, `max_client_pdus`. |
+| `activation` | Optional: `only_when_accepted`, `share_id`, `pdu_source`, `source_descriptor` (hex), `pad2_octets`, `capability_sets: [{capability_type, data (hex)}]`, `session_id`, `finalisation: [{after, send}]` where `after` is `confirm_active`, `synchronize`, `control_cooperate`, `control_request_control`, `persistent_key_list` or `font_list` and `send` is `{pdu: synchronize, message_type, target_user}`, `{pdu: control, action, grant_id, control_id}`, `{pdu: font_map, ...}`, `{pdu: auto_reconnect_cookie, first_logon_id}` (sent only to an accepted session, and only with a store) or `{pdu: raw, pdu_type2, payload}` (ids are `{mode: fixed, value}`, `user_channel`, `server_initiator` or `io_channel`); `complete_after`, `max_client_pdus`. |
 | `violations` | One action per kind: `not_tpkt`, `bad_tpkt_length`, `bad_connection_request`, `bad_negotiation_request`, `unexpected_tpdu`, `bad_credssp_message`, `bad_mcs_connect_initial`, `selected_protocol_mismatch`, `bad_mcs_domain_pdu`, `unexpected_mcs_pdu`, `bad_client_info`, `limit_exceeded`, and (default `close`) `no_common_encryption_method`, `bad_security_exchange`, `bad_encrypted_pdu`, `bad_rdstls_message`, `bad_activation_pdu`. Each action is `{action: close}`, `{action: hang}`, `{action: x224_disconnect, reason}` or `{action: mcs_disconnect, reason}`. |
+
+## A client that leaves
+
+A failed write, or a reset, loses the client, not what it had sent. An `Unanswered` event
+says so; the engine then writes nothing and reads on within `close_grace_ms` and
+`close_grace_bytes` (zero: it stops at once). What the client sent is parsed and reported as
+usual, with one difference: a password in a Client Info PDU or an RDSTLS request is not put
+to the policy (`decision` is `None`), no auto-reconnect cookie is flushed, and no one is
+authenticated. A PDU cut off by the close is a `truncated_pdu` anomaly. The session ends
+with the transport error.
+
+CredSSP answers a challenge of the server: a client that never got it cannot have sent its
+answer.
 
 ## Hostile input
 
@@ -108,21 +132,35 @@ The following is verified against a real client or the specification:
   - The licence valid-client PDU.
   - The Share Data header layout.
 - Known-answer tests from [MS-NLMP] 4.2.4.4: seal and sign keys and the GSS_WrapEx signature and ciphertext. Known RC4 vectors.
+- **Standard RDP security** against `xfreerdp3` 3.15.0 (`tests/interop_freerdp_stdsec.rs`): 40-, 56- and 128-bit, with and without the salted MAC, and FIPS. Each run goes from the Security Exchange to the end of the activation, then past 4,096 packets in each direction (the RC4 key update; for FIPS the CBC chaining and encryption count), with no bad MAC on either side.
+- **RDSTLS** password requests against libfreerdp over real TLS (`tests/interop_freerdp_rdstls.rs`).
+- **Auto-reconnect**: `xfreerdp3 +auto-reconnect` is given a cookie, loses the connection, reconnects by itself and gets the session back although the policy by then rejects its password, under standard security and under TLS. A connecting client ends the earlier cookie ([MS-RDPBCGR] 1.3.1.5). The Save Session Info PDU matches the annotated example of 4.1.21 byte for byte, and the key expansion of FIPS matches the example of 5.3.5.2.
+- **A wrong NLA password against FreeRDP 3.15.0's own server** (`freerdp-proxy3` with NLA, impacket's
+  `rdp_check.py` as the client, which speaks CredSSP version 2; run by hand, not in the tests):
+  it sends a `TSRequest` carrying the client's own `pubKeyAuth` back, no `errorCode`, and
+  closes without a TLS alert. This engine closes without an alert too, and echoes nothing.
+- The derivations follow 5.3.5, 5.3.6 and 5.3.7; section 4 publishes no vector for them (`stdsec::tests::ms_rdpbcgr_section_4_known_answers` checks the RSA step and the certificate), so the FreeRDP runs are the evidence.
 
 The following is not verified and is assumed:
-- Every value in the two fixtures beyond the spec examples is a placeholder, not a capture: flags, failure codes, CredSSP version, server core version, error-info codes, licence choice, timeouts and violation reactions. The fixtures are named `illustrative-*` and marked `UNVERIFIED`. Before exposure, build personas from captures of pinned Windows builds.
+- Every value in the fixtures beyond the spec examples is a placeholder, not a capture: flags, failure codes, CredSSP version, server core version, error-info codes, licence choice, capability sets, certificates, timeouts and violation reactions. The fixtures are named `illustrative-*` and marked `UNVERIFIED`. Before exposure, build personas from captures of pinned Windows builds.
 - Whether Windows reports the `errorCode` to CredSSP v2 and v5 clients. The fixture assumes it reports to v3, v4 and v6 only, following the [MS-CSSP] text.
-- The order in which Windows sends the licence, error-info and disconnect PDUs, as well as the exact moment of the TCP close.
-- Standard RDP security was compared line by line with the published [MS-RDPBCGR] text (learn.microsoft.com, fetched 2026-12): 5.3.5.1 (pre-master secret, `A`/`BB`/`CCC` and `X`/`YY`/`ZZZ` salted hashes, MAC key and the server's encryption and decryption keys, 40-bit `D1 26 9E` and 56-bit `D1` salting of the first 64 bits), 5.3.6.1 and 5.3.6.1.1 (MAC with `Pad1`/`Pad2`, data length and the cumulative encryption count), 5.3.7.1 (update after 4,096 packets, `TempKey` from the initial and current keys, RC4 of the temporary key, re-salting). The code matched the text in every step; nothing was changed. The unit test `stdsec::tests::ms_rdpbcgr_section_4_known_answers` checks the RSA decryption of the client random with the 4.8 sample key set and the parsing of the 4.1.4 proprietary certificate. The spec has no worked example of the key derivation, the MAC or the key update (the 4.1 sequence gives the client random only encrypted, to a key whose private half is not published), so those steps are verified against the text, not against vectors. The [MS-RDPELE] section 4 licensing examples were tried as vectors for the shared salted-hash construction and are not mutually consistent (the premaster secret of 4.2 does not decrypt the challenge of 4.4), so they were not used.
-- RDSTLS and the activation are written from the specification as remembered, with no client run in this round: the fast-path encryption flags, the RDSTLS field layout and result codes, and the Demand Active layout. No persona with captured capability sets or a captured certificate exists yet.
+- What Windows does on a wrong password from a client too old for `errorCode`. `rdp_check.py`
+  looks for a TLS `access_denied` alert (and prints an empty error without one), so presumably
+  Windows sends one. This engine cannot: `TlsUpgrader` returns a byte stream, and rustls has no
+  call that sends an alert after the handshake.
+- The order in which Windows sends the licence, error-info, Save Session Info and disconnect PDUs, as well as the exact moment of the TCP close.
+- The RDSTLS auto-reconnect request has no client here to send it: it is read as `ARC_CS_PRIVATE_PACKET` with a zero client random.
 - mstsc itself has not been tested: no Windows client is available here. The SPNEGO path is covered only by the default `session_security` (fresh NTLM state, per [MS-SPNG] 3.3.5.1) and unit tests.
 
 ## Tests
 
 ```sh
 cd crates/rsh-proto-rdp
-cargo test                                   # all suites; the interop test skips without Docker or the image
-docker build -t rsh-proto-rdp-freerdp:1 tests/docker   # once, with network, to enable the interop test
+cargo test                                   # all suites; interop tests skip without Docker or an image
+# once, with network, to enable the interop tests
+docker build -t rsh-proto-rdp-freerdp:1 tests/docker
+docker build -t rsh-proto-rdp-xvfb:2 tests/docker/xvfb   # its container has no network
+docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
 ```
 
 | Suite | Contents |
@@ -132,15 +170,19 @@ docker build -t rsh-proto-rdp-freerdp:1 tests/docker   # once, with network, to 
 | `nla` | Full NLA round trips (v6 nonce hash, v2 legacy, HYBRID_EX), rejection by client version, binding mismatch, tampered `authInfo`, client `errorCode`, garbage input and size limits. Uses a plain-duplex TLS stand-in and a scripted token exchange. |
 | `tls_client_info` | TLS without NLA through Client Info, licence and ending; downgrade detection; unknown channels; floods. |
 | `proptest_codecs` | Arbitrary and mutated bytes into every decoder; round trips for `TSRequest` and sealing. |
-| `proptest_engine` | Arbitrary bytes injected at each stage, with time paused. Asserts no panic, termination within `session_total_ms + shutdown_ms`, at most 64 events, and excerpts of at most 64 bytes. |
-| `interop_freerdp` | The real-client test described above. |
+| `proptest_engine` | Arbitrary bytes injected at each stage, standard security (RC4 and FIPS) after a real Security Exchange included, with time paused. Asserts no panic, termination within `session_total_ms + shutdown_ms`, at most 64 events, and excerpts of at most 64 bytes. |
+| `rdstls_activation` | Activation PDUs of 4.1.13–4.1.22 byte for byte, the activation's order and bounds, RDSTLS requests, auto-reconnect with a store. |
+| `interop_freerdp`, `interop_freerdp_stdsec`, `interop_freerdp_rdstls` | The real-client tests described above. |
 
 ## Known gaps
 
-- FIPS standard security (`ENCRYPTION_METHOD_FIPS`, level 4) and RDSAAD are not implemented.
-- Standard security key derivation, MAC and key update have no known-answer vector: [MS-RDPBCGR] section 4 publishes none. A FreeRDP run with `/sec:rdp` (40-, 56- and 128-bit, past 4,096 packets to exercise the key update, with and without the salted MAC) is the next step. RDSTLS and the activation have no tests yet.
-- RDSTLS auto-reconnect requests are always rejected (the server keeps no cookies); the redirection password blob is recorded, not decrypted.
+- A client that left: the byte budget and a zero time budget are tested, not the passing of
+  the deadline during a drain, and no property test covers that path. A client that stays but
+  never reads may see the connection close up to `close_grace_ms` later.
+- RDSAAD is not implemented.
+- Auto-reconnect cookies are not refreshed during a session and do not expire ([MS-RDPBCGR] 1.3.1.5 has them replaced hourly); how long a store keeps them is its own affair. Fast-path server output is never sent, so FIPS fast-path output is not implemented.
+- The RDSTLS redirection password blob is recorded, not decrypted.
 - Kerberos session security for `pubKeyAuth`: a handler can supply one through `session_security`. The default covers NTLM only.
 - The activation stops at the persona's last finalisation PDU; the graphical session (bitmap updates, input handling) is out of scope.
 - No ALPN or TLS-level fingerprint is recorded here; the upgrader owns that.
-- Multitransport requests and Remote Credential Guard credentials are recorded but not acted on. Auto-reconnect cookies are decoded but never validated.
+- Multitransport requests and Remote Credential Guard credentials are recorded but not acted on.

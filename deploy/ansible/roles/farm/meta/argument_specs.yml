@@ -4,8 +4,8 @@ argument_specs:
     short_description: rsh-farm node (Z1)
     description:
       - Installs rsh-farm as a sandboxed systemd service (one capability, CAP_NET_BIND_SERVICE),
-        the decoy-plane TUN with policy routing, spool and recording storage with quotas,
-        write-only bus credentials and the sensor log relay.
+        its configuration (sensor tunnel hub, NATS bus, S3 recorder, attacker state, kill files),
+        spool and recording storage with quotas, and the sensor log relay.
     options:
       farm_farm_artifact: {type: path, description: Release artefact of rsh-farm on the controller.}
       farm_version: {type: str, description: Version of the release artefact.}
@@ -13,27 +13,74 @@ argument_specs:
       farm_install_binary: {type: bool, default: true, description: Install the binary (tests set false).}
       farm_user: {type: str, default: rsh-farm, description: Unprivileged service account.}
       farm_uid: {type: int, default: 65533, description: UID of the service account.}
-      farm_config_dir: {type: path, default: /etc/rsh/farm, description: Configuration directory.}
-      farm_state_dir: {type: path, default: /var/lib/rsh-farm, description: State directory.}
-      farm_spool_dir: {type: path, default: /var/spool/rsh-farm, description: Event spool (bus outage buffer).}
-      farm_recordings_dir: {type: path, default: /var/lib/rsh-farm/recordings, description: Session recordings before upload.}
+      farm_config_dir: {type: path, default: /etc/rsh/farm, description: Configuration and secrets directory.}
+      farm_state_dir:
+        type: path
+        default: /var/lib/rsh-farm
+        description: >-
+          State directory (kill files, revocations, twin pool sizes).
+      farm_spool_dir: {type: path, default: /var/lib/rsh-farm/spool, description: "Event spool (bus outage buffer); on the data volume, under its quota."}
+      farm_recordings_dir: {type: path, default: /var/lib/rsh-farm/recordings, description: Recordings not yet uploaded.}
+      farm_node_name: {type: str, description: "Name of this node in the desired state."}
       farm_hub_port: {type: int, default: 51820, description: UDP port of the tunnel hub (zone model service wg_hub).}
-      farm_hub_key_ref: {type: str, description: Secret store reference of the hub private key.}
-      farm_tun_name: {type: str, default: rshtun0, description: TUN interface of the decoy plane (matches rshtun* in the zone model).}
-      farm_decoy_prefixes: {type: list, elements: str, default: [], description: Decoy prefixes delivered through the TUN (zone z1_decoys).}
-      farm_decoy_route_table: {type: int, default: 100, description: Routing table for replies from decoy addresses.}
+      farm_hub_key_ref: {type: str, description: Secret store reference of the hub WireGuard private key (rsh-edge genkey).}
+      farm_control_url: {type: str, description: "https base URL of the control plane's node routes."}
+      farm_control_ca_ref: {type: str, description: Secret store reference of the CA of that URL.}
+      farm_node_token_ref: {type: str, description: Secret store reference of this node's control-plane token.}
+      farm_trusted_keys: {type: dict, required: true, description: "Desired-state signing keys {key id: hex public key}."}
+      farm_sensor_relay_enabled: {type: bool, default: true, description: Relay the node routes to external sensors.}
+      farm_sensor_relay_port: {type: int, default: 8443, description: Port of that relay (zone model service sensor_pull).}
+      farm_sensor_relay_connections: {type: int, default: 256, description: Connections the relay holds at once.}
+      farm_sensor_relay_target: {type: str, description: "host:port of the control plane's node routes."}
       farm_bus_url: {type: str, description: NATS URL (zone z3_nats).}
-      farm_bus_creds_ref: {type: str, description: Secret store reference of publish-only NATS credentials.}
+      farm_bus_creds_ref: {type: str, description: Secret store reference of the node's NATS credentials file.}
       farm_bus_ca_ref: {type: str, description: Secret store reference of the bus CA certificate.}
-      farm_storage_device: {type: str, default: "", description: Block device of the encrypted data volume; empty for plain directories.}
-      farm_storage_mount: {type: path, default: /var/lib/rsh-farm, description: Mount point of the data volume.}
-      farm_quotas: {type: list, elements: dict, description: "XFS project quotas: name, id, path, hard."}
+      farm_bus_id:
+        type: str
+        description: The node's identity on the bus (one NATS account per node); derived from farm_node_name.
+      farm_bus_inbox_prefix: {type: str, description: Reply-inbox prefix of the node's account.}
+      farm_bus_api_prefix: {type: str, default: RSHJS.API, description: JetStream API prefix the account imports under.}
+      farm_state_bucket: {type: str, description: "NATS key-value bucket of attacker state (one per node); empty keeps state in memory."}
+      farm_event_spool_max_bytes: {type: int, default: 8589934592, description: Bytes of events kept while the bus is away.}
+      farm_s3_endpoint: {type: str, description: Object store endpoint of recordings and bodies.}
+      farm_s3_region: {type: str, description: Object store region.}
+      farm_s3_bucket: {type: str, default: rsh-captures, description: Bucket of recordings.}
+      farm_s3_access_key_id_ref: {type: str, description: Secret store reference of the write-only access key id.}
+      farm_s3_secret_access_key_ref: {type: str, description: Secret store reference of the write-only secret key.}
+      farm_recorder_key_ref: {type: str, description: "Secret store reference of the recording signing seed (64 hex digits)."}
+      farm_recorder_key_id: {type: str, description: Key id of that seed in the manifests.}
+      farm_catalog_src: {type: str, default: "", description: Catalogue directory on the controller.}
+      farm_bundle_keys: {type: dict, default: {}, description: "Profile bundle signing keys {key id: hex public key}."}
+      farm_twins: {type: dict, default: {}, description: "rsh-farm `twins` section; empty: no twins."}
+      farm_fakenet: {type: dict, default: {}, description: "rsh-farm `fakenet` section; empty: none."}
+      farm_fetch_proxy: {type: str, default: "", description: "CONNECT proxy of payload fetches, address:port; empty refuses every fetch. Needs farm_fakenet."}
+      farm_restart_on_change: {type: bool, default: true, description: "Restart rsh-farm when the role changes its files (farm-upgrade.yml starts it itself)."}
       farm_log_relay_enabled: {type: bool, default: true, description: Accept sensor logs on tcp/6514 (flow sensor-log-relay).}
       farm_log_relay_port: {type: int, default: 6514, description: Port of the relay.}
       farm_log_relay_cert_ref: {type: str, description: Secret store reference of the relay certificate.}
       farm_log_relay_key_ref: {type: str, description: Secret store reference of the relay key.}
       farm_log_relay_client_ca_ref: {type: str, description: Secret store reference of the CA that signs sensor client certificates.}
-      farm_config: {type: dict, description: Non-secret rsh-farm settings rendered to farm.yaml.}
+      farm_storage_device: {type: str, default: "", description: Block device of the encrypted data volume; empty for plain directories.}
+      farm_storage_mount: {type: path, default: /var/lib/rsh-farm, description: Mount point of the data volume.}
+      farm_quotas: {type: list, elements: dict, description: "XFS project quotas: name, id, path, hard."}
+      farm_config_base: {type: dict, description: Defaults of farm.yaml (override farm_config for other settings).}
+      farm_config_state:
+        type: raw
+        description: >-
+          Attacker state section, derived from farm_state_bucket.
+      farm_config_twins:
+        type: raw
+        description: >-
+          Twins section, derived from farm_twins.
+      farm_config_fetch:
+        type: raw
+        description: >-
+          Fetch path, derived from farm_fetch_proxy.
+      farm_config_fakenet:
+        type: raw
+        description: >-
+          Fake internet section, derived from farm_fakenet.
+      farm_config: {type: raw, description: The configuration rendered to farm.yaml.}
       farm_memory_max: {type: str, default: 8G, description: systemd MemoryMax.}
       farm_tasks_max: {type: int, default: 4096, description: systemd TasksMax.}
       farm_container_test: {type: bool, default: false, description: Skip what a container cannot do. Never set on a real host.}

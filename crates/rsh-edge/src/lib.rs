@@ -21,13 +21,17 @@
 //! * [`bpf`] — the classic BPF capture filter built from the decoy set;
 //! * [`limit`] — capture and reply caps;
 //! * [`sensor`] — the sensor core; [`hub`] — the farm-side hub (+ a tokio runner);
-//! * [`config`], [`control`] (signed desired state), [`keys`], [`event`], [`heartbeat`].
+//! * [`revocation`] — the hub's revocation list on disk;
+//! * [`config`], [`control`] (signed desired state), [`kill`] (signed kill list), [`keys`],
+//!   [`event`], [`heartbeat`];
+//! * [`host`] — the addresses of the sensor's own network, which no document may capture.
 //!
 //! Linux only ([`linux`], compiled out elsewhere): AF_PACKET capture and injection, the
 //! nftables netdev-ingress drop table, ARP / neighbour-discovery claims, privilege dropping
 //! and the runtime loop.
 #![deny(unsafe_code)]
 
+mod atomic;
 pub mod bpf;
 pub mod claim;
 pub mod config;
@@ -36,12 +40,15 @@ pub mod decoy;
 pub mod event;
 pub mod frame;
 pub mod heartbeat;
+pub mod host;
 pub mod hub;
 pub mod keys;
+pub mod kill;
 pub mod limit;
 pub mod nftables;
 pub mod packet;
 pub mod path;
+pub mod revocation;
 pub mod select;
 pub mod sensor;
 pub mod tunnel;

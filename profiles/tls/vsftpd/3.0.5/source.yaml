@@ -1,0 +1,8 @@
+# Where the observation in this directory was taken.
+reference: lab/refs/vsftpd-3.0.5
+variant: a
+image: "rshlab/vsftpd:3.0.5-0.2 (lab/refs/vsftpd-3.0.5/Dockerfile: vsftpd=3.0.5-0.2 on debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0)"
+address: "127.0.0.1:18140"   # the lab gateway, byte for byte
+starttls: ftp
+observed_at: "2026-12-22T01:35:41Z"
+tool: "rsh-lab 0.1.0"

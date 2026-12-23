@@ -346,7 +346,7 @@ impl SmtpSession {
             p.verbs.push(if verb.is_empty() {
                 String::new()
             } else {
-                verb.chars().take(32).collect()
+                crate::shared::text::cap(verb, 32)
             });
         }
         let mut line = LineDetail {
@@ -476,11 +476,11 @@ impl SmtpSession {
             } => self.command(verb, raw, *redacted, line_ending, replies),
             SmtpEventKind::ClientGreeting { verb, name, .. } => {
                 self.state.lock().profile.greeting =
-                    Some((verb.clone(), name.chars().take(255).collect()));
+                    Some((verb.clone(), crate::shared::text::cap(name, 255)));
             }
             SmtpEventKind::CapabilityUsed { capability, detail } => {
                 let item = match detail {
-                    Some(d) => format!("{capability} {}", d.chars().take(64).collect::<String>()),
+                    Some(d) => format!("{capability} {}", crate::shared::text::cap(d, 64)),
                     None => capability.clone(),
                 };
                 push_distinct(&mut self.state.lock().profile.capabilities, item);
@@ -578,6 +578,7 @@ impl SmtpSession {
             SmtpEventKind::Anomaly { kind, detail, raw } => {
                 let code = label(kind);
                 push_distinct(&mut self.state.lock().profile.anomalies, code.clone());
+                // The engine withholds the bytes of a line that can hold a secret.
                 self.pump
                     .push(anomaly_event(ctx, SERVICE, &code, detail, raw.as_deref()));
             }

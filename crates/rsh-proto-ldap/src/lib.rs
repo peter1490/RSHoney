@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ber;
+pub mod binding;
 pub mod cldap;
 pub mod dn;
 pub mod eval;
@@ -32,12 +33,14 @@ pub mod octets;
 pub mod overlay;
 pub mod persona;
 pub mod schema;
+mod secrets;
 mod server;
 pub mod shapes;
 pub mod store;
 pub mod values;
 mod yaml;
 
+pub use binding::ChannelBinding;
 pub use cldap::{CldapAction, CldapResponder};
 pub use eval::{MatchingPolicy, Tri};
 pub use events::{

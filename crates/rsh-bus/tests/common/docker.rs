@@ -61,17 +61,33 @@ fn image() -> Option<String> {
 impl NatsContainer {
     /// Starts a server with [`NATS_CONF`] on an ephemeral local port.
     pub async fn start() -> Option<Self> {
-        docker(&["info", "--format", "{{.ServerVersion}}"])?;
+        Self::start_with(NATS_CONF).await
+    }
+
+    /// Starts a server with `conf`, which must accept `admin`/`adminpw`.
+    pub async fn start_with(conf: &str) -> Option<Self> {
+        if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
+            eprintln!("rsh-bus: Docker unavailable; skipping JetStream tests");
+            return None;
+        }
         let Some(img) = image() else {
             eprintln!("rsh-bus: no local NATS image (nats:2.12-alpine); skipping JetStream tests");
             return None;
         };
+        let started = Self::run(conf, &img).await;
+        if started.is_none() {
+            eprintln!("rsh-bus: the NATS container did not start; skipping JetStream tests");
+        }
+        started
+    }
+
+    async fn run(conf: &str, img: &str) -> Option<Self> {
         let name = format!(
             "rsh-bus-test-{}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        let env = format!("NATS_CONF={NATS_CONF}");
+        let env = format!("NATS_CONF={conf}");
         docker(&[
             "run",
             "-d",
@@ -86,7 +102,7 @@ impl NatsContainer {
             &env,
             "--entrypoint",
             "sh",
-            &img,
+            img,
             "-c",
             "printf '%s' \"$NATS_CONF\" > /tmp/nats.conf && exec nats-server -c /tmp/nats.conf",
         ])?;
@@ -115,12 +131,16 @@ impl NatsContainer {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        eprintln!("rsh-bus: NATS container did not become ready");
         None
     }
 
     pub fn url(&self) -> String {
         format!("nats://127.0.0.1:{}", self.port)
+    }
+
+    /// Stops the server's processes, its connections staying open, or lets them go on.
+    pub fn pause(&self, on: bool) {
+        docker(&[if on { "pause" } else { "unpause" }, &self.name]);
     }
 }
 

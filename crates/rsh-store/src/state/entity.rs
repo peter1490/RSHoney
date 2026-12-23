@@ -47,6 +47,8 @@ macro_rules! entity {
             references: [$( ($rc:literal, $rt:literal) ),* $(,)?],
             checks: [$($check:expr),* $(,)?],
             indexes: [$( [$($ix:literal),+] ),* $(,)?],
+            $( later_indexes: [$( [$($lx:literal),+] ),* $(,)?], )?
+            $( later_columns: [$($lc:literal),* $(,)?], )?
             soft_delete: $sd:literal,
             history: $h:literal $(,)?
         }
@@ -75,6 +77,8 @@ macro_rules! entity {
                     references: &[ $( ($rc, $rt) ),* ],
                     checks: &[ $($check),* ],
                     indexes: &[ $( &[$($ix),+] ),* ],
+                    later_indexes: &[ $( $( &[$($lx),+] ),* )? ],
+                    later_columns: &[ $( $($lc),* )? ],
                     soft_delete: $sd,
                     history: $h,
                 };

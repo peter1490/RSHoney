@@ -489,6 +489,10 @@ pub struct GeneratedWorld {
     pub job: ContentJobId,
     /// SHA-256 of the frozen world (`FrozenWorld`).
     pub frozen_sha256: Sha256Digest,
+    /// Size of the frozen world as kept for farm nodes; absent when it was not kept, being
+    /// over their limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frozen_bytes: Option<u64>,
     /// When.
     pub generated_at: Timestamp,
     /// Entity counts (`people`, `hosts`, `messages`…).

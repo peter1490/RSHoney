@@ -51,6 +51,27 @@ pub(super) fn kdf(
         .ok_or(CryptoError::BadKey)
 }
 
+/// PRF of RFC 8009 §5: KDF-HMAC-SHA2(key, "prf", input, 256 or 384).
+pub(super) fn prf(etype: Etype, key: &[u8], input: &[u8]) -> Result<Vec<u8>, CryptoError> {
+    let bits: u32 = match etype {
+        Etype::Aes256Sha384 => 384,
+        _ => 256,
+    };
+    let mut out = hmac_sha(
+        etype,
+        key,
+        &[
+            &1u32.to_be_bytes(),
+            b"prf",
+            &[0u8],
+            input,
+            &bits.to_be_bytes(),
+        ],
+    )?;
+    out.truncate(bits as usize / 8);
+    Ok(out)
+}
+
 pub(super) fn string_to_key(
     etype: Etype,
     password: &[u8],

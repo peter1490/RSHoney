@@ -12,7 +12,8 @@
 //!
 //! **Applying.** Each lane polls the namespace on its tick, every `poll_interval_ms`, bounded:
 //! keys listed, documents read, verdicts held and verdicts applied per poll, a deadline per
-//! store call and per poll. A verdict is applied by every lane whose engine holds its
+//! store call and per poll. A namespace holding more than one poll covers is walked in key
+//! order, each poll going on where the last one stopped. A verdict is applied by every lane whose engine holds its
 //! candidate ([`Engine::resolve_candidate`], which follows family merges): lanes partition by
 //! source and each engine numbers its own candidates, while the API groups the lanes' findings
 //! by that number, so one API candidate may be several lanes' candidates. A lane whose engine
@@ -37,8 +38,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rsh_core::ports::ActorStateStore;
+use rsh_core::ports::PortError;
 use rsh_novelty::{CandidateUpdate, Engine, NoveltyError, Verdict, VerdictLabel};
+use rsh_store::actor_state::CasActorStateStore;
 use serde::{Deserialize, Serialize};
 
 use super::NAME;
@@ -59,14 +61,15 @@ const MAX_POLL_BUDGET_MS: u64 = 1500;
 
 /// The store holding the verdict documents, handed to the novelty stage through
 /// [`crate::stage::Services`]. The binary inserts rsh-store's keyed documents (the store of the
-/// cluster stage's operation queue) when the store is in use. Only `keys` and `get` are used:
-/// the store need not support revisions.
+/// cluster stage's operation queue) when the store is in use. Only listing and `get` are used:
+/// nothing is written.
 #[derive(Clone)]
-pub struct NoveltyVerdictStore(pub Arc<dyn ActorStateStore>);
+pub struct NoveltyVerdictStore(pub Arc<dyn CasActorStateStore>);
 
 impl std::fmt::Debug for NoveltyVerdictStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NoveltyVerdictStore").finish_non_exhaustive()
+        f.debug_struct("NoveltyVerdictStore")
+            .finish_non_exhaustive()
     }
 }
 
@@ -81,7 +84,7 @@ pub struct VerdictFeedConfig {
     pub namespace: String,
     /// Time between two polls of a lane (ticks in between do nothing), milliseconds.
     pub poll_interval_ms: u64,
-    /// Keys listed per poll (the store lists them in key order).
+    /// Keys listed per poll, in key order; the next poll goes on after them.
     pub max_keys_per_poll: usize,
     /// Documents read per poll.
     pub max_reads_per_poll: usize,
@@ -130,15 +133,45 @@ impl VerdictFeedConfig {
         }
         let ranges: [(&str, u64, u64, u64); 10] = [
             ("poll_interval_ms", self.poll_interval_ms, 100, 3_600_000),
-            ("max_keys_per_poll", as_u64(self.max_keys_per_poll), 1, 1_000_000),
-            ("max_reads_per_poll", as_u64(self.max_reads_per_poll), 1, 100_000),
-            ("max_applies_per_poll", as_u64(self.max_applies_per_poll), 1, 10_000),
+            (
+                "max_keys_per_poll",
+                as_u64(self.max_keys_per_poll),
+                1,
+                1_000_000,
+            ),
+            (
+                "max_reads_per_poll",
+                as_u64(self.max_reads_per_poll),
+                1,
+                100_000,
+            ),
+            (
+                "max_applies_per_poll",
+                as_u64(self.max_applies_per_poll),
+                1,
+                10_000,
+            ),
             ("max_doc_bytes", as_u64(self.max_doc_bytes), 256, 1 << 20),
             ("max_held", as_u64(self.max_held), 1, 1_000_000),
-            ("unknown_retry_secs", self.unknown_retry_secs, 0, 30 * 86_400),
+            (
+                "unknown_retry_secs",
+                self.unknown_retry_secs,
+                0,
+                30 * 86_400,
+            ),
             ("max_tracked", as_u64(self.max_tracked), 1, 10_000_000),
-            ("store_timeout_ms", self.store_timeout_ms, 10, MAX_POLL_BUDGET_MS),
-            ("poll_budget_ms", self.poll_budget_ms, 10, MAX_POLL_BUDGET_MS),
+            (
+                "store_timeout_ms",
+                self.store_timeout_ms,
+                10,
+                MAX_POLL_BUDGET_MS,
+            ),
+            (
+                "poll_budget_ms",
+                self.poll_budget_ms,
+                10,
+                MAX_POLL_BUDGET_MS,
+            ),
         ];
         for (name, v, lo, hi) in ranges {
             if v < lo || v > hi {
@@ -226,10 +259,7 @@ pub(super) struct VerdictTally {
 impl VerdictTally {
     /// Whether the settled set changed.
     pub fn settled_any(&self) -> bool {
-        self.applied > 0
-            || self.skipped > 0
-            || self.duplicate > 0
-            || self.not_held > 0
+        self.applied > 0 || self.skipped > 0 || self.duplicate > 0 || self.not_held > 0
     }
 
     /// Adds the counters to the stage's metrics.
@@ -241,7 +271,10 @@ impl VerdictTally {
             ("verdicts_duplicate", self.duplicate),
             ("verdicts_not_held", self.not_held),
             ("verdicts_store_errors", self.store_errors),
-            ("verdicts_listings_truncated", u64::from(self.listing_truncated)),
+            (
+                "verdicts_listings_truncated",
+                u64::from(self.listing_truncated),
+            ),
         ] {
             if n > 0 {
                 cx.count(name, n);
@@ -254,21 +287,24 @@ impl VerdictTally {
 pub(super) struct VerdictFeed {
     cfg: VerdictFeedConfig,
     /// `None`: the feed is off (disabled or no store); the settled set is still kept.
-    store: Option<Arc<dyn ActorStateStore>>,
+    store: Option<Arc<dyn CasActorStateStore>>,
     settled: SettledVerdicts,
     /// Read and not applied yet, by key (not persisted: read again after a restart).
     held: BTreeMap<String, Held>,
+    /// Where the next poll lists from (`None`: the first key above the floor).
+    cursor: Option<String>,
     last_poll_ms: Option<i64>,
 }
 
 impl VerdictFeed {
-    pub(super) fn new(cfg: VerdictFeedConfig, store: Option<Arc<dyn ActorStateStore>>) -> Self {
+    pub(super) fn new(cfg: VerdictFeedConfig, store: Option<Arc<dyn CasActorStateStore>>) -> Self {
         let store = store.filter(|_| cfg.enabled);
         Self {
             cfg,
             store,
             settled: SettledVerdicts::default(),
             held: BTreeMap::new(),
+            cursor: None,
             last_poll_ms: None,
         }
     }
@@ -287,6 +323,7 @@ impl VerdictFeed {
     pub(super) fn restore(&mut self, settled: SettledVerdicts) {
         self.settled = settled.normalised(self.cfg.max_tracked);
         self.held.clear();
+        self.cursor = None;
         self.last_poll_ms = None;
     }
 
@@ -337,9 +374,11 @@ impl VerdictFeed {
             return;
         };
         let ns = self.cfg.namespace.clone();
+        // Every key up to the floor is settled: nothing to list there.
+        let after = self.cursor.clone().max(self.settled.floor.clone());
         let keys = match tokio::time::timeout(
             self.store_timeout(),
-            store.keys(&ns, self.cfg.max_keys_per_poll),
+            store.keys_after(&ns, after.as_deref(), self.cfg.max_keys_per_poll),
         )
         .await
         {
@@ -355,12 +394,19 @@ impl VerdictFeed {
                 return;
             }
         };
-        t.listing_truncated = keys.len() >= self.cfg.max_keys_per_poll;
+        let page = self.cfg.max_keys_per_poll.min(store.limits().max_entries);
+        t.listing_truncated = keys.len() >= page;
         let mut reads = 0usize;
+        let mut stopped = false;
         for key in keys {
             if reads >= self.cfg.max_reads_per_poll || self.held.len() >= self.cfg.max_held {
+                stopped = true;
                 break;
             }
+            // Moved as the walk goes, so that a cancelled poll resumes where it was and a key
+            // that cannot be read holds up no other; only a store that does not answer keeps
+            // it where it was.
+            let before = self.cursor.replace(key.clone());
             if self.settled.contains(&key) || self.held.contains_key(&key) {
                 continue;
             }
@@ -369,18 +415,24 @@ impl VerdictFeed {
                 continue;
             }
             reads = reads.saturating_add(1);
-            let doc = match tokio::time::timeout(self.store_timeout(), store.get(&ns, &key)).await
-            {
+            let doc = match tokio::time::timeout(self.store_timeout(), store.get(&ns, &key)).await {
                 Ok(Ok(Some(d))) => d,
                 Ok(Ok(None)) => continue,
                 Ok(Err(e)) => {
                     t.store_errors = t.store_errors.saturating_add(1);
                     tracing::warn!(stage = NAME, error = %e, "novelty verdicts: read failed");
-                    break;
+                    if matches!(e, PortError::Unavailable(_)) {
+                        self.cursor = before;
+                        stopped = true;
+                        break;
+                    }
+                    continue;
                 }
                 Err(_) => {
                     t.store_errors = t.store_errors.saturating_add(1);
                     tracing::warn!(stage = NAME, "novelty verdicts: read timed out");
+                    self.cursor = before;
+                    stopped = true;
                     break;
                 }
             };
@@ -396,6 +448,10 @@ impl VerdictFeed {
                 }
                 Err(reason) => self.skip_malformed(&key, &reason, t),
             }
+        }
+        // The end of the namespace: the next poll starts over.
+        if !stopped && !t.listing_truncated {
+            self.cursor = None;
         }
     }
 

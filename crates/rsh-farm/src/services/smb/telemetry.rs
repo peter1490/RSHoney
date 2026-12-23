@@ -18,7 +18,9 @@ use rsh_core::event::{
     ArtifactDetail, ArtifactOrigin, Event, File, FileArtifact, Hashes, Payload, SmbDetail,
 };
 use rsh_core::ids::ArtifactId;
-use rsh_proto_smb::{SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary};
+use rsh_proto_smb::{
+    CachingScope, SessionPrincipal, SmbEvent, SmbFilesystem, SmbHandler, SmbSummary, Upload,
+};
 use rsh_recorder::BodyRole;
 use rsh_vfs::{Actor, FileHandle, VPath};
 use serde_json::{Map, Value, json};
@@ -27,7 +29,9 @@ use tokio::sync::mpsc;
 use super::descriptor::ServiceLimits;
 use super::shares::{OpenFiles, PathAnomaly, ShareFs, ShareWorld, TokenHits};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
+use crate::shared::boxed::{self, boxed};
 use crate::shared::honeytokens::{NodeHoneytokens, TokenRef};
 use crate::shared::windows::{
     Bridge, Budget, anomaly_event, capped_str, count_request, credential_event, hex_capped, label,
@@ -46,6 +50,12 @@ const MAX_SEEN: usize = 4096;
 const WRITE_EXCERPT: usize = 64;
 /// Bytes of the negotiate request copied into its event as hex (all of it is stored).
 const NEGOTIATE_EXCERPT: usize = 1024;
+/// Bytes of a registry value copied into its event as hex.
+const DATA_EXCERPT: usize = 256;
+/// Uploaded files listed in one service event.
+const MAX_LINKED: usize = 8;
+/// Byte ranges shown of one `LOCK` request; `elements` counts all of them.
+const MAX_RANGES: usize = 16;
 
 /// The shares of an instance, by upper-cased name.
 pub type Shares = BTreeMap<String, Arc<ShareWorld>>;
@@ -79,6 +89,8 @@ pub struct SessionHandler {
     pub bridge: Arc<Bridge<Work>>,
     /// The session's open handles.
     pub open_files: Arc<OpenFiles>,
+    /// The connections this one shares opens, locks and changes with.
+    pub scope: Arc<CachingScope>,
 }
 
 impl SessionHandler {
@@ -92,6 +104,10 @@ impl SessionHandler {
 }
 
 impl SmbHandler for SessionHandler {
+    fn caching_scope(&self, _conn: &ConnInfo) -> Option<Arc<CachingScope>> {
+        Some(self.scope.clone())
+    }
+
     /// Called by the engine in order: the outcome of a `CREATE` keeps or releases the handle
     /// opened for it; a closed open releases its handle, closed by the telemetry task once the
     /// written file is read back.
@@ -182,6 +198,34 @@ fn split_path(path: &str) -> (Option<String>, Option<String>, Option<String>) {
     )
 }
 
+/// The files a command line names that the client had written.
+fn uploads(list: &[Upload]) -> Value {
+    Value::Array(
+        list.iter()
+            .take(MAX_LINKED)
+            .map(|u| {
+                json!({
+                    "share": capped_str(&u.share),
+                    "path": capped_str(&u.path),
+                    "size": u.size,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// The start of registry data read as UTF-16.
+fn utf16_text(data: &[u8]) -> String {
+    let units: Vec<u16> = data
+        .chunks_exact(2)
+        .take(4096)
+        .filter_map(|c| c.try_into().ok().map(u16::from_le_bytes))
+        .collect();
+    String::from_utf16_lossy(&units)
+        .trim_end_matches('\0')
+        .to_owned()
+}
+
 /// The task publishing one session's events.
 pub struct Telemetry {
     ctx: SessionCtx,
@@ -233,7 +277,7 @@ impl Telemetry {
         open_files: Arc<OpenFiles>,
     ) -> Self {
         Self {
-            budget: Budget::new(deps.limits.max_events, BUDGET),
+            budget: Budget::new(deps.limits.max_events, deps.limits.kept_events, BUDGET),
             ctx,
             auth: deps.auth,
             shares: deps.shares,
@@ -295,7 +339,7 @@ impl Telemetry {
         self.seen.insert(key)
     }
 
-    async fn emit(&mut self, event: Event) {
+    async fn emit(&mut self, event: Box<Event>) {
         let ctx = self.ctx.clone();
         self.budget.emit(&ctx, event).await;
     }
@@ -309,8 +353,35 @@ impl Telemetry {
         }
     }
 
+    /// Client text for an event field: no account's password, capped.
+    fn shown(&self, text: &str) -> String {
+        capped_str(&self.auth.redacted(text))
+    }
+
+    /// Puts a command line into `d`; one too long for a field is also stored whole.
+    async fn command_line(&self, d: &mut SmbDetail, command_line: &str) {
+        if command_line.is_empty() {
+            return;
+        }
+        let whole = self.auth.redacted(command_line);
+        d.extra
+            .insert("command_line".into(), json!(capped_str(&whole)));
+        if whole.chars().count() > crate::shared::windows::MAX_EVENT_TEXT
+            && let Some(o) = store_object(
+                &self.ctx,
+                BodyRole::Other,
+                "service-command-line",
+                "text/plain",
+                whole.as_bytes(),
+            )
+            .await
+        {
+            d.extra.insert("command_line_object".into(), json!(o));
+        }
+    }
+
     async fn emit_smb(&mut self, d: SmbDetail) {
-        let event = self.ctx.emitter.event(Payload::Smb(d));
+        let event = boxed::event(&self.ctx.emitter, Payload::Smb(d));
         self.emit(event).await;
     }
 
@@ -431,14 +502,16 @@ impl Telemetry {
                 extra.insert("wrapper".into(), json!(capped_str(&mechanism)));
                 extra.insert("outcome".into(), json!(label(&outcome)));
                 extra.insert("signing".into(), json!(signing));
-                let e = credential_event(
-                    &self.ctx,
-                    &self.auth,
-                    SERVICE,
-                    &credential,
-                    Some(&decision),
-                    extra,
-                );
+                let e = boxed(|| {
+                    credential_event(
+                        &self.ctx,
+                        &self.auth,
+                        SERVICE,
+                        &credential,
+                        Some(&decision),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
             SmbEvent::AuthenticationFailed {
@@ -456,14 +529,16 @@ impl Telemetry {
                 let mut extra = Map::new();
                 extra.insert("smb_session_id".into(), json!(session_id));
                 extra.insert("failure".into(), json!(capped_str(&reason)));
-                let e = credential_event(
-                    &self.ctx,
-                    &self.auth,
-                    SERVICE,
-                    &credential,
-                    Some(&AuthDecision::Reject),
-                    extra,
-                );
+                let e = boxed(|| {
+                    credential_event(
+                        &self.ctx,
+                        &self.auth,
+                        SERVICE,
+                        &credential,
+                        Some(&AuthDecision::Reject),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
             SmbEvent::Logoff { session_id } => {
@@ -594,6 +669,8 @@ impl Telemetry {
                 path,
                 operation,
                 target,
+                offset,
+                length,
                 accepted,
                 status,
                 ..
@@ -606,8 +683,38 @@ impl Telemetry {
                 if let Some(t) = target {
                     d.extra.insert("target".into(), json!(capped_str(&t)));
                 }
+                if let Some(o) = offset {
+                    d.extra.insert("offset".into(), json!(o));
+                }
+                if let Some(l) = length {
+                    d.extra.insert("length".into(), json!(l));
+                }
                 d.extra.insert("accepted".into(), json!(accepted));
                 self.emit_smb(d).await;
+            }
+            SmbEvent::Lock {
+                share,
+                path,
+                elements,
+                ranges,
+                status,
+                ..
+            } => {
+                let key = format!(
+                    "lock|{}|{}|{status}",
+                    share.to_uppercase(),
+                    path.to_uppercase()
+                );
+                if self.first(key) {
+                    let mut d = self.detail("LOCK");
+                    d.share = Some(capped_str(&share));
+                    d.path = Some(capped_str(&path));
+                    d.status = Some(status_hex(status));
+                    d.extra.insert("elements".into(), json!(elements));
+                    let shown = ranges.get(..MAX_RANGES).unwrap_or(&ranges);
+                    d.extra.insert("ranges".into(), json!(shown));
+                    self.emit_smb(d).await;
+                }
             }
             SmbEvent::FileClose {
                 share,
@@ -726,6 +833,134 @@ impl Telemetry {
                     self.emit_smb(d).await;
                 }
             }
+            SmbEvent::ServiceConfig {
+                session_id,
+                operation,
+                name,
+                display_name,
+                service_type,
+                start_type,
+                account,
+                command_line,
+                uploaded,
+                status,
+            } => {
+                let mut d = self.detail("SERVICE_CONFIG");
+                d.pipe = Some("svcctl".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra
+                    .insert("operation".into(), json!(capped_str(&operation)));
+                d.extra.insert("service".into(), json!(self.shown(&name)));
+                d.extra
+                    .insert("display_name".into(), json!(self.shown(&display_name)));
+                d.extra.insert("service_type".into(), json!(service_type));
+                d.extra.insert("start_type".into(), json!(start_type));
+                d.extra
+                    .insert("account".into(), json!(self.shown(&account)));
+                self.command_line(&mut d, &command_line).await;
+                d.extra.insert("uploaded".into(), uploads(&uploaded));
+                self.emit_smb(d).await;
+            }
+            SmbEvent::ServiceControl {
+                session_id,
+                operation,
+                name,
+                control,
+                command_line,
+                arguments,
+                uploaded,
+                status,
+            } => {
+                let mut d = self.detail("SERVICE_CONTROL");
+                d.pipe = Some("svcctl".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra
+                    .insert("operation".into(), json!(capped_str(&operation)));
+                d.extra.insert("service".into(), json!(self.shown(&name)));
+                if let Some(c) = control {
+                    d.extra.insert("control".into(), json!(c));
+                }
+                self.command_line(&mut d, &command_line).await;
+                if !arguments.is_empty() {
+                    let shown: Vec<String> =
+                        arguments.iter().take(64).map(|a| self.shown(a)).collect();
+                    d.extra.insert("arguments".into(), json!(shown));
+                }
+                d.extra.insert("uploaded".into(), uploads(&uploaded));
+                self.emit_smb(d).await;
+            }
+            SmbEvent::ServiceCredential {
+                session_id,
+                service,
+                credential,
+            } => {
+                let mut extra = Map::new();
+                extra.insert("smb_session_id".into(), json!(session_id));
+                extra.insert("service_name".into(), json!(self.shown(&service)));
+                // A password handed to a service, not an attempt to log on: no verdict.
+                let e = boxed(|| {
+                    credential_event(&self.ctx, &self.auth, SERVICE, &credential, None, extra)
+                });
+                self.emit(e).await;
+            }
+            SmbEvent::RegistryChange {
+                session_id,
+                operation,
+                key,
+                value,
+                value_type,
+                data,
+                data_length,
+                status,
+            } => {
+                let mut d = self.detail("REGISTRY_CHANGE");
+                d.pipe = Some("winreg".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra
+                    .insert("operation".into(), json!(capped_str(&operation)));
+                d.extra.insert("key".into(), json!(self.shown(&key)));
+                if let Some(v) = value {
+                    d.extra.insert("value".into(), json!(self.shown(&v)));
+                }
+                if let Some(t) = value_type {
+                    d.extra.insert("value_type".into(), json!(t));
+                }
+                if !data.is_empty() {
+                    d.extra.insert("data_length".into(), json!(data_length));
+                    let text = utf16_text(&data);
+                    // A password in the data, narrow or wide, keeps all of it out.
+                    if self.auth.contains_password(&data)
+                        || self.auth.contains_password(text.as_bytes())
+                    {
+                        d.extra.insert("data_redacted".into(), json!(true));
+                    } else {
+                        d.extra
+                            .insert("data_hex".into(), json!(hex_capped(&data, DATA_EXCERPT)));
+                        // REG_SZ, REG_EXPAND_SZ, REG_LINK and REG_MULTI_SZ.
+                        if matches!(value_type, Some(1 | 2 | 6 | 7)) {
+                            d.extra.insert("data_text".into(), json!(capped_str(&text)));
+                        }
+                    }
+                }
+                self.emit_smb(d).await;
+            }
+            SmbEvent::RegistrySave {
+                session_id,
+                key,
+                target,
+                status,
+            } => {
+                let mut d = self.detail("REGISTRY_SAVE");
+                d.pipe = Some("winreg".into());
+                d.status = Some(status_hex(status));
+                d.extra.insert("smb_session_id".into(), json!(session_id));
+                d.extra.insert("key".into(), json!(self.shown(&key)));
+                d.extra.insert("target".into(), json!(self.shown(&target)));
+                self.emit_smb(d).await;
+            }
             SmbEvent::Anomaly {
                 kind,
                 command,
@@ -736,26 +971,38 @@ impl Telemetry {
                 if let Some(c) = command {
                     extra.insert("command".into(), json!(capped_str(&c)));
                 }
-                let e = anomaly_event(
-                    &self.ctx,
-                    SERVICE,
-                    &label(&kind),
-                    &detail,
-                    Some(&raw),
-                    extra,
-                );
+                let e = boxed(|| {
+                    anomaly_event(
+                        &self.ctx,
+                        SERVICE,
+                        &label(&kind),
+                        &detail,
+                        Some(&raw),
+                        extra,
+                    )
+                });
                 self.emit(e).await;
             }
         }
     }
 
     async fn path_anomaly(&mut self, a: PathAnomaly) {
+        // Every call on a name parses it again: one anomaly per name and what is odd in it.
+        let key = format!(
+            "vfs|{}|{}|{}",
+            a.fs_id,
+            capped_str(&a.path),
+            a.kinds.join(",")
+        );
+        if !self.first(key) {
+            return;
+        }
         let detail = format!("{} ({})", capped_str(&a.path), a.kinds.join(", "));
         let mut extra = Map::new();
         extra.insert("kinds".into(), json!(a.kinds));
         extra.insert("fs_id".into(), json!(capped_str(&a.fs_id)));
         extra.insert("path".into(), json!(capped_str(&a.path)));
-        let e = anomaly_event(&self.ctx, SERVICE, "vfs_path", &detail, None, extra);
+        let e = boxed(|| anomaly_event(&self.ctx, SERVICE, "vfs_path", &detail, None, extra));
         self.emit(e).await;
     }
 
@@ -784,7 +1031,7 @@ impl Telemetry {
         if let Some(b) = bytes {
             d.extra.insert("bytes_read".into(), json!(b));
         }
-        let e = self.ctx.emitter.event(Payload::Honeytoken(d));
+        let e = boxed::event(&self.ctx.emitter, Payload::Honeytoken(d));
         self.emit(e).await;
     }
 
@@ -829,7 +1076,7 @@ impl Telemetry {
             store_object(
                 &self.ctx,
                 BodyRole::Upload,
-                &names[0],
+                &access::escaped(&names[0]),
                 "application/octet-stream",
                 &rb.data,
             )
@@ -851,7 +1098,7 @@ impl Telemetry {
                 .extra
                 .insert("stored_truncated".into(), json!(true));
         }
-        let e = self.ctx.emitter.event(Payload::File(FileArtifact {
+        let file = Payload::File(FileArtifact {
             file: File {
                 name,
                 path: Some(capped_str(&rb.canonical)),
@@ -865,7 +1112,8 @@ impl Telemetry {
                 ..File::default()
             },
             artifact,
-        }));
+        });
+        let e = boxed::event(&self.ctx.emitter, file);
         self.emit(e).await;
     }
 

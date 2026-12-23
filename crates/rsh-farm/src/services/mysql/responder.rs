@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
 use rsh_core::event::ArtifactOrigin;
+use rsh_proto_mysql::sqltok::Dialect;
 use rsh_proto_mysql::{
     Answer, Classification, Classifier, ErrorOut, OkInfo, QueryPath, QueryRequest, QueryResponder,
     RecordedResponder, StatementClass, StatementResult,
@@ -40,6 +41,9 @@ use super::sqlcommon::{
 };
 use super::telemetry::SYSTEM;
 use crate::services::SessionCtx;
+use crate::shared::access;
+use crate::shared::redact::{SQL_TOKENS, Written};
+use crate::shared::text::wire_cap;
 
 /// Source prefix of answers to captured statements.
 pub const SOURCE_CAPTURED: &str = "captured:";
@@ -133,14 +137,24 @@ impl SessionResponder {
         let keep = bytes.len().min(self.captured.max_statement_bytes);
         let classes: Vec<String> = c.classes.iter().map(|x| class_label(*x)).collect();
         let name = format!("mysql-statement:{}", classes.join(","));
+        // A target may be a connection string or a URL that holds a password.
+        let written = Written::in_statement(&Dialect::MYSQL, bytes, SQL_TOKENS);
+        // A statement that writes a password, or holds one of the decoy's, is marked.
+        let holds = !written.secrets().is_empty()
+            || self
+                .ctx
+                .emitter
+                .redactor()
+                .is_some_and(|a| a.contains_password(bytes));
         let stored = store_bytes(
             &self.ctx,
             BodyRole::Upload,
-            &name,
+            &access::label(&name, holds),
             "text/plain",
             bytes.get(..keep).unwrap_or_default(),
         )
         .await;
+        let reported = self.ctx.emitter.reported();
         let mut extra = Map::new();
         extra.insert("classes".into(), json!(classes));
         extra.insert("rules".into(), json!(c.rules));
@@ -150,7 +164,7 @@ impl SessionResponder {
                 c.targets
                     .iter()
                     .take(MAX_EVENT_ITEMS)
-                    .map(|t| Value::String(cap(t, 1024)))
+                    .map(|t| Value::String(cap(&written.value(t, reported), 1024)))
                     .collect(),
             ),
         );
@@ -160,19 +174,22 @@ impl SessionResponder {
                 c.paths
                     .iter()
                     .take(MAX_EVENT_ITEMS)
-                    .map(|p| Value::String(cap(p, 1024)))
+                    .map(|p| Value::String(cap(&written.value(p, reported), 1024)))
                     .collect(),
             ),
         );
         extra.insert("statement_cut".into(), json!(keep < bytes.len()));
         extra.insert("path".into(), json!(label(&path, "path")));
         extra.insert("captured".into(), json!("statement"));
+        if holds {
+            extra.insert("access".into(), json!("credential"));
+        }
         let event = file_event(
             &self.ctx,
             SYSTEM,
             ArtifactOrigin::Upload,
             FileFacts {
-                name: first_name(c).map(|t| cap(t, 1024)),
+                name: first_name(c).map(|t| cap(&written.value(t, reported), 1024)),
                 stored,
                 sha256: Some(digest),
                 size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
@@ -205,13 +222,14 @@ impl SessionResponder {
             let source = format!("{SOURCE_CAPTURED}{}", rule.id);
             match &rule.answer {
                 CapturedAnswer::Error { key } => {
-                    let name = first_name(&c).map(|t| cap(t, 256)).unwrap_or_default();
+                    let name = first_name(&c).map(|t| wire_cap(t, 256));
+                    let name = name.unwrap_or_default();
                     return error_result(
                         source,
                         key,
                         vec![
                             ("name".to_owned(), name),
-                            ("query".to_owned(), cap(&st.raw, 1024)),
+                            ("query".to_owned(), wire_cap(&st.raw, 1024)),
                         ],
                     );
                 }

@@ -12,13 +12,13 @@
 //! 5. MCS Connect Initial / Response (GCC client and server data blocks), Erect Domain, Attach
 //!    User and Channel Join, then the Client Info PDU, licensing and a persona-defined ending;
 //! 6. standard RDP security ([`stdsec`]: RSA key exchange with the persona's certificate and
-//!    key, RC4 and MAC), so Client Info credentials of non-NLA clients are captured;
+//!    key; RC4 and MAC, or FIPS), so Client Info credentials of non-NLA clients are captured;
 //! 7. RDSTLS (redirection credentials and auto-reconnect cookies inside TLS);
-//! 8. capability exchange and connection finalisation from persona data (no graphics).
+//! 8. capability exchange and connection finalisation from persona data (no graphics),
+//!    including auto-reconnect cookies ([`reconnect`]) when the handler keeps them.
 //!
 //! A graphical session is out of scope: the caller relays the whole TCP connection to a
-//! sandboxed VM before this engine is involved when policy wants one. FIPS encryption is not
-//! implemented.
+//! sandboxed VM before this engine is involved when policy wants one.
 //!
 //! Entry point: [`serve_connection`]. Configuration: [`RdpPersona`]. Telemetry and services:
 //! [`RdpHandler`] and [`RdpEvent`].
@@ -38,6 +38,7 @@ mod engine;
 pub mod events;
 mod nla;
 pub mod persona;
+pub mod reconnect;
 pub mod sealing;
 pub mod stdsec;
 
@@ -48,6 +49,7 @@ pub use events::{
 };
 pub use nla::{binding_hash, classify_token, client_binding, server_binding};
 pub use persona::{PersonaError, RdpPersona, SecurityProtocol};
+pub use reconnect::{IssuedCookie, MemoryReconnectStore, ReconnectOutcome, ReconnectStore};
 pub use sealing::{NtlmSealOptions, NtlmSessionSecurity, Role, SessionSecurity};
 
 /// Protocol name passed to [`rsh_base::AuthPolicy`] and [`rsh_base::TokenExchangeFactory`].

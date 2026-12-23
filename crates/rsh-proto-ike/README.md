@@ -101,13 +101,14 @@ The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, e
   - `payload_header_byte`, `first_fragment_id` (absent: random).
 
   Fragments are reassembled within `Limits::max_reassembly_bytes`. A new fragment ID restarts the reassembly. The whole message is then handled as if it had arrived in one datagram.
-- **`main_mode_signature`** (nullable, default absent: captured, never verified): verification of main-mode signature authentication (method 3 and the XAUTH RSA methods 65005/65006: PKCS #1 type-1 padding of HASH_I without a DigestInfo, RFC 2409 §5.1; methods 9 to 11: ECDSA `r ‖ s` over HASH_I, RFC 4754), as a `SignatureAuth` (described under IKEv2 `auth.signature`).
-- **`xauth`** (nullable, default absent: refusal right after phase 1): XAUTH and mode-config, after the farm accepts phase 1.
+- **`main_mode_signature`** (nullable, default absent: captured, never verified): verification of main-mode signature authentication (method 3 and the XAUTH RSA methods 65005/65006: PKCS #1 type-1 padding of HASH_I without a DigestInfo, RFC 2409 §5.1; methods 9 to 11: ECDSA `r ‖ s` over HASH_I, which for these methods is computed with the curve's hash (SHA-256/384/512) as PRF, whatever the proposal negotiated, and signed as it is), as a `SignatureAuth` (described under IKEv2 `auth.signature`). A persona whose transforms list a signature method must set `aggressive_mode: false`.
+- **`xauth`** (nullable, default absent: refusal right after phase 1): XAUTH and mode-config, after the farm accepts phase 1 (or, with `after_rejected_phase_1`, whatever it decides about a right proof).
   - `auth_methods`: the phase-1 authentication methods it follows (pre-shared-key methods only, for example 65001 for XAUTHInitPreShared);
   - `main_final_response`: the main-mode message 6 template (`identification` and `hash` are required);
   - `version`, `flags`, `payload_header_byte`: the transaction-exchange headers (exchange 6, `HASH(1), ATTR`);
   - the messages `request` (`cfg_type` 1), `on_reject` and `on_accept` (`cfg_type` 3, XAUTH_STATUS), and an optional `mode_config_reply` (`cfg_type` 2). Each message has `cfg_type`, `reserved`, `identifier` (`random`, `echo`, `!fixed n`), and `attributes` `{attr_type, value: !short n | !hex … | !text …}`;
-  - `finally`: the reaction to whatever comes after (quick mode, a second request), after which the exchange closes.
+  - `finally`: the reaction to whatever comes after (quick mode, a second request), after which the exchange closes;
+  - `after_rejected_phase_1` (default `false`): run XAUTH even when the farm's policy rejected the phase-1 proof, so that the user name and password are still captured from an initiator that holds the group key (one whose proof is wrong gets `auth_rejected`).
 
   The flow: main mode first sends message 6. Then come the XAUTH request, the reply (captured), the farm's verdict, the status set, and the initiator's acknowledgement. If the user was accepted and `mode_config_reply` is set, the initiator's mode-config request is captured and answered. The flow ends with `finally`.
 
@@ -131,7 +132,7 @@ The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, e
   - the responder ID and the PSK table;
   - templates `on_reject`, `on_accept` and `no_auth`;
   - an optional EAP flow: `IDr`, `AUTH` and an EAP request, giving the EAP identity, then refusal;
-  - `signature` (nullable, default absent: captured, never verified): a `SignatureAuth` that verifies AUTH methods 1 (RSASSA-PKCS1-v1_5, SHA-1 then SHA-2), 9/10/11 (ECDSA P-256/384/521, `r ‖ s`, RFC 4754) and 14 (RFC 7427: PKCS #1 v1.5 with SHA-1/256/384/512, RSASSA-PSS with MGF1, ECDSA with a DER or `r ‖ s` value) with the first X.509 certificate's key. Fields: `trust_anchors` (PEM, several blocks allowed, or hex DER), `check_validity`, `max_chain` (1..=16), and one answer per verdict, `on_valid`, `on_untrusted` (not anchored or out of validity), `on_invalid`, `on_unverifiable` (no certificate, undecodable, algorithm not served), each `policy` (ask the farm with the verdict as `matches_persona_key`), `reject` (send `on_reject` at once) or `accept` (send `on_accept` at once).
+  - `signature` (nullable, default absent: captured, never verified): a `SignatureAuth` that verifies AUTH methods 1 (RSASSA-PKCS1-v1_5, SHA-1 then SHA-2), 9/10/11 (ECDSA P-256/384/521, `r ‖ s`, RFC 4754) and 14 (RFC 7427: PKCS #1 v1.5 with SHA-1/256/384/512, RSASSA-PSS with MGF1, ECDSA with a DER or `r ‖ s` value) with the first X.509 certificate's key. A certificate only counts as an issuer in the chain if its basic constraints make it a CA, its path length allows the certificates below it and its key usage (if any) includes `keyCertSign`; trust anchors are taken as configured. Fields: `trust_anchors` (PEM, several blocks allowed, or hex DER), `check_validity`, `max_chain` (1..=16), and one answer per verdict, `on_valid`, `on_untrusted` (not anchored or out of validity), `on_invalid`, `on_unverifiable` (no certificate, undecodable, algorithm not served), each `policy` (ask the farm with the verdict as `matches_persona_key`), `reject` (send `on_reject` at once) or `accept` (send `on_accept` at once).
 - **Other templates and encryption:** `informational_response`; `padding`.
 
 `IkePersona::validate()` refuses anything the crate cannot compute or that is inconsistent, for example:
@@ -198,7 +199,7 @@ Drops are counted per `DropReason`.
 | Kind | Supported |
 |---|---|
 | DH | MODP 768/1024/1536/2048/3072/4096/6144/8192, ECP-256/384/521 (RFC 5903), Brainpool P256r1/P384r1 (groups 28/29, RFC 6954), Curve25519 |
-| Encryption | IKEv1: DES, 3DES, AES-CBC-128/192/256. IKEv2: 3DES, AES-CBC, AES-CTR (RFC 5930), AES-GCM-16, ChaCha20-Poly1305 (RFC 7634) |
+| Encryption | IKEv1: DES, 3DES, AES-CBC-128/192/256. IKEv2: 3DES, AES-CBC, AES-CTR (RFC 5930), AES-GCM-16 (each AES mode with 128, 192 and 256 bits), ChaCha20-Poly1305 (RFC 7634) |
 | Hash / PRF | MD5, SHA1, SHA2-256/384/512; IKEv2 also AES-XCBC-PRF-128 (RFC 4434) and AES-CMAC-PRF-128 (RFC 4615) |
 | Integrity (v2) | HMAC-MD5-96, HMAC-SHA1-96, HMAC-SHA2-256-128/384-192/512-256, AES-XCBC-96 (RFC 3566), AES-CMAC-96 (RFC 4494) |
 
@@ -223,65 +224,52 @@ cargo fmt --check
 | `resources` | Spoofed floods, caps, eviction, rate limits, amplification |
 | `proptests` | Arbitrary and mutated input; no panic, bounded actions and state |
 | `udp` | The reference driver on loopback sockets |
+| `signature` | Certificates built in the test: valid, wrong key, intermediate, chains through a non-CA or beyond a path length, expired, none, garbage, another anchor; method 14 (DER, `r ‖ s`, unknown algorithm); IKEv1 ECDSA's HASH_I; arbitrary certificates and signatures (property); `ke_reserved` |
 | `interop` | A real strongSwan initiator (see below) |
 
-**strongSwan interop** (`tests/interop.rs`) runs only if the image `rsh-proto-ike-strongswan:1` already exists. The test never pulls or builds images. Build it once:
+**strongSwan interop** (`tests/interop.rs`, harness in `tests/swan/`) runs only if the image `rsh-proto-ike-strongswan:1` already exists. The tests never pull or build images. Build it once:
 
 ```bash
 docker build -t rsh-proto-ike-strongswan:1 tests/interop
 ```
 
-This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test exercises:
+This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test passes `tests/interop/initiate.sh` to the container, so the image only has to hold strongSwan. On Linux each test creates an `--internal` Docker network, binds the responder to its gateway address and attaches the initiator (`--cap-add NET_ADMIN`, in its own network namespace); elsewhere the responder binds the loopback and the container calls `host.docker.internal` (a container that cannot reach it skips the test; on Linux that is a failure). Containers and networks are named `rsh-proto-ike-*`, removed afterwards, one stack at a time. The whole file takes about two and a half minutes, most of it the large MODP groups in a debug build. NAT detection payloads stay in the persona: strongSwan reports no NAT, which checks them. Cases:
 
-- **IKEv2:** AES-CBC-256/SHA2-256/ECP-256, AES-GCM-256/X25519, AES-128/SHA1/MODP-2048, and a wrong key.
-- **IKEv1 aggressive mode:** AES-256/SHA2-256/MODP-2048.
-- **IKEv1 main mode:** AES-128/SHA1/MODP-2048 and 3DES/SHA1/MODP-1024.
-
-Containers are named `rsh-proto-ike-interop-*` and removed afterwards. The test skips cleanly without Docker, or if the container cannot reach the host loopback (it uses Docker Desktop's `host.docker.internal`). The test persona omits NAT-D and NAT-T vendor IDs, so strongSwan sees no NAT and does not float to port 4500, which a test may not bind.
+- pre-shared keys in IKEv2, IKEv1 main and aggressive mode, and a wrong key;
+- every encryption, PRF, integrity and DH group of the table below that the image offers (not DES);
+- signature authentication with certificates made by strongSwan's `pki`: RSA (method 1), RSA and ECDSA with RFC 7427 (method 14, PKCS #1 and PSS), ECDSA methods 9 to 11, an intermediate authority, an unknown authority, an expired certificate, in IKEv2; RSA, ECDSA 9 to 11 (also with a SHA-1 proposal), intermediate and unknown authority in IKEv1 main mode;
+- XAUTH accepted, rejected and run after a rejected phase 1, with mode-config; main-mode key trial by identity;
+- IKEv1 and IKEv2 fragmentation in both directions (IKEv2 with a responder certificate in the refusal);
+- cookies; EAP (strongSwan verifies the responder's AUTH before it answers the identity request);
+- NAT-T on port 4500 (non-ESP marker) for IKEv2 and IKEv1, and the draft-02 variant (NAT-D payload 130).
 
 ## Verified vs assumed
 
-**Verified against an independent implementation (strongSwan 5.9.14):**
+**Verified against an independent implementation (strongSwan 5.9.14, `tests/interop.rs`):**
 
-- IKEv2:
-  - the DH groups listed above;
-  - SKEYSEED and `prf+`;
-  - SK decryption and integrity;
-  - PSK AUTH (`matches_persona_key` agrees with strongSwan's key, and the audit line verifies);
-  - strongSwan accepts the encrypted `AUTHENTICATION_FAILED` refusal.
-- IKEv1:
-  - SKEYID and key expansion;
-  - phase-1 IV and CBC;
-  - HASH_R (strongSwan accepts it, so the `ike-aggressive-psk` line is built from a correct value);
-  - HASH_I verification;
-  - the encrypted informational with HASH(1), accepted by strongSwan.
+- IKEv2: the DH groups, PRFs, ciphers and integrity algorithms of the table below (all but Brainpool 224/512 and DES, which are not served), SKEYSEED and `prf+`, SK decryption and integrity, PSK AUTH in both directions (the responder's in the EAP flow), signature verification of methods 1, 9, 10, 11 and 14, RFC 7383 fragmentation both ways, cookies, the EAP identity exchange, NAT detection and the non-ESP marker.
+- IKEv1: SKEYID and key expansion, phase-1 IV and CBC, HASH_R (strongSwan accepts it, so the `ike-aggressive-psk` line is built from a correct value), HASH_I, the encrypted informational with HASH(1), signature verification of method 3 and of ECDSA 9 to 11, XAUTH and mode-config, vendor fragmentation both ways, main-mode key trial, the RFC 3947 and draft-02 NAT-T variants.
 
 **Verified against published vectors:** X25519 (RFC 7748). The MODP KATs come from the RFC 2409/3526 primes, computed independently offline.
 
 **Assumed, not verified:**
 
 - **Personas:** every persona value. No product was captured; the fixtures are illustrative.
+- **Other initiators:** only strongSwan was used. In particular the IKEv1 ECDSA form (HASH_I computed with the curve's hash and signed without hashing again) is strongSwan's; other implementations may differ.
 - **Audit formats:** whether `psk-crack` (ike-scan) accepts the aggressive-mode line was not run against that tool. The `$ikev2-psk$` format is this crate's own.
-- **Untested against real implementations, and not yet covered by this crate's tests:**
-  - IKEv1 fragmentation (reassembly and fragmented responses), XAUTH and mode-config, main-mode key trial by identity;
-  - IKEv2 AES-CTR, AES-XCBC, AES-CMAC, ChaCha20-Poly1305, Brainpool groups, fragmented responses, certificates in templates, `ke_reserved`;
-- **Untested against real implementations:**
-  - IKEv1 NAT-T draft variants;
-  - IKEv2 fragmentation and EAP;
-  - cookies;
-  - signature authentication;
-  - cookie and responder-SPI derivations, which only need to be self-consistent.
+- **XAUTH RSA methods (65005/65006)** were not driven by a real initiator; IKEv2 method 1 with a SHA-2 `DigestInfo` neither (strongSwan used SHA-1).
+- **Derivations** of the cookie and responder SPI only need to be self-consistent.
 - **Timing:** retransmission and delay behaviour against real gateway timing.
 
 ## Known gaps
 
-- **Tests:** the capabilities added in the last round have no tests yet; see the list above.
 - **IKEv1 coverage:**
-  - main-mode signature verification (`main_mode_signature`) follows RFC 2409 §5.1 and RFC 4754 as read; it has no test and was not run against a real initiator. The IKEv1 ECDSA input (the curve's hash over HASH_I) is an assumption from RFC 4754's "same way". DSS (method 2) and RSA-encryption methods (4, 5) are not verified;
-  - XAUTH follows pre-shared-key phase 1 only (no hybrid or signature XAUTH); no quick mode, by design;
-  - XAUTH is offered only after the farm accepts phase 1; an XAUTH persona does not run the exchange for a rejected phase 1.
+  - DSS (method 2) and the RSA-encryption methods (4, 5) are not verified;
+  - a persona cannot accept signature methods and aggressive mode at once (the responder would have to sign in AM2), so enabling main-mode signatures turns aggressive-mode PSK capture off for that persona;
+  - XAUTH follows pre-shared-key phase 1 only (no hybrid or signature XAUTH); no quick mode, by design. The initiator's quick mode request is reported as an `UnsupportedExchange` anomaly and gets the `finally` reaction;
 - **IKEv2 coverage:**
-  - signature AUTH verification (`auth.signature`) has no test and was not run against strongSwan or another initiator. RFC 7427 leaves the ECDSA value format open: DER `Ecdsa-Sig-Value` is assumed, `r ‖ s` accepted as a fallback. The responder still never signs its own AUTH; certificate requests (CERTREQ) are not matched against anchors; chain checks compare names and signatures and the validity period only (no key usage, basic constraints, name constraints, revocation or path length); only X.509 signature certificates (encoding 4) are decoded, others make the attempt `malformed`. Verification spends one expensive-work token; over budget, the attempt is not verified and the farm's policy decides as before;
+  - the responder never signs its own AUTH; certificate requests (CERTREQ) are not matched against anchors; chain checks are names, signatures, validity period and the CA constraints above (no name constraints, revocation or extended key usage); only X.509 signature certificates (encoding 4) are decoded, others make the attempt `malformed`. Verification spends one expensive-work token; over budget, the attempt is not verified and the farm's policy decides as before;
+  - a fragment whose `Total Fragments` differs from the first one's discards the reassembly; RFC 7383 §2.6 would start again with the larger total;
   - Brainpool 224 and 512 (groups 27 and 30) are missing, because there is no pure-Rust crate for them;
   - fragmented responses rely on the persona's own `IKE_SA_INIT` template to announce `IKEV2_FRAGMENTATION_SUPPORTED`. The responder checks only the initiator's notify.
 - **Driver:** only the reference driver exists; RSHoney's datagram listener integration belongs to the integration crate.

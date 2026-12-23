@@ -10,6 +10,8 @@ mod common;
 use std::time::UNIX_EPOCH;
 
 use common::h;
+use rsh_base::SecurityContext;
+use rsh_proto_ntlm::Protection;
 use rsh_proto_ntlm::crypto::{desl, lm_hash, md4, nt_hash, ntowf_v2, rc4k};
 use rsh_proto_ntlm::persona::*;
 use rsh_proto_ntlm::session::{Role, SessionSecurity, seal_key, sign_key};
@@ -323,4 +325,80 @@ fn crackable_lines_for_spec_examples() {
         "User::Domain:aaaaaaaaaaaaaaaa00000000000000000000000000000000:\
          7537f803ae367128ca458204bde7caf81e97ed2683267232:0123456789abcdef"
     );
+}
+
+/// Three messages (client, server, client) after one signature each way, sealed or signed
+/// with every key size, against a second implementation of [MS-NLMP] §3.4 (Python, itself
+/// checked with the examples of §4.2.2.4, §4.2.3.4 and §4.2.4.4).
+#[test]
+fn sessions_of_every_key_size_match_a_second_implementation() {
+    const VECTORS: [(u32, [&str; 3]); 6] = [
+        // Without extended session security: one RC4 state, one sequence number.
+        (
+            0x0000_0030,
+            [
+                "01000000000000006b18bb2d884b3b3569900d",
+                "010000000000000012d2b15d2d459d36317cd7",
+                "0100000000000000cdeb7c61b9eb17ebd98940a7b0",
+            ],
+        ),
+        // The LAN Manager key, 56 and 40 bits.
+        (
+            0x8000_00b0,
+            [
+                "0100000000000000c92485c1f2e89bfe21c796",
+                "01000000000000009f330bebe8493907596ec8",
+                "0100000000000000900c921491edb1fa9b4f04da52",
+            ],
+        ),
+        (
+            0x0000_00b0,
+            [
+                "010000000000000019b66771fcd91f6aa41b97",
+                "0100000000000000c31ebbe57225d90815ebae",
+                "01000000000000006428e21087a21387d2fcd67e37",
+            ],
+        ),
+        // Extended session security: 40 bits, 56 with key exchange, 128 signing only.
+        (
+            0x0008_0030,
+            [
+                "01000000126b674ab6796de90100000073d215",
+                "010000003130f322399ab77201000000fee17e",
+                "01000000fdc6e8335a484dff02000000c568dba688",
+            ],
+        ),
+        (
+            0xc008_0030,
+            [
+                "010000003fe766cad52ad0190100000001b650",
+                "010000003aead353b7396c7c01000000a2af9d",
+                "010000000715bb3b0bb73f0e02000000b554d346cc",
+            ],
+        ),
+        (
+            0x6008_0010,
+            [
+                "01000000168e0a2f68603235010000006f6e65",
+                "010000007738ee956820aa9b0100000074776f",
+                "010000000aa6bcf2be533af9020000007468726565",
+            ],
+        ),
+    ];
+    for (flags, tokens) in VECTORS {
+        let side = |role| {
+            let s = SessionSecurity::new(&RANDOM_SESSION_KEY, NegotiateFlags(flags), role);
+            Protection::negotiated(s.after(1, 1)).expect("protection")
+        };
+        let (mut client, mut server) = (side(Role::Client), side(Role::Server));
+        for (i, (message, token)) in ["one", "two", "three"].iter().zip(tokens).enumerate() {
+            let (from, to) = match i {
+                1 => (&mut server, &mut client),
+                _ => (&mut client, &mut server),
+            };
+            let made = from.wrap(message.as_bytes()).expect("wrap");
+            assert_eq!(hex(&made), token, "{flags:#x} {message}");
+            assert_eq!(to.unwrap(&made).as_deref(), Some(message.as_bytes()));
+        }
+    }
 }

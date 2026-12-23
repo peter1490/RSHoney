@@ -42,6 +42,28 @@ async fn beta_accepts_tls_first_connections() {
     );
 }
 
+/// TLS-first connections can have a TLS configuration of their own: here the client trusts
+/// the strict certificate only.
+#[tokio::test]
+async fn strict_mode_has_its_own_upgrader() {
+    let in_band = Arc::new(RustlsUpgrader::with_versions(&[], true));
+    let strict = Arc::new(RustlsUpgrader::new(&["tds/8.0"]));
+    let (s, _) = services();
+    let services = s.with_tls(in_band).with_strict_tls(strict.clone());
+    let (c, h) = spawn(beta(), services);
+    let connector = client_tls(&strict.cert_der, &["tds/8.0"]);
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let stream = connector.connect(name, c.io).await.expect("TLS handshake");
+    let mut c = Client::new(stream);
+    c.prelogin(encrypt::REQ).await;
+    c.close().await;
+    let summary = h.await.unwrap().unwrap();
+    assert_eq!(
+        summary.tls.as_ref().map(|t| t.version.as_str()),
+        Some("TLSv1_3")
+    );
+}
+
 #[tokio::test]
 async fn beta_still_accepts_plain_prelogin() {
     let (s, _) = services();

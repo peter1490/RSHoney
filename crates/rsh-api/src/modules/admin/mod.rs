@@ -19,6 +19,7 @@ pub mod backups;
 pub mod changes;
 pub mod integrations;
 pub mod pipeline;
+pub mod secrets;
 pub mod settings;
 
 use std::collections::BTreeSet;
@@ -77,6 +78,24 @@ pub fn register(r: &mut Registrar) {
     change_routes(r);
     backup_routes(r);
     pipeline_routes(r);
+    secret_routes(r);
+}
+
+fn secret_routes(r: &mut Registrar) {
+    use secrets as s;
+    r.add(
+        Op::post("/api/v1/admin/secrets/reseal", "resealSecrets", MANAGE)
+            .summary("Seal stored secrets again under the current key")
+            .describe(
+                "After a key rotation: honeytoken values, webhook signing secrets and \
+                 integration secrets sealed with an older key of the key file are sealed with \
+                 the first one. Values whose key is no longer in the file are counted as \
+                 unreadable and left as they are. No value is returned. Run again while \
+                 `conflicts` is not zero.",
+            )
+            .ok::<s::ResealReport>(200, "What was re-sealed."),
+        s::reseal,
+    );
 }
 
 fn pipeline_routes(r: &mut Registrar) {
@@ -116,6 +135,7 @@ fn integration_routes(r: &mut Registrar) {
     use integrations as i;
     let env = r.env();
     r.repository::<i::IntegrationRecord>("integration_record", 1_000);
+    r.port(|| Arc::new(i::MemoryAuditForwarder) as Arc<dyn i::AuditForwarder>);
     r.port(|| {
         Arc::new(MemorySecretBox::new(
             rsh_base::random_array(env.as_ref()),
@@ -154,7 +174,8 @@ fn integration_routes(r: &mut Registrar) {
                 "secrets": {"hec_token": "<token>"}
             }))
             .ok::<i::IntegrationView>(201, "The integration (without secrets).")
-            .etag(),
+            .etag()
+            .error(crate::error::ErrorCode::NotConfigured),
         i::create,
     );
     r.add(
@@ -182,8 +203,32 @@ fn integration_routes(r: &mut Registrar) {
         .body::<i::IntegrationSpec>()
         .ok::<i::IntegrationView>(200, "The integration.")
         .etag()
-        .error(ErrorCode::ApprovalRequired),
+        .error(ErrorCode::ApprovalRequired)
+        .error(crate::error::ErrorCode::NotConfigured),
         i::replace,
+    );
+    r.add(
+        Op::post(
+            "/api/v1/admin/integrations/{id}/audit-forwarding/reset",
+            "resetAuditForwarding",
+            MANAGE,
+        )
+        .summary("Send the audit log to a destination again, from its first record")
+        .describe(
+            "A destination is stopped when the log no longer continues what was sent to it (a \
+             restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset \
+             sends every record of the log as it is stored now, so the receiver sees what \
+             changed. Where the stored log itself does not continue (`broken_at`), \
+             `accept_break_at` sends that record and what follows, marked `chain_break`.",
+        )
+        .path_param::<IntegrationId>("id", iid)
+        .body::<i::AuditForwardingReset>()
+        .body_example(json!({"reason": "restored from last night's backup"}))
+        .ok::<i::IntegrationView>(200, "The integration.")
+        .etag()
+        .error(ErrorCode::Conflict)
+        .error(crate::error::ErrorCode::NotConfigured),
+        i::reset_forwarding,
     );
     r.add(
         Op::delete(
@@ -206,8 +251,15 @@ fn integration_routes(r: &mut Registrar) {
 fn settings_routes(r: &mut Registrar) {
     use settings as s;
     r.repository::<s::RetentionRecord>("retention_record", 1);
+    r.repository::<crate::backend::retention::PassRecord>(crate::backend::retention::PASSES, 4);
+    r.repository::<crate::backend::lease::LeaseRecord>(crate::backend::lease::LEASES, 64);
+    r.repository::<crate::backend::audit_forward::AuditCursor>(
+        crate::backend::audit_forward::CURSORS,
+        1_000,
+    );
     r.repository::<s::SsoRecord>("sso_record", 1);
     r.port(|| Arc::new(s::MemoryRetentionApplier::default()) as Arc<dyn s::RetentionApplier>);
+    r.port(|| Arc::new(s::MemoryRetentionGuard) as Arc<dyn s::RetentionGuard>);
     r.port(|| Arc::new(s::MemorySsoApplier::default()) as Arc<dyn s::SsoApplier>);
     r.add(
         Op::get("/api/v1/admin/retention", "getRetention", MANAGE)
@@ -220,7 +272,7 @@ fn settings_routes(r: &mut Registrar) {
         Op::put("/api/v1/admin/retention", "replaceRetention", MANAGE)
             .summary("Change retention settings")
             .describe(
-                "A period below its floor (events 90 days hot, 395 in all; captures 30; \
+                "A period below its floor (events 90 days hot, 365 in all; captures 30; \
                  credentials 90) answers `approval_required`: request it with \
                  `requestAdminChange` (kind `retention`). The audit log is kept at least 395 \
                  days, always. Revision 0 (`If-Match` of the defaults) until first changed.",
@@ -229,8 +281,26 @@ fn settings_routes(r: &mut Registrar) {
             .body::<s::RetentionSettings>()
             .ok::<s::RetentionView>(200, "The settings.")
             .etag()
-            .error(ErrorCode::ApprovalRequired),
+            .error(ErrorCode::ApprovalRequired)
+            .error(crate::error::ErrorCode::NotConfigured),
         s::replace_retention,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/admin/retention/preview",
+            "previewRetention",
+            MANAGE,
+        )
+        .summary("Count what retention settings would delete now")
+        .describe(
+            "Nothing is changed or deleted. Periods left out are those in force. To be read \
+             before a period is shortened: the next expiry pass after the change deletes that \
+             much.",
+        )
+        .query::<s::RetentionPreviewParams>()
+        .ok::<s::RetentionPreview>(200, "The counts.")
+        .error(ErrorCode::NotConfigured),
+        s::preview_retention,
     );
     r.add(
         Op::get("/api/v1/admin/sso", "getSsoSettings", MANAGE)
@@ -272,7 +342,8 @@ fn change_routes(r: &mut Registrar) {
             }))
             .ok::<c::AdminChangeView>(201, "The request.")
             .etag()
-            .error(ErrorCode::HumanRequired),
+            .error(ErrorCode::HumanRequired)
+        .error(crate::error::ErrorCode::NotConfigured),
         c::request,
     );
     r.add(
@@ -358,7 +429,8 @@ fn change_routes(r: &mut Registrar) {
             ErrorCode::ApprovalAlreadyExecuted,
             ErrorCode::ApprovalStale,
             ErrorCode::Conflict,
-        ]),
+        ])
+        .error(crate::error::ErrorCode::NotConfigured),
         c::execute,
     );
 }
@@ -383,7 +455,8 @@ fn backup_routes(r: &mut Registrar) {
             .body::<b::NewBackup>()
             .ok::<b::BackupView>(202, "Started.")
             .etag()
-            .error(ErrorCode::Conflict),
+            .error(ErrorCode::Conflict)
+            .error(crate::error::ErrorCode::NotConfigured),
         b::start,
     );
     r.add(

@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
+use rsh_core::Timestamp;
 use rsh_core::ids::Id;
 use rsh_store::state::model::{Setting, User, UserId, kind as sk};
 use rsh_store::state::value::SqlValue;
@@ -141,6 +142,26 @@ fn tag_of(collection: &str) -> u128 {
     (v & 0x7FFF_FFFF_FFFF) | 0x8000_0000_0000
 }
 
+fn row_id_in(tag: u128, collection: &str, key: &str) -> Uuid {
+    let mut h = Sha256::new();
+    h.update(collection.as_bytes());
+    h.update([0u8]);
+    h.update(key.as_bytes());
+    let d = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(d.get(..16).unwrap_or(&[0; 16]));
+    let r = u128::from_be_bytes(b);
+    let rand_a = (r >> 64) & 0xFFF;
+    let rand_b = r & ((1u128 << 62) - 1);
+    Uuid::from_u128((tag << 80) | (7u128 << 76) | (rand_a << 64) | (0b10u128 << 62) | rand_b)
+}
+
+/// The row id of a `settings` row that a projection keeps beside a collection's records,
+/// in an id range of its own (`collection` is a name no [`DocRepository`] uses).
+pub(super) fn side_row_id(collection: &str, key: &str) -> Uuid {
+    row_id_in(tag_of(collection), collection, key)
+}
+
 /// [`Repository<V>`] over the `settings` table (see the module).
 pub struct DocRepository<V> {
     shared: Arc<StateShared>,
@@ -176,19 +197,7 @@ impl<V> DocRepository<V> {
     }
 
     fn row_id(&self, key: &str) -> Uuid {
-        let mut h = Sha256::new();
-        h.update(self.collection.as_bytes());
-        h.update([0u8]);
-        h.update(key.as_bytes());
-        let d = h.finalize();
-        let mut b = [0u8; 16];
-        b.copy_from_slice(d.get(..16).unwrap_or(&[0; 16]));
-        let r = u128::from_be_bytes(b);
-        let rand_a = (r >> 64) & 0xFFF;
-        let rand_b = r & ((1u128 << 62) - 1);
-        Uuid::from_u128(
-            (self.tag << 80) | (7u128 << 76) | (rand_a << 64) | (0b10u128 << 62) | rand_b,
-        )
+        row_id_in(self.tag, self.collection, key)
     }
 
     fn range(&self) -> (Uuid, Uuid) {
@@ -268,6 +277,78 @@ where
                 None => return Ok(out),
             }
         }
+    }
+
+    /// The first `limit` records by key. One that does not decode is an error, or with
+    /// `readable` logged and left out.
+    async fn scanned(&self, limit: usize, readable: bool) -> Result<Vec<Keyed<V>>, StoreError> {
+        let rows = self
+            .all_rows(self.shared.limits.max_collection_scan)
+            .await?;
+        let mut out = Vec::new();
+        for row in &rows {
+            if row.meta.deleted_at.is_some() {
+                continue;
+            }
+            if let Some((stored, json)) = row_parts(row)
+                && let Some(k) = self.record_key(stored)
+            {
+                let value = match self.decode(k, json) {
+                    Ok(value) => value,
+                    Err(e) if readable => {
+                        tracing::error!(error = %e, "record cannot be read: passed over");
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                out.push((
+                    k.to_owned(),
+                    Versioned {
+                        revision: rev_out(row.meta.revision),
+                        value,
+                    },
+                ));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out.truncate(limit);
+        Ok(out)
+    }
+
+    /// Up to `limit` records written at or after `at` (strictly after `row` among those
+    /// written at `at`), oldest first: the row's time and identifier, the record's key and
+    /// value (an error for a value that does not decode).
+    pub(crate) async fn written_after(
+        &self,
+        at: Timestamp,
+        row: Option<Uuid>,
+        limit: usize,
+    ) -> Result<Vec<(Timestamp, Uuid, String, Result<V, StoreError>)>, StoreError> {
+        let rows = super::changes::rows_after(
+            self.shared.state.as_ref(),
+            Setting::TABLE,
+            self.range_conds(),
+            at,
+            row,
+            limit,
+        )
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in rows {
+            let Some((stored, json)) = row_parts(&r) else {
+                continue;
+            };
+            let Some(key) = self.record_key(stored) else {
+                continue;
+            };
+            out.push((
+                r.meta.created_at,
+                r.id,
+                key.to_owned(),
+                self.decode(key, json),
+            ));
+        }
+        Ok(out)
     }
 
     async fn write(&self, key: &str, op: Op, value: Option<&V>) -> Result<i64, StoreError> {
@@ -500,30 +581,13 @@ where
     }
 
     fn scan<'a>(&'a self, limit: usize) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
-        Box::pin(async move {
-            let rows = self
-                .all_rows(self.shared.limits.max_collection_scan)
-                .await?;
-            let mut out = Vec::new();
-            for row in &rows {
-                if row.meta.deleted_at.is_some() {
-                    continue;
-                }
-                if let Some((stored, json)) = row_parts(row)
-                    && let Some(k) = self.record_key(stored)
-                {
-                    out.push((
-                        k.to_owned(),
-                        Versioned {
-                            revision: rev_out(row.meta.revision),
-                            value: self.decode(k, json)?,
-                        },
-                    ));
-                }
-            }
-            out.sort_by(|a, b| a.0.cmp(&b.0));
-            out.truncate(limit);
-            Ok(out)
-        })
+        Box::pin(self.scanned(limit, false))
+    }
+
+    fn scan_readable<'a>(
+        &'a self,
+        limit: usize,
+    ) -> BoxFuture<'a, Result<Vec<Keyed<V>>, StoreError>> {
+        Box::pin(self.scanned(limit, true))
     }
 }

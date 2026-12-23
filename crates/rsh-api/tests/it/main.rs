@@ -14,13 +14,26 @@
 
 mod admin;
 mod auth;
+mod binary;
+mod capabilities;
+mod case_tool;
 mod common;
+mod console_alerts;
+mod console_lists;
 mod contract;
+mod cti;
+mod delivery;
 mod detection;
 mod dev_key;
+mod estate;
+mod feeds;
 mod fleet;
+mod fleet_kill;
+mod inventory;
+mod json_server;
 mod limits;
 mod matrix;
+mod miss_queue;
 mod mod_actors;
 mod mod_admin;
 mod mod_artifacts;
@@ -31,14 +44,18 @@ mod mod_exploits;
 mod mod_fleet;
 mod mod_honeytokens;
 mod mod_live;
+mod mod_marks;
 mod mod_overview;
 mod mod_profiles;
 mod mod_reports;
 mod mod_sessions;
 mod mod_sharing;
 mod mod_world;
+mod node_delivery;
 mod pipeline;
 mod props;
+mod rules_lint;
+mod sealing;
 mod sessions;
 mod smoke;
 
@@ -50,12 +67,20 @@ mod store {
     mod auth;
     #[path = "../common/mod.rs"]
     mod common;
+    #[path = "../delivery.rs"]
+    pub(crate) mod delivery;
     #[path = "../detection.rs"]
     mod detection;
     #[path = "../dev_key.rs"]
     mod dev_key;
+    #[path = "../feeds.rs"]
+    pub(crate) mod feeds;
     #[path = "../fleet.rs"]
     mod fleet;
+    #[path = "../fleet_kill.rs"]
+    mod fleet_kill;
+    #[path = "../lab_worker.rs"]
+    mod lab_worker;
     #[path = "../limits.rs"]
     mod limits;
     #[path = "../matrix.rs"]
@@ -71,11 +96,11 @@ mod store {
     #[path = "../mod_credentials.rs"]
     mod mod_credentials;
     #[path = "../mod_detection.rs"]
-    mod mod_detection;
+    pub(crate) mod mod_detection;
     #[path = "../mod_exploits.rs"]
     mod mod_exploits;
     #[path = "../mod_fleet.rs"]
-    mod mod_fleet;
+    pub(crate) mod mod_fleet;
     #[path = "../mod_honeytokens.rs"]
     mod mod_honeytokens;
     #[path = "../mod_live.rs"]
@@ -92,11 +117,18 @@ mod store {
     mod mod_sharing;
     #[path = "../mod_world.rs"]
     mod mod_world;
+    #[path = "../node_delivery.rs"]
+    mod node_delivery;
     #[path = "../sessions.rs"]
     mod sessions;
     #[path = "../smoke.rs"]
     mod smoke;
 
     mod adapters;
+    mod audit_forward;
     pub(crate) mod docker;
+    mod evidence;
+    mod fleet_health;
+    mod reports;
+    mod retention;
 }

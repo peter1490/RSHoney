@@ -221,6 +221,9 @@ pub struct LdapMessage {
     pub controls: Option<Vec<Control>>,
     /// Elements after the controls (an extensibility deviation), preserved raw.
     pub trailing: Vec<Octets>,
+    /// What known elements inside the message carried beyond their grammar, preserved raw.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub surplus: Vec<Surplus>,
 }
 
 impl LdapMessage {
@@ -231,8 +234,67 @@ impl LdapMessage {
             op,
             controls: None,
             trailing: Vec::new(),
+            surplus: Vec::new(),
         }
     }
+}
+
+/// A known element of a message that may carry more than its grammar defines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "element", content = "index", rename_all = "snake_case")]
+pub enum SurplusSite {
+    /// The protocolOp itself. For an unbind request, its content octets.
+    Operation,
+    /// The SASL credentials of a bind request.
+    Sasl,
+    /// The assertion of a compare request.
+    Assertion,
+    /// Change `index` of a modify request.
+    Change(u32),
+    /// The attribute of change `index`, or attribute `index` of an add request or an entry.
+    Attribute(u32),
+    /// Control `index`.
+    Control(u32),
+    /// Node `index` of the search filter, counted in pre-order from 0.
+    Filter(u32),
+}
+
+/// Elements a known element carried beyond its grammar (a `trailing_data` deviation). The
+/// engine does not interpret them; the encoder puts them back where they were.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Surplus {
+    pub site: SurplusSite,
+    /// The extra elements exactly as received, in order. For an unbind request, one item
+    /// holding its content octets.
+    pub elements: Vec<Octets>,
+}
+
+/// Ends the element read by `r`, keeping under `site` what its grammar does not define.
+pub(crate) fn keep(
+    into: &mut Vec<Surplus>,
+    site: SurplusSite,
+    r: &mut Reader<'_, '_>,
+) -> Result<(), BerError> {
+    let rest = r.surplus()?;
+    if !rest.is_empty() {
+        let elements = rest.into_iter().map(|e| Octets(e.to_vec())).collect();
+        into.push(Surplus { site, elements });
+    }
+    Ok(())
+}
+
+/// Appends what `surplus` holds for `site` to the contents of that element.
+pub(crate) fn put_back(content: &mut Vec<u8>, surplus: &[Surplus], site: SurplusSite) {
+    for s in surplus.iter().filter(|s| s.site == site) {
+        for e in &s.elements {
+            content.extend_from_slice(e);
+        }
+    }
+}
+
+/// The index of the next item of a list, as a [`SurplusSite`] carries it.
+fn index_of(len: usize) -> u32 {
+    u32::try_from(len).unwrap_or(u32::MAX)
 }
 
 /// A decoded message with the facts the engine needs besides the model.
@@ -272,6 +334,9 @@ pub enum DecodePart {
     OperationTag,
     /// The message holds a message ID and nothing else.
     MissingOperation,
+    /// A primitive operation (a delete) sent in constructed form that does not decode as
+    /// one (the segmented DN is not tolerated).
+    OperationForm,
 }
 
 /// Decodes one framed LDAPMessage (exactly one element).
@@ -346,7 +411,8 @@ fn decode_inner(
     let op_tlv = r.read()?;
     *part = None;
     *op_tag = Some(op_tlv.tag);
-    let op = decode_op(&r, &op_tlv, filter_raw, part)?;
+    let mut surplus = Vec::new();
+    let op = decode_op(&r, &op_tlv, filter_raw, part, &mut surplus)?;
     *part = Some(DecodePart::Controls);
     let mut controls = None;
     if let Some(t) = r.read_if(Tag::ctx(0, true))? {
@@ -368,7 +434,8 @@ fn decode_inner(
             if let Some(v) = cr.read_if(Tag::OCTET_STRING)? {
                 value = Some(Octets(cr.octets(&v)?));
             }
-            cr.finish()?;
+            let site = SurplusSite::Control(index_of(list.len()));
+            keep(&mut surplus, site, &mut cr)?;
             list.push(Control {
                 oid,
                 criticality,
@@ -390,25 +457,40 @@ fn decode_inner(
         op,
         controls,
         trailing,
+        surplus,
     })
 }
 
 fn octets_of(r: &mut Reader<'_, '_>, what: &str) -> Result<Octets, BerError> {
     let t = r.read()?;
-    if !t.tag.same_slot(&Tag::OCTET_STRING) {
-        return Err(BerError::Malformed {
-            reason: format!("expected OCTET STRING for {what}, found {}", t.tag),
-        });
+    let ctx = r.ctx();
+    let slot = t.tag.same_slot(&Tag::OCTET_STRING);
+    if slot && (!t.tag.constructed || ctx.tolerance.constructed_string) {
+        return r.octets(&t).map(Octets);
     }
-    r.octets(&t).map(Octets)
+    if ctx.tolerance.wrong_tag {
+        // The contents octets as they are, whatever the tag (liblber's `m`).
+        ctx.deviate(Deviation::WrongTag)?;
+        return Ok(Octets(t.value.to_vec()));
+    }
+    if slot {
+        // Reports (and rejects) the segmented string.
+        return r.octets(&t).map(Octets);
+    }
+    Err(BerError::Malformed {
+        reason: format!("expected OCTET STRING for {what}, found {}", t.tag),
+    })
 }
 
 fn int_of(r: &mut Reader<'_, '_>, tag: Tag, what: &str) -> Result<i64, BerError> {
     let t = r.read()?;
     if !t.tag.same_slot(&tag) || t.tag.constructed {
-        return Err(BerError::Malformed {
-            reason: format!("expected {tag} for {what}, found {}", t.tag),
-        });
+        if !r.ctx().tolerance.wrong_tag {
+            return Err(BerError::Malformed {
+                reason: format!("expected {tag} for {what}, found {}", t.tag),
+            });
+        }
+        r.ctx().deviate(Deviation::WrongTag)?;
     }
     r.integer(&t)
 }
@@ -416,9 +498,12 @@ fn int_of(r: &mut Reader<'_, '_>, tag: Tag, what: &str) -> Result<i64, BerError>
 fn bool_of(r: &mut Reader<'_, '_>, what: &str) -> Result<bool, BerError> {
     let t = r.read()?;
     if t.tag != Tag::BOOLEAN {
-        return Err(BerError::Malformed {
-            reason: format!("expected BOOLEAN for {what}, found {}", t.tag),
-        });
+        if !r.ctx().tolerance.wrong_tag {
+            return Err(BerError::Malformed {
+                reason: format!("expected BOOLEAN for {what}, found {}", t.tag),
+            });
+        }
+        r.ctx().deviate(Deviation::WrongTag)?;
     }
     r.boolean(&t)
 }
@@ -451,7 +536,12 @@ fn uris_of(r: &Reader<'_, '_>, t: &ber::Tlv<'_>) -> Result<Vec<Octets>, BerError
     Ok(out)
 }
 
-fn attribute_of(r: &mut Reader<'_, '_>) -> Result<PartialAttribute, BerError> {
+/// Reads one PartialAttribute, the `index`th of its message.
+fn attribute_of(
+    r: &mut Reader<'_, '_>,
+    index: u32,
+    surplus: &mut Vec<Surplus>,
+) -> Result<PartialAttribute, BerError> {
     let t = r.expect(Tag::SEQUENCE, "attribute")?;
     let mut c = r.child(&t)?;
     let name = octets_of(&mut c, "attribute description")?;
@@ -467,11 +557,14 @@ fn attribute_of(r: &mut Reader<'_, '_>) -> Result<PartialAttribute, BerError> {
         }
         values.push(octets_of(&mut s, "attribute value")?);
     }
-    c.finish()?;
+    keep(surplus, SurplusSite::Attribute(index), &mut c)?;
     Ok(PartialAttribute { name, values })
 }
 
-fn attribute_list_of(r: &mut Reader<'_, '_>) -> Result<Vec<PartialAttribute>, BerError> {
+fn attribute_list_of(
+    r: &mut Reader<'_, '_>,
+    surplus: &mut Vec<Surplus>,
+) -> Result<Vec<PartialAttribute>, BerError> {
     let t = r.expect(Tag::SEQUENCE, "attribute list")?;
     let mut c = r.child(&t)?;
     let mut out = Vec::new();
@@ -479,7 +572,8 @@ fn attribute_list_of(r: &mut Reader<'_, '_>) -> Result<Vec<PartialAttribute>, Be
         if out.len() >= r.ctx().limits.max_attributes as usize {
             return Err(BerError::limit("attributes"));
         }
-        out.push(attribute_of(&mut c)?);
+        let index = index_of(out.len());
+        out.push(attribute_of(&mut c, index, surplus)?);
     }
     Ok(out)
 }
@@ -489,6 +583,7 @@ fn decode_op(
     t: &ber::Tlv<'_>,
     filter_raw: &mut Option<Vec<u8>>,
     part: &mut Option<DecodePart>,
+    surplus: &mut Vec<Surplus>,
 ) -> Result<ProtocolOp, BerError> {
     let ctx = outer.ctx();
     if t.tag.class != ber::Class::Application {
@@ -502,11 +597,20 @@ fn decode_op(
         (2, false) => {
             if !t.value.is_empty() {
                 ctx.deviate(Deviation::TrailingData)?;
+                surplus.push(Surplus {
+                    site: SurplusSite::Operation,
+                    elements: vec![Octets(t.value.to_vec())],
+                });
             }
             return Ok(ProtocolOp::UnbindRequest);
         }
         (10, false) => return Ok(ProtocolOp::DelRequest(Octets(t.value.to_vec()))),
-        (10, true) => return outer.octets(t).map(|v| ProtocolOp::DelRequest(Octets(v))),
+        (10, true) => {
+            *part = Some(DecodePart::OperationForm);
+            let v = outer.octets(t)?;
+            *part = None;
+            return Ok(ProtocolOp::DelRequest(Octets(v)));
+        }
         (16, false) => {
             *part = Some(DecodePart::Abandon);
             let id = ber::integer_value(t.value, ctx)?;
@@ -539,7 +643,7 @@ fn decode_op(
                     if !s.is_empty() {
                         credentials = Some(octets_of(&mut s, "SASL credentials")?);
                     }
-                    s.finish()?;
+                    keep(surplus, SurplusSite::Sasl, &mut s)?;
                     BindAuth::Sasl {
                         mechanism,
                         credentials,
@@ -578,13 +682,14 @@ fn decode_op(
             let types_only = bool_of(&mut r, "typesOnly")?;
             let ft = r.read()?;
             *filter_raw = Some(ft.raw.to_vec());
-            let filter = filter::decode_filter(
+            let filter = filter::decode_filter_keeping(
                 &r,
                 &ft,
                 FilterLimits {
                     max_items: ctx.limits.max_filter_items,
                     max_depth: ctx.limits.max_filter_depth,
                 },
+                surplus,
             )?;
             *part = Some(DecodePart::SearchAttributes);
             let at = r.expect(Tag::SEQUENCE, "attribute selection")?;
@@ -610,7 +715,7 @@ fn decode_op(
         }
         4 => {
             let dn = octets_of(&mut r, "objectName")?;
-            let attributes = attribute_list_of(&mut r)?;
+            let attributes = attribute_list_of(&mut r, surplus)?;
             ProtocolOp::SearchResultEntry(SearchResultEntry { dn, attributes })
         }
         5 => ProtocolOp::SearchResultDone(result_of(&mut r)?),
@@ -641,8 +746,9 @@ fn decode_op(
                 let ch = c.expect(Tag::SEQUENCE, "change")?;
                 let mut chr = c.child(&ch)?;
                 let operation = int_of(&mut chr, Tag::ENUMERATED, "operation")?;
-                let modification = attribute_of(&mut chr)?;
-                chr.finish()?;
+                let index = index_of(changes.len());
+                let modification = attribute_of(&mut chr, index, surplus)?;
+                keep(surplus, SurplusSite::Change(index), &mut chr)?;
                 changes.push(Change {
                     operation,
                     modification,
@@ -652,7 +758,7 @@ fn decode_op(
         }
         8 => {
             let dn = octets_of(&mut r, "entry")?;
-            let attributes = attribute_list_of(&mut r)?;
+            let attributes = attribute_list_of(&mut r, surplus)?;
             ProtocolOp::AddRequest(AddRequest { dn, attributes })
         }
         12 => {
@@ -676,7 +782,7 @@ fn decode_op(
             let mut a = r.child(&at)?;
             let attribute = octets_of(&mut a, "attributeDesc")?;
             let value = octets_of(&mut a, "assertionValue")?;
-            a.finish()?;
+            keep(surplus, SurplusSite::Assertion, &mut a)?;
             ProtocolOp::CompareRequest(CompareRequest {
                 dn,
                 ava: Ava { attribute, value },
@@ -684,10 +790,14 @@ fn decode_op(
         }
         23 => {
             let n = r.read()?;
-            if !n.tag.same_slot(&Tag::ctx(0, false)) {
+            let name = if n.tag.same_slot(&Tag::ctx(0, false)) {
+                Octets(r.octets(&n)?)
+            } else if ctx.tolerance.wrong_tag {
+                ctx.deviate(Deviation::WrongTag)?;
+                Octets(n.value.to_vec())
+            } else {
                 return Err(BerError::malformed("extended request name"));
-            }
-            let name = Octets(r.octets(&n)?);
+            };
             let mut value = None;
             if let Some(v) = r.read_if(Tag::ctx(1, false))? {
                 value = Some(Octets(r.octets(&v)?));
@@ -728,7 +838,7 @@ fn decode_op(
             });
         }
     };
-    r.finish()?;
+    keep(surplus, SurplusSite::Operation, &mut r)?;
     Ok(op)
 }
 
@@ -752,6 +862,8 @@ pub struct EncodingStyle {
 
 struct Enc<'s> {
     s: &'s EncodingStyle,
+    /// Put back into the elements that carried it.
+    surplus: &'s [Surplus],
 }
 
 impl Enc<'_> {
@@ -780,7 +892,7 @@ impl Enc<'_> {
         }
     }
 
-    fn attribute(&self, out: &mut Vec<u8>, a: &PartialAttribute) {
+    fn attribute(&self, out: &mut Vec<u8>, a: &PartialAttribute, index: u32) {
         let mut vals = Vec::new();
         for v in &a.values {
             self.prim(&mut vals, Tag::OCTET_STRING, v);
@@ -788,13 +900,14 @@ impl Enc<'_> {
         let mut c = Vec::new();
         self.prim(&mut c, Tag::OCTET_STRING, &a.name);
         self.cons(&mut c, Tag::SET, &vals);
+        put_back(&mut c, self.surplus, SurplusSite::Attribute(index));
         self.cons(out, Tag::SEQUENCE, &c);
     }
 
     fn attributes(&self, out: &mut Vec<u8>, list: &[PartialAttribute]) {
         let mut c = Vec::new();
-        for a in list {
-            self.attribute(&mut c, a);
+        for (i, a) in list.iter().enumerate() {
+            self.attribute(&mut c, a, index_of(i));
         }
         self.cons(out, Tag::SEQUENCE, &c);
     }
@@ -817,6 +930,7 @@ impl Enc<'_> {
                         if let Some(cr) = credentials {
                             self.prim(&mut s, Tag::OCTET_STRING, cr);
                         }
+                        put_back(&mut s, self.surplus, SurplusSite::Sasl);
                         self.cons(&mut c, Tag::ctx(3, true), &s);
                     }
                     BindAuth::Other {
@@ -859,7 +973,7 @@ impl Enc<'_> {
                     Tag::BOOLEAN,
                     &[if s.types_only { 0xff } else { 0x00 }],
                 );
-                filter::encode_filter(&mut c, &s.filter, self.s.constructed);
+                filter::encode_filter_keeping(&mut c, &s.filter, self.s.constructed, self.surplus);
                 let mut a = Vec::new();
                 for x in &s.attributes {
                     self.prim(&mut a, Tag::OCTET_STRING, x);
@@ -885,10 +999,11 @@ impl Enc<'_> {
             ProtocolOp::ModifyRequest(m) => {
                 self.prim(&mut c, Tag::OCTET_STRING, &m.dn);
                 let mut chs = Vec::new();
-                for ch in &m.changes {
+                for (i, ch) in m.changes.iter().enumerate() {
                     let mut one = Vec::new();
                     self.int(&mut one, Tag::ENUMERATED, ch.operation);
-                    self.attribute(&mut one, &ch.modification);
+                    self.attribute(&mut one, &ch.modification, index_of(i));
+                    put_back(&mut one, self.surplus, SurplusSite::Change(index_of(i)));
                     self.cons(&mut chs, Tag::SEQUENCE, &one);
                 }
                 self.cons(&mut c, Tag::SEQUENCE, &chs);
@@ -937,6 +1052,7 @@ impl Enc<'_> {
                 let mut a = Vec::new();
                 self.prim(&mut a, Tag::OCTET_STRING, &cr.ava.attribute);
                 self.prim(&mut a, Tag::OCTET_STRING, &cr.ava.value);
+                put_back(&mut a, self.surplus, SurplusSite::Assertion);
                 self.cons(&mut c, Tag::SEQUENCE, &a);
                 Tag::app(14, true)
             }
@@ -983,31 +1099,61 @@ impl Enc<'_> {
                 return (*tag, raw.0.clone());
             }
         };
+        // The primitive operations hold a value, not elements: nothing to put back.
+        if tag.constructed || matches!(op, ProtocolOp::UnbindRequest) {
+            put_back(&mut c, self.surplus, SurplusSite::Operation);
+        }
         (tag, c)
     }
 }
 
 /// Encodes the controls element (`[0]`).
 pub fn encode_controls(out: &mut Vec<u8>, controls: &[Control], style: &EncodingStyle) {
-    let e = Enc { s: style };
-    let mut c = Vec::new();
-    for ctl in controls {
-        let mut one = Vec::new();
-        e.prim(&mut one, Tag::OCTET_STRING, &ctl.oid);
-        if let Some(b) = ctl.criticality {
-            e.prim(&mut one, Tag::BOOLEAN, &[if b { 0xff } else { 0x00 }]);
-        }
-        if let Some(v) = &ctl.value {
-            e.prim(&mut one, Tag::OCTET_STRING, v);
-        }
-        e.cons(&mut c, Tag::SEQUENCE, &one);
+    Enc {
+        s: style,
+        surplus: &[],
     }
-    e.cons(out, Tag::ctx(0, true), &c);
+    .controls(out, controls);
+}
+
+impl Enc<'_> {
+    fn controls(&self, out: &mut Vec<u8>, controls: &[Control]) {
+        let e = self;
+        let mut c = Vec::new();
+        for (i, ctl) in controls.iter().enumerate() {
+            let mut one = Vec::new();
+            e.prim(&mut one, Tag::OCTET_STRING, &ctl.oid);
+            if let Some(b) = ctl.criticality {
+                e.prim(&mut one, Tag::BOOLEAN, &[if b { 0xff } else { 0x00 }]);
+            }
+            if let Some(v) = &ctl.value {
+                e.prim(&mut one, Tag::OCTET_STRING, v);
+            }
+            put_back(&mut one, e.surplus, SurplusSite::Control(index_of(i)));
+            e.cons(&mut c, Tag::SEQUENCE, &one);
+        }
+        e.cons(out, Tag::ctx(0, true), &c);
+    }
+}
+
+/// Encodes one protocol operation on its own (the value of a read-entry control).
+pub(crate) fn encode_op(op: &ProtocolOp, style: &EncodingStyle) -> Vec<u8> {
+    let e = Enc {
+        s: style,
+        surplus: &[],
+    };
+    let (tag, content) = e.op(op);
+    let mut out = Vec::new();
+    ber::push_tlv(&mut out, tag, &content, style.protocol_op);
+    out
 }
 
 /// Encodes `msg` with the length forms of `style`.
 pub fn encode_message(msg: &LdapMessage, style: &EncodingStyle) -> Vec<u8> {
-    let e = Enc { s: style };
+    let e = Enc {
+        s: style,
+        surplus: &msg.surplus,
+    };
     let mut body = Vec::new();
     e.int(&mut body, Tag::INTEGER, msg.message_id);
     match &msg.op {
@@ -1018,7 +1164,7 @@ pub fn encode_message(msg: &LdapMessage, style: &EncodingStyle) -> Vec<u8> {
         }
     }
     if let Some(ctls) = &msg.controls {
-        encode_controls(&mut body, ctls, style);
+        e.controls(&mut body, ctls);
     }
     for t in &msg.trailing {
         body.extend_from_slice(t);

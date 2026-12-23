@@ -177,6 +177,7 @@ pub struct TemplateIndexBuilder {
 #[derive(Clone, Debug)]
 pub struct TemplateIndex {
     cfg: TemplateConfig,
+    max_body_bytes: usize,
     templates: Vec<TemplateInfo>,
     http: Vec<HttpShape>,
     http_ac: Option<AhoCorasick>,
@@ -838,6 +839,7 @@ impl TemplateIndexBuilder {
             net_ac: build_ac(&net_pats),
             net_pattern_shapes: net_shapes,
             cfg: self.cfg,
+            max_body_bytes: self.limits.max_body_bytes,
             templates: self.templates,
             http: self.http,
             net: self.net,
@@ -864,6 +866,10 @@ impl TemplateIndex {
     pub fn match_observation(&self, obs: &Observation) -> Vec<Contribution> {
         let mut best: BTreeMap<u32, (f64, String)> = BTreeMap::new();
         if let Some(http) = &obs.http {
+            let body = http
+                .body_prefix
+                .get(..http.body_prefix.len().min(self.max_body_bytes))
+                .unwrap_or_default();
             let raw = origin_form(&http.target);
             let decoded = url_decode(raw, usize::MAX);
             let mut cands: Vec<u32> = self.http_unanchored.clone();
@@ -901,7 +907,7 @@ impl TemplateIndex {
                     }
                 }
                 for m in &sh.body_markers {
-                    if memmem::find(&http.body_prefix, m).is_some() {
+                    if memmem::find(body, m).is_some() {
                         matched.push(format!("body \"{}\"", String::from_utf8_lossy(m)));
                     }
                 }

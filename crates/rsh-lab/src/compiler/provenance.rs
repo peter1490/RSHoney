@@ -1,5 +1,8 @@
-//! Provenance sidecar (`.lab/provenance.json`, schema `rsh-lab/provenance@1`): where every
+//! Provenance sidecar (`.lab/provenance.json`, schema `rsh-lab/provenance@2`): where every
 //! byte of every compiled response comes from. The runtime ignores it (hidden directory).
+//!
+//! On disk a run is named once (`runs`), offsets follow from lengths and neighbouring spans of
+//! one origin are one span ([`Provenance`] is the same either way).
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -11,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::util::escape_bytes;
 
 /// Schema identifier.
-pub const PROVENANCE_SCHEMA: &str = "rsh-lab/provenance@1";
+pub const PROVENANCE_SCHEMA: &str = "rsh-lab/provenance@2";
 
 /// A run of a capture.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,13 +90,272 @@ pub struct BlobProvenance {
 }
 
 /// The sidecar document.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Provenance {
     pub schema: String,
     /// SHA-256 of `manifest.yaml`.
     pub bundle_digest: String,
     pub routes: Vec<RouteProvenance>,
     pub blobs: Vec<BlobProvenance>,
+}
+
+/// The document as written.
+#[derive(Serialize, Deserialize)]
+struct Document {
+    schema: String,
+    bundle_digest: String,
+    /// Every run a route or a blob names, once.
+    runs: Vec<RunRef>,
+    /// Names the wire spans share: places of literal bytes, computed structures, classes and
+    /// expressions of generated fields.
+    names: Vec<String>,
+    routes: Vec<WrittenRoute>,
+    blobs: Vec<WrittenBlob>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WrittenRoute {
+    route: String,
+    tier: String,
+    members: Vec<String>,
+    /// Position in `runs`.
+    exemplar: usize,
+    /// Byte of the exemplar's rx stream the first span starts at.
+    rx: usize,
+    /// In order: the bytes of a span follow those of the one before, in the response and in
+    /// the capture.
+    wire: Vec<WrittenSpan>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    generators: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WrittenSpan {
+    /// `[len, field, class, expr]`: a generated field.
+    Field(usize, String, usize, usize),
+    /// `["l", len, at]`: literal bytes; `["c", len, what]`: computed by the runtime.
+    Bytes(char, usize, usize),
+}
+
+#[derive(Serialize, Deserialize)]
+struct WrittenBlob {
+    sha256: String,
+    len: usize,
+    /// `[off, len, run, rx]`: `len` bytes of the blob at `off` are those of the rx stream of
+    /// `runs[run]` from `rx`.
+    spans: Vec<[usize; 4]>,
+}
+
+/// The position of `item` in `table`, added when missing.
+fn placed<T: Ord + Clone>(table: &mut Vec<T>, at: &mut BTreeMap<T, usize>, item: &T) -> usize {
+    *at.entry(item.clone()).or_insert_with(|| {
+        table.push(item.clone());
+        table.len().saturating_sub(1)
+    })
+}
+
+impl Document {
+    /// `Err` when `p` cannot be written without losing something: spans that do not follow one
+    /// another, or a span whose length is not that of its capture bytes.
+    fn of(p: &Provenance) -> Result<Document, String> {
+        let mut runs = Vec::new();
+        let mut run_at: BTreeMap<(usize, String, String), usize> = BTreeMap::new();
+        let mut run = |r: &RunRef| {
+            *run_at
+                .entry((r.source, r.capture.clone(), r.run.clone()))
+                .or_insert_with(|| {
+                    runs.push(r.clone());
+                    runs.len().saturating_sub(1)
+                })
+        };
+        let mut names = Vec::new();
+        let mut name_at = BTreeMap::new();
+        let mut routes = Vec::new();
+        for r in &p.routes {
+            let start = r.wire.first().map_or(0, |s| s.rx[0]);
+            let mut off = 0usize;
+            let mut wire: Vec<WrittenSpan> = Vec::new();
+            for s in &r.wire {
+                if s.off != off
+                    || s.rx[0] != start.saturating_add(off)
+                    || s.rx[1] != s.rx[0].saturating_add(s.len)
+                {
+                    return Err(format!(
+                        "route {}: the span at {} does not follow the one before",
+                        r.route, s.off
+                    ));
+                }
+                off = off.saturating_add(s.len);
+                let (tag, name) = match &s.kind {
+                    SpanKind::Literal { at } => ('l', at),
+                    SpanKind::Computed { what } => ('c', what),
+                    SpanKind::Field { field, class, expr } => {
+                        let class = placed(&mut names, &mut name_at, class);
+                        let expr = placed(&mut names, &mut name_at, expr);
+                        wire.push(WrittenSpan::Field(s.len, field.clone(), class, expr));
+                        continue;
+                    }
+                };
+                let name = placed(&mut names, &mut name_at, name);
+                match wire.last_mut() {
+                    Some(WrittenSpan::Bytes(t, len, n)) if *t == tag && *n == name => {
+                        *len = len.saturating_add(s.len);
+                    }
+                    _ => wire.push(WrittenSpan::Bytes(tag, s.len, name)),
+                }
+            }
+            routes.push(WrittenRoute {
+                route: r.route.clone(),
+                tier: r.tier.clone(),
+                members: r.members.clone(),
+                exemplar: run(&r.exemplar),
+                rx: start,
+                wire,
+                generators: r.generators.clone(),
+            });
+        }
+        let mut blobs = Vec::new();
+        for b in &p.blobs {
+            let mut spans: Vec<[usize; 4]> = Vec::new();
+            for s in &b.spans {
+                if s.rx[1] != s.rx[0].saturating_add(s.len) {
+                    return Err(format!(
+                        "blob {}: the span at {} is not as long as its capture bytes",
+                        b.sha256, s.off
+                    ));
+                }
+                let from = run(&s.run);
+                match spans.last_mut() {
+                    Some([off, len, r, rx])
+                        if *r == from
+                            && off.saturating_add(*len) == s.off
+                            && rx.saturating_add(*len) == s.rx[0] =>
+                    {
+                        *len = len.saturating_add(s.len);
+                    }
+                    _ => spans.push([s.off, s.len, from, s.rx[0]]),
+                }
+            }
+            blobs.push(WrittenBlob {
+                sha256: b.sha256.clone(),
+                len: b.len,
+                spans,
+            });
+        }
+        Ok(Document {
+            schema: p.schema.clone(),
+            bundle_digest: p.bundle_digest.clone(),
+            runs,
+            names,
+            routes,
+            blobs,
+        })
+    }
+
+    /// `Err` for another schema or a name or run the tables do not hold.
+    fn read(self) -> Result<Provenance, String> {
+        if self.schema != PROVENANCE_SCHEMA {
+            return Err(format!(
+                "provenance schema {} (this reader takes {PROVENANCE_SCHEMA}): compile the \
+                 bundle again",
+                self.schema
+            ));
+        }
+        let run = |i: usize| {
+            self.runs
+                .get(i)
+                .cloned()
+                .ok_or_else(|| format!("no run {i} in the table"))
+        };
+        let name = |i: usize| {
+            self.names
+                .get(i)
+                .cloned()
+                .ok_or_else(|| format!("no name {i} in the table"))
+        };
+        let end = |a: usize, len: usize| {
+            a.checked_add(len)
+                .ok_or_else(|| "a span ends beyond any offset".to_owned())
+        };
+        let mut routes = Vec::new();
+        for r in self.routes {
+            let mut off = 0usize;
+            let mut wire = Vec::new();
+            for w in r.wire {
+                let (len, kind) = match w {
+                    WrittenSpan::Field(len, field, class, expr) => (
+                        len,
+                        SpanKind::Field {
+                            field,
+                            class: name(class)?,
+                            expr: name(expr)?,
+                        },
+                    ),
+                    WrittenSpan::Bytes('l', len, at) => (len, SpanKind::Literal { at: name(at)? }),
+                    WrittenSpan::Bytes('c', len, what) => {
+                        (len, SpanKind::Computed { what: name(what)? })
+                    }
+                    WrittenSpan::Bytes(tag, ..) => return Err(format!("unknown span {tag:?}")),
+                };
+                let from = end(r.rx, off)?;
+                wire.push(WireSpan {
+                    off,
+                    len,
+                    rx: [from, end(from, len)?],
+                    kind,
+                });
+                off = end(off, len)?;
+            }
+            routes.push(RouteProvenance {
+                route: r.route,
+                tier: r.tier,
+                members: r.members,
+                exemplar: run(r.exemplar)?,
+                wire,
+                generators: r.generators,
+            });
+        }
+        let mut blobs = Vec::new();
+        for b in self.blobs {
+            let mut spans = Vec::new();
+            for [off, len, from, rx] in b.spans {
+                spans.push(BlobSpan {
+                    off,
+                    len,
+                    run: run(from)?,
+                    rx: [rx, end(rx, len)?],
+                });
+            }
+            blobs.push(BlobProvenance {
+                sha256: b.sha256,
+                len: b.len,
+                spans,
+            });
+        }
+        Ok(Provenance {
+            schema: self.schema,
+            bundle_digest: self.bundle_digest,
+            routes,
+            blobs,
+        })
+    }
+}
+
+impl Serialize for Provenance {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        Document::of(self)
+            .map_err(serde::ser::Error::custom)?
+            .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Provenance {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Document::deserialize(deserializer)?
+            .read()
+            .map_err(serde::de::Error::custom)
+    }
 }
 
 /// Literal content of a template (expressions removed, `$$` unescaped), with the number of
@@ -385,4 +647,108 @@ pub fn explain(
             "route {route} byte {offset}{shown}: {what}, computed by the runtime; equal to {origin}"
         ),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(seq: u32) -> RunRef {
+        RunRef {
+            source: 0,
+            capture: "made-up".into(),
+            run: format!("made-up/{seq}"),
+        }
+    }
+
+    fn span(off: usize, len: usize, kind: SpanKind) -> WireSpan {
+        WireSpan {
+            off,
+            len,
+            rx: [10 + off, 10 + off + len],
+            kind,
+        }
+    }
+
+    fn made_up() -> Provenance {
+        let body = || SpanKind::Literal { at: "body".into() };
+        let blob = |off, len, seq, rx: usize| BlobSpan {
+            off,
+            len,
+            run: run(seq),
+            rx: [rx, rx + len],
+        };
+        Provenance {
+            schema: PROVENANCE_SCHEMA.into(),
+            bundle_digest: "d".into(),
+            routes: vec![RouteProvenance {
+                route: "r".into(),
+                tier: "exact".into(),
+                members: vec!["set/probe#0".into()],
+                exemplar: run(1),
+                wire: vec![
+                    span(0, 4, body()),
+                    span(4, 3, body()),
+                    span(
+                        7,
+                        2,
+                        SpanKind::Field {
+                            field: "f".into(),
+                            class: "clock".into(),
+                            expr: "v1".into(),
+                        },
+                    ),
+                    span(
+                        9,
+                        2,
+                        SpanKind::Computed {
+                            what: "line ending".into(),
+                        },
+                    ),
+                ],
+                generators: BTreeMap::new(),
+            }],
+            blobs: vec![BlobProvenance {
+                sha256: "s".into(),
+                len: 9,
+                spans: vec![blob(0, 4, 1, 100), blob(4, 2, 1, 104), blob(6, 3, 2, 7)],
+            }],
+        }
+    }
+
+    #[test]
+    fn what_is_read_back_covers_the_same_bytes() {
+        let written = serde_json::to_string(&made_up()).unwrap();
+        // Each run once, whatever names it.
+        assert_eq!(written.matches("made-up/1").count(), 1, "{written}");
+        let back: Provenance = serde_json::from_str(&written).unwrap();
+        // Neighbours of one origin are one span; everything else is as it was.
+        let mut expected = made_up();
+        let route = &mut expected.routes[0];
+        route.wire.remove(1);
+        route.wire[0] = span(0, 7, SpanKind::Literal { at: "body".into() });
+        let spans = &mut expected.blobs[0].spans;
+        spans.remove(1);
+        spans[0].len = 6;
+        spans[0].rx = [100, 106];
+        assert_eq!(back, expected);
+        // Writing it again changes nothing.
+        assert_eq!(serde_json::to_string(&back).unwrap(), written);
+    }
+
+    #[test]
+    fn what_cannot_be_written_without_loss_is_refused() {
+        let mut apart = made_up();
+        apart.routes[0].wire[1].rx = [90, 93];
+        assert!(serde_json::to_string(&apart).is_err());
+        let mut short = made_up();
+        short.blobs[0].spans[0].rx = [100, 101];
+        assert!(serde_json::to_string(&short).is_err());
+        let older = r#"{"schema":"rsh-lab/provenance@1","bundle_digest":"d","runs":[],
+            "names":[],"routes":[],"blobs":[]}"#;
+        let refused = serde_json::from_str::<Provenance>(older)
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("compile the bundle again"), "{refused}");
+    }
 }

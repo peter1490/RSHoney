@@ -1,0 +1,9 @@
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+<html><head>
+<title>301 Moved Permanently</title>
+</head><body>
+<h1>Moved Permanently</h1>
+<p>The document has moved <a href="https://192.0.2.10/docs/">here</a>.</p>
+<hr>
+<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at 192.0.2.10 Port 443</address>
+</body></html>

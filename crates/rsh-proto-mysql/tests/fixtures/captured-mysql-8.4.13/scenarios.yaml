@@ -1279,3 +1279,238 @@ scenarios:
       - login: { user: erp_app, password: erp-app-2026 }
       - raw: { hex: "ffffff0003", read: none }
       - close_check: { ms: 3000 }
+  # Added 2026-12-21: server-side cursors, optional result-set metadata, character_set_results
+  # NULL, user variables, invalid variable values.
+  - id: cursor-fetch
+    description: "server-side cursor: two rows, the rest, then past the end"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - prepare: "SELECT user, host FROM mysql.user"
+      - execute: { cursor: true }
+      - fetch: { rows: 2 }
+      - fetch: { rows: 100 }
+      - fetch: { rows: 1 }
+      - stmt_close: {}
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: cursor-exact
+    description: "fetches that end exactly on the last row"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - prepare: "SELECT user, host FROM mysql.user"
+      - execute: { cursor: true }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - fetch: { rows: 1 }
+      - stmt_close: {}
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: cursor-reset
+    description: "COM_STMT_RESET closes the cursor; execute opens it again; a second execute restarts it"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - prepare: "SELECT user, host FROM mysql.user"
+      - execute: { cursor: true }
+      - fetch: { rows: 1 }
+      - stmt_reset: {}
+      - fetch: { rows: 1 }
+      - execute: { cursor: true }
+      - fetch: { rows: 1 }
+      - execute: { cursor: true }
+      - fetch: { rows: 100 }
+      - stmt_close: {}
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: cursor-zero
+    description: "fetch of no rows, and of the largest count"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - prepare: "SELECT user, host FROM mysql.user"
+      - execute: { cursor: true }
+      - fetch: { rows: 0 }
+      - fetch: { rows: 4294967295 }
+      - fetch: { rows: 0 }
+      - stmt_close: {}
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: cursor-absent
+    description: "fetch without a cursor: executed without one, never executed, unknown statement, closed statement"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - prepare: "SELECT user, host FROM mysql.user"
+      - fetch: { rows: 1 }
+      - execute: {}
+      - fetch: { rows: 1 }
+      - command: { hex: "1ce703000001000000", read: one }
+      - stmt_close: {}
+      - fetch: { rows: 1 }
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: cursor-no-result
+    description: "cursor asked for a statement without a result set"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - prepare: "SET @rshlab = 1"
+      - execute: { cursor: true }
+      - fetch: { rows: 1 }
+      - stmt_close: {}
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: metadata-optional
+    description: "a client that accepts optional result-set metadata, with resultset_metadata FULL and NONE"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026, caps: [long_password, long_flag, local_files, protocol_41, interactive, transactions, secure_connection, multi_statements, multi_results, ps_multi_results, plugin_auth, connect_attrs, plugin_auth_lenenc_client_data, can_handle_expired_passwords, session_track, deprecate_eof, query_attributes, optional_resultset_metadata] }
+      - command: { hex: "03000153454c4543542031", read: idle }   # SELECT 1
+      - query: "SET resultset_metadata = NONE"
+      - command: { hex: "03000153454c4543542031", read: idle }   # SELECT 1
+      - command: { hex: "03000153454c45435420757365722c20686f73742046524f4d206d7973716c2e75736572", read: idle }   # SELECT user, host FROM mysql.user
+      - prepare: "SELECT ?"
+      - execute: { params: ["y"] }
+      - stmt_close: {}
+      - prepare: "SELECT user, host FROM mysql.user"
+      - execute: { cursor: true }
+      - fetch: { rows: 2 }
+      - stmt_close: {}
+      - command: { hex: "03000153484f5720444154414241534553", read: idle }   # SHOW DATABASES
+      - query: "SET resultset_metadata = FULL"
+      - command: { hex: "03000153454c4543542031", read: idle }   # SELECT 1
+      - command: { hex: "030001464c5553482050524956494c45474553", read: idle }   # FLUSH PRIVILEGES
+      - command: { hex: "01", read: close }
+  - id: metadata-optional-eof
+    description: "optional metadata NONE without deprecate_eof: what follows the column count"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026, caps: [long_password, long_flag, local_files, protocol_41, interactive, transactions, secure_connection, multi_statements, multi_results, ps_multi_results, plugin_auth, connect_attrs, plugin_auth_lenenc_client_data, can_handle_expired_passwords, session_track, query_attributes, optional_resultset_metadata] }
+      - query: "SET resultset_metadata = NONE"
+      - command: { hex: "03000153454c4543542031", read: idle }   # SELECT 1
+      - command: { hex: "16534554204061203d2031", read: idle }   # COM_STMT_PREPARE SET @a = 1
+      - command: { hex: "1653454c454354203f", read: idle }   # COM_STMT_PREPARE SELECT ?
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: metadata-without-capability
+    description: "resultset_metadata NONE for a client that did not ask for optional metadata"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SET resultset_metadata = NONE"
+      - query: "SELECT 1"
+      - prepare: "SELECT ?"
+      - execute: { params: ["y"] }
+      - stmt_close: {}
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: metadata-variable
+    description: "resultset_metadata values, with and without the capability"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SET resultset_metadata = FULL"
+      - query: "SET resultset_metadata = 'full'"
+      - query: "SET resultset_metadata = 1"
+      - query: "SET resultset_metadata = 0"
+      - query: "SET resultset_metadata = bogus"
+      - query: "SET resultset_metadata = NULL"
+      - query: "SET GLOBAL resultset_metadata = NONE"
+      - query: "SET resultset_metadata = DEFAULT"
+      - query: "SELECT @@resultset_metadata"
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: metadata-results-null
+    description: "character_set_results NULL: what the metadata then carries"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SET character_set_results = NULL"
+      - query: "SELECT VERSION()"
+      - query: "SELECT @@version_comment"
+      - query: "SELECT @@port, @@character_set_results"
+      - query: "SELECT user, host FROM mysql.user"
+      - query: "SHOW DATABASES"
+      - query: "SHOW VARIABLES LIKE 'version'"
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: uservar-types
+    description: "column definitions of user variables by the kind of the last value set"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SET @v0 = 1"
+      - query: "SELECT @v0"
+      - query: "SET @v1 = -5"
+      - query: "SELECT @v1"
+      - query: "SET @v2 = 18446744073709551615"
+      - query: "SELECT @v2"
+      - query: "SET @v3 = 'x'"
+      - query: "SELECT @v3"
+      - query: "SET @v4 = ''"
+      - query: "SELECT @v4"
+      - query: "SET @v5 = 1.50"
+      - query: "SELECT @v5"
+      - query: "SET @v6 = 1e3"
+      - query: "SELECT @v6"
+      - query: "SET @v7 = NULL"
+      - query: "SELECT @v7"
+      - query: "SET @v8 = 0x41"
+      - query: "SELECT @v8"
+      - query: "SET @v9 = TRUE"
+      - query: "SELECT @v9"
+      - query: "SELECT @never_set"
+      - query: "SELECT @v0 AS a, @v3, @v7, @never_set"
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: uservar-numbers
+    description: "user variables set from hex, bit and real literals"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SET @h = X'4142'"
+      - query: "SELECT @h"
+      - query: "SET @b = b'1000001'"
+      - query: "SELECT @b"
+      - query: "SET @r = 1.5e3, @s = 2e-7, @t = 1.25e0, @u = 1e22, @v = FALSE, @w = +7"
+      - query: "SELECT @r, @s, @t, @u, @v, @w"
+      - query: "SET @x = 9223372036854775808"
+      - query: "SELECT @x"
+      - query: "SELECT @X AS y"
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }
+  - id: variables-invalid-boolean
+    description: "boolean variables given a value that is not one"
+    steps:
+      - greeting: {}
+      - tls: {}
+      - login: { user: root, password: LabRoot-2026 }
+      - query: "SET autocommit = bogus"
+      - query: "SET autocommit = 2"
+      - query: "SET autocommit = NULL"
+      - query: "SET autocommit = 'on'"
+      - query: "SET foreign_key_checks = 'maybe'"
+      - query: "SET sql_notes = -1"
+      - query: "SELECT @@autocommit, @@foreign_key_checks"
+      - query: "FLUSH PRIVILEGES"
+      - command: { hex: "01", read: close }

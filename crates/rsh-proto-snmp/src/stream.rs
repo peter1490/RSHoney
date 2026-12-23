@@ -33,6 +33,9 @@ pub enum StreamEnd {
     Unframeable,
     /// The agent is unusable (a previous holder of its lock panicked).
     AgentUnavailable,
+    /// The client stopped reading: an answer could not be written within
+    /// `safety.stream.idle_secs`.
+    WriteStalled,
 }
 
 /// What one stream connection did.
@@ -161,12 +164,35 @@ pub async fn serve_connection(
                 if !delay.is_zero() {
                     tokio::time::sleep(delay.min(max_delay)).await;
                 }
+                // A client that does not read is bounded like one that does not send.
+                let mut stalled = false;
                 for t in out {
-                    io.write_all(&t.payload).await?;
+                    let remaining =
+                        lifetime.saturating_sub(env.monotonic().saturating_sub(started));
+                    let wait = idle.min(remaining);
+                    let write = async {
+                        io.write_all(&t.payload).await?;
+                        io.flush().await
+                    };
+                    match tokio::time::timeout(wait, write).await {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            s.end = if wait < idle {
+                                StreamEnd::Lifetime
+                            } else {
+                                StreamEnd::WriteStalled
+                            };
+                            stalled = true;
+                            break;
+                        }
+                    }
                     s.responses = s.responses.saturating_add(1);
                     s.bytes_out = s.bytes_out.saturating_add(t.payload.len() as u64);
                 }
-                io.flush().await?;
+                if stalled {
+                    // Closing politely would wait on the same client: drop the stream.
+                    return Ok(s);
+                }
                 if s.messages >= bounds.max_messages {
                     s.end = StreamEnd::MessageLimit;
                     break;
@@ -201,6 +227,6 @@ pub async fn serve_connection(
             Ok(Err(e)) => return Err(StreamError::Io(e)),
         }
     }
-    let _ = io.shutdown().await;
+    let _ = tokio::time::timeout(idle, io.shutdown()).await;
     Ok(s)
 }

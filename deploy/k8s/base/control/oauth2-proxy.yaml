@@ -1,5 +1,6 @@
 # SSO in front of the console and the API (zone z3_sso). The identity
-# provider enforces MFA; rsh-api checks the token's authentication method too.
+# provider enforces MFA: rsh-api does not check the authentication method, so
+# the client's policy at the provider must require it.
 # Client id, client secret and cookie secret come from the secret store.
 apiVersion: v1
 kind: ServiceAccount

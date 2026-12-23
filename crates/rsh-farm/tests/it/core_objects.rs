@@ -19,7 +19,7 @@ use rsh_farm::node::{Node, NodeOptions};
 use rsh_farm::objects::{
     ObjectSpoolConfig, ObjectUploader, S3SinkConfig, SpoolFull, SpoolingObjectSink, StoreUploader,
 };
-use rsh_recorder::{ObjectSink, Sha256Digest};
+use rsh_recorder::{ObjectSink, Sha256Digest, StorageError};
 use rsh_store::objects::{ByteStream, MemoryObjects};
 use sha2::Digest;
 
@@ -66,6 +66,8 @@ fn spool(dir: &std::path::Path, max_objects: usize, on_full: SpoolFull) -> Objec
         dir: dir.to_path_buf(),
         max_bytes: 1 << 20,
         max_objects,
+        body_share_percent: 50,
+        source_share_percent: 10,
         on_full,
         retry_initial_ms: 20,
         retry_max_ms: 100,
@@ -183,6 +185,107 @@ async fn a_full_spool_applies_its_policy_and_counts_it() {
         .map(|r| r.count())
         .unwrap_or(0);
     assert_eq!(files, 2, "evicted objects are deleted from disk");
+    sink.shutdown(Duration::ZERO).await;
+}
+
+/// One object of what a client at `from` sent.
+async fn put_body(
+    sink: &SpoolingObjectSink,
+    data: &[u8],
+    from: &str,
+) -> Result<Sha256Digest, StorageError> {
+    let from = from.parse().unwrap_or_else(|e| panic!("{e}"));
+    let mut up = sink.begin_body("application/octet-stream", from).await?;
+    up.write(data).await?;
+    let digest = Sha256Digest(sha2::Sha256::digest(data).into());
+    up.commit(digest, data.len() as u64).await?;
+    Ok(digest)
+}
+
+fn declined(r: &Result<Sha256Digest, StorageError>) -> bool {
+    matches!(r, Err(StorageError::Refused(_)))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_clients_send_never_takes_the_room_of_captures() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let s = store();
+    let up = flaky(&s, true);
+    let metrics = Arc::new(Metrics::default());
+    // Ten objects: five for what clients send, two of those for one address.
+    let cfg = ObjectSpoolConfig {
+        source_share_percent: 40,
+        ..spool(dir.path(), 10, SpoolFull::Refuse)
+    };
+    let sink = SpoolingObjectSink::open(cfg.clone(), up.clone(), metrics.clone(), env())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(put_body(&sink, b"a1", "192.0.2.1").await.is_ok());
+    assert!(put_body(&sink, b"a2", "192.0.2.1").await.is_ok());
+    assert!(declined(&put_body(&sink, b"a3", "192.0.2.1").await));
+    // The same bytes again cost nothing, over budget or not.
+    assert!(put_body(&sink, b"a1", "192.0.2.1").await.is_ok());
+    assert_eq!(sink.stats().body_objects, 2);
+    // Another client has its own budget, and an IPv6 /64 is one client.
+    assert!(put_body(&sink, b"b1", "2001:db8:0:1::1").await.is_ok());
+    assert!(put_body(&sink, b"b2", "2001:db8:0:1::2").await.is_ok());
+    assert!(declined(&put_body(&sink, b"b3", "2001:db8:0:1::3").await));
+    assert!(put_body(&sink, b"c1", "192.0.2.3").await.is_ok());
+    // The share of all clients is full: nobody adds to it ...
+    assert!(declined(&put_body(&sink, b"d1", "192.0.2.4").await));
+    assert_eq!(sink.stats().body_objects, 5);
+    // ... and captures and manifests still have their half.
+    for i in 0..5 {
+        assert!(put(&sink, format!("capture {i}").as_bytes()).await.is_ok());
+    }
+    assert!(put(&sink, b"one too many").await.is_err());
+    assert!(metrics.objects_spool_refused.load(Ordering::SeqCst) >= 3);
+
+    // What an earlier run left is still counted as what clients sent.
+    sink.shutdown(Duration::ZERO).await;
+    let sink =
+        SpoolingObjectSink::open(cfg, up.clone(), metrics, env()).unwrap_or_else(|e| panic!("{e}"));
+    let stats = sink.stats();
+    assert_eq!((stats.objects, stats.body_objects), (10, 5));
+    assert!(declined(&put_body(&sink, b"d1", "192.0.2.4").await));
+    // Once the store has them, the room and every budget are free again.
+    up.down.store(false, Ordering::SeqCst);
+    eventually("spool drained", || sink.stats().objects == 0).await;
+    assert_eq!(sink.stats().body_bytes, 0);
+    assert!(put_body(&sink, b"a4", "192.0.2.1").await.is_ok());
+    sink.shutdown(Duration::from_secs(5)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_the_oldest_drops_what_clients_sent_before_any_capture() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("{e}"));
+    let s = store();
+    let sink = SpoolingObjectSink::open(
+        spool(dir.path(), 4, SpoolFull::DropOldest),
+        flaky(&s, true),
+        Arc::new(Metrics::default()),
+        env(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let first = put(&sink, b"capture 1").await;
+    let second = put(&sink, b"capture 2").await;
+    assert!(first.is_ok() && second.is_ok());
+    // Two of the four objects may be what clients sent: a third one takes the place of the
+    // oldest of those, never of a capture. One address holds one of them at most.
+    for (d, from) in [
+        (&b"x"[..], "192.0.2.1"),
+        (b"y", "192.0.2.2"),
+        (b"z", "192.0.2.3"),
+    ] {
+        assert!(put_body(&sink, d, from).await.is_ok());
+    }
+    assert!(declined(&put_body(&sink, b"w", "192.0.2.3").await));
+    let stats = sink.stats();
+    assert_eq!((stats.objects, stats.body_objects), (4, 2));
+    // A capture finds room among what clients sent.
+    assert!(put(&sink, b"capture 3").await.is_ok());
+    assert!(put(&sink, b"capture 4").await.is_ok());
+    let stats = sink.stats();
+    assert_eq!((stats.objects, stats.body_objects), (4, 0));
     sink.shutdown(Duration::ZERO).await;
 }
 

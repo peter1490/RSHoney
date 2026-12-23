@@ -401,7 +401,7 @@ pub(super) fn logs(ctx: &mut Ctx<'_>) -> Result<(), WorldError> {
     }
     let tail = i64::from(ctx.spec.content.log_tail_days.max(1)) * DAY;
     ctx.wm()?.content.log_streams = streams;
-    extend_logs(ctx, now - tail, now, "logs")?;
+    extend_logs(ctx, now - tail, now, "logs", false)?;
     Ok(())
 }
 
@@ -414,26 +414,109 @@ fn descriptor<'c>(ctx: &'c Ctx<'_>, w: &World, s: &LogStream) -> Option<&'c LogD
         .find(|d| d.name == s.name && d.path == s.path)
 }
 
+/// The segment of a log stream still being written.
+struct Extending<'w> {
+    stream: &'w LogStream,
+    desc: LogDescriptor,
+    host: &'w Host,
+    rng: Rng,
+    /// Start of the next segment.
+    next: i64,
+    end: i64,
+}
+
+/// Order in which segments are rotated out: those past their stream's retention first, then
+/// the oldest.
+type Age = (bool, i64, usize, usize);
+
+/// Where a segment that may be rotated out is.
+#[derive(Clone, Copy)]
+enum Slot {
+    Old(usize),
+    New(usize, usize),
+}
+
+/// Which segments to drop so that a world stays within its log limit. The newest segment of
+/// each stream is never one of them.
+struct Rotation {
+    to: i64,
+    /// Candidates by age, with their number of entries.
+    old_enough: BTreeMap<Age, (Slot, usize)>,
+    /// The newest segment of each stream.
+    newest: BTreeMap<usize, (Age, Slot, usize)>,
+    order: usize,
+}
+
+impl Rotation {
+    /// Records a segment of stream `index`, the segments of a stream being given oldest
+    /// first.
+    fn add(
+        &mut self,
+        index: usize,
+        stream: Option<&LogStream>,
+        end: i64,
+        slot: Slot,
+        entries: usize,
+    ) {
+        let expired = stream.is_some_and(|s| {
+            let kept = (i64::from(s.retention) + 1) * i64::from(s.rotation_days.max(1)) * DAY;
+            end <= self.to - kept
+        });
+        self.order += 1;
+        let age = (!expired, end, index, self.order);
+        if let Some((age, slot, n)) = self.newest.insert(index, (age, slot, entries)) {
+            self.old_enough.insert(age, (slot, n));
+        }
+    }
+}
+
 /// Appends log segments covering `(from, to)` (ending a few minutes before `to`) to every
 /// stream; a stream continues from the end of its last segment. Returns the entries added.
+///
+/// With `rotate`, going past `max_log_entries` drops the oldest segments, as log rotation
+/// does, instead of failing.
 pub(crate) fn extend_logs(
     ctx: &mut Ctx<'_>,
     from: i64,
     to: i64,
     label: &str,
+    rotate: bool,
 ) -> Result<usize, WorldError> {
     let w = ctx.w()?;
     let max = usize::try_from(ctx.spec.limits.max_log_entries).unwrap_or(usize::MAX);
-    let existing: usize = w.content.log_segments.iter().map(|s| s.entries.len()).sum();
+    let over = || WorldError::Limit(format!("log entries exceed max_log_entries {max}"));
+    let mut total: usize = w.content.log_segments.iter().map(|s| s.entries.len()).sum();
     let mut next_seg = next_number(w.content.log_segments.iter().map(|s| s.id.number()));
+    let index: BTreeMap<&LogStreamId, usize> = w
+        .content
+        .log_streams
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (&s.id, i))
+        .collect();
+    let mut rotation = Rotation {
+        to,
+        old_enough: BTreeMap::new(),
+        newest: BTreeMap::new(),
+        order: 0,
+    };
+    let mut old: Vec<(usize, &LogSegment)> = w.content.log_segments.iter().enumerate().collect();
+    old.sort_by_key(|(i, s)| (secs(s.end), *i));
     let mut last_end: BTreeMap<&LogStreamId, i64> = BTreeMap::new();
-    for s in &w.content.log_segments {
-        let e = last_end.entry(&s.stream).or_insert(i64::MIN);
-        *e = (*e).max(secs(s.end));
+    for (i, s) in old {
+        let n = index.get(&s.stream).copied().unwrap_or(usize::MAX);
+        rotation.add(
+            n,
+            w.content.log_streams.get(n),
+            secs(s.end),
+            Slot::Old(i),
+            s.entries.len(),
+        );
+        last_end.insert(&s.stream, secs(s.end));
     }
-    let mut segments = Vec::new();
-    let mut added = 0usize;
-    for stream in &w.content.log_streams {
+
+    let mut extending = Vec::new();
+    for (i, stream) in w.content.log_streams.iter().enumerate() {
         let Some(desc) = descriptor(ctx, w, stream) else {
             continue;
         };
@@ -450,33 +533,91 @@ pub(crate) fn extend_logs(
         if end <= start + MINUTE {
             continue;
         }
+        extending.push((
+            i,
+            Extending {
+                stream,
+                desc: desc.clone(),
+                host,
+                rng,
+                next: start,
+                end,
+            },
+        ));
+    }
+
+    // The streams advance together, oldest first, so that what rotation drops is the oldest
+    // of all of them and no more than the limit is ever held.
+    let cal = &w.organisation.calendar;
+    let mut queue: BTreeSet<(i64, usize)> = extending
+        .iter()
+        .enumerate()
+        .map(|(at, (_, e))| (e.next, at))
+        .collect();
+    let mut new: Vec<Vec<Option<LogSegment>>> = extending.iter().map(|_| Vec::new()).collect();
+    let mut dropped: BTreeSet<usize> = BTreeSet::new();
+    let mut added = 0usize;
+    while let Some((seg_start, at)) = queue.pop_first() {
+        let (Some((i, e)), Some(made)) = (extending.get_mut(at), new.get_mut(at)) else {
+            break;
+        };
         // One segment per rotation period, aligned on local midnight.
-        let cal = &w.organisation.calendar;
-        let period = i64::from(stream.rotation_days.max(1)) * DAY;
-        let mut seg_start = start;
-        while seg_start < end {
-            let local = cal.zone.to_local(seg_start);
-            let boundary = cal.zone.to_utc((local.div_euclid(period) + 1) * period);
-            let seg_end = boundary.min(end).max(seg_start + 1);
-            let entries = entries_for(ctx, w, host, desc, &mut rng, seg_start, seg_end)?;
-            added += entries.len();
-            if existing + added > max {
-                return Err(WorldError::Limit(format!(
-                    "log entries exceed max_log_entries {max}"
-                )));
+        let period = i64::from(e.stream.rotation_days.max(1)) * DAY;
+        let local = cal.zone.to_local(seg_start);
+        let boundary = cal.zone.to_utc((local.div_euclid(period) + 1) * period);
+        let seg_end = boundary.min(e.end).max(seg_start + 1);
+        let entries = entries_for(ctx, w, e.host, &e.desc, &mut e.rng, seg_start, seg_end)?;
+        added += entries.len();
+        total += entries.len();
+        rotation.add(
+            *i,
+            Some(e.stream),
+            seg_end,
+            Slot::New(at, made.len()),
+            entries.len(),
+        );
+        made.push(Some(LogSegment {
+            id: SegmentId::new(0),
+            stream: e.stream.id.clone(),
+            start: ts(seg_start),
+            end: ts(seg_end),
+            entries,
+        }));
+        if seg_end < e.end {
+            queue.insert((seg_end, at));
+        }
+        while total > max {
+            let Some((_, (slot, n))) = rotation.old_enough.pop_first().filter(|_| rotate) else {
+                return Err(over());
+            };
+            total -= n;
+            match slot {
+                Slot::Old(k) => {
+                    dropped.insert(k);
+                }
+                Slot::New(at, k) => {
+                    if let Some(seg) = new.get_mut(at).and_then(|v| v.get_mut(k)) {
+                        *seg = None;
+                    }
+                }
             }
-            segments.push(LogSegment {
-                id: SegmentId::new(next_seg),
-                stream: stream.id.clone(),
-                start: ts(seg_start),
-                end: ts(seg_end),
-                entries,
-            });
-            next_seg += 1;
-            seg_start = seg_end;
         }
     }
-    ctx.wm()?.content.log_segments.extend(segments);
+    let mut segments = Vec::new();
+    for mut seg in new.into_iter().flatten().flatten() {
+        seg.id = SegmentId::new(next_seg);
+        next_seg += 1;
+        segments.push(seg);
+    }
+    let kept = &mut ctx.wm()?.content.log_segments;
+    if !dropped.is_empty() {
+        let mut k = 0usize;
+        kept.retain(|_| {
+            k += 1;
+            !dropped.contains(&(k - 1))
+        });
+    }
+    kept.extend(segments);
     Ok(added)
 }
 
@@ -558,4 +699,52 @@ fn entries_for(
         hour += HOUR;
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::HostId;
+
+    fn stream(retention: u32) -> LogStream {
+        LogStream {
+            id: LogStreamId::new(1),
+            host: HostId::new(1),
+            name: "syslog".into(),
+            path: "/var/log/syslog".into(),
+            rotation_days: 1,
+            retention,
+            rate_per_hour: 1,
+        }
+    }
+
+    /// The segments in the order in which rotation would drop them.
+    fn dropped(rotation: Rotation) -> Vec<usize> {
+        rotation
+            .old_enough
+            .into_values()
+            .map(|(slot, _)| match slot {
+                Slot::Old(i) | Slot::New(i, _) => i,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rotation_drops_what_is_past_retention_first_and_never_a_newest_segment() {
+        let mut rotation = Rotation {
+            to: 100 * DAY,
+            old_enough: BTreeMap::new(),
+            newest: BTreeMap::new(),
+            order: 0,
+        };
+        let (long, short) = (stream(1000), stream(10));
+        rotation.add(0, Some(&long), DAY, Slot::Old(0), 1);
+        rotation.add(0, Some(&long), 2 * DAY, Slot::Old(1), 1);
+        rotation.add(1, Some(&short), 50 * DAY, Slot::Old(2), 1);
+        rotation.add(1, Some(&short), 99 * DAY, Slot::Old(3), 1);
+        // The only segment of its stream, older than everything else.
+        rotation.add(2, Some(&long), 0, Slot::Old(4), 1);
+        // Segment 2 is past its stream's retention, so it goes before the older segment 0.
+        assert_eq!(dropped(rotation), [2, 0]);
+    }
 }

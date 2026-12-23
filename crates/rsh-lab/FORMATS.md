@@ -11,6 +11,10 @@ are valid UTF-8, otherwise as `{"b64": "<standard base64>"}`. The corpus format 
 lab/captures/<capture_id>/
   manifest.json        what was captured, against what, under which condition
   runs.jsonl           one ProbeRun per line, in execution order
+  jarm.json            `rsh-lab/jarm@1`, only when a probe of the set used TLS:
+                       {schema, services: {<service>: <JARM fingerprint>}}, one scan per TLS
+                       service after the runs (never for a service of an `untrusted` probe).
+                       A scan stops at the first timeout: all zeros
   blobs/<aa>/<sha256>  every byte stream, content-addressed (aa = first two hex digits)
 ```
 
@@ -145,12 +149,21 @@ with checks `structure`, `status-line`, `header-names`, `header-values`, `body`,
 `outcome`, `variables`. `Finding` = `{check, step?, run?, segment?, field?, message, expected?, actual?}`;
 `expected`/`actual` are escaped excerpts from the first differing byte (`\r`, `\n`, `\xNN`).
 
+A probe that sends plain bytes to a TLS port and is answered with TLS records is compared by
+the shape of those records (`DiffOptions::tls_flights`, filled by `build`): type and version,
+alerts, the ServerHello without its random, session id value and key share bytes, the shape of
+the certificates, the ECDHE curve, scheme and signature length. Randoms and keys differ between
+any two handshakes, and the replica's certificate is its own.
+
 `TimingClass` = `{class, reference_n, candidate_n, reference_median_us, candidate_median_us, ks_d?, p_value?, passed?, test, p_adjusted?, min_p?, critical_d?}`.
 
 **Timing procedure** (`timing_procedure` = `{method: "holm", alpha, family, classes_tested,
 classes_untested, min_samples, class_level, omnibus?}`). Response times (first byte) are
 grouped by route class; the gate is one family of tests with a family-wise false-alarm rate of
-at most `alpha` (`--timing-alpha`, default 0.05), whatever the dependence between tests:
+at most `alpha` (`--timing-alpha`, default 0.05), whatever the dependence between tests. A class
+compares like with like: when the candidate ran some of its probes, the reference samples of the
+probes it did not run (a TLS probe a TCP-only replay skips) are left out; a class none of whose
+probes ran keeps the reference samples and is reported untested.
 
 1. **Per class**: a two-sample Kolmogorov–Smirnov test, exact (lattice-path count, ties
    handled by the step function; `test: ks-exact`) when `n·m ≤ 4·10⁶`, asymptotic otherwise
@@ -210,7 +223,12 @@ Before the rules, the target's `host:port`, host, vhost, port (whole number) and
 every run: `ja3s` (the server's TLS records from `wire.rx`: ServerHello version, cipher and
 extension order as on the wire), `x509_shape[<n>]` (every certificate presented, leaf 0),
 `tls_session` (`<version> <cipher> alpn=<alpn|->`), `hassh_server` (responses that start with
-`SSH-`) and `http_server_headers@<step>` (header order and casing of every HTTP response).
+`SSH-`), `http_server_headers@<step>` (header order and casing of every HTTP response) and
+`http2_server` (responses that start with HTTP/2 frames: settings, first window update, frame
+types of the first response). A capture directory may also hold `packets.pcap`, a classic
+pcap (not pcapng) of its connections taken where the server is: each SYN-ACK whose SYN is in
+it gives `tcp_syn_ack` under the probe `(tcp)`. Link types Ethernet (with VLAN tags), Linux
+cooked v1 and v2, raw IP and loopback; at most 64 MiB and 256 handshakes.
 `{schema, tool, kinds, checked, passed, items: [{probe, kind, reference: [values], candidate:
 [values], passed, detail?}], parse_errors}`: an item passes when every candidate value is a
 reference value; a kind seen on one side only fails.
@@ -231,6 +249,8 @@ keeps a relation (its certificate names its own host) without matching the refer
 components `bytes`, `tools`, `timing`, `fingerprints`, `detectors`, `consistency`; `state` ∈
 `passed`, `failed`, `not-measured`, `waived`. The gate passes only when nothing failed and
 nothing required is unmeasured; `score` (0–100) is a weighted mean for trends only.
+A diff taken without `--timing` has `timing_skipped: true`, no timing classes, and scores
+`timing` as `not-measured`.
 `rsh-lab score --fingerprints f.json --consistency c.json` measures those two components
 (passed when every item passes); without them they stay `not-measured`.
 
@@ -245,13 +265,14 @@ weights: { bytes: 0.6, tools: 0.3, timing: 0.1 }
 
 ## 6. Profile compiler
 
-`rsh-lab compile` writes an rsh-profile bundle (`profile.yaml`, `routes/compiled.yaml`,
+`rsh-lab compile` writes an rsh-profile bundle (`profile.yaml`, `routes/compiled.yaml` or,
+past 3 MiB, its parts `routes/compiled-001.yaml`…, read in that order,
 `flows/session.yaml` when needed, `blobs/<sha256>`, `coverage.yaml`, `manifest.yaml`) plus a
 hidden sidecar `.lab/` that the runtime does not load:
 
 | File | Schema | Content |
 |---|---|---|
-| `.lab/provenance.json` | `rsh-lab/provenance@1` | origin of every byte of every route and blob |
+| `.lab/provenance.json` | `rsh-lab/provenance@2` | origin of every byte of every route and blob |
 | `.lab/compile.json` | `rsh-lab/compile@1` | per-probe tier, proposals, flows, required facts, errors |
 | `.lab/coverage.json` | `rsh-lab/coverage@1` | coverage report (also summarised in `coverage.yaml`) |
 | `.lab/sources.json` | `rsh-lab/sources@1` | analyses, capture directories and configuration used (paths under the working directory of the compile are recorded relative to it, so a bundle compiled at the checkout root names no machine path) |
@@ -273,6 +294,7 @@ profile:                 # identity written to profile.yaml; empty fields come f
   build: docker
   platform: linux
   captured: 2026-12-15   # default: date of the first reference run
+tls_persona: nginx/1.30.9 # `tls_persona` of the `https` surface, when a compiled probe used TLS
 allow_literals: []       # strings the leftover-literal check accepts
 generalise:
   parametric: true       # propose `/a/{x}/c` routes for probes differing in one path segment
@@ -281,6 +303,11 @@ generalise:
   min_members: 3         # smallest family for a proposal (≥ 2)
 partial: false           # drop probes that cannot be compiled instead of failing
 inline_body_max: 256     # constant bodies above this many bytes become blobs
+forms:
+  enabled: true          # a route answers only the request forms it was compiled from
+  body_classes: [0, 1024, 65536, 1048576, 16777216, 1073741824]  # upper ends of the body sizes told apart
+miss:
+  answer: http-core/get-404-fixed   # `<set>/<probe>` whose answer a miss gets; unset: none
 leftover_min_len: 4      # shortest persona value searched by the leftover check
 idle_close_ms: 1000      # a server FIN later than this after the last response byte is an idle timeout
 gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 defaults)
@@ -290,12 +317,13 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   consistency_contradictions: 0
   fingerprints_equal: true
   timing_test: true
+  held_out_parity: 1.0   # share of held-out probes answered like the reference; 0: not required
 ```
 
 ### What is compiled from what
 
 - **Probes compiled**: TCP probes that send at least one complete request and have a `recv`
-  step. A response that arrives after the request head and before the client has sent the
+  step, of sets that are not held out. A response that arrives after the request head and before the client has sent the
   rest of the body (in every run) compiles to a `before_body` route (rsh-profile FORMAT.md
   §7.7): its request features are those of an empty body, and the body's fate comes from the
   server's close: a FIN before the client sends the rest, in at least one run, is `ignore`
@@ -322,8 +350,11 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   puts first a route whose every member has a conjunction of request features, held in every
   run of the member and in no run of the remaining routes (version, anomaly present or
   absent, header present or absent, header value, header value pattern, body, header count;
-  greedy, simplest first).
-  The last route is the key's default and gets no condition. A header value that holds a
+  greedy, simplest first). Routes are looked for in three passes: by what their requests have
+  (no absence, no header count), then also by what they lack, then also by the header count.
+  The last route is the key's default and gets no condition. The plainest request of a key so
+  stays the default: a header count or a list of absences is true of the captured requests
+  only, and would send any other request to the answer of a conditional or partial one. A header value that holds a
   placeholder expansion becomes a pattern of its literal bytes (`Host: {{target.host}}:abc`
   → `(?-u)^.*\x3Aabc$`). Whether a header-value condition holds for a request of another
   route is decided on that request's value, as the runtime decides it (a pattern holds for
@@ -359,7 +390,7 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
 | `counter` | `counter` (decoy scope) starting at the exemplar value, observed step, base 10 or 16, width and case (zero-padded decimal tokens of any width, such as a 20-digit multipart boundary, are read as numbers) |
 | `random` | `random` characters with the observed alphabet and length; GUIDs and padded base64 as such; fixed characters kept as literals. A variable length: `random.integer` when the values are integers (below), else `chars_range` (`bytes` for binary) over the observed lengths, uniform, at most 4096; with fixed characters or base64 padding it is an error |
 | `persona` | `fact: <path>` with the observed transform as a filter (`lower`, `upper`, hex, base64, URL encoding); first-label transforms read a derived `<fact>_first_label` fact; list facts read the matching index; the fact is listed under `required_facts` |
-| `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path or query part) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact |
+| `client` | an expression on the request (`req.peer_ip`, `req.local_port`, the located header, target, path, query part or form field of an urlencoded body) with its transform; a `target.host` that cannot be located in the request reads the `canonical_host` fact. A value that is only part of a request part (inside an XML element, say) has no form and fails the probe |
 | `length` (body, decimal, in the head) | `${body.length}` |
 | `length` (chunk, hex) | the chunk size line of the compiled chunked framing |
 | `state` (echo) | the issuing route sets `flow.session.vars.<v>` on its event; the echoing route reads it |
@@ -395,13 +426,27 @@ gate:                    # `fidelity_gate` in profile.yaml (docs/03 §10 default
   `leftover_min_len` bytes), or certificate DER. The finding names the file, the offset and
   what the value is, never the value.
 
+### `Expect: 100-continue`
+
+One policy for the engine (`connection_policy.interim`: the bytes, whether only for requests that
+declare a body, the lowest version) when every request with the expectation that was not answered
+on its head received the same interim response. Otherwise no policy, and `interim/compiled.yaml`
+holds one `before: body` entry per route whose requests received it, on the condition that the
+request has `Expect: 100-continue` and one of the versions observed. A route whose requests were
+answered both ways is a compile error; a class or parametric proposal that would mix them is
+rejected.
+
 ### Generalisation
 
 A proposal (class rule for a `class:<x>` family, parametric route for single-request probes
 that differ in one path segment) is built from a training subset. A `class:<x>` family whose
 members use several request methods or versions is proposed once per (method, version), as
 `<x>@<METHOD>` (`@<version>` appended unless HTTP/1.1, `@no-version` without one): a rule
-carries its members' shared method and version, so a HEAD among GETs is its own rule. Each
+carries its members' shared method and version, so a HEAD among GETs is its own rule.
+`profile.head_as_get` is set only when every captured answer to `HEAD` ends at its head and
+each `HEAD` probe that has a `GET` twin (same source, target, version and header lines) got
+the same status line and header names in the same order, with at least one such pair; the
+compile report says which (`head-as-get: set|not set: …`). Each
 proposal is built from a training subset (members ordered by the
 SHA-256 of their label; the last `round(n × holdout)` are held out). It is accepted only if
 
@@ -445,27 +490,47 @@ query. Header lines are not conditions: a class rule's evidence about headers is
 members' headers were (a family that varies headers tests that). Rejected proposals keep their
 exact routes and are reported with the counter-example.
 
-### Provenance — `rsh-lab/provenance@1`
+A `%` not followed by two hexadecimal digits in the path counts like an anomaly, when some
+request of the compile has one: a family whose members all have it gives a rule for such paths
+(`path: {regex: …}`, placed before the rules for any path), and a family none of whose members
+has it gives a rule that leaves them alone. Larger families are proposed first, and a proposal
+with the same conditions (and overlapping request forms) as an accepted rule that answers
+differently is rejected: two rules cannot both be right about a request.
+
+### Provenance — `rsh-lab/provenance@2`
+
+Written on one line.
 
 ```json
-{"schema": "rsh-lab/provenance@1", "bundle_digest": "<sha256 of manifest.yaml>",
+{"schema": "rsh-lab/provenance@2", "bundle_digest": "<sha256 of manifest.yaml>",
+ "runs": [{"source": 0, "capture": "<capture id>", "run": "<capture id>/<seq>"}],
+ "names": ["status line", "line ending", "header 0", "time HttpDate", "v1"],
  "routes": [{"route": "http-core.get-root.0", "tier": "exact|parametric|class",
-             "members": ["http-core/get-root#0"],
-             "exemplar": {"source": 0, "capture": "<capture id>", "run": "<capture id>/<seq>"},
-             "wire": [{"off": 0, "len": 17, "rx": [0, 17], "kind": "literal", "at": "status"},
-                      {"off": 23, "len": 29, "rx": [23, 52], "kind": "field",
-                       "field": "f3", "class": "time", "expr": "${now | strftime:'…'}"},
-                      {"off": 52, "len": 2, "rx": [52, 54], "kind": "computed", "what": "CRLF"}],
+             "members": ["http-core/get-root#0"], "exemplar": 0, "rx": 0,
+             "wire": [["l", 17, 0], ["c", 2, 1], ["l", 6, 2], [29, "f3", 3, 4]],
              "generators": {"v1": "f7 random"}}],
- "blobs": [{"sha256": "…", "len": 612, "spans": [{"off": 0, "len": 612, "run": {…}, "rx": [240, 852]}]}]}
+ "blobs": [{"sha256": "…", "len": 612, "spans": [[0, 612, 0, 240]]}]}
 ```
 
-`wire` spans cover the exemplar response in order and without a gap; `rx` is the byte range
-in the exemplar run's received stream, contiguous from span to span. Compile fails when a route
-or blob has no provenance, a span leaves a gap or overlaps, the concatenated literal spans of
-the capture differ from the route's literal template content, a route has more field spans
-than template expressions, or a blob byte is not covered by equal capture bytes. `rsh-lab explain --bundle <dir>
---route <id> --offset <n>` prints the span holding byte `n` with its capture, run and range.
+A run is named once, in `runs`; `exemplar` and the third number of a blob span are positions
+in it. `names` holds what spans share.
+
+`wire` covers the exemplar response in order and without a gap. `["l", len, at]` are `len`
+bytes copied from the capture into the bundle (`names[at]`: where), `["c", len, what]` bytes
+the runtime computes (`names[what]`), `[len, field, class, expr]` a generated field
+(`names[class]`, `names[expr]`). A span's offset in the response is the sum of the lengths
+before it; its bytes are the same number of bytes of the exemplar's received stream from `rx`
+on. Neighbouring literal (or computed) spans of one name are one span.
+
+A blob span `[off, len, run, rx]` says that the `len` bytes of the blob from `off` are the
+bytes of `runs[run]`'s received stream from `rx`.
+
+Compile fails when a route or blob has no provenance, a span leaves a gap or overlaps, the
+concatenated literal spans of the capture differ from the route's literal template content, a
+route has more field spans than template expressions, or a blob byte is not covered by equal
+capture bytes. A sidecar of another schema is refused: compile the bundle again. `rsh-lab
+explain --bundle <dir> --route <id> --offset <n>` prints the span holding byte `n` with its
+capture, run and range.
 
 ### Compile report — `rsh-lab/compile@1`
 
@@ -505,13 +570,19 @@ an earlier request) but cannot be compiled to a proven flow.
 `rsh-lab build` loads the bundle with `Bundle::load_dir`, serves it with the real `Runtime`
 behind the real rsh-http engine on `127.0.0.1:0`, replays each corpus with the capture rig,
 then runs the differ and the gate per set.
-`{schema, bundle, bundle_digest, replica, floor_us, floors_us, floor_corrections_us, residuals_us, residuals_by_class_us: {<class>: [answers, median µs]}, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`.
+`{schema, bundle, bundle_digest, replica, floor_us, floors_us, floor_corrections_us, residuals_us, residuals_by_class_us: {<class>: [answers, median µs]}, sets: [{set, captures, rep_captures, probes, byte_parity, timing, verdict, components}], probes: [{set, probe, tier, compiled, first_difference?}], skipped, not_measured, answers, misses, verdict}`,
+plus `held_out` and `held_out_probes` (the same shape as `sets` and `probes`, for the held-out captures), `timing` (whether response times were compared), `checks` (`[check, state, detail]`, what
+was written into the bundle), `release_gate` (`passed`, `failed`, `not measured`; empty with
+`--no-record`), `release_reasons` and `signature_removed`. `bundle_digest` is the digest after
+recording. Without `--timing` the floor and residual fields are empty or zero, no warm-up or
+calibration runs, and each repetition only replays.
 `tier` is `exact`, `parametric`, `class` or `failed`; `first_difference` is the differ's first
 finding. Each repetition is a capture of its own (`rep_captures`), preceded by a floor
 calibration through the capture rig itself: 32 runs of a one-request probe against the replica
 in calibration mode (a fixed reply padded to 2 ms, runtime bypassed); the floor is their median
 first-byte time minus 2 ms, i.e. the overhead the rig sees on top of a padded fixed answer.
-`floors_us` lists them; `floor_us` is their median. The calibration captures are deleted once
+`floors_us` lists them; `floor_us` is their median. (The calibration uses a plain TCP service
+of the corpus.) The calibration captures are deleted once
 read. Real answers carry an overhead of their own (a longer request to parse, a rendered
 response to write), and 32 fixed exchanges are a noisy estimate under a fluctuating host load,
 so the floor actually used is measured on the real answers: the replica notes the target delay
@@ -527,8 +598,14 @@ uses only the replica's own targets and measurements, never the reference's.
 By default the floor is per timing class (`floor_mode: per-class`, `class_floors_us: {<class>:
 [samples, correction µs]}`): a class with at least `--class-floor-min-samples` (8) in-situ
 samples uses its own median correction, the others the global one; `--global-floor` keeps one
-floor for every class. Non-TCP probes are listed in `skipped`. `tools`,
-`fingerprints`, `detectors` and `consistency` are `not_measured` and waived for this gate.
+floor for every class. With `--tls-persona`, the services reached over TLS are replayed on the
+replica's TLS port. `skipped` lists the probes left out, and the gate's details say why: over
+UDP, on a TLS service without `--tls-persona`, without a receive step, not compiled. `tools` and
+`detectors` are `not_measured`; `consistency` is compared only with two services in the
+captures. `fingerprints` is measured when TLS probes were replayed (a difference fails it) and
+is `not_measured` otherwise. A check that was not measured is waived for this gate.
+A check over part of a set is `incomplete`, not `passed`; `answers` and `misses` count the
+compiled sets, the held-out replay is not counted in them.
 
 ### Sources, learn and drift
 
@@ -539,11 +616,35 @@ floor for every class. Non-TCP probes are listed in `skipped`. `tools`,
   With `--corpus` the build gate is re-run over the whole corpus.
 - `rsh-lab drift` diffs fresh reference captures against the analysis the bundle was compiled
   from and writes `rsh-lab/drift@1`:
-  `{schema, compared, unchanged, by_class, probes: [{set, probe, class?}], items: [{set, probe, class, check, segment?, field?, detail, runs}]}`.
+  `{schema, tool, generated_at, profile: {id, vendor, product, version, build, content_sha256},
+  reference: [{id, variant, version, image, captured}], baseline: [...], timing_compared, drifted,
+  compared, unchanged, by_class, probes: [{set, probe, class?}], items: [{set, probe, class, check, segment?, field?, detail, runs}], notes}`.
+  `reference` is what the fresh captures were taken from, `baseline` what the profile was
+  compiled from; `timing_compared: false` says nothing about response times.
   Classes: `behavioural-change` (structure, status line, header names or order, framing,
   outcome, a failing timing class), `new-variability` (a field no longer valid, a constant now
   differing between runs or in some runs only, or a segment the fresh analysis finds varying),
   `content-change` (a constant replaced by another constant in every run).
+
+### Misses (input of `rsh-lab import-misses`)
+
+`{"items": [Miss]}`, `[Miss]` or one `Miss` per line, where
+`Miss = {id?, profile?, count?, request: {protocol, request_sha256?}}` and other keys are
+ignored. The bytes are read from `<objects>/<request_sha256>` and checked against the name.
+The document is read record by record, so the limits apply before anything large is
+built. The output is a corpus set (`corpus/misses/probes.yaml`, probes tagged `class:miss` and
+`untrusted`), a capture directory, and `import-report.json`:
+`{records, probes, duplicates, skipped: {reason: records}, profiles}`.
+
+### TLS observation — `rsh-lab/tls-observation@1`
+
+Written by `rsh-lab tls`; the fields are those of `tlsref::TlsObservation` (serde). Lists are
+in the server's order where `preference` is `server`, and certificates are base64 DER. An
+answer that was not TLS (`Reply::Other`) keeps how it starts and, when the server closed and it
+was at most 16 KiB, all of it in hex (`data`): the persona's plain-HTTP reactions are built from
+it, with `Date` replaced by `{http_date}`.
+`provenance.json` maps each persona key to where its value comes from; `check.json` is
+`[{field, reference, candidate}]`.
 
 ### Coverage — `rsh-lab/coverage@1`
 

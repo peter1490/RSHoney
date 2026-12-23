@@ -11,9 +11,30 @@ Investigation cases (docs/05 §2.13; W1, W3) on the `cases` API module.
 
 ## Operations
 
-All eight are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCaseItem`,
-`exportCaseEvidence`, `getCaseEvidenceExport`, `syncCase`. Package files are saved through
-`downloadObject` (attachment, never opened). None declares `approval_required`.
+All ten are used: `listCases`, `createCase`, `getCase`, `updateCase`, `addCaseItem`,
+`holdCase`, `exportCaseEvidence`, `listCaseEvidenceExports`, `getCaseEvidenceExport`,
+`syncCase`. Package files are saved through `downloadObject` (attachment, never opened). A
+release of a hold is filed as an admin change (`requestAdminChange`, kind
+`legal_hold_release`) and decided on `/admin/changes/:id`.
+
+## Legal hold and kept evidence
+
+- The case page shows the hold and, in words, how long the case keeps its evidence (open, on
+  hold, inside or past its `retain_until`, or closed before a date was recorded). The list
+  marks held cases.
+- A hold shows only when `getCase` says so. After a `holdCase` that did not confirm, the case
+  is read again and the dialog says what that read shows: a 503 may or may not have recorded
+  the hold, and a request with no answer may still be running.
+- A held case stays shown as held while a release waits, and if the release fails.
+- A change that may have been made although it failed (`updateCase`, `addCaseItem`) reads the
+  cases again.
+
+## Items
+
+- An alert item with `sessions_total` says that the alert lists only some of its sessions; after
+  attaching an alert, `evidence_sessions` says how many the case keeps and whether that is all.
+- An artifact is named by its SHA-256 or an `art_…` identifier; one that no stored event names is
+  refused with the server's text.
 
 ## Links in and out
 
@@ -32,8 +53,8 @@ titles, descriptions and notes (`HOSTILE`), cases linked to an example case tool
 
 ## Gaps
 
-- No list operation for evidence exports: the evidence tab derives them from the timeline
-  (`evidence_exported` entries).
+- The number on the evidence tab comes from the timeline (`evidence_exported` entries), the list
+  under it from `listCaseEvidenceExports`. A truncated timeline can make them differ.
 - `alr_` alerts: any well-formed identifier is accepted by the mock (the real API checks them).
 - Package files are registered in the mock's object store (`ctx.objects`) when an export is
   built, so the shared `downloadObject` handler serves them (`src/api/mock/objects.test.ts`).

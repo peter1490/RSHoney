@@ -20,6 +20,7 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 use std::time::Duration;
 
+use rsh_alert::console::values;
 use rsh_core::Timestamp;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,7 @@ use super::model::{
 use super::net::{Cidr, ProtectedCategory, canonical_ip, protected_category};
 use super::opsec::OpsecFilter;
 use crate::macros::api_enum;
+use crate::modules::detection::routing::KnownScanner;
 
 /// Limits and thresholds of the guard rails (serde: deployments override the defaults).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -367,7 +369,7 @@ pub fn canonicalize(
             if value.len() > 256 || !value.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
                 return Err("a fingerprint is 1 to 256 printable ASCII characters".into());
             }
-            Ok(Canon::Fingerprint(m, value.to_owned()))
+            Ok(Canon::Fingerprint(m, values::fingerprint(value)))
         }
     }
 }
@@ -458,35 +460,105 @@ pub fn protection(c: &Canon, opsec: &OpsecFilter) -> Option<String> {
     }
 }
 
-/// The allow-list entry a value matches, if any.
+/// The addresses a value is about: itself, its network or its URL's host.
+fn addresses_of(c: &Canon) -> Option<Cidr> {
+    match c {
+        Canon::Address(a)
+        | Canon::Url {
+            host: UrlHost::Ip(a),
+            ..
+        } => Some(Cidr::host(*a)),
+        Canon::Network(n) => Some(*n),
+        _ => None,
+    }
+}
+
+/// The name a value is about: itself or its URL's host.
+fn name_of(c: &Canon) -> Option<&str> {
+    match c {
+        Canon::Domain(n)
+        | Canon::Url {
+            host: UrlHost::Name(n),
+            ..
+        } => Some(n),
+        _ => None,
+    }
+}
+
+/// The allow-list entry a value matches, if any. A stored value is read as the workers read
+/// it ([`rsh_alert::console::values`]), whatever form it was stored in.
 pub fn allow_match<'a>(c: &Canon, allow: &'a [AllowEntry]) -> Option<&'a AllowEntry> {
-    allow.iter().find(|e| match (e.kind, c) {
-        (AllowKind::Network, Canon::Address(a)) => {
-            e.value.parse::<Cidr>().is_ok_and(|n| n.contains(*a))
+    allow.iter().find(|e| match e.kind {
+        AllowKind::Network => addresses_of(c).is_some_and(|net| {
+            values::covered(&e.value).is_some_and(|listed| {
+                listed
+                    .into_iter()
+                    .filter_map(|n| Cidr::new(n.addr, n.prefix))
+                    .any(|n| n.overlaps(&net))
+            })
+        }),
+        AllowKind::Domain => name_of(c)
+            .zip(values::labels(&e.value))
+            .is_some_and(|(name, listed)| under_or_parent(name, &listed)),
+        AllowKind::Hash => matches!(c, Canon::FileHash(a, v)
+            if e.algorithm == Some(*a)
+                && values::digest(&e.value, a.hex_len()).as_ref() == Some(v)),
+        AllowKind::Fingerprint => matches!(c, Canon::Fingerprint(m, v)
+            if e.method.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(m))
+                && values::fingerprint(&e.value) == values::fingerprint(v)),
+    })
+}
+
+/// The allow-list entry that cannot be read and might allow a value: what the workers hold
+/// back ([`allow_match`] says what a readable one allows).
+pub fn allow_unreadable<'a>(c: &Canon, allow: &'a [AllowEntry]) -> Option<&'a AllowEntry> {
+    allow.iter().find(|e| match e.kind {
+        AllowKind::Network => addresses_of(c).is_some() && values::covered(&e.value).is_none(),
+        AllowKind::Domain if values::name(&e.value).is_some() => false,
+        // An address in a name's place holds every address; what is not even written like a
+        // name could be any name (one written like a name holds its relatives, which
+        // `allow_match` refuses).
+        AllowKind::Domain => {
+            (addresses_of(c).is_some() && values::names_an_address(&e.value))
+                || (name_of(c).is_some()
+                    && values::labels(&e.value).is_none_or(|l| l.parse::<IpAddr>().is_ok()))
         }
-        (AllowKind::Network, Canon::Network(n)) => {
-            e.value.parse::<Cidr>().is_ok_and(|x| x.overlaps(n))
+        AllowKind::Hash => {
+            matches!(c, Canon::FileHash(..))
+                && e.algorithm
+                    .and_then(|a| values::digest(&e.value, a.hex_len()))
+                    .is_none()
         }
-        (
-            AllowKind::Network,
-            Canon::Url {
-                host: UrlHost::Ip(a),
-                ..
-            },
-        ) => e.value.parse::<Cidr>().is_ok_and(|n| n.contains(*a)),
-        (AllowKind::Domain, Canon::Domain(d)) => under_or_parent(d, &e.value),
-        (
-            AllowKind::Domain,
-            Canon::Url {
-                host: UrlHost::Name(n),
-                ..
-            },
-        ) => under_or_parent(n, &e.value),
-        (AllowKind::Hash, Canon::FileHash(a, v)) => e.algorithm == Some(*a) && e.value == *v,
-        (AllowKind::Fingerprint, Canon::Fingerprint(m, v)) => {
-            e.method.as_deref() == Some(m.as_str()) && e.value == *v
-        }
-        _ => false,
+        AllowKind::Fingerprint => matches!(c, Canon::Fingerprint(..)) && e.method.is_none(),
+    })
+}
+
+/// Why a blocking feed must not carry a value for the known scanners in force at `now`: one
+/// lists it, or cannot be read and so might.
+pub fn scanner_refusal(
+    c: &Canon,
+    scanners: &[(String, KnownScanner)],
+    now: Timestamp,
+) -> Option<String> {
+    let net = addresses_of(c)?;
+    let in_force = || {
+        scanners
+            .iter()
+            .filter(|(_, s)| s.expires_at.is_none_or(|e| e > now))
+    };
+    let listed = in_force().find(|(_, s)| {
+        s.parsed()
+            .into_iter()
+            .filter_map(|(addr, prefix)| Cidr::new(addr, prefix))
+            .any(|n| n.overlaps(&net))
+    });
+    if let Some((id, _)) = listed {
+        return Some(format!(
+            "a known scanner ({id}): scanners are never blocked"
+        ));
+    }
+    in_force().find(|(_, s)| s.unreadable()).map(|(id, _)| {
+        format!("known scanner {id} cannot be read: no address it might list is blocked")
     })
 }
 
@@ -540,7 +612,7 @@ fn valid_ref(id: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
-fn valid_tag(tag: &str, max: usize) -> bool {
+pub(super) fn valid_tag(tag: &str, max: usize) -> bool {
     !tag.is_empty()
         && tag.len() <= max
         && tag.bytes().all(|b| {
@@ -589,6 +661,16 @@ pub fn check(
             R::AllowListed,
             k,
             format!("matches allow-list entry {} ({})", e.id, e.category),
+        ));
+    }
+    if let Some(e) = allow_unreadable(&canon, allow) {
+        return Err(refuse(
+            R::AllowListed,
+            k,
+            format!(
+                "allow-list entry {} cannot be read: nothing it might allow is published",
+                e.id
+            ),
         ));
     }
     // 4. Kind.
@@ -757,7 +839,8 @@ pub fn check(
     })
 }
 
-/// Validates and canonicalises an allow-list matcher; returns the canonical value.
+/// Validates and canonicalises an allow-list matcher; returns the canonical value. A network
+/// and a name are read by [`rsh_alert::console::values`], as the workers read them.
 pub fn canonical_allow_value(
     kind: AllowKind,
     value: &str,
@@ -766,17 +849,27 @@ pub fn canonical_allow_value(
     policy: &GuardPolicy,
 ) -> Result<String, String> {
     let ik = match kind {
-        AllowKind::Network => IndicatorKind::Network,
-        AllowKind::Domain => IndicatorKind::Domain,
         AllowKind::Hash => IndicatorKind::FileHash,
         AllowKind::Fingerprint => IndicatorKind::ClientFingerprint,
+        // Networks and names are read by the functions the workers read them with.
+        AllowKind::Network | AllowKind::Domain => {
+            if algorithm.is_some() {
+                return Err("`algorithm` applies to file hashes only".into());
+            }
+            if method.is_some() {
+                return Err("`method` applies to client fingerprints only".into());
+            }
+            return match kind {
+                AllowKind::Network => values::network(value)
+                    .map(|n| n.to_string())
+                    .map_err(|e| e.to_string()),
+                // A top-level name is taken: it only makes the guard stricter.
+                _ => values::name(value)
+                    .ok_or_else(|| "not a domain name (ASCII or punycode)".into()),
+            };
+        }
     };
-    // A domain allow entry may be a top-level name (it only makes the guard stricter).
-    let relaxed = GuardPolicy {
-        min_domain_labels: 1,
-        ..policy.clone()
-    };
-    canonicalize(ik, value, algorithm, method, &relaxed).map(|c| c.value())
+    canonicalize(ik, value, algorithm, method, policy).map(|c| c.value())
 }
 
 /// Whether an allow-list category describes the organisation itself or a partner.
@@ -852,6 +945,58 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn stored_digests_and_fingerprints_are_compared_in_one_form() {
+        let p = policy();
+        let stored = |v: serde_json::Value| -> AllowEntry {
+            let mut entry = serde_json::json!({
+                "id": crate::ids::AllowEntryId::generate(&rsh_base::TestEnv::new(1_767_225_600, 1)), "category": "operator", "note": "",
+                "created_by": "ann", "created_at": "2026-01-01T00:00:00Z"
+            });
+            for (k, v) in v.as_object().expect("object") {
+                entry[k] = v.clone();
+            }
+            serde_json::from_value(entry).expect("entry")
+        };
+        let md5 = "e7d705a3286e19ea42f587b344ee6865";
+        let allow = [
+            stored(serde_json::json!({"kind": "hash", "algorithm": "md5",
+                                      "value": md5.to_uppercase()})),
+            stored(serde_json::json!({"kind": "fingerprint", "method": "JA3",
+                                      "value": md5.to_uppercase()})),
+        ];
+        let hash = canonicalize(
+            IndicatorKind::FileHash,
+            md5,
+            Some(HashAlgorithm::Md5),
+            None,
+            &p,
+        )
+        .expect("digest");
+        let ja3 = |v: &str| {
+            canonicalize(IndicatorKind::ClientFingerprint, v, None, Some("ja3"), &p)
+                .expect("fingerprint")
+        };
+        assert_eq!(ja3(&md5.to_uppercase()).value(), md5);
+        assert_eq!(
+            allow_match(&hash, &allow).map(|e| e.kind),
+            Some(AllowKind::Hash)
+        );
+        assert_eq!(
+            allow_match(&ja3(md5), &allow).map(|e| e.kind),
+            Some(AllowKind::Fingerprint)
+        );
+        assert!(allow_unreadable(&hash, &allow).is_none());
+        // A stored digest that is not one: what it was meant to allow is not known.
+        let broken = [stored(
+            serde_json::json!({"kind": "hash", "algorithm": "md5",
+                                                "value": "e7d705"}),
+        )];
+        assert!(allow_match(&hash, &broken).is_none());
+        assert!(allow_unreadable(&hash, &broken).is_some());
+        assert!(allow_unreadable(&ja3(md5), &broken).is_none());
     }
 
     #[test]

@@ -278,6 +278,28 @@ proptest! {
     }
 
     #[test]
+    fn catalogue_and_report_parsing_never_panics(payload in prop_oneof![
+        ".{0,512}",
+        r#"\{"generation":[0-9]{1,24},"issued_at":".{0,32}","personas":\[(\{"id":".{0,8}","sha256":"[0-9a-f]{0,66}","size":[0-9]{1,24}\},?){0,4}\],"releases":\[(\{"profile":".{0,16}","manifest":\{"sha256":"[0-9a-f]{64}","size":[0-9]{1,24}\}\},?){0,4}\]\}"#,
+    ]) {
+        use rsh_core::fleet::catalogue::{NodeCatalogue, NodeReport};
+        if let Ok(c) = serde_json::from_str::<NodeCatalogue>(&payload) {
+            let _ = c.check();
+        }
+        if let Ok(r) = serde_json::from_str::<NodeReport>(&payload) {
+            let _ = r.check();
+        }
+    }
+
+    #[test]
+    fn kill_list_parsing_never_panics(payload in prop_oneof![
+        ".{0,512}",
+        r#"\{"generation":[0-9]{1,24},"issued_at":".{0,32}","engaged":\[(\{"id":".{0,8}","scope":"[a-z_]{0,12}","target":".{0,8}"\},?){0,4}\]\}"#,
+    ]) {
+        let _ = serde_json::from_str::<rsh_core::fleet::kill::KillList>(&payload);
+    }
+
+    #[test]
     fn tampered_signed_document_is_rejected(flip in any::<usize>(), byte in any::<u8>()) {
         let env = TestEnv::default();
         let key = generate_signing_key(&env);
@@ -291,6 +313,9 @@ proptest! {
             sensors: vec![],
             farm_nodes: vec![],
             twin_pools: vec![],
+            twins_disabled: false,
+            internal_ranges: vec![],
+            audience: None,
         };
         let doc = state.sign(&key, &key_id).unwrap_or_else(|e| panic!("{e}"));
         let mut bytes = doc.payload.clone().into_bytes();

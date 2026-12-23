@@ -163,10 +163,25 @@ impl Default for HeartbeatConfig {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControlConfig {
-    /// HTTPS URL of the document.
+    /// HTTPS URL of the document (`…/api/v1/nodes/desired-state`).
     pub url: String,
-    /// Pinned Ed25519 public key (base64, 32 bytes) the document must be signed with.
-    pub signing_key: String,
+    /// The signing keys trusted: key id → Ed25519 public key, 64 hexadecimal characters
+    /// (`rsh-api --print-signing-key` prints both).
+    pub trusted_keys: std::collections::BTreeMap<String, String>,
+    /// File holding this sensor's node credential (`rshn_…`), read at every pull.
+    pub token_file: PathBuf,
+    /// Where the last accepted document is kept across restarts (with its generation in
+    /// `<state_file>.generation`). Required.
+    #[serde(default)]
+    pub state_file: Option<PathBuf>,
+    /// Refuse a document issued longer ago than this (0: no limit). The control plane issues
+    /// a document only when something changes, so a limit suits only one that republishes.
+    #[serde(default)]
+    pub max_age_secs: u64,
+    /// How far ahead of this sensor's clock a document may be dated (the clock error that is
+    /// tolerated).
+    #[serde(default = "default_clock_skew")]
+    pub max_clock_skew_secs: u64,
     /// PEM file of CA certificates to trust instead of the built-in web roots.
     #[serde(default)]
     pub ca_file: Option<PathBuf>,
@@ -180,6 +195,58 @@ pub struct ControlConfig {
     /// previous configuration is restored.
     #[serde(default = "default_grace")]
     pub apply_grace_secs: u32,
+    /// HTTPS URL of the signed kill list. Unset: `url` with its last segment replaced by
+    /// `kill-switches`.
+    #[serde(default)]
+    pub kill_url: Option<String>,
+    /// Where the kill list applied is kept. Unset: `<state_file>.kill-switches`.
+    #[serde(default)]
+    pub kill_state_file: Option<PathBuf>,
+    #[serde(default = "default_kill_interval")]
+    pub kill_interval_secs: u32,
+    /// The sensor captures nothing once the newest kill list it heard is older than this
+    /// (10..=86400). Until then an outage of the control plane does not take decoys down.
+    #[serde(default = "default_kill_max_age")]
+    pub kill_max_age_secs: u64,
+    /// A log warning and a heartbeat problem once the newest list heard is older than this.
+    #[serde(default = "default_kill_warn")]
+    pub kill_warn_secs: u64,
+    /// Only a list signed within this may release a switch.
+    #[serde(default = "default_kill_current")]
+    pub kill_current_secs: u64,
+}
+
+impl ControlConfig {
+    /// The URL the kill list is pulled from.
+    pub fn kill_url(&self) -> String {
+        if let Some(url) = &self.kill_url {
+            return url.clone();
+        }
+        let base = self.url.split(['?', '#']).next().unwrap_or_default();
+        let authority = base.find("://").map_or(0, |i| i.saturating_add(3));
+        let end = base
+            .rfind('/')
+            .filter(|at| *at >= authority)
+            .unwrap_or(base.len());
+        format!("{}/kill-switches", base.get(..end).unwrap_or(base))
+    }
+
+    /// Longest a pull of the kill list may take: `timeout_secs`, but never so long that a
+    /// slow answer keeps a kill out for more than 60 s.
+    pub(crate) fn kill_timeout_secs(&self) -> u32 {
+        self.timeout_secs.min(MAX_KILL_TIMEOUT_SECS)
+    }
+
+    /// The file the applied kill list is kept in.
+    pub fn kill_state_path(&self) -> Option<PathBuf> {
+        self.kill_state_file.clone().or_else(|| {
+            self.state_file.as_ref().map(|p| {
+                let mut name = p.as_os_str().to_owned();
+                name.push(".kill-switches");
+                PathBuf::from(name)
+            })
+        })
+    }
 }
 
 fn default_pull_interval() -> u32 {
@@ -188,11 +255,33 @@ fn default_pull_interval() -> u32 {
 fn default_pull_timeout() -> u32 {
     20
 }
+/// The control plane signs a kill list of up to 8 MiB of JSON; in its envelope that text is
+/// escaped, which at most doubles it.
 fn default_max_doc() -> u32 {
-    256 * 1024
+    16 * 1024 * 1024 + 64 * 1024
+}
+fn default_clock_skew() -> u64 {
+    3600
 }
 fn default_grace() -> u32 {
     60
+}
+const MAX_KILL_INTERVAL_SECS: u32 = 30;
+/// The next pull starts after the interval, or when the last one ends if that is later. So a
+/// kill engaged just after an answer was made is here at most max(interval, timeout) + timeout
+/// later: 55 s.
+const MAX_KILL_TIMEOUT_SECS: u32 = 25;
+fn default_kill_interval() -> u32 {
+    15
+}
+fn default_kill_max_age() -> u64 {
+    86_400
+}
+fn default_kill_warn() -> u64 {
+    300
+}
+fn default_kill_current() -> u64 {
+    300
 }
 
 /// Privilege settings (Linux runtime).
@@ -322,11 +411,20 @@ impl SensorConfig {
 
     /// Every rule a configuration must satisfy; all violations are reported at once.
     pub fn validate(&self) -> Result<(), Vec<String>> {
+        self.validate_with(false)
+    }
+
+    /// [`validate`](Self::validate), for a configuration derived from a control document,
+    /// which may withdraw every decoy.
+    pub(crate) fn validate_with(&self, may_capture_nothing: bool) -> Result<(), Vec<String>> {
         let mut errs = Vec::new();
         if self.sensor_id.is_empty() || self.sensor_id.len() > 128 {
             errs.push("sensor_id must be 1–128 characters".to_owned());
         }
         let decoys = match DecoySet::new(&self.decoys, self.max_decoys) {
+            Err(crate::decoy::DecoyError::Empty) if may_capture_nothing => {
+                Some(DecoySet::default())
+            }
             Ok(d) => Some(d),
             Err(e) => {
                 errs.push(format!("decoys: {e}"));
@@ -455,11 +553,48 @@ impl SensorConfig {
             if !ctl.url.starts_with("https://") {
                 errs.push("control.url must be https://".to_owned());
             }
-            if crate::control::parse_verifying_key(&ctl.signing_key).is_err() {
-                errs.push("control.signing_key must be a base64 Ed25519 public key".to_owned());
+            if ctl.trusted_keys.is_empty() {
+                errs.push("control.trusted_keys needs at least one key".to_owned());
+            }
+            if let Err(e) = crate::control::trusted_keys(&ctl.trusted_keys) {
+                errs.push(format!("control.trusted_keys: {e}"));
             }
             if ctl.interval_secs < 10 || ctl.timeout_secs == 0 || ctl.max_document_bytes == 0 {
                 errs.push("control timing or size limits invalid".to_owned());
+            }
+            if ctl.state_file.is_none() {
+                errs.push(
+                    "control.state_file is required: without it a restart forgets what was \
+                     withdrawn"
+                        .to_owned(),
+                );
+            }
+            if !ctl.kill_url().starts_with("https://") {
+                errs.push("control.kill_url must be https://".to_owned());
+            }
+            // A kill applies within 60 s while the control plane answers.
+            if !(1..=MAX_KILL_INTERVAL_SECS).contains(&ctl.kill_interval_secs) {
+                errs.push(format!(
+                    "control.kill_interval_secs must be 1..={MAX_KILL_INTERVAL_SECS}"
+                ));
+            }
+            if !(10..=86_400).contains(&ctl.kill_max_age_secs)
+                || u64::from(ctl.kill_interval_secs).saturating_mul(2) > ctl.kill_max_age_secs
+            {
+                errs.push(
+                    "control.kill_max_age_secs must be 10..=86400 and at least twice \
+                     kill_interval_secs"
+                        .to_owned(),
+                );
+            }
+            if ctl.kill_warn_secs == 0
+                || ctl.kill_current_secs < u64::from(ctl.kill_interval_secs).saturating_mul(2)
+            {
+                errs.push(
+                    "control.kill_warn_secs must not be 0, and kill_current_secs must be at \
+                     least twice kill_interval_secs"
+                        .to_owned(),
+                );
             }
         }
         if errs.is_empty() { Ok(()) } else { Err(errs) }

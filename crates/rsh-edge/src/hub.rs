@@ -35,6 +35,7 @@ use crate::event::{EdgeEvent, EdgeObserver};
 use crate::frame::{self, Control, ENVELOPE_OVERHEAD, Kind, Origin};
 use crate::heartbeat::Heartbeat;
 use crate::keys::{PrivateKey, PublicKey};
+use crate::revocation;
 use crate::tunnel::{
     Emit, Role, SCRATCH_LEN, SessionOptions, TunnelCounters, TunnelSession, TunnelState,
     is_handshake_initiation, receiver_index,
@@ -66,6 +67,11 @@ pub struct HubLimits {
     pub outbound_queue: usize,
     /// Largest path-probe reply the hub sends (never more than the probe itself).
     pub max_probe_reply: usize,
+    /// Where revoked keys are kept across restarts (see [`crate::revocation`]). Unset: they
+    /// are forgotten when the process ends. When set, a list that cannot be read, or a place
+    /// that cannot be written, stops the hub from being built.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revocation_file: Option<PathBuf>,
 }
 
 impl Default for HubLimits {
@@ -77,6 +83,7 @@ impl Default for HubLimits {
             inbound_queue: 8192,
             outbound_queue: 8192,
             max_probe_reply: 9000,
+            revocation_file: None,
         }
     }
 }
@@ -176,6 +183,8 @@ pub enum HubError {
     TooMany,
     #[error("pre-shared key: {0}")]
     Key(String),
+    #[error("revocation list: {0}")]
+    Revocations(String),
 }
 
 struct Peer {
@@ -187,7 +196,15 @@ struct Peer {
     last_heartbeat: Option<Heartbeat>,
     delivered: u64,
     sent: u64,
+    /// The sensor roamed and has not been told yet.
+    path_changed: bool,
 }
+
+/// Time between attempts to write a revocation that could not be written.
+const SAVE_RETRY: Duration = Duration::from_secs(10);
+
+/// First byte of a WireGuard transport-data message.
+const MSG_TRANSPORT_DATA: u8 = 4;
 
 enum CtrlAction {
     HeartbeatAck(u64),
@@ -196,6 +213,7 @@ enum CtrlAction {
         received: usize,
         reply_len: usize,
     },
+    PathChanged,
 }
 
 /// The sans-IO hub.
@@ -208,6 +226,8 @@ pub struct Hub {
     by_key: HashMap<PublicKey, usize>,
     by_id: HashMap<String, usize>,
     revoked: HashSet<PublicKey>,
+    /// A revocation is in force but not yet on disk; the time of the next attempt.
+    unsaved: Option<Duration>,
     limits: HubLimits,
     scratch: Vec<u8>,
     frame_buf: Vec<u8>,
@@ -247,6 +267,7 @@ impl Hub {
             by_key: HashMap::new(),
             by_id: HashMap::new(),
             revoked: HashSet::new(),
+            unsaved: None,
             limits: config.limits,
             scratch: vec![0u8; SCRATCH_LEN],
             frame_buf: Vec::with_capacity(SCRATCH_LEN),
@@ -255,7 +276,22 @@ impl Hub {
             counters: HubCounters::default(),
             last_reset: now,
         };
+        if let Some(path) = &hub.limits.revocation_file {
+            let unusable = |e: revocation::RevocationError| HubError::Revocations(e.to_string());
+            hub.revoked = revocation::load(path)
+                .map_err(unusable)?
+                .into_iter()
+                .collect();
+            // Proves now that a revocation can be kept, not at the first one.
+            revocation::store(path, &hub.revoked_keys()).map_err(unusable)?;
+        }
         for s in config.sensors {
+            if hub.revoked.contains(&s.public_key) {
+                // Still listed in the configuration: stays revoked, the others are served.
+                hub.observer
+                    .on_event(&EdgeEvent::SensorRevoked { sensor: s.id });
+                continue;
+            }
             hub.add_sensor(s)?;
         }
         Ok(hub)
@@ -319,6 +355,7 @@ impl Hub {
                 id: Arc::from(entry.id.as_str()),
                 key: entry.public_key,
                 session,
+                path_changed: false,
                 endpoint: None,
                 alive: false,
                 last_heartbeat: None,
@@ -344,6 +381,10 @@ impl Hub {
             peer.session.close();
             self.by_key.remove(&peer.key);
             self.revoked.insert(peer.key);
+            // In force at once whether or not it can be written.
+            if self.save_revocations().is_err() {
+                self.unsaved = Some(self.env.monotonic().saturating_add(SAVE_RETRY));
+            }
             self.observer.on_event(&EdgeEvent::SensorRevoked {
                 sensor: peer.id.to_string(),
             });
@@ -354,14 +395,40 @@ impl Hub {
     /// Lifts the revocation of `key`: its handshakes are no longer refused as revoked and
     /// [`add_sensor`](Self::add_sensor) accepts it again. The key is *not* authorised by this
     /// call: until it is added, its handshakes are ignored as unknown, like any key that is
-    /// not configured. Returns whether the key was revoked. Other sensors are untouched.
+    /// not configured. Returns whether the revocation was lifted: `false` when the key was not
+    /// revoked, or when the list on disk could not be updated, in which case the key stays
+    /// revoked. Other sensors are untouched.
     pub fn unrevoke(&mut self, key: &PublicKey) -> bool {
-        let was = self.revoked.remove(key);
-        if was {
-            self.observer
-                .on_event(&EdgeEvent::KeyUnrevoked { public_key: *key });
+        if !self.revoked.remove(key) {
+            return false;
         }
-        was
+        if self.save_revocations().is_err() {
+            self.revoked.insert(*key);
+            return false;
+        }
+        self.observer
+            .on_event(&EdgeEvent::KeyUnrevoked { public_key: *key });
+        true
+    }
+
+    /// Writes the revocation list, if one is kept.
+    fn save_revocations(&mut self) -> Result<(), HubError> {
+        let Some(path) = &self.limits.revocation_file else {
+            return Ok(());
+        };
+        match revocation::store(path, &self.revoked_keys()) {
+            Ok(()) => {
+                self.unsaved = None;
+                Ok(())
+            }
+            Err(e) => {
+                let reason = e.to_string();
+                self.observer.on_event(&EdgeEvent::RevocationsNotSaved {
+                    reason: reason.clone(),
+                });
+                Err(HubError::Revocations(reason))
+            }
+        }
     }
 
     /// Authorises `entry` even if its key was revoked: the revocation is lifted and the sensor
@@ -371,6 +438,10 @@ impl Hub {
     pub fn reinstate(&mut self, entry: SensorEntry) -> Result<(), HubError> {
         let key = entry.public_key;
         let was = self.revoked.remove(&key);
+        if was && let Err(e) = self.save_revocations() {
+            self.revoked.insert(key);
+            return Err(e);
+        }
         match self.add_sensor(entry) {
             Ok(()) => {
                 if was {
@@ -382,6 +453,9 @@ impl Hub {
             Err(e) => {
                 if was {
                     self.revoked.insert(key);
+                    if self.save_revocations().is_err() {
+                        self.unsaved = Some(self.env.monotonic().saturating_add(SAVE_RETRY));
+                    }
                 }
                 Err(e)
             }
@@ -539,6 +613,13 @@ impl Hub {
                 from: old,
                 to: from,
             });
+            peer.path_changed = true;
+        }
+        // Told over an established session only (a transport datagram), to the address that
+        // was just authenticated.
+        if peer.path_changed && r.authenticated && datagram.first() == Some(&MSG_TRANSPORT_DATA) {
+            peer.path_changed = false;
+            actions.push(CtrlAction::PathChanged);
         }
         if r.changed == Some(TunnelState::Up) && !peer.alive {
             peer.alive = true;
@@ -577,6 +658,9 @@ impl Hub {
                         reply_len.max(ENVELOPE_OVERHEAD + 6),
                         &mut self.frame_buf,
                     )
+                }
+                CtrlAction::PathChanged => {
+                    frame::encode(Origin::Hub, Kind::PathChanged, &[], &mut self.frame_buf)
                 }
             };
             if built.is_ok() {
@@ -637,6 +721,9 @@ impl Hub {
         if now.saturating_sub(self.last_reset) >= Duration::from_secs(1) {
             self.limiter.reset_count();
             self.last_reset = now;
+        }
+        if self.unsaved.is_some_and(|at| now >= at) && self.save_revocations().is_err() {
+            self.unsaved = Some(now.saturating_add(SAVE_RETRY));
         }
         for peer in self.peers.iter_mut().flatten() {
             let endpoint = peer.endpoint;

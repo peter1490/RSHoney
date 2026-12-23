@@ -131,6 +131,55 @@ pub struct PushPromiseSpec {
     pub headers: Vec<PushField>,
 }
 
+impl PushPromiseSpec {
+    /// A `GET` of `path` with no field beyond the copied ones.
+    pub fn get(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            method: default_get(),
+            headers: Vec::new(),
+        }
+    }
+
+    /// Adds a field after the copied ones.
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push(PushField {
+            name: name.into(),
+            value: value.into(),
+        });
+        self
+    }
+
+    /// What a promise may be: an origin-form path, `GET` or `HEAD`, lowercase field names.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if !self.path.starts_with('/') || self.path.bytes().any(|b| b <= b' ' || b == 0x7f) {
+            return Err("path: an origin-form path".into());
+        }
+        if self.method != "GET" && self.method != "HEAD" {
+            return Err("method: GET or HEAD".into());
+        }
+        if self.headers.len() > PushPolicy::MAX_FIELDS
+            || !self.headers.iter().all(|f| {
+                is_lower_token(&f.name) && !f.value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+            })
+        {
+            return Err(format!(
+                "headers: at most {} lowercase fields",
+                PushPolicy::MAX_FIELDS
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A field name a promised request may carry: a lowercase token.
+fn is_lower_token(n: &str) -> bool {
+    !n.is_empty()
+        && n.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.!#$%&'*+^`|~".contains(&b)
+        })
+}
+
 /// A field of a promised request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,14 +208,8 @@ impl PushPolicy {
         if self.rules.len() > Self::MAX_RULES {
             return Err(format!("push.rules: at most {}", Self::MAX_RULES));
         }
-        let lower_token = |n: &str| {
-            !n.is_empty()
-                && n.bytes().all(|b| {
-                    b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_.!#$%&'*+^`|~".contains(&b)
-                })
-        };
         if self.copy_headers.len() > Self::MAX_FIELDS
-            || !self.copy_headers.iter().all(|n| lower_token(n))
+            || !self.copy_headers.iter().all(|n| is_lower_token(n))
         {
             return Err(format!(
                 "push.copy_headers: at most {} lowercase field names",
@@ -181,25 +224,8 @@ impl PushPolicy {
                 ));
             }
             for (j, p) in r.promises.iter().enumerate() {
-                if !p.path.starts_with('/') || p.path.bytes().any(|b| b <= b' ' || b == 0x7f) {
-                    return Err(format!(
-                        "push.rules[{i}].promises[{j}].path: an origin-form path"
-                    ));
-                }
-                if p.method != "GET" && p.method != "HEAD" {
-                    return Err(format!("push.rules[{i}].promises[{j}].method: GET or HEAD"));
-                }
-                if p.headers.len() > Self::MAX_FIELDS
-                    || !p.headers.iter().all(|f| {
-                        lower_token(&f.name)
-                            && !f.value.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
-                    })
-                {
-                    return Err(format!(
-                        "push.rules[{i}].promises[{j}].headers: at most {} lowercase fields",
-                        Self::MAX_FIELDS
-                    ));
-                }
+                p.check()
+                    .map_err(|e| format!("push.rules[{i}].promises[{j}].{e}"))?;
             }
         }
         Ok(())
@@ -389,7 +415,9 @@ pub enum PriorityShare {
     /// Priority divides the bytes written (`scheduling` is not used):
     /// * `rfc7540`: a stream is served only when none of its ancestors with a response under
     ///   way can progress; the streams served share the bytes in proportion to their weight
-    ///   (RFC 7540 §5.3.2). The exclusive flag is not applied to the tree.
+    ///   (RFC 7540 §5.3.2). The tree follows §5.3: the exclusive flag adopts the parent's
+    ///   other children, a stream moved under its own dependant first gives it its old
+    ///   parent, and the children of a closed stream move to its parent.
     /// * `rfc9218`: only the lowest urgency that can progress is served (RFC 9218 §4). Within
     ///   it, the incremental streams (`i`) share the bytes equally, together with the
     ///   lowest-numbered non-incremental stream, which is served alone before the next one.

@@ -5,6 +5,8 @@ mod common;
 #[path = "../../rsh-core/tests/common/mod.rs"]
 #[allow(dead_code, clippy::all)]
 mod core_samples;
+#[path = "common/misses.rs"]
+mod miss_suite;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -126,11 +128,18 @@ async fn postgres_backend() {
     }
     step!("init_sql_files_apply_twice", init_files(&container));
     step!("migrations_from_empty_twice", migrations_twice(port));
+    step!(
+        "upgrade_adds_later_indexes",
+        upgrade_adds_indexes(&container)
+    );
     step!("checksum_mismatch_detected", checksum_mismatch(&container));
     step!("conformance", conformance_suite(port));
     step!("actor_state_conformance", actor_state_suite(port));
     step!("audit_permissions", audit_permissions(&container));
     step!("concurrent_updates", concurrent_updates(port));
+    step!("recording_jobs", recording_jobs(&container));
+    step!("miss_records", miss_records(&container, port));
+    step!("outage_is_retryable", outage_is_retryable(&container));
     step!("audit_tamper_detected", audit_tamper(&container));
     drop(container);
     assert!(
@@ -213,6 +222,41 @@ async fn migrations_twice(port: u16) -> R<()> {
     Ok(())
 }
 
+/// A database of the release before (migrations 1 to 4) gains the indexes of migration 5.
+async fn upgrade_adds_indexes(c: &Container) -> R<()> {
+    psql(c, "rsh", "CREATE DATABASE upgrade_check")?;
+    for (_, sql) in migrations::render_init_files().iter().take(4) {
+        psql(c, "upgrade_check", sql)?;
+    }
+    let report = migrate(&config(c.host_port, "upgrade_check"))
+        .await
+        .map_err(err("upgrade"))?;
+    if report.applied != [5, 6, 7] || report.version != migrations::expected_version() {
+        return Err(format!("upgrade applied {report:?}"));
+    }
+    let columns = psql(
+        c,
+        "upgrade_check",
+        "SELECT column_name FROM information_schema.columns \
+         WHERE table_name = 'alert_details' AND column_name LIKE 'sessions\\_%'",
+    )?;
+    if !(columns.contains("sessions_total") && columns.contains("sessions_cut")) {
+        return Err(format!("columns not added: {columns}"));
+    }
+    let found = psql(
+        c,
+        "upgrade_check",
+        "SELECT tablename || ':' || indexdef FROM pg_indexes WHERE indexname LIKE '%created_at_id_idx'",
+    )?;
+    for table in ["alert_details", "honeytoken_trips", "objects"] {
+        let line = found.lines().find(|l| l.trim_start().starts_with(table));
+        if !line.is_some_and(|l| l.contains("(created_at, id)")) {
+            return Err(format!("no (created_at, id) index on {table}: {found}"));
+        }
+    }
+    Ok(())
+}
+
 async fn checksum_mismatch(c: &Container) -> R<()> {
     psql(c, "rsh", "CREATE DATABASE mismatch_check")?;
     let cfg = config(c.host_port, "mismatch_check");
@@ -284,6 +328,52 @@ async fn actor_state_suite(port: u16) -> R<()> {
     r
 }
 
+/// What a failover leaves behind (a read-only server) and a schema in repair (a table away)
+/// say "retry later" to port users, not "this value is wrong".
+async fn outage_is_retryable(c: &Container) -> R<()> {
+    use bytes::Bytes;
+    use rsh_core::ports::{ActorStateStore, PortError};
+    use rsh_store::actor_state::PgActorStateStore;
+
+    psql(c, "rsh", "CREATE DATABASE outage_check")?;
+    let cfg = config(c.host_port, "outage_check");
+    migrate(&cfg).await.map_err(err("migrate"))?;
+    // New connections take the database's settings.
+    let put = || async {
+        let store = PgStateStore::connect(&cfg, Arc::new(TestEnv::default()))
+            .map_err(|e| PortError::Invalid(format!("connect: {e}")))?;
+        let actors = PgActorStateStore::from_state_store(&store);
+        let r = actors.put("ns", "k", Bytes::from_static(b"v"), None).await;
+        store.close().await;
+        r
+    };
+    put().await.map_err(err("healthy put"))?;
+    for (broken, repaired) in [
+        (
+            "ALTER DATABASE outage_check SET default_transaction_read_only = on",
+            "ALTER DATABASE outage_check RESET default_transaction_read_only",
+        ),
+        (
+            "ALTER TABLE actor_state RENAME TO actor_state_away",
+            "ALTER TABLE actor_state_away RENAME TO actor_state",
+        ),
+    ] {
+        let db = if broken.starts_with("ALTER TABLE") {
+            "outage_check"
+        } else {
+            "rsh"
+        };
+        psql(c, db, broken)?;
+        let got = put().await;
+        psql(c, db, repaired)?;
+        if !matches!(got, Err(PortError::Unavailable(_))) {
+            return Err(format!("after `{broken}`: {got:?}"));
+        }
+        put().await.map_err(err("put after repair"))?;
+    }
+    Ok(())
+}
+
 /// The application role may not change the audit log; nobody may, through the triggers.
 async fn audit_permissions(c: &Container) -> R<()> {
     let store = PgStateStore::connect(&config(c.host_port, "rsh"), Arc::new(TestEnv::default()))
@@ -351,6 +441,24 @@ async fn audit_tamper(c: &Container) -> R<()> {
     }
 }
 
+/// The miss records, concurrent writers included, on the real store.
+async fn miss_records(container: &Container, port: u16) -> R<()> {
+    let env = miss_suite::env();
+    let store = Arc::new(
+        PgStateStore::connect(&config(port, "rsh"), miss_suite::dynamic(&env))
+            .map_err(err("connect"))?,
+    );
+    let r = miss_suite::suite(store.clone(), &env).await;
+    store.close().await;
+    r?;
+    // Writers take their rows in one order.
+    let log = docker::logs(container);
+    match log.matches("deadlock detected").count() {
+        0 => Ok(()),
+        n => Err(format!("the server reports {n} deadlocks")),
+    }
+}
+
 async fn concurrent_updates(port: u16) -> R<()> {
     let env = Arc::new(TestEnv::new(1_900_000_000, 7));
     let store = Arc::new(
@@ -413,5 +521,192 @@ async fn concurrent_updates(port: u16) -> R<()> {
     if !v.is_intact() {
         return Err(format!("chain after concurrent appends: {v:?}"));
     }
+    Ok(())
+}
+
+/// Reads `<session> <digest>…`, one word each.
+struct Words;
+
+impl rsh_store::jobs::ManifestReader for Words {
+    fn read(&self, manifest: &[u8]) -> Result<rsh_store::jobs::Manifest, String> {
+        let text = std::str::from_utf8(manifest).map_err(|e| e.to_string())?;
+        let mut words = text.split(' ');
+        let session_id = words.next().unwrap_or_default().to_owned();
+        let objects = words
+            .map(|w| rsh_core::Sha256Digest::parse(w).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        Ok(rsh_store::jobs::Manifest {
+            session_id,
+            objects,
+        })
+    }
+}
+
+/// The recording tables and the queries of their jobs, as the application role: register,
+/// list, keep what a late alert names, share an object, expire, hold and count.
+async fn recording_jobs(c: &Container) -> R<()> {
+    use bytes::Bytes;
+    use rsh_core::Severity;
+    use rsh_core::ports::ObjectStore;
+    use rsh_store::config::QueryLimits;
+    use rsh_store::events::MemoryEventStore;
+    use rsh_store::jobs::{Buckets, Jobs, NewRecording, UnnamedWalk};
+    use rsh_store::jobs::{recordings_since, register_recording};
+    use rsh_store::objects::{MemoryObjects, ObjectKind, ObjectStoreExt};
+    use rsh_store::state::AlertDetails;
+
+    psql(c, "rsh", "CREATE DATABASE recordings_check")?;
+    let admin = config(c.host_port, "recordings_check");
+    migrate(&admin).await.map_err(err("migrate"))?;
+    // The role the services use, which only the grants of the migrations serve.
+    psql(
+        c,
+        "recordings_check",
+        "ALTER ROLE rsh_app WITH LOGIN PASSWORD 'app'",
+    )?;
+    let app = PostgresConfig {
+        url: Secret::new(format!(
+            "postgres://rsh_app:app@127.0.0.1:{}/recordings_check?sslmode=disable",
+            c.host_port
+        )),
+        ..admin
+    };
+    let env = Arc::new(TestEnv::default());
+    let dyn_env: Arc<dyn Env> = env.clone();
+    let state = PgStateStore::connect(&app, dyn_env.clone()).map_err(err("connect"))?;
+    let events = MemoryEventStore::new(dyn_env.clone(), QueryLimits::default(), 1_000);
+    let captures = MemoryObjects::new(dyn_env);
+    let policy = rsh_store::retention::RetentionPolicy {
+        captures_days: 30,
+        ..Default::default()
+    };
+    let day = Duration::from_secs(86_400);
+    recordings_since(&state, "t").await.map_err(err("since"))?;
+    env.advance(day);
+
+    let mut recorded = Vec::new();
+    for bodies in [["shared", "one"], ["shared", "two"], ["alerted", "three"]] {
+        let session = Id::<rsh_core::ids::kind::Session>::generate(env.as_ref()).to_string();
+        let mut words = vec![session.clone()];
+        let mut objects = Vec::new();
+        for body in bodies {
+            let put = captures
+                .put(Bytes::from_static(body.as_bytes()))
+                .await
+                .map_err(err("put"))?;
+            words.push(put.sha256.to_hex());
+            objects.push(put.sha256);
+        }
+        let manifest = captures
+            .put(Bytes::from(words.join(" ")))
+            .await
+            .map_err(err("put manifest"))?
+            .sha256;
+        let new = NewRecording {
+            session_id: session.clone(),
+            aggregate: false,
+            manifest_sha256: manifest.to_hex(),
+            last_event: rsh_core::Timestamp::now(env.as_ref()),
+            source_ip: Some("203.0.113.7".parse().map_err(err("ip"))?),
+            marks_reoffers: true,
+        };
+        for first in [true, false] {
+            let done = register_recording(&state, "t", &new)
+                .await
+                .map_err(err("register"))?;
+            if done != first {
+                return Err(format!("register: {done} on attempt, expected {first}"));
+            }
+        }
+        recorded.push((session, manifest, objects));
+    }
+    env.advance(40 * day);
+    let jobs = Jobs {
+        events: &events,
+        state: &state,
+        objects: Buckets::new()
+            .with(ObjectKind::Capture, &captures)
+            .reading(&Words),
+        policy: &policy,
+        actor: "system:retention",
+    };
+    let alerted = recorded.get(2).ok_or("three")?.0.clone();
+    let now = rsh_core::Timestamp::now(env.as_ref());
+    let alert = AlertDetails {
+        id: Id::generate(env.as_ref()),
+        rule: "r".into(),
+        title: "t".into(),
+        severity: Severity::High,
+        status: "open".into(),
+        raised_at: now,
+        last_seen: now,
+        occurrences: 1,
+        sessions: vec![alerted],
+        decoy_id: None,
+        decoys: vec![],
+        source_ip: None,
+        sources: vec![],
+        actor_id: None,
+        actors: vec![],
+        reasons: vec![],
+        dedup_key: None,
+        summary: None,
+        decoy_exposure: None,
+        exposure_correlation: None,
+        assignee: None,
+        acknowledged_by: None,
+        acknowledged_at: None,
+        closed_by: None,
+        closed_at: None,
+        close_reason: None,
+        close_comment: None,
+        case_id: None,
+        suppressed_by: None,
+        sessions_total: None,
+        sessions_cut: Some(false),
+    };
+    state.create("t", &alert).await.map_err(err("alert"))?;
+
+    let mut walk = jobs.listing_walk();
+    while !walk.done() {
+        jobs.list_recordings_step(&mut walk)
+            .await
+            .map_err(err("list"))?;
+    }
+    let preview = jobs.expiry_preview().await.map_err(err("preview"))?;
+    if preview.captures != 2 {
+        return Err(format!("preview counts {}", preview.captures));
+    }
+    let mut walk = jobs.recording_walk();
+    while !walk.done() {
+        jobs.expire_recordings_step(&mut walk, false, &Default::default(), None)
+            .await
+            .map_err(err("expire"))?;
+    }
+    let report = &walk.report;
+    if (report.deleted, report.kept_severity, report.blocked_by) != (2, 1, 0) {
+        return Err(format!("expiry: {report:?}"));
+    }
+    jobs.record_recording_expiry(report)
+        .await
+        .map_err(err("record"))?;
+    for (i, (_, manifest, objects)) in recorded.iter().enumerate() {
+        for object in objects.iter().chain([manifest]) {
+            let there = captures.head(object).await.map_err(err("head"))?.is_some();
+            if there != (i == 2) {
+                return Err(format!("recording {i}: {object} there: {there}"));
+            }
+        }
+    }
+    let mut unnamed = UnnamedWalk::default();
+    while !unnamed.done {
+        jobs.count_unnamed_step(&mut unnamed)
+            .await
+            .map_err(err("unnamed"))?;
+    }
+    if unnamed.objects != 0 {
+        return Err(format!("unnamed: {unnamed:?}"));
+    }
+    state.close().await;
     Ok(())
 }

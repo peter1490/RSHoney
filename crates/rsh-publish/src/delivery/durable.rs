@@ -14,15 +14,15 @@
 //! in memory where there is one. A line that cannot be parsed when a journal is replayed (a
 //! write cut by a crash) is skipped and counted. Paths come from operator configuration only.
 
-use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
+use super::letters::{Letters, Superseded};
 use super::{DeadLetter, DeadLetterStore, DeliveryLog, DeliveryRecord};
 
 fn default_prefix() -> String {
@@ -86,8 +86,68 @@ fn invalid(msg: &str) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.to_owned())
 }
 
-fn open_append(path: &Path) -> std::io::Result<File> {
+/// Opens `path` for appending, first repairing a last line a crash left unterminated, so that
+/// the next record starts on a line of its own. One process writes a log.
+fn open_append(path: &Path, max_line: usize) -> std::io::Result<File> {
+    repair_tail(path, max_line)?;
     OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// A complete record that only lacks its newline is kept and terminated; a partial one is cut
+/// off. A tail longer than any line that is read is terminated, not judged. Every complete line
+/// before it stays as it is. Nothing of the content is logged: a dead letter holds item bodies.
+fn repair_tail(path: &Path, max_line: usize) -> std::io::Result<()> {
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    // Where the last line starts: just after the last newline, searched from the end.
+    let mut start = len;
+    let mut chunk = vec![0u8; 64 * 1024];
+    while start > 0 {
+        let n = usize::try_from(start).map_or(chunk.len(), |s| s.min(chunk.len()));
+        let from = start.saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+        let Some(buf) = chunk.get_mut(..n) else {
+            break;
+        };
+        file.seek(SeekFrom::Start(from))?;
+        file.read_exact(buf)?;
+        if let Some(i) = buf.iter().rposition(|&b| b == b'\n') {
+            start = from
+                .saturating_add(u64::try_from(i).unwrap_or(u64::MAX))
+                .saturating_add(1);
+            break;
+        }
+        start = from;
+    }
+    let tail = len.saturating_sub(start);
+    if tail == 0 {
+        return Ok(());
+    }
+    let keep = if tail > u64::try_from(max_line).unwrap_or(u64::MAX) {
+        true
+    } else {
+        file.seek(SeekFrom::Start(start))?;
+        let mut line = Vec::new();
+        (&mut file).take(tail).read_to_end(&mut line)?;
+        serde_json::from_slice::<serde_json::Value>(&line).is_ok_and(|v| v.is_object())
+    };
+    if keep {
+        file.seek(SeekFrom::End(0))?;
+        file.write_all(b"\n")?;
+        tracing::warn!(path = %path.display(), bytes = tail, "terminated an unfinished last line");
+    } else {
+        file.set_len(start)?;
+        tracing::warn!(
+            path = %path.display(),
+            offset = start,
+            bytes = tail,
+            "dropped a partial last record"
+        );
+    }
+    file.sync_data()
 }
 
 /// Calls `f` with every line of `path` up to `max_line` bytes (longer lines are skipped and
@@ -142,6 +202,24 @@ fn json_line<T: Serialize>(v: &T) -> Option<Vec<u8>> {
 struct LogFile {
     file: File,
     size: u64,
+    /// A write failed and may have left part of a line.
+    torn: bool,
+}
+
+/// Appends `line`, on a fresh line when the write before it failed part-way. Returns the number
+/// of bytes written.
+fn append_line(file: &mut File, torn: &mut bool, line: &[u8]) -> std::io::Result<u64> {
+    let mut written = u64::try_from(line.len()).unwrap_or(u64::MAX);
+    if *torn {
+        file.write_all(b"\n")?;
+        written = written.saturating_add(1);
+        *torn = false;
+    }
+    if let Err(e) = file.write_all(line) {
+        *torn = true;
+        return Err(e);
+    }
+    Ok(written)
 }
 
 /// A delivery log in rotated JSON-lines files.
@@ -174,10 +252,14 @@ impl FileDeliveryLog {
         }
         std::fs::create_dir_all(&cfg.dir)?;
         let path = Self::path_of(&cfg, 0);
-        let file = open_append(&path)?;
+        let file = open_append(&path, cfg.max_line_bytes)?;
         let size = file.metadata()?.len();
         Ok(Self {
-            current: Mutex::new(LogFile { file, size }),
+            current: Mutex::new(LogFile {
+                file,
+                size,
+                torn: false,
+            }),
             cfg,
             written: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
@@ -217,7 +299,11 @@ impl FileDeliveryLog {
                 .write(true)
                 .truncate(true)
                 .open(&path)?;
-            *cur = LogFile { file: f, size: 0 };
+            *cur = LogFile {
+                file: f,
+                size: 0,
+                torn: false,
+            };
             return Ok(());
         }
         let oldest = Self::path_of(&self.cfg, self.cfg.max_files);
@@ -231,8 +317,12 @@ impl FileDeliveryLog {
             }
         }
         std::fs::rename(Self::path_of(&self.cfg, 0), Self::path_of(&self.cfg, 1))?;
-        let file = open_append(&Self::path_of(&self.cfg, 0))?;
-        *cur = LogFile { file, size: 0 };
+        let file = open_append(&Self::path_of(&self.cfg, 0), self.cfg.max_line_bytes)?;
+        *cur = LogFile {
+            file,
+            size: 0,
+            torn: false,
+        };
         Ok(())
     }
 
@@ -242,11 +332,12 @@ impl FileDeliveryLog {
         if cur.size > 0 && cur.size.saturating_add(len) > self.cfg.max_file_bytes {
             self.rotate(&mut cur)?;
         }
-        cur.file.write_all(line)?;
+        let LogFile { file, size, torn } = &mut *cur;
+        let written = append_line(file, torn, line)?;
+        *size = size.saturating_add(written);
         if self.cfg.sync {
-            cur.file.sync_data()?;
+            file.sync_data()?;
         }
-        cur.size = cur.size.saturating_add(len);
         Ok(())
     }
 
@@ -348,8 +439,11 @@ enum JournalOp {
 struct Journal {
     file: File,
     size: u64,
+    /// Size right after the last compaction.
+    compacted: u64,
+    torn: bool,
     next_seq: u64,
-    live: BTreeMap<u64, DeadLetter>,
+    live: Letters,
 }
 
 /// A durable dead-letter store: a journal on disk, replayed when opened.
@@ -379,7 +473,7 @@ impl FileDeadLetters {
         }
         std::fs::create_dir_all(&cfg.dir)?;
         let path = Self::journal_path(&cfg);
-        let mut live: BTreeMap<u64, DeadLetter> = BTreeMap::new();
+        let mut live = Letters::default();
         let mut next_seq = 1u64;
         let mut corrupt = 0u64;
         let skipped = for_each_line(
@@ -392,7 +486,7 @@ impl FileDeadLetters {
                 }
                 Ok(JournalOp::Take { seqs }) => {
                     for s in seqs {
-                        live.remove(&s);
+                        live.remove(s);
                     }
                 }
                 Err(_) => corrupt = corrupt.saturating_add(1),
@@ -400,18 +494,17 @@ impl FileDeadLetters {
         )?;
         corrupt = corrupt.saturating_add(skipped);
         let mut dropped = 0u64;
-        while live.len() > cfg.capacity.max(1) {
-            if live.pop_first().is_none() {
-                break;
-            }
+        while live.len() > cfg.capacity.max(1) && live.evict_oldest().is_some() {
             dropped = dropped.saturating_add(1);
         }
-        let file = open_append(&path)?;
+        let file = open_append(&path, cfg.max_line_bytes)?;
         let size = file.metadata()?.len();
         let store = Self {
             inner: Mutex::new(Journal {
                 file,
                 size,
+                compacted: 0,
+                torn: false,
                 next_seq,
                 live,
             }),
@@ -456,7 +549,7 @@ impl FileDeadLetters {
 
     /// A copy of the stored letters, oldest first.
     pub fn snapshot(&self) -> Vec<DeadLetter> {
-        self.inner.lock().live.values().cloned().collect()
+        self.inner.lock().live.snapshot()
     }
 
     /// Rewrites the journal with the live letters only.
@@ -468,15 +561,14 @@ impl FileDeadLetters {
     fn compact(&self, j: &mut Journal) -> std::io::Result<()> {
         let path = self.path();
         let tmp = self.cfg.dir.join(format!("{}.journal.tmp", self.cfg.name));
+        // The file written here stays open and becomes the journal: opening it again after the
+        // rename could fail, and what is written after that would go to the file replaced.
+        let mut f = OpenOptions::new().create(true).append(true).open(&tmp)?;
         {
-            let mut f = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp)?;
-            for (seq, letter) in &j.live {
+            f.set_len(0)?;
+            for (seq, letter) in j.live.iter() {
                 let op = JournalOp::Put {
-                    seq: *seq,
+                    seq,
                     letter: Box::new(letter.clone()),
                 };
                 if let Some(line) = json_line(&op) {
@@ -485,14 +577,16 @@ impl FileDeadLetters {
             }
             f.sync_all()?;
         }
+        let size = f.metadata()?.len();
         std::fs::rename(&tmp, &path)?;
         if let Ok(d) = File::open(&self.cfg.dir) {
             // Directory sync makes the rename durable where the platform supports it.
             let _ = d.sync_all();
         }
-        let file = open_append(&path)?;
-        j.size = file.metadata()?.len();
-        j.file = file;
+        j.size = size;
+        j.compacted = size;
+        j.torn = false;
+        j.file = f;
         Ok(())
     }
 
@@ -501,25 +595,27 @@ impl FileDeadLetters {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        let res = j.file.write_all(&line).and_then(|()| {
-            if self.cfg.sync {
-                j.file.sync_data()
-            } else {
-                Ok(())
-            }
+        let sync = self.cfg.sync;
+        let Journal {
+            file, size, torn, ..
+        } = j;
+        let res = append_line(file, torn, &line).and_then(|written| {
+            *size = size.saturating_add(written);
+            if sync { file.sync_data() } else { Ok(()) }
         });
-        match res {
-            Ok(()) => {
-                j.size = j
-                    .size
-                    .saturating_add(u64::try_from(line.len()).unwrap_or(u64::MAX));
-            }
-            Err(e) => {
-                self.write_errors.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(error = %e.kind(), "dead-letter journal write failed");
-            }
+        if let Err(e) = res {
+            self.write_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(error = %e.kind(), "dead-letter journal write failed");
         }
+    }
+
+    /// Compacts a journal that has grown past the limit. Only call it when `live` reflects
+    /// every operation appended: what is not in `live` is not rewritten.
+    fn compact_if_large(&self, j: &mut Journal) {
+        // Also at least twice what the last rewrite left, so that a large live set is not
+        // rewritten on every operation.
         if j.size > self.cfg.compact_after_bytes
+            && j.size > j.compacted.saturating_mul(2)
             && let Err(e) = self.compact(j)
         {
             self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -531,45 +627,50 @@ impl FileDeadLetters {
 impl DeadLetterStore for FileDeadLetters {
     fn put(&self, letter: DeadLetter) {
         let mut j = self.inner.lock();
-        let mut evicted = Vec::new();
-        while j.live.len() >= self.cfg.capacity.max(1) {
-            let Some((seq, _)) = j.live.pop_first() else {
-                break;
-            };
-            evicted.push(seq);
-            self.dropped.fetch_add(1, Ordering::Relaxed);
-        }
-        if !evicted.is_empty() {
-            self.append(&mut j, &JournalOp::Take { seqs: evicted });
-        }
         let seq = j.next_seq;
         j.next_seq = j.next_seq.saturating_add(1);
+        // The new letter is written first: a crash leaves a duplicate, which replay resolves,
+        // never a gap.
         let op = JournalOp::Put {
             seq,
             letter: Box::new(letter.clone()),
         };
         self.append(&mut j, &op);
-        j.live.insert(seq, letter);
+        let mut gone = Vec::new();
+        for change in j.live.insert(seq, letter) {
+            match change {
+                Superseded::Removed(old) => gone.push(old),
+                Superseded::Trimmed(old, rest) => {
+                    let op = JournalOp::Put {
+                        seq: old,
+                        letter: Box::new(rest),
+                    };
+                    self.append(&mut j, &op);
+                }
+            }
+        }
+        while j.live.len() > self.cfg.capacity.max(1) {
+            let Some(old) = j.live.evict_oldest() else {
+                break;
+            };
+            gone.push(old);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+        // Journaled in chunks so one line stays small.
+        for chunk in gone.chunks(10_000) {
+            self.append(
+                &mut j,
+                &JournalOp::Take {
+                    seqs: chunk.to_vec(),
+                },
+            );
+        }
+        self.compact_if_large(&mut j);
     }
 
     fn take(&self, destination: Option<&str>) -> Vec<DeadLetter> {
         let mut j = self.inner.lock();
-        let seqs: Vec<u64> = j
-            .live
-            .iter()
-            .filter(|(_, d)| destination.is_none_or(|n| d.destination == n))
-            .map(|(s, _)| *s)
-            .collect();
-        if seqs.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::with_capacity(seqs.len());
-        for s in &seqs {
-            if let Some(d) = j.live.remove(s) {
-                out.push(d);
-            }
-        }
-        // Journaled in chunks so one line stays small.
+        let (seqs, out): (Vec<u64>, Vec<DeadLetter>) = j.live.take(destination).into_iter().unzip();
         for chunk in seqs.chunks(10_000) {
             self.append(
                 &mut j,
@@ -578,10 +679,40 @@ impl DeadLetterStore for FileDeadLetters {
                 },
             );
         }
+        self.compact_if_large(&mut j);
         out
     }
 
     fn len(&self) -> usize {
         self.inner.lock().live.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The disk filling up part-way through a line must not cost the line after it too.
+    #[test]
+    fn a_failed_write_does_not_take_the_next_line_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("x.jsonl");
+        std::fs::write(&path, b"{}\n").unwrap();
+        let mut torn = false;
+        // A handle that cannot be written to stands for the write that fails.
+        let mut read_only = File::open(&path).unwrap();
+        assert!(append_line(&mut read_only, &mut torn, b"{\"a\":1}\n").is_err());
+        assert!(torn);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(b"{\"a\"").unwrap();
+        assert_eq!(
+            append_line(&mut file, &mut torn, b"{\"b\":2}\n").unwrap(),
+            9
+        );
+        assert!(!torn);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{}\n{\"a\"\n{\"b\":2}\n"
+        );
     }
 }

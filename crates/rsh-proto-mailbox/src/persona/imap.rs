@@ -40,6 +40,8 @@ pub const IMAP_VERBS: &[&str] = &[
     "UNSELECT",
     "EXPUNGE",
     "SEARCH",
+    "SORT",
+    "THREAD",
     "FETCH",
     "STORE",
     "COPY",
@@ -49,6 +51,14 @@ pub const IMAP_VERBS: &[&str] = &[
     "GETQUOTAROOT",
     "SETQUOTA",
     "COMPRESS",
+    "GETACL",
+    "SETACL",
+    "DELETEACL",
+    "LISTRIGHTS",
+    "MYRIGHTS",
+    "GETMETADATA",
+    "SETMETADATA",
+    "NOTIFY",
 ];
 
 /// Complete description of one IMAP product build as served by one decoy.
@@ -119,6 +129,184 @@ pub struct ImapPersona {
     /// COMPRESS (RFC 4978). Required when COMPRESS=DEFLATE is advertised.
     #[serde(default)]
     pub compress: Option<ImapCompress>,
+    /// SORT and THREAD (RFC 5256). Required when SORT or THREAD= is advertised.
+    #[serde(default)]
+    pub sort: Option<ImapSort>,
+    /// Access control lists (RFC 4314). Required when ACL is advertised.
+    #[serde(default)]
+    pub acl: Option<ImapAcl>,
+    /// Annotations (RFC 5464). Required when METADATA or METADATA-SERVER is advertised.
+    #[serde(default)]
+    pub metadata: Option<ImapMetadata>,
+    /// Notifications (RFC 5465). Required when NOTIFY is advertised.
+    #[serde(default)]
+    pub notify: Option<ImapNotify>,
+}
+
+/// NOTIFY (RFC 5465).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapNotify {
+    /// The event types the server offers, as BADEVENT lists them.
+    pub events: Vec<String>,
+    /// How often the store is looked at while the client is silent.
+    pub poll_secs: u64,
+    /// Tagged OK of NOTIFY.
+    pub ok: ImapReply,
+    /// An event type the server does not offer (`{arg}`: those it does).
+    pub bad_event: ImapReply,
+    /// Events that may not be asked for together (RFC 5465 §5).
+    pub bad_arguments: ImapReply,
+    /// More mailboxes than `limits.notify_mailboxes_max`.
+    pub too_complex: ImapReply,
+}
+
+/// METADATA (RFC 5464): the server annotations the product has, what a client may change, and
+/// the responses. With `METADATA-SERVER` alone there are no mailbox annotations.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapMetadata {
+    /// Annotations of the server, e.g. `/shared/admin`.
+    #[serde(default)]
+    pub server_entries: BTreeMap<String, String>,
+    /// Whether a client may set server annotations (they stay with its principal).
+    pub server_writable: bool,
+    /// Entries no client may set.
+    #[serde(default)]
+    pub read_only: Vec<String>,
+    /// Whether `/private` entries can be set.
+    pub private: bool,
+    /// Whether GETMETADATA reports a named entry without a value as `NIL` (otherwise it is
+    /// left out).
+    pub absent_as_nil: bool,
+    /// Largest value in octets.
+    pub max_value: u64,
+    /// Most entries of one mailbox (or of the server) a client may hold.
+    pub max_entries: usize,
+    /// Tagged OK of GETMETADATA.
+    pub get_ok: ImapReply,
+    /// Tagged OK of a GETMETADATA that left values out because of MAXSIZE (`{limit}`: the
+    /// largest of them).
+    pub get_longentries: ImapReply,
+    /// Tagged OK of SETMETADATA.
+    pub set_ok: ImapReply,
+    /// An entry name that is not valid.
+    pub bad_entry: ImapReply,
+    /// An entry, or the server, that may not be changed.
+    pub denied: ImapReply,
+    /// A value above `max_value` (`{limit}`).
+    pub too_big: ImapReply,
+    /// More entries than `max_entries`.
+    pub too_many: ImapReply,
+    /// A `/private` entry where `private` is false.
+    pub no_private: ImapReply,
+    /// The store cannot keep the change.
+    pub refused: ImapReply,
+}
+
+/// ACL (RFC 4314): which rights the server knows, what the owner of a mailbox has, and the
+/// responses. Rights are single lowercase letters or digits. `RIGHTS=` is part of the
+/// capability list.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapAcl {
+    /// Every right the server accepts, in the order it lists them.
+    pub rights: String,
+    /// Virtual rights of RFC 2086 (RFC 4314 §2.1.1), each with the rights it stands for,
+    /// e.g. `c: kx`.
+    #[serde(default)]
+    pub virtual_rights: BTreeMap<String, String>,
+    /// The owner's rights on a mailbox whose list was never changed.
+    pub owner_rights: String,
+    /// Rights the owner always has, whatever the list says.
+    #[serde(default)]
+    pub owner_always: String,
+    /// Rights any other identifier is always granted.
+    #[serde(default)]
+    pub others_always: String,
+    /// The groups LISTRIGHTS offers; the rights of one group are granted only together.
+    pub listrights_optional: Vec<String>,
+    /// Keep the entry of an identifier left without any right.
+    #[serde(default)]
+    pub keep_empty_entries: bool,
+    /// Tagged OK of GETACL.
+    pub getacl_ok: ImapReply,
+    /// Tagged OK of SETACL.
+    pub setacl_ok: ImapReply,
+    /// Tagged OK of DELETEACL.
+    pub deleteacl_ok: ImapReply,
+    /// Tagged OK of LISTRIGHTS.
+    pub listrights_ok: ImapReply,
+    /// Tagged OK of MYRIGHTS.
+    pub myrights_ok: ImapReply,
+    /// SETACL with a right the server does not know (`{arg}`).
+    pub bad_rights: ImapReply,
+    /// An identifier that is empty, too long or not text.
+    pub bad_identifier: ImapReply,
+    /// A command lacking a right on a mailbox the user can list. Without the `l` right the
+    /// reply is `errors.no_such_mailbox`.
+    pub denied: ImapReply,
+    /// The list cannot be stored (too many entries, or the store keeps none).
+    pub refused: ImapReply,
+}
+
+/// SORT and THREAD responses (RFC 5256). Which of the commands and threading algorithms exist
+/// is decided by the capability list (`SORT`, `THREAD=ORDEREDSUBJECT`, `THREAD=REFERENCES`);
+/// charsets are those of `search`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImapSort {
+    /// Tagged OK of SORT.
+    pub sort_ok: ImapReply,
+    /// Tagged OK of THREAD.
+    pub thread_ok: ImapReply,
+}
+
+impl ImapAcl {
+    fn validate(&self) -> Result<(), PersonaError> {
+        let right = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+        let mut seen = String::new();
+        for c in self.rights.chars() {
+            if !right(c) || seen.contains(c) {
+                return Err(perr(
+                    "acl.rights",
+                    "lowercase letters and digits, each once",
+                ));
+            }
+            seen.push(c);
+        }
+        if seen.is_empty() {
+            return Err(perr("acl.rights", "must not be empty"));
+        }
+        for (name, members) in &self.virtual_rights {
+            let known = name.chars().count() == 1 && self.rights.contains(name.as_str());
+            let real = !members.is_empty()
+                && members.chars().all(|c| {
+                    self.rights.contains(c) && !self.virtual_rights.contains_key(&c.to_string())
+                });
+            if !known || !real {
+                return Err(perr(
+                    "acl.virtual_rights",
+                    "one right of `rights` standing for others that are not virtual",
+                ));
+            }
+        }
+        let listed = [
+            ("acl.owner_rights", &self.owner_rights),
+            ("acl.owner_always", &self.owner_always),
+            ("acl.others_always", &self.others_always),
+        ];
+        let groups = self
+            .listrights_optional
+            .iter()
+            .map(|g| ("acl.listrights_optional", g));
+        for (path, s) in listed.into_iter().chain(groups) {
+            if !s.chars().all(|c| self.rights.contains(c)) {
+                return Err(perr(path, "names a right that `rights` does not list"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// QUOTA responses (RFC 9208). The store reports usage and the limit
@@ -165,6 +353,11 @@ pub struct ImapCondstore {
     /// Most ranges listed in one VANISHED response; the rest of the list is dropped.
     #[serde(default = "default_vanished_ranges")]
     pub vanished_ranges_max: usize,
+    /// Tagged OK of an EXPUNGE or UID EXPUNGE that removed messages once QRESYNC is enabled
+    /// (`{modseq}`: the new highest mod-sequence, RFC 7162 §3.2.7). Absent:
+    /// `replies.expunge_ok`.
+    #[serde(default)]
+    pub expunge_ok: Option<ImapReply>,
 }
 
 fn default_vanished_ranges() -> usize {
@@ -347,8 +540,27 @@ pub struct ImapLimits {
     pub mime_depth_max: usize,
     /// MIME parts parsed per message.
     pub mime_parts_max: usize,
-    /// Message bytes one SEARCH may scan for text keys.
+    /// Message bytes one SEARCH may scan for text keys, and header bytes one SORT or THREAD
+    /// may read.
     pub search_scan_bytes_max: u64,
+    /// Messages one SORT or THREAD orders; further matches are left out.
+    #[serde(default = "default_sort_messages")]
+    pub sort_messages_max: usize,
+    /// Bytes read of each message for its header by SORT and THREAD.
+    #[serde(default = "default_sort_header_bytes")]
+    pub sort_header_bytes_max: u64,
+    /// Entries of one access control list (ACL).
+    #[serde(default = "default_acl_entries")]
+    pub acl_entries_max: usize,
+    /// Mailboxes one NOTIFY may watch.
+    #[serde(default = "default_notify_mailboxes")]
+    pub notify_mailboxes_max: usize,
+    /// Longest METADATA entry name in bytes.
+    #[serde(default = "default_metadata_entry")]
+    pub metadata_entry_max: usize,
+    /// Longest ACL identifier in bytes.
+    #[serde(default = "default_acl_identifier")]
+    pub acl_identifier_max: usize,
     /// Results of one LIST or LSUB.
     pub list_results_max: usize,
     /// Longest SASL response line.
@@ -616,6 +828,30 @@ pub struct ImapList {
     pub root_attributes: Vec<String>,
 }
 
+fn default_notify_mailboxes() -> usize {
+    256
+}
+
+fn default_metadata_entry() -> usize {
+    256
+}
+
+fn default_acl_entries() -> usize {
+    64
+}
+
+fn default_acl_identifier() -> usize {
+    128
+}
+
+fn default_sort_messages() -> usize {
+    10_000
+}
+
+fn default_sort_header_bytes() -> u64 {
+    32 * 1024
+}
+
 fn default_root_attributes() -> Vec<String> {
     vec!["\\Noselect".into()]
 }
@@ -876,6 +1112,11 @@ pub struct ImapAppend {
     /// are advertised.
     #[serde(default)]
     pub multi_ok_uidplus: Option<ImapReply>,
+    /// A zero-length message: the whole APPEND is cancelled and nothing is stored
+    /// (RFC 3502 §6.3.11). Required when MULTIAPPEND is advertised. Absent: an empty message
+    /// is stored like any other.
+    #[serde(default)]
+    pub empty_message: Option<ImapReply>,
 }
 
 /// Periodic untagged response during IDLE.
@@ -1032,6 +1273,37 @@ impl ImapPersona {
             1 << 34,
         )?;
         check_range(
+            "limits.sort_messages_max",
+            l.sort_messages_max as u64,
+            1,
+            1 << 17,
+        )?;
+        check_range(
+            "limits.sort_header_bytes_max",
+            l.sort_header_bytes_max,
+            256,
+            1 << 20,
+        )?;
+        check_range("limits.acl_entries_max", l.acl_entries_max as u64, 1, 1024)?;
+        check_range(
+            "limits.notify_mailboxes_max",
+            l.notify_mailboxes_max as u64,
+            1,
+            1024,
+        )?;
+        check_range(
+            "limits.metadata_entry_max",
+            l.metadata_entry_max as u64,
+            16,
+            1024,
+        )?;
+        check_range(
+            "limits.acl_identifier_max",
+            l.acl_identifier_max as u64,
+            1,
+            1024,
+        )?;
+        check_range(
             "limits.list_results_max",
             l.list_results_max as u64,
             1,
@@ -1117,6 +1389,12 @@ impl ImapPersona {
                 "required when MULTIAPPEND and UIDPLUS are advertised",
             ));
         }
+        if advertises("MULTIAPPEND") && self.append.empty_message.is_none() {
+            return Err(perr(
+                "append.empty_message",
+                "required when MULTIAPPEND is advertised",
+            ));
+        }
         let checks = &self.syntax.check_order;
         for c in [ImapCheck::Enabled, ImapCheck::State, ImapCheck::Arguments] {
             if checks.iter().filter(|x| **x == c).count() != 1 {
@@ -1170,6 +1448,50 @@ impl ImapPersona {
                 "compress",
                 "required when COMPRESS=DEFLATE is advertised",
             ));
+        }
+        let sorts = advertises("SORT")
+            || advertises("THREAD=ORDEREDSUBJECT")
+            || advertises("THREAD=REFERENCES");
+        if sorts && self.sort.is_none() {
+            return Err(perr("sort", "required when SORT or THREAD= is advertised"));
+        }
+        if advertises("ACL") && self.acl.is_none() {
+            return Err(perr("acl", "required when ACL is advertised"));
+        }
+        if let Some(a) = &self.acl {
+            a.validate()?;
+        }
+        if (advertises("METADATA") || advertises("METADATA-SERVER")) && self.metadata.is_none() {
+            return Err(perr(
+                "metadata",
+                "required when METADATA or METADATA-SERVER is advertised",
+            ));
+        }
+        if advertises("NOTIFY") && self.notify.is_none() {
+            return Err(perr("notify", "required when NOTIFY is advertised"));
+        }
+        if let Some(n) = &self.notify {
+            check_range("notify.poll_secs", n.poll_secs, 1, 3600)?;
+            let mut mask = 0u8;
+            for (i, e) in n.events.iter().enumerate() {
+                let Some(bit) = crate::imap::event_bit(e) else {
+                    return Err(perr(
+                        format!("notify.events[{i}]"),
+                        "not an event type of RFC 5465",
+                    ));
+                };
+                mask |= bit;
+            }
+            if (mask & 1 != 0) != (mask & 2 != 0) {
+                return Err(perr(
+                    "notify.events",
+                    "MessageNew and MessageExpunge go together",
+                ));
+            }
+        }
+        if let Some(m) = &self.metadata {
+            check_range("metadata.max_value", m.max_value, 1, 1 << 20)?;
+            check_range("metadata.max_entries", m.max_entries as u64, 1, 1024)?;
         }
         if let Some(q) = &self.quota
             && q.root.contains(['\r', '\n', '"', '\\'])
@@ -1342,12 +1664,50 @@ impl ImapPersona {
         }
         if let Some(c) = &self.condstore {
             f("condstore.modified", true, &c.modified);
+            if let Some(r) = &c.expunge_ok {
+                f("condstore.expunge_ok", true, r);
+            }
         }
         if let Some(r) = &self.fetch.unknown_cte {
             f("fetch.unknown_cte", true, r);
         }
         if let Some(r) = &self.append.multi_ok_uidplus {
             f("append.multi_ok_uidplus", true, r);
+        }
+        if let Some(r) = &self.append.empty_message {
+            f("append.empty_message", true, r);
+        }
+        if let Some(s) = &self.sort {
+            f("sort.sort_ok", true, &s.sort_ok);
+            f("sort.thread_ok", true, &s.thread_ok);
+        }
+        if let Some(a) = &self.acl {
+            f("acl.getacl_ok", true, &a.getacl_ok);
+            f("acl.setacl_ok", true, &a.setacl_ok);
+            f("acl.deleteacl_ok", true, &a.deleteacl_ok);
+            f("acl.listrights_ok", true, &a.listrights_ok);
+            f("acl.myrights_ok", true, &a.myrights_ok);
+            f("acl.bad_rights", true, &a.bad_rights);
+            f("acl.bad_identifier", true, &a.bad_identifier);
+            f("acl.denied", true, &a.denied);
+            f("acl.refused", true, &a.refused);
+        }
+        if let Some(m) = &self.metadata {
+            f("metadata.get_ok", true, &m.get_ok);
+            f("metadata.get_longentries", true, &m.get_longentries);
+            f("metadata.set_ok", true, &m.set_ok);
+            f("metadata.bad_entry", true, &m.bad_entry);
+            f("metadata.denied", true, &m.denied);
+            f("metadata.too_big", true, &m.too_big);
+            f("metadata.too_many", true, &m.too_many);
+            f("metadata.no_private", true, &m.no_private);
+            f("metadata.refused", true, &m.refused);
+        }
+        if let Some(n) = &self.notify {
+            f("notify.ok", true, &n.ok);
+            f("notify.bad_event", true, &n.bad_event);
+            f("notify.bad_arguments", true, &n.bad_arguments);
+            f("notify.too_complex", true, &n.too_complex);
         }
         if let Some(q) = &self.quota {
             f("quota.ok", true, &q.ok);

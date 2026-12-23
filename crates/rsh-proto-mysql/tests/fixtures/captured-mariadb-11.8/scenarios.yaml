@@ -1,0 +1,139 @@
+# Client actions against MariaDB 11.8 (see PROVENANCE.md). The tables were created by a
+# scenario that is not replayed: the engine runs no DDL; the test's responder holds them.
+format: rsh-mysql-scenarios/1
+scenarios:
+  - id: maria-capabilities
+    description: "a client that clears CLIENT_MYSQL and asks for every extension"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [progress, stmt_bulk_operations, extended_metadata, cache_metadata, bulk_unit_results] }
+      - query: "SELECT 1"
+      - command: { hex: "01", read: close }
+  - id: maria-bulk
+    description: "COM_STMT_BULK_EXECUTE: the combined reply, NULL and DEFAULT, an insert that fails in the middle"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [stmt_bulk_operations] }
+      - prepare: "INSERT INTO rshlab.t (v, n) VALUES (?, ?)"
+      - bulk: { rows: [["a", "1"], ["b", "2"], ["c", null]] }
+      - bulk: { rows: [["d", "$default"]] }
+      - bulk: { rows: [["e", "1"], ["a", "2"], ["f", "3"]] }
+      - query: "SELECT id, v, n FROM rshlab.t ORDER BY id"
+      - bulk: { rows: [] }
+      - stmt_close: {}
+      - prepare: "UPDATE rshlab.t SET n = ? WHERE v = ?"
+      - bulk: { rows: [["10", "a"], ["20", "zz"], ["30", "b"]] }
+      - stmt_close: {}
+      - prepare: "SELECT ?"
+      - bulk: { rows: [["x"]] }
+      - stmt_close: {}
+      - query: "SELECT 1"
+      - command: { hex: "01", read: close }
+  - id: maria-bulk-unit
+    description: "bulk with SEND_UNIT_RESULTS"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [stmt_bulk_operations, bulk_unit_results] }
+      - prepare: "INSERT INTO rshlab.t (v, n) VALUES (?, ?)"
+      - bulk: { flags: 192, rows: [["u1", "1"], ["u2", "2"]] }
+      - bulk: { flags: 192, rows: [["u3", "1"], ["u1", "2"], ["u4", "3"]] }
+      - stmt_close: {}
+      - prepare: "UPDATE rshlab.t SET n = ? WHERE v = ?"
+      - bulk: { flags: 192, rows: [["100", "u1"], ["200", "nope"]] }
+      - stmt_close: {}
+      - command: { hex: "01", read: close }
+  - id: maria-bulk-without-extension
+    description: "bulk from a client that did not ask for it, and the unit flag without its capability"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [] }
+      - prepare: "INSERT INTO rshlab.t (v, n) VALUES (?, ?)"
+      - bulk: { rows: [["n1", "1"]] }
+      - query: "SELECT 1"
+      - command: { hex: "01", read: close }
+  - id: maria-bulk-unit-without-extension
+    description: "SEND_UNIT_RESULTS from a client that asked for bulk only"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [stmt_bulk_operations] }
+      - prepare: "INSERT INTO rshlab.t (v, n) VALUES (?, ?)"
+      - bulk: { flags: 192, rows: [["n2", "1"]] }
+      - query: "SELECT 1"
+      - command: { hex: "01", read: close }
+  - id: maria-cache-metadata
+    description: "repeated executions under MARIADB_CLIENT_CACHE_METADATA"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [cache_metadata] }
+      - query: "SELECT 1"
+      - prepare: "SELECT id, v FROM rshlab.t WHERE id = ?"
+      - execute: { params: ["1"], idle: true }
+      - execute: { params: ["1"], idle: true }
+      - execute: { params: ["2"], idle: true }
+      - execute: { params: ["999"], idle: true }
+      - execute: { params: ["1"], idle: true }
+      - execute: { params: ["1"], cursor: true }
+      - fetch: { rows: 10 }
+      - stmt_close: {}
+      - prepare: "SELECT ?"
+      - execute: { params: ["a"], idle: true }
+      - execute: { params: ["bbbbbbbbbbbbbbbbbbbb"], idle: true }
+      - execute: { params: ["c"], idle: true }
+      - stmt_close: {}
+      - query: "SHOW DATABASES"
+      - command: { hex: "01", read: close }
+  - id: maria-cache-metadata-eof
+    description: "the same without deprecate_eof"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, caps: [long_flag, local_files, protocol_41, interactive, transactions, secure_connection, multi_statements, multi_results, ps_multi_results, plugin_auth, connect_attrs, plugin_auth_lenenc_client_data, can_handle_expired_passwords, session_track], ext: [cache_metadata] }
+      - query: "SELECT 1"
+      - prepare: "SELECT id, v FROM rshlab.t WHERE id = ?"
+      - execute: { params: ["1"], idle: true }
+      - execute: { params: ["1"], idle: true }
+      - stmt_close: {}
+      - command: { hex: "01", read: close }
+  - id: maria-pipelining
+    description: "statement id 0xFFFFFFFF"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [] }
+      - execute: { params: ["1"], idle: true, last: true }
+      - prepare: "SELECT ?"
+      - execute: { params: ["x"], idle: true, last: true }
+      - prepare: "SELECT * FROM rshlab.no_such_table"
+      - execute: { params: ["x"], idle: true, last: true }
+      - command: { hex: "01", read: close }
+  - id: maria-cursor
+    description: "server-side cursor: fetch, end, fetch after the end, a statement without a result"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [] }
+      - prepare: "SELECT id, v, n FROM rshlab.t WHERE id <= 3 ORDER BY id"
+      - execute: { cursor: true }
+      - fetch: { rows: 2 }
+      - fetch: { rows: 10 }
+      - fetch: { rows: 1 }
+      - execute: { cursor: true }
+      - stmt_reset: {}
+      - fetch: { rows: 1 }
+      - stmt_close: {}
+      - prepare: "SET @rshlab = 1"
+      - execute: { cursor: true }
+      - stmt_close: {}
+      - command: { hex: "01", read: close }
+  - id: maria-extended-metadata
+    description: "column definitions of JSON, UUID, INET and POINT under extended_metadata"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [extended_metadata] }
+      - query: "SELECT j, u, i4, i6, p FROM rshlab.x"
+      - command: { hex: "01", read: close }
+  - id: maria-com-multi-progress
+    description: "COM_MULTI and a progress-reporting client"
+    steps:
+      - greeting: {}
+      - login: { user: root, password: LabRoot-2026, plugin: mysql_native_password, ext: [com_multi, progress] }
+      - command: { hex: "fe0a00000003" }
+      - query: "SELECT 1"
+      - command: { hex: "01", read: close }

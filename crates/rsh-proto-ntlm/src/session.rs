@@ -4,6 +4,8 @@
 
 use std::fmt;
 
+use rsh_base::{MessageProtection, SecurityContext};
+
 use crate::crypto::{Rc4, crc32, hmac_md5, md5};
 use crate::flags::NegotiateFlags;
 use crate::wire::ct_eq;
@@ -121,6 +123,20 @@ impl SessionSecurity {
         }
     }
 
+    /// The state of a session in which `sent` signatures have already been made and
+    /// `received` checked, with the RC4 streams back at their start: how peers continue after
+    /// a SPNEGO mechListMIC ([MS-SPNG] §3.3.5.1). Without extended session security one
+    /// sequence number serves both directions and counts both.
+    pub fn after(mut self, sent: u32, received: u32) -> Self {
+        if self.ess {
+            self.outbound.seq = sent;
+            self.inbound.seq = received;
+        } else {
+            self.outbound.seq = sent.wrapping_add(received);
+        }
+        self
+    }
+
     fn channel(&mut self, outbound: bool) -> &mut Channel {
         // Without ESS a single RC4 state and sequence number serve both directions.
         if outbound || !self.ess {
@@ -201,6 +217,56 @@ impl SessionSecurity {
             Ok(data)
         } else {
             Err(SecurityError::BadSignature)
+        }
+    }
+}
+
+/// The protection a session negotiated for the messages that follow it, as NTLM's GSS wrap
+/// tokens: a 16-octet signature, then the message, sealed when confidentiality was
+/// negotiated (MS-NLMP §3.4).
+#[derive(Debug)]
+pub struct Protection {
+    session: SessionSecurity,
+    level: MessageProtection,
+}
+
+impl Protection {
+    /// `None` when the flags of `session` ask for neither signing nor sealing.
+    pub fn negotiated(session: SessionSecurity) -> Option<Self> {
+        let level = if session.flags.contains(NegotiateFlags::NEGOTIATE_SEAL) {
+            MessageProtection::Seal
+        } else if session.flags.contains(NegotiateFlags::NEGOTIATE_SIGN) {
+            MessageProtection::Sign
+        } else {
+            return None;
+        };
+        Some(Self { session, level })
+    }
+}
+
+impl SecurityContext for Protection {
+    fn protection(&self) -> MessageProtection {
+        self.level
+    }
+
+    fn wrap(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
+        let (body, signature) = match self.level {
+            MessageProtection::Seal => self.session.seal(plain),
+            MessageProtection::Sign => (plain.to_vec(), self.session.sign(plain)),
+        };
+        let mut token = signature.to_vec();
+        token.extend(body);
+        Some(token)
+    }
+
+    fn unwrap(&mut self, token: &[u8]) -> Option<Vec<u8>> {
+        let (signature, body) = token.split_at_checked(16)?;
+        match self.level {
+            MessageProtection::Seal => self.session.unseal(body, signature).ok(),
+            MessageProtection::Sign => {
+                self.session.verify(body, signature).ok()?;
+                Some(body.to_vec())
+            }
         }
     }
 }

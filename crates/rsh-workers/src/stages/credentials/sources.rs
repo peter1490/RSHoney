@@ -221,9 +221,7 @@ impl KeyFile {
             .read_to_string(&mut text)
             .map_err(|e| format!("{shown}: {e}"))?;
         if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_KEY_FILE_BYTES {
-            return Err(format!(
-                "{shown}: larger than {MAX_KEY_FILE_BYTES} bytes"
-            ));
+            return Err(format!("{shown}: larger than {MAX_KEY_FILE_BYTES} bytes"));
         }
         Self::parse(&text, &shown)
     }
@@ -503,7 +501,8 @@ pub struct MemoryDefaultsSource {
 
 impl std::fmt::Debug for MemoryDefaultsSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryDefaultsSource").finish_non_exhaustive()
+        f.debug_struct("MemoryDefaultsSource")
+            .finish_non_exhaustive()
     }
 }
 
@@ -520,7 +519,8 @@ impl DefaultsSource for MemoryDefaultsSource {
     }
 
     fn list(&self) -> Result<DefaultCredentialList, String> {
-        serde_yaml_ng::from_str(&self.yaml).map_err(|_| "invalid default-credential list".to_owned())
+        serde_yaml_ng::from_str(&self.yaml)
+            .map_err(|_| "invalid default-credential list".to_owned())
     }
 }
 

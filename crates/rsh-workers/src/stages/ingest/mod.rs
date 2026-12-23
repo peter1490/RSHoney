@@ -119,9 +119,11 @@ pub fn registration() -> StageRegistration {
             ));
         }
         let cfg = Arc::new(cfg);
-        Ok(Arc::new(move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
-            Ok(Box::new(Ingest::new(cfg.clone())))
-        }) as Arc<dyn crate::stage::LaneFactory>)
+        Ok(Arc::new(
+            move |_lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
+                Ok(Box::new(Ingest::new(cfg.clone())))
+            },
+        ) as Arc<dyn crate::stage::LaneFactory>)
     })
 }
 
@@ -191,11 +193,7 @@ impl Stage for Ingest {
             item.quarantine(
                 NAME,
                 codes::OVERSIZE,
-                format!(
-                    "{} bytes, limit {}",
-                    bytes.len(),
-                    self.cfg.max_event_bytes
-                ),
+                format!("{} bytes, limit {}", bytes.len(), self.cfg.max_event_bytes),
             );
             return Ok(());
         }
@@ -204,7 +202,9 @@ impl Stage for Ingest {
             .as_ref()
             .and_then(|o| o.headers.get(rsh_bus::header::SCHEMA_VERSION))
             .map(str::to_owned);
-        if let Some(v) = version && !self.cfg.schema_versions.contains(&v) {
+        if let Some(v) = version
+            && !self.cfg.schema_versions.contains(&v)
+        {
             item.quarantine(
                 NAME,
                 codes::UNSUPPORTED_SCHEMA_VERSION,
@@ -241,8 +241,11 @@ impl Stage for Ingest {
             .map(|i| excerpt(&format!("{}: {}", i.path, i.message)))
             .collect();
         if !warnings.is_empty() {
-            item.annotations
-                .flag(NAME, "validation_warning", Some(format!("{} warnings", warnings.len())));
+            item.annotations.flag(
+                NAME,
+                "validation_warning",
+                Some(format!("{} warnings", warnings.len())),
+            );
         }
 
         // A producer may not supply the pipeline's own block.
@@ -258,13 +261,12 @@ impl Stage for Ingest {
             None
         };
         if supplied.is_some() && trusted_key.is_none() {
-            item.annotations
-                .flag(NAME, "pipeline_block_removed", None);
+            item.annotations.flag(NAME, "pipeline_block_removed", None);
         }
 
         // Key and routing.
-        item.key = trusted_key
-            .unwrap_or_else(|| event_key(event.event.id.as_deref(), item.raw.sha256()));
+        item.key =
+            trusted_key.unwrap_or_else(|| event_key(event.event.id.as_deref(), item.raw.sha256()));
         item.hints.source = source_key(&event);
         item.hints.session = event
             .rshoney
@@ -307,8 +309,7 @@ impl Stage for Ingest {
                         false
                     }
                     SeqVerdict::TooOld => {
-                        item.annotations
-                            .flag(NAME, "sequence_outside_window", None);
+                        item.annotations.flag(NAME, "sequence_outside_window", None);
                         false
                     }
                     SeqVerdict::Duplicate => true,
@@ -342,16 +343,22 @@ impl Stage for Ingest {
         match event_time.duration_since(reference) {
             Ok(ahead) if ahead > Duration::from_secs(self.cfg.clock_future_secs) => {
                 skew = Some(i64::try_from(ahead.as_secs()).unwrap_or(i64::MAX));
-                item.annotations
-                    .flag(NAME, "clock_future", Some(format!("{}s ahead", ahead.as_secs())));
+                item.annotations.flag(
+                    NAME,
+                    "clock_future",
+                    Some(format!("{}s ahead", ahead.as_secs())),
+                );
             }
             Ok(_) => {}
             Err(e) => {
                 let behind = e.duration();
                 if behind > Duration::from_secs(self.cfg.clock_past_secs) {
                     skew = Some(-i64::try_from(behind.as_secs()).unwrap_or(i64::MAX));
-                    item.annotations
-                        .flag(NAME, "clock_past", Some(format!("{}s behind", behind.as_secs())));
+                    item.annotations.flag(
+                        NAME,
+                        "clock_past",
+                        Some(format!("{}s behind", behind.as_secs())),
+                    );
                 }
             }
         }

@@ -1,8 +1,14 @@
 //! The connection engine: reads exchanges, asks the handler, writes plans byte for byte.
 //!
+//! A client that can no longer be answered (a write failed, or a read error) may have sent
+//! more than was read: the engine reads it, within `limits.close_grace_ms` and
+//! `limits.close_grace_bytes`, and records every request of it without asking the handler
+//! for an answer.
+//!
 //! Waiting (timeouts, plan delays) uses the tokio clock, so tests can pause and advance it;
 //! timestamps in events come from [`rsh_base::Env::monotonic`].
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -94,6 +100,7 @@ pub async fn serve_connection_with_abort<I: Io>(
         accepted: Instant::now(),
         shut: false,
         peer_eof: false,
+        gone: None,
     };
     let max = Duration::from_millis(policy.timeouts.max_connection_ms);
     let outcome = tokio::time::timeout(max, engine.run(&mut stats)).await;
@@ -166,6 +173,29 @@ fn earliest(a: Option<Instant>, b: Option<Instant>) -> (Option<Instant>, bool) {
     }
 }
 
+fn overdue(until: Option<Instant>) -> bool {
+    until.is_some_and(|u| Instant::now() >= u)
+}
+
+/// The header timeout that applies to a head of which `received` has arrived.
+fn header_timeout<'a>(p: &'a ConnPolicy, received: &[u8]) -> Option<Cow<'a, TimeoutRule>> {
+    let rule = p.timeouts.header.as_ref()?;
+    let empty_lines = received
+        .iter()
+        .take_while(|b| matches!(b, b'\r' | b'\n'))
+        .count();
+    let line_done = received
+        .get(empty_lines..)
+        .is_some_and(|rest| rest.contains(&b'\n'));
+    match &p.timeouts.header_before_request_line {
+        Some(on_fire) if !line_done => Some(Cow::Owned(TimeoutRule {
+            after_ms: rule.after_ms,
+            on_fire: on_fire.clone(),
+        })),
+        _ => Some(Cow::Borrowed(rule)),
+    }
+}
+
 /// `ms` from now; `None` when that is beyond what the clock can represent (no deadline).
 fn in_ms(ms: u64) -> Option<Instant> {
     Instant::now().checked_add(Duration::from_millis(ms))
@@ -210,7 +240,15 @@ enum ReadResult {
     Data,
     Eof,
     Timeout,
-    Error(std::io::Error),
+}
+
+/// The client can no longer be answered.
+struct Gone {
+    /// Why, which ends the connection.
+    end: EndReason,
+    /// Until when, and how many bytes, may still be read.
+    until: Instant,
+    left: usize,
 }
 
 enum HeadEnd {
@@ -262,19 +300,23 @@ struct Engine<'a, I> {
     /// When the connection was handed to the engine (tokio clock).
     accepted: Instant,
     shut: bool,
-    /// The client closed its sending side (a read returned 0).
+    /// The client closed its sending side (a read returned 0 or an error).
     peer_eof: bool,
+    gone: Option<Gone>,
 }
 
 impl<I: Io> Engine<'_, I> {
     async fn run(mut self, stats: &mut Stats) -> Outcome<I> {
         let mut index = 0u64;
         let flow = loop {
+            // Requests already buffered need no read, so each of them counts towards a yield.
+            tokio::task::coop::consume_budget().await;
             match self.exchange(index, stats).await {
                 Flow::Next => index = index.saturating_add(1),
                 other => break other,
             }
         };
+        let lost = self.gone.as_ref().map(|g| g.end.clone());
         match flow {
             Flow::Reset => Outcome::Reset(self.io),
             Flow::TakeOver(input) => {
@@ -289,6 +331,8 @@ impl<I: Io> Engine<'_, I> {
                 Outcome::Ended(EndReason::TakenOver)
             }
             Flow::End(reason) => {
+                // What the client was lost to is why the connection ends.
+                let reason = lost.unwrap_or(reason);
                 if !matches!(
                     reason,
                     EndReason::SendTimeout | EndReason::WriteError { .. }
@@ -301,6 +345,20 @@ impl<I: Io> Engine<'_, I> {
         }
     }
 
+    /// From now on nothing is answered; what was sent is still read, within the grace.
+    fn lose(&mut self, end: EndReason) {
+        if self.gone.is_none() {
+            let l = &self.policy.limits;
+            let now = Instant::now();
+            let grace = Duration::from_millis(l.close_grace_ms);
+            self.gone = Some(Gone {
+                end,
+                until: now.checked_add(grace).unwrap_or(now),
+                left: l.close_grace_bytes,
+            });
+        }
+    }
+
     fn now_us(&self) -> u64 {
         micros(self.env.monotonic().saturating_sub(self.origin))
     }
@@ -310,6 +368,12 @@ impl<I: Io> Engine<'_, I> {
     }
 
     fn emit_input(&self, index: u64, exchange: &Exchange) {
+        if let Some(g) = &self.gone {
+            self.emit(HttpEvent::Unanswered {
+                index,
+                cause: g.end.clone(),
+            });
+        }
         let head = match exchange {
             Exchange::Request(r) => Some(&r.head),
             Exchange::Unparseable(u) => u.partial.as_ref(),
@@ -349,9 +413,26 @@ impl<I: Io> Engine<'_, I> {
         if self.peer_eof {
             return ReadResult::Eof;
         }
+        let mut until = until;
+        let mut room = self.tmp.len();
+        if let Some(g) = &self.gone {
+            if g.left == 0 || overdue(Some(g.until)) {
+                return ReadResult::Eof;
+            }
+            until = earliest(until, Some(g.until)).0;
+            room = room.min(g.left);
+        }
         loop {
-            let r = match timeout_opt(until, self.io.read(&mut self.tmp)).await {
+            // A stream that is always ready never yields, and the connection's own timer is
+            // only polled when it does.
+            tokio::task::coop::consume_budget().await;
+            let Some(into) = self.tmp.get_mut(..room) else {
+                return ReadResult::Eof;
+            };
+            let r = match timeout_opt(until, self.io.read(into)).await {
                 Ok(r) => r,
+                // A departed client is waited for no longer than the grace.
+                Err(_) if self.gone.is_some() => return ReadResult::Eof,
                 Err(_) => return ReadResult::Timeout,
             };
             return match r {
@@ -360,14 +441,22 @@ impl<I: Io> Engine<'_, I> {
                     ReadResult::Eof
                 }
                 Ok(n) => {
-                    let n = n.min(self.tmp.len());
+                    let n = n.min(room);
                     self.buf
                         .extend_from_slice(self.tmp.get(..n).unwrap_or_default());
                     stats.bytes_in = stats.bytes_in.saturating_add(n as u64);
+                    if let Some(g) = &mut self.gone {
+                        g.left = g.left.saturating_sub(n);
+                    }
                     ReadResult::Data
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => ReadResult::Error(e),
+                Err(e) => {
+                    // A reset: everything that had arrived has been read before it.
+                    self.peer_eof = true;
+                    self.lose(EndReason::ReadError { kind: io_kind(&e) });
+                    ReadResult::Eof
+                }
             };
         }
     }
@@ -410,9 +499,6 @@ impl<I: Io> Engine<'_, I> {
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => return Flow::End(EndReason::ClientClosed),
-                ReadResult::Error(e) => {
-                    return Flow::End(EndReason::ReadError { kind: io_kind(&e) });
-                }
                 ReadResult::Timeout if header_first => {
                     let u = unparseable(
                         Bytes::new(),
@@ -422,8 +508,9 @@ impl<I: Io> Engine<'_, I> {
                         p,
                     );
                     let ex = Exchange::Unparseable(Box::new(u));
+                    let rule = header_timeout(p, &[]);
                     return self
-                        .on_timeout(rule, Phase::Head, index, last_allowed, ex, stats)
+                        .on_timeout(rule.as_deref(), Phase::Head, index, last_allowed, ex, stats)
                         .await;
                 }
                 ReadResult::Timeout => {
@@ -452,13 +539,14 @@ impl<I: Io> Engine<'_, I> {
             }
             let received = u64::try_from(self.buf.len()).unwrap_or(u64::MAX);
             let until = phase_deadline(head_start, rule, header_rate, received);
+            // Checked between reads too: a read with data ready never reaches the timer.
+            if self.gone.is_none() && overdue(until) {
+                break HeadEnd::Timeout;
+            }
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
                 ReadResult::Eof => break HeadEnd::Eof,
                 ReadResult::Timeout => break HeadEnd::Timeout,
-                ReadResult::Error(e) => {
-                    return Flow::End(EndReason::ReadError { kind: io_kind(&e) });
-                }
             }
         };
         let mut early = std::mem::take(&mut hs.early);
@@ -501,6 +589,7 @@ impl<I: Io> Engine<'_, I> {
                     Anomaly::HeaderLineTooLong { .. } => &p.on_limit.header_line,
                     Anomaly::TooManyHeaders { .. } => &p.on_limit.headers,
                     Anomaly::HeadTooLarge { .. } => &p.on_limit.head,
+                    Anomaly::TooManyLeadingEmptyLines { .. } => &p.on_limit.leading_empty_lines,
                     _ => &OnLimit::Delegate,
                 };
                 let how = match on_limit {
@@ -540,9 +629,10 @@ impl<I: Io> Engine<'_, I> {
                 early.push(Anomaly::IncompleteAtTimeout { phase: Phase::Head });
                 let raw = self.buf.split().freeze();
                 let cause = UnparseableCause::Timeout { phase: Phase::Head };
+                let rule = header_timeout(p, &raw);
                 let u = unparseable(raw, cause, early, fb, p);
                 let ex = Exchange::Unparseable(Box::new(u));
-                self.on_timeout(rule, Phase::Head, index, last_allowed, ex, stats)
+                self.on_timeout(rule.as_deref(), Phase::Head, index, last_allowed, ex, stats)
                     .await
             }
         }
@@ -572,7 +662,7 @@ impl<I: Io> Engine<'_, I> {
         let framing = ph.framing;
         let wants_body = framing.has_body();
 
-        if wants_body || ph.expect_continue {
+        if (wants_body || ph.expect_continue) && self.gone.is_none() {
             let info = BodyInfo {
                 index,
                 framing,
@@ -599,11 +689,14 @@ impl<I: Io> Engine<'_, I> {
                         interim
                     };
                     if !interim.is_empty() {
-                        let plan = ResponsePlan {
+                        let mut plan = ResponsePlan {
                             interim,
                             response: Payload::None,
                             ..ResponsePlan::default()
                         };
+                        if last_allowed {
+                            self.edit_interim(&mut plan);
+                        }
                         let w = self.execute(&plan, stats).await;
                         self.emit(HttpEvent::InterimSent {
                             index,
@@ -611,8 +704,9 @@ impl<I: Io> Engine<'_, I> {
                             at_us: w.first_byte_us.unwrap_or_else(|| self.now_us()),
                             complete: w.error.is_none(),
                         });
+                        // The body may be on its way all the same: it is read below.
                         if let Some(reason) = w.error {
-                            return Flow::End(reason);
+                            self.lose(reason);
                         }
                     }
                     None
@@ -646,10 +740,7 @@ impl<I: Io> Engine<'_, I> {
         }
 
         let mut reader = BodyReader::new(framing, &p.limits);
-        let body_end = match self.read_body(&mut reader, &mut ph.sink, stats).await {
-            Ok(e) => e,
-            Err(e) => return Flow::End(EndReason::ReadError { kind: io_kind(&e) }),
-        };
+        let body_end = self.read_body(&mut reader, &mut ph.sink, stats).await;
         let (raw, complete) = match body_end {
             BodyEnd::Done => (self.split_consumed(reader.consumed()), true),
             BodyEnd::Failed => (self.split_consumed(reader.consumed()), false),
@@ -676,7 +767,8 @@ impl<I: Io> Engine<'_, I> {
             ..PostFlags::default()
         };
         // A complete request: has the client already closed its sending side?
-        let half_closed = matches!(body_end, BodyEnd::Done | BodyEnd::Failed)
+        let half_closed = self.gone.is_none()
+            && matches!(body_end, BodyEnd::Done | BodyEnd::Failed)
             && match p.half_close.detect_ms {
                 Some(ms) => self.probe_eof(ms, stats).await,
                 None => false,
@@ -740,24 +832,26 @@ impl<I: Io> Engine<'_, I> {
         reader: &mut BodyReader,
         sink: &mut AnomalySink,
         stats: &mut Stats,
-    ) -> Result<BodyEnd, std::io::Error> {
+    ) -> BodyEnd {
         let rule = self.policy.timeouts.body.as_ref();
         let rate = self.policy.timeouts.body_min_rate.as_ref();
         let start = Instant::now();
         let before = stats.bytes_in;
         loop {
             match reader.advance(&self.buf, sink) {
-                BodyProgress::Done => return Ok(BodyEnd::Done),
-                BodyProgress::Failed => return Ok(BodyEnd::Failed),
+                BodyProgress::Done => return BodyEnd::Done,
+                BodyProgress::Failed => return BodyEnd::Failed,
                 BodyProgress::NeedMore => {}
             }
             let received = stats.bytes_in.saturating_sub(before);
             let until = phase_deadline(start, rule, rate, received);
+            if self.gone.is_none() && received > 0 && overdue(until) {
+                return BodyEnd::Timeout;
+            }
             match self.read_more(until, stats).await {
                 ReadResult::Data => {}
-                ReadResult::Eof => return Ok(BodyEnd::Eof),
-                ReadResult::Timeout => return Ok(BodyEnd::Timeout),
-                ReadResult::Error(e) => return Err(e),
+                ReadResult::Eof => return BodyEnd::Eof,
+                ReadResult::Timeout => return BodyEnd::Timeout,
             }
         }
     }
@@ -786,8 +880,14 @@ impl<I: Io> Engine<'_, I> {
                 stats.bytes_in = stats.bytes_in.saturating_add(n as u64);
                 false
             }
-            // A read error is met again by the next read; a timeout means still open.
-            Ok(Err(_)) | Err(_) => false,
+            // A reset is reported once: it is kept here.
+            Ok(Err(e)) => {
+                self.peer_eof = true;
+                self.lose(EndReason::ReadError { kind: io_kind(&e) });
+                false
+            }
+            // Still open.
+            Err(_) => false,
         }
     }
 
@@ -825,6 +925,16 @@ impl<I: Io> Engine<'_, I> {
         }
     }
 
+    /// The header edits of the last exchange on its interim responses, when the policy asks.
+    fn edit_interim(&self, plan: &mut ResponsePlan) {
+        let edits = &self.policy.last_request.edits;
+        if self.policy.edit_interim_responses && !edits.is_empty() {
+            for interim in &mut plan.interim {
+                interim.payload = edit_response_head(&interim.payload, edits);
+            }
+        }
+    }
+
     /// Emits the input event, obtains the plan, writes it and applies its `after`.
     async fn answer(
         &mut self,
@@ -836,6 +946,9 @@ impl<I: Io> Engine<'_, I> {
         stats: &mut Stats,
     ) -> Flow {
         self.emit_input(index, &exchange);
+        if self.gone.is_some() {
+            return self.unanswered(index, flags, stats).await;
+        }
         stats.exchanges = stats.exchanges.saturating_add(1);
         let input = ExchangeInput {
             index,
@@ -851,6 +964,7 @@ impl<I: Io> Engine<'_, I> {
             How::Given(plan, source) => (*plan, source),
         };
         if last_allowed {
+            self.edit_interim(&mut plan);
             let rule = &self.policy.last_request;
             if !rule.edits.is_empty() {
                 plan.response = edit_response_head(&plan.response, &rule.edits);
@@ -872,9 +986,19 @@ impl<I: Io> Engine<'_, I> {
             after: plan.after,
         });
         if let Some(reason) = w.error {
-            return Flow::End(reason);
+            self.lose(reason);
+            return self.unanswered(index, flags, stats).await;
         }
         self.after(plan.after, input, flags, stats).await
+    }
+
+    /// What follows an exchange of a client that is gone: the body its answer did not wait
+    /// for, then whatever else it had sent.
+    async fn unanswered(&mut self, index: u64, flags: PostFlags, stats: &mut Stats) -> Flow {
+        if let Some(framing) = flags.drain {
+            let _ = self.drain(index, framing, stats).await;
+        }
+        Flow::Next
     }
 
     async fn after(
@@ -963,10 +1087,7 @@ impl<I: Io> Engine<'_, I> {
     ) -> Result<bool, EndReason> {
         let mut sink = AnomalySink::new(self.policy.limits.max_anomalies);
         let mut reader = BodyReader::new(framing, &self.policy.limits);
-        let end = match self.read_body(&mut reader, &mut sink, stats).await {
-            Ok(e) => e,
-            Err(e) => return Err(EndReason::ReadError { kind: io_kind(&e) }),
-        };
+        let end = self.read_body(&mut reader, &mut sink, stats).await;
         let (raw, result) = match end {
             BodyEnd::Done => (self.split_consumed(reader.consumed()), Ok(true)),
             BodyEnd::Failed => (self.split_consumed(reader.consumed()), Ok(false)),
@@ -1019,6 +1140,10 @@ impl<I: Io> Engine<'_, I> {
                 Some(i) => earliest(until, Some(i)).0,
                 None => until,
             };
+            if overdue(until) {
+                break;
+            }
+            tokio::task::coop::consume_budget().await;
             match timeout_opt(step, self.io.read(&mut self.tmp)).await {
                 Ok(Ok(0)) => {
                     self.peer_eof = true;
@@ -1053,6 +1178,8 @@ impl<I: Io> Engine<'_, I> {
             let mut rest: &[u8] = &seg.bytes;
             let until = Instant::now().checked_add(send);
             while !rest.is_empty() {
+                // Lets the time limits and other tasks run however small the writes are.
+                tokio::task::coop::consume_budget().await;
                 match timeout_opt(until, self.io.write(rest)).await {
                     Err(_) => out.error = Some(EndReason::SendTimeout),
                     Ok(Err(e)) => out.error = Some(EndReason::WriteError { kind: io_kind(&e) }),

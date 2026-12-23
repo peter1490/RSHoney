@@ -341,3 +341,335 @@ proptest! {
         }
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Every optional mechanism switched on
+// ---------------------------------------------------------------------------------------------
+
+const DECOY6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x20);
+const PROBER6: std::net::Ipv6Addr = std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9);
+
+fn everything_on(cookies_always: bool) -> Stack {
+    let yaml = |text: &str| -> serde_yaml_ng::Value { serde_yaml_ng::from_str(text).unwrap() };
+    let typed = serde_yaml_ng::with::singleton_map_recursive::deserialize::<
+        rsh_netstack::persona::Ipv6Behaviour,
+        _,
+    >(serde_yaml_ng::Deserializer::from_str(include_str!(
+        "fixtures/illustrative-ipv6.yaml"
+    )));
+    let mut v6 = typed.expect("ipv6 fixture");
+    v6.path_mtu_discovery = true;
+    v6.fragment_errors = true;
+    v6.options = Some(rsh_netstack::persona::Ipv6OptionSpec {
+        recognised: vec![5],
+    });
+    let mut p = common::persona("illustrative-alpha");
+    v6.fragments = v6.fragments.map(|mut f| {
+        f.overlap = rsh_netstack::persona::OverlapPolicy::DiscardPartial;
+        f
+    });
+    p.ip.fragments = v6.fragments;
+    p.ip.mtu = Some(576);
+    p.ip.path_mtu = Some(rsh_netstack::persona::PathMtuSpec {
+        min_mtu: 68,
+        lifetime_ms: 500,
+        clear_df_below_min: true,
+        udp_any_port: true,
+    });
+    p.ipv6 = Some(v6);
+    p.tcp.connection.sack_recovery = true;
+    p.tcp.connection.newreno = true;
+    p.tcp.connection.nagle = true;
+    p.tcp.connection.data_after_close = rsh_netstack::persona::DataAfterClose::Reset;
+    p.tcp.connection.old_ack_limit = rsh_netstack::persona::OldAckLimit::MaxWindowAcked;
+    p.tcp.connection.half_open = rsh_netstack::persona::HalfOpenSpec {
+        ack_unacceptable: true,
+        reset_on_syn: true,
+        challenge_rst: true,
+    };
+    p.tcp.connection.ignore_data_after_fin = true;
+    p.tcp.connection.silent_rst_in_time_wait = true;
+    p.tcp.connection.half_window_segments_above = Some(536);
+    p.tcp.connection.urgent.out_of_band = true;
+    p.tcp.syn_data = rsh_netstack::persona::SynDataPolicy::Accept;
+    p.tcp.syn_cookies = serde_yaml_ng::from_value(yaml(&format!(
+        "when: {}\nmss_table: [536, 1300, 1440]\ncounter_bits: 5\nmss_bits: 2\nperiod_ms: 1000\n\
+         valid_periods: 2\noptions_in_timestamp: true",
+        if cookies_always { "always" } else { "overflow" }
+    )))
+    .expect("cookies");
+    p.validate().expect("valid");
+    let env: std::sync::Arc<dyn rsh_base::Env> = common::env(3);
+    let hosts = [std::net::IpAddr::V4(DECOY), std::net::IpAddr::V6(DECOY6)]
+        .into_iter()
+        .map(|address| rsh_netstack::HostConfig {
+            address,
+            persona: std::sync::Arc::new(p.clone()),
+            surface: common::surface(),
+            uptime_at_origin: Duration::from_secs(1000),
+        })
+        .collect();
+    let config = rsh_netstack::StackConfig {
+        hosts,
+        limits: limits(),
+    };
+    Stack::new(config, env).expect("stack")
+}
+
+fn packet6(next: u8, body: &[u8]) -> Vec<u8> {
+    rsh_netstack::wire::ipv6::build(
+        &rsh_netstack::wire::ipv6::Ipv6Out {
+            traffic_class: 0,
+            flow_label: 1,
+            next_header: next,
+            hop_limit: 255,
+            src: PROBER6,
+            dst: DECOY6,
+        },
+        body,
+    )
+}
+
+/// IPv6 with arbitrary (often plausible) extension headers, ICMPv6 and TCP, and IPv4
+/// fragments that collide on a few identifiers.
+fn mechanism_input() -> impl Strategy<Value = Vec<u8>> {
+    let next = prop_oneof![
+        Just(0u8),
+        Just(6),
+        Just(17),
+        Just(43),
+        Just(44),
+        Just(51),
+        Just(58),
+        Just(60),
+        any::<u8>()
+    ];
+    let extensions = (next.clone(), proptest::collection::vec(any::<u8>(), 0..120))
+        .prop_map(|(n, body)| packet6(n, &body));
+    let icmp6 = (
+        prop_oneof![
+            Just(1u8),
+            Just(2),
+            Just(128),
+            Just(134),
+            Just(135),
+            Just(137)
+        ],
+        any::<u8>(),
+        any::<[u8; 4]>(),
+        proptest::collection::vec(any::<u8>(), 0..100),
+    )
+        .prop_map(|(kind, code, rest, data)| {
+            packet6(
+                58,
+                &rsh_netstack::wire::icmp6::build(PROBER6, DECOY6, kind, code, rest, &data),
+            )
+        });
+    let tcp6 = (
+        40_000u16..40_003,
+        0u32..5,
+        any::<u32>(),
+        prop_oneof![
+            Just(0x02u8),
+            Just(0x10),
+            Just(0x18),
+            Just(0x38),
+            any::<u8>()
+        ],
+        any::<u16>(),
+        proptest::collection::vec(any::<u8>(), 0..40),
+        proptest::collection::vec(any::<u8>(), 0..200),
+    )
+        .prop_map(|(sport, seq, ack, flags, urgent, mut options, payload)| {
+            options.truncate(40);
+            options.truncate(options.len() / 4 * 4);
+            let seg = tcp::build(
+                &tcp::TcpOut {
+                    src_port: sport,
+                    dst_port: OPEN_TCP,
+                    seq: 100 + seq,
+                    ack,
+                    x2: 0,
+                    flags: tcp::TcpFlags(flags),
+                    window: 2000,
+                    urgent,
+                    options: &options,
+                    payload: &payload,
+                },
+                PROBER6.into(),
+                DECOY6.into(),
+            );
+            packet6(6, &seg)
+        });
+    let fragment4 = (
+        0u16..4,
+        0u16..40,
+        any::<bool>(),
+        proptest::collection::vec(any::<u8>(), 0..80),
+    )
+        .prop_map(|(id, units, more, payload)| {
+            let mut h = ipv4::build(
+                &ipv4::Ipv4Out {
+                    tos: 0,
+                    id,
+                    df: false,
+                    ttl: 64,
+                    protocol: 17,
+                    src: PROBER,
+                    dst: DECOY,
+                },
+                &payload,
+            );
+            let field = units | if more { 0x2000 } else { 0 };
+            h[6..8].copy_from_slice(&field.to_be_bytes());
+            h[10..12].fill(0);
+            let mut sum: u32 = h[..20]
+                .chunks(2)
+                .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+                .sum();
+            while sum > 0xffff {
+                sum = (sum & 0xffff) + (sum >> 16);
+            }
+            h[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            h
+        });
+    let ping4 = (0u8..4, 0usize..3_000).prop_map(|(peer, len)| {
+        let src = std::net::Ipv4Addr::new(198, 51, 100, peer);
+        v4_from(src, 1, &icmp::build(8, 0, [0, 1, 0, 1], &vec![0x5a; len]))
+    });
+    // "Fragmentation needed" about anything: bytes of no shape, and quotes that look like
+    // packets of the decoy.
+    let ours = (
+        0u8..4,
+        prop_oneof![Just(1u8), Just(6), Just(17), any::<u8>()],
+        any::<u8>(),
+        proptest::collection::vec(any::<u8>(), 0..24),
+    )
+        .prop_map(|(peer, protocol, first, l4)| {
+            let mut quote = ipv4::build(
+                &ipv4::Ipv4Out {
+                    tos: 0,
+                    id: 1,
+                    df: true,
+                    ttl: 64,
+                    protocol,
+                    src: DECOY,
+                    dst: std::net::Ipv4Addr::new(198, 51, 100, peer),
+                },
+                &l4,
+            );
+            if first % 4 == 0 {
+                quote[0] = first;
+            }
+            quote
+        });
+    let too_big4 = (
+        any::<u16>(),
+        prop_oneof![ours, proptest::collection::vec(any::<u8>(), 0..80)],
+    )
+        .prop_map(|(mtu, quote)| {
+            let m = mtu.to_be_bytes();
+            let body = icmp::build(3, 4, [0, 0, m[0], m[1]], &quote);
+            v4_from(PROBER, 1, &body)
+        });
+    prop_oneof![extensions, icmp6, tcp6, fragment4, ping4, too_big4]
+}
+
+fn v4_from(src: std::net::Ipv4Addr, protocol: u8, body: &[u8]) -> Vec<u8> {
+    ipv4::build(
+        &ipv4::Ipv4Out {
+            tos: 0,
+            id: 7,
+            df: false,
+            ttl: 64,
+            protocol,
+            src,
+            dst: DECOY,
+        },
+        body,
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 256, ..ProptestConfig::default() })]
+
+    #[test]
+    fn every_mechanism_stays_bounded_under_hostile_input(
+        packets in proptest::collection::vec(mechanism_input(), 1..80),
+        cookies_always in any::<bool>(),
+    ) {
+        let mut s = everything_on(cookies_always);
+        let mut now = Duration::from_secs(1);
+        let mut buf = [0u8; 256];
+        for p in &packets {
+            now += Duration::from_millis(13);
+            let a = s.handle_packet(now, p);
+            prop_assert!(a.transmit.len() <= limits().max_transmit_per_call);
+            while let Some(acc) = s.accept(OPEN_TCP) {
+                let _ = s.send(acc.conn, &[7; 3000]);
+                let _ = s.recv(acc.conn, &mut buf);
+                let _ = s.recv_urgent(acc.conn);
+            }
+            check_bounds(&s);
+            prop_assert!(s.fragment_queue_count() <= s.extended_limits().max_fragment_queues);
+        }
+        let mut guard = 0;
+        while let Some(t) = s.next_poll() {
+            guard += 1;
+            prop_assert!(guard < 100_000, "timers never settle");
+            now = t.max(now);
+            let _ = s.poll(now);
+        }
+        prop_assert_eq!(s.fragment_queue_count(), 0);
+    }
+
+    #[test]
+    fn ipv6_option_parsing_accepts_any_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..200)) {
+        let pkt = packet6(0, &bytes);
+        let parsed = rsh_netstack::wire::ipv6::parse(&pkt).expect("built");
+        let _ = rsh_netstack::wire::ipv6::check_options(&parsed, 8, &[5]);
+    }
+}
+
+/// `[type, code, pointer]` of the only ICMPv6 message answering `packet`, if any.
+fn icmp6_answer(next: u8, body: &[u8]) -> Option<(u8, u8, u32)> {
+    let mut s = everything_on(false);
+    let out = s.handle_packet(Duration::from_secs(1), &packet6(next, body));
+    let reply = out.transmit.first()?;
+    let ip = rsh_netstack::wire::ipv6::parse(reply).expect("a reply");
+    let m = ip.payload;
+    Some((m[0], m[1], u32::from_be_bytes([m[4], m[5], m[6], m[7]])))
+}
+
+#[test]
+fn icmpv6_errors_look_past_an_atomic_fragment_and_never_answer_an_error() {
+    let option = |kind: u8, next: u8| vec![next, 0, kind, 4, 0, 0, 0, 0];
+    let atomic = |next: u8| vec![next, 0, 0, 0, 0, 0, 0, 9];
+    let closed = udp::build(5, 9_999, b"hello", PROBER6.into(), DECOY6.into());
+    let error = rsh_netstack::wire::icmp6::build(PROBER6, DECOY6, 1, 0, [0; 4], &[0x60; 48]);
+    let mut truncated = vec![58, 0, 0, 1, 0, 0, 0, 8];
+    truncated.extend_from_slice(&error);
+
+    let unreachable = Some((1, 4, 0));
+    assert_eq!(
+        icmp6_answer(60, &[option(1, 17), closed.clone()].concat()),
+        unreachable
+    );
+    let past = [atomic(60), option(1, 17), closed.clone()].concat();
+    assert_eq!(icmp6_answer(44, &past), unreachable);
+    let past = [atomic(60), option(0x7e, 17), closed.clone()].concat();
+    assert_eq!(
+        icmp6_answer(44, &past),
+        None,
+        "an option that asks for silence"
+    );
+    let past = [atomic(60), option(0xbe, 17), closed].concat();
+    assert_eq!(icmp6_answer(44, &past), Some((4, 2, 50)));
+
+    // RFC 4443 section 2.4(e): never about an ICMPv6 error message.
+    assert_eq!(icmp6_answer(60, &[option(0xbe, 58), error].concat()), None);
+    let mut s = everything_on(false);
+    s.handle_packet(Duration::from_secs(1), &packet6(44, &truncated));
+    let expired = s.poll(Duration::from_secs(200));
+    assert!(expired.transmit.is_empty(), "time exceeded about an error");
+}

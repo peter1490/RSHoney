@@ -11,6 +11,17 @@ import { whoAmIFor } from './mockTransport';
 export default defineMock((ctx) => ({
   handlers: {
     getHealth: () => ({ status: 200, body: { status: 'ok' } }),
+    // The mock's lab worker called a minute ago, where there is a lab at all.
+    getLabPresence: () => {
+      const there = ctx.hasCapability('lab_replay');
+      return {
+        status: 200,
+        body: {
+          connected: there,
+          last_seen: there ? new Date(ctx.now - 60_000).toISOString() : null,
+        },
+      };
+    },
     getReadiness: () => ({
       status: 200,
       body: { status: 'ready', checks: [] },

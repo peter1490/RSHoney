@@ -65,6 +65,8 @@ pub struct ExtendedLimits {
     pub max_ipv6_extension_headers: usize,
     /// SACK ranges remembered per connection (the scoreboard of `sack_recovery`).
     pub max_sack_ranges: usize,
+    /// Path MTUs remembered per host (`ip.path_mtu`); beyond, the oldest is forgotten.
+    pub max_path_mtus: usize,
 }
 
 impl Default for ExtendedLimits {
@@ -76,6 +78,7 @@ impl Default for ExtendedLimits {
             max_cookie_syns: 256,
             max_ipv6_extension_headers: 8,
             max_sack_ranges: 16,
+            max_path_mtus: 1024,
         }
     }
 }

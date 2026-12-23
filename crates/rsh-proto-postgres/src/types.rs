@@ -7,13 +7,44 @@
 //!
 //! Covered: `bool`, `bytea`, `"char"`, the character types, integers, `oid`/`xid`/`cid`,
 //! floats, `numeric`, `json`/`jsonb`, `uuid`, `date`, `time`, `timetz`, `timestamp`,
-//! `timestamptz`, `interval` (every `IntervalStyle` output), `int2vector`, `oidvector` and
-//! the one-dimensional or rectangular arrays of all of these. Built-in type OIDs as the
-//! `postgres-types` crate lists them.
+//! `timestamptz`, `interval` (every `IntervalStyle` output), `int2vector`, `oidvector`, the
+//! geometric, network, bit-string, range and multirange types, `money` (en_US formats),
+//! `pg_lsn`, `tid`, `xid8`, `jsonpath` and the one-dimensional or rectangular arrays of all
+//! of these. Built-in type OIDs as the `postgres-types` crate lists them.
 
 /// Element type of a built-in array type.
 pub fn array_element(oid: u32) -> Option<u32> {
     Some(match oid {
+        271 => 5069,
+        629 => 628,
+        651 => 650,
+        719 => 718,
+        775 => 774,
+        791 => 790,
+        1010 => 27,
+        1017 => 600,
+        1018 => 601,
+        1019 => 602,
+        1020 => 603,
+        1027 => 604,
+        1040 => 829,
+        1041 => 869,
+        1561 => 1560,
+        1563 => 1562,
+        3221 => 3220,
+        3905 => 3904,
+        3907 => 3906,
+        3909 => 3908,
+        3911 => 3910,
+        3913 => 3912,
+        3927 => 3926,
+        4073 => 4072,
+        6150 => 4451,
+        6151 => 4532,
+        6152 => 4533,
+        6153 => 4534,
+        6155 => 4535,
+        6157 => 4536,
         1000 => 16,
         1001 => 17,
         1002 => 18,
@@ -101,9 +132,19 @@ pub fn text_to_binary(oid: u32, text: &[u8]) -> Option<Vec<u8>> {
             (b.len() == 16).then_some(b)
         }
         // date: days since 2000-01-01
-        1082 => days_since_2000(s).map(|d| d.to_be_bytes().to_vec()),
+        1082 => match s {
+            "infinity" => Some(i32::MAX),
+            "-infinity" => Some(i32::MIN),
+            _ => days_since_2000(s),
+        }
+        .map(|d| d.to_be_bytes().to_vec()),
         // timestamp / timestamptz: microseconds since 2000-01-01 00:00:00 UTC
-        1114 | 1184 => timestamp_micros(s).map(|v| v.to_be_bytes().to_vec()),
+        1114 | 1184 => match s {
+            "infinity" => Some(i64::MAX),
+            "-infinity" => Some(i64::MIN),
+            _ => timestamp_micros(s),
+        }
+        .map(|v| v.to_be_bytes().to_vec()),
         // time: microseconds since midnight
         1083 => time_micros(s).map(|v| v.to_be_bytes().to_vec()),
         // timetz: microseconds since midnight, then the zone in seconds west of UTC
@@ -115,7 +156,7 @@ pub fn text_to_binary(oid: u32, text: &[u8]) -> Option<Vec<u8>> {
         // int2vector / oidvector: a one-dimensional array with lower bound 0
         22 => vector_binary(21, s),
         30 => vector_binary(26, s),
-        _ => None,
+        _ => crate::types_more::to_binary(oid, s),
     }
 }
 
@@ -504,6 +545,8 @@ fn array_binary(elem: u32, s: &str) -> Option<Vec<u8>> {
         dims: Vec::new(),
         items: Vec::new(),
         elem_depth: None,
+        // `box` is the one built-in type whose array delimiter is not a comma.
+        delimiter: if elem == 603 { b';' } else { b',' },
     };
     p.parse(0)?;
     if p.pos != p.s.len() {
@@ -556,6 +599,8 @@ struct ArrayParser<'a> {
     items: Vec<Option<String>>,
     /// Depth at which elements appear (all at the same one).
     elem_depth: Option<usize>,
+    /// What separates elements.
+    delimiter: u8,
 }
 
 impl ArrayParser<'_> {
@@ -600,7 +645,7 @@ impl ArrayParser<'_> {
             count += 1;
             self.skip_ws();
             match self.peek()? {
-                b',' => self.pos += 1,
+                b if b == self.delimiter => self.pos += 1,
                 b'}' => {
                     self.pos += 1;
                     return self.close(depth, count);
@@ -645,7 +690,7 @@ impl ArrayParser<'_> {
         }
         let start = self.pos;
         while let Some(b) = self.peek() {
-            if b == b',' || b == b'}' {
+            if b == self.delimiter || b == b'}' {
                 break;
             }
             if b == b'{' || b == b'"' {
@@ -666,7 +711,7 @@ impl ArrayParser<'_> {
     }
 }
 
-fn parse_float(s: &str) -> Option<f64> {
+pub(crate) fn parse_float(s: &str) -> Option<f64> {
     match s {
         "NaN" => Some(f64::NAN),
         "Infinity" => Some(f64::INFINITY),
@@ -814,8 +859,8 @@ mod tests {
         );
         assert_eq!(text_to_binary(1700, b"1.2.3"), None);
         assert_eq!(text_to_binary(1700, b"-"), None);
-        // Network types have no binary conversion yet (README "Known gaps").
-        assert_eq!(text_to_binary(869, b"192.0.2.7"), None);
+        // A type without a conversion (`xml[]` is one too: see `array_element`).
+        assert_eq!(text_to_binary(3615, b"'a' & 'b'"), None);
         assert_eq!(param_display(&[0, 0, 0, 7], true, 23), "7");
         assert_eq!(param_display(&[1, 2], true, 17), "\\x0102");
     }

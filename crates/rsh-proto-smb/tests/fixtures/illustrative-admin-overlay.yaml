@@ -1,0 +1,204 @@
+# UNVERIFIED — not captured from a reference system.
+#
+# Overlay on `illustrative-windows-file-server.yaml`: administrative shares a principal can
+# write, and the `svcctl` and `winreg` pipes with a small service database and registry. Written
+# from MS-SCMR, MS-RRP and memory to exercise the engine with real administration clients; no
+# value here is a product's. In particular the rights, the status of a start, the registry and
+# the Lsa class names must come from captures of a reference Windows before a decoy ships.
+
+# Impacket negotiates 3.0 after an SMB1 negotiate, and derives the key that encrypts a service's
+# password only when the server offers encryption (0x40) there.
+negotiate:
+  dialects:
+    - { dialect: 0x02FF, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0202, capabilities: 0x00000001, max_transact_size: 65536, max_read_size: 65536, max_write_size: 65536 }
+    - { dialect: 0x0210, capabilities: 0x00000007, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0300, capabilities: 0x00000007, echo_client_capabilities: 0x00000068, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0302, capabilities: 0x00000007, echo_client_capabilities: 0x00000068, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+    - { dialect: 0x0311, capabilities: 0x00000007, echo_client_capabilities: 0x00000028, max_transact_size: 8388608, max_read_size: 8388608, max_write_size: 8388608 }
+
+shares:
+  - name: IPC$
+    kind: pipe
+    srvsvc_type: 0x80000003
+    remark: Remote IPC
+    listed: true
+    flags: 0x00000030
+    capabilities: 0
+    access: { anonymous: 0x001F00A9, guest: 0x001F00A9, authenticated: 0x001F01FF }
+  - name: ADMIN$
+    kind: disk
+    srvsvc_type: 0x80000000
+    remark: Remote Admin
+    listed: true
+    flags: 0
+    capabilities: 0
+    path: 'C:\Windows'
+    access: { anonymous: null, guest: null, authenticated: 0x001F01FF }
+    valid_users: [Administrator]
+    writable: true
+    volume: &admin_volume
+      label: ""
+      serial_number: 0x5A3C9E12
+      creation_time_unix_secs: 1700000000
+      supports_objects: true
+      fs_name: NTFS
+      fs_attributes: 0x00C706FF
+      max_component_name_length: 255
+      total_allocation_units: 26214144
+      available_allocation_units: 13107072
+      sectors_per_allocation_unit: 8
+      bytes_per_sector: 512
+      device_type: 7
+      device_characteristics: 0x00000020
+      sector_size_information: [512, 512, 512, 512, 11, 0, 0]
+      volume_id: 0x5A3C9E12
+  - name: C$
+    kind: disk
+    srvsvc_type: 0x80000000
+    remark: Default share
+    listed: true
+    flags: 0
+    capabilities: 0
+    path: 'C:\'
+    access: { anonymous: null, guest: null, authenticated: 0x001F01FF }
+    valid_users: [Administrator]
+    writable: true
+    volume: *admin_volume
+  - name: Public
+    kind: disk
+    srvsvc_type: 0x00000000
+    remark: Store documents
+    listed: true
+    flags: 0x00000000
+    capabilities: 0
+    access: { anonymous: 0x001200A9, guest: 0x001200A9, authenticated: 0x001F01FF }
+    writable: true
+    volume: *admin_volume
+
+pipes:
+  - name: srvsvc
+    service: srvsvc
+    interfaces: [{ uuid: 4b324fc8-1670-01d3-1278-5a47bf6ee188, version_major: 3, version_minor: 0 }]
+  - name: wkssvc
+    service: wkssvc
+    interfaces: [{ uuid: 6bffd098-a112-3610-9833-46c3f87e345a, version_major: 1, version_minor: 0 }]
+  - name: svcctl
+    service: svcctl
+    interfaces: [{ uuid: 367abb81-9844-35f1-ad32-98f038001003, version_major: 2, version_minor: 0 }]
+  - name: winreg
+    service: winreg
+    interfaces: [{ uuid: 338cd001-2244-31f1-aaaa-900038001003, version_major: 1, version_minor: 0 }]
+
+rpc:
+  administrators: [Administrator]
+  services:
+    max_opnum: 64
+    handle_attributes: 0
+    max_handles: 64
+    codes:
+      access_denied: 5
+      invalid_handle: 6
+      invalid_parameter: 87
+      insufficient_buffer: 122
+      more_data: 234
+      invalid_level: 124
+      invalid_name: 123
+      no_such_service: 1060
+      service_exists: 1073
+      duplicate_name: 1078
+      marked_for_delete: 1072
+      already_running: 1056
+      stop_inactive: 1062
+      invalid_control: 1052
+      user_control: 0
+      disabled: 1058
+      no_such_database: 1065
+      request_timeout: 1053
+      no_room: 8
+    manager_access: { administrator: 0x000F003F, user: 0x00020015, anonymous: 0 }
+    service_access: { administrator: 0x000F01FF, user: 0x0002008D, anonymous: 0 }
+    databases: [ServicesActive]
+    default_account: LocalSystem
+    echo_buffer_size: false
+    enum_ignores_filters: false
+    path_variables:
+      '%SystemRoot%': 'C:\Windows'
+      '%windir%': 'C:\Windows'
+      '%COMSPEC%': 'C:\Windows\system32\cmd.exe'
+      '%TEMP%': 'C:\Windows\Temp'
+    start: { foreign_status: 1053, running_controls: 1, handler_wait_ms: 2000 }
+    services:
+      - name: LanmanServer
+        display_name: Server
+        service_type: 0x20
+        start_type: 2
+        error_control: 1
+        binary_path: 'C:\Windows\system32\svchost.exe -k netsvcs'
+        account: LocalSystem
+        state: 4
+        controls_accepted: 1
+        pid: 980
+        description: Supports file, print, and named-pipe sharing over the network.
+      - name: RemoteRegistry
+        display_name: Remote Registry
+        service_type: 0x20
+        start_type: 3
+        error_control: 1
+        binary_path: 'C:\Windows\system32\svchost.exe -k localService'
+        account: 'NT AUTHORITY\LocalService'
+        state: 1
+        description: Enables remote users to modify registry settings on this computer.
+        start_status: 0
+      - name: Spooler
+        display_name: Print Spooler
+        service_type: 0x110
+        start_type: 2
+        error_control: 1
+        binary_path: 'C:\Windows\System32\spoolsv.exe'
+        account: LocalSystem
+        state: 4
+        controls_accepted: 1
+        pid: 1412
+  registry:
+    max_opnum: 35
+    handle_attributes: 0
+    max_handles: 64
+    version: 5
+    max_subkey_length: { unit: 2, terminator: true }
+    max_value_name_length: { unit: 2, terminator: true }
+    security_descriptor_length: 128
+    codes:
+      access_denied: 5
+      invalid_handle: 6
+      invalid_parameter: 87
+      file_not_found: 2
+      more_data: 234
+      no_more_items: 259
+      no_room: 8
+    roots: [HKLM, HKU, HKCR, HKCU]
+    access: { administrator: 0x000F003F, user: 0x00020019, anonymous: 0 }
+    save_status: 0
+    sorted_subkeys: true
+    keys:
+      - path: 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa'
+        values:
+          - { name: LmCompatibilityLevel, type: 4, dword: 3 }
+          - { name: NoLMHash, type: 4, dword: 1 }
+        user_access: 0
+      - { path: 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa\JD', class: '8f3a1c09', user_access: 0 }
+      - { path: 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa\Skew1', class: '42d7b6e1', user_access: 0 }
+      - { path: 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa\GBG', class: 'c5190fa4', user_access: 0 }
+      - { path: 'HKLM\SYSTEM\CurrentControlSet\Control\Lsa\Data', class: '7be02d38', user_access: 0 }
+      - path: 'HKLM\SYSTEM\CurrentControlSet\Control\ProductOptions'
+        values:
+          - { name: ProductType, type: 1, text: ServerNT }
+      - path: 'HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+        values:
+          - { name: ProductName, type: 1, text: Windows Server 2019 Standard }
+          - { name: CurrentBuild, type: 1, text: "17763" }
+          - { name: SystemRoot, type: 1, text: 'C:\Windows' }
+      - path: 'HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run'
+      - { path: 'HKLM\SAM', user_access: 0 }
+      - { path: 'HKLM\SECURITY', user_access: 0 }
+      - { path: 'HKCU\Software' }

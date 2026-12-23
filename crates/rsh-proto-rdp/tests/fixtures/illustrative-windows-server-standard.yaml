@@ -1,0 +1,177 @@
+# UNVERIFIED — not captured from a reference system
+#
+# Illustrative persona for standard RDP security (no TLS), used by tests/interop_freerdp_stdsec.rs
+# and tests/activation.rs. The RSA key is a throw-away key generated for the tests; the
+# proprietary certificate over it is signed with the Terminal Services signing key published in
+# [MS-RDPBCGR] 5.3.3.1.1; the capability sets are the ones of the annotated Demand Active PDU of
+# [MS-RDPBCGR] 4.1.13. Every other value is a placeholder. Never deploy this key.
+descriptor: illustrative-windows-server-standard
+
+x224:
+  confirm_dst_ref: { mode: fixed, value: 0 }
+  confirm_src_ref: 0x1234
+  confirm_class_option: 0
+
+negotiation:
+  response_flags: 0x1f
+  failure_flags: 0
+  rules:
+    - when: { only_standard_security: true }
+      then: { action: select, protocol: rdp }
+  otherwise: { action: select, protocol: rdp }
+  without_negotiation_request: { action: select, protocol: rdp }
+
+credssp:
+  server_version: 6
+  reply_version: server
+  min_client_version: 2
+  accept_raw_ntlm: true
+  accept_spnego: true
+  error_code_client_versions: [3, 4, 6]
+  encoding: { length_form: minimal, error_code: signed }
+  # STATUS_NOT_SUPPORTED
+  on_unsupported_version: { error_code: 0xC00000BB }
+  on_unsupported_mechanism: { error_code: null }
+  # STATUS_LOGON_FAILURE
+  on_rejected_account: { error_code: 0xC000006D }
+  on_token_failure: { error_code: 0xC000006D }
+  on_binding_failure: { error_code: null }
+  on_bad_credentials: { error_code: null }
+
+early_user_authorization:
+  accepted_result: 0
+
+mcs:
+  result: 0
+  called_connect_id: 0
+  domain_parameters:
+    max_channel_ids: 34
+    max_user_ids: 3
+    max_token_ids: 0
+    num_priorities: 1
+    min_throughput: 0
+    max_height: 1
+    max_mcs_pdu_size: 65528
+    protocol_version: 2
+  ber_length_form: minimal
+  gcc:
+    node_id: 31219
+    tag: 1
+    result: 0
+    h221_key: McDn
+    connect_pdu_length: 42
+  block_order: [core, network, security]
+  core:
+    version: 0x00080004
+    echo_requested_protocols: true
+    early_capability_flags: null
+  security: { encryption_method: 0, encryption_level: 0 }
+  network:
+    io_channel_id: 1003
+    pad_odd_channel_count: true
+    max_static_channels: 31
+  message_channel: false
+  multitransport_flags: null
+  user_channel: { mode: after_channels }
+  server_initiator: 1002
+  attach_user_result: 0
+  join_unknown_channel_result: 14
+  share:
+    share_id: 0x000103ea
+    pdu_source: 1002
+    pad1: 0
+    stream_id: 1
+    uncompressed_length: { mode: total_length }
+
+licensing:
+  mode: error_alert
+  security_flags: 0x0080
+  security_flags_hi: 0
+  preamble_flags: 3
+  # STATUS_VALID_CLIENT, ST_NO_TRANSITION, BB_ERROR_BLOB
+  error_code: 7
+  state_transition: 2
+  blob_type: 4
+
+endings:
+  # ERRINFO_SERVER_INSUFFICIENT_PRIVILEGES, then rn-user-requested.
+  accepted: { error_info: 9, disconnect_reason: 3 }
+  # ERRINFO_LOGOFF_BY_USER, then rn-user-requested.
+  rejected: { error_info: 12, disconnect_reason: 3 }
+
+timeouts:
+  connection_request_ms: 30000
+  tls_handshake_ms: 15000
+  credssp_message_ms: 30000
+  mcs_message_ms: 30000
+  session_total_ms: 120000
+  hang_ms: 30000
+  shutdown_ms: 2000
+
+limits:
+  max_credssp_message_len: 65536
+  max_credssp_rounds: 8
+  max_mcs_pdus: 64
+
+violations:
+  not_tpkt: { action: close }
+  bad_tpkt_length: { action: close }
+  bad_connection_request: { action: close }
+  bad_negotiation_request: { action: close }
+  unexpected_tpdu: { action: close }
+  bad_credssp_message: { action: close }
+  bad_mcs_connect_initial: { action: close }
+  selected_protocol_mismatch: { action: close }
+  bad_mcs_domain_pdu: { action: close }
+  unexpected_mcs_pdu: { action: close }
+  bad_client_info: { action: close }
+  limit_exceeded: { action: close }
+  no_common_encryption_method: { action: close }
+  bad_security_exchange: { action: close }
+  bad_encrypted_pdu: { action: close }
+  bad_activation_pdu: { action: close }
+
+standard_security:
+  method_preference: [2, 8, 1]
+  encryption_level: 2
+  use_ext_encryption_methods: false
+  server_certificate: "01000000010000000100000006001c01525341310801000000080000ff00000001000100056a343db71d32a3f47436e4980d466778c795342e19fa6457d411b06cbd5b10c1297ff3f8377b26712054108ea889666495e89edc62302606e917b9035309d63f940feb18e946189c01e07ca00e072c2de3e6b618c768bbcc8a24ad7cfe30bf0c74385fadf2224422cb3ed5986b89f244f8d8eea55f4ffaa83f8cd29625553ac1233e17adffacf8d7eef19a9217d5879ec0119e289bfa022147323330568984227a85dee4da96f5b492978035ed7e4650612ffefe49a7ef2e257225455a421acbc0e2123e6daaa89f13a0f315e4c436ba60a46ec131d3ac394c34e0960473bc5e94d9a39ca7ec7a87398b58130b9b1e5bffe8fff3fad077bf8f0ea5fd3b28a00000000000000000080048006cb55af8838dc5bdc1d6609d85aff4bc8194fbb05151f56637b910a8b0df5d67f49b90eb87d75b36caf1285719ecb5dbf618bcaee610863cfd50a375df733a700000000000000000"
+  private_key:
+    modulus: "a0283bfda50e8fbf77d0faf3ffe8ff5b1e9b0b13588b39877aeca79ca3d9945ebc730496e0344c39acd331c16ea460ba36c4e415f3a0139fa8aa6d3e12e2c0cb1a425a452572252eefa749fefe2f6150467eed35809792b4f596dae4de857a22848956303332472102fa9b289e11c09e87d517929af1eed7f8acffad173e23c13a552596d28c3fa8fa4f5fa5eed8f844f2896b98d53ecb224422f2ad5f38740cbf30fe7cad248accbb68c718b6e6e32d2c070ea07ce0019c1846e918eb0f943fd6095303b917e906263062dc9ee895646689a88e10542071267b37f8f37f29c1105bbd6cb011d45764fa192e3495c77867460d98e43674f4a3321db73d346a05"
+    private_exponent: "12b3053cc507f161031876272ffd75cc7498834f5e7009a70258b2ec8c8aebbd05ec0df5f4612c21ddc65e26fe07ee37ea60cc5aadc7c6681bf578c21dcab62f8b362d10feb6c2eafb2b414351a2998e445f8475a73920a01a93e2f9d995f9b521b1614bf3bba3e766facdf68cecce0714729d0923d329e108800bc2c615c8c4681d66c5bbfa75a0521b3d20dd4bf5b7b5f6f148862258e958c2031d58ff71ff01b9938bf82669a7602e4d75526b0cbc530568e86ea6d1efa8c6e6c574be820508a737a82977c327aab82382da414487d51231eb0dbd980571a2ccc67ea9b962a9bb9523dc989f5b36a03f0e17f88ad45321c1f8ef3a39de704593112acc240f"
+  secure_checksum: false
+  low_level_server_header: null
+  license_encryption: never
+
+activation:
+  only_when_accepted: false
+  share_id: 0x000103ea
+  pdu_source: 1002
+  source_descriptor: "52445000"
+  pad2_octets: 0
+  capability_sets:
+    - { capability_type: 9, data: "ea03dce2" }
+    - { capability_type: 1, data: "010003000002000000001d040000000000000101" }
+    - { capability_type: 20, data: "02000000" }
+    - { capability_type: 22, data: "0000000070f613f30100000001000000180000009cf613f361a6828000000000005091bf" }
+    - { capability_type: 14, data: "" }
+    - { capability_type: 2, data: "180001000100010000050004000001000100000001000000" }
+    - { capability_type: 3, data: "0000000000000000000000000000000040420f000100140000000100000022000101010101000001010101010000000101010101010101000101010100000000a106000040420f0040420f000100000000000000" }
+    - { capability_type: 10, data: "06000000" }
+    - { capability_type: 18, data: "01000000" }
+    - { capability_type: 8, data: "010019001900" }
+    - { capability_type: 13, data: "35000000a106000040420f000cf613f3935a37f3009030e1341c38f340f613f3040000004c54dce20850dce2010000000850dce20000000038f613f32e0538f30850dce22cf613f30000000008000a0001001900" }
+    - { capability_type: 23, data: "00000000" }
+    - { capability_type: 24, data: "00000000000000" }
+  session_id: 0
+  finalisation:
+    - after: confirm_active
+      send: { pdu: synchronize, message_type: 1, target_user: { mode: user_channel } }
+    - after: confirm_active
+      send: { pdu: control, action: 4, grant_id: { mode: fixed, value: 0 }, control_id: { mode: fixed, value: 0 } }
+    - after: control_request_control
+      send: { pdu: control, action: 2, grant_id: { mode: user_channel }, control_id: { mode: server_initiator } }
+    - after: font_list
+      send: { pdu: font_map, number_entries: 0, total_num_entries: 0, map_flags: 3, entry_size: 4 }
+  complete_after: font_list
+  max_client_pdus: 64

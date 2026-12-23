@@ -297,15 +297,12 @@ pub(super) async fn start(
         requested_by: ctx.principal().id.clone(),
         requested_at: ctx.now(),
     };
+    let runner = ctx.port::<dyn BackupRunner>()?;
     ctx.audit(
         AuditEvent::object(BACKUP_KIND, job.id).detail(json!({ "scope": job.scope.as_str() })),
     )
     .await?;
-    let progress = ctx
-        .port::<dyn BackupRunner>()?
-        .start(job.clone())
-        .await
-        .map_err(runner_down)?;
+    let progress = runner.start(job.clone()).await.map_err(runner_down)?;
     let rec = BackupRecord {
         id: job.id,
         scope: job.scope,
@@ -327,12 +324,10 @@ pub(super) async fn get(ctx: Ctx, ApiPath(id): ApiPath<BackupId>) -> Result<Resp
         .get(&key)
         .await?
         .ok_or_else(|| ApiError::not_found(BACKUP_KIND))?;
+    // A record without a runner to ask is served as stored.
     if !v.value.progress.state.terminal()
-        && let Some(p) = ctx
-            .port::<dyn BackupRunner>()?
-            .progress(id)
-            .await
-            .map_err(runner_down)?
+        && let Some(runner) = ctx.state.port::<dyn BackupRunner>()
+        && let Some(p) = runner.progress(id).await.map_err(runner_down)?
         && p != v.value.progress
     {
         let mut next = v.value.clone();

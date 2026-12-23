@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # Tool image for deploy/validate.sh: zone-model generator and checker
 # (zonectl.py), ansible-lint, ansible-playbook (role tests through the Docker
-# API) and `nft -c` for syntax checks of generated rulesets.
+# API), `nft -c` for syntax checks of generated rulesets and the rendering of
+# every shipped configuration (deploy/tests/config).
 #
 #   docker build -f deploy/tools/ansible-tools.Dockerfile -t rsh-deploy-tools/ansible:local deploy/tools
 #
@@ -19,8 +20,9 @@ ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
     ANSIBLE_LOCAL_TEMP=/tmp/ansible/tmp
 
 # nftables: `nft -c -f` syntax checks. git: ansible-lint discovers files with it.
+# openssl, jq: deploy/tests/config runs the compose init job and demo key setup.
 RUN apt-get update \
- && apt-get install -y --no-install-recommends nftables git \
+ && apt-get install -y --no-install-recommends nftables git openssl jq \
  && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.lock /tmp/requirements.lock

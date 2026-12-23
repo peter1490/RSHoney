@@ -13,6 +13,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::frame::ErrorCode;
 use crate::hpack::DecodedField;
+use crate::persona::PushPromiseSpec;
 use crate::types::{H2Request, ResponseField};
 
 /// Messages from handler-side objects to the connection engine.
@@ -38,6 +39,10 @@ pub(crate) enum Ctl {
     Reset {
         sid: u32,
         code: ErrorCode,
+    },
+    Promise {
+        sid: u32,
+        spec: PushPromiseSpec,
     },
 }
 
@@ -239,6 +244,16 @@ impl ResponseWriter {
             status: None,
             fields,
             end_stream: true,
+        })
+    }
+
+    /// PUSH_PROMISE on this stream, after what was queued before: call it before
+    /// [`Self::headers`] to promise ahead of the response. The conditions and limits of
+    /// [`Response::promises`](crate::Response::promises) apply.
+    pub fn promise(&self, promise: PushPromiseSpec) -> Result<(), WriterClosed> {
+        self.send(Ctl::Promise {
+            sid: self.sid,
+            spec: promise,
         })
     }
 

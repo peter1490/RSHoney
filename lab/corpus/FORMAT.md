@@ -52,6 +52,7 @@ probes:
 | `set` | yes | Set name, kebab-case, equal to the directory name |
 | `version` | yes | Integer ≥ 1 |
 | `format` | no | Corpus format, `1` (default) or `2`; the same in every file of the set |
+| `held_out` | no | `true`: a held-out set (§2.2); the same in every file of the set |
 | `description` | no | Free text |
 | `defaults.transport` | no | `tcp` (default), `tls` (TLS from the first byte, permissive client) or `udp` |
 | `defaults.service` | no | Service name, resolved through the target definition (`services:` in `target.yaml`) |
@@ -63,7 +64,7 @@ probes:
 |---|---|---|
 | `id` | yes | kebab-case (`[a-z0-9]+(-[a-z0-9]+)*`), unique in the set |
 | `description` | no | Free text |
-| `tags` | no | Free labels. Conventions: `baseline`, `malformed`, `class:<route-class>` (groups probes for the timing test and for class rules), `tool:<name>` (probe taken from a tool, e.g. `tool:nmap`), `vuln:<id>` |
+| `tags` | no | Free labels. Conventions: `baseline`, `malformed`, `class:<route-class>` (groups probes for the timing test and for class rules), `tool:<name>` (probe taken from a tool, e.g. `tool:nmap`), `vuln:<id>`, `body-not-sent` (the request announces a body it does not send) |
 | `transport`, `service` | no | Override the file defaults |
 | `steps` | yes | At least one step; each step is a map with exactly one key |
 
@@ -196,6 +197,15 @@ a second FIN.
 - shutdown: {}
 - recv: { until: close }
 ```
+
+## 2.2 Held-out sets
+
+A set with `held_out: true` holds requests no compiled set sends. `rsh-lab compile` refuses
+its captures; `rsh-lab build --held-out` replays them against the compiled profile, so that the
+gate's `generalisation` check measures what the profile does with requests it was not built
+from. A held-out probe that sends the same steps over the same transport as a compiled probe is
+refused (`rsh-lab build`, and `gen-corpus.py` for the generated sets). Do not move a held-out
+request into a compiled set to make the check pass: add a new held-out request instead.
 
 ## 3. Target definition (`lab/refs/<ref>/target.yaml`)
 
