@@ -17,7 +17,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use futures::StreamExt;
@@ -25,6 +25,7 @@ use parking_lot::Mutex;
 use rsh_core::ids::{Id, kind as core};
 use rsh_core::{ExposureClass, Severity};
 use rsh_store::StoreError;
+use rsh_store::state::misses::{MissLimits, MissSighting, purge_miss_marks, record_misses};
 use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
     ObjectKind, ObjectRecord, Setting, Tlp, TokenState, TokenTrip, kind as model,
@@ -42,7 +43,7 @@ use super::mapping::{
     ActorSpec, AlertSpec, CLUSTER_REVISION_TAG, CampaignSpec, CampaignStateSpec, DocPut, FeedRef,
     IndicatorSpec, LinkSpec, MAX_TAGS, ObjectSpec, Projection, TripSpec, doc_of, projections,
 };
-use crate::records::{Derived, PlacementInfo};
+use crate::records::{Derived, DerivedRecord, PlacementInfo};
 use crate::sinks::{DerivedStore, SinkError, SinkPolicy};
 
 /// Key prefix of the rows where the API lists a token's placements, `placement-of/<token
@@ -114,6 +115,31 @@ pub struct DerivedMappingConfig {
     pub projections: bool,
     /// Documents written at once.
     pub concurrency: usize,
+    /// Miss records, counted from the farm's missed requests.
+    pub misses: MissSettings,
+}
+
+/// Seconds between two removals of old miss marks, and how many one removes.
+const PURGE_EVERY_SECS: i64 = 600;
+const PURGE_MOST: usize = 100_000;
+
+/// The miss records (`rsh_store::state::misses`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MissSettings {
+    /// Whether missed requests are counted into records (needs `projections`).
+    pub enabled: bool,
+    /// Bounds on the records.
+    pub limits: MissLimits,
+}
+
+impl Default for MissSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            limits: MissLimits::default(),
+        }
+    }
 }
 
 impl Default for DerivedMappingConfig {
@@ -124,6 +150,7 @@ impl Default for DerivedMappingConfig {
             actor_confidence: 0.5,
             projections: true,
             concurrency: 16,
+            misses: MissSettings::default(),
         }
     }
 }
@@ -143,7 +170,7 @@ impl DerivedMappingConfig {
         if self.concurrency == 0 || self.concurrency > 256 {
             return Err("concurrency: 1 to 256".into());
         }
-        Ok(())
+        self.misses.limits.validate()
     }
 }
 
@@ -162,6 +189,20 @@ pub struct DerivedSinkStats {
     pub rows_skipped: AtomicU64,
     /// Typed rows the state store refused (recorded as `projection_failure` documents).
     pub rows_refused: AtomicU64,
+    /// Missed requests counted on a miss record.
+    pub misses_counted: AtomicU64,
+    /// Miss records created.
+    pub misses_created: AtomicU64,
+    /// Missed requests counted before (redelivery).
+    pub misses_duplicate: AtomicU64,
+    /// New shapes counted only on an overflow record: too many open misses of the profile.
+    pub misses_left_out_profile: AtomicU64,
+    /// The same: too many new misses of the source within an hour.
+    pub misses_left_out_source: AtomicU64,
+    /// The same: too many miss records.
+    pub misses_left_out_records: AtomicU64,
+    /// Missed requests the state store refused to count (kept as events only).
+    pub misses_failed: AtomicU64,
 }
 
 #[derive(Default)]
@@ -187,6 +228,9 @@ pub struct StoreDerivedSink {
     cfg: DerivedMappingConfig,
     caches: Mutex<Caches>,
     stats: Arc<DerivedSinkStats>,
+    /// When old miss marks were last removed (store seconds), and whether that is running.
+    purged_at: AtomicI64,
+    purging: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for StoreDerivedSink {
@@ -213,7 +257,75 @@ impl StoreDerivedSink {
             cfg,
             caches: Mutex::new(Caches::default()),
             stats: Arc::new(DerivedSinkStats::default()),
+            purged_at: AtomicI64::new(i64::MIN),
+            purging: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Counts the batch's missed requests. A store that does not answer is retried with the
+    /// batch; one that refuses them is said so and does not stop the pipeline.
+    async fn count_misses(&self, batch: &[Derived]) -> Result<(), StoreError> {
+        if !self.cfg.misses.enabled {
+            return Ok(());
+        }
+        let sightings: Vec<MissSighting> = batch
+            .iter()
+            .filter_map(|d| match &d.record {
+                DerivedRecord::Miss(m) => Some((**m).clone()),
+                _ => None,
+            })
+            .collect();
+        if sightings.is_empty() {
+            return Ok(());
+        }
+        match record_misses(self.state.as_ref(), &sightings, &self.cfg.misses.limits).await {
+            Ok(r) => {
+                let s = &self.stats;
+                for (counter, n) in [
+                    (&s.misses_counted, r.counted),
+                    (&s.misses_created, r.created),
+                    (&s.misses_duplicate, r.duplicates),
+                    (&s.misses_left_out_profile, r.left_out_profile),
+                    (&s.misses_left_out_source, r.left_out_source),
+                    (&s.misses_left_out_records, r.left_out_records),
+                ] {
+                    counter.fetch_add(n, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            Err(e) if e.is_retryable() => Err(e),
+            Err(e) => {
+                let n = u64::try_from(sightings.len()).unwrap_or(u64::MAX);
+                self.stats.misses_failed.fetch_add(n, Ordering::Relaxed);
+                tracing::error!(error = %e, requests = n, "missed requests not counted");
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes old miss marks beside the pipeline, now and then.
+    fn purge_when_due(&self) {
+        if !self.cfg.misses.enabled {
+            return;
+        }
+        let now = self.state.now().unix_millis() / 1_000;
+        if now.saturating_sub(self.purged_at.load(Ordering::Relaxed)) < PURGE_EVERY_SECS
+            || self.purging.swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        self.purged_at.store(now, Ordering::Relaxed);
+        let (state, limits, running) = (
+            self.state.clone(),
+            self.cfg.misses.limits,
+            self.purging.clone(),
+        );
+        tokio::spawn(async move {
+            if let Err(e) = purge_miss_marks(state.as_ref(), &limits, PURGE_MOST).await {
+                tracing::warn!(error = %e, "old miss marks not removed: tried again later");
+            }
+            running.store(false, Ordering::Release);
+        });
     }
 
     /// Counters.
@@ -1741,7 +1853,13 @@ impl DerivedStore for StoreDerivedSink {
             for d in batch {
                 self.project(d).await.map_err(sink_error)?;
             }
+            self.count_misses(batch).await.map_err(sink_error)?;
         }
+        Ok(())
+    }
+
+    async fn flush(&self) -> Result<(), SinkError> {
+        self.purge_when_due();
         Ok(())
     }
 }

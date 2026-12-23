@@ -221,6 +221,7 @@ windows: they have no effect on such an instance.
 | `EnrichmentUpdate` | `enrichment_updates` row, once (source, session, event key, changed fields, ASN, organisation, country, reverse DNS, network classes, allow-listing, the bounded context) | `enrichment_update`, once |
 | `Quarantine` | `quarantines` row, once (stage, code, detail, subject, stream position, producer, payload digest and length) | `quarantine`, once |
 | `Custom` | none | `custom`, once |
+| `Miss` | `miss` and `miss_tally` records of the API (below) | none |
 | `Event` | the event store | — |
 
 The generic form is rsh-store's keyed-document table (`actor_state`): namespace
@@ -234,6 +235,44 @@ row the store refused, with the reason), `rejected_event`, `cluster_actor` (clus
 row id), `delivery_ledger`, the checkpoint chunks (`rsh-workers/checkpoint/<name>`) and the
 novelty baseline (`rsh-workers/novelty-baseline/<name>`: chunks `b<generation>.<n>` and a
 `head` written under compare-and-set).
+
+### Miss records
+
+A miss is a request that a decoy's profile could not answer exactly. The workers make one from
+each `rshoney.http` event that carries `rshoney.response.miss` (`src/misses.rs`), and write it
+with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
+
+- **What is a miss.** Only what the farm calls one: answered by the nearest class rule
+  (`degraded`), by a twin (`twin`), or by nothing (`none`). Events without the member, requests
+  never answered, connection-policy answers and killed decoys are not. SSH, MySQL and
+  PostgreSQL events are not read. Requests that follow on a session already on a twin carry no
+  `miss` member.
+- **One record per profile version and shape.** Shape: method; HTTP version; path; query
+  parameter names (not values), sorted, without repeats; the reason with its rule, route or
+  handler; the near routes. In a path segment, digits become `{n}`, UUIDs `{uuid}`, long
+  hexadecimal names `{hex}`, mixed letter and digit names `{token}`, `;parameters` `;{m}`,
+  over 64 characters `{long}`, and after 16 segments `{more}`. Percent-escapes are written in
+  lower case. Case is kept.
+- **Once per event.** Each counted event writes a mark in the same transaction, so redelivery
+  and two worker processes count it once. Marks are kept `seen_retention_days` (8).
+- **Content.** Count, first and last seen (in `miss_tally`, so that counting never changes the
+  revision an analyst writes against), the first 32 decoys and the latest 32 sessions, and one
+  example request. The example has a `request_sha256` only when the stored bytes are complete
+  and are the ones received (not HTTP/2, not cut). An example with the `credential` mark keeps
+  it and says so (`request.access`). The API decides who sees the bytes.
+- **No secrets.** The record holds the target and one request line. The values of parameters
+  whose name says they are secrets, and a password in the authority, are written
+  `[redacted]`. The farm does not cut a `password=` query value on a path it does not know, so
+  this is done here by name. Control and direction characters are written out.
+- **A closed miss seen again** is counted and stays closed. Closing is a person's decision. A
+  later profile version has its own records.
+- **Limits** (`store.sinks.mapping.misses.limits`): `max_open_per_profile` 500,
+  `max_new_per_source_per_hour` 30, `max_records` 20 000. What is over a limit is counted in
+  one record per profile version and limit (reason `left_out_…_limit`, no request bytes) and in
+  the metrics. It never stops the pipeline. `store.sinks.mapping.misses.enabled: false` stops
+  the writing.
+- **Cost.** One write per batch of events (150 per transaction). A store error that can pass
+  is retried by the sink. Any other is logged and counted in `misses_failed`.
 
 Checkpoints (store and KV backends) are incremental: each stage-lane snapshot is cut into
 content-defined chunks (gear rolling hash, at most `chunk_bytes`) stored once under their
@@ -401,7 +440,9 @@ credentials, honeytoken kinds) all come from configuration files; none is shippe
 Loopback by default (`127.0.0.1:9102`): `/metrics` (Prometheus text: the pipeline, the stages,
 the bus client, the store sinks: `rsh_workers_store_{events_written,events_resubmitted,
 events_rejected,ingest_inserts,ingest_retries,docs_written,docs_unchanged,rows_written,
-rows_unchanged,rows_skipped,rows_refused}_total`), `/healthz` (live: no pipeline task failed), `/readyz` (running, not draining, no sink
+rows_unchanged,rows_skipped,rows_refused}_total`, and
+`rsh_workers_store_misses_{counted,created,duplicate,left_out_profile,left_out_source,
+left_out_records,failed}_total`), `/healthz` (live: no pipeline task failed), `/readyz` (running, not draining, no sink
 failing),
 `/status` (JSON summary). Indicators of docs/06 §10: per-stage throughput
 (`rsh_workers_stage_items_total`), latency histograms (`rsh_workers_stage_latency_seconds`,
@@ -601,6 +642,10 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
+- Miss records: the shape rules are fixed. A value an attacker varies in a way they do not
+  know (words, for example) makes new shapes, up to the limits. Old miss records are not
+  purged: after `max_records` new shapes are only counted as left out. Marks of events older
+  than the retention by more than 30 days (a backfill) are not purged.
 - The console's records are polled: a change applies within `poll_interval_ms`. Suppressions
   can filter only on rule, severity, source address, decoy, session and actor. A destination
   with no console route gets one publication per alert, as before.

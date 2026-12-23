@@ -38,7 +38,9 @@ use rsh_store::events::Ingester;
 use rsh_store::state::{MemoryStateStore, StateStore};
 use serde::{Deserialize, Serialize};
 
-pub use derived::{DerivedMappingConfig, DerivedReader, DerivedSinkStats, StoreDerivedSink};
+pub use derived::{
+    DerivedMappingConfig, DerivedReader, DerivedSinkStats, MissSettings, StoreDerivedSink,
+};
 pub use docs::{
     DOC_FORMAT, DocEnvelope, DocKind, DocLocation, DocMode, DocOutcome, DocRetention, DocStore,
     MAX_SHARDS, NAMESPACE_ROOT,

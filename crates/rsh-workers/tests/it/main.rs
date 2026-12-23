@@ -16,6 +16,7 @@ mod crash_sim;
 mod e2e;
 mod functional;
 mod jetstream;
+mod misses;
 mod props;
 mod resilience;
 mod session_clock;
