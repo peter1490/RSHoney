@@ -34233,12 +34233,13 @@
         "type": "object"
       },
       "Withheld": {
-        "description": "Why bytes (or the text of an event) are withheld from a caller without `credentials.cleartext`.\n\n* `credential`: Known to hold, or to possibly hold, a credential (`access=credential`), or the\n* `credential_session`: A capture (packet capture, key log, notes, recorded stream) of a session in which\n* `recording_unreadable`: The session's recording manifest cannot be read, so what the recording holds is\n* `owner_unknown`: Which session the capture belongs to cannot be established.",
+        "description": "Why bytes (or the text of an event) are withheld from a caller without `credentials.cleartext`.\n\n* `credential`: Known to hold, or to possibly hold, a credential (`access=credential`), or the\n* `credential_session`: A capture (packet capture, key log, notes, recorded stream) of a session that\n* `recording_unreadable`: The session's recording manifest cannot be read, so what the recording holds is\n* `owner_unknown`: What the object is cannot be established: no session is known to list it and the\n* `mark_unknown`: Whether a captured file holds a credential could not be established.",
         "enum": [
           "credential",
           "credential_session",
           "recording_unreadable",
-          "owner_unknown"
+          "owner_unknown",
+          "mark_unknown"
         ],
         "type": "string"
       },

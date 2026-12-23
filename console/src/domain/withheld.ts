@@ -7,9 +7,10 @@ import type { Withheld } from '@/api/schemas';
 
 const WHY: Record<Withheld, string> = {
   credential: 'it holds, or may hold, a credential',
-  credential_session: 'it records a session in which a credential was sent',
+  credential_session: 'it records a session that holds a credential',
   recording_unreadable: 'the recording’s manifest cannot be read, so what it holds is not known',
-  owner_unknown: 'no session can be found for this capture, so what it holds is not known',
+  owner_unknown: 'what this file is cannot be established',
+  mark_unknown: 'whether it holds a credential could not be established',
 };
 
 export function withheldText(reason: Withheld): string {
