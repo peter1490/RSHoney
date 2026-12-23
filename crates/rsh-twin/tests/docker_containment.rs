@@ -73,6 +73,16 @@ fn available() -> bool {
     true
 }
 
+/// Whether the host has an address on Docker's bridges that a test can listen on: only where
+/// the engine runs on the host itself. Docker Desktop keeps them in its virtual machine.
+fn host_is_on_the_bridges() -> bool {
+    let on = cfg!(target_os = "linux");
+    if !on {
+        eprintln!("SKIP docker_containment: Docker's bridges are not on this host");
+    }
+    on
+}
+
 /// The networks and containers of one test run, removed on success and on panic.
 /// One container stack at a time. The tests also share a small pool of subnets, so two of
 /// them side by side could pick the same one, and the loser would skip instead of testing.
@@ -439,7 +449,7 @@ fn requests_seen(container: &str) -> usize {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn twins_reach_nothing_but_the_fake_internet() {
-    if !available() {
+    if !host_is_on_the_bridges() || !available() {
         return;
     }
     let _one_at_a_time = STACK.lock().await;
@@ -858,7 +868,7 @@ fn udp_from(twin: &str, target: &str, port: u16, payload: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn datagrams_reach_the_fake_internet_and_nothing_else() {
-    if !available() {
+    if !host_is_on_the_bridges() || !available() {
         return;
     }
     let _one_at_a_time = STACK.lock().await;

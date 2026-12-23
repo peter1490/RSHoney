@@ -391,8 +391,10 @@ Not verified against a real system:
   adding the PROXY header where the gateway's haproxy would (two datagrams, both recorded
   under the twin's id, the NTP one answered). That is not a test in either crate (they do
   not depend on each other) and covers neither the transparent sockets nor haproxy.
-- **Older or other Docker hosts** (Docker Desktop, engines without isolated gateway mode, a
-  daemon with IPv6 on by default).
+- **Other Docker hosts** (engines without isolated gateway mode, a daemon with IPv6 on by
+  default). Docker 28 refuses a fixed address on a network whose subnet it picked itself, so
+  the driver reads that subnet and makes the network again with it named; Docker 29 takes both.
+  On Docker Desktop the containment tests that listen on the host's side of a bridge skip.
 
 ## Known gaps
 

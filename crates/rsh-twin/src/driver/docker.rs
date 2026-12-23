@@ -58,6 +58,8 @@ use crate::spec::{BackendSpec, Ipv4Cidr, ResourceLimits, TwinSpec};
 
 const DRIVER: &str = "docker";
 const MAX_OUTPUT: usize = 1 << 20;
+/// How often a subnet that Docker picked may be taken by another program before giving up.
+const NETWORK_TRIES: u32 = 5;
 
 /// Linux capabilities a twin may be given back. Anything that touches the network stack,
 /// kernel modules, tracing, mounts or devices is deliberately absent.
@@ -415,6 +417,8 @@ struct DockerTwin {
 pub struct DockerDriver {
     config: DockerDriverConfig,
     twins: Mutex<HashMap<TwinId, DockerTwin>>,
+    /// Held while a network is made twice, so that this driver does not take its own subnets.
+    network_creation: tokio::sync::Mutex<()>,
 }
 
 fn os(args: &[&str]) -> Vec<OsString> {
@@ -485,6 +489,7 @@ impl DockerDriver {
         Ok(Self {
             config,
             twins: Mutex::new(HashMap::new()),
+            network_creation: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -612,6 +617,7 @@ impl DockerDriver {
 
     /// `docker network create` arguments for the access network.
     pub fn access_network_args(&self, id: &TwinId) -> Vec<OsString> {
+        // Its subnet is always Docker's choice: see `create_network`.
         let mut a = os(&[
             "network",
             "create",
@@ -841,6 +847,46 @@ impl DockerDriver {
         })
     }
 
+    /// Creates the network `name` with `args` (which end with the name) and returns its subnet
+    /// and gateway.
+    ///
+    /// Containers take fixed addresses on it, and Docker engines before 29 refuse those on a
+    /// network created without `--subnet`. So when the caller names none, the subnet Docker
+    /// picks is read, and the network is made again with that subnet named. Another program
+    /// can take the subnet in between: Docker is then asked for another one.
+    async fn create_network(
+        &self,
+        name: &str,
+        args: Vec<OsString>,
+        subnet: Option<Ipv4Cidr>,
+    ) -> Result<(Ipv4Cidr, Option<Ipv4Addr>), TwinError> {
+        if subnet.is_some() {
+            self.run_ok("network create", args).await?;
+            return self.network_subnet(name).await;
+        }
+        let _one_at_a_time = self.network_creation.lock().await;
+        let mut tries = 0u32;
+        loop {
+            self.run_ok("network create", args.clone()).await?;
+            let (picked, _) = self.network_subnet(name).await?;
+            self.run_ok("network rm", os(&["network", "rm", name]))
+                .await?;
+            let mut named = args.clone();
+            // Options may stand anywhere after `network create`.
+            named.splice(2..2, ["--subnet".into(), picked.to_string().into()]);
+            match self.run_ok("network create", named).await {
+                Ok(_) => return self.network_subnet(name).await,
+                Err(e) => {
+                    tries = tries.saturating_add(1);
+                    if tries >= NETWORK_TRIES {
+                        return Err(e);
+                    }
+                    tracing::debug!(error = %e, subnet = %picked, "twin subnet taken; asking for another");
+                }
+            }
+        }
+    }
+
     /// Refuses an image whose `VOLUME` paths are not all tmpfs mounts of the descriptor
     /// (also an image that is not present: nothing is pulled).
     async fn refuse_volumes(&self, docker: &DockerSpec) -> Result<(), TwinError> {
@@ -877,9 +923,13 @@ impl DockerDriver {
             ));
         }
         self.refuse_volumes(docker).await?;
-        self.run_ok("network create", self.twin_network_args(id, spec))
+        let (subnet, ipam_gateway) = self
+            .create_network(
+                &objects.twin_network,
+                self.twin_network_args(id, spec),
+                spec.network.subnet,
+            )
             .await?;
-        let (subnet, ipam_gateway) = self.network_subnet(&objects.twin_network).await?;
         let twin_ip = match spec.network.twin_address {
             Some(ip) => ip,
             None => subnet.host(10).or_else(|| subnet.host(2)).ok_or_else(|| {
@@ -974,9 +1024,9 @@ impl DockerDriver {
                 uplink_address: None,
             });
         }
-        self.run_ok("network create", self.access_network_args(id))
+        let (acc, gw) = self
+            .create_network(&objects.access_network, self.access_network_args(id), None)
             .await?;
-        let (acc, gw) = self.network_subnet(&objects.access_network).await?;
         let fwd_ip = [2u32, 3, 4]
             .into_iter()
             .filter_map(|n| acc.host(n))
@@ -1742,6 +1792,74 @@ mod tests {
         let d = stub_docker(dir.path(), "[1]");
         d.prepare(&id, &s).await.expect_err("refused");
         assert_eq!(calls(dir.path()).lines().count(), 1);
+    }
+
+    /// Engines before 29 take a fixed address only on a network whose subnet was named.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_subnet_docker_picks_is_named_before_addresses_are_fixed_on_it() {
+        // Picks another subnet each time; the first `taken` named ones are refused.
+        let driver = |dir: &std::path::Path, taken: u32| {
+            let path = dir.join("docker");
+            let here = dir.display();
+            crate::driver::write_stub(
+                &path,
+                &format!(
+                    "echo \"$*\" >> '{here}/calls'\n\
+                     n=0; [ -f '{here}/n' ] && read -r n < '{here}/n'\n\
+                     case \"$*\" in\n\
+                     *'network create --subnet'*) [ \"$n\" -gt {taken} ] || \
+                       {{ echo 'Pool overlaps with other one on this address space' >&2; exit 1; }} ;;\n\
+                     *'network create'*) echo $((n + 1)) > '{here}/n' ;;\n\
+                     *'network inspect'*) echo \"[{{\\\"Subnet\\\":\\\"10.9.$n.0/24\\\"}}]\" ;;\n\
+                     *'network rm'*) ;;\n\
+                     *) exit 1 ;;\n\
+                     esac\n"
+                ),
+            );
+            let mut c = DockerDriverConfig::new("unit");
+            c.docker_binary = path;
+            DockerDriver::new(c).expect("driver")
+        };
+        let calls = |dir: &std::path::Path| -> Vec<String> {
+            let all = std::fs::read_to_string(dir.join("calls")).expect("calls");
+            all.lines().map(str::to_owned).collect()
+        };
+        let id = TwinId::parse("twn0123456789abcdef").expect("id");
+
+        let dir = tempfile::tempdir().expect("dir");
+        let d = driver(dir.path(), 2);
+        let args = d.access_network_args(&id);
+        let (subnet, _) = d
+            .create_network("net", args.clone(), None)
+            .await
+            .expect("the third subnet is free");
+        assert_eq!(subnet.to_string(), "10.9.3.0/24");
+        let made = calls(dir.path());
+        assert_eq!(made.len(), 13, "{made:?}");
+        let last = &made[made.len() - 2];
+        assert!(last.starts_with("network create --subnet 10.9.3.0/24 --driver"));
+        assert!(last.contains("enable_icc=false"), "{last}");
+
+        // A subnet that is always taken is an error, not a loop.
+        let dir = tempfile::tempdir().expect("dir");
+        let d = driver(dir.path(), 1000);
+        let err = d
+            .create_network("net", args.clone(), None)
+            .await
+            .expect_err("never free");
+        assert!(err.to_string().contains("Pool overlaps"), "{err}");
+        assert_eq!(calls(dir.path()).len(), 4 * NETWORK_TRIES as usize);
+
+        // One the descriptor names is made once.
+        let dir = tempfile::tempdir().expect("dir");
+        let d = driver(dir.path(), 0);
+        let mut s = spec();
+        s.network.subnet = Some("10.9.0.0/24".parse().expect("cidr"));
+        d.create_network("net", d.twin_network_args(&id, &s), s.network.subnet)
+            .await
+            .expect("made");
+        assert_eq!(calls(dir.path()).len(), 2);
     }
 
     #[cfg(unix)]
