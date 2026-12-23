@@ -271,6 +271,12 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
   one record per profile version and limit (reason `left_out_…_limit`, no request bytes) and in
   the metrics. It never stops the pipeline. `store.sinks.mapping.misses.enabled: false` stops
   the writing.
+- **A source** is an IPv4 address (an IPv4-mapped one counts as it), or an IPv6 /64.
+- **One IPv4 address can still fill a version's queue**, in about 17 hours at the defaults
+  (500 open misses, 30 new ones an hour). The operator then sees one row per profile version,
+  reason `left_out_profile_limit`, whose count rises, and
+  `rsh_workers_store_misses_left_out_profile_total`. New shapes of anyone get no row of their
+  own until misses are closed (the open ones are counted again at most every 30 s).
 - **Cost.** One write per batch of events (150 per transaction). A store error that can pass
   is retried by the sink. Any other is logged and counted in `misses_failed`.
 

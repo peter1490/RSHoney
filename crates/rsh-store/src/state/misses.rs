@@ -26,7 +26,7 @@
 //! decision about one profile version, and a fix is a later version with records of its own.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use rsh_core::ids::Id;
 use rsh_core::{DecoyId, ProfileRef, SessionId, Sha256Digest, Timestamp};
@@ -241,7 +241,7 @@ pub struct MissDoc {
 pub struct MissLimits {
     /// Most records that are not closed per profile version.
     pub max_open_per_profile: u32,
-    /// Most new records one source address makes in a clock hour.
+    /// Most new records one client makes in a clock hour: an IPv4 address, or an IPv6 /64.
     pub max_new_per_source_per_hour: u32,
     /// Most records in all, closed ones included (the API lists the collection whole).
     pub max_records: u32,
@@ -422,6 +422,15 @@ fn to_json<T: Serialize>(v: &T) -> StoreResult<Value> {
     serde_json::to_value(v).map_err(|e| StoreError::invalid(format!("miss record: {e}")))
 }
 
+/// The client a source address stands for, as the farm counts clients: an IPv4 address (an
+/// IPv4-mapped one included), or the /64 of an IPv6 address, which one client has whole.
+fn client_of(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from_bits(v6.to_bits() & !u128::from(u64::MAX))),
+        v4 => v4,
+    }
+}
+
 /// Counts `sightings`: creates the records of new shapes within `limits` and raises the
 /// counters. Safe to call again with the same sightings, from any number of processes.
 pub async fn record_misses(
@@ -562,7 +571,7 @@ impl Admission<'_> {
         }
         let source = s
             .source
-            .map_or_else(|| "unknown".to_owned(), |ip| ip.to_canonical().to_string());
+            .map_or_else(|| "unknown".to_owned(), |ip| client_of(ip).to_string());
         let source = (
             source_collection(s.at),
             Sha256Digest::of(source.as_bytes()).to_hex(),

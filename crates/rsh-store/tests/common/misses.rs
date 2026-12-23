@@ -374,7 +374,59 @@ pub async fn suite(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
     examples(state.as_ref(), env).await?;
     writers_and_purge(state.clone(), env).await?;
     opposite_orders(state.clone(), env).await?;
+    clients(state.as_ref(), env).await?;
     bounds(state.as_ref(), env).await
+}
+
+/// The source limit holds for a client, not an address: a whole IPv6 /64 is one, and an
+/// IPv4-mapped address is its IPv4 address.
+async fn clients(state: &dyn StateStore, env: &TestEnv) -> R {
+    let limits = MissLimits {
+        max_open_per_profile: 1_000,
+        max_new_per_source_per_hour: 3,
+        max_records: 10_000,
+        ..MissLimits::default()
+    };
+    let profile = "clients@1.0.0";
+    let from = |n: u64, ip: &str| MissSighting {
+        source: Some(ip.parse().expect("ip")),
+        ..sighting(env, profile, n, n)
+    };
+    // Ten addresses of one /64, one new shape each.
+    let one_prefix: Vec<MissSighting> = (0..10)
+        .map(|n| from(n, &format!("2001:db8:1:2:{n:x}:{n:x}:0:{n:x}")))
+        .collect();
+    let r = record_misses(state, &one_prefix, &limits)
+        .await
+        .map_err(|e| e.to_string())?;
+    check((r.created, r.left_out_source) == (3, 7), || {
+        format!("{r:?}")
+    })?;
+    // The next /64 is another client.
+    let r = record_misses(state, &[from(20, "2001:db8:1:3::1")], &limits)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 1, || format!("{r:?}"))?;
+    // One IPv4 address, written both ways: one client. Its neighbour is another.
+    let both: Vec<MissSighting> = (30..34)
+        .map(|n| {
+            from(
+                n,
+                if n % 2 == 0 {
+                    "198.51.100.200"
+                } else {
+                    "::ffff:198.51.100.200"
+                },
+            )
+        })
+        .chain([from(40, "::ffff:198.51.100.201")])
+        .collect();
+    let r = record_misses(state, &both, &limits)
+        .await
+        .map_err(|e| e.to_string())?;
+    check((r.created, r.left_out_source) == (4, 1), || {
+        format!("{r:?}")
+    })
 }
 
 /// Two writers that meet the same shapes in opposite orders, round after round: every write

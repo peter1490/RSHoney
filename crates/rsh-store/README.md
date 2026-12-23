@@ -314,8 +314,10 @@ that counting never moves the revision of the record, which analysts write again
 
 A sighting is counted once: its mark is inserted in the same transaction as the counts, in a
 collection per day. So redelivery and two writers count one event once. A concurrent write is
-a conflict and the transaction is read and built again. New shapes are bounded per profile
-version, per source and hour, and in all; what is over a bound is counted in one record per
+a conflict and the transaction is read and built again. Every transaction takes its rows in
+one order (table, row id), so writers that meet the same rows wait and do not deadlock. New
+shapes are bounded per profile version, per source (an IPv4 address or an IPv6 /64) and hour,
+and in all; what is over a bound is counted in one record per
 profile version and bound. `purge_miss_marks` removes marks older than
 `seen_retention_days` and old source counters. Records themselves are never purged.
 
