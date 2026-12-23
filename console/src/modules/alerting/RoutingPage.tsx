@@ -85,11 +85,13 @@ import {
   ListQuery,
   RefusedBanner,
   StateBadge,
+  WarningBanner,
   fieldError,
   fromLocalInput,
   listFailed,
   otherErrors,
   refusedIn,
+  warningIn,
   writeToast,
   splitList,
   toLocalInput,
@@ -368,6 +370,7 @@ function TabList<Row extends { id: string }>({
     <div className={styles.stack}>
       {/* The engines load no webhook. */}
       <RefusedBanner refused={tab === 'webhooks' ? null : (refusedIn(list.rows) ?? config)} />
+      <WarningBanner warning={warningIn(list.rows)} />
       <NotConfiguredNotice operation={createOperation} />
       <div className={styles.row} style={{ justifyContent: 'space-between' }}>
         <div style={{ flex: 1, minWidth: 280 }}>

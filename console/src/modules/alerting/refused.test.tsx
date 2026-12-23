@@ -148,6 +148,22 @@ describe('A route the server has something to say about', () => {
     await user.click(within(dialog).getByRole('checkbox', { name: 'Enabled' }));
     expect(dialog).toHaveTextContent('its destination gets nothing at all');
     await user.click(within(dialog).getByRole('button', { name: 'Save' }));
+    // Said of the write (a notice that stays) and of the routes as they are now.
+    await waitFor(() =>
+      expect(screen.getAllByText(/no destination receives alerts/)).toHaveLength(2),
+    );
+  });
+
+  it('says on the list that no destination receives alerts, without any write', async () => {
+    const runtime = testRuntime({ roles: ['detection'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    for (const r of routes)
+      await runtime.transport.call('replaceNotificationRoute', {
+        path: { id: r.id },
+        body: { ...r.spec, enabled: false },
+        ifMatch: r.meta.etag,
+      });
+    renderApp({ path: paths.alertRouting('routes'), runtime });
     expect(await screen.findByText(/no destination receives alerts/)).toBeInTheDocument();
   });
 
@@ -190,9 +206,11 @@ describe('A route the server has something to say about', () => {
       const dialog = await screen.findByRole('dialog', { name: `Route ${last.spec.name}` });
       await user.click(within(dialog).getByRole('checkbox', { name: 'Enabled' }));
       await user.click(within(dialog).getByRole('button', { name: 'Save' }));
-      await screen.findByText(/no destination receives alerts/);
+      await waitFor(() =>
+        expect(screen.getAllByText(/no destination receives alerts/)).toHaveLength(2),
+      );
       await act(() => vi.advanceTimersByTimeAsync(60_000));
-      expect(screen.getByText(/no destination receives alerts/)).toBeInTheDocument();
+      expect(screen.getAllByText(/no destination receives alerts/)).toHaveLength(2);
       expect(screen.queryByText('Route saved')).toBeNull();
     } finally {
       vi.useRealTimers();

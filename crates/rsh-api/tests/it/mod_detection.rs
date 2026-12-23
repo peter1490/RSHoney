@@ -593,16 +593,30 @@ async fn disabling_the_last_alert_destination_is_said() {
     let r = put(&w, &path, &det, &chat.etag(), off).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     c.check("replaceNotificationRoute", &r);
-    let warning = r.json["warning"].as_str().unwrap_or_default();
+    let warning = r.json["warning"].as_str().unwrap_or_default().to_owned();
     assert!(
         warning.starts_with("no destination receives alerts"),
         "{}",
         r.text()
     );
-    // It is said of the write, not of the record.
+    // A read says it too, for as long as it is true.
     let r = w.h.get(&path, &det).await;
-    assert!(r.json.get("warning").is_none(), "{}", r.text());
+    assert_eq!(
+        r.json["warning"].as_str(),
+        Some(warning.as_str()),
+        "{}",
+        r.text()
+    );
     c.check("getNotificationRoute", &r);
+    let r = w.h.get("/api/v1/detection/routes", &det).await;
+    c.check("listNotificationRoutes", &r);
+    let rows = r.json["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{}", r.text());
+    assert!(
+        rows.iter().all(|i| i["warning"] == warning.as_str()),
+        "{}",
+        r.text()
+    );
     // A creation says it too, and nothing is said when the destinations are not known.
     live.report(channels(&[
         ("siem", "intake"),

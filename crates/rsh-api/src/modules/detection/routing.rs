@@ -200,8 +200,8 @@ pub struct NotificationRouteView {
     /// nothing can say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refused: Option<String>,
-    /// Only in the answer to a create or replace, when it was accepted but worth telling its
-    /// author about (no alert destination left enabled). To be shown to them.
+    /// What a reader should know although every route was accepted: no alert destination is
+    /// left enabled, so that nothing is notified. The same on every route. To be shown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
 }
@@ -326,11 +326,11 @@ impl Resource for NotificationRoute {
          of their configuration that has the route's name; from then on that destination gets \
          what the route asks for. An enabled route is refused while no running worker has such \
          a destination. A disabled route silences its destination, which gets nothing until \
-         the route is enabled or deleted; when that leaves no alert destination enabled, the \
-         answer says so in `warning`.";
-    fn written_warning<'a>(&'a self, ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
+         the route is enabled or deleted; while that leaves no alert destination enabled, every \
+         route read or written says so in `warning`.";
+    fn warning(ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(async move {
-            // What cannot be read is not warned about: the write is done either way.
+            // What cannot be read is not warned about.
             let loaded = ctx
                 .port::<dyn LiveAlertConfig>()
                 .ok()?
