@@ -19,6 +19,7 @@ import {
 import type { CallArgs } from '@/api/contract';
 import type { FieldCatalog, KillSwitch } from '@/api/schemas';
 import { useClock } from '@/app/time';
+import { useAuth } from '@/auth';
 import { refreshInterval } from '@/domain/killStanding';
 import type { FieldDescriptor } from '@/lib/query';
 import { quoteValue } from '@/lib/query';
@@ -392,12 +393,14 @@ export function useApplyCampaignTemplate() {
 
 /** Approval requests about one object (decoy or kill switch), newest first. */
 export function useApprovalsFor(objectId: string, enabled: boolean) {
+  // Who may file or decide no two-person request is refused the list: it is not asked for.
+  const allowed = useAuth().decideOperation('listApprovals').allowed;
   return useApiQuery(
     'listApprovals',
     objectId
       ? { query: { q: `object_id:${quoteValue(objectId)}`, sort: '-requested_at', limit: 20 } }
       : null,
-    { enabled, retry: false },
+    { enabled: enabled && allowed, retry: false },
   );
 }
 
