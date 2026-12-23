@@ -76,7 +76,9 @@ the bytes. The server decides from what it reads itself:
   events are cut: everything of that session counts as marked (`recording_unreadable`).
 - **A captured file** (archive, share): what the server remembers and the sessions the catalogue
   names are read; then one question to the events store, "is there one event that names this
-  digest and carries a mark", between the file's first and last sighting, limit 1. When it
+  digest and carries a mark", between the file's first and last sighting, limit 1. The catalogue
+  lists the newest sessions only: past its bound the first and the last sighting are asked for on
+  their own, and the first is never later than the day the file was stored. When the question
   cannot be answered the file is withheld (`mark_unknown`). A holder of the permission is not
   asked it: the reveal is then recorded as `mark_unknown` and the archive is as closed as a
   marked one.

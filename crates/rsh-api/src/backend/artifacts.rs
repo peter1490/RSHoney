@@ -5,7 +5,8 @@
 //!
 //! Lists scan at most [`MAX_SCAN`] objects (newest first), read their analyses and sessions in
 //! batches, and evaluate the request in memory; one artifact reads its object row, its latest
-//! analysis and at most [`MAX_SIGHTINGS`] sessions.
+//! analysis and at most [`MAX_SIGHTINGS`] sessions (the newest; past that bound, the first and
+//! the last time it was seen are read on their own).
 //!
 //! Names and arrival channels come from the `rshoney.file` events (when the catalogue has the
 //! events store, [`StoreArtifactCatalog::with_events`]): the names the attacker gave the file
@@ -700,9 +701,33 @@ impl StoreArtifactCatalog {
 
     /// Sessions that carried `sha256` (newest first), at most [`MAX_SIGHTINGS`].
     async fn sightings(&self, sha256: &str) -> Result<Vec<SessionRow>, StoreError> {
-        let mut q = RowQuery::new(MAX_SIGHTINGS);
+        let newest = RowSort::new("started_at", true);
+        self.naming(sha256, newest, MAX_SIGHTINGS).await
+    }
+
+    /// The first and the last time any session carried `sha256`. The sightings read for an
+    /// artifact are the newest ones: past their bound they say neither, and a question
+    /// asked of the events "between the sightings" would miss the older sessions.
+    async fn seen_between(
+        &self,
+        sha256: &str,
+    ) -> Result<(Option<Timestamp>, Option<Timestamp>), StoreError> {
+        let first = self.naming(sha256, RowSort::new("started_at", false), 1);
+        let first = first.await?.first().map(|s| s.started_at);
+        let last = self.naming(sha256, RowSort::new("last_seen", true), 1);
+        let last = last.await?.first().map(|s| s.last_seen);
+        Ok((first, last))
+    }
+
+    async fn naming(
+        &self,
+        sha256: &str,
+        sort: RowSort,
+        limit: u32,
+    ) -> Result<Vec<SessionRow>, StoreError> {
+        let mut q = RowQuery::new(limit);
         q.filter = RowFilter::text("file_digests", TextOp::Equals, sha256);
-        q.sort = vec![RowSort::new("started_at", true)];
+        q.sort = vec![sort];
         let page = self
             .state
             .query_rows(SessionRow::TABLE, &q)
@@ -814,6 +839,17 @@ impl ArtifactCatalog for StoreArtifactCatalog {
             };
             let analysis = self.analysis(&hex).await?;
             let mut sessions = self.sightings(&hex).await?;
+            let (first, last) = if sessions.len() < MAX_SIGHTINGS as usize {
+                (None, None)
+            } else {
+                self.seen_between(&hex).await?
+            };
+            // A file held is a file seen, whatever the sessions list of it.
+            let first = first
+                .into_iter()
+                .chain([object.meta.created_at])
+                .min()
+                .unwrap_or(object.meta.created_at);
             if let Some(sid) = object
                 .record
                 .session_id
@@ -852,7 +888,12 @@ impl ArtifactCatalog for StoreArtifactCatalog {
                 held,
                 files,
             };
-            Ok(artifact_of(&parts).map(|value| Versioned { revision, value }))
+            Ok(artifact_of(&parts).map(|mut value| {
+                let seen = &mut value.artifact;
+                seen.first_seen = seen.first_seen.min(first);
+                seen.last_seen = last.map_or(seen.last_seen, |t| seen.last_seen.max(t));
+                Versioned { revision, value }
+            }))
         })
     }
 }
