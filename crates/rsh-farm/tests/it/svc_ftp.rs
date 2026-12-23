@@ -467,10 +467,12 @@ async fn passive_transfers_work_and_uploads_are_stored_never_run() {
             .any(|e| str_at(e, "/rshoney/artifact/mode") == "unique")
     );
     // The data connections are part of the session's recording.
+    // The two sessions end side by side: take the one that uploaded.
+    let uploader = str_at(stor, "/rshoney/session/id");
     let first = summaries(&v)
         .into_iter()
-        .find(|s| s.pointer("/rshoney/capture/manifest_sha256").is_some())
-        .unwrap_or_else(|| panic!("no manifest"));
+        .find(|s| str_at(s, "/rshoney/session/id") == uploader)
+        .unwrap_or_else(|| panic!("no summary"));
     let m = manifest_of(&farm, first);
     let data_streams = m
         .streams

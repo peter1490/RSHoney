@@ -849,6 +849,11 @@ fn small_queue(c: &mut NodeConfig, kind: &str, dir: &std::path::Path) {
     std::fs::write(&*path, text).unwrap();
 }
 
+/// How the passwords of a flood start. [`shows`] looks for it in hexadecimal too, so it is
+/// longer than what the random identifiers of a thousand events hold by chance.
+#[cfg(any(feature = "svc-redis", feature = "svc-postgres", feature = "svc-mysql"))]
+const FLOOD: &str = "Flood-";
+
 /// Every password sent is in one credential event, and no other event shows one.
 #[cfg(any(feature = "svc-redis", feature = "svc-postgres", feature = "svc-mysql"))]
 fn check_flood(events: &[Value], sent: &[String]) {
@@ -857,11 +862,11 @@ fn check_flood(events: &[Value], sent: &[String]) {
         if dataset(e) == "rshoney.credential" {
             let mut all = Vec::new();
             strings(e, &mut all);
-            for s in all.into_iter().filter(|s| s.starts_with("Fl-")) {
+            for s in all.into_iter().filter(|s| s.starts_with(FLOOD)) {
                 *reported.entry(s).or_insert(0) += 1;
             }
         } else {
-            assert!(!shows(e, "Fl-"), "{e}");
+            assert!(!shows(e, FLOOD), "{e}");
         }
     }
     let lost = sent
@@ -891,7 +896,7 @@ async fn redis_flood_loses_no_password() {
         ..FarmOpts::default()
     })
     .await;
-    let sent: Vec<String> = (0..1000).map(|i| format!("Fl-{i:05}")).collect();
+    let sent: Vec<String> = (0..1000).map(|i| format!("{FLOOD}{i:05}")).collect();
     let mut flood = Vec::new();
     for password in &sent {
         let rule = format!(">{password}");
@@ -942,7 +947,7 @@ async fn postgres_flood_loses_no_password() {
     for q in 0..40 {
         let calls: Vec<String> = (0..31)
             .map(|i| {
-                let password = format!("Fl-{q:02}-{i:02}");
+                let password = format!("{FLOOD}{q:02}-{i:02}");
                 let call = format!("dblink('host=h password={password}', 's')");
                 sent.push(password);
                 call
@@ -988,7 +993,7 @@ async fn mysql_flood_loses_no_password() {
     for q in 0..40 {
         let users: Vec<String> = (0..31)
             .map(|i| {
-                let password = format!("Fl-{q:02}-{i:02}");
+                let password = format!("{FLOOD}{q:02}-{i:02}");
                 let user = format!("u{i} IDENTIFIED BY '{password}'");
                 sent.push(password);
                 user
