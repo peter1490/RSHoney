@@ -541,6 +541,18 @@ export function RulePage() {
         <SkeletonText lines={6} />
       </Page>
     );
+  // An alert may name a rule of a file the workers load themselves: the API has no record of it.
+  if (res.isError && res.error.isNotFound)
+    return (
+      <Page>
+        <PageHeader title={id} breadcrumbs={crumbs} />
+        <EmptyState
+          title="No rule of this name is managed here"
+          description="Only rules made in the console or through the API are listed. An alert can also come from a rule file the workers load themselves, or from a rule deleted since."
+          action={<Link to={back}>All alert rules</Link>}
+        />
+      </Page>
+    );
   if (res.isError)
     return (
       <Page>

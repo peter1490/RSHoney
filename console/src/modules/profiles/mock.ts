@@ -430,7 +430,7 @@ export default defineMock((ctx) => {
         const v = req.query.version ? all.find((x) => x.version === req.query.version) : all[0];
         if (!v) problem('not_found', 'no such profile version');
         const diff = diffOf(v, ctx.now);
-        if (!diff) problem('not_found', 'the lab has no diff of this version');
+        if (!diff) problem('not_found', 'no such diff');
         const total = diff.probes.length;
         const probe = req.query.probe ?? null;
         const failedOnly = req.query.failed_only ?? false;

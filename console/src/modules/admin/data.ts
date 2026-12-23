@@ -13,6 +13,8 @@ import {
   useInvalidateModules,
   useSecretMutation,
 } from '@/api';
+import type { OperationId } from '@/api/contract';
+import { useAuth } from '@/auth';
 import { quoteValue } from '@/lib/query';
 import type {
   AdminChange,
@@ -40,6 +42,14 @@ const listQuery = ({ q, sort, range }: ListArgs) => ({
   sort: sort || undefined,
   ...(range ? rangeParams(range) : {}),
 });
+
+/**
+ * The arguments of a list the caller's roles may read, otherwise null: it is not asked for (the
+ * page says why, behind its `Gate`) rather than asked and refused.
+ */
+function useReadable<A>(operation: OperationId, args: A): A | null {
+  return useAuth().decideOperation(operation).allowed ? args : null;
+}
 
 // --- Approvals (two-person changes) --------------------------------------------------------
 
@@ -142,7 +152,8 @@ export function useAdminChangeDecisions(id: string) {
 // --- API keys ----------------------------------------------------------------------------------
 
 export function useApiKeys(args: ListArgs) {
-  return useApiInfiniteList('listApiKeys', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listApiKeys', { query: listQuery(args) });
+  return useApiInfiniteList('listApiKeys', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useApiKey(id: string) {
@@ -202,7 +213,8 @@ export function useAuditExport() {
 // --- Named grants ------------------------------------------------------------------------------
 
 export function useGrants(args: ListArgs) {
-  return useApiInfiniteList('listGrants', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listGrants', { query: listQuery(args) });
+  return useApiInfiniteList('listGrants', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useGrant(id: string) {
@@ -225,11 +237,8 @@ export function useRevokeGrant() {
 // --- Integrations ------------------------------------------------------------------------------
 
 export function useIntegrations(args: ListArgs) {
-  return useApiInfiniteList(
-    'listIntegrations',
-    { query: listQuery(args) },
-    { limit: ADMIN_PAGE_SIZE },
-  );
+  const readable = useReadable('listIntegrations', { query: listQuery(args) });
+  return useApiInfiniteList('listIntegrations', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useIntegration(id: string) {
@@ -330,7 +339,8 @@ export function useSsoSettings(enabled = true) {
 // --- Licence register --------------------------------------------------------------------------
 
 export function useLicences(args: ListArgs) {
-  return useApiInfiniteList('listLicences', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listLicences', { query: listQuery(args) });
+  return useApiInfiniteList('listLicences', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useLicence(id: string) {
@@ -362,7 +372,8 @@ export function useDeleteLicence() {
 // --- Backups -----------------------------------------------------------------------------------
 
 export function useBackups(args: ListArgs) {
-  return useApiInfiniteList('listBackups', { query: listQuery(args) }, { limit: ADMIN_PAGE_SIZE });
+  const readable = useReadable('listBackups', { query: listQuery(args) });
+  return useApiInfiniteList('listBackups', readable, { limit: ADMIN_PAGE_SIZE });
 }
 
 export function useBackup(id: string) {

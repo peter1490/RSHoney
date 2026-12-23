@@ -116,6 +116,12 @@ describe('mock transport: contract enforcement', () => {
     // And the path-parameter reads of the reference modules.
     await transport.call('getSession', { path: { id: session } });
     await transport.call('getSessionReplay', { path: { id: session }, query: { kind: 'http' } });
+    // The API's page bounds, which its contract does not spell out.
+    for (const asked of [
+      () => transport.call('getSessionReplay', { path: { id: session }, query: { limit: 501 } }),
+      () => transport.call('searchSessions', { query: { limit: 501 } }),
+    ])
+      expect(await rejection(asked())).toMatchObject({ status: 400, code: 'invalid_parameter' });
     await transport.call('getListFields', { path: { operation_id: 'searchSessions' } });
     const saved = await transport.call('listSavedSearches', {});
     const first = saved.body.items[0];

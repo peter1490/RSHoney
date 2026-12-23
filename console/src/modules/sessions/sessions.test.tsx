@@ -3,7 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
-import type { MockSession } from '@/api/mock/world';
+import { pcapDigestOf, type MockSession } from '@/api/mock/world';
 import { renderApp, testRuntime, testWorld } from '@/test/utils';
 
 function pick(test: (s: MockSession) => boolean, label: string): MockSession {
@@ -205,46 +205,82 @@ describe('Session actions', () => {
 });
 
 describe('Evidence', () => {
-  it('downloads the recording through downloadObject only; bodies stay data', async () => {
-    const user = userEvent.setup();
-    const s = pick(
+  /** A session with a recording, with or without credentials in it. */
+  const recorded = (credentials: boolean) =>
+    pick(
       (x) =>
         testWorld()
           .material(x.summary.id)
           ?.detail.links.some((l) => l.kind === 'request') === true &&
-        x.summary.capture_sha256 !== null &&
-        x.summary.capture_sha256 !== undefined,
+        !!x.summary.capture_sha256 &&
+        (x.summary.credential_count ?? 0) > 0 === credentials,
       'capture and bodies',
     );
-    const runtime = testRuntime({ roles: ['analyst'] });
-    const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
-    const created: Blob[] = [];
-    vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
-      created.push(b as Blob);
-      return 'blob:mock';
-    });
+
+  /** Records the names files are saved under. */
+  function savedFiles() {
     const saved: string[] = [];
+    vi.spyOn(URL, 'createObjectURL').mockImplementation(() => 'blob:mock');
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (
       this: HTMLAnchorElement,
     ) {
       saved.push(this.download);
     });
+    return saved;
+  }
+
+  it('downloads the packet capture and, apart, the manifest; bodies stay data', async () => {
+    const user = userEvent.setup();
+    const s = recorded(false);
+    const manifest = s.summary.capture_sha256 ?? '';
+    const runtime = testRuntime({ roles: ['analyst'] });
+    const fetchFile = vi.spyOn(runtime.transport, 'fetchFile');
+    const saved = savedFiles();
     renderApp({ path: `/sessions/${s.summary.id}?tab=evidence`, runtime });
     await user.click(await screen.findByRole('button', { name: 'Packet capture' }));
-    await waitFor(() => expect(saved).toEqual([`${s.summary.id}.pcap`]));
-    expect(fetchFile).toHaveBeenCalledTimes(1);
-    expect(fetchFile.mock.calls[0]?.[0]).toBe('downloadObject');
-    expect(created).toHaveLength(1);
-    expect(created[0]?.type).toBe('application/octet-stream');
+    await waitFor(() => expect(saved).toEqual([`${s.summary.id}-wire.pcapng`]));
+    await user.click(screen.getByRole('button', { name: 'Recording manifest' }));
+    await waitFor(() => expect(saved).toHaveLength(2));
+    expect(saved[1]).toBe(`${s.summary.id}-manifest.json`);
+    expect(fetchFile.mock.calls.map((c) => c.slice(0, 2))).toEqual([
+      ['downloadObject', { path: { sha256: pcapDigestOf(manifest) } }],
+      ['downloadObject', { path: { sha256: manifest } }],
+    ]);
     expect(screen.getAllByRole('button', { name: 'Show in timeline' }).length).toBeGreaterThan(0);
     // Bodies have no download control: only their hashes and a link to the timeline.
     expect(screen.queryAllByRole('button', { name: /download|save/i })).toHaveLength(0);
   });
 
-  it('disables the download without evidence.download', async () => {
-    const s = pick((x) => !!x.summary.capture_sha256, 'capture');
-    renderApp({ path: `/sessions/${s.summary.id}?tab=evidence`, roles: ['viewer'] });
+  it('withholds the capture of a session with a credential, not its manifest', async () => {
+    const s = recorded(true);
+    const runtime = testRuntime({ roles: ['analyst'] });
+    renderApp({ path: `/sessions/${s.summary.id}?tab=evidence`, runtime });
     expect(await screen.findByRole('button', { name: 'Packet capture' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Recording manifest' })).toBeEnabled();
+    expect(screen.getByText(/^Withheld: it records a session/)).toBeInTheDocument();
+    await expect(
+      runtime.transport.fetchFile(
+        'downloadObject',
+        { path: { sha256: pcapDigestOf(s.summary.capture_sha256 ?? '') } },
+        'application/octet-stream',
+      ),
+    ).rejects.toMatchObject({ status: 403, code: 'grant_required' });
+  });
+
+  it('offers that capture to who may read clear passwords', async () => {
+    const s = recorded(true);
+    renderApp({
+      path: `/sessions/${s.summary.id}?tab=evidence`,
+      roles: ['intel', 'analyst'],
+      grants: ['credentials.cleartext'],
+    });
+    expect(await screen.findByRole('button', { name: 'Packet capture' })).toBeEnabled();
+  });
+
+  it('disables the downloads without evidence.download', async () => {
+    renderApp({ path: `/sessions/${recorded(false).summary.id}?tab=evidence`, roles: ['viewer'] });
+    expect(await screen.findByRole('button', { name: 'Packet capture' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Recording manifest' })).toBeDisabled();
   });
 
   it('never turns captured bytes into a blob URL while viewing them', async () => {

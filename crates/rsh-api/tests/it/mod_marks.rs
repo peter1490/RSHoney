@@ -396,6 +396,41 @@ async fn the_captures_of_a_session_with_a_marked_request_are_withheld() {
 }
 
 #[tokio::test]
+async fn the_custody_record_lists_a_download_of_the_recordings_own_files() {
+    let m = marked().await;
+    let w = &m.w;
+    let ann = w.h.token("ann", &["analyst"]);
+    let env = TestEnv::new(common::START, 86);
+    let sid = SessionId::generate(&env);
+    let (manifest, notes, _) = sealed(&m, 87, sid, &[]).await;
+    let e = event(
+        sid,
+        json!({"manifest_sha256": manifest.to_hex()}),
+        Value::Null,
+    );
+    w.store
+        .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+        .unwrap();
+    let custody = format!("/api/v1/sessions/{sid}/custody");
+    let downloads = |r: Value| {
+        r["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["object_kind"] == "object")
+            .count()
+    };
+    let r = w.h.get(&custody, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(downloads(r.json.clone()), 0, "{}", r.text());
+    // The notes are a file of this recording, not the manifest the session names.
+    let r = w.h.get(&path(notes), &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = w.h.get(&custody, &ann).await;
+    assert_eq!(downloads(r.json.clone()), 1, "{}", r.text());
+}
+
+#[tokio::test]
 async fn a_search_does_not_read_a_withheld_statement() {
     let m = marked().await;
     let w = &m.w;

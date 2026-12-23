@@ -4,14 +4,24 @@ import type { EvidenceLink, SessionDetail } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
 import { usePermission } from '@/auth';
-import { ActionLink, Button, Card, CopyButton, describeError, useToast } from '@/components';
-import { useEvidenceDownload } from '../data';
+import {
+  ActionLink,
+  Button,
+  Card,
+  CopyButton,
+  describeError,
+  SkeletonText,
+  useToast,
+} from '@/components';
+import { withheldText } from '@/domain/withheld';
+import { useEvidenceDownload, useSessionCustody } from '../data';
 import { CustodyCard } from './CustodyCard';
 import type { TxView } from './model';
 import styles from './session.module.css';
 
 const KIND_LABEL: Record<EvidenceLink['kind'], string> = {
-  capture: 'Packet capture',
+  // The link the API calls `capture` is the recording's sealed manifest, not the packets.
+  capture: 'Recording manifest',
   request: 'Request body',
   response: 'Response body',
 };
@@ -20,10 +30,12 @@ const KIND_LABEL: Record<EvidenceLink['kind'], string> = {
  * The session's evidence (docs/05 §2.3 "Evidence", §2.13): the recording, the integrity hash of
  * every captured object, the custody record (`getSessionCustody`: sealed manifest, seal check,
  * chain position, artifacts, audit trail), and the export that carries them out of the platform
- * (a case's evidence export, with hashes and custody). The recording
- * downloads through `downloadObject` (needs `evidence.download`); request and response bodies
- * are captured content the API serves only as data, so they open in the timeline, never as a
- * file.
+ * (a case's evidence export, with hashes and custody). The packet capture (an artifact the
+ * recording's manifest lists, so named by the custody record) and the manifest itself (the
+ * session's `capture` link) download through `downloadObject` (needs `evidence.download`); the
+ * API withholds the capture of a session that holds a credential from whoever may not read
+ * clear passwords. Request and response bodies are captured content the API serves only as
+ * data, so they open in the timeline, never as a file.
  */
 export function EvidenceTab({
   detail,
@@ -39,7 +51,10 @@ export function EvidenceTab({
   const decision = usePermission('evidence.download');
   const cases = usePermission('cases.write');
   const toast = useToast();
-  const capture = detail.links.find((l) => l.kind === 'capture');
+  const manifest = detail.links.find((l) => l.kind === 'capture');
+  const custody = useSessionCustody(detail.id);
+  const captures =
+    custody.data?.recording?.artifacts.filter((a) => a.kind === 'packet_capture') ?? [];
   const fail = (err: unknown) =>
     toast.show({ title: 'Download failed', description: describeError(err), tone: 'danger' });
   const linked = new Set(detail.links.map((l) => `${l.transaction ?? ''}:${l.sha256}`));
@@ -56,19 +71,64 @@ export function EvidenceTab({
     <div className={styles.panel}>
       <div className={styles.split}>
         <Card title="Recording">
-          {capture ? (
-            <div className={styles.toolbar}>
-              <Button
-                size="sm"
-                variant="primary"
-                icon={<Download size={13} aria-hidden="true" />}
-                disabled={!decision.allowed}
-                title={decision.allowed ? undefined : decision.reason}
-                onClick={() => download(capture.href, `${detail.id}.pcap`).catch(fail)}
-              >
-                Packet capture
-              </Button>
-              <span className={styles.mono}>{capture.sha256}</span>
+          {manifest ? (
+            <div className={styles.panel}>
+              {custody.isPending ? (
+                <SkeletonText lines={1} lineHeight={24} />
+              ) : captures.length === 0 ? (
+                <p className={styles.txMeta}>
+                  {custody.isError
+                    ? 'The custody record could not be read, so the packet capture is not known.'
+                    : 'The manifest lists no packet capture.'}
+                </p>
+              ) : (
+                captures.map((a) => (
+                  <div key={a.sha256} className={styles.panel}>
+                    <div className={styles.toolbar}>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<Download size={13} aria-hidden="true" />}
+                        disabled={!decision.allowed || !a.held || !!a.withheld}
+                        title={
+                          !decision.allowed
+                            ? decision.reason
+                            : a.withheld
+                              ? withheldText(a.withheld)
+                              : a.held
+                                ? undefined
+                                : 'The object store does not hold this capture'
+                        }
+                        onClick={() =>
+                          download(`/api/v1/objects/${a.sha256}`, `${detail.id}-${a.name}`).catch(
+                            fail,
+                          )
+                        }
+                      >
+                        Packet capture
+                      </Button>
+                      <span className={styles.mono}>{a.sha256}</span>
+                    </div>
+                    {a.withheld && (
+                      <p className={styles.txMeta} role="note">
+                        {withheldText(a.withheld)}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+              <div className={styles.toolbar}>
+                <Button
+                  size="sm"
+                  icon={<Download size={13} aria-hidden="true" />}
+                  disabled={!decision.allowed}
+                  title={decision.allowed ? undefined : decision.reason}
+                  onClick={() => download(manifest.href, `${detail.id}-manifest.json`).catch(fail)}
+                >
+                  Recording manifest
+                </Button>
+                <span className={styles.mono}>{manifest.sha256}</span>
+              </div>
             </div>
           ) : (
             <p className={styles.txMeta}>No recording is stored for this session.</p>

@@ -8,7 +8,8 @@ import styles from './StatTile.module.css';
 
 export interface StatTileProps {
   label: string;
-  value: number | null;
+  /** `null` while it is being read; `undefined` when there is none to show. */
+  value: number | null | undefined;
   /** Value of the previous period, for the change indicator. */
   previous?: number;
   icon?: ReactNode;
@@ -33,8 +34,11 @@ export function StatTile({
   loading,
   format = formatInt,
 }: StatTileProps) {
+  const reading = loading || value === null;
   const change =
-    value !== null && previous !== undefined ? relativeChange(value, previous) : undefined;
+    typeof value === 'number' && previous !== undefined
+      ? relativeChange(value, previous)
+      : undefined;
   const attention = !!attentionWhenNonZero && !!value;
   const content = (
     <>
@@ -43,10 +47,10 @@ export function StatTile({
         {label}
       </span>
       <span className={styles.value}>
-        {loading || value === null ? <Skeleton width={72} height={26} /> : format(value)}
+        {reading ? <Skeleton width={72} height={26} /> : value === undefined ? '—' : format(value)}
       </span>
       <span className={styles.foot}>
-        {loading || value === null ? (
+        {reading ? (
           <Skeleton width={110} height={12} />
         ) : (
           <>

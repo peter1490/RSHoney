@@ -59,6 +59,11 @@ import {
   type PcapSegment,
 } from './wire';
 
+/** The digest of the packet capture a recording lists; `capture_sha256` names its manifest. */
+export function pcapDigestOf(manifestSha256: string): string {
+  return sha256Hex(utf8(`pcap:${manifestSha256}`));
+}
+
 export { EXPOSURE_ASSETS, PRODUCTS, PRODUCT_BY_KEY } from './catalog';
 export {
   ARTIFACT_COUNT,
@@ -235,8 +240,13 @@ export interface World {
   actor(id: string): MockActor | undefined;
   /** Transactions, replay frames and evidence links of a session (cached). */
   material(id: string): SessionMaterial | undefined;
-  /** A recording the platform made (packet capture), by digest. */
+  /**
+   * A recording object the platform made, by digest: a session's sealed manifest (its
+   * `capture_sha256`) or the packet capture that manifest lists (`pcapDigestOf`).
+   */
   recording(sha256: string): Uint8Array | undefined;
+  /** The session whose packet capture the digest names. */
+  pcapOwner(sha256: string): string | undefined;
 }
 
 // --- Session plans -------------------------------------------------------------------------
@@ -783,8 +793,12 @@ export function createWorld(options: WorldOptions): World {
   sessions.sort((a, b) => b.startedMs - a.startedMs || a.summary.id.localeCompare(b.summary.id));
   const byId = new Map(sessions.map((s) => [s.summary.id, s]));
   const captureOwner = new Map<string, string>();
+  const pcapOwner = new Map<string, string>();
   for (const s of sessions)
-    if (s.summary.capture_sha256) captureOwner.set(s.summary.capture_sha256, s.summary.id);
+    if (s.summary.capture_sha256) {
+      captureOwner.set(s.summary.capture_sha256, s.summary.id);
+      pcapOwner.set(pcapDigestOf(s.summary.capture_sha256), s.summary.id);
+    }
 
   const firstSeen = new Map<string, number>();
   for (const s of sessions)
@@ -1161,10 +1175,21 @@ export function createWorld(options: WorldOptions): World {
       cache.set(id, built.material);
       return built.material;
     },
+    pcapOwner: (sha256) => pcapOwner.get(sha256),
     recording(sha256) {
       const cached = recordings.get(sha256);
       if (cached) return cached;
-      const owner = captureOwner.get(sha256);
+      const sealed = captureOwner.get(sha256);
+      if (sealed)
+        return utf8(
+          JSON.stringify({
+            format: 'rsh-recording/1',
+            session_id: sealed,
+            artifacts: [{ name: 'wire.pcapng', sha256: pcapDigestOf(sha256) }],
+            illustrative: true,
+          }),
+        );
+      const owner = pcapOwner.get(sha256);
       if (!owner) return undefined;
       const pcap = build(owner)?.pcap ?? undefined;
       if (pcap) {

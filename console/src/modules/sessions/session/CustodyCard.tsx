@@ -258,7 +258,11 @@ export function CustodyCard({ detail }: { detail: SessionDetail }) {
   const location = useLocation();
   const audit = useOperationAccess('listAuditRecords');
   const q = useSessionCustody(detail.id);
-  const digests = detail.links.filter((l) => l.kind === 'capture').map((l) => l.sha256);
+  // The manifest and the recording's own files (not the bodies, which other sessions share).
+  const digests = [
+    ...detail.links.filter((l) => l.kind === 'capture').map((l) => l.sha256),
+    ...(q.data?.recording?.artifacts.filter((a) => a.kind !== 'body').map((a) => a.sha256) ?? []),
+  ];
   const auditLink = withGlobalParams(
     paths.auditQuery(custodyQuery(detail.id, digests)),
     location.search,

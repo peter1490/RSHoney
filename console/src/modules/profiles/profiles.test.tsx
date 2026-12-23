@@ -1,6 +1,7 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError } from '@/api/errors';
 import { HOSTILE, discoverModuleMocks } from '@/api/mock';
 import type * as S from '@/api/schemas';
 import { renderApp, testRuntime, testWorld, type TestRuntime } from '@/test/utils';
@@ -199,6 +200,26 @@ describe('Profile page', () => {
         within(screen.getByRole('table', { name: 'Probes' })).queryByText('Matches'),
       ).toBeNull(),
     );
+  });
+
+  it('says that a version has no comparison yet, without an error', async () => {
+    const rt = runtimeFor(['viewer']);
+    const real = rt.transport.call.bind(rt.transport) as unknown as (
+      ...args: unknown[]
+    ) => Promise<unknown>;
+    vi.spyOn(rt.transport, 'call').mockImplementation((async (...args: unknown[]) => {
+      if (args[0] === 'getProfileDiff')
+        throw new ApiError({
+          status: 404,
+          code: 'not_found',
+          title: 'No such object or route.',
+          detail: 'no such diff',
+        });
+      return real(...args);
+    }) as unknown as typeof rt.transport.call);
+    renderApp({ path: '/profiles/cisco-asa?tab=diff', runtime: rt });
+    expect(await screen.findByText('No comparison with the reference yet')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
   it.each([

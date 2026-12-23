@@ -508,6 +508,10 @@ export function listPage<I extends ListOperationId>(
     offset = c.o;
   }
   const limit = query.limit ?? 50;
+  if (limit < 1 || limit > 500)
+    problem('invalid_parameter', 'limit: expects 1 to 500', {
+      errors: [{ location: 'query', field: 'limit', message: 'expects 1 to 500' }],
+    });
   const items = matched.slice(offset, offset + limit);
   const next =
     offset + limit < matched.length ? encodeCursor({ o: offset + limit, f: fingerprint }) : null;

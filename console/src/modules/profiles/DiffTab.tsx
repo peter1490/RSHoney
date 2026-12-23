@@ -103,6 +103,11 @@ export function DiffTab({ name, scorecard }: { name: string; scorecard: S.Profil
       </div>
       {diff.isPending ? (
         <SkeletonText lines={6} />
+      ) : diff.isError && diff.error.isNotFound && diff.error.detail === 'no such diff' ? (
+        <EmptyState
+          title="No comparison with the reference yet"
+          description="The lab has not reported one for this version."
+        />
       ) : diff.isError ? (
         <ErrorState error={diff.error} onRetry={() => void diff.refetch()} />
       ) : data ? (

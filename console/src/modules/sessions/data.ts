@@ -121,11 +121,14 @@ export function useFollowSession(id: string, ongoing: boolean) {
   return { stream, last };
 }
 
+/** Most frames the API serves in one page of a replay; more is refused. */
+const MAX_REPLAY_FRAMES = 500;
+
 /** Replay frames of a session (attacker bytes as base64 data; never rendered as markup). */
 export function useSessionReplay(id: string, kind: ReplayKind | null, enabled = true) {
   return useApiQuery(
     'getSessionReplay',
-    id ? { path: { id }, query: { kind: kind ?? undefined, limit: 1000 } } : null,
+    id ? { path: { id }, query: { kind: kind ?? undefined, limit: MAX_REPLAY_FRAMES } } : null,
     { enabled, staleTime: 5 * 60_000 },
   );
 }
