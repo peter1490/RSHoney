@@ -332,15 +332,25 @@ because it deletes data; turn it on in one deployment only.
   - While a recording is more than a day old and not read, no recorded object is deleted: it
     may name any of them. After 7 days without a readable manifest it is `unreadable`, counted
     and named in the pass's problems; what its bytes show is kept.
+  - Before anything goes, rows are added from the session rows (`capture_sha256`) for the
+    sessions of every case, followed or above low severity, so that a session no worker
+    registered protects what it recorded; nothing is deleted until they are read. One that was
+    recorded (connections or files counted) and has no manifest known is named in the pass's
+    problems. rsh-store's README says what stays unknown.
+  - While a recording of the last 7 days comes from a farm node that does not mark the bytes it
+    offers again, no recorded object is deleted, and the pass says so.
   - The first pass that looks at recordings only counts, also after an upgrade.
   - An object written or offered again less than 7 days ago stays: an upload of an object the
-    store holds is skipped, so a session still running may rely on it. This needs farm nodes
-    built with this `rsh-store`.
+    store holds is skipped, so a session still running may rely on it.
   - Objects that no row names are never deleted: those written before registration began,
     those of a session whose last event was lost, bodies stored after the manifest was sealed,
     reports. They are counted at most daily (`last_pass.recordings.unnamed`).
-  - A legal hold locks the objects of the case's sessions where the bucket has object lock; if a
-    recording has not arrived it answers 503.
+  - A legal hold locks the objects of the case's sessions where the bucket has object lock. It
+    answers 503, naming sessions, while a recording of one has not arrived, cannot be read, or
+    is known to exist with no manifest known: the hold is recorded and the rest is protected.
+    With object lock, a case whose recordings name some thousands of objects may exceed the
+    request time: raise `RSH_API_REQUEST_TIMEOUT_SECS` and ask again (a release that does not
+    finish leaves the case held).
   - An erasure removes the source's recordings except those of a held case. No route runs an
     erasure yet (above).
   - `last_pass.counts.captures` and the preview count recordings, not objects.

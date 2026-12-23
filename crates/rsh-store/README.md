@@ -344,23 +344,60 @@ These are the interpretations, and they are assumptions:
   case refers to its session, the caller says it is followed, one of its files is flagged or
   held, or an alert above low severity names it (alerts are read however long after the
   session they were raised). Of what it names, an object goes only when no other recording,
-  stored-file record or case names it and the caller does not keep it; objects first, rows
-  after, so a crash leaves work to redo. A stored-file record of the artifacts or samples
-  kind keeps the recording's copy unless that bucket has the bytes too.
-  - Nothing is deleted while a recording more than a day old is not listed. After 7 days it is
-    `unreadable`; every digest its bytes show is recorded, so nothing it may hold goes.
+  stored-file record or case names it and the caller does not keep it. A stored-file record of
+  the artifacts or samples kind keeps the recording's copy unless that bucket has the bytes
+  too: where it has not, the copy is kept for good.
+  - All objects of a recording are decided before the first is deleted: one that has to wait
+    leaves the recording whole. Objects go first and rows after, so a crash leaves work to
+    redo. The audit record of a removed recording is in the same change set as its purge; what
+    went before an error or a stop has its own (`retention.recordings.objects_removed`). A step
+    handles at most 1,000 objects (`OBJECTS_PER_STEP`) and asks the gate before each, those
+    that stay included, so a protection waits for one step at most.
+  - **Rows built from session rows.** `sessions.capture_sha256` holds the manifest digest, also
+    as written by workers that register nothing. Before anything is deleted, missing rows are
+    added from it for the sessions of every case (held or not), those the caller follows, and
+    those above low severity seen since 7 days before registration began (what an older one
+    recorded was written before that, and nothing that old is removed). A hold or another
+    change of a case does the same for its sessions. A session older than that is registered
+    only if its manifest is still there.
+  - **Unknown recordings.** A session whose row counts connections or files but has no digest,
+    and no `recordings` row: the files its row names are kept, the pass names it, and a hold of
+    its case is answered as not covered (`LegalHoldReport::recordings_unknown`,
+    `recordings_uncovered`, at most 10 sessions named). **What stays unknown**: a session with
+    no session row, or whose row shows neither digest, file nor counted connection, is taken to
+    have no recording beyond the registered ones; and a session of low severity, outside every
+    case and not followed, that was never registered protects nothing it shares with a
+    recording that expires.
+  - Nothing is deleted while a recording more than a day old is not listed, or one added from a
+    session row, whatever its age. After 7 days it is `unreadable`; every digest its bytes
+    show is recorded, so nothing it may hold goes.
+  - **Farm nodes of an earlier version** skip an upload without marking it (next point). The
+    last event of a node built with this crate says `rshoney.capture.marks_reoffers`; while a
+    recording of the last 7 days was registered from a last event without it, no object is
+    deleted (`unmarked` in the report). This only sees nodes whose events reach an upgraded
+    worker: upgrade every farm node and worker first, then turn `apply` on.
   - An object written before registration began, or written or offered again less than 7 days
     ago, stays. The S3 and memory stores mark an upload they skip
     (`ObjectStoreExt::seen_again`; in S3 a `<object key>.seen` key, so that the farm's
-    `sha256/*` right covers it, and no listing reads it as an object). Farm nodes must be
-    built with this crate for the mark to exist. On a versioned or object-locked bucket each
-    re-offer adds a version of the mark, and no rule here removes old ones. The mark is looked at again right before the
-    delete. An upload of the same bytes that marks and looks between that look and the delete
-    believes them stored: that window, one request long, is left. So is a session that stays
-    open, or whose events wait in the workers, more than 7 days after it uploaded.
-  - `set_case_legal_hold` lists and locks the recordings of a case's sessions and reports how
-    many are not listed. `erase_source` removes the source's recordings, those of held cases
-    apart. `count_unnamed_step` counts objects that no row names; they are never deleted.
+    `sha256/*` right covers it, and no listing reads it as an object). The mark is written at
+    most once a day for an object. If the store refuses it, the upload writes the object
+    again, which renews its date. `purge_versions` removes the mark with its object. On a
+    versioned or object-locked bucket each new mark adds a version, which `rsh-noncurrent`
+    expires once `apply` has set the lifecycle rules. The mark is looked at again right before
+    the delete. An upload of the same bytes that marks and looks between that look and the
+    delete believes them stored: that window, one request long, is left. So is a session that
+    stays open, or whose events wait in the workers, more than 7 days after it uploaded.
+  - `set_case_legal_hold` registers, lists and locks the recordings of a case's sessions and
+    says how many are not listed, unreadable or unknown. A release asks only what other held
+    cases still need, and in both directions a bucket without object lock is asked once. With
+    object lock each object takes several requests, so a case whose recordings name some
+    thousands of objects may not fit in an API request (30 s by default): the rows still
+    protect them, and the hold or the release is asked again with a longer limit
+    (`RSH_API_REQUEST_TIMEOUT_SECS`). A release that does not finish leaves the case held.
+  - `erase_source` removes the source's recordings, those of held cases apart. It first adds
+    rows from session rows as above; a recording with no row is not found (a session of low
+    severity that was never registered keeps what it recorded). `count_unnamed_step` counts
+    objects that no row names; they are never deleted.
   - Not covered: a manifest that never arrives names nothing; bodies the recorder stores after
     sealing the manifest are unnamed; an alert whose list was cut and that is not grouped by
     source or decoy holds only its listed sessions; more than 500,000 sessions named by alerts

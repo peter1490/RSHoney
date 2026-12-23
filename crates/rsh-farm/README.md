@@ -484,7 +484,9 @@ statements (outcome `not_run`); a login among them has no decision. IMAP and POP
 are alike; a message such a client appends is kept and not stored. An RDP password sent by
 a client that had left has no decision. An SMB path anomaly is reported once for a path, not once for each call on it. Every session
 ends with a `rshoney.connection` `close` summary carrying byte counts, duration,
-close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`. Datagrams
+close reason (`panic`, `max_duration`, …) and `rshoney.capture.manifest_sha256`, with
+`rshoney.capture.marks_reoffers: true` (this node's object store marks the bytes it is offered
+again; retention of recordings deletes nothing while recent sessions lack it). Datagrams
 beyond the per-source budget share an aggregate session closed by one summary
 (`event.action: datagram-summary`, `rshoney.connection.aggregate` with counts of datagrams,
 bytes, replies, timer sends and refused sends; overflow summaries carry no source). Node

@@ -201,7 +201,9 @@ windows: they have no effect on such an instance.
   becomes a `rejected_event` document holding the reason and the already-protected event.
 - **Recordings.** The last event of a session, or of a `datagram-summary`, names the manifest
   of its recording (`rshoney.capture.manifest_sha256`). The event sink writes one
-  `recordings` row for it (session, aggregate or not, digest, event time, source address)
+  `recordings` row for it (session, aggregate or not, digest, event time, source address,
+  and `rshoney.capture.marks_reoffers`: absent from the events of earlier farm nodes, and
+  rsh-store deletes no recorded object while a recent row lacks it)
   before it queues the event; a failure fails the write. A redelivery writes nothing. No
   object is read here. rsh-store's jobs list the row and expire, hold and erase recordings
   with it. An event that never reaches the sink leaves its objects unnamed: they are counted
