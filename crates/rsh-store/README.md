@@ -363,7 +363,10 @@ These are the interpretations, and they are assumptions:
   - **Unknown recordings.** A session whose row counts connections or files but has no digest,
     and no `recordings` row: the files its row names are kept, the pass names it, and a hold of
     its case is answered as not covered (`LegalHoldReport::recordings_unknown`,
-    `recordings_uncovered`, at most 10 sessions named). **What stays unknown**: a session with
+    `recordings_uncovered`, at most 10 sessions named). Being told is all a hold can do there:
+    of an unknown or unreadable recording only the files its session row names (and, unreadable,
+    the digests its bytes showed) are kept; other bytes it shares with an expiring recording,
+    a request body say, go with that one. **What stays unknown**: a session with
     no session row, or whose row shows neither digest, file nor counted connection, is taken to
     have no recording beyond the registered ones; and a session of low severity, outside every
     case and not followed, that was never registered protects nothing it shares with a
