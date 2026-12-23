@@ -57,8 +57,7 @@ const SOURCE_PREFIX: &str = "miss_source.h";
 /// Most decoys and most sessions kept on a record.
 pub const MAX_MISS_EXAMPLES: usize = 32;
 
-/// Most sightings written in one transaction (four operations each at most, under the
-/// store's limit).
+/// Most sightings written in one transaction, when the store's limit on operations allows.
 const CHUNK: usize = 150;
 /// Attempts at one transaction before the contention is reported.
 const ATTEMPTS: usize = 16;
@@ -424,7 +423,10 @@ pub async fn record_misses(
         .filter(|s| events.insert(s.event))
         .collect();
     report.duplicates = u64::try_from(sightings.len().saturating_sub(unique.len())).unwrap_or(0);
-    for chunk in unique.chunks(CHUNK) {
+    // A sighting needs at most five operations: a mark, a record, its counters and two
+    // limit counters.
+    let chunk_size = CHUNK.min(state.limits().max_ops / 5).max(1);
+    for chunk in unique.chunks(chunk_size) {
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -881,7 +883,9 @@ pub async fn purge_miss_marks(
     let keep = i64::from(limits.seen_retention_days);
     let old_days = (keep + 1..=keep + PURGE_DAYS).map(|d| format!("{SEEN_PREFIX}{}", day - d));
     let old_hours = (2..=PURGE_HOURS).map(|h| format!("{SOURCE_PREFIX}{}", hour - h));
-    let page = state.limits().max_list_rows.clamp(1, 500);
+    let store = state.limits();
+    let page = store.max_list_rows.clamp(1, 500);
+    let page = page.min(u32::try_from(store.max_ops.max(1)).unwrap_or(page));
     let mut removed = 0_u64;
     let mut left = max;
     for collection in old_days.chain(old_hours) {

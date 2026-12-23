@@ -65,6 +65,8 @@ trait StateStoreExt { create, get, get_any, update(expected_revision), delete, r
 // Records rsh-api keeps in `settings` (key `api/<collection>/<key>`, ids in a range of each
 // collection): api_records(state, collection, max) -> Vec<ApiRecord>, all of them or an error;
 // api_collection_range(collection). Read by rsh-workers for the console's configuration.
+// Miss records (state::misses): record_misses(state, &[MissSighting], &MissLimits) ->
+// MissReport, purge_miss_marks(state, &limits, max), api_record_id, api_record_row.
 
 // Objects (rsh-core ObjectStore + ObjectStoreExt)
 let captures = S3ObjectStore::new(&cfg.s3, ObjectKind::Capture, env.clone())?;
@@ -303,6 +305,20 @@ store says the write itself is wrong (`Invalid`, `LimitExceeded`).
   size filter, a second action added to one of its rules). A disabled rule is ignored unless it
   is one of ours, which is then reported as not in place.
 
+### Miss records
+
+`state::misses` keeps the console's misses (requests a decoy's profile could not answer) as
+rsh-api documents, in the `settings` table, so no migration is needed. One record (`miss`) per
+profile version and request shape, and its counters (`miss_tally`). The counters are apart so
+that counting never moves the revision of the record, which analysts write against.
+
+A sighting is counted once: its mark is inserted in the same transaction as the counts, in a
+collection per day. So redelivery and two writers count one event once. A concurrent write is
+a conflict and the transaction is read and built again. New shapes are bounded per profile
+version, per source and hour, and in all; what is over a bound is counted in one record per
+profile version and bound. `purge_miss_marks` removes marks older than
+`seen_retention_days` and old source counters. Records themselves are never purged.
+
 ### Actor state
 - The `actor_state` table stores values with an expiry (from `Env` wall-clock time).
   Revisions come from one sequence, so there is no ABA problem.
@@ -415,6 +431,8 @@ These are the interpretations, and they are assumptions:
     to 3, and aggregates.
   - Audit permissions (`rsh_app` gets 42501, the owner is blocked by the trigger).
   - Concurrent updates: one winner, nine `Conflict`.
+  - Miss records (`miss_records`): the same suite as on the double, four concurrent writers
+    included.
   - Audit tamper detection.
   - A read-only database and a missing table answer `Unavailable` through the port. A real
     failover between two servers was not staged.
