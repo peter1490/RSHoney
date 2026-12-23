@@ -28,7 +28,7 @@ state of the code, and nothing here has been run on production infrastructure.
 | Retention | Personal data is deleted by class and day across the stores, with legal holds and an audit record ([settings](crates/rsh-api/README.md)). It only reports until `[retention] apply` is set. The default period, 395 days, is a proposal: legal has to set it |
 | Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server. The console is tested against a mock of the contract, not against a running API |
 | End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with decoy services, a scripted attack and checks through the API ([how to run](deploy/dev/README.md)) |
-| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained ([limits](deploy/compose/README.md)); tested on Docker Desktop (arm64) only. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
+| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained and only signed profiles served; `check.py` proves sign-in, capture, kill switch, signature and containment on the running stack ([limits](deploy/compose/README.md)). Tested on Docker Desktop (arm64) only, not on a Linux host. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
 | CI | GitHub Actions on every push: rustfmt, clippy, tests on x86_64 and aarch64, console, dependency audit and licences, SBOM, images. Performance tests are left out |
 
 ## Layout

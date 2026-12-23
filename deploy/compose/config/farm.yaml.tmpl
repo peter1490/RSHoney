@@ -4,9 +4,11 @@
 # Rendered by the `init` job (bootstrap/init.sh) into the farm-config volume:
 # `${NAME}` comes from the job's environment; a missing one stops the job.
 #
-# The catalogue is the local demo's (deploy/dev/demo) and the engines'
-# illustrative fixtures, mounted read-only by compose.yaml: personas and
-# descriptors written from memory, not captured from real products.
+# Every service answers with a captured persona (read in place from the engines' fixtures and
+# profiles/tls), the web decoy with the captured Apache httpd 2.4.72 bundle. The descriptors that
+# wire them (catalog/services/) and the decoys' world personas (catalog/personas/) are written
+# here; the SSH shell, the MySQL TLS behaviour, the certificates and the mailbox are still
+# illustrative. No bundle passes its release gate: require_gate_pass stays false.
 #
 # The decoys' addresses (config/fleet.yaml.tmpl): RSH_DECOY_ADDRESS for files-01,
 # documentation addresses for the others. The farm binds all of them on every
@@ -30,28 +32,68 @@ desired_state:
   trusted_keys:
     "${SIGNING_KEY_ID}": "${SIGNING_PUBLIC_KEY}"
 catalog:
-  personas_dir: /etc/rsh/demo/catalog/personas
+  personas_dir: /etc/rsh/compose/personas
+  # Signed copies, written by the init job. A bundle without a signature of the key below
+  # is refused, whether it comes from here or from the control plane: an uploaded release
+  # must be signed with the `sign` service (README, Signed profiles).
   bundles:
-    "illustrative-gateway@4.2.1": /etc/rsh/fixtures/profile/illustrative-gateway
-  require_bundle_signature: false
+    # The captured web server of web-01.
+    "apache-httpd-2.4.72@2.4.72": /run/rsh/bundles/apache-httpd-2.4.72@2.4.72
+    # The profile the other decoys bind: it names their service descriptors below.
+    "illustrative-gateway@4.2.1": /run/rsh/bundles/illustrative-gateway@4.2.1
+  bundle_keys:
+    "${BUNDLE_KEY_ID}": "${BUNDLE_PUBLIC_KEY}"
+  require_bundle_signature: true
+  # No release gate passes yet (profiles/README.md): requiring it would serve nothing.
+  require_gate_pass: false
   tls_personas:
+    apache-httpd/2.4.72: /etc/rsh/tls/apache-httpd/2.4.72/persona.yaml
+    captured-vsftpd-3.0.5: /etc/rsh/tls/vsftpd/3.0.5/persona.yaml
+    captured-postfix-3.10.13: /etc/rsh/tls/postfix/3.10.13/persona.yaml
+    # MySQL only: no TLS behaviour of it is captured.
     illustrative-modern: /etc/rsh/fixtures/tls/illustrative-modern.yaml
   certificates:
     illustrative-chain-rsa: /etc/rsh/fixtures/tls/illustrative-chain-rsa.yaml
+  # The demo's: the shell's file systems.
   descriptors_dir: /etc/rsh/demo/catalog/descriptors
+  # These take precedence over descriptors_dir.
   descriptors:
+    ssh:
+      illustrative-gateway: /etc/rsh/compose/services/ssh.yaml
     ssh-persona:
-      illustrative-modern: /etc/rsh/fixtures/ssh/illustrative-modern.yaml
+      captured-openssh-10.0p1: /etc/rsh/captured/ssh/persona.yaml
     shell-dialect:
       illustrative-busybox: /etc/rsh/fixtures/clishell/illustrative-busybox.yaml
+    ftp:
+      illustrative-gateway: /etc/rsh/compose/services/ftp.yaml
     ftp-persona:
-      illustrative-kestrel: /etc/rsh/fixtures/ftp/illustrative-kestrel.yaml
+      captured-vsftpd-3.0.5: /etc/rsh/captured/ftp/persona-writable.yaml
+    ftp-fs-seed:
+      captured-vsftpd-3.0.5: /etc/rsh/captured/ftp/fs.yaml
+    smtp:
+      illustrative-gateway: /etc/rsh/compose/services/smtp.yaml
     smtp-persona:
-      illustrative-postfix-like: /etc/rsh/fixtures/smtp/illustrative-postfix-like.yaml
+      captured-postfix-3.10.13: /etc/rsh/captured/smtp/persona.yaml
     mailbox-seed:
       illustrative-mailbox: /etc/rsh/fixtures/mailbox/illustrative-mailbox.yaml
+    redis:
+      illustrative-gateway: /etc/rsh/compose/services/redis.yaml
+    redis-persona:
+      captured-redis-8.12.2: /etc/rsh/captured/redis/persona.yaml
     redis-seed:
-      illustrative-seed: /etc/rsh/fixtures/redis/illustrative-seed.yaml
+      captured-redis-8.12.2: /etc/rsh/captured/redis/seed.yaml
+    postgres:
+      illustrative-gateway: /etc/rsh/compose/services/postgres.yaml
+    postgres-persona:
+      captured-postgres-18.7: /etc/rsh/captured/postgres/persona.yaml
+    postgres-dialect:
+      captured-postgres-18.7: /etc/rsh/captured/postgres/exchanges.yaml
+    mysql:
+      illustrative-gateway: /etc/rsh/compose/services/mysql.yaml
+    mysql-persona:
+      captured-mysql-8.4.13: /etc/rsh/captured/mysql/persona.yaml
+    mysql-dialect:
+      captured-mysql-8.4.13: /etc/rsh/captured/mysql/exchanges.yaml
 frontend:
   kind: socket
   bind_map:

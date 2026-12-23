@@ -17,6 +17,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -217,3 +218,39 @@ def read_secret(path):
 
 def run_dir():
     return os.environ.get("RUN") or os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), ".run")
+
+
+def dev_env():
+    """KEY=VALUE pairs of the dev stack's environment file (deploy/dev/.env, else .env.example)."""
+    dev = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    path = os.path.join(dev, ".env")
+    if not os.path.exists(path):
+        path = os.path.join(dev, ".env.example")
+    out = {}
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
+def state_query(sql, params=()):
+    """Rows of a read-only query on the dev stack's state store (its own container, psql -At).
+
+    For seam checks of what the pipeline and the API write to tables the API does not serve.
+    `params` are passed as psql variables (:'p1', :'p2'…), never spliced into the text.
+    """
+    env = dev_env()
+    container = os.environ.get("DEMO_COMPOSE_PROJECT", "rsh-dev") + "-postgres-1"
+    cmd = ["docker", "exec", "-i", container, "psql", "-X", "-At", "-v", "ON_ERROR_STOP=1",
+           "-U", env.get("POSTGRES_USER", "rshoney"), "-d", env.get("POSTGRES_DB", "rshoney")]
+    for i, p in enumerate(params, 1):
+        cmd += ["-v", f"p{i}={p}"]
+    r = subprocess.run(cmd, input="BEGIN READ ONLY;\n" + sql + ";\nCOMMIT;\n", capture_output=True,
+                       text=True, timeout=30, check=False)
+    if r.returncode != 0:
+        raise RuntimeError(f"psql: {r.stderr.strip()[:200]}")
+    rows = [line.split("|") for line in r.stdout.splitlines() if line and line not in ("BEGIN", "COMMIT")]
+    return rows

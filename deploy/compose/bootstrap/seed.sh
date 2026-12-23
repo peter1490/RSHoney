@@ -5,7 +5,7 @@
 # Idempotent: run on every `docker compose up`.
 #
 #   1. waits for the API, then reads the bootstrap API key it minted;
-#   2. registers the profile version the decoys bind (409 = already there);
+#   2. registers the profile versions the decoys bind (409 = already there);
 #   3. renders the fleet definition and applies it (`rsh fleet apply`), holding back the
 #      decoys whose internet exposure two people have not approved yet;
 #   4. publishes the desired state;
@@ -52,17 +52,20 @@ done
 TOKEN="$(cat "$KEY_FILE")"
 say "API ready"
 
-# --- 2. profile version ----------------------------------------------------------------------
-digest="$(sha256sum "$RSH_PROFILE_BUNDLE/manifest.yaml" | cut -d' ' -f1)"
-body="$(jq -cn --arg p "$RSH_PROFILE" --arg d "$digest" \
-  '{profile: $p, bundle_sha256: $d, channel: "development",
-    notes: "deploy/compose: illustrative bundle from crates/rsh-profile/tests/fixtures (UNVERIFIED)"}')"
-api POST /api/v1/profile-versions "$body" >/dev/null
-case "$(status)" in
-  2??) say "profile version $RSH_PROFILE registered" ;;
-  409) say "profile version $RSH_PROFILE already registered" ;;
-  *) cat /tmp/seed.body >&2; die "registering $RSH_PROFILE answered $(status)" ;;
-esac
+# --- 2. profile versions ---------------------------------------------------------------------
+# "development": no bundle has passed a release gate (README, The decoys).
+for profile in $RSH_PROFILES; do
+  digest="$(sha256sum "/etc/rsh/profiles/$profile/manifest.yaml" | cut -d' ' -f1)"
+  body="$(jq -cn --arg p "$profile" --arg d "$digest" \
+    '{profile: $p, bundle_sha256: $d, channel: "development",
+      notes: "deploy/compose: shipped with the stack, no release gate passed"}')"
+  api POST /api/v1/profile-versions "$body" >/dev/null
+  case "$(status)" in
+    2??) say "profile version $profile registered" ;;
+    409) say "profile version $profile already registered" ;;
+    *) cat /tmp/seed.body >&2; die "registering $profile answered $(status)" ;;
+  esac
+done
 
 # --- 3. fleet --------------------------------------------------------------------------------
 EXPOSURE="${RSH_DECOY_EXPOSURE:-internal}"

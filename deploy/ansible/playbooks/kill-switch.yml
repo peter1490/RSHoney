@@ -216,11 +216,13 @@
           register: kill_node_lifted
 
         # A node kill closes the twin gate until an operator re-arms it: this is that step.
+        # Not a handler: it would run outside this block, and a failed restart must reach
+        # the rescue below.
         - name: Restart rsh-farm after a node kill
           ansible.builtin.systemd_service:
             name: rsh-farm
             state: restarted
-          when: kill_node_lifted is changed
+          when: kill_node_lifted is changed # noqa: no-handler
           tags: [service]
       rescue:
         - name: Note that not everything was lifted
