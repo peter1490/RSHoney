@@ -1,9 +1,11 @@
 //! The miss queue from end to end: events an `rsh-farm` test farm published go through the
 //! workers pipeline into the state store, `listMisses` shows one miss per request shape, the
 //! counters move while an analyst holds an entity tag, and `replayMiss` queues a job for the
-//! farm's stored request.
+//! farm's stored request. On `rsh-store`'s in-memory double, and on PostgreSQL when its image
+//! is present.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::{Method, StatusCode};
 use rsh_api::backend::objects::{Bucket, Buckets};
@@ -12,14 +14,16 @@ use rsh_api::modules::profiles::lab::model::{LabJobSpec, LabQueueJob};
 use rsh_api::store::Repository;
 use rsh_base::{Env, TestEnv};
 use rsh_core::Event;
-use rsh_store::config::QueryLimits;
+use rsh_store::Secret;
+use rsh_store::config::{PostgresConfig, QueryLimits};
 use rsh_store::objects::MemoryObjects;
-use rsh_store::state::MemoryStateStore;
+use rsh_store::state::{MemoryStateStore, PgStateStore, StateStore};
 use rsh_workers::harness::{Harness as Workers, TEST_START_UNIX_SECS};
 use rsh_workers::sinks::store::{StoreBackends, StoreSinkSettings, StoreSinks};
 use serde_json::{Value, json};
 
 use crate::common::{self, Harness, relaxed};
+use crate::store::docker as dk;
 
 /// Real farm events (see the fixture's README): twelve are misses, of seven shapes.
 const EVENTS: &str =
@@ -31,9 +35,13 @@ struct Stores {
     api: Arc<StoreBackend>,
 }
 
-fn stores() -> Stores {
-    let env: Arc<dyn Env> = Arc::new(TestEnv::new(TEST_START_UNIX_SECS, 5));
-    let state = Arc::new(MemoryStateStore::new(env.clone()));
+/// The time of the workers and of the state store.
+fn store_env() -> Arc<dyn Env> {
+    Arc::new(TestEnv::new(TEST_START_UNIX_SECS, 5))
+}
+
+fn stores(state: Arc<dyn StateStore>) -> Stores {
+    let env = store_env();
     let mut workers = StoreBackends::memory(env.clone());
     workers.state = state.clone();
     let bucket = || -> Arc<dyn Bucket> { Arc::new(MemoryObjects::new(env.clone())) };
@@ -84,11 +92,53 @@ async fn listed(h: &Harness, token: &str, query: &str) -> Vec<Value> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_farm_missed_is_listed_and_can_be_replayed() {
+    queue(Arc::new(MemoryStateStore::new(store_env()))).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_the_farm_missed_is_listed_and_can_be_replayed_on_postgresql() {
+    const PASSWORD: &str = "rsh-miss-test";
+    let _one = dk::stack_lock().lock().await;
+    let Some(pg) = dk::start(
+        "miss-pg",
+        dk::POSTGRES_IMAGE,
+        &[
+            ("POSTGRES_USER", "rsh"),
+            ("POSTGRES_PASSWORD", PASSWORD),
+            ("POSTGRES_DB", "rsh"),
+        ],
+        &["--memory", "384m"],
+        5432,
+    ) else {
+        return;
+    };
+    let cfg = PostgresConfig {
+        url: Secret::new(format!(
+            "postgres://rsh:{PASSWORD}@127.0.0.1:{}/rsh?sslmode=disable",
+            pg.port
+        )),
+        max_connections: 4,
+        ..PostgresConfig::default()
+    };
+    let migrated = dk::wait_until(Duration::from_secs(60), || async {
+        rsh_store::state::migrate(&cfg).await.is_ok()
+    })
+    .await;
+    assert!(migrated, "postgres did not start:\n{}", dk::logs(&pg));
+    queue(Arc::new(
+        PgStateStore::connect(&cfg, store_env()).expect("pg pool"),
+    ))
+    .await;
+    drop(pg);
+}
+
+/// Events in, misses listed, replayed and closed, over `state`.
+async fn queue(state: Arc<dyn StateStore>) {
     let events: Vec<Event> = EVENTS
         .lines()
         .map(|l| serde_json::from_str(l).expect("a farm event"))
         .collect();
-    let stores = stores();
+    let stores = stores(state);
     let h = Harness::build_on(stores.api.clone(), relaxed(), |b| b).await;
     let vic = h.token("vic", &["viewer"]);
     let dee = h.token("dee", &["deception"]);
