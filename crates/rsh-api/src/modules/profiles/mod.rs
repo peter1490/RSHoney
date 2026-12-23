@@ -13,6 +13,7 @@
 //! - `setDecoyVulnPacks` goes through the fleet's checked, audited and signed publication path
 //!   ([`crate::modules::fleet::exposure::commit`]).
 
+pub mod counted;
 pub mod lab;
 pub mod model;
 pub mod ports;
@@ -1650,6 +1651,7 @@ mod tests {
                 target: None,
                 excerpt: String::new(),
                 request_sha256: None,
+                access: None,
             },
             near_route: None,
             proposed: None,

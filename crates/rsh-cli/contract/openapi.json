@@ -20575,6 +20575,13 @@
         "additionalProperties": false,
         "description": "The request that missed.",
         "properties": {
+          "access": {
+            "description": "The access mark of those bytes (`credential`: they may hold one), when they have one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "excerpt": {
             "default": "",
             "description": "Printable excerpt (escaped).",
@@ -20603,7 +20610,7 @@
             "description": "Raw request bytes in the object store (needed for a replay)."
           },
           "target": {
-            "description": "Target as sent.",
+            "description": "Target, with the values of its parameters and any `user:password@` hidden.",
             "type": [
               "string",
               "null"

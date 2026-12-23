@@ -51,7 +51,8 @@ pub struct DocPut {
 /// The generic document of `d` (none for pipeline events).
 pub fn doc_of(d: &Derived) -> Option<DocPut> {
     let (kind, entity, mode) = match &d.record {
-        DerivedRecord::Event(_) => return None,
+        // Misses are counted into records of their own (see `StoreDerivedSink`).
+        DerivedRecord::Event(_) | DerivedRecord::Miss(_) => return None,
         DerivedRecord::Session(s) => (
             DocKind::Session,
             format!("session:{}", s.summary.session_id),

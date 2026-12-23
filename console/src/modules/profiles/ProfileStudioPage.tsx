@@ -396,7 +396,7 @@ function MissQueueView() {
             emptyState={
               <EmptyState
                 title="No miss matches"
-                description="Every request in this selection had an exact answer."
+                description="No miss is recorded for this selection."
               />
             }
           />

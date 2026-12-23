@@ -160,7 +160,7 @@ probe set versions the key added (`lab.corpora.publish` in the audit log gives t
 | `dyn ProfileRegistry` (get, list `BundleRecord`) | `MemoryProfileRegistry` (empty) | `rsh-profile` loader/registry: bundle digest, `SignatureStatus`, `GateStatus`, packs |
 | `dyn FidelityLab` (scorecard, diff, enqueue replay) | `MemoryLab` (replays stay queued) | `backend/lab.rs`: the job queue and results in the state store, worked by `rsh-lab serve` |
 | `dyn Repository<CorpusSet>` | `MemoryRepository` | written by `rsh-lab serve` under a job it holds (`lab/corpus/<set>`) |
-| `dyn Repository<Miss>` | `MemoryRepository` | `rsh-workers` miss aggregation from farm `degraded`/`no_route` events |
+| `dyn Repository<Miss>` | `MemoryRepository` | `counted::CountedMisses`: the records `rsh-workers` writes from farm events that carry `rshoney.response.miss`, with their counters (`miss_tally`) |
 | `dyn Repository<GateOverride>` | `MemoryRepository` | the API's own store (Postgres) |
 
 ## Assumptions

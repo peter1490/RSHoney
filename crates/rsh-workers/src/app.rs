@@ -226,6 +226,41 @@ pub fn render_store_metrics(sinks: &StoreSinks) -> String {
         d.docs_unchanged.load(Relaxed),
     );
     c(
+        "misses_counted_total",
+        "Missed requests counted on a miss record.",
+        d.misses_counted.load(Relaxed),
+    );
+    c(
+        "misses_created_total",
+        "Miss records created (new request shapes).",
+        d.misses_created.load(Relaxed),
+    );
+    c(
+        "misses_duplicate_total",
+        "Missed requests counted before (redelivered).",
+        d.misses_duplicate.load(Relaxed),
+    );
+    c(
+        "misses_left_out_profile_total",
+        "New shapes counted only on the overflow record: too many open misses of the profile.",
+        d.misses_left_out_profile.load(Relaxed),
+    );
+    c(
+        "misses_left_out_source_total",
+        "New shapes counted only on the overflow record: too many of one source within an hour.",
+        d.misses_left_out_source.load(Relaxed),
+    );
+    c(
+        "misses_left_out_records_total",
+        "New shapes counted only on the overflow record: too many miss records.",
+        d.misses_left_out_records.load(Relaxed),
+    );
+    c(
+        "misses_failed_total",
+        "Missed requests the state store refused to count.",
+        d.misses_failed.load(Relaxed),
+    );
+    c(
         "rows_written_total",
         "State-store rows created or changed.",
         d.rows_written.load(Relaxed),
@@ -790,7 +825,7 @@ pub struct ReplayReport {
 }
 
 /// Re-runs a time range through chosen stages into chosen sinks. Outputs are keyed as in the
-/// live run, so a replay into the same sinks writes nothing twice. Checkpoints are kept in
+/// live run, so a replay into the same sinks writes nothing twice; misses are not counted. Checkpoints are kept in
 /// memory (the live state is not touched) and ticks are off, so that the lane clocks follow
 /// the replayed events only.
 pub async fn replay(
@@ -801,6 +836,9 @@ pub async fn replay(
     args: ReplayArgs,
 ) -> Result<ReplayReport, WorkerError> {
     cfg.pipeline.tick_interval_ms = 0;
+    // Miss records count events by marks that are kept a few days: a replay of older events
+    // would count them a second time.
+    cfg.store.sinks.mapping.misses.enabled = false;
     if let Some(stages) = &args.stages {
         cfg.selection = StageSelection {
             only: Some(stages.clone()),

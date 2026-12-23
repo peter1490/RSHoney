@@ -33,6 +33,7 @@ mod inventory;
 mod json_server;
 mod limits;
 mod matrix;
+mod miss_queue;
 mod mod_actors;
 mod mod_admin;
 mod mod_artifacts;

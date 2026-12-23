@@ -22,6 +22,7 @@ pub mod harness;
 pub mod idempotency;
 pub mod item;
 pub mod metrics;
+pub mod misses;
 pub mod ops;
 pub mod partition;
 pub mod pipeline;

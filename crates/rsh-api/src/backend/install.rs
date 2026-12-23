@@ -11,6 +11,7 @@ use rsh_store::health::HealthReport;
 use rsh_store::objects::MemoryObjects;
 use rsh_store::state::StateStore;
 use rsh_store::state::memory::MemoryStateStore;
+use rsh_store::state::misses::MISS_TALLY_COLLECTION;
 
 use super::actors::StoreClusterPort;
 use super::alerts::AlertRepository;
@@ -49,6 +50,7 @@ use crate::modules::fleet::health::FleetTelemetry;
 use crate::modules::honeytokens::model::TripStore;
 use crate::modules::live::pins::{MAX_PINS_SCANNED, Pin};
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
+use crate::modules::profiles::counted::CountedMisses;
 use crate::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord, LabWorkerKey};
 use crate::modules::profiles::lab::queue::{LabDoneJob, LabSlot};
 use crate::modules::profiles::model::{DiffReport, Miss, Scorecard};
@@ -360,7 +362,11 @@ impl StoreBackend {
             self.documents("lab_session", 100_000);
         let lab_scores: Arc<dyn Repository<Scorecard>> = self.documents("lab_score", 10_000);
         let lab_diffs: Arc<dyn Repository<DiffReport>> = self.documents("lab_diff", 10_000);
-        let misses: Arc<dyn Repository<Miss>> = self.documents("miss", 100_000);
+        // The workers write each miss as a record and its counters.
+        let misses: Arc<dyn Repository<Miss>> = Arc::new(CountedMisses::new(
+            self.documents("miss", 100_000),
+            self.documents(MISS_TALLY_COLLECTION, 100_000),
+        ));
         let lab = Arc::new(super::lab::StoreLab {
             jobs: lab_jobs.clone(),
             done: lab_done.clone(),

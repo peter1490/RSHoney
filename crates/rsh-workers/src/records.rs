@@ -76,6 +76,8 @@ pub enum DerivedRecord {
     Event(Box<Event>),
     /// A publication decision or delivery outcome (publish stage).
     Publication(PublicationRecord),
+    /// A request a decoy's profile could not answer exactly ([`crate::misses`]).
+    Miss(Box<rsh_store::state::misses::MissSighting>),
     /// Anything else.
     Custom(CustomRecord),
 }
@@ -96,6 +98,7 @@ impl DerivedRecord {
             DerivedRecord::Indicator(_) => "indicator",
             DerivedRecord::Event(_) => "event",
             DerivedRecord::Publication(_) => "publication",
+            DerivedRecord::Miss(_) => "miss",
             DerivedRecord::Custom(_) => "custom",
         }
     }
