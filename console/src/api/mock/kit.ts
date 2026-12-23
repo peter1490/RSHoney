@@ -103,8 +103,15 @@ export type MockFault =
   | 'alert_config'
   | 'lists_unreadable'
   | 'node_trouble'
+  /** The server reads its asset inventory from its configuration file: imports are refused. */
+  | 'inventory_from_config'
   /** The stored audit log no longer continues at one record. */
-  | 'audit_log_broken';
+  | 'audit_log_broken'
+  /**
+   * Not a fault: merge, split, pins and their undo are queued for the clustering engine in the
+   * workers (202), as a server whose engine is not in its own process does.
+   */
+  | 'cluster_queue';
 
 /**
  * What executing an approved request does to the objects it is about, registered by the module

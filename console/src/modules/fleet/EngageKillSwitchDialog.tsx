@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router';
 import { ANSWER_TIMEOUT_MS, mayHaveBeenDone, useInvalidateModules } from '@/api';
+import { useOwnOverdueNotice } from '@/api/overdue';
 import type { KillSwitch, KillSwitchScope } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { useOperationAccess } from '@/auth';
@@ -74,6 +75,8 @@ export interface EngageKillSwitchDialogProps {
  */
 export function EngageKillSwitchDialog({ onClose, initial }: EngageKillSwitchDialogProps) {
   const access = useOperationAccess('engageKillSwitch');
+  // This dialog says itself when its request goes unanswered.
+  useOwnOverdueNotice(['engageKillSwitch']);
   const engage = useEngageKillSwitch();
   const invalidate = useInvalidateModules();
   const decoys = useDecoyLookup();
@@ -352,7 +355,7 @@ function Engaged({
           ]}
         />
         {k.affected.length > 0 && (
-          <ul className={styles.list} aria-label="Objects stopped">
+          <ul className={`${styles.list} linked-text`} aria-label="Objects stopped">
             {k.affected.slice(0, 50).map((a) => (
               <li key={a}>
                 <AffectedLink entry={a} />

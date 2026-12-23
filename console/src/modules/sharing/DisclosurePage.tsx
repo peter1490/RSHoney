@@ -134,7 +134,9 @@ export function DisclosurePage() {
                   <th scope="col">Size</th>
                   <th scope="col">SHA-256</th>
                   <th scope="col">Redacted</th>
-                  <th scope="col" aria-label="Download" />
+                  <th scope="col">
+                    <span className="visually-hidden">Download</span>
+                  </th>
                 </tr>
               </thead>
               <tbody>

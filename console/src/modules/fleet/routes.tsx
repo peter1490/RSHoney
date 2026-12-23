@@ -86,6 +86,12 @@ const routes: ModuleRoutes = {
       }),
     },
     {
+      path: 'honeypot-tags',
+      lazy: async () => ({
+        Component: (await import('./HoneypotTagsPage')).HoneypotTagsPage,
+      }),
+    },
+    {
       path: 'templates',
       lazy: async () => ({ Component: (await import('./TemplatesPage')).TemplatesPage }),
     },

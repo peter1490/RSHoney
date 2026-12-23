@@ -240,7 +240,7 @@ export function OverviewPage() {
               )}
               {d?.exposure.map((x) => (
                 <div key={x.vuln} className={styles.callout}>
-                  <span className={styles.calloutTitle}>
+                  <span className={`${styles.calloutTitle} linked-text`}>
                     <AlertTriangle size={14} aria-hidden="true" style={{ verticalAlign: '-2px' }} />{' '}
                     <Link to={link(paths.exploit(x.vuln))}>{x.vuln}</Link> is being exploited (
                     {formatInt(x.sessions)} sessions) and matches {formatInt(x.assets)} of our

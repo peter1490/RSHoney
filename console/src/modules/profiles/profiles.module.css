@@ -157,6 +157,9 @@
 }
 
 .pipeline {
+  margin: 0;
+  padding: 0;
+  list-style: none;
   display: grid;
   grid-template-columns: repeat(3, minmax(220px, 1fr));
   gap: var(--space-4);
@@ -168,7 +171,13 @@
   }
 }
 
+.pipeline > li {
+  display: flex;
+  flex-direction: column;
+}
+
 .stage {
+  flex: 1;
   display: flex;
   flex-direction: column;
   gap: var(--space-3);
@@ -178,7 +187,8 @@
   background: var(--color-surface);
 }
 
-.stage h3 {
+.stage h2,
+.pipeline ~ section h2 {
   margin: 0;
   font-size: var(--text-md);
 }

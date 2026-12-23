@@ -372,6 +372,10 @@ Use `TimeSeriesChart`, `BarList` and `AttackMatrix`. Do not add a chart library.
 - **Keyboard first.** Everything works without a mouse. Composite widgets (grid, listbox, tabs)
   use roving focus or `aria-activedescendant`.
 - **Labels.** Every icon-only button has an `aria-label`, and every region or table has a name.
+- **Every change says when it has no answer.** The transport times it; a control that says so
+  itself claims the operation (`useOwnOverdueNotice`).
+- **Wide content** (a table of many columns) goes in a `ScrollRegion`, so the page never scrolls
+  sideways.
 - **Virtualise** anything that can exceed a few hundred rows (`useVirtualRows`; DataTable already
   does). DataTable is tested at 100,000 rows and RawBytesViewer at 1 MB.
 - **Hostile input.** Network bytes and attacker strings are untrusted. Never pass them to
@@ -417,3 +421,7 @@ npx tsc -b --noEmit --pretty false | grep '^src/modules/sessions/'   # type erro
   answers name, and checks that `entityPath` and `consolePathOf` lead every kind with a page to
   a record. Add your module's landing pages to a crawl's seeds.
 - Tests never need the network.
+- Accessibility and layout: every route is checked by itself (`src/app/a11y.*.test.tsx`,
+  `src/app/detailPages.test.tsx`; a new detail route needs its record in `src/test/pages.ts`).
+  A new dialog goes into `src/test/dialogs.ts`. Colour, size and layout need a browser:
+  `npm run a11y` and `npm run layout`.

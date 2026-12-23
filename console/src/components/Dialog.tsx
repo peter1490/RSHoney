@@ -1,7 +1,11 @@
 import { X } from 'lucide-react';
 import { useEffect, useId, useLayoutEffect, useRef, type ReactNode, type RefObject } from 'react';
+import { useModalOnTop } from '@/api/overdue';
 import { cx, IconButton } from './Button';
+import { OverdueNotice } from './OverdueNotice';
 import styles from './Dialog.module.css';
+
+const FOCUSABLE = 'a[href], button, input, select, textarea, [tabindex]';
 
 export interface DialogProps {
   open: boolean;
@@ -30,6 +34,7 @@ export function Dialog({
   initialFocus,
 }: DialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
   const titleId = useId();
   const descId = useId();
   const onCloseRef = useRef(onClose);
@@ -37,16 +42,27 @@ export function Dialog({
     onCloseRef.current = onClose;
   });
 
+  // What is behind a modal dialog cannot be read: a change with no answer is said in it.
+  const onTop = useModalOnTop(open);
+
   useEffect(() => {
     const el = ref.current;
     if (!el || !open) return;
     const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     if (!el.open) el.showModal();
+    // Text too long for the window with nothing to focus in it: the keyboard scrolls the body.
+    const body = bodyRef.current;
+    if (body && body.scrollHeight > body.clientHeight && !body.querySelector(FOCUSABLE))
+      body.tabIndex = 0;
     const target =
       initialFocus?.current ??
       el.querySelector<HTMLElement>(
-        '[data-autofocus], input, select, textarea, button:not([data-dialog-close])',
-      );
+        // A disabled control takes no focus (the fixed name of a record being edited).
+        '[data-autofocus]:enabled, input:enabled, select:enabled, textarea:enabled, ' +
+          'button:enabled:not([data-dialog-close])',
+      ) ??
+      // Nothing to fill in yet: the Close button, so that the focus is in the dialog.
+      el.querySelector<HTMLElement>('button');
     target?.focus();
     const onCancel = (e: Event) => {
       e.preventDefault();
@@ -56,7 +72,9 @@ export function Dialog({
     return () => {
       el.removeEventListener('cancel', onCancel);
       if (el.open) el.close();
-      previous?.focus();
+      // The opener may be gone (a button of a page left behind): the page takes the focus.
+      if (previous && previous !== document.body && previous.isConnected) previous.focus();
+      else document.getElementById('main')?.focus();
     };
   }, [open, initialFocus]);
 
@@ -91,7 +109,12 @@ export function Dialog({
             data-dialog-close=""
           />
         </div>
-        {children && <div className={styles.body}>{children}</div>}
+        {onTop && <OverdueNotice className={styles.overdue} />}
+        {children && (
+          <div ref={bodyRef} className={styles.body}>
+            {children}
+          </div>
+        )}
         {footer && <div className={styles.footer}>{footer}</div>}
       </div>
     </dialog>

@@ -9,7 +9,7 @@ page nor a reason.
 not say that every role may use it there: the API decides, and the page says why when it cannot.
 A call inside a shared hook counts for every page that uses the hook.
 
-309 operations: 279 reached from a page, 30 without one.
+320 operations: 289 reached from a page, 31 without one.
 
 ## actors
 
@@ -195,14 +195,20 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## exploits
 
-| Operation                | Request                                | Page                                      |
-| ------------------------ | -------------------------------------- | ----------------------------------------- |
-| `getExploit`             | `GET /api/v1/exploits/{vuln}`          | `/exploits/:vuln`                         |
-| `getExposure`            | `GET /api/v1/exploits/{vuln}/exposure` | `/alerting/alerts/:id`, `/exploits/:vuln` |
-| `getNoveltyCandidate`    | `GET /api/v1/novelty/{id}`             | `/exploits/novelty/:id`                   |
-| `listExploits`           | `GET /api/v1/exploits`                 | `/exploits`                               |
-| `listNoveltyCandidates`  | `GET /api/v1/novelty`                  | `/exploits/novelty`                       |
-| `triageNoveltyCandidate` | `POST /api/v1/novelty/{id}/triage`     | `/exploits/novelty/:id`                   |
+| Operation                 | Request                                          | Page                                      |
+| ------------------------- | ------------------------------------------------ | ----------------------------------------- |
+| `deleteAssetImport`       | `DELETE /api/v1/asset-inventory/imports/{name}`  | `/exploits/assets`                        |
+| `getExploit`              | `GET /api/v1/exploits/{vuln}`                    | `/exploits/:vuln`                         |
+| `getExposure`             | `GET /api/v1/exploits/{vuln}/exposure`           | `/alerting/alerts/:id`, `/exploits/:vuln` |
+| `getNoveltyCandidate`     | `GET /api/v1/novelty/{id}`                       | `/exploits/novelty/:id`                   |
+| `getProductMapping`       | `GET /api/v1/asset-inventory/product-mapping`    | `/exploits/assets`                        |
+| `importAssetInventory`    | `PUT /api/v1/asset-inventory/imports/{name}`     | `/exploits/assets`                        |
+| `importAssetInventoryCsv` | `PUT /api/v1/asset-inventory/imports/{name}/csv` | `/exploits/assets`                        |
+| `listAssetImports`        | `GET /api/v1/asset-inventory/imports`            | `/exploits/assets`                        |
+| `listExploits`            | `GET /api/v1/exploits`                           | `/exploits`                               |
+| `listNoveltyCandidates`   | `GET /api/v1/novelty`                            | `/exploits/novelty`                       |
+| `replaceProductMapping`   | `PUT /api/v1/asset-inventory/product-mapping`    | `/exploits/assets`                        |
+| `triageNoveltyCandidate`  | `POST /api/v1/novelty/{id}/triage`               | `/exploits/novelty/:id`                   |
 
 ## fleet
 
@@ -210,6 +216,7 @@ A call inside a shared hook counts for every page that uses the hook.
 | -------------------------- | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | `applyCampaignTemplate`    | `POST /api/v1/fleet/templates/{id}/apply`     | `/fleet/templates/:id`                                                                                                 |
 | `checkPersona`             | `POST /api/v1/personas/{id}/check`            | `/fleet/decoys/new`, `/fleet/personas/:id`                                                                             |
+| `clearHoneypotTag`         | `POST /api/v1/fleet/honeypot-tags/{id}/clear` | `/fleet/honeypot-tags`                                                                                                 |
 | `createCampaignTemplate`   | `POST /api/v1/fleet/templates`                | `/fleet/templates`, `/fleet/templates/:id`                                                                             |
 | `createDecoy`              | `POST /api/v1/decoys`                         | `/fleet/decoys/new`                                                                                                    |
 | `createFarmNode`           | `POST /api/v1/farm-nodes`                     | `/fleet/farm-nodes`, `/fleet/farm-nodes/:id`                                                                           |
@@ -235,12 +242,14 @@ A call inside a shared hook counts for every page that uses the hook.
 | `getPublishedDesiredState` | `GET /api/v1/desired-state`                   | `/fleet/desired-state`                                                                                                 |
 | `getSensor`                | `GET /api/v1/sensors/{id}`                    | `/fleet/sensors/:id`                                                                                                   |
 | `getTwinPool`              | `GET /api/v1/twin-pools/{id}`                 | `/fleet/twin-pools/:id`                                                                                                |
+| `importHoneypotTags`       | `POST /api/v1/fleet/honeypot-tags/import`     | `/fleet/honeypot-tags`                                                                                                 |
 | `issueFarmNodeCredential`  | `POST /api/v1/farm-nodes/{id}/credentials`    | `/fleet/farm-nodes/:id`                                                                                                |
 | `issueSensorCredential`    | `POST /api/v1/sensors/{id}/credentials`       | `/fleet/sensors/:id`                                                                                                   |
 | `keepPausedOnRelease`      | `POST /api/v1/kill-switches/{id}/keep-paused` | `/fleet/kill-switches/:id`                                                                                             |
 | `listCampaignTemplates`    | `GET /api/v1/fleet/templates`                 | `/fleet/templates`                                                                                                     |
-| `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 10 more                                            |
+| `listDecoys`               | `GET /api/v1/decoys`                          | `/alerting`, `/fleet`, `/fleet/decoys/:id`, `/fleet/decoys/new` and 11 more                                            |
 | `listFarmNodes`            | `GET /api/v1/farm-nodes`                      | `/fleet/desired-state`, `/fleet/farm-nodes`                                                                            |
+| `listHoneypotTags`         | `GET /api/v1/fleet/honeypot-tags`             | `/fleet/honeypot-tags`                                                                                                 |
 | `listKillSwitches`         | `GET /api/v1/kill-switches`                   | `/fleet/decoys/:id`, `/fleet/farm-nodes/:id`, `/fleet/kill-switches`, `/fleet/kill-switches/:id` and 1 more            |
 | `listNodeCredentials`      | `GET /api/v1/node-credentials`                | `/fleet/credentials`, `/fleet/farm-nodes/:id`, `/fleet/sensors/:id`                                                    |
 | `listPersonas`             | `GET /api/v1/personas`                        | `/fleet/decoys/:id`, `/fleet/decoys/new`, `/fleet/personas`, `/fleet/templates/:id`                                    |
@@ -253,6 +262,7 @@ A call inside a shared hook counts for every page that uses the hook.
 | `pullKillSwitches`         | `GET /api/v1/nodes/kill-switches`             | None: Called by farm nodes and sensors with their node credential, not by people.                                      |
 | `pullNodeCatalogue`        | `GET /api/v1/nodes/catalogue`                 | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
 | `pullNodeObject`           | `GET /api/v1/nodes/objects/{sha256}`          | None: Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page. |
+| `recordHoneypotTag`        | `POST /api/v1/fleet/honeypot-tags`            | `/fleet/honeypot-tags`                                                                                                 |
 | `registerProfileVersion`   | `POST /api/v1/profile-versions`               | `/fleet/profile-versions`, `/fleet/profile-versions/:id`                                                               |
 | `replaceCampaignTemplate`  | `PUT /api/v1/fleet/templates/{id}`            | `/fleet/templates`, `/fleet/templates/:id`                                                                             |
 | `replaceDecoy`             | `PUT /api/v1/decoys/{id}`                     | `/fleet/decoys/:id`                                                                                                    |
@@ -270,16 +280,17 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## honeytokens
 
-| Operation               | Request                                | Page                               |
-| ----------------------- | -------------------------------------- | ---------------------------------- |
-| `createHoneytoken`      | `POST /api/v1/honeytokens`             | `/honeytokens`                     |
-| `getHoneytoken`         | `GET /api/v1/honeytokens/{id}`         | `/honeytokens/:id`                 |
-| `getHoneytokenGraph`    | `GET /api/v1/honeytokens/{id}/graph`   | `/honeytokens/:id`                 |
-| `listHoneytokens`       | `GET /api/v1/honeytokens`              | `/honeytokens`                     |
-| `listTokenDescriptors`  | `GET /api/v1/honeytokens/descriptors`  | `/honeytokens`                     |
-| `listTokenTrips`        | `GET /api/v1/honeytokens/trips`        | `/honeytokens`, `/honeytokens/:id` |
-| `revealHoneytokenValue` | `POST /api/v1/honeytokens/{id}/reveal` | `/honeytokens/:id`                 |
-| `updateHoneytoken`      | `PATCH /api/v1/honeytokens/{id}`       | `/honeytokens/:id`                 |
+| Operation               | Request                                | Page                                                                                                            |
+| ----------------------- | -------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| `createHoneytoken`      | `POST /api/v1/honeytokens`             | `/honeytokens`                                                                                                  |
+| `getHoneytoken`         | `GET /api/v1/honeytokens/{id}`         | `/honeytokens/:id`                                                                                              |
+| `getHoneytokenGraph`    | `GET /api/v1/honeytokens/{id}/graph`   | `/honeytokens/:id`                                                                                              |
+| `listHoneytokens`       | `GET /api/v1/honeytokens`              | `/honeytokens`                                                                                                  |
+| `listTokenDescriptors`  | `GET /api/v1/honeytokens/descriptors`  | `/honeytokens`                                                                                                  |
+| `listTokenTrips`        | `GET /api/v1/honeytokens/trips`        | `/honeytokens`, `/honeytokens/:id`                                                                              |
+| `reportTokenTrips`      | `POST /api/v1/honeytokens/trips`       | None: Called by the SIEM to report honeytokens seen in production logs; the trips are on the Honeytokens pages. |
+| `revealHoneytokenValue` | `POST /api/v1/honeytokens/{id}/reveal` | `/honeytokens/:id`                                                                                              |
+| `updateHoneytoken`      | `PATCH /api/v1/honeytokens/{id}`       | `/honeytokens/:id`                                                                                              |
 
 ## live
 
@@ -401,7 +412,7 @@ A call inside a shared hook counts for every page that uses the hook.
 | `getAuthConfig`  | `GET /api/v1/auth/config`           | every page (start-up)                                                       |
 | `getHealth`      | `GET /healthz`                      | None: Liveness probe for the platform that runs the server.                 |
 | `getLabPresence` | `GET /api/v1/lab/presence`          | `/sessions/:id`                                                             |
-| `getListFields`  | `GET /api/v1/fields/{operation_id}` | `/actors`, `/actors/campaigns`, `/admin/audit`, `/alerting` and 30 more     |
+| `getListFields`  | `GET /api/v1/fields/{operation_id}` | `/actors`, `/actors/campaigns`, `/admin/audit`, `/alerting` and 31 more     |
 | `getMetrics`     | `GET /metrics`                      | None: Prometheus scrape; read in the monitoring system.                     |
 | `getOpenApi`     | `GET /api/v1/openapi.json`          | None: The contract itself, for programs; this console is generated from it. |
 | `getReadiness`   | `GET /readyz`                       | None: Readiness probe for the platform that runs the server.                |

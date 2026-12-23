@@ -39,6 +39,10 @@ export function testWorld(): World {
  * schema, an undeclared status). Any of them fails the test that caused it.
  */
 const violations: string[] = [];
+/** Fails the running test with a contract violation found outside the mock transport. */
+export function reportViolation(message: string) {
+  violations.push(message);
+}
 afterEach(() => {
   const found = violations.splice(0);
   if (found.length) throw new Error(`Mock contract violations:\n${found.join('\n')}`);

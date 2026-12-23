@@ -50,7 +50,14 @@ a.tile:hover {
   text-overflow: ellipsis;
 }
 
+.hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .delta {
+  flex: none;
   display: inline-flex;
   align-items: center;
   gap: 2px;

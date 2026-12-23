@@ -1,8 +1,9 @@
-import { useLocation, useParams } from 'react-router';
+import { Link, useLocation, useParams } from 'react-router';
 import type { CampaignActorView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import {
   Badge,
+  Banner,
   Card,
   EmptyState,
   ErrorState,
@@ -110,6 +111,8 @@ export function CampaignPage() {
     );
   const c = q.data;
   const theme = c.themes[0];
+  // Set when another campaign took this one in.
+  const survivor = c.merged_into;
   return (
     <Page>
       <PageHeader
@@ -126,6 +129,17 @@ export function CampaignPage() {
           </span>
         }
       />
+      {survivor && (
+        <Banner tone="info" label="Merged campaign">
+          <span>
+            Merged into{' '}
+            <Link to={paths.campaign(survivor)} className="mono">
+              {survivor}
+            </Link>
+            . Its activity continues there.
+          </span>
+        </Banner>
+      )}
       <div className={styles.grid2}>
         <Card title="Themes and targets">
           <dl className={styles.dl}>

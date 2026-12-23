@@ -26,6 +26,8 @@ export const COVERAGE_PATH = join(ROOT, 'COVERAGE.md');
 export const REASONS = {
   pullDesiredState: 'Called by farm nodes and sensors with their node credential, not by people.',
   pullKillSwitches: 'Called by farm nodes and sensors with their node credential, not by people.',
+  reportTokenTrips:
+    'Called by the SIEM to report honeytokens seen in production logs; the trips are on the Honeytokens pages.',
   ...Object.fromEntries(
     ['pullNodeCatalogue', 'pullNodeObject', 'reportNodeContent'].map((id) => [
       id,

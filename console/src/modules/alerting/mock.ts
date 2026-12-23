@@ -55,6 +55,25 @@ const SESSION_ID = /^ses_[0-7][0-9a-hjkmnp-tv-z]{25}$/;
 const RULE_ID = /^[a-z0-9][a-z0-9._-]{0,127}$/;
 const ROUTE_NAME = /^[a-z0-9_-]{1,64}$/;
 
+const UNIT_MS: Record<string, number> = {
+  ms: 1,
+  s: 1_000,
+  m: MIN,
+  h: HOUR,
+  d: DAY,
+  w: 7 * DAY,
+};
+
+/** A duration as the engine reads it (`1h30m`), or null when it does not. */
+function durationMs(text: string): number | null {
+  const t = text.trim();
+  if (t.length === 0 || t.length > 32 || !/^(\d+(ms|s|m|h|d|w))+$/.test(t)) return null;
+  let total = 0;
+  for (const [, n, unit] of t.matchAll(/(\d+)(ms|s|m|h|d|w)/g))
+    total += Number(n) * (UNIT_MS[unit ?? ''] ?? 0);
+  return total;
+}
+
 function invalid(field: string, message: string): never {
   return problem('validation_failed', `${field}: ${message}`, {
     errors: [{ location: 'body', field, message }],
@@ -385,6 +404,25 @@ export default defineMock((ctx) => {
     ? { refused: 'suppression weekend-scans: filter: unknown field `nope`' }
     : {};
   const served = <T>(v: SpecView<T>) => ({ ...v, ...refused });
+  // The revisions of routes, suppressions, scanners and windows the running engines have
+  // confirmed: the seeded ones (filled below), none while they refuse the configuration.
+  // `can`: whether the record can have an effect.
+  const confirmed = new Map<string, number>();
+  const inForce = <T>(v: SpecView<T>, can = true) => ({
+    ...served(v),
+    enforced:
+      can &&
+      !ctx.hasFault('alert_config') &&
+      ctx.hasCapability('live_alert_config') &&
+      confirmed.get(v.id) === v.meta.revision,
+  });
+  const after = (at: string | null | undefined) => !at || Date.parse(at) > ctx.now;
+  const routeView = (v: SpecView<S.NotificationRoute>) => inForce(v);
+  const suppressionView = (v: SpecView<S.Suppression>) =>
+    inForce(v, v.spec.enabled !== false && after(v.spec.expires_at));
+  const scannerView = (v: SpecView<S.KnownScanner>) => inForce(v, after(v.spec.expires_at));
+  const windowView = (v: SpecView<S.MaintenanceWindow>) =>
+    inForce(v, after(v.spec.repeat_every ? v.spec.until : v.spec.end));
   const ruleView = (r: SpecView<S.AlertRule>): S.AlertRuleView => ({
     ...served(r),
     enforced:
@@ -474,6 +512,9 @@ export default defineMock((ctx) => {
   );
 
   // Webhooks: the secret is kept here and only returned by create and rotate.
+  for (const v of [...routes.all(), ...suppressions.all(), ...scanners.all(), ...windows.all()])
+    confirmed.set(v.id, v.meta.revision);
+
   const webhooks = new Map<string, { view: S.WebhookView; secret: string }>();
   const newSecret = () => {
     const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
@@ -927,11 +968,36 @@ export default defineMock((ctx) => {
     if (s.reference) validateUrl(s.reference);
   };
 
+  /** The alert engine's checks of a calendar (`rsh-alert` `CalendarSpec::validate`). */
+  const validateCalendar = (c: S.MaintenanceCalendar) => {
+    const at = /^([01]\d|2[0-3]):[0-5]\d(:[0-5]\d)?$/;
+    if (!at.test(c.at)) invalid('calendar.at', 'expected a local time HH:MM or HH:MM:SS');
+    const duration = durationMs(c.duration);
+    if (duration === null || duration < MIN || duration > 7 * DAY)
+      invalid('calendar.duration', 'must be between 1m and 7d');
+    if (c.utc_offset && !/^[+-](0\d|1[0-8]):[0-5]\d$/.test(c.utc_offset))
+      invalid('calendar.utc_offset', 'expected +HH:MM or -HH:MM, at most 18 hours');
+    if ((c.months ?? []).some((m) => m < 1 || m > 12))
+      invalid('calendar.months', 'months are 1 to 12');
+    if ((c.days ?? []).some((d) => d === 0 || d < -31 || d > 31))
+      invalid('calendar.days', 'days are 1 to 31 or -1 to -31');
+    if ((c.nth ?? []).some((n) => n === 0 || n < -5 || n > 5))
+      invalid('calendar.nth', 'nth is 1 to 5 or -1 to -5');
+    if ((c.nth ?? []).length && !(c.weekdays ?? []).length)
+      invalid('calendar.nth', 'nth needs weekdays');
+  };
+
   const validateWindow = (w: S.MaintenanceWindow) => {
     text('reason', w.reason, 1, 1000);
     const start = Date.parse(w.start);
     const end = Date.parse(w.end);
-    if (!(end > start && end - start <= 7 * DAY))
+    if (w.calendar) {
+      if (w.repeat_every || w.until)
+        invalid('calendar', 'a calendar window uses start and end as its period');
+      if (!(end > start && end - start <= 366 * DAY))
+        invalid('end', 'after the start, a period of at most 366 days');
+      validateCalendar(w.calendar);
+    } else if (!(end > start && end - start <= 7 * DAY))
       invalid('end', 'after the start, at most 7 days later');
     if (w.repeat_every && !w.until) invalid('until', 'required with `repeat_every`');
     if (w.until && !(Date.parse(w.until) > start && Date.parse(w.until) - start <= 366 * DAY))
@@ -950,6 +1016,18 @@ export default defineMock((ctx) => {
         'not used: the workers deliver through their own destination of this name',
       );
     if (r.channel === 'email') invalid('channel', 'no component sends alerts by e-mail');
+    // The alert engine's bounds (`rsh-alert` `throttle::validate`).
+    if (r.rate_limit) {
+      if (r.rate_limit.max < 1) invalid('rate_limit.max', 'must be at least 1');
+      const per = durationMs(r.rate_limit.per);
+      if (per === null) invalid('rate_limit.per', 'a duration (`10m`)');
+      else if (per < 1_000) invalid('rate_limit.per', 'must be at least 1s');
+    }
+    if (r.digest) {
+      const every = durationMs(r.digest.every);
+      if (every === null) invalid('digest.every', 'a duration (`1h`)');
+      else if (every < MIN) invalid('digest.every', 'must be at least 1m');
+    }
   };
   /** The workers' alert destinations, by name with their sink kind: those of the seeded routes. */
   const sinks = new Map(
@@ -1227,19 +1305,19 @@ export default defineMock((ctx) => {
         const warning = silencedWarning();
         return listPage(
           req,
-          routes.all().map((v) => ({ ...served(v), ...warning })),
+          routes.all().map((v) => ({ ...routeView(v), ...warning })),
           routeSpec,
         );
       },
       getNotificationRoute: (req) => {
         const v = routes.get(req.path.id, 'route');
-        return { status: 200, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
+        return { status: 200, body: { ...routeView(v), ...silencedWarning() }, etag: v.meta.etag };
       },
       createNotificationRoute: (req) => {
         validateRoute(req.body);
         checkReachable(req.body);
         const v = routes.put(req.body, who(req.principal), now);
-        return { status: 201, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
+        return { status: 201, body: { ...routeView(v), ...silencedWarning() }, etag: v.meta.etag };
       },
       replaceNotificationRoute: (req) => {
         const cur = routes.get(req.path.id, 'route');
@@ -1247,7 +1325,7 @@ export default defineMock((ctx) => {
         validateRoute(req.body);
         checkReachable(req.body, cur.id);
         const v = routes.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
+        return { status: 200, body: { ...routeView(v), ...silencedWarning() }, etag: v.meta.etag };
       },
       deleteNotificationRoute: (req) => {
         const cur = routes.get(req.path.id, 'route');
@@ -1346,22 +1424,23 @@ export default defineMock((ctx) => {
       },
 
       // Suppressions
-      listSuppressions: (req) => listPage(req, suppressions.all().map(served), suppressionSpec),
+      listSuppressions: (req) =>
+        listPage(req, suppressions.all().map(suppressionView), suppressionSpec),
       getSuppression: (req) => {
         const v = suppressions.get(req.path.id, 'suppression');
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: suppressionView(v), etag: v.meta.etag };
       },
       createSuppression: (req) => {
         validateSuppression(req.body);
         const v = suppressions.put(req.body, who(req.principal), now);
-        return { status: 201, body: served(v), etag: v.meta.etag };
+        return { status: 201, body: suppressionView(v), etag: v.meta.etag };
       },
       replaceSuppression: (req) => {
         const cur = suppressions.get(req.path.id, 'suppression');
         checkIfMatch(req, cur.meta.etag);
         validateSuppression(req.body);
         const v = suppressions.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: suppressionView(v), etag: v.meta.etag };
       },
       deleteSuppression: (req) => {
         const cur = suppressions.get(req.path.id, 'suppression');
@@ -1371,22 +1450,22 @@ export default defineMock((ctx) => {
       },
 
       // Known scanners
-      listKnownScanners: (req) => listPage(req, scanners.all().map(served), scannerSpec),
+      listKnownScanners: (req) => listPage(req, scanners.all().map(scannerView), scannerSpec),
       getKnownScanner: (req) => {
         const v = scanners.get(req.path.id, 'known scanner');
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: scannerView(v), etag: v.meta.etag };
       },
       addKnownScanner: (req) => {
         validateScanner(req.body);
         const v = scanners.put(req.body, who(req.principal), now);
-        return { status: 201, body: served(v), etag: v.meta.etag };
+        return { status: 201, body: scannerView(v), etag: v.meta.etag };
       },
       replaceKnownScanner: (req) => {
         const cur = scanners.get(req.path.id, 'known scanner');
         checkIfMatch(req, cur.meta.etag);
         validateScanner(req.body);
         const v = scanners.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: scannerView(v), etag: v.meta.etag };
       },
       deleteKnownScanner: (req) => {
         const cur = scanners.get(req.path.id, 'known scanner');
@@ -1396,22 +1475,22 @@ export default defineMock((ctx) => {
       },
 
       // Maintenance windows
-      listMaintenanceWindows: (req) => listPage(req, windows.all().map(served), windowSpec),
+      listMaintenanceWindows: (req) => listPage(req, windows.all().map(windowView), windowSpec),
       getMaintenanceWindow: (req) => {
         const v = windows.get(req.path.id, 'maintenance window');
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: windowView(v), etag: v.meta.etag };
       },
       createMaintenanceWindow: (req) => {
         validateWindow(req.body);
         const v = windows.put(req.body, who(req.principal), now);
-        return { status: 201, body: served(v), etag: v.meta.etag };
+        return { status: 201, body: windowView(v), etag: v.meta.etag };
       },
       replaceMaintenanceWindow: (req) => {
         const cur = windows.get(req.path.id, 'maintenance window');
         checkIfMatch(req, cur.meta.etag);
         validateWindow(req.body);
         const v = windows.put({ ...req.body, id: cur.id }, who(req.principal), now, cur);
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: windowView(v), etag: v.meta.etag };
       },
       deleteMaintenanceWindow: (req) => {
         const cur = windows.get(req.path.id, 'maintenance window');

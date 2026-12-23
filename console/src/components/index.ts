@@ -37,6 +37,7 @@ export {
 } from './EmptyState';
 export type { EmptyStateProps, ErrorStateProps } from './EmptyState';
 export { Skeleton, SkeletonText } from './Skeleton';
+export { ScrollRegion } from './ScrollRegion';
 export { Pagination, pageItems } from './Pagination';
 export type { PaginationProps } from './Pagination';
 export { MenuButton } from './Menu';

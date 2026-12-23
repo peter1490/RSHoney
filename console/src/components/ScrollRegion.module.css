@@ -1,0 +1,6 @@
+.scroll {
+  /* So that what is positioned inside (text for screen readers) is clipped here too. */
+  position: relative;
+  max-width: 100%;
+  overflow-x: auto;
+}

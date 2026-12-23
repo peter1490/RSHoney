@@ -125,8 +125,10 @@ export function createHttpTransport(options: HttpTransportOptions): Transport {
     if (a.ifNoneMatch !== undefined && meta.ifNoneMatch) headers['If-None-Match'] = a.ifNoneMatch;
     let body: string | null = null;
     if (a.body !== undefined && meta.body !== 'none') {
-      headers['Content-Type'] = meta.bodyMediaType ?? 'application/json';
-      body = JSON.stringify(a.body);
+      const type = meta.bodyMediaType ?? 'application/json';
+      headers['Content-Type'] = type;
+      // A text body (CSV) is sent as it is; everything else is a JSON document.
+      body = type.startsWith('text/') ? String(a.body) : JSON.stringify(a.body);
     }
     let res: Response;
     try {

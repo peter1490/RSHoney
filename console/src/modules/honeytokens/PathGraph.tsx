@@ -83,7 +83,8 @@ function Drawing({ graph, tokenName }: { graph: S.TokenGraph; tokenName: string 
   const trips = graph.nodes.filter((n) => n.kind === 'trip').length;
   const production = graph.nodes.filter(isAlert).length;
   return (
-    <div className={styles.graph}>
+    // Wider than the page: the keyboard scrolls it.
+    <div className={styles.graph} tabIndex={0} role="region" aria-label="Path graph">
       <svg
         role="img"
         aria-labelledby={`${titleId} ${descId}`}

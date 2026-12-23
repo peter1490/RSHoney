@@ -4,6 +4,7 @@ import { queryRetryDelay, shouldRetryQuery } from '@/api/hooks';
 import { TransportProvider } from '@/api/TransportProvider';
 import { AuthProvider } from '@/auth';
 import { ToastProvider } from '@/components';
+import { LateAnswers } from '@/components/OverdueNotice';
 import { ThemeProvider } from '@/design/ThemeProvider';
 import type { Runtime } from './runtime';
 import { ClockContext } from './time';
@@ -53,6 +54,7 @@ export function AppProviders({
         <ToastProvider>
           <QueryClientProvider client={client}>
             <TransportProvider transport={runtime.transport}>
+              <LateAnswers />
               <AuthProvider adapter={runtime.auth} session={runtime.session}>
                 {children}
               </AuthProvider>

@@ -4,6 +4,7 @@ import { PERMISSION_LABEL, ROLE_LABEL, useAuth } from '@/auth';
 import { MenuButton, type MenuEntry } from '@/components';
 import { useTheme, type ThemePreference } from '@/design/ThemeProvider';
 import { paths } from '../paths';
+import styles from './Shell.module.css';
 
 const THEMES: { id: ThemePreference; label: string; icon: typeof Sun }[] = [
   { id: 'light', label: 'Light', icon: Sun },
@@ -63,7 +64,7 @@ export function UserMenu() {
   ];
   return (
     <MenuButton
-      label={name}
+      label={<span className={styles.userName}>{name}</span>}
       ariaLabel={`User menu for ${name}`}
       icon={<UserRound size={14} aria-hidden="true" />}
       items={items}

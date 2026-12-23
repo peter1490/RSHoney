@@ -56,6 +56,28 @@ describe('HTTP transport', () => {
     expect(init.referrerPolicy).toBe('no-referrer');
   });
 
+  it('sends a CSV body as it is, and a JSON body as JSON', async () => {
+    const h = harness(() => problem(422, 'validation_failed'));
+    const csv = 'asset_id,software\nh1,"a, b"\n';
+    await expect(
+      h.transport.call('importAssetInventoryCsv', { path: { name: 'sheet' }, body: csv }),
+    ).rejects.toBeInstanceOf(ApiError);
+    await expect(
+      h.transport.call('importAssetInventory', {
+        path: { name: 'doc' },
+        body: { generated_at: '2026-12-14T12:00:00Z', assets: [] },
+      }),
+    ).rejects.toBeInstanceOf(ApiError);
+    const [first, second] = h.seen;
+    expect(first?.url).toBe('/rsh/api/v1/asset-inventory/imports/sheet/csv');
+    expect(first?.init.body).toBe(csv);
+    expect((first?.init.headers as Record<string, string>)['Content-Type']).toBe('text/csv');
+    expect(second?.init.body).toBe('{"generated_at":"2026-12-14T12:00:00Z","assets":[]}');
+    expect((second?.init.headers as Record<string, string>)['Content-Type']).toBe(
+      'application/json',
+    );
+  });
+
   it('encodes path parameters so they cannot change the path', async () => {
     const h = harness(() => problem(404, 'not_found'));
     await expect(

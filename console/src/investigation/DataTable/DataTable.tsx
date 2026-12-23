@@ -250,8 +250,11 @@ export function DataTable<Row>({
   };
 
   const onRowClick = (e: MouseEvent<HTMLTableRowElement>, index: number) => {
-    setActive(index);
     const target = e.target as HTMLElement;
+    // A dialog a cell opened is drawn inside the row: what is clicked in it is not the row.
+    const dialog = target.closest('dialog');
+    if (dialog && e.currentTarget.contains(dialog)) return;
+    setActive(index);
     if (target.closest('a, button, input, select, textarea, label')) return;
     const row = sortedRows[index];
     if (row && onRowActivate) onRowActivate(row);

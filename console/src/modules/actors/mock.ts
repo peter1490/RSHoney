@@ -16,6 +16,7 @@ import {
   etagFor,
   iso,
   listPage,
+  MockProblem,
   problem,
   typedId,
   type ListSpec,
@@ -119,6 +120,22 @@ function checkText(field: string, value: string, max: number, required: boolean)
     problem('validation_failed', `\`${field}\` is too long or has a control character`, {
       errors: [{ location: 'body', field, message: `1 to ${max} characters, no NUL` }],
     });
+}
+
+/** A request waiting for, or taken by, the clustering engine. */
+interface QueuedRequest {
+  view: S.ClusterOperation;
+  apply: () => S.ActorOperation;
+  reads: number;
+  /** The engine's operation, once applied. */
+  applied?: string;
+}
+
+/** The operation a change that was made records. */
+function operationOf(r: { body: S.OperationResult }): S.ActorOperation {
+  const op = r.body.operations[0];
+  if (!op) throw new Error('a change records its operation');
+  return op;
 }
 
 export function createActorsBackend(ctx: MockContext) {
@@ -489,6 +506,73 @@ export function createActorsBackend(ctx: MockContext) {
     };
   }
 
+  // Requests queued for the clustering engine, when the server mocked has its engine in the
+  // workers (`cluster_queue`). The engine takes a request after its first read: pending, then
+  // applied, or refused with its reason.
+  const queued = new Map<string, QueuedRequest>();
+
+  function enqueue(
+    req: { principal: { id: string } | null },
+    about: { actor: string; kind: string; action: unknown; expected: number | null },
+    apply: () => S.ActorOperation,
+  ): { status: 202; body: S.ClusterOperation } {
+    const id = typedId(rng.fork(`queued${seq++}`), 'aop');
+    const view: S.ClusterOperation = {
+      id,
+      status: 'pending',
+      actor: about.actor,
+      cluster_actor: clusterId(about.actor),
+      kind: about.kind,
+      action: about.action,
+      expected_revision: about.expected,
+      requested_by: req.principal?.id ?? 'unknown',
+      requested_at: iso(ctx.now),
+      new_actors: [],
+      new_actor_ids: [],
+    };
+    queued.set(id, { view, apply, reads: 0 });
+    return { status: 202, body: structuredClone(view) };
+  }
+
+  /** The request, taken by the engine once it has been read while waiting. */
+  function clusterOperation(id: string): S.ClusterOperation {
+    const q = queued.get(id);
+    if (!q) problem('not_found', 'no such cluster operation');
+    if (q.view.status === 'pending' && q.reads++ > 0) {
+      try {
+        const op = q.apply();
+        const created =
+          op.action.kind === 'split' && op.action.new_actor ? [op.action.new_actor] : [];
+        q.view = {
+          ...q.view,
+          status: 'applied',
+          engine_operation: op.id,
+          detail: op.id,
+          new_actor_ids: created,
+          new_actors: created.map(clusterId),
+        };
+        q.applied = op.id;
+      } catch (e) {
+        if (!(e instanceof MockProblem)) throw e;
+        const actor = q.view.actor ? actors.get(q.view.actor) : undefined;
+        q.view = {
+          ...q.view,
+          status: 'refused',
+          detail: e.message,
+          ...(e.code === 'precondition_failed' && actor
+            ? { current_revision: actor.revision }
+            : {}),
+        };
+      }
+    }
+    return structuredClone(q.view);
+  }
+
+  /** The engine's identifier of an actor. */
+  function clusterId(id: string): string {
+    return `act_${String((order.indexOf(id) + 1) % 1_000_000).padStart(6, '0')}`;
+  }
+
   function get(id: string): ActorRec {
     const rec = actors.get(id);
     if (!rec) problem('not_found', 'no such actor');
@@ -537,6 +621,10 @@ export function createActorsBackend(ctx: MockContext) {
   });
 
   return {
+    enqueue,
+    clusterOperation,
+    queued,
+    get,
     actors,
     order,
     owner,
@@ -884,15 +972,70 @@ export default defineMock((ctx) => {
         return { status: 200, body, etag: body.etag };
       },
       updateActor: (req) => b.update(req),
-      mergeActors: (req) => b.merge(req),
-      splitActor: (req) => b.split(req),
-      pinActorSources: (req) => b.pin(req),
+      mergeActors: (req) => {
+        if (!ctx.hasFault('cluster_queue')) return b.merge(req);
+        const rec = b.get(req.path.id);
+        checkIfMatch(req, etagFor(rec.id, rec.revision));
+        return b.enqueue(
+          req,
+          {
+            actor: rec.id,
+            kind: 'merge',
+            action: { kind: 'merge', survivor: rec.id, absorbed: req.body.actors },
+            expected: rec.revision,
+          },
+          () => operationOf(b.merge(req)),
+        );
+      },
+      splitActor: (req) => {
+        if (!ctx.hasFault('cluster_queue')) return b.split(req);
+        const rec = b.get(req.path.id);
+        checkIfMatch(req, etagFor(rec.id, rec.revision));
+        return b.enqueue(
+          req,
+          {
+            actor: rec.id,
+            kind: 'split',
+            action: { kind: 'split', actor: rec.id, sources: req.body.sources },
+            expected: rec.revision,
+          },
+          () => operationOf(b.split(req)),
+        );
+      },
+      pinActorSources: (req) => {
+        if (!ctx.hasFault('cluster_queue')) return b.pin(req);
+        const rec = b.get(req.path.id);
+        checkIfMatch(req, etagFor(rec.id, rec.revision));
+        const { a, b: other, mode } = req.body;
+        const kind = mode === 'together' ? 'pin_together' : 'pin_apart';
+        return b.enqueue(
+          req,
+          { actor: rec.id, kind, action: { kind, a, b: other }, expected: rec.revision },
+          () => operationOf(b.pin(req)),
+        );
+      },
+      getClusterOperation: (req) => ({ status: 200, body: b.clusterOperation(req.path.id) }),
       listActorOperations: (req) => {
         if (!b.actors.has(req.path.id)) problem('not_found', 'no such actor');
         const rows = b.ops.map((o) => o.op).filter((o) => o.actors.includes(req.path.id));
         return listPage(req, rows, OPERATION_SPEC);
       },
-      undoActorOperation: (req) => b.undo(req),
+      undoActorOperation: (req) => {
+        // The undo of a request the engine applied names the request, and is queued like it.
+        const applied = b.queued.get(req.path.op)?.applied;
+        if (applied === undefined) return b.undo(req);
+        const about = b.clusterOperation(req.path.op);
+        return b.enqueue(
+          req,
+          {
+            actor: about.actor ?? '',
+            kind: 'undo',
+            action: { kind: 'undo', op: applied },
+            expected: null,
+          },
+          () => operationOf(b.undo({ ...req, path: { op: applied } })),
+        );
+      },
       listCampaigns: (req) => {
         const rows: S.CampaignSummary[] = b.campaigns().map((c) => ({
           id: c.id,

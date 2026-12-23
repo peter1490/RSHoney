@@ -209,6 +209,7 @@ export const paths = {
   /** A vulnerability page, optionally on one of its tabs. */
   exploit: (vuln: string, tab?: string) => `/exploits/${enc(vuln)}${tabQuery(tab)}`,
   /** The novelty queue (W7). */
+  assetInventory: '/exploits/assets',
   novelty: '/exploits/novelty',
   noveltyCandidate: (id: string) => `/exploits/novelty/${enc(id)}`,
 
@@ -285,6 +286,7 @@ export const paths = {
   sensor: (id: string) => `/fleet/sensors/${enc(id)}`,
   farmNodes: '/fleet/farm-nodes',
   farmNode: (name: string) => `/fleet/farm-nodes/${enc(name)}`,
+  honeypotTags: (q?: string) => `/fleet/honeypot-tags${query({ q })}`,
   twinPools: '/fleet/twin-pools',
   twinPool: (name: string) => `/fleet/twin-pools/${enc(name)}`,
   /** Enrolment credentials of sensors and farm nodes. */

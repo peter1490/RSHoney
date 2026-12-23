@@ -13,6 +13,7 @@ import {
   PageHeader,
   Select,
   Skeleton,
+  Banner,
 } from '@/components';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { quoteValue } from '@/lib/query';
@@ -61,6 +62,7 @@ export function DecoyPage() {
   const decoy = resource.data?.body ?? null;
   const etag = resource.data?.etag ?? decoy?.meta.etag ?? '';
   const burn = useMemo(() => health.data?.decoys.find((d) => d.id === id), [health.data, id]);
+  const rotation = burn?.rotation;
   const coveringState = useCovering(
     'decoy',
     id,
@@ -181,10 +183,22 @@ export function DecoyPage() {
         <Card title="Health">
           {burn ? (
             <>
+              {rotation && (
+                <Banner tone="warning" label="Rotation advised">
+                  <span>
+                    {rotation.advice}
+                    {` Why: ${rotation.because === 'honeypot_tag' ? 'a public honeypot tag' : 'marked burned'}.`}
+                    {rotation.since && ` Since ${formatTimestamp(rotation.since)}.`}
+                  </span>
+                </Banner>
+              )}
               <KeyValues
                 label="Health"
                 items={[
                   ['Burn status', <BurnBadge key="b" burn={burn.burn} />],
+                  ...(burn.telemetry?.active_sessions != null
+                    ? [['Sessions in progress', formatInt(burn.telemetry.active_sessions)] as const]
+                    : []),
                   ['Sessions (24 h)', formatInt(burn.telemetry?.sessions_24h ?? 0)],
                   ['From known scanners', formatInt(burn.telemetry?.scanner_sessions_24h ?? 0)],
                   ['Degraded answers (24 h)', formatInt(burn.telemetry?.degraded_answers_24h ?? 0)],
@@ -196,15 +210,20 @@ export function DecoyPage() {
                   ],
                   [
                     'Public honeypot tags',
-                    (burn.telemetry?.honeypot_tags ?? []).length > 0 ? (
-                      <ul className={styles.list}>
-                        {(burn.telemetry?.honeypot_tags ?? []).map((t, i) => (
-                          <li key={i}>{t}</li>
-                        ))}
-                      </ul>
-                    ) : (
-                      'None'
-                    ),
+                    <div key="tags">
+                      {(burn.telemetry?.honeypot_tags ?? []).length > 0 ? (
+                        <ul className={styles.list}>
+                          {(burn.telemetry?.honeypot_tags ?? []).map((t, i) => (
+                            <li key={i}>{t}</li>
+                          ))}
+                        </ul>
+                      ) : (
+                        'None'
+                      )}{' '}
+                      <Link to={link(paths.honeypotTags(`decoy:${quoteValue(id)}`))}>
+                        All findings
+                      </Link>
+                    </div>,
                   ],
                 ]}
               />

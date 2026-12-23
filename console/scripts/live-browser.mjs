@@ -105,6 +105,9 @@ export class Browser {
         // No name but this machine's is resolved: the sweep cannot leave the loopback.
         '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost',
         '--window-size=1440,1000',
+        // Whatever this machine needs besides, said by whoever runs it (a container running as
+        // root needs --no-sandbox, for instance).
+        ...(process.env.RSH_SWEEP_CHROME_FLAGS?.split(' ').filter(Boolean) ?? []),
         'about:blank',
       ],
       { stdio: 'ignore' },

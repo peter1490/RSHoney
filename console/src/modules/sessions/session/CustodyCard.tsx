@@ -296,16 +296,16 @@ export function CustodyCard({ detail }: { detail: SessionDetail }) {
               <RecordingPanel sessionId={detail.id} r={q.data.recording} />
               <div className={styles.split}>
                 <section aria-label="Seal">
-                  <h4 className={styles.txTitle}>Seal</h4>
+                  <h3 className={styles.txTitle}>Seal</h3>
                   <SealPanel seal={q.data.recording.seal} />
                 </section>
                 <section aria-label="Chain">
-                  <h4 className={styles.txTitle}>Chain</h4>
+                  <h3 className={styles.txTitle}>Chain</h3>
                   <ChainPanel chain={q.data.recording.chain} />
                 </section>
               </div>
               <section aria-label="Artifacts">
-                <h4 className={styles.txTitle}>Artifacts</h4>
+                <h3 className={styles.txTitle}>Artifacts</h3>
                 <ArtifactsTable r={q.data.recording} />
               </section>
             </>
@@ -315,7 +315,7 @@ export function CustodyCard({ detail }: { detail: SessionDetail }) {
             </p>
           )}
           <section aria-label="Audit trail">
-            <h4 className={styles.txTitle}>Audit trail</h4>
+            <h3 className={styles.txTitle}>Audit trail</h3>
             {q.data.audit.length === 0 ? (
               <EmptyState compact title="No access to this session is recorded yet" />
             ) : (

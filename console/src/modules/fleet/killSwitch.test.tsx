@@ -248,6 +248,33 @@ describe('engaging from the keyboard', () => {
     await waitFor(() => expect(done.contains(document.activeElement)).toBe(true));
   });
 
+  it('asks for the release without a pointer, in the order of the page', async () => {
+    const user = userEvent.setup();
+    const runtime = testRuntime({ roles: ['analyst', 'deception'] });
+    const list = await runtime.transport.call('listKillSwitches', {
+      query: { q: 'state:engaged scope:decoy' },
+    });
+    // One nothing has been asked for yet: a new switch.
+    const engaged = await runtime.transport.call('engageKillSwitch', {
+      body: { scope: 'global', reason: 'Keyboard test' },
+    });
+    expect(list.status).toBe(200);
+    renderApp({ path: paths.killSwitch(engaged.body.id), runtime });
+    const reason = await screen.findByRole('textbox', { name: /Reason for the request/ });
+    // Reached with Tab alone, from the top of the page.
+    for (let i = 0; i < 200 && document.activeElement !== reason; i++) await user.tab();
+    expect(reason).toHaveFocus();
+    await user.keyboard('Contained, safe to release');
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Request approval' })).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(reason).not.toBeInTheDocument());
+    const approvals = await runtime.transport.call('listApprovals', { query: {} });
+    expect(approvals.body.items).toContainEqual(
+      expect.objectContaining({ object_id: engaged.body.id, reason: 'Contained, safe to release' }),
+    );
+  });
+
   it('says that the outcome is unknown when the answer does not arrive', async () => {
     const user = userEvent.setup();
     const runtime = testRuntime({ roles: ['analyst'] });

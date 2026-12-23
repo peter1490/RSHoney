@@ -655,7 +655,7 @@ export function DraftPage() {
           <JobStatus key={job.id} accepted={job} onSettled={() => void invalidate(['detection'])} />
         )}
         <Card title="Rule" actions={<CopyButton value={d.rendered} label="Copy rule" />}>
-          <pre className={styles.code} aria-label="Rendered rule">
+          <pre className={styles.code} tabIndex={0} role="region" aria-label="Rendered rule">
             {d.rendered}
           </pre>
         </Card>

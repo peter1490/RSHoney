@@ -75,7 +75,7 @@
   --color-border-strong: #c4cad3;
   --color-text: #1b1f27;
   --color-text-muted: #4b5563;
-  --color-text-subtle: #6b7280;
+  --color-text-subtle: #5f6673;
   --color-text-inverse: #ffffff;
   --color-brand: #c58f0a;
   --color-accent: #2f5bd3;
@@ -123,8 +123,8 @@
   --fidelity-synthetic: #be185d;
 
   /* Byte views */
-  --bytes-offset: #8a93a3;
-  --bytes-nonprint: #a0a7b4;
+  --bytes-offset: #5f6673;
+  --bytes-nonprint: #646b78;
   --bytes-selection: #c9dafc;
   --bytes-cursor: #2f5bd3;
   --mark-accent: #dbe6ff;
@@ -201,7 +201,7 @@
   --color-sidebar-text-active: #ffffff;
   --color-sidebar-hover: #161b25;
   --color-sidebar-active: #1f2738;
-  --color-sidebar-muted: #6d7686;
+  --color-sidebar-muted: #7f8899;
 
   --color-info-fg: #8db4ff;
   --color-info-bg: #16233d;
@@ -233,8 +233,8 @@
   --fidelity-degraded: #fb923c;
   --fidelity-synthetic: #f472b6;
 
-  --bytes-offset: #6d7686;
-  --bytes-nonprint: #5d6574;
+  --bytes-offset: #8a93a3;
+  --bytes-nonprint: #848d9d;
   --bytes-selection: #2a3f6e;
   --bytes-cursor: #7aa2ff;
   --mark-accent: #22325a;

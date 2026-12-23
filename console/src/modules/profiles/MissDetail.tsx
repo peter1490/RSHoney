@@ -41,6 +41,12 @@ function fieldError(err: unknown, field: string): string | undefined {
   return err.fieldErrors.find((f) => f.field === field)?.message;
 }
 
+const NOT_REPLAYABLE: Record<S.NotReplayable, string> = {
+  rebuilt: 'The kept request was rebuilt (HTTP/2), not the client’s bytes: it cannot be replayed',
+  cut: 'The kept request was cut: it cannot be replayed',
+  not_kept: 'No complete request was kept: it cannot be replayed',
+};
+
 /** The 202 record of a replay, as the API returned it. */
 function ReplayRecord({ result }: { result: S.ReplayAccepted }) {
   const now = useNowTicking();
@@ -245,16 +251,19 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
 
   const closed = miss.status === 'closed';
   const inLab = (miss.replays ?? []).some((j) => j.state === 'queued' || j.state === 'running');
-  const replayDisabled = !replayAccess.allowed || closed || inLab || !miss.request.request_sha256;
+  const notReplayable = miss.not_replayable ? NOT_REPLAYABLE[miss.not_replayable] : null;
+  const replayDisabled =
+    !replayAccess.allowed || closed || inLab || !!notReplayable || !miss.request.request_sha256;
   const replayReason = !replayAccess.allowed
     ? replayAccess.reason
     : closed
       ? 'The miss is closed'
       : inLab
         ? 'A replay is already queued or running'
-        : !miss.request.request_sha256
-          ? 'The raw request was not kept: it cannot be replayed'
-          : undefined;
+        : (notReplayable ??
+          (!miss.request.request_sha256
+            ? 'The raw request was not kept: it cannot be replayed'
+            : undefined));
   const closeReason = !closeAccess.allowed
     ? closeAccess.reason
     : closed
@@ -317,12 +326,21 @@ export function MissDetail({ id, onClose }: { id: string; onClose: () => void })
               Target: <span>{miss.request.target}</span>
             </p>
           )}
-          <pre className={styles.pre} aria-label="Request excerpt (escaped)">
+          <pre
+            className={styles.pre}
+            tabIndex={0}
+            role="region"
+            aria-label="Request excerpt (escaped)"
+          >
             {miss.request.excerpt ?? '(no excerpt)'}
           </pre>
           <p className={styles.muted}>
-            Escaped excerpt as the API stores it. The exact bytes are in the sessions above.
+            {miss.request.form === 'rebuilt'
+              ? 'Escaped excerpt of a request rebuilt from its parsed form (HTTP/2): these are not the client’s bytes.'
+              : 'Escaped excerpt as the API stores it. The exact bytes are in the sessions above.'}
+            {miss.request.truncated && ' The example was cut.'}
           </p>
+          {notReplayable && <p className={styles.notice}>{notReplayable}</p>}
         </section>
         {miss.proposed && (
           <section aria-label="Proposed route" className={styles.notice}>

@@ -372,7 +372,7 @@ const INDICATOR_COLUMNS: readonly ColumnDef<ArtifactIndicator>[] = [
   },
   {
     id: 'copy',
-    header: '',
+    header: 'Copy',
     value: () => '',
     cell: (i) => <CopyButton value={i.value} label="Copy indicator" />,
     width: 60,

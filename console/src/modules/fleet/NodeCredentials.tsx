@@ -16,6 +16,7 @@ import {
   LoadMore,
   TextInput,
   useToast,
+  ScrollRegion,
 } from '@/components';
 import { formatDuration, formatTimestamp } from '@/lib/format';
 import {
@@ -315,88 +316,90 @@ export function CredentialList({ q, showNode }: { q: string; showNode?: boolean 
   );
   return (
     <>
-      <table className={styles.table} aria-label="Node credentials">
-        <thead>
-          <tr>
-            <th scope="col">Credential</th>
-            {showNode && <th scope="col">Node</th>}
-            <th scope="col">Issued</th>
-            <th scope="col">Last used</th>
-            <th scope="col">Expires</th>
-            <th scope="col">State</th>
-            <th scope="col">
-              <span className="visually-hidden">Actions</span>
-            </th>
-          </tr>
-        </thead>
-        <tbody>
-          {list.rows.length === 0 && !list.isPending && (
+      <ScrollRegion label="Node credentials, scrolls sideways">
+        <table className={styles.table} aria-label="Node credentials">
+          <thead>
             <tr>
-              <td colSpan={showNode ? 7 : 6} className={styles.muted}>
-                No credential.
-              </td>
+              <th scope="col">Credential</th>
+              {showNode && <th scope="col">Node</th>}
+              <th scope="col">Issued</th>
+              <th scope="col">Last used</th>
+              <th scope="col">Expires</th>
+              <th scope="col">State</th>
+              <th scope="col">
+                <span className="visually-hidden">Actions</span>
+              </th>
             </tr>
-          )}
-          {list.rows.map((c) => {
-            const refusal = rotateAccess.allowed ? rotationRefusal(c, now) : rotateAccess.reason;
-            const replaced = replaces.get(c.id);
-            return (
-              <tr key={c.id}>
-                <td>
-                  <span className="mono">{c.id}</span>
-                  {c.replaced_by && (
-                    <div className={styles.small}>
-                      Replaced by <span className="mono">{c.replaced_by}</span>
-                    </div>
-                  )}
-                  {replaced && (
-                    <div className={styles.small}>
-                      Replaces <span className="mono">{replaced}</span>
-                    </div>
-                  )}
-                </td>
-                {showNode && <td>{nodeLabel(c)}</td>}
-                <td>
-                  {formatTimestamp(c.created_at)} by {c.created_by}
-                </td>
-                <td>{c.last_used_at ? formatTimestamp(c.last_used_at) : 'Never'}</td>
-                <td>{formatTimestamp(c.expires_at)}</td>
-                <td>
-                  <CredentialState c={c} now={now} />
-                </td>
-                <td>
-                  <div className={styles.inline}>
-                    <Button
-                      size="sm"
-                      disabled={refusal !== null}
-                      title={refusal ?? undefined}
-                      aria-label={`Rotate ${c.id}`}
-                      onClick={() => setRotating(c)}
-                    >
-                      Rotate
-                    </Button>
-                    {!c.revoked_at && (
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        disabled={!revokeAccess.allowed}
-                        title={revokeAccess.allowed ? undefined : revokeAccess.reason}
-                        aria-label={`Revoke ${c.id}`}
-                        onClick={() => {
-                          revoke.reset();
-                          setTarget(c);
-                        }}
-                      >
-                        Revoke
-                      </Button>
-                    )}
-                  </div>
+          </thead>
+          <tbody>
+            {list.rows.length === 0 && !list.isPending && (
+              <tr>
+                <td colSpan={showNode ? 7 : 6} className={styles.muted}>
+                  No credential.
                 </td>
               </tr>
-            );
-          })}
-        </tbody>
-      </table>
+            )}
+            {list.rows.map((c) => {
+              const refusal = rotateAccess.allowed ? rotationRefusal(c, now) : rotateAccess.reason;
+              const replaced = replaces.get(c.id);
+              return (
+                <tr key={c.id}>
+                  <td>
+                    <span className="mono">{c.id}</span>
+                    {c.replaced_by && (
+                      <div className={styles.small}>
+                        Replaced by <span className="mono">{c.replaced_by}</span>
+                      </div>
+                    )}
+                    {replaced && (
+                      <div className={styles.small}>
+                        Replaces <span className="mono">{replaced}</span>
+                      </div>
+                    )}
+                  </td>
+                  {showNode && <td>{nodeLabel(c)}</td>}
+                  <td>
+                    {formatTimestamp(c.created_at)} by {c.created_by}
+                  </td>
+                  <td>{c.last_used_at ? formatTimestamp(c.last_used_at) : 'Never'}</td>
+                  <td>{formatTimestamp(c.expires_at)}</td>
+                  <td>
+                    <CredentialState c={c} now={now} />
+                  </td>
+                  <td>
+                    <div className={styles.inline}>
+                      <Button
+                        size="sm"
+                        disabled={refusal !== null}
+                        title={refusal ?? undefined}
+                        aria-label={`Rotate ${c.id}`}
+                        onClick={() => setRotating(c)}
+                      >
+                        Rotate
+                      </Button>
+                      {!c.revoked_at && (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={!revokeAccess.allowed}
+                          title={revokeAccess.allowed ? undefined : revokeAccess.reason}
+                          aria-label={`Revoke ${c.id}`}
+                          onClick={() => {
+                            revoke.reset();
+                            setTarget(c);
+                          }}
+                        >
+                          Revoke
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </ScrollRegion>
       <LoadMore
         hasNext={!!list.hasNextPage}
         loading={list.isFetchingNextPage}

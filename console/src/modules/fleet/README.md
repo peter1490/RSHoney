@@ -1,7 +1,7 @@
 # Fleet module
 
 Deploy, rotate, retire and stop decoys from the console (docs/05 §2.9 and §4, workflows W4 and
-W5, rule R2), on the `fleet` API module (59 operations).
+W5, rule R2), on the `fleet` API module (63 operations).
 
 ## Pages
 
@@ -21,6 +21,7 @@ W5, rule R2), on the `fleet` API module (59 operations).
 | `/fleet/profile-versions[/:id]` | `ProfileVersionsPage`, `ProfileVersionPage` | `listProfileVersions`, `getProfileVersion`, `registerProfileVersion`, `replaceProfileVersion`, `deleteProfileVersion`                                                                          |
 | `/fleet/templates[/:id]`        | `TemplatesPage`, `TemplatePage`             | `listCampaignTemplates`, `getCampaignTemplate`, `createCampaignTemplate`, `replaceCampaignTemplate`, `deleteCampaignTemplate`, `applyCampaignTemplate`, `createApproval`                       |
 | `/fleet/internal-ranges`        | `InternalRangesPage`                        | `getInternalRanges`                                                                                                                                                                            |
+| `/fleet/honeypot-tags`          | `HoneypotTagsPage`                          | `listHoneypotTags`, `recordHoneypotTag`, `importHoneypotTags`, `clearHoneypotTag`, `getListFields`, `listDecoys` (the decoy picker)                                                            |
 
 Not called by a page:
 
@@ -29,6 +30,13 @@ Not called by a page:
   (`nodeDocuments`) but does not register them: a person is refused 403 before any handler, and
   the shared mock test expects every registered read to answer a person.
 - `uploadProfileBundle` is on the profile version page ("Release bundle").
+
+## Honeypot tags
+
+A finding that a decoy is publicly called a honeypot, recorded by hand or imported by address.
+While it counts, the decoy is burned in the fleet health and rotation is advised (the decoy page
+links to its findings). A reference is shown as text and never followed. The import takes the
+API's JSON items (at most 1,000 findings, 1 MB of text); the server validates the values.
 
 ## What a node holds, and nodes that are leaving
 

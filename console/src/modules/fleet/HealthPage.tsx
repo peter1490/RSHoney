@@ -29,6 +29,7 @@ import {
 } from './ui';
 import { BURN_STATUSES, NODE_HEALTH_LABEL } from './vocab';
 import { paths } from '@/app/paths';
+import { generationText } from '@/domain/generation';
 
 /** Farm nodes have no sensor group: they are shown as one zone. */
 const FARM_ZONE = 'Twin farm';
@@ -101,8 +102,23 @@ function decoyColumns(link: (to: string) => string): ColumnDef<DecoyBurnHealth>[
       header: 'Burn status',
       value: (d) => BURN_STATUSES.indexOf(d.burn),
       exportValue: (d) => d.burn,
-      cell: (d) => <BurnBadge burn={d.burn} />,
-      width: 120,
+      cell: (d) => {
+        const { rotation } = d;
+        return (
+          <>
+            <BurnBadge burn={d.burn} />
+            {rotation && (
+              <>
+                {' '}
+                <Badge tone="warning" title={rotation.advice}>
+                  Rotate
+                </Badge>
+              </>
+            )}
+          </>
+        );
+      },
+      width: 170,
     },
     {
       id: 'lifecycle',
@@ -143,7 +159,7 @@ function decoyColumns(link: (to: string) => string): ColumnDef<DecoyBurnHealth>[
   ];
 }
 
-function nodeColumns(now: number): ColumnDef<NodeHealth>[] {
+function nodeColumns(now: number, published: number | null | undefined): ColumnDef<NodeHealth>[] {
   return [
     {
       id: 'name',
@@ -191,7 +207,8 @@ function nodeColumns(now: number): ColumnDef<NodeHealth>[] {
       id: 'applied',
       header: 'Applied generation',
       value: (n) => n.telemetry?.applied_generation ?? null,
-      width: 140,
+      cell: (n) => generationText(n.telemetry?.applied_generation, published) ?? '—',
+      width: 160,
       align: 'end',
     },
     {
@@ -259,7 +276,8 @@ export function HealthPage() {
     () => decoyColumns((to) => withGlobalParams(to, location.search)),
     [location.search],
   );
-  const nodeCols = useMemo(() => nodeColumns(now), [now]);
+  const published = h?.published_generation;
+  const nodeCols = useMemo(() => nodeColumns(now, published), [now, published]);
   const keys = useMemo(() => nodeKeys(h?.nodes ?? []), [h]);
   const leaving = useMemo(() => (h?.nodes ?? []).filter((n) => n.leaving), [h]);
   const burnLink = (b: string) => link(`${paths.fleet}?burn=${encodeURIComponent(b)}`);

@@ -60,6 +60,11 @@ const SECTIONS: { to: string; label: string; match: (p: string) => boolean }[] =
     match: (p) => p.startsWith(paths.internalRanges),
   },
   {
+    to: paths.honeypotTags(),
+    label: 'Honeypot tags',
+    match: (p) => p.startsWith(paths.honeypotTags()),
+  },
+  {
     to: paths.farmNodes,
     label: 'Farm nodes',
     match: (p) => p.startsWith(paths.farmNodes),

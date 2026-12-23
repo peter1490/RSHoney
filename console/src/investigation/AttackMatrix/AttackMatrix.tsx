@@ -70,51 +70,55 @@ export function AttackMatrix({
         </p>
       ) : (
         <div className={styles.scroller}>
-          <div className={styles.grid} role="list" aria-label={label}>
+          <ul className={styles.grid} aria-label={label}>
             {tactics.map((t) => (
-              <section
-                key={t.id}
-                className={styles.tactic}
-                role="listitem"
-                aria-label={`${t.name}: ${formatInt(t.total)} observations`}
-              >
-                <div className={styles.tacticHead}>
-                  <span>{t.name}</span>
-                  <span className={styles.tacticCount}>{formatInt(t.total)}</span>
-                </div>
-                {[...t.shown]
-                  .sort((a, b) => b.count - a.count)
-                  .map((x) => {
-                    const level = heatLevel(x.count, thresholds);
-                    const content = (
-                      <>
-                        <span className={styles.cellName}>
-                          {x.name}
-                          <span className={styles.cellId}>{x.id}</span>
-                        </span>
-                        <span className={styles.cellCount}>{formatCompact(x.count)}</span>
-                      </>
-                    );
-                    const title = `${x.id} ${x.name}: ${formatInt(x.count)} sessions`;
-                    return techniqueHref && x.count > 0 ? (
-                      <Link
-                        key={x.id}
-                        to={techniqueHref(x.id)}
-                        className={cx(styles.cell, LEVEL_CLASS[level])}
-                        title={title}
-                        aria-label={title}
-                      >
-                        {content}
-                      </Link>
-                    ) : (
-                      <div key={x.id} className={cx(styles.cell, LEVEL_CLASS[level])} title={title}>
-                        {content}
-                      </div>
-                    );
-                  })}
-              </section>
+              <li key={t.id}>
+                <section
+                  className={styles.tactic}
+                  aria-label={`${t.name}: ${formatInt(t.total)} observations`}
+                >
+                  <div className={styles.tacticHead}>
+                    <span>{t.name}</span>
+                    <span className={styles.tacticCount}>{formatInt(t.total)}</span>
+                  </div>
+                  {[...t.shown]
+                    .sort((a, b) => b.count - a.count)
+                    .map((x) => {
+                      const level = heatLevel(x.count, thresholds);
+                      const content = (
+                        <>
+                          <span className={styles.cellName}>
+                            {x.name}
+                            <span className={styles.cellId}>{x.id}</span>
+                          </span>
+                          <span className={styles.cellCount}>{formatCompact(x.count)}</span>
+                        </>
+                      );
+                      const title = `${x.id} ${x.name}: ${formatInt(x.count)} sessions`;
+                      return techniqueHref && x.count > 0 ? (
+                        <Link
+                          key={x.id}
+                          to={techniqueHref(x.id)}
+                          className={cx(styles.cell, LEVEL_CLASS[level])}
+                          title={title}
+                          aria-label={title}
+                        >
+                          {content}
+                        </Link>
+                      ) : (
+                        <div
+                          key={x.id}
+                          className={cx(styles.cell, LEVEL_CLASS[level])}
+                          title={title}
+                        >
+                          {content}
+                        </div>
+                      );
+                    })}
+                </section>
+              </li>
             ))}
-          </div>
+          </ul>
         </div>
       )}
       <div className={styles.legend}>

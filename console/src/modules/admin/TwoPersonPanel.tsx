@@ -7,6 +7,7 @@ import {
   mayHaveBeenDone,
   type NotConfigured as Missing,
 } from '@/api';
+import { TWO_PERSON_CHANGES, useOwnOverdueNotice } from '@/api/overdue';
 import type { ApprovalStatus } from '@/api/schemas';
 import type { Decision } from '@/auth';
 import {
@@ -83,6 +84,8 @@ export function twoPersonReasons(
 
 type Pending = 'approve' | 'reject' | 'cancel' | 'execute' | null;
 
+/** What the panel sends: it says itself when one of these has no answer. */
+
 /**
  * Approve, reject (with a reason), withdraw and execute a two-person request. A control the
  * caller cannot use is disabled, with the reason as its title and written under the buttons; so
@@ -122,6 +125,7 @@ export function TwoPersonPanel({
   /** What was sent and has no answer yet. */
   const [sent, setSent] = useState<string | null>(null);
   const overdue = useOverdue(sent !== null, ANSWER_TIMEOUT_MS);
+  useOwnOverdueNotice(TWO_PERSON_CHANGES);
   const waiting =
     sent === null
       ? ''

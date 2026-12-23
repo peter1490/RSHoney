@@ -48,7 +48,8 @@ export function useListFields(
     | 'listProfileVersions'
     | 'listNodeCredentials'
     | 'listKillSwitches'
-    | 'listCampaignTemplates',
+    | 'listCampaignTemplates'
+    | 'listHoneypotTags',
 ) {
   const q = useApiQuery(
     'getListFields',
@@ -430,4 +431,19 @@ export function useLastDegradedSession(decoyId: string, enabled: boolean) {
       : null,
     { enabled },
   );
+}
+
+// --- Honeypot tags -------------------------------------------------------------------------
+
+export function useHoneypotTags(search: ListSearch) {
+  return useApiInfiniteList('listHoneypotTags', listArgs(search), { limit: FLEET_PAGE_SIZE });
+}
+export function useRecordHoneypotTag() {
+  return useApiMutation('recordHoneypotTag');
+}
+export function useImportHoneypotTags() {
+  return useApiMutation('importHoneypotTags');
+}
+export function useClearHoneypotTag() {
+  return useApiMutation('clearHoneypotTag');
 }

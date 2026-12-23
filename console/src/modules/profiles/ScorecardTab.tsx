@@ -125,9 +125,10 @@ export function ScorecardTab({ scorecard }: { scorecard: S.ProfileScorecard }) {
         <StatTile label="Requests without an exact answer" value={m.requests} />
         <StatTile
           label="Median hours to close"
-          value={m.median_hours_to_close}
+          // The server's `null` is "there is none", not the tile's "still being read".
+          value={m.median_hours_to_close ?? undefined}
           format={(n) => n.toFixed(1)}
-          {...(m.median_hours_to_close === undefined && { hint: 'No miss has been closed' })}
+          {...(m.median_hours_to_close == null && { hint: 'No miss has been closed' })}
         />
       </section>
       <table className={styles.table} aria-label="Versions">
