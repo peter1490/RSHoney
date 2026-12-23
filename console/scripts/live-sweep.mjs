@@ -34,7 +34,16 @@ const followLinks = !args.includes('--no-links');
  * What may be seen without being a finding, each with its reason. `match` is tested against the
  * finding's text.
  */
-const ALLOWED = [];
+const ALLOWED = [
+  {
+    match: /^http 404 getProfileDiff not_found no such diff/,
+    reason: 'the lab has compared no version of the demo profile: the tab says so',
+  },
+  {
+    match: /^http 404 getAlertRule not_found no such alert_rule/,
+    reason: 'the demo’s alerts name rules of the workers’ own file: the rule page says so',
+  },
+];
 
 /** Routes that are not visited like the others, with the reason. */
 const SKIPPED = { '/sign-in': 'every run signs in through it', '/*': 'the not-found page' };
@@ -211,9 +220,12 @@ async function sweepRole(browser, app, role, targets) {
     for (const link of view.links) links.add(link);
     const { findings, notes, reads } = judge(app, target, seen, view, stuck);
     findings.push(...problems);
-    const kept = findings.filter(
-      (f) => !ALLOWED.some((a) => a.match.test(f) && (!a.role || a.role === role)),
-    );
+    const kept = [];
+    for (const finding of findings) {
+      const allowed = ALLOWED.find((a) => a.match.test(finding));
+      if (allowed) notes.push(`allowed (${allowed.reason}): ${finding.slice(0, 60)}`);
+      else kept.push(finding);
+    }
     results.push({ role, path: name, findings: kept, notes, reads, title: view.title });
     const status = kept.length > 0 ? 'FAIL' : 'ok  ';
     const extra = [...kept, ...notes].join(' | ');
