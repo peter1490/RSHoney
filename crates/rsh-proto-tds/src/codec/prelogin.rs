@@ -82,6 +82,14 @@ pub struct PreloginVersion {
     pub sub_build: u16,
 }
 
+/// Whether the option table ends: a terminator byte where an entry would start.
+pub fn is_terminated(payload: &[u8]) -> bool {
+    payload
+        .iter()
+        .step_by(5)
+        .any(|&token| token == option::TERMINATOR)
+}
+
 /// Parses a `PRELOGIN` payload with at most `max_options` table entries.
 pub fn parse(payload: &[u8], max_options: usize) -> Result<Prelogin, CodecError> {
     let mut c = Cursor::new(payload);

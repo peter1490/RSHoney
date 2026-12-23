@@ -72,6 +72,10 @@ pub enum FailureReason {
     BadPacketSize,
     /// Account locked out.
     LockedOut,
+    /// Empty password, which the server never accepts.
+    EmptyPassword,
+    /// The login asked for a new password, which the server does not allow.
+    PasswordChangeRefused,
 }
 
 /// How the TLS layer went.

@@ -1,0 +1,248 @@
+# Written by compile.py from persona.yaml: only the encryption section differs.
+# Babelfish for PostgreSQL 5.4.0 (PostgreSQL 17.7), no TLS configured: the image's default.
+# Captured from a lab reference; PROVENANCE.md says which capture each value comes from and
+# which values are not captured. persona-tls.yaml and persona-tls-required.yaml are written
+# by lab/refs/babelfish-5.4.0/capture/compile.py from this file: edit this one.
+identity:
+  server_name: BABELFISH
+  instance: MSSQLSERVER
+  machine_name: BABELFISH
+
+framing:
+  initial_packet_size: 4096
+  spid_min: 60
+  spid_max: 700
+  prelogin_spid: zero
+  login_spid: zero
+  session_spid: zero
+  packet_id: constant
+  first_packet_id: 0
+
+prelogin:
+  # The options come back in the order the client sent them; what the server does not know is
+  # answered empty, FEDAUTHREQUIRED is left out.
+  order: client
+  unlisted: empty
+  response:
+    - { token: 0, value: { hex: "0c0007d00000" } }
+    - { token: 1, value: encryption }
+    - { token: 2, value: { hex: "00" } }
+    - { token: 3, value: { hex: "" } }
+    - { token: 4, value: { hex: "00" } }
+    - { token: 6, value: omit }
+  max_options: 32
+  on_empty: { close: true }
+  on_empty_payload: { close: false }
+  on_unterminated: { close: false, then: close_on_next }
+  on_malformed: { close: false, then: swallow }
+  on_repeat: { close: true }
+  without_prelogin: { close: false, then: swallow }
+  legacy_login: { close: false, then: swallow }
+  unexpected: { close: false, then: swallow }
+  before_prelogin:
+    - { types: [6], reaction: { close: false } }
+  before_login:
+    - { types: [6], reaction: { close: false } }
+    - { types: [1, 2, 3], reaction: { close: true } }
+    - { types: [], reaction: { close: false, then: close_on_next } }
+
+encryption:
+  # TLS offered: the client's wish decides; certificate bits and unknown values close the
+  # connection without an answer.
+  answers:
+    - { client: 0, answer: 0, mode: login_only }
+    - { client: 1, answer: 1, mode: full }
+    - { client: 2, answer: 2, mode: none }
+    - { client: 3, answer: 1, mode: full }
+  otherwise: { answer: 0, mode: close, reply: false }
+  missing: { answer: 0, mode: full }
+  mask_client_cert_bit: false
+
+tls:
+  handshake_packet_type: 0x12
+  handshake_packet_size: 4096
+  strict: disabled
+  strict_violation: { close: true }
+
+login:
+  malformed: { close: false, then: swallow }
+  malformed_short: { close: false, then: close_on_next }
+  malformed_empty: { close: false }
+  versions:
+    - { min_client: 0x74000004, max_client: 0x74000004, answer: 0x74000004 }
+    - { min_client: 0x730B0003, max_client: 0x730B0003, answer: 0x730B0003 }
+    - { min_client: 0x730A0003, max_client: 0x730A0003, answer: 0x730A0003 }
+    - { min_client: 0x72090002, max_client: 0x72090002, answer: 0x72090002 }
+    - { min_client: 0x71000001, max_client: 0x71000001, answer: 0x71000001 }
+    - { min_client: 0x71000000, max_client: 0x71000000, answer: 0x71000000 }
+  login_ack: { interface: 1, prog_name: "Microsoft SQL Server", prog_version: "0c0007d0" }
+  success:
+    - when:
+        if: { requested_packet_size_not: 4096 }
+        tokens:
+          - env_change: { type: 4, new: "{packet_size}", old: "4096" }
+    - env_change: { type: 1, new: "{database}", old: "" }
+    - info: { number: 0, state: 1, class: 0, message: "Changed database context to '{database}'.", server: "{server}", procedure: "", line: 0 }
+    - when:
+        if: language_requested
+        tokens:
+          - env_change: { type: 2, new: "us_english", old: "us_english" }
+          - info: { number: 5703, state: 1, class: 10, message: "Changed language setting to 'us_english'", server: "{server}", procedure: "", line: 1 }
+    - env_change_bytes: { type: 7, new: { hex: "0904d00034" }, old: empty }
+    - login_ack
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  default_database: master
+  databases: [master, tempdb, msdb, northwind]
+  database_case_insensitive: true
+  language: us_english
+  packet_size: { min: 512, max: 32767, zero_means: 4096, clamp: false, multiple_of: 4 }
+  failures:
+    unknown_user: &login_failed
+      tokens:
+        - error: { number: 18456, state: 1, class: 14, message: "Login failed for user \"{user}\"", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    wrong_password: *login_failed
+    empty_user: &silent_close
+      tokens: []
+      close: true
+    integrated_rejected: &no_gssapi
+      tokens:
+        - error: { number: 33557097, state: 1, class: 16, message: "invalid authentication method \"GSSAPI\": not supported by this build", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    integrated_unavailable: *no_gssapi
+    fedauth_rejected: *login_failed
+    fedauth_unavailable: *login_failed
+    unknown_database:
+      tokens:
+        - error: { number: 911, state: 1, class: 16, message: "database \"{requested_database}\" does not exist", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    unsupported_version: *silent_close
+    bad_packet_size: *silent_close
+    empty_password:
+      tokens:
+        - error: { number: 33557097, state: 1, class: 16, message: "invalid TDS authentication request for host \"{client_ip}\", user \"{user}\", database \"babelfish_db\"", server: "{server}", procedure: "", line: 1 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+    password_change:
+      tokens:
+        - error: { number: 33557097, state: 1, class: 16, message: "Password change request is not supported", server: "{server}", procedure: "", line: 0 }
+        - done: { status: 2, curcmd: 0, rowcount: 0 }
+      close: true
+  sspi: { enabled: false, max_legs: 1, ignore_empty: true }
+  ignore_fedauth: true
+
+session:
+  use_database:
+    - env_change: { type: 1, new: "{database}", old: "{old_database}" }
+    - info: { number: 0, state: 1, class: 0, message: "Changed database context to '{database}'.", server: "{server}", procedure: "", line: 0 }
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  use_unknown_database:
+    - error: { number: 911, state: 1, class: 16, message: "database \"{requested_database}\" does not exist", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  set_batch:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  set_batch_more:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+  set_language:
+    - env_change: { type: 2, new: "us_english", old: "us_english" }
+    - info: { number: 5703, state: 1, class: 10, message: "Changed language setting to 'us_english'", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  begin_transaction:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  commit_transaction:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  commit_without_transaction:
+    - error: { number: 3902, state: 1, class: 16, message: "COMMIT can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  rollback_transaction:
+    - done: { status: 0, curcmd: 2, rowcount: 0 }
+  rollback_without_transaction:
+    - error: { number: 3903, state: 1, class: 16, message: "ROLLBACK can only be used in transaction blocks", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  tm_begin:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 212, rowcount: 0 }
+  tm_begin_isolation:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 8, new: transaction, old: empty }
+    - done: { status: 0, curcmd: 212, rowcount: 0 }
+  tm_commit:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 9, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 213, rowcount: 0 }
+  tm_rollback:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 10, new: empty, old: transaction }
+    - done: { status: 0, curcmd: 210, rowcount: 0 }
+  batch_odd_length:
+    - error: { number: 33557097, state: 1, class: 16, message: "invalid UTF16 byte sequence - input data has odd number of bytes", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  rpc_unknown_type:
+    - error: { number: 8009, state: 1, class: 16, message: "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. Parameter {param_number} (\"{param_name}\"): Data type 0x{param_type} is unknown.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 0, rowcount: 0 }
+  tm_save:
+    - error: { number: 33557097, state: 1, class: 16, message: "Savepoint request with empty name", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  tm_unknown:
+    - error: { number: 33557097, state: 1, class: 16, message: "Transaction management request {request_type} not supported", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  attention:
+    - done: { status: 32, curcmd: 253, rowcount: 0 }
+  reset_ack:
+    - done: { status: 1, curcmd: 2, rowcount: 0 }
+    - env_change_bytes: { type: 18, new: empty, old: empty }
+  miss:
+    - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '<EOF>' at line 1 and character position 0", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  rpc_miss:
+    - error: { number: 33557097, state: 1, class: 16, message: "procedure {procedure}() does not exist", server: "{server}", procedure: "", line: 1 }
+    - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  unknown_proc_id:
+    - error: { number: 8004, state: 1, class: 16, message: "The incoming tabular data stream (TDS) remote procedure call (RPC) protocol stream is incorrect. The RPC name is invalid.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  prepared:
+    max_statements: 64
+    unknown_handle:
+      - error: { number: 8179, state: 1, class: 16, message: "Prepared statement not found: {handle}", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  malformed: { close: true }
+  unexpected:
+    tokens:
+      - error: { number: 33557097, state: 1, class: 16, message: "TDSRequest: ignoring request type 0x{request_first_byte}", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    close: false
+  honour_ignore_status: false
+  transaction_ids: { first: 10, step: 2 }
+
+bulk_load:
+  response: &bulk_refused
+    - error: { number: 33557097, state: 1, class: 16, message: "The incoming tabular data stream (TDS) Bulk Load Request (BulkLoadBCP) protocol stream is incorrect. unexpected token encountered processing the request.", server: "{server}", procedure: "", line: 1 }
+    - done: { status: 2, curcmd: 2, rowcount: 0 }
+  malformed: *bulk_refused
+
+limits:
+  max_packet_len: 32767
+  packet_len_is_packet_size: true
+  max_message_bytes: 1048576
+  max_messages: 10000
+  max_input_bytes: 16777216
+  max_rpc_calls: 32
+  max_rpc_params: 1024
+  max_value_bytes: 65536
+  max_headers: 8
+  max_features: 32
+  max_event_text: 4096
+
+timeouts:
+  login_secs: 60
+  idle_secs: 3600
+  session_secs: 86400
+  write_secs: 30
+  tls_handshake_secs: 60
+
+pacing: {}

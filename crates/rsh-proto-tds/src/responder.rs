@@ -29,6 +29,10 @@
 //! case), then every `pattern` rule (a regular expression over the normalised text), each in
 //! descriptor order. For procedure calls the statement is the `@stmt` parameter, or the
 //! statement position of the well-known prepare/execute procedures.
+//!
+//! The first capture group of the `pattern` that matched is `{match1}` (and, lower-cased,
+//! `{match1_lower}`) in the templates of the response, so that one rule can answer what names
+//! the object the client asked for, the way the recorded server does.
 
 use rsh_base::{BoxFuture, ConnInfo, Env};
 use serde::{Deserialize, Serialize};
@@ -99,10 +103,14 @@ pub struct RequestContext<'a> {
 impl RequestContext<'_> {
     /// Renders declared tokens with this session's values.
     pub fn render(&self, specs: &[TokenSpec]) -> Result<Vec<u8>, RenderError> {
+        self.render_with(specs, self.vars)
+    }
+
+    fn render_with(&self, specs: &[TokenSpec], vars: &Vars) -> Result<Vec<u8>, RenderError> {
         render(
             specs,
             &RenderCtx {
-                vars: self.vars,
+                vars,
                 env: self.env,
                 tds_version: self.session.tds_version,
                 login_ack: self.login_ack,
@@ -192,6 +200,14 @@ pub struct Exchange {
     /// What it answers.
     #[serde(rename = "match")]
     pub matcher: ExchangeMatch,
+    /// Only while this is the session's database (case ignored). Such an exchange goes before
+    /// one of the same kind of match that names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    /// Only for clients of this protocol version or a later one: for answers recorded as
+    /// bytes, which are framed for the version they were read at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_tds_version: Option<u32>,
     /// Response tokens.
     pub response: Vec<TokenSpec>,
     /// Source tag (default `exact`).
@@ -303,9 +319,42 @@ impl RecordedResponder {
     }
 
     /// Finds the exchange for a request.
+    ///
+    /// Exchanges bound to a database are taken into account whatever the database; while
+    /// answering, only those of the session's database are.
     pub fn find(&self, request: &Request<'_>) -> Option<&Exchange> {
-        let mut best: Option<(u8, &Entry)> = None;
+        self.best(request, None, u32::MAX).map(|e| &e.exchange)
+    }
+
+    /// The first capture group of the matching pattern, if it has one that took part.
+    fn capture(entry: &Entry, request: &Request<'_>) -> Option<String> {
+        let Some(Compiled::Pattern(pattern)) = &entry.text else {
+            return None;
+        };
+        let normalized = match request {
+            Request::Batch { normalized, .. } => normalized,
+            Request::Rpc { normalized, .. } => (*normalized)?,
+        };
+        let group = pattern.captures(normalized)?.get(1)?;
+        Some(group.as_str().to_owned())
+    }
+
+    fn best(
+        &self,
+        request: &Request<'_>,
+        database: Option<&str>,
+        tds_version: u32,
+    ) -> Option<&Entry> {
+        let mut best: Option<((u8, bool), &Entry)> = None;
         for e in &self.entries {
+            if e.exchange.min_tds_version.is_some_and(|v| tds_version < v) {
+                continue;
+            }
+            if let (Some(wanted), Some(current)) = (&e.exchange.database, database)
+                && !wanted.eq_ignore_ascii_case(current)
+            {
+                continue;
+            }
             let rank = match (request, &e.procedure) {
                 (Request::Batch { text, normalized }, None) => match &e.text {
                     Some(c) if c.matches(text, normalized) => c.rank(),
@@ -332,21 +381,33 @@ impl RecordedResponder {
                 }
                 _ => continue,
             };
+            let rank = (rank, e.exchange.database.is_none());
             if best.is_none_or(|(r, _)| rank < r) {
                 best = Some((rank, e));
             }
         }
-        best.map(|(_, e)| &e.exchange)
+        best.map(|(_, e)| e)
     }
 }
 
 impl BatchResponder for RecordedResponder {
     fn respond<'a>(&'a self, ctx: &'a RequestContext<'a>) -> BoxFuture<'a, Answer> {
         Box::pin(async move {
-            let Some(ex) = self.find(&ctx.request) else {
+            let database = Some(ctx.session.database.as_str());
+            let version = ctx.session.tds_version;
+            let Some(entry) = self.best(&ctx.request, database, version) else {
                 return Answer::Miss;
             };
-            match ctx.render(&ex.response) {
+            let ex = &entry.exchange;
+            let rendered = match Self::capture(entry, &ctx.request) {
+                Some(group) => {
+                    let mut vars = ctx.vars.clone();
+                    vars.match1 = group;
+                    ctx.render_with(&ex.response, &vars)
+                }
+                None => ctx.render(&ex.response),
+            };
+            match rendered {
                 Ok(tokens) => Answer::Respond {
                     tokens,
                     source: ex.source,

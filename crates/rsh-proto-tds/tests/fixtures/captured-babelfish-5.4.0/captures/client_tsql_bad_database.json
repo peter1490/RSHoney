@@ -1,0 +1,73 @@
+{
+ "meta": {
+  "reference": "babelfish-5.4.0",
+  "captured": "2026-12-23T22:40:58Z",
+  "client": "lab/refs/babelfish-5.4.0/capture/clients.py",
+  "upstream": "sql",
+  "command": [
+   "tsql",
+   "-H",
+   "127.0.0.1",
+   "-p",
+   "1433",
+   "-U",
+   "babelfish_user",
+   "-P",
+   "LabTds-2026",
+   "-D",
+   "nosuchdb"
+  ],
+  "stdin": "quit\n",
+  "env": {
+   "TDSVER": "7.4"
+  }
+ },
+ "result": {
+  "exit": 1,
+  "stdout": "locale is \"C.UTF-8\"\nlocale charset is \"UTF-8\"\nusing default charset \"UTF-8\"\n",
+  "stderr": "Setting nosuchdb as default database in login packet\nMsg 911 (severity 16, state 1) from BABELFISH Line 1:\n\t\"database \"nosuchdb\" does not exist\"\nError 20002 (severity 9):\n\tAdaptive Server connection failed\nThere was a problem connecting to the server\n"
+ },
+ "conversations": [
+  {
+   "name": "tsql_bad_database#3",
+   "server": "sql",
+   "note": "tsql_bad_database",
+   "events": [
+    {
+     "e": "connect",
+     "t": 0
+    },
+    {
+     "e": "send",
+     "t": 1,
+     "hex": "1201003a0000000000001a00060100200001020021000c03002d00040400310001ff090000000000004d5353514c536572766572001100000000"
+    },
+    {
+     "e": "recv",
+     "t": 1,
+     "hex": "0401002b0000000000001a00060100200001020021000103002200000400220001ff0c0007d00000020000"
+    },
+    {
+     "e": "send",
+     "t": 4,
+     "hex": "1001010f000000000701000004000074001000000683f2f81100000000000000e003001888ffffff360400005e000c0076000e0092000b00a8000400b0000900c2000400c6000b00dc000a00f00008001686b087b1a50001000000010000000100000000000036003400370034003400300062006100650038003800640062006100620065006c0066006900730068005f00750073006500720061a5b3a583a5e0a5e3a592a577a586a5a6a586a5c6a55400530051004c003100320037002e0030002e0030002e003100000100005400440053002d004c00690062007200610072007900750073005f0065006e0067006c006900730068006e006f007300750063006800640062000a0100000001ff"
+    },
+    {
+     "e": "recv",
+     "t": 41,
+     "hex": "0401007c00000000aa64008f0300000110220064006100740061006200610073006500200022006e006f007300750063006800640062002200200064006f006500730020006e006f0074002000650078006900730074000942004100420045004c0046004900530048000001000000fd020000000000000000000000"
+    },
+    {
+     "e": "eof",
+     "t": 42,
+     "side": "client"
+    },
+    {
+     "e": "eof",
+     "t": 44,
+     "side": "server"
+    }
+   ]
+  }
+ ]
+}

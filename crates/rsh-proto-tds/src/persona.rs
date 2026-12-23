@@ -158,6 +158,8 @@ pub enum PacketIdMode {
     PerMessage,
     /// Keep counting across messages.
     PerConnection,
+    /// Every packet carries `first_packet_id`.
+    Constant,
 }
 
 /// Packet framing of server messages.
@@ -194,6 +196,44 @@ pub struct Reaction {
     /// Delay before reacting.
     #[serde(default)]
     pub delay: DelaySpec,
+    /// What becomes of a connection that is not closed (default: it carries on).
+    #[serde(default, skip_serializing_if = "Then::is_continue")]
+    pub then: Then,
+}
+
+/// What becomes of a connection after a reaction that does not close it.
+///
+/// Only the pre-login and login stages honour `swallow` and `close_on_next`: in them nothing is
+/// sent any more, and a login record that still arrives is recorded as a credential that was
+/// not decided.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Then {
+    /// Carry on: the next message is read as usual.
+    #[default]
+    Continue,
+    /// Read and discard everything that follows, without a word, until the login timeout.
+    Swallow,
+    /// Close without a word when the next message arrives.
+    CloseOnNext,
+}
+
+impl Then {
+    /// The default, which need not be written.
+    pub fn is_continue(&self) -> bool {
+        *self == Then::Continue
+    }
+}
+
+/// A [`Reaction`] for some packet types.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TypeReaction {
+    /// Packet types it covers (empty: every type).
+    #[serde(default)]
+    pub types: Vec<u8>,
+    /// What to do.
+    pub reaction: Reaction,
 }
 
 /// A uniform delay range in milliseconds (`{}` means none).
@@ -240,6 +280,9 @@ pub enum PreloginValue {
         /// Length.
         len: u16,
     },
+    /// Never answered, even when the client sends the option (meaningful with
+    /// `order: client`).
+    Omit,
 }
 
 /// When an option is included.
@@ -266,12 +309,58 @@ pub struct PreloginItem {
     pub when: OptionWhen,
 }
 
+/// In which order the options of the pre-login response come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionOrder {
+    /// The order of `prelogin.response`.
+    #[default]
+    Persona,
+    /// The order of the client's request: one answer per option it sent (a repeated option is
+    /// answered again), with the value `prelogin.response` gives that token. `when` does not
+    /// apply.
+    Client,
+}
+
+/// With `order: client`, the answer to an option `prelogin.response` does not list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unlisted {
+    /// Left out.
+    #[default]
+    Omit,
+    /// Answered with an empty value.
+    Empty,
+}
+
 /// Pre-login exchange.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PreloginConfig {
     /// Response options, in order.
     pub response: Vec<PreloginItem>,
+    /// Order of the response options.
+    #[serde(default)]
+    pub order: OptionOrder,
+    /// Options the response does not list, with `order: client`.
+    #[serde(default)]
+    pub unlisted: Unlisted,
+    /// A pre-login without any option (only the terminator). `None`: answered like any other.
+    #[serde(default)]
+    pub on_empty: Option<Reaction>,
+    /// A pre-login message with no payload at all. `None`: as `on_malformed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_empty_payload: Option<Reaction>,
+    /// A pre-login message whose option table has no terminator. `None`: as `on_malformed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_unterminated: Option<Reaction>,
+    /// Reactions by packet type to an unexpected packet before the pre-login (first match
+    /// wins; `unexpected` otherwise).
+    #[serde(default)]
+    pub before_prelogin: Vec<TypeReaction>,
+    /// The same between the pre-login and the login record.
+    #[serde(default)]
+    pub before_login: Vec<TypeReaction>,
     /// Most options accepted in a request.
     pub max_options: usize,
     /// Pre-login that does not parse.
@@ -311,6 +400,9 @@ pub struct EncryptionAnswer {
     pub answer: u8,
     /// What follows.
     pub mode: EncMode,
+    /// Whether the pre-login response is sent at all (`false` needs `mode: close`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub reply: bool,
 }
 
 /// Default encryption rule.
@@ -321,6 +413,17 @@ pub struct EncryptionDefault {
     pub answer: u8,
     /// What follows.
     pub mode: EncMode,
+    /// Whether the pre-login response is sent at all (`false` needs `mode: close`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub reply: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// Encryption negotiation as a table from the client's value to the server's.
@@ -329,27 +432,41 @@ pub struct EncryptionDefault {
 pub struct EncryptionConfig {
     /// Rules by client value.
     pub answers: Vec<EncryptionAnswer>,
-    /// Rule for other values (and for a missing option).
+    /// Rule for other values (and for a missing option, unless `missing` is given).
     pub otherwise: EncryptionDefault,
     /// Strip the client-certificate bit (`0x80`) before looking the value up.
     pub mask_client_cert_bit: bool,
+    /// Rule for a pre-login without an encryption option.
+    #[serde(default)]
+    pub missing: Option<EncryptionDefault>,
 }
 
 impl EncryptionConfig {
     /// Rule for a client value.
     pub fn rule(&self, client: Option<u8>) -> (u8, EncMode) {
+        let (answer, mode, _) = self.decide(client);
+        (answer, mode)
+    }
+
+    /// What a client gets whose ENCRYPTION option is there but holds no value.
+    pub fn unreadable(&self) -> (u8, EncMode, bool) {
+        let d = &self.otherwise;
+        (d.answer, d.mode, d.reply)
+    }
+
+    /// Rule for a client value, and whether the pre-login response is sent.
+    pub fn decide(&self, client: Option<u8>) -> (u8, EncMode, bool) {
+        let otherwise = |d: &EncryptionDefault| (d.answer, d.mode, d.reply);
         let Some(mut v) = client else {
-            return (self.otherwise.answer, self.otherwise.mode);
+            return otherwise(self.missing.as_ref().unwrap_or(&self.otherwise));
         };
         if self.mask_client_cert_bit {
             v &= 0x7F;
         }
-        self.answers
-            .iter()
-            .find(|a| a.client == v)
-            .map_or((self.otherwise.answer, self.otherwise.mode), |a| {
-                (a.answer, a.mode)
-            })
+        self.answers.iter().find(|a| a.client == v).map_or_else(
+            || otherwise(&self.otherwise),
+            |a| (a.answer, a.mode, a.reply),
+        )
     }
 }
 
@@ -426,6 +543,14 @@ pub struct Failures {
     pub unsupported_version: Failure,
     /// The requested packet size is refused.
     pub bad_packet_size: Failure,
+    /// A password login with an empty password, refused whatever the authentication policy
+    /// says. `None`: an empty password is decided like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub empty_password: Option<Failure>,
+    /// A login that asks for a new password, refused whatever the authentication policy says.
+    /// `None`: it is decided like any other login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_change: Option<Failure>,
 }
 
 /// Account lockout after repeated failures.
@@ -446,6 +571,9 @@ pub struct Lockout {
 pub struct VersionRule {
     /// Smallest client version this rule covers.
     pub min_client: u32,
+    /// Largest client version this rule covers (`None`: no upper bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_client: Option<u32>,
     /// Version announced in `LOGINACK`.
     pub answer: u32,
 }
@@ -474,6 +602,13 @@ pub struct PacketSizeRule {
     pub zero_means: u32,
     /// Out of range: clamp (`true`) or fail with `failures.bad_packet_size`.
     pub clamp: bool,
+    /// The negotiated size is rounded down to a multiple of this (default 1: as asked).
+    #[serde(default = "default_multiple")]
+    pub multiple_of: u32,
+}
+
+fn default_multiple() -> u32 {
+    1
 }
 
 /// A feature acknowledgement sent when the client requested the feature.
@@ -506,6 +641,10 @@ pub struct SspiConfig {
     pub enabled: bool,
     /// Most client tokens per exchange.
     pub max_legs: u32,
+    /// A login record that sets the integrated-security flag but carries no token is read as
+    /// a password login.
+    #[serde(default)]
+    pub ignore_empty: bool,
 }
 
 /// Login and authentication.
@@ -540,6 +679,17 @@ pub struct LoginConfig {
     pub lockout: Option<Lockout>,
     /// Integrated authentication.
     pub sspi: SspiConfig,
+    /// A federated-authentication feature in the login record is passed over, and the login
+    /// goes on with its user and password.
+    #[serde(default)]
+    pub ignore_fedauth: bool,
+    /// A login record shorter than the fixed part of the oldest form (86 bytes). `None`: as
+    /// `malformed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_short: Option<Reaction>,
+    /// A login message with no payload. `None`: as `malformed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub malformed_empty: Option<Reaction>,
     /// Federated authentication. Absent: `failures.fedauth_unavailable`.
     #[serde(default)]
     pub fedauth: Option<FedAuthConfig>,
@@ -550,7 +700,7 @@ impl LoginConfig {
     pub fn version_for(&self, client: u32) -> Option<u32> {
         self.versions
             .iter()
-            .find(|r| client >= r.min_client)
+            .find(|r| client >= r.min_client && r.max_client.is_none_or(|max| client <= max))
             .map(|r| r.answer)
     }
 
@@ -601,6 +751,76 @@ pub struct SessionConfig {
     pub malformed: Reaction,
     /// Unexpected packet type after login.
     pub unexpected: Reaction,
+    /// Whether a message carrying the ignore status bit is dropped unanswered (default), or
+    /// processed like any other.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub honour_ignore_status: bool,
+    /// With several `SET` statements in one batch, the tokens for each but the last (which
+    /// gets `set_batch`). `None`: one `set_batch` for the whole batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_batch_more: Option<Vec<TokenSpec>>,
+    /// A batch that is only `SET LANGUAGE` naming the server's own `login.language`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_language: Option<Vec<TokenSpec>>,
+    /// `COMMIT` with no open transaction. `None`: as `commit_transaction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_without_transaction: Option<Vec<TokenSpec>>,
+    /// `ROLLBACK` with no open transaction. `None`: as `rollback_transaction`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_without_transaction: Option<Vec<TokenSpec>>,
+    /// Transaction-manager begin that names an isolation level. `None`: as `tm_begin`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_begin_isolation: Option<Vec<TokenSpec>>,
+    /// Transaction-manager save-point request. `None`: `miss`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_save: Option<Vec<TokenSpec>>,
+    /// Transaction-manager request of a type the engine does not know (`{request_type}`).
+    /// `None`: `miss`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tm_unknown: Option<Vec<TokenSpec>>,
+    /// A SQL batch whose text has an odd number of bytes. `None`: the text is read as far as
+    /// it goes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_odd_length: Option<Vec<TokenSpec>>,
+    /// An RPC with a parameter of a data type that does not exist (`{param_number}`,
+    /// `{param_name}`, `{param_type}` in two hexadecimal digits). `None`: the call is
+    /// answered with what was decoded of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_unknown_type: Option<Vec<TokenSpec>>,
+    /// Transaction descriptors: counted per connection as configured. `None`: random.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transaction_ids: Option<TransactionIds>,
+    /// Prepared statements (`sp_prepare`, `sp_prepexec`, `sp_execute`, `sp_unprepare`): the
+    /// engine hands out handles and gives the responder the statement behind a handle.
+    /// `None`: no handles are kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prepared: Option<PreparedConfig>,
+    /// A procedure call no responder knows. `None`: `miss`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpc_miss: Option<Vec<TokenSpec>>,
+    /// A call by a well-known identifier that does not exist. `None`: asked of the responder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unknown_proc_id: Option<Vec<TokenSpec>>,
+}
+
+/// Counted transaction descriptors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TransactionIds {
+    /// The first transaction of a connection.
+    pub first: u64,
+    /// Added for each further one.
+    pub step: u64,
+}
+
+/// Handles for prepared statements.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparedConfig {
+    /// Statements kept per connection (the oldest is forgotten beyond it).
+    pub max_statements: usize,
+    /// `sp_execute` with a handle nothing was prepared under (`{handle}`).
+    pub unknown_handle: Vec<TokenSpec>,
 }
 
 /// Bounds.
@@ -609,6 +829,10 @@ pub struct SessionConfig {
 pub struct Limits {
     /// Largest client packet, header included.
     pub max_packet_len: usize,
+    /// The largest packet accepted is the current packet size (the initial one, then the
+    /// negotiated one) instead of `max_packet_len`.
+    #[serde(default)]
+    pub packet_len_is_packet_size: bool,
     /// Largest reassembled client message.
     pub max_message_bytes: usize,
     /// Messages per connection.
@@ -692,6 +916,12 @@ fn check_specs(path: &str, specs: &[TokenSpec]) -> Result<(), PersonaError> {
 }
 
 fn check_reaction(path: &str, r: &Reaction) -> Result<(), PersonaError> {
+    if r.close && !r.then.is_continue() {
+        return Err(perr(
+            format!("{path}.then"),
+            "a reaction that closes has no `then`",
+        ));
+    }
     check_specs(&format!("{path}.tokens"), &r.tokens)?;
     r.delay.check(&format!("{path}.delay"))
 }
@@ -749,12 +979,42 @@ impl TdsPersona {
                 "exactly one `encryption` value required",
             ));
         }
+        for (name, r) in [
+            ("on_empty", &p.on_empty),
+            ("on_empty_payload", &p.on_empty_payload),
+            ("on_unterminated", &p.on_unterminated),
+        ] {
+            if let Some(r) = r {
+                check_reaction(&format!("prelogin.{name}"), r)?;
+            }
+        }
+        for (name, list) in [
+            ("before_prelogin", &p.before_prelogin),
+            ("before_login", &p.before_login),
+        ] {
+            for (i, t) in list.iter().enumerate() {
+                check_reaction(&format!("prelogin.{name}[{i}].reaction"), &t.reaction)?;
+            }
+        }
         check_reaction("prelogin.on_malformed", &p.on_malformed)?;
         check_reaction("prelogin.on_repeat", &p.on_repeat)?;
         check_reaction("prelogin.legacy_login", &p.legacy_login)?;
         check_reaction("prelogin.unexpected", &p.unexpected)?;
         if let Some(r) = &p.without_prelogin {
             check_reaction("prelogin.without_prelogin", r)?;
+        }
+
+        let e = &self.encryption;
+        for (path, mode, reply) in e
+            .answers
+            .iter()
+            .map(|a| ("encryption.answers", a.mode, a.reply))
+            .chain([("encryption.otherwise", e.otherwise.mode, e.otherwise.reply)])
+            .chain(e.missing.map(|m| ("encryption.missing", m.mode, m.reply)))
+        {
+            if !reply && mode != EncMode::Close {
+                return Err(perr(path, "reply: false needs mode: close"));
+            }
         }
 
         let mut seen = std::collections::BTreeSet::new();
@@ -774,6 +1034,14 @@ impl TdsPersona {
         check_reaction("tls.strict_violation", &t.strict_violation)?;
 
         let l = &self.login;
+        for (name, r) in [
+            ("malformed_short", &self.login.malformed_short),
+            ("malformed_empty", &self.login.malformed_empty),
+        ] {
+            if let Some(r) = r {
+                check_reaction(&format!("login.{name}"), r)?;
+            }
+        }
         check_reaction("login.malformed", &l.malformed)?;
         if l.versions.is_empty() {
             return Err(perr("login.versions", "at least one rule"));
@@ -795,6 +1063,9 @@ impl TdsPersona {
         if ps.min < 512 || ps.max > 32767 || ps.min > ps.max {
             return Err(perr("login.packet_size", "range must lie in 512..=32767"));
         }
+        if ps.multiple_of == 0 || ps.multiple_of > ps.min {
+            return Err(perr("login.packet_size.multiple_of", "outside 1..=min"));
+        }
         if ps.zero_means < ps.min || ps.zero_means > ps.max {
             return Err(perr("login.packet_size.zero_means", "outside min..=max"));
         }
@@ -812,6 +1083,14 @@ impl TdsPersona {
             ("bad_packet_size", &fl.bad_packet_size),
         ] {
             check_failure(&format!("login.failures.{name}"), fail)?;
+        }
+        for (name, fail) in [
+            ("empty_password", &fl.empty_password),
+            ("password_change", &fl.password_change),
+        ] {
+            if let Some(f) = fail {
+                check_failure(&format!("login.failures.{name}"), f)?;
+            }
         }
         if let Some(lo) = &l.lockout {
             if lo.threshold == 0 || lo.window_secs == 0 {
@@ -842,6 +1121,37 @@ impl TdsPersona {
             ("miss", &s.miss),
         ] {
             check_specs(&format!("session.{name}"), specs)?;
+        }
+        for (name, specs) in [
+            ("set_batch_more", &s.set_batch_more),
+            ("set_language", &s.set_language),
+            ("commit_without_transaction", &s.commit_without_transaction),
+            (
+                "rollback_without_transaction",
+                &s.rollback_without_transaction,
+            ),
+            ("tm_begin_isolation", &s.tm_begin_isolation),
+            ("rpc_miss", &s.rpc_miss),
+            ("tm_save", &s.tm_save),
+            ("tm_unknown", &s.tm_unknown),
+            ("batch_odd_length", &s.batch_odd_length),
+            ("rpc_unknown_type", &s.rpc_unknown_type),
+            ("unknown_proc_id", &s.unknown_proc_id),
+        ] {
+            if let Some(specs) = specs {
+                check_specs(&format!("session.{name}"), specs)?;
+            }
+        }
+        if let Some(ids) = s.transaction_ids
+            && (ids.first == 0 || ids.step == 0)
+        {
+            return Err(perr("session.transaction_ids", "first and step start at 1"));
+        }
+        if let Some(pc) = &s.prepared {
+            if pc.max_statements == 0 || pc.max_statements > 4096 {
+                return Err(perr("session.prepared.max_statements", "outside 1..=4096"));
+            }
+            check_specs("session.prepared.unknown_handle", &pc.unknown_handle)?;
         }
         check_reaction("session.malformed", &s.malformed)?;
         check_reaction("session.unexpected", &s.unexpected)?;

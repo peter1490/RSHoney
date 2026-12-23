@@ -88,6 +88,41 @@ pub enum TokenSpec {
     ReturnStatus(i32),
     /// Bytes replayed as they are, with fixed-width substitutions.
     Raw(RawSpec),
+    /// Tokens sent only when the login record asked for something (no `when` inside).
+    When(WhenSpec),
+}
+
+/// Tokens under a condition on what the client asked for.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WhenSpec {
+    /// The condition (`if` in YAML).
+    #[serde(rename = "if")]
+    pub condition: Condition,
+    /// The tokens sent when it holds.
+    pub tokens: Vec<TokenSpec>,
+}
+
+/// What a `when` token asks about the login record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Condition {
+    /// It names a language.
+    LanguageRequested,
+    /// The packet size it asks for is not this one.
+    RequestedPacketSizeNot(u32),
+}
+
+impl Condition {
+    fn holds(self, vars: &Vars) -> bool {
+        match self {
+            Condition::LanguageRequested => !vars.requested_language.is_empty(),
+            Condition::RequestedPacketSizeNot(n) => {
+                !vars.requested_packet_size.is_empty()
+                    && vars.requested_packet_size != n.to_string()
+            }
+        }
+    }
 }
 
 /// Text-valued environment change.
@@ -839,7 +874,16 @@ fn substitute(raw: &RawSpec, vars: &Vars, env: &dyn Env) -> Result<Vec<u8>, Stri
 pub fn render(specs: &[TokenSpec], ctx: &RenderCtx<'_>) -> Result<Vec<u8>, RenderError> {
     let mut w = TokenWriter::new(ctx.tds_version);
     let mut cols: Option<Vec<ColumnDef>> = None;
-    for (index, spec) in specs.iter().enumerate() {
+    // A `when` whose condition holds contributes its tokens at its place.
+    let chosen = specs.iter().enumerate().flat_map(|(index, spec)| {
+        let inner: &[TokenSpec] = match spec {
+            TokenSpec::When(w) if w.condition.holds(ctx.vars) => &w.tokens,
+            TokenSpec::When(_) => &[],
+            other => std::slice::from_ref(other),
+        };
+        inner.iter().map(move |s| (index, s))
+    });
+    for (index, spec) in chosen {
         let fail = |reason: String| RenderError { index, reason };
         let codec = |e: CodecError| RenderError {
             index,
@@ -913,6 +957,7 @@ pub fn render(specs: &[TokenSpec], ctx: &RenderCtx<'_>) -> Result<Vec<u8>, Rende
             }
             TokenSpec::ReturnStatus(v) => w.return_status(*v),
             TokenSpec::Raw(r) => w.raw(&substitute(r, ctx.vars, ctx.env).map_err(fail)?),
+            TokenSpec::When(_) => return Err(fail("`when` inside `when`".into())),
         }
     }
     Ok(w.into_bytes())
@@ -956,6 +1001,13 @@ pub fn check(specs: &[TokenSpec]) -> Result<(), String> {
                         ));
                     }
                 }
+            }
+            TokenSpec::When(w) => {
+                if w.tokens.iter().any(|t| matches!(t, TokenSpec::When(_))) {
+                    return Err(format!("token {i}: `when` inside `when`"));
+                }
+                // Each of its lists stands alone: it cannot rely on metadata outside it.
+                check(&w.tokens).map_err(|e| format!("token {i}: when: {e}"))?;
             }
             _ => {}
         }

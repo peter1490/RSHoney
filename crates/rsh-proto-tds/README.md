@@ -130,24 +130,35 @@ reason is the close (`login_failed`, `policy_close`). What arrives afterwards is
 
 ## Persona reference
 
-`tests/fixtures/illustrative-alpha.yaml` and `illustrative-beta.yaml` are complete examples.
-Unknown fields are rejected, and `validate()` checks consistency. Sections:
+`tests/fixtures/captured-babelfish-5.4.0/persona.yaml` is a captured persona (Babelfish for
+PostgreSQL 5.4.0; its `PROVENANCE.md` says where each value comes from), with its recorded
+answers in `exchanges.yaml` and two TLS variants beside it. `illustrative-alpha.yaml` and
+`illustrative-beta.yaml` are complete examples written from memory. Unknown fields are
+rejected, and `validate()` checks consistency. Sections:
 
 | Section | Contents |
 |---|---|
 | `identity` | `server_name`, `instance`, `machine_name` (template variables) |
-| `framing` | initial packet size, SPID range, SPID in headers per stage (`zero`/`session`), packet ids `per_message`/`per_connection` |
-| `prelogin` | `response` items `{token, value: {hex}\|encryption\|{random: {len}}, when}`, `max_options`, reactions `on_malformed`, `on_repeat`, `without_prelogin`, `legacy_login`, `unexpected` |
-| `encryption` | `answers: [{client, answer, mode}]`, `otherwise`, `mask_client_cert_bit` |
+| `framing` | initial packet size, SPID range, SPID in headers per stage (`zero`/`session`), packet ids `per_message`/`per_connection`/`constant` |
+| `prelogin` | `response` items `{token, value: {hex}\|encryption\|{random: {len}}\|omit, when}`, `order` (`persona`/`client`), `unlisted` (`omit`/`empty`), `max_options`, reactions `on_empty`, `on_empty_payload`, `on_unterminated`, `on_malformed`, `on_repeat`, `without_prelogin`, `legacy_login`, `unexpected`, and by packet type `before_prelogin`, `before_login` |
+| `encryption` | `answers: [{client, answer, mode, reply}]`, `otherwise`, `missing`, `mask_client_cert_bit` |
 | `tls` | `handshake_packet_type`, `handshake_packet_size`, `strict` (`disabled`/`accept`/`require`), `strict_violation`, `accept_raw_records` (optional, default `false`) |
-| `login` | `malformed`, version rules, `login_ack`, `success` token list, databases, language, `packet_size` rule, `feature_acks`, `failures.*` `{tokens, delay, close, logged_state}`, `lockout`, `sspi`, `fedauth` |
-| `session` | token lists for `use_database`, `use_unknown_database`, `set_batch`, begin/commit/rollback, `tm_*`, `attention`, `reset_ack`, `miss`; reactions `malformed`, `unexpected` |
-| `limits` | packet length, message bytes, messages, input bytes, RPC calls, params, value bytes, headers, features, event text, `close_grace_ms` (2,000) and `close_grace_bytes` (256 KiB): how long and how much is still read from a client that can no longer be answered; `max_answer_bytes` (16 MiB): once an RPC message's answer is this long its further calls are recorded, not answered (anomaly `limit_reached`) |
+| `login` | `malformed`, `malformed_short`, `malformed_empty`, version rules (`min_client`, `max_client`), `login_ack`, `success` token list, databases, language, `packet_size` rule (with `multiple_of`), `feature_acks`, `failures.*` `{tokens, delay, close, logged_state}` (among them `empty_password`, `password_change`), `lockout`, `sspi` (`ignore_empty`), `fedauth`, `ignore_fedauth` |
+| `session` | token lists for `use_database`, `use_unknown_database`, `set_batch`, `set_batch_more`, `set_language`, begin/commit/rollback, `commit_without_transaction`, `rollback_without_transaction`, `tm_*` (with `tm_begin_isolation`, `tm_save`, `tm_unknown`), `attention`, `reset_ack`, `miss`, `rpc_miss`, `unknown_proc_id`, `batch_odd_length`, `rpc_unknown_type`; `prepared {max_statements, unknown_handle}`, `transaction_ids {first, step}`, `honour_ignore_status`; reactions `malformed`, `unexpected` |
+| `limits` | packet length (and `packet_len_is_packet_size`), message bytes, messages, input bytes, RPC calls, params, value bytes, headers, features, event text, `close_grace_ms` (2,000) and `close_grace_bytes` (256 KiB): how long and how much is still read from a client that can no longer be answered; `max_answer_bytes` (16 MiB): once an RPC message's answer is this long its further calls are recorded, not answered (anomaly `limit_reached`) |
 | `timeouts` | `login_secs`, `idle_secs` (0 = none), `session_secs`, `write_secs`, `tls_handshake_secs` |
 | `pacing` | `prelogin`, `login`, `batch`, `miss` delays `{min_ms, max_ms}` |
 | `mars` (optional) | `window`, `answer_fin`, `max_sessions` (16), `max_backlog` (64). Absent: no SMP |
 | `bulk_load` (optional) | `response` tokens, `malformed` tokens, `max_rows` (1000) and `max_value_chars` (1024) kept for the handler. Absent: a miss |
 | `relay` (optional) | `never` (default), `on_miss`, `first` |
+
+A reaction is `{tokens, close, delay, then}`. In the pre-login and login stages `then` may be
+`swallow` (nothing is sent any more; a login record that still arrives is recorded as a
+refused credential) or `close_on_next`.
+
+With `prepared`, `sp_prepare` and `sp_prepexec` hand out handles 1, 2, …, `sp_execute` gives
+the responder the statement behind its handle, the oldest handle is dropped beyond
+`max_statements`, and an unknown one gets `unknown_handle`.
 
 Token lists (`TokenSpec`), each written as a single-key map:
 
@@ -163,12 +174,17 @@ Token lists (`TokenSpec`), each written as a single-key map:
   three long types may name its base table, `table_name: [database, schema, table]` (templates):
   sent as counted parts from TDS 7.2, joined with `.` into one string before.
   Row text converts to each type (`12.34`, `2024-01-02 03:04:05.1234567 +01:00`, GUIDs);
-- `raw` (hex plus typed substitutions at offsets).
+- `raw` (hex plus typed substitutions at offsets);
+- `when: {if, tokens}`, in a token list of the persona: the tokens only if the login named a
+  language (`language_requested`) or asked for another packet size than
+  `{requested_packet_size_not: N}`. Not nested.
 
 Template variables in texts: `{server} {instance} {machine} {user} {principal} {database}
 {old_database} {requested_database} {language} {app} {client_host} {client_ip} {client_port}
 {local_ip} {local_port} {packet_size} {old_packet_size} {spid} {rows} {unix_time} {rand_hex:N}
-{rand_digits:N}`. Values from the attacker are capped and stripped of control characters.
+{rand_digits:N} {request_first_byte} {requested_language} {requested_packet_size} {procedure}
+{handle} {trancount} {request_type} {param_number} {param_name} {param_type} {match1}
+{match1_lower}`. Values from the attacker are capped and stripped of control characters.
 
 ## Recorded-exchange descriptor
 
@@ -180,7 +196,10 @@ The format is documented in `src/responder.rs`; there is an example in
   `{ rpc: { procedure, statement: … } }`;
 - a `response` token list, replayed byte-exactly with the declared substitutions.
 
-Precedence is exact, then normalised, then pattern, then procedure-only.
+Precedence is exact, then normalised, then pattern, then procedure-only. An exchange may name a
+`database` (it then applies only there, ahead of one that names none) and a `min_tds_version`
+(older clients do not get it, for replayed bytes whose layout depends on the version). The
+first capture group of a `pattern` is `{match1}` in the response.
 
 ## Classification
 
@@ -210,7 +229,21 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `una
 
 ## Evidence: verified vs assumed
 
-**Verified:**
+**Compared with a real server, Babelfish for PostgreSQL 5.4.0** (the captured persona; this is
+evidence about Babelfish, not about Microsoft SQL Server):
+
+- `tests/captured_babelfish.rs` replays the recorded conversations (pre-login and its
+  encryption answers, TLS 1.2 handshakes, logins good and bad, session statements, catalog
+  queries, RPC, attention, malformed and out-of-place messages, limits, MARS not offered,
+  silences) and compares the replies byte for byte and whether the connection was closed. The
+  conversations that differ are listed in the test and in the fixture's `PROVENANCE.md`; the
+  test fails when one of them starts to match.
+- `tests/docker_babelfish.rs` runs FreeTDS (`tsql`, unixODBC), python-tds, impacket's
+  `mssqlclient.py`, nmap (`ms-sql-*` scripts, `-sV`) and go-sqlcmd against the engine: exit
+  status, output and number of connections are those against the reference, except the one
+  line of the unixODBC script whose answer depends on a parameter value.
+
+**Verified otherwise:**
 
 - **Interop with tiberius 0.13** (pure Rust):
   - pre-login;
@@ -242,7 +275,10 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `una
 **Assumed, not verified against a real server:**
 
 - every value in the illustrative fixtures;
-- how real products order and word their tokens;
+- how Microsoft SQL Server orders and words its tokens: it has not been captured (its images
+  ask for a licence to be accepted);
+- in the captured persona: the SPID range and the engine's own bounds (listed in its
+  `PROVENANCE.md`);
 - the TLS 1.3 tolerance (`accept_raw_records`);
 - the transaction-manager request layout beyond begin, commit and rollback;
 - the shape of the `FEDAUTHINFO` and `FEDAUTH_TOKEN` messages of the MSAL workflow (tiberius
@@ -260,9 +296,15 @@ headers, facts, answer source), `miss`, `attention`, `transaction_manager`, `una
   login is only said in an anomaly (the recording has its bytes). No real server was compared:
   the grace bounds the honeypot and changes nothing a client sees.
 - MARS follows [MC-SMP] and works with two open clients, but no capture of a real server's SMP
-  behaviour (window value, FIN answer, ACK timing, whether SMP may start before login) exists
-  yet; the
-  illustrative personas leave `mars` unset. SMP is recognised only after login.
+  behaviour (window value, FIN answer, ACK timing, whether SMP may start before login) exists:
+  Babelfish does not offer MARS. The captured and the illustrative personas leave `mars`
+  unset. SMP is recognised only after login.
+- The captured Babelfish persona answers what was captured; every other statement gets that
+  server's answer to a syntax error. Its recorded answers do not depend on parameter values,
+  its dates and catalog values are those of the capture, `WAITFOR` and `pg_sleep` are not
+  delayed, and answers captured as bytes are not given to TDS 7.1 clients.
+- A large `nvarchar(max)` value is sent as one chunk; Babelfish cuts it at packet boundaries.
+- Response times are not compared with the reference's.
 - Bulk-load rows are reported through `on_bulk_load` (typed callback), not as a `TdsEvent`
   kind; `udt` and `xml` with a schema collection still go through `raw`; the text pointer of a
   long value cannot be declared in a descriptor.
@@ -285,6 +327,13 @@ Run `cargo test` in this directory. The suites are:
 - `auth`: SSPI and federated authentication;
 - `limits`: paused-time timeouts, limits and pacing;
 - `robustness`: end-to-end proptests;
+- `captured_babelfish`: replay of the captured conversations;
+- `options`: the persona and descriptor options the captures needed, one by one;
+- `docker_babelfish`: the real client programs against the captured persona. Skips without
+  Docker or the image `rshlab/babelfish-client:trixie-20261123`, which
+  `lab/refs/babelfish-5.4.0/capture/run.sh` builds (its `go-sqlcmd` scenarios also need the
+  binary that script leaves in `lab/out/cache`). It listens on the Docker bridge address, on a
+  free port. Containers are named `rsh-proto-tds-babelfish-*`, run with `--rm` and 512 MB;
 - `tls`: strict mode;
 - `interop_tiberius`;
 - `docker_clients`: pytds and FreeTDS in Docker. Skips without Docker or the image; build it

@@ -1,0 +1,1320 @@
+# Babelfish for PostgreSQL 5.4.0: recorded answers. Written by
+# lab/refs/babelfish-5.4.0/capture/compile.py from captures/; do not edit.
+note: "captured from Babelfish for PostgreSQL 5.4.0 (PostgreSQL 17.7); see PROVENANCE.md"
+exchanges:
+  - name: "000-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@VERSION" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "version", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "Babelfish for PostgreSQL with SQL Server Compatibility - 12.0.2000.8\nSep 19 2026 04:20:30\nCopyright (c) Amazon Web Services\nPostgreSQL 17.7 on x86_64-pc-linux-gnu (Babelfish 5.4.0)" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "001-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@VERSION AS version" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "version", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "Babelfish for PostgreSQL with SQL Server Compatibility - 12.0.2000.8\nSep 19 2026 04:20:30\nCopyright (c) Amazon Web Services\nPostgreSQL 17.7 on x86_64-pc-linux-gnu (Babelfish 5.4.0)" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "002-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@SERVERNAME" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "servername", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "BABELFISH" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "003-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@SERVICENAME" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "servicename", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "MSSQLSERVER" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "004-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@SPID" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "spid", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ "{spid}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "005-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@MICROSOFTVERSION" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "microsoftversion", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 201332885 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "006-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@LANGUAGE" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "language", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "us_english" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "007-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@TRANCOUNT" } }
+    database: master
+    response:
+      - col_metadata:
+          columns:
+            - { name: "trancount", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ "{trancount}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "008-session-state"
+    match: { batch: { normalized: "SELECT @@TRANCOUNT" } }
+    database: northwind
+    response:
+      - col_metadata:
+          columns:
+            - { name: "trancount", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ "{trancount}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "009-session-version_and_identity"
+    match: { batch: { normalized: "SELECT DB_NAME()" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "db_name", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "{database}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "010-session-version_and_identity"
+    match: { batch: { normalized: "SELECT SUSER_NAME()" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "suser_name", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "{user}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "011-session-version_and_identity"
+    match: { batch: { normalized: "SELECT SUSER_SNAME()" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "suser_sname", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "{user}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "012-session-version_and_identity"
+    match: { batch: { normalized: "SELECT SYSTEM_USER" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "system_user", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "{user}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "013-session-version_and_identity"
+    match: { batch: { normalized: "SELECT USER_NAME()" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "user_name", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "dbo" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "014-session-version_and_identity"
+    match: { batch: { normalized: "SELECT CURRENT_USER" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "user_name_sysname", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "dbo" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "015-session-version_and_identity"
+    match: { batch: { normalized: "SELECT ORIGINAL_LOGIN()" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "original_login", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "{user}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "016-session-version_and_identity"
+    match: { batch: { normalized: "SELECT HOST_NAME(), APP_NAME()" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "host_name", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+            - { name: "app_name", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "{client_host}", "{app}" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "017-session-version_and_identity"
+    match: { batch: { normalized: "SELECT IS_SRVROLEMEMBER('sysadmin')" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "is_srvrolemember", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 1 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "018-session-version_and_identity"
+    match: { batch: { normalized: "SELECT IS_SRVROLEMEMBER('sysadmin') AS is_sysadmin, IS_MEMBER('db_owner') AS is_owner" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "is_sysadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "is_owner", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 1, 1 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "019-session-version_and_identity"
+    match: { batch: { normalized: "SELECT 1" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 1 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "020-session-version_and_identity"
+    match: { batch: { normalized: "SELECT @@VERSION; SELECT @@SERVERNAME" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "version", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "Babelfish for PostgreSQL with SQL Server Compatibility - 12.0.2000.8\nSep 19 2026 04:20:30\nCopyright (c) Amazon Web Services\nPostgreSQL 17.7 on x86_64-pc-linux-gnu (Babelfish 5.4.0)" ]
+      - done: { status: 17, curcmd: 193, rowcount: 1 }
+      - col_metadata:
+          columns:
+            - { name: "servername", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "BABELFISH" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "021-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductVersion)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000341600310032002e0030002e0032003000300030002e003800" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "022-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductLevel)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340a005300500034002e003000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "023-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductUpdateLevel)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "024-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:Edition)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d0003420005300740061006e0064006100720064002000450064006900740069006f006e00" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "025-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:EditionID)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380098ed85a4" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "026-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:EngineEdition)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380002000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "027-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductMajorVersion)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d00034040031003200" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "028-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductMinorVersion)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d0003402003000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "029-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductBuild)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "030-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProductBuildType)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "031-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:MachineName)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "032-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ServerName)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d00034120042004100420045004c004600490053004800" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "033-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:InstanceName)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "034-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:IsClustered)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380000000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "035-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:Collation)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000343800730071006c005f006c006100740069006e0031005f00670065006e006500720061006c005f006300700031005f00630069005f0061007300" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "036-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:LicenseType)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000341000440049005300410042004c0045004400" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "037-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ResourceVersion)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "038-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:IsIntegratedSecurityOnly)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380000000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "039-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ComputerNamePhysicalNetBIOS)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "040-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:IsHadrEnabled)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380000000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "041-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:IsFullTextInstalled)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380000000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "042-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:IsSingleUser)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380000000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "043-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:SqlCharSet)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "300000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "044-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:SqlSortOrder)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "300000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "045-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:BuildClrVersion)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "046-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:ProcessID)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380000000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "047-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:Babelfish)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "380001000000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "048-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:BabelfishVersion)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340a0035002e0034002e003000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "049-session-serverproperty"
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'(?i:NoSuchProperty)'\\)$" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "serverproperty", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "050-session-serverproperty"
+    match: { batch: { normalized: "SELECT SERVERPROPERTY('ProductVersion') AS ProductVersion, SERVERPROPERTY('ProductLevel') AS ProductLevel, SERVERPROPERTY('Edition') AS Edition, SERVERPROPERTY('EngineEdition') AS EngineEdition, SERVERPROPERTY('MachineName') AS MachineName" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "ProductVersion", flags: 9, sql_type: { variant: { len: 8009 } } }
+            - { name: "ProductLevel", flags: 9, sql_type: { variant: { len: 8009 } } }
+            - { name: "Edition", flags: 9, sql_type: { variant: { len: 8009 } } }
+            - { name: "EngineEdition", flags: 9, sql_type: { variant: { len: 8009 } } }
+            - { name: "MachineName", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - row: [ { hex: "e7070904d000341600310032002e0030002e0032003000300030002e003800" }, { hex: "e7070904d000340a005300500034002e003000" }, { hex: "e7070904d0003420005300740061006e0064006100720064002000450064006900740069006f006e00" }, { hex: "380002000000" }, { hex: "e7070904d000340000" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "051-session-catalog"
+    match: { batch: { normalized: "SELECT name FROM sys.databases" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "master" ]
+      - row: [ "tempdb" ]
+      - row: [ "msdb" ]
+      - row: [ "northwind" ]
+      - done: { status: 16, curcmd: 193, rowcount: 4 }
+  - name: "052-session-catalog"
+    match: { batch: { normalized: "SELECT name FROM master..sysdatabases" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "81010000000000090023ffffff7f0904d000340203007300790073000c00730079007300640061007400610062006100730065007300046e0061006d006500d11064756d6d79207465787470747200000064756d6d79545300060000006d6173746572d11064756d6d79207465787470747200000064756d6d795453000600000074656d706462d11064756d6d79207465787470747200000064756d6d79545300040000006d736462d11064756d6d79207465787470747200000064756d6d79545300090000006e6f72746877696e64fd1000c1000400000000000000" }
+  - name: "053-session-catalog"
+    match: { batch: { normalized: "SELECT name, database_id, create_date FROM sys.databases ORDER BY database_id" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "database_id", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "create_date", flags: 9, sql_type: { datetimn: { len: 8 } } }
+      - row: [ "master", 1, { hex: "29b5000068d77301" } ]
+      - row: [ "tempdb", 2, { hex: "29b5000068d77301" } ]
+      - row: [ "msdb", 4, { hex: "29b5000068d77301" } ]
+      - row: [ "northwind", 5, { hex: "29b50000ecda7301" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 4 }
+  - name: "054-session-catalog"
+    match: { batch: { normalized: "SELECT name, type_desc, is_disabled FROM sys.server_principals" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "type_desc", flags: 9, sql_type: { nvarchar: { len: 120, collation: "0904d00034" } } }
+            - { name: "is_disabled", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ "babelfish_user", "SQL_LOGIN", 0 ]
+      - row: [ "securityadmin", "SERVER_ROLE", 0 ]
+      - row: [ "dbcreator", "SERVER_ROLE", 0 ]
+      - row: [ "sysadmin", "SERVER_ROLE", 0 ]
+      - row: [ "public", "SERVER_ROLE", 0 ]
+      - done: { status: 16, curcmd: 193, rowcount: 5 }
+  - name: "055-session-catalog"
+    match: { batch: { normalized: "SELECT name, password_hash FROM sys.sql_logins" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "810200000000000900a780000904d00034046e0061006d006500000000000900a500010d700061007300730077006f00720064005f006800610073006800d2020e00626162656c666973685f75736572fd1000c1000100000000000000" }
+  - name: "056-session-catalog"
+    match: { batch: { normalized: "SELECT loginname, sysadmin FROM master..syslogins" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "loginname", flags: 9, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "sysadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ "babelfish_user", 1 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "057-session-catalog"
+    match: { batch: { normalized: "SELECT * FROM sys.servers" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "server_id", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "product", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "provider", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "data_source", flags: 9, sql_type: { nvarchar: { len: 8000, collation: "0904d00034" } } }
+            - { name: "location", flags: 9, sql_type: { nvarchar: { len: 8000, collation: "0904d00034" } } }
+            - { name: "provider_string", flags: 9, sql_type: { nvarchar: { len: 8000, collation: "0904d00034" } } }
+            - { name: "catalog", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "connect_timeout", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "query_timeout", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "is_linked", flags: 9, sql_type: bitn }
+            - { name: "is_remote_login_enabled", flags: 9, sql_type: bitn }
+            - { name: "is_rpc_out_enabled", flags: 9, sql_type: bitn }
+            - { name: "is_data_access_enabled", flags: 9, sql_type: bitn }
+            - { name: "is_collation_compatible", flags: 9, sql_type: bitn }
+            - { name: "uses_remote_collation", flags: 9, sql_type: bitn }
+            - { name: "collation_name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "lazy_schema_validation", flags: 9, sql_type: bitn }
+            - { name: "is_system", flags: 9, sql_type: bitn }
+            - { name: "is_publisher", flags: 9, sql_type: bitn }
+            - { name: "is_subscriber", flags: 9, sql_type: bitn }
+            - { name: "is_distributor", flags: 9, sql_type: bitn }
+            - { name: "is_nonsql_subscriber", flags: 9, sql_type: bitn }
+            - { name: "is_remote_proc_transaction_promotion_enabled", flags: 9, sql_type: bitn }
+            - { name: "modify_date", flags: 9, sql_type: { datetimn: { len: 8 } } }
+            - { name: "is_rda_server", flags: 9, sql_type: bitn }
+      - done: { status: 16, curcmd: 193, rowcount: 0 }
+  - name: "058-session-catalog"
+    match: { batch: { normalized: "SELECT name FROM sys.tables" } }
+    database: master
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - done: { status: 16, curcmd: 193, rowcount: 0 }
+  - name: "059-session-state"
+    match: { batch: { normalized: "SELECT name FROM sys.tables" } }
+    database: northwind
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "shipments" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "060-session-catalog"
+    match: { batch: { normalized: "SELECT * FROM INFORMATION_SCHEMA.TABLES" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "TABLE_CATALOG", flags: 9, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "TABLE_SCHEMA", flags: 9, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "TABLE_NAME", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "TABLE_TYPE", flags: 9, sql_type: { varchar: { len: 10, collation: "0904d00034" } } }
+      - done: { status: 16, curcmd: 193, rowcount: 0 }
+  - name: "061-session-catalog"
+    match: { batch: { normalized: "SELECT name, value_in_use FROM sys.configurations WHERE name = 'xp_cmdshell'" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { nvarchar: { len: 70, collation: "0904d00034" } } }
+            - { name: "value_in_use", flags: 9, sql_type: { variant: { len: 8009 } } }
+      - done: { status: 16, curcmd: 193, rowcount: 0 }
+  - name: "062-session-catalog"
+    match: { batch: { normalized: "SELECT name FROM sys.objects WHERE type = 'X'" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - done: { status: 16, curcmd: 193, rowcount: 0 }
+  - name: "063-session-catalog"
+    match: { batch: { normalized: "SELECT * FROM sys.dm_exec_sessions WHERE session_id = @@SPID" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "81320000000000090026040a730065007300730069006f006e005f00690064000000000009006f080a6c006f00670069006e005f00740069006d006500000000000900e700010904d000340968006f00730074005f006e0061006d006500000000000900e700010904d000340c700072006f006700720061006d005f006e0061006d00650000000000090026040f68006f00730074005f00700072006f0063006500730073005f006900640000000000090026040e63006c00690065006e0074005f00760065007200730069006f006e00000000000900e740000904d000341563006c00690065006e0074005f0069006e0074006500720066006100630065005f006e0061006d006500000000000900a555000b730065006300750072006900740079005f0069006400000000000900e700010904d000340a6c006f00670069006e005f006e0061006d006500000000000900e700010904d00034096e0074005f0064006f006d00610069006e00000000000900e700010904d000340c6e0074005f0075007300650072005f006e0061006d006500000000000900e73c000904d0003406730074006100740075007300000000000900a580000c63006f006e0074006500780074005f0069006e0066006f000000000009002604086300700075005f00740069006d00650000000000090026040c6d0065006d006f00720079005f007500730061006700650000000000090026041474006f00740061006c005f007300630068006500640075006c00650064005f00740069006d00650000000000090026041274006f00740061006c005f0065006c00610070007300650064005f00740069006d00650000000000090026040b65006e00640070006f0069006e0074005f00690064000000000009006f08176c006100730074005f0072006500710075006500730074005f00730074006100720074005f00740069006d0065000000000009006f08156c006100730074005f0072006500710075006500730074005f0065006e0064005f00740069006d0065000000000009002608057200650061006400730000000000090026080677007200690074006500730000000000090026080d6c006f0067006900630061006c005f007200650061006400730000000000090068010f690073005f0075007300650072005f00700072006f00630065007300730000000000090026040974006500780074005f00730069007a006500000000000900e700010904d00034086c0061006e0067007500610067006500000000000900e706000904d000340b64006100740065005f0066006f0072006d006100740000000000090026020a64006100740065005f0066006900720073007400000000000900680111710075006f007400650064005f006900640065006e0074006900660069006500720000000000090068010a61007200690074006800610062006f007200740000000000090068011161006e00730069005f006e0075006c006c005f00640066006c0074005f006f006e0000000000090068010d61006e00730069005f00640065006600610075006c007400730000000000090068010d61006e00730069005f007700610072006e0069006e006700730000000000090068010c61006e00730069005f00700061006400640069006e00670000000000090068010a61006e00730069005f006e0075006c006c00730000000000090068011763006f006e006300610074005f006e0075006c006c005f007900690065006c00640073005f006e0075006c006c0000000000090026021b7400720061006e00730061006300740069006f006e005f00690073006f006c006100740069006f006e005f006c006500760065006c0000000000090026040c6c006f0063006b005f00740069006d0065006f007500740000000000090026041164006500610064006c006f0063006b005f007000720069006f00720069007400790000000000090026080972006f0077005f0063006f0075006e00740000000000090026040a70007200650076005f006500720072006f007200000000000900a55500146f0072006900670069006e0061006c005f00730065006300750072006900740079005f0069006400000000000900e700010904d00034136f0072006900670069006e0061006c005f006c006f00670069006e005f006e0061006d0065000000000009006f08156c006100730074005f007300750063006300650073007300660075006c005f006c006f0067006f006e000000000009006f08176c006100730074005f0075006e007300750063006300650073007300660075006c005f006c006f0067006f006e0000000000090026081375006e007300750063006300650073007300660075006c005f006c006f0067006f006e007300000000000900260408670072006f00750070005f006900640000000000090026020b640061007400610062006100730065005f006900640000000000090026041a610075007400680065006e007400690063006100740069006e0067005f00640061007400610062006100730065005f00690064000000000009002604166f00700065006e005f007400720061006e00730061006300740069006f006e005f0063006f0075006e007400d280e67100007a0004b70000000829b50000034b74010a00700072006f006200650010006c0061006200700072006f006200650004d2040000040700000010006c0061006200700072006f00620065001c0062006100620065006c0066006900730068005f0075007300650072000c00610063007400690076006500800000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000446a200000829b50000514b74010829b50000514b7401010104ffffffff1400750073005f0065006e0067006c00690073006800060079006d006400020700010101010101010101010101010101010202000400000000040000000008000000000000000004000000001c0062006100620065006c0066006900730068005f00750073006500720002010004000000000400000000fd1000c1000100000000000000" }
+  - name: "064-session-catalog"
+    match: { batch: { normalized: "SELECT name FROM master.sys.server_principals WHERE IS_SRVROLEMEMBER('sysadmin', name) = 1" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "babelfish_user" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "065-session-catalog"
+    match: { batch: { normalized: "EXEC sp_databases" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "810300000000000900a780000904d000340d440041005400410042004100530045005f004e0041004d00450000000000090026040d440041005400410042004100530045005f00530049005a004500000000000900a7fe000904d0003407520045004d00410052004b005300d20409006e6f72746877696e640408000000ff1100c10001000000000000007900000000fe0000e0000000000000000000" }
+  - name: "066-session-catalog"
+    match: { batch: { normalized: "EXEC sp_helpdb" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "810700000000000900e700010904d00034046e0061006d006500000000000900e71a000904d0003407640062005f00730069007a006500000000000900e700010904d00034056f0077006e00650072000000000009002604046400620069006400000000000900e716000904d00034076300720065006100740065006400000000000900e7b0040904d000340673007400610074007500730000000000090026011363006f006d007000610074006900620069006c006900740079005f006c006500760065006c00d2220c006d00610073007400650072001c0062006100620065006c0066006900730068005f0075007300650072000401000000160032003000320036002d00310032002d003200330020000178d2220c00740065006d007000640062001c0062006100620065006c0066006900730068005f0075007300650072000402000000160032003000320036002d00310032002d003200330020000178d22208006d007300640062001c0062006100620065006c0066006900730068005f0075007300650072000404000000160032003000320036002d00310032002d003200330020000178d22212006e006f00720074006800770069006e0064001c0062006100620065006c0066006900730068005f0075007300650072000405000000160032003000320036002d00310032002d003200330020000178ff1100c10004000000000000007900000000fe0000e0000000000000000000" }
+  - name: "067-session-catalog"
+    match: { batch: { normalized: "EXEC sp_tables" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "ff1100c1000100000000000000810500000000000900a780000904d000340f5400410042004c0045005f005100550041004c0049004600490045005200000000000900a780000904d000340b5400410042004c0045005f004f0057004e0045005200000000000900a780000904d000340a5400410042004c0045005f004e0041004d004500000000000900a720000904d000340a5400410042004c0045005f005400590050004500000000000900a7fe000904d0003407520045004d00410052004b005300d21006006d6173746572030064626f0c00737973646174616261736573040056494557ff1100c10001000000000000007900000000fe0000e0000000000000000000" }
+  - name: "068-session-catalog"
+    match: { batch: { normalized: "EXEC sp_linkedservers" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "SRV_NAME", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "SRV_PROVIDERNAME", flags: 9, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "SRV_PRODUCT", flags: 9, sql_type: { nvarchar: { len: 256, collation: "0904d00034" } } }
+            - { name: "SRV_DATASOURCE", flags: 9, sql_type: { nvarchar: { len: 8000, collation: "0904d00034" } } }
+            - { name: "SRV_PROVIDERSTRING", flags: 9, sql_type: { nvarchar: { len: 8000, collation: "0904d00034" } } }
+            - { name: "SRV_LOCATION", flags: 9, sql_type: { nvarchar: { len: 8000, collation: "0904d00034" } } }
+            - { name: "SRV_CAT", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 0 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "069-session-catalog"
+    match: { batch: { normalized: "EXEC sp_helplogins" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "ff1100c1000000000000000000ff1100c1000000000000000000ff1100c1000000000000000000810600000000000900a780000904d00034094c006f00670069006e004e0061006d006500000000000900a5550003530049004400000000000900a780000904d0003409440065006600440042004e0061006d006500000000000900a780000904d000340b4400650066004c0061006e0067004e0061006d006500000000000900af05000904d000340541005500730065007200000000000900af07000904d00034074100520065006d006f0074006500d10e00626162656c666973685f7573657204000000400006006d61737465720700456e676c6973680500796573202007006e6f2020202020ff1100c1000100000000000000810400000000000900a780000904d00034094c006f00670069006e004e0061006d006500000000000900a780000904d0003406440042004e0061006d006500000000000900a780000904d000340855007300650072004e0061006d006500000000000900af08000904d000340b55007300650072004f00720041006c00690061007300d10e00626162656c666973685f7573657206006d6173746572080064625f6f776e657208004d656d6265724f66d10e00626162656c666973685f7573657206006d6173746572030064626f08005573657220202020d10e00626162656c666973685f7573657204006d736462080064625f6f776e657208004d656d6265724f66d10e00626162656c666973685f7573657204006d736462030064626f08005573657220202020d10e00626162656c666973685f7573657209006e6f72746877696e64080064625f6f776e657208004d656d6265724f66d10e00626162656c666973685f7573657209006e6f72746877696e64030064626f08005573657220202020d10e00626162656c666973685f75736572060074656d706462080064625f6f776e657208004d656d6265724f66d10e00626162656c666973685f75736572060074656d706462030064626f08005573657220202020ff1100c10008000000000000007900000000fe0000e0000000000000000000" }
+  - name: "070-session-catalog"
+    match: { batch: { normalized: "EXEC sp_who" } }
+    response:
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 6 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 10 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - col_metadata:
+          columns:
+            - { name: "spid", flags: 9, sql_type: { varchar: { len: 4, collation: "0904d00034" } } }
+            - { name: "ecid", flags: 9, sql_type: { varchar: { len: 4, collation: "0904d00034" } } }
+            - { name: "status", flags: 9, sql_type: { varchar: { len: 6, collation: "0904d00034" } } }
+            - { name: "loginame", flags: 9, sql_type: { varchar: { len: 14, collation: "0904d00034" } } }
+            - { name: "hostname", flags: 9, sql_type: { varchar: { len: 8, collation: "0904d00034" } } }
+            - { name: "blk", flags: 9, sql_type: { varchar: { len: 3, collation: "0904d00034" } } }
+            - { name: "dbname", flags: 9, sql_type: { varchar: { len: 6, collation: "0904d00034" } } }
+            - { name: "cmd", flags: 9, sql_type: { varchar: { len: 6, collation: "0904d00034" } } }
+            - { name: "request_id", flags: 9, sql_type: { varchar: { len: 10, collation: "0904d00034" } } }
+      - row: [ " 183", "   0", "active", "babelfish_user", "probe   ", "  0", "master", "SELECT", "         0" ]
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 1 }
+      - done_in_proc: { status: 1, curcmd: 193, rowcount: 0 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "071-session-catalog"
+    match: { batch: { normalized: "EXEC sp_server_info" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'sp_server_info' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "072-session-catalog"
+    match: { batch: { normalized: "EXEC sp_configure" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'sp_configure' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "073-session-commands"
+    match: { batch: { normalized: "EXEC xp_cmdshell 'whoami'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure xp_cmdshell(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "074-session-commands"
+    match: { batch: { normalized: "EXEC master..xp_cmdshell 'id'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure dbo.xp_cmdshell(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "075-session-commands"
+    match: { batch: { normalized: "EXEC sp_configure 'show advanced options', 1" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'sp_configure' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "076-session-commands"
+    match: { batch: { normalized: "RECONFIGURE" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'RECONFIGURE' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "077-session-commands"
+    match: { batch: { normalized: "EXEC sp_configure 'xp_cmdshell', 1; RECONFIGURE" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'sp_configure' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "078-session-commands"
+    match: { batch: { normalized: "EXEC xp_dirtree '\\\\192.0.2.10\\share'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure xp_dirtree(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "079-session-commands"
+    match: { batch: { normalized: "EXEC xp_fileexist 'C:\\windows\\win.ini'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure xp_fileexist(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "080-session-commands"
+    match: { batch: { normalized: "EXEC xp_regread 'HKEY_LOCAL_MACHINE', 'SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion', 'ProductName'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure xp_regread(unknown, unknown, unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "081-session-commands"
+    match: { batch: { normalized: "DECLARE @o int; EXEC sp_OACreate 'WScript.Shell', @o OUT" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure sp_oacreate(unknown, integer) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "082-session-commands"
+    match: { batch: { normalized: "CREATE LOGIN attacker WITH PASSWORD = 'P@ssw0rd!'" } }
+    response:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+  - name: "083-session-commands"
+    match: { batch: { normalized: "ALTER SERVER ROLE sysadmin ADD MEMBER attacker" } }
+    response:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+  - name: "084-session-commands"
+    match: { batch: { normalized: "DROP LOGIN attacker" } }
+    response:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+  - name: "085-session-commands"
+    match: { batch: { normalized: "CREATE ASSEMBLY x FROM 0x4D5A WITH PERMISSION_SET = UNSAFE" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'CREATE ASSEMBLY' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "086-session-commands"
+    match: { batch: { normalized: "SELECT * FROM OPENROWSET('SQLNCLI', 'Server=192.0.2.10;Trusted_Connection=yes;', 'select 1')" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'rowset function' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "087-session-commands"
+    match: { batch: { normalized: "BULK INSERT dbo.t FROM 'c:\\x.txt'" } }
+    response:
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+  - name: "088-session-commands"
+    match: { batch: { normalized: "EXECUTE AS LOGIN = 'sa'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'EXECUTE AS' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "089-session-errors"
+    match: { batch: { normalized: "SELEC 1" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure selec(integer) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "090-session-errors"
+    match: { batch: { normalized: "SELECT * FROM" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '<EOF>' at line 1 and character position 13", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "091-session-errors"
+    match: { batch: { normalized: "SELECT 'abc" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "syntax error near ''' at line 1 and character position 7", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "092-session-errors"
+    match: { batch: { normalized: "FOO BAR" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure foo(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "093-session-errors"
+    match: { batch: { normalized: "SELECT * FROM nope" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "relation \"nope\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "094-session-errors"
+    match: { batch: { normalized: "SELECT nope FROM sys.databases" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "column \"nope\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "095-session-errors"
+    match: { batch: { normalized: "SELECT 1/0" } }
+    response:
+      - error: { number: 8134, state: 1, class: 16, message: "division by zero", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 193, rowcount: 0 }
+  - name: "096-session-errors"
+    match: { batch: { normalized: "EXEC nope_proc" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure nope_proc() does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "097-session-errors"
+    match: { batch: { normalized: "RAISERROR('custom failure', 16, 1)" } }
+    response:
+      - error: { number: 50000, state: 1, class: 16, message: "custom failure", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "098-session-errors"
+    match: { batch: { normalized: "RAISERROR('informational', 0, 1)" } }
+    response:
+      - info: { number: 0, state: 1, class: 0, message: "informational", server: "{server}", procedure: "", line: 0 }
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+  - name: "099-session-errors"
+    match: { batch: { normalized: "THROW 50001, 'boom', 1" } }
+    response:
+      - error: { number: 50001, state: 1, class: 16, message: "boom", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "100-session-errors"
+    match: { batch: { normalized: "PRINT 'hi from print'" } }
+    response:
+      - info: { number: 0, state: 1, class: 0, message: "hi from print", server: "{server}", procedure: "", line: 0 }
+      - done: { status: 0, curcmd: 2, rowcount: 0 }
+  - name: "101-session-errors"
+    match: { batch: { normalized: "SELECT * FROM sys.databases WHERE" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "syntax error near 'WHERE' at line 1 and character position 28", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "102-session-errors"
+    match: { batch: { pattern: "^$" } }
+    response:
+      - done: { status: 0, curcmd: 253, rowcount: 0 }
+  - name: "103-session-errors"
+    match: { batch: { normalized: "WAITFOR DELAY '00:00:01'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'WAITFOR' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "104-session-errors"
+    match: { batch: { normalized: "SELECT CAST('x' AS int)" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "invalid input syntax for type integer: \"x\"", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "105-session-errors"
+    match: { batch: { normalized: "DECLARE @x int = 'a'" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "invalid input syntax for type integer: \"a\"", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "106-session-errors"
+    match: { batch: { normalized: "SELECT 1; SELEC 2" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "syntax error near '2' at line 1 and character position 16", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "107-session-state"
+    match: { batch: { normalized: "SELECT * FROM dbo.shipments" } }
+    database: northwind
+    response:
+      - col_metadata:
+          columns:
+            - { name: "id", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "reference", flags: 9, sql_type: { nvarchar: { len: 64, collation: "0904d00034" } } }
+            - { name: "customer", flags: 9, sql_type: { nvarchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "status", flags: 9, sql_type: { nvarchar: { len: 32, collation: "0904d00034" } } }
+            - { name: "shipped", flags: 9, sql_type: { datetimn: { len: 8 } } }
+      - row: [ 1, "NWT-2026-0312", "Kestrel Analytics", "delivered", { hex: "0bb40000e0749b00" } ]
+      - row: [ 2, "NWT-2026-0313", "Harbour Foods Ltd", "in transit", { hex: "0cb400001016e800" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 2 }
+  - name: "108-session-state"
+    match: { batch: { normalized: "SELECT * FROM shipments ORDER BY id" } }
+    database: northwind
+    response:
+      - col_metadata:
+          columns:
+            - { name: "id", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "reference", flags: 9, sql_type: { nvarchar: { len: 64, collation: "0904d00034" } } }
+            - { name: "customer", flags: 9, sql_type: { nvarchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "status", flags: 9, sql_type: { nvarchar: { len: 32, collation: "0904d00034" } } }
+            - { name: "shipped", flags: 9, sql_type: { datetimn: { len: 8 } } }
+      - row: [ 1, "NWT-2026-0312", "Kestrel Analytics", "delivered", { hex: "0bb40000e0749b00" } ]
+      - row: [ 2, "NWT-2026-0313", "Harbour Foods Ltd", "in transit", { hex: "0cb400001016e800" } ]
+      - done: { status: 16, curcmd: 193, rowcount: 2 }
+  - name: "109-session-large_answer"
+    match: { batch: { normalized: "SELECT REPLICATE('abcdefgh', 200) AS a, REPLICATE(N'z', 700) AS b" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "810200000000000900a7ffff0904d00034016100000000000900e7ffff0904d00034016200d14006000000000000c601000061626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566f40100006768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162f40100006364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566920000006768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768616263646566676861626364656667686162636465666768000000007805000000000000520100007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a00f40100007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a00f40100007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a003e0000007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a007a0000000000fd1000c1000100000000000000" }
+  - name: "110-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT @p1 AS a, @p2 AS b" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "a", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "b", flags: 9, sql_type: { varchar_max: { collation: "0904d00034" } } }
+      - row: [ 7, "seven" ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "111-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT @@VERSION" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "version", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "Babelfish for PostgreSQL with SQL Server Compatibility - 12.0.2000.8\nSep 19 2026 04:20:30\nCopyright (c) Amazon Web Services\nPostgreSQL 17.7 on x86_64-pc-linux-gnu (Babelfish 5.4.0)" ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "112-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT 1 AS n" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "n", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 1 ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "113-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT name FROM sys.databases" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "master" ]
+      - row: [ "tempdb" ]
+      - row: [ "msdb" ]
+      - row: [ "northwind" ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 4 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "114-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELEC 1" } } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure selec(integer) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "115-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT * FROM nope" } } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "relation \"nope\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "116-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT name FROM sys.databases WHERE name = @n" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "master" ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "117-rpc-rpc_executesql"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "PRINT 'x'" } } }
+    response:
+      - info: { number: 0, state: 1, class: 0, message: "x", server: "{server}", procedure: "", line: 0 }
+      - done_in_proc: { status: 1, curcmd: 2, rowcount: 0 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "118-rpc-rpc_prepare"
+    match: { rpc: { procedure: sp_prepare, statement: { normalized: "SELECT @p1 AS a" } } }
+    min_tds_version: 0x72000000
+    response:
+      - raw:
+          hex: "81010000000000090026040161007900000000ac0000000100000000090026040401000000fe0000e0000000000000000000"
+          substitutions:
+            - { offset: 33, encoding: u32_le, value: "{handle}" }
+  - name: "119-rpc-rpc_prepare"
+    match: { rpc: { procedure: sp_execute, statement: { normalized: "SELECT @p1 AS a" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "a", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 5 ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "120-rpc-rpc_prepare"
+    match: { rpc: { procedure: sp_unprepare } }
+    response:
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "121-rpc-rpc_prepare"
+    match: { rpc: { procedure: sp_prepexec, statement: { normalized: "SELECT @p1 AS a" } } }
+    min_tds_version: 0x72000000
+    response:
+      - raw:
+          hex: "8101000000000009002604016100d10409000000ff1100c10001000000000000007900000000ac0000000100000000090026040402000000fe0000e0000000000000000000"
+          substitutions:
+            - { offset: 52, encoding: u32_le, value: "{handle}" }
+  - name: "122-rpc-rpc_other"
+    match: { rpc: { procedure: sp_nope } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure sp_nope() does not exist", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "123-rpc-rpc_other"
+    match: { rpc: { procedure: sp_databases } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "810300000000000900a780000904d000340d440041005400410042004100530045005f004e0041004d00450000000000090026040d440041005400410042004100530045005f00530049005a004500000000000900a7fe000904d0003407520045004d00410052004b005300d20409006e6f72746877696e640408000000ff1100c10001000000000000007900000000fe0000e0000000000000000000" }
+  - name: "124-rpc-rpc_other"
+    match: { rpc: { procedure: sp_tables } }
+    database: master
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "ff1100c1000100000000000000810500000000000900a780000904d000340f5400410042004c0045005f005100550041004c0049004600490045005200000000000900a780000904d000340b5400410042004c0045005f004f0057004e0045005200000000000900a780000904d000340a5400410042004c0045005f004e0041004d004500000000000900a720000904d000340a5400410042004c0045005f005400590050004500000000000900a7fe000904d0003407520045004d00410052004b005300d21006006d6173746572030064626f0c00737973646174616261736573040056494557ff1100c10001000000000000007900000000fe0000e0000000000000000000" }
+  - name: "125-client_pyodbc-pyodbc"
+    match: { rpc: { procedure: sp_tables } }
+    database: northwind
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "ff1100c1000100000000000000810500000000000900a780000904d000340f5400410042004c0045005f005100550041004c0049004600490045005200000000000900a780000904d000340b5400410042004c0045005f004f0057004e0045005200000000000900a780000904d000340a5400410042004c0045005f004e0041004d004500000000000900a720000904d000340a5400410042004c0045005f005400590050004500000000000900a7fe000904d0003407520045004d00410052004b005300d21009006e6f72746877696e64030064626f0900736869706d656e747305005441424c45d21009006e6f72746877696e64030064626f0c00737973646174616261736573040056494557ff1100c10002000000000000007900000000fe0000e0000000000000000000" }
+  - name: "126-rpc-rpc_other"
+    match: { rpc: { procedure: sp_cursoropen, statement: { normalized: "SELECT 1 AS n" } } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "only READ ONLY cursors are supported", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "127-login-version_71"
+    match: { batch: { normalized: "SELECT 1 AS n" } }
+    database: master
+    response:
+      - col_metadata:
+          columns:
+            - { name: "n", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 1 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "128-client_pytds-pytds"
+    match: { batch: { normalized: "SELECT 1 AS n" } }
+    database: northwind
+    response:
+      - col_metadata:
+          columns:
+            - { name: "n", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 1 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "129-login-packet_size_0"
+    match: { batch: { normalized: "SELECT REPLICATE('x', 9000) AS filler" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "810100000000000900a7ffff0904d0003406660069006c006c0065007200d12823000000000000cd0f000078787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878f40f000078787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878670300007878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787878787800000000fd1000c1000100000000000000" }
+  - name: "130-malformed-ignored_message"
+    match: { batch: { normalized: "SELECT 2 AS n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "n", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ 2 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "131-client_sqlcmd_query-sqlcmd_query"
+    match: { batch: { normalized: "SET NOCOUNT ON; SELECT @@SERVERNAME, DB_NAME()" } }
+    database: northwind
+    response:
+      - done: { status: 1, curcmd: 2, rowcount: 0 }
+      - col_metadata:
+          columns:
+            - { name: "servername", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+            - { name: "db_name", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "BABELFISH", "northwind" ]
+      - done: { status: 0, curcmd: 193, rowcount: 1 }
+  - name: "132-client_impacket-impacket"
+    match: { batch: { normalized: "select system_user + SPACE(2) + current_user as \"username\"\r\n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "username", flags: 9, sql_type: { varchar_max: { collation: "0904d00034" } } }
+      - row: [ "{user}  dbo" ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "133-client_impacket-impacket"
+    match: { batch: { normalized: "select name, is_trustworthy_on from sys.databases\r\n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "is_trustworthy_on", flags: 9, sql_type: bitn }
+      - row: [ "master", 0 ]
+      - row: [ "tempdb", 0 ]
+      - row: [ "msdb", 0 ]
+      - row: [ "northwind", 0 ]
+      - done: { status: 16, curcmd: 193, rowcount: 4 }
+  - name: "134-client_impacket-impacket"
+    match: { batch: { normalized: "select r.name,r.type_desc,r.is_disabled, sl.sysadmin, sl.securityadmin, sl.serveradmin, sl.setupadmin, sl.processadmin, sl.diskadmin, sl.dbcreator, sl.bulkadmin from  master.sys.server_principals r left join master.sys.syslogins sl on sl.sid = r.sid where r.type in ('S','E','X','U','G')\r\n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "type_desc", flags: 9, sql_type: { nvarchar: { len: 120, collation: "0904d00034" } } }
+            - { name: "is_disabled", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "sysadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "securityadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "serveradmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "setupadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "processadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "diskadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "dbcreator", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "bulkadmin", flags: 9, sql_type: { intn: { len: 4 } } }
+      - row: [ "babelfish_user", "SQL_LOGIN", 0, 1, 1, 0, 0, 0, 0, 1, 0 ]
+      - done: { status: 16, curcmd: 193, rowcount: 1 }
+  - name: "135-client_impacket-impacket"
+    match: { batch: { normalized: "EXEC sp_helplinkedsrvlogin\r\n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "Linked Server", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "Local Login", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "Is Self Mapping", flags: 9, sql_type: { intn: { len: 2 } } }
+            - { name: "Remote Login", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 0 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "136-client_impacket-impacket"
+    match: { batch: { normalized: "EXEC sp_helpuser\r\n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "UserName", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "RoleName", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "LoginName", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "DefDBName", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "DefSchemaName", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "UserID", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "SID", flags: 9, sql_type: { varbinary: { len: 85 } } }
+      - row: [ "dbo", "db_owner", "babelfish_user", ~, "dbo", 19909, { hex: "00004000" } ]
+      - row: [ "guest", "public", ~, ~, "guest", 19934, { hex: "00000000" } ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 2 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "137-client_impacket-impacket"
+    match: { batch: { normalized: "SELECT name [Database], suser_sname(owner_sid) [Owner] FROM sys.databases\r\n" } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "Database", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "Owner", flags: 9, sql_type: { nvarchar_max: { collation: "0904d00034" } } }
+      - row: [ "master", "babelfish_user" ]
+      - row: [ "tempdb", "babelfish_user" ]
+      - row: [ "msdb", "babelfish_user" ]
+      - row: [ "northwind", "babelfish_user" ]
+      - done: { status: 16, curcmd: 193, rowcount: 4 }
+  - name: "138-client_impacket-impacket"
+    match: { batch: { normalized: "exec master..xp_cmdshell 'whoami'\r\n" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure dbo.xp_cmdshell(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "139-client_impacket-impacket"
+    match: { batch: { normalized: "exec master.dbo.sp_configure 'show advanced options',1;RECONFIGURE;exec master.dbo.sp_configure 'xp_cmdshell', 1;RECONFIGURE;\r\n" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'RECONFIGURE' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "140-client_impacket-impacket"
+    match: { batch: { normalized: "exec master.sys.xp_dirtree '\\\\192.0.2.10\\share',1,1\r\n" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure sys.xp_dirtree(unknown, integer, integer) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: "141-client_pytds-pytds"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT * FROM dbo.shipments WHERE id = @P1" } } }
+    database: northwind
+    response:
+      - col_metadata:
+          columns:
+            - { name: "id", flags: 9, sql_type: { intn: { len: 4 } } }
+            - { name: "reference", flags: 9, sql_type: { nvarchar: { len: 64, collation: "0904d00034" } } }
+            - { name: "customer", flags: 9, sql_type: { nvarchar: { len: 128, collation: "0904d00034" } } }
+            - { name: "status", flags: 9, sql_type: { nvarchar: { len: 32, collation: "0904d00034" } } }
+            - { name: "shipped", flags: 9, sql_type: { datetimn: { len: 8 } } }
+      - row: [ 1, "NWT-2026-0312", "Kestrel Analytics", "delivered", { hex: "0bb40000e0749b00" } ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "142-client_pytds-pytds"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT name FROM sys.databases WHERE name = @P1" } } }
+    response:
+      - col_metadata:
+          columns:
+            - { name: "name", flags: 9, sql_type: { varchar: { len: 128, collation: "0904d00034" } } }
+      - row: [ "master" ]
+      - done_in_proc: { status: 17, curcmd: 193, rowcount: 1 }
+      - return_status: 0
+      - done_proc: { status: 0, curcmd: 224, rowcount: 0 }
+  - name: "143-client_pytds-pytds"
+    match: { rpc: { procedure: sp_executesql, statement: { normalized: "SELECT * FROM nope WHERE x = @P1" } } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "e30b000a00081000000000000000aa5c00690a000201101e00720065006c006100740069006f006e00200022006e006f00700065002200200064006f006500730020006e006f0074002000650078006900730074000942004100420045004c0046004900530048000001000000fe020002000000000000000000" }
+  - name: "144-client_pyodbc-pyodbc"
+    match: { batch: { normalized: "sp_datatype_info_100 12,3" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "811400000000000900a7ffff0904d000340954005900500045005f004e0041004d00450000000000090026040944004100540041005f00540059005000450000000000090026080950005200450043004900530049004f004e00000000000900a7ffff0904d000340e4c00490054004500520041004c005f00500052004500460049005800000000000900a7ffff0904d000340e4c00490054004500520041004c005f00530055004600460049005800000000000900af14000904d000340d6300720065006100740065005f0070006100720061006d0073000000000009002604084e0055004c004c00410042004c00450000000000090026040e43004100530045005f00530045004e0053004900540049005600450000000000090026040a530045004100520043004800410042004c00450000000000090026041255004e005300490047004e00450044005f004100540054005200490042005500540045000000000009002604054d004f004e004500590000000000090026040e4100550054004f005f0049004e004300520045004d0045004e005400000000000900a7ffff0904d000340f4c004f00430041004c005f0054005900500045005f004e0041004d00450000000000090026040d4d0049004e0049004d0055004d005f005300430041004c00450000000000090026040d4d004100580049004d0055004d005f005300430041004c00450000000000090026040d530051004c005f0044004100540041005f005400590050004500000000000900260410530051004c005f004400410054004500540049004d0045005f0053005500420000000000090026040e4e0055004d005f0050005200450043005f005200410044004900580000000000090026041249004e00540045005200560041004c005f0050005200450043004900530049004f004e0000000000090026040855005300450052005400590050004500d2006a070700000000000000070000007661726368617200000000040c00000008401f0000000000000100000000000000010000002700000000010000000000000001000000270000000014006d6178206c656e6774682020202020202020202004010000000401000000040300000004000000000700000000000000070000007661726368617200000000040c0000000402000000ff1100c10001000000000000007900000000fe0000e0000000000000000000" }
+  - name: "145-client_pyodbc-pyodbc"
+    match: { batch: { normalized: "sp_datatype_info_100 -9,3" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "811400000000000900a7ffff0904d000340954005900500045005f004e0041004d00450000000000090026040944004100540041005f00540059005000450000000000090026080950005200450043004900530049004f004e00000000000900a7ffff0904d000340e4c00490054004500520041004c005f00500052004500460049005800000000000900a7ffff0904d000340e4c00490054004500520041004c005f00530055004600460049005800000000000900af14000904d000340d6300720065006100740065005f0070006100720061006d0073000000000009002604084e0055004c004c00410042004c00450000000000090026040e43004100530045005f00530045004e0053004900540049005600450000000000090026040a530045004100520043004800410042004c00450000000000090026041255004e005300490047004e00450044005f004100540054005200490042005500540045000000000009002604054d004f004e004500590000000000090026040e4100550054004f005f0049004e004300520045004d0045004e005400000000000900a7ffff0904d000340f4c004f00430041004c005f0054005900500045005f004e0041004d00450000000000090026040d4d0049004e0049004d0055004d005f005300430041004c00450000000000090026040d4d004100580049004d0055004d005f005300430041004c00450000000000090026040d530051004c005f0044004100540041005f005400590050004500000000000900260410530051004c005f004400410054004500540049004d0045005f0053005500420000000000090026040e4e0055004d005f0050005200450043005f005200410044004900580000000000090026041249004e00540045005200560041004c005f0050005200450043004900530049004f004e0000000000090026040855005300450052005400590050004500d2006a070800000000000000080000006e766172636861720000000004f7ffffff08a00f0000000000000200000000000000020000004e2700000000010000000000000001000000270000000014006d6178206c656e6774682020202020202020202004010000000401000000040300000004000000000800000000000000080000006e766172636861720000000004f7ffffff0400000000d2206a070700000000000000070000007379736e616d650000000004f7ffffff0880000000000000000200000000000000020000004e2700000000010000000000000001000000270000000004000000000401000000040300000004000000000700000000000000070000007379736e616d650000000004f7ffffff0412000000ff1100c10002000000000000007900000000fe0000e0000000000000000000" }
+  - name: "146-client_pyodbc-pyodbc"
+    match: { batch: { normalized: "sp_datatype_info_100 -3,3" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "811400000000000900a7ffff0904d000340954005900500045005f004e0041004d00450000000000090026040944004100540041005f00540059005000450000000000090026080950005200450043004900530049004f004e00000000000900a7ffff0904d000340e4c00490054004500520041004c005f00500052004500460049005800000000000900a7ffff0904d000340e4c00490054004500520041004c005f00530055004600460049005800000000000900af14000904d000340d6300720065006100740065005f0070006100720061006d0073000000000009002604084e0055004c004c00410042004c00450000000000090026040e43004100530045005f00530045004e0053004900540049005600450000000000090026040a530045004100520043004800410042004c00450000000000090026041255004e005300490047004e00450044005f004100540054005200490042005500540045000000000009002604054d004f004e004500590000000000090026040e4100550054004f005f0049004e004300520045004d0045004e005400000000000900a7ffff0904d000340f4c004f00430041004c005f0054005900500045005f004e0041004d00450000000000090026040d4d0049004e0049004d0055004d005f005300430041004c00450000000000090026040d4d004100580049004d0055004d005f005300430041004c00450000000000090026040d530051004c005f0044004100540041005f005400590050004500000000000900260410530051004c005f004400410054004500540049004d0045005f0053005500420000000000090026040e4e0055004d005f0050005200450043005f005200410044004900580000000000090026041249004e00540045005200560041004c005f0050005200450043004900530049004f004e0000000000090026040855005300450052005400590050004500d2106a0709000000000000000900000076617262696e6172790000000004fdffffff08401f00000000000002000000000000000200000030780000000014006d6178206c656e67746820202020202020202020040100000004000000000402000000040000000009000000000000000900000076617262696e6172790000000004fdffffff0404000000ff1100c10001000000000000007900000000fe0000e0000000000000000000" }
+  - name: "147-client_pyodbc-pyodbc"
+    match: { batch: { normalized: "sp_datatype_info_100 93,3" } }
+    min_tds_version: 0x72000000
+    response:
+      - raw: { hex: "811400000000000900a7ffff0904d000340954005900500045005f004e0041004d00450000000000090026040944004100540041005f00540059005000450000000000090026080950005200450043004900530049004f004e00000000000900a7ffff0904d000340e4c00490054004500520041004c005f00500052004500460049005800000000000900a7ffff0904d000340e4c00490054004500520041004c005f00530055004600460049005800000000000900af14000904d000340d6300720065006100740065005f0070006100720061006d0073000000000009002604084e0055004c004c00410042004c00450000000000090026040e43004100530045005f00530045004e0053004900540049005600450000000000090026040a530045004100520043004800410042004c00450000000000090026041255004e005300490047004e00450044005f004100540054005200490042005500540045000000000009002604054d004f004e004500590000000000090026040e4100550054004f005f0049004e004300520045004d0045004e005400000000000900a7ffff0904d000340f4c004f00430041004c005f0054005900500045005f004e0041004d00450000000000090026040d4d0049004e0049004d0055004d005f005300430041004c00450000000000090026040d4d004100580049004d0055004d005f005300430041004c00450000000000090026040d530051004c005f0044004100540041005f005400590050004500000000000900260410530051004c005f004400410054004500540049004d0045005f0053005500420000000000090026040e4e0055004d005f0050005200450043005f005200410044004900580000000000090026041249004e00540045005200560041004c005f0050005200450043004900530049004f004e0000000000090026040855005300450052005400590050004500d2000a060900000000000000090000006461746574696d653200000000045d000000081b000000000000000100000000000000010000002700000000010000000000000001000000270000000014007363616c6520202020202020202020202020202004010000000400000000040300000004000000000900000000000000090000006461746574696d65320000000004000000000407000000040900000004030000000400000000d2200a060800000000000000080000006461746574696d6500000000045d0000000817000000000000000100000000000000010000002700000000010000000000000001000000270000000004010000000400000000040300000004000000000800000000000000080000006461746574696d65000000000403000000040300000004090000000403000000040c000000d2200a060d000000000000000d000000736d616c6c6461746574696d6500000000045d0000000810000000000000000100000000000000010000002700000000010000000000000001000000270000000004010000000400000000040300000004000000000d000000000000000d000000736d616c6c6461746574696d650000000004000000000400000000040900000004030000000416000000ff1100c10003000000000000007900000000fe0000e0000000000000000000" }
+  - name: "148-client_pyodbc-pyodbc"
+    match: { rpc: { procedure: sp_prepexec, statement: { normalized: "SELECT * FROM dbo.shipments WHERE id = @P1" } } }
+    database: northwind
+    min_tds_version: 0x72000000
+    response:
+      - raw:
+          hex: "81050000000000090026040269006400000000000900e740000904d00034097200650066006500720065006e0063006500000000000900e780000904d000340863007500730074006f006d0065007200000000000900e720000904d00034067300740061007400750073000000000009006f08077300680069007000700065006400d104010000001a004e00570054002d0032003000320036002d00300033003100320022004b00650073007400720065006c00200041006e0061006c00790074006900630073001200640065006c00690076006500720065006400080bb40000e0749b00ff1100c10001000000000000007900000000ac0000000100000000090026040401000000fe0000e0000000000000000000"
+          substitutions:
+            - { offset: 261, encoding: u32_le, value: "{handle}" }
+  - name: "149-client_pyodbc-pyodbc"
+    match: { rpc: { procedure: sp_prepexec, statement: { normalized: "SELECT * FROM nope WHERE x = @P1" } } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "relation \"nope\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done_proc: { status: 2, curcmd: 2, rowcount: 0 }
+  - name: unknown-property
+    match: { batch: { pattern: "^SELECT SERVERPROPERTY\\(N?'[^']*'\\)$" } }
+    response:
+      - raw: { hex: "81010000000000090062491f00000e730065007200760065007200700072006f0070006500720074007900d109000000e7070904d000340000fd1000c1000100000000000000" }
+    source: miss
+  - name: unknown-table
+    match: { batch: { pattern: "^SELECT \\* FROM ([A-Z0-9_#]+(?:\\.[A-Z0-9_#]*)*)$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "relation \"{match1_lower}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: waitfor
+    match: { batch: { pattern: "^WAITFOR\\b" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'WAITFOR' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: reconfigure
+    match: { batch: { pattern: "^RECONFIGURE\\b" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "'RECONFIGURE' is not currently supported in Babelfish", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: master-procedure-text
+    match: { batch: { pattern: "^EXEC(?:UTE)? MASTER\\.\\.([A-Z0-9_]+(?:\\.[A-Z0-9_]*)*) N?'(?:[^']|'')*'$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure dbo.{match1_lower}(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: unknown-procedure-bare
+    match: { batch: { pattern: "^EXEC(?:UTE)? ([A-Z0-9_]+(?:\\.[A-Z0-9_]*)*)$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure {match1_lower}() does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: unknown-procedure-text
+    match: { batch: { pattern: "^EXEC(?:UTE)? ([A-Z0-9_]+(?:\\.[A-Z0-9_]*)*) N?'(?:[^']|'')*'$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure {match1_lower}(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: unknown-procedure-number
+    match: { batch: { pattern: "^EXEC(?:UTE)? ([A-Z0-9_]+(?:\\.[A-Z0-9_]*)*) [0-9]+$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure {match1_lower}(integer) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: unknown-statement-number
+    match: { batch: { pattern: "^([A-Z_][A-Z0-9_]*) [0-9]+$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure {match1_lower}(integer) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: unknown-statement-word
+    match: { batch: { pattern: "^([A-Z_][A-Z0-9_]*) [A-Z_][A-Z0-9_]*$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "procedure {match1_lower}(unknown) does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss
+  - name: unknown-column
+    match: { batch: { pattern: "^SELECT ([A-Z_][A-Z0-9_]*)$" } }
+    response:
+      - error: { number: 33557097, state: 1, class: 16, message: "column \"{match1_lower}\" does not exist", server: "{server}", procedure: "", line: 1 }
+      - done: { status: 2, curcmd: 2, rowcount: 0 }
+    source: miss

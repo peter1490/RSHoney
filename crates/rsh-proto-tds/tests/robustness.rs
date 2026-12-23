@@ -10,7 +10,9 @@ use common::*;
 use proptest::prelude::*;
 use rsh_proto_tds::codec::packet::{frame, ptype};
 use rsh_proto_tds::codec::prelogin::encrypt;
-use rsh_proto_tds::{TdsPersona, TdsSummary, serve_connection};
+use rsh_proto_tds::codec::request::{ProcRef, RpcParam, encode_rpc_call, encode_sql_batch};
+use rsh_proto_tds::codec::types::{RawValue, TypeInfo, code};
+use rsh_proto_tds::{RecordedResponder, TdsPersona, TdsServices, TdsSummary, serve_connection};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn runtime() -> tokio::runtime::Runtime {
@@ -23,8 +25,16 @@ fn runtime() -> tokio::runtime::Runtime {
 
 /// Feeds `input` (in chunks), closes the write side, drains replies, and returns the summary.
 async fn feed(persona: Arc<TdsPersona>, prefix: Vec<u8>, input: Vec<u8>) -> TdsSummary {
+    feed_with(services().0, persona, prefix, input).await
+}
+
+async fn feed_with(
+    s: TdsServices,
+    persona: Arc<TdsPersona>,
+    prefix: Vec<u8>,
+    input: Vec<u8>,
+) -> TdsSummary {
     let (client, server) = tokio::io::duplex(1 << 16);
-    let (s, _log) = services();
     let s = s.with_token_exchange(Arc::new(FakeTokens::default()));
     let h = tokio::spawn(serve_connection(
         server,
@@ -152,6 +162,91 @@ proptest! {
         prefix.extend(login);
         let summary = runtime().block_on(feed(beta(), prefix, Vec::new()));
         prop_assert!(summary.peak_buffered <= bound(&beta()));
+    }
+}
+
+fn captured(name: &str) -> String {
+    let path = format!(
+        "{}/tests/fixtures/captured-babelfish-5.4.0/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(path).expect("fixture readable")
+}
+
+/// Batches and calls that reach what the captured persona switches on: counted prepared
+/// handles and transactions, `SET` forms, patterns with a capture and odd lengths.
+fn captured_message() -> impl Strategy<Value = Vec<u8>> {
+    let batch = "(set (nocount on|language french|lock_timeout -1|rowcount [0-9]{1,30})|use [a-z]{0,8}|commit|rollback|begin tran|select @@trancount|select \\* from [a-zA-Z_]{0,40}|exec [a-z_.]{0,30}|select serverproperty\\('[a-z]{0,20}'\\))(; ?(set nocount on|commit))?"
+        .prop_map(|s| encode_sql_batch(Some(&[]), &s));
+    let odd = prop::collection::vec(any::<u8>(), 0..80).prop_map(|tail| {
+        let mut out = encode_sql_batch(Some(&[]), "");
+        out.extend(tail);
+        out
+    });
+    let call = (
+        prop::sample::select(vec![2u16, 10, 11, 12, 13, 15, 99]),
+        prop::collection::vec(any::<i32>(), 0..4),
+        prop::collection::vec(any::<u8>(), 0..40),
+    )
+        .prop_map(|(id, numbers, tail)| {
+            let params: Vec<RpcParam> = numbers
+                .into_iter()
+                .map(|n| RpcParam {
+                    name: String::new(),
+                    status: 0,
+                    type_info: TypeInfo::ByteLen {
+                        ty: code::INTN,
+                        len: 4,
+                    },
+                    value: RawValue::new(n.rem_euclid(5).to_le_bytes().to_vec()),
+                })
+                .collect();
+            let mut out = encode_sql_batch(Some(&[]), "");
+            out.extend(encode_rpc_call(&ProcRef::Id { id }, 0, &params).expect("encodes"));
+            out.extend(tail);
+            out
+        });
+    let tm = (
+        prop::sample::select(vec![0u16, 1, 5, 6, 7, 8, 9, 200]),
+        prop::collection::vec(any::<u8>(), 0..20),
+    )
+        .prop_map(|(kind, tail)| {
+            let mut out = encode_sql_batch(Some(&[]), "");
+            out.extend(kind.to_le_bytes());
+            out.extend(tail);
+            out
+        });
+    prop_oneof![
+        batch.prop_map(|p| (ptype::SQL_BATCH, p)),
+        odd.prop_map(|p| (ptype::SQL_BATCH, p)),
+        call.prop_map(|p| (ptype::RPC, p)),
+        tm.prop_map(|p| (ptype::TRANSACTION_MANAGER, p)),
+    ]
+    .prop_map(|(ty, payload)| frame(ty, 0x01, &payload, 4096, 0, 1).0)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, ..ProptestConfig::default() })]
+
+    #[test]
+    fn the_captured_persona_takes_what_reaches_its_options(msgs in prop::collection::vec(captured_message(), 0..24)) {
+        let p = Arc::new(TdsPersona::from_yaml(&captured("persona.yaml")).expect("persona loads"));
+        let responder = RecordedResponder::from_yaml(&captured("exchanges.yaml")).expect("exchanges load");
+        let b = bound(&p);
+        let s = services().0.with_responder(Arc::new(responder));
+        let summary = runtime().block_on(feed_with(s, p, login_prefix("sa", "alpha-pass"), msgs.concat()));
+        prop_assert!(summary.authenticated);
+        prop_assert!(summary.peak_buffered <= b);
+    }
+
+    #[test]
+    fn arbitrary_bytes_to_the_captured_persona(bytes in prop::collection::vec(any::<u8>(), 0..2048), logged in any::<bool>()) {
+        let p = Arc::new(TdsPersona::from_yaml(&captured("persona.yaml")).expect("persona loads"));
+        let prefix = if logged { login_prefix("sa", "alpha-pass") } else { Vec::new() };
+        let b = bound(&p);
+        let summary = runtime().block_on(feed(p, prefix, bytes));
+        prop_assert!(summary.peak_buffered <= b);
+        prop_assert_eq!(summary.authenticated, logged);
     }
 }
 

@@ -153,6 +153,17 @@ pub fn frame(
     (out, id)
 }
 
+/// Gives every packet of a framed message the same identifier.
+pub(crate) fn set_packet_ids(framed: &mut [u8], id: u8) {
+    let mut at = 0;
+    while let Some(h) = framed.get(at..).and_then(PacketHeader::parse) {
+        if let Some(b) = framed.get_mut(at + 6) {
+            *b = id;
+        }
+        at = at.saturating_add(usize::from(h.length).max(HEADER_LEN));
+    }
+}
+
 /// A reassembled client message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Message {

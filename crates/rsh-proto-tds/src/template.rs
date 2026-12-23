@@ -21,6 +21,15 @@
 //! | `{packet_size}`, `{old_packet_size}` | negotiated and initial packet size |
 //! | `{spid}` | session identifier |
 //! | `{rows}` | rows received by the bulk load being answered |
+//! | `{request_first_byte}` | first payload byte of the unexpected message being answered, as C prints a signed char with `%02x` |
+//! | `{requested_language}` | language named in the login record (capped) |
+//! | `{requested_packet_size}` | packet size the login record asked for |
+//! | `{procedure}` | procedure of the RPC call being answered, lower case (capped) |
+//! | `{handle}` | prepared-statement handle of the RPC call being answered |
+//! | `{trancount}` | open transactions of this session |
+//! | `{request_type}` | type of the transaction-manager request being answered |
+//! | `{param_number}`, `{param_name}`, `{param_type}` | the RPC parameter of an unknown type (the name capped) |
+//! | `{match1}`, `{match1_lower}` | first capture group of the descriptor `pattern` that matched (capped) |
 //! | `{unix_time}` | seconds since the epoch ([`rsh_base::Env`]) |
 //! | `{rand_hex:N}`, `{rand_digits:N}` | N random hexadecimal digits or digits (1–64) |
 
@@ -63,6 +72,18 @@ enum Var {
     OldPacketSize,
     Spid,
     Rows,
+    RequestFirstByte,
+    RequestedLanguage,
+    RequestedPacketSize,
+    Procedure,
+    Handle,
+    Trancount,
+    RequestType,
+    ParamNumber,
+    ParamName,
+    ParamType,
+    Match1,
+    Match1Lower,
     UnixTime,
     RandHex(u8),
     RandDigits(u8),
@@ -108,6 +129,18 @@ fn parse_var(name: &str) -> Option<Var> {
         "old_packet_size" => Var::OldPacketSize,
         "spid" => Var::Spid,
         "rows" => Var::Rows,
+        "request_first_byte" => Var::RequestFirstByte,
+        "requested_language" => Var::RequestedLanguage,
+        "requested_packet_size" => Var::RequestedPacketSize,
+        "procedure" => Var::Procedure,
+        "handle" => Var::Handle,
+        "trancount" => Var::Trancount,
+        "request_type" => Var::RequestType,
+        "param_number" => Var::ParamNumber,
+        "param_name" => Var::ParamName,
+        "param_type" => Var::ParamType,
+        "match1" => Var::Match1,
+        "match1_lower" => Var::Match1Lower,
         "unix_time" => Var::UnixTime,
         other => {
             let (kind, n) = other.split_once(':')?;
@@ -264,6 +297,28 @@ pub struct Vars {
     pub spid: String,
     /// `{rows}`.
     pub rows: String,
+    /// `{request_first_byte}`.
+    pub request_first_byte: String,
+    /// `{requested_language}` (attacker input).
+    pub requested_language: String,
+    /// `{requested_packet_size}` (decimal; empty before the login record).
+    pub requested_packet_size: String,
+    /// `{procedure}` (attacker input).
+    pub procedure: String,
+    /// `{handle}`.
+    pub handle: String,
+    /// `{trancount}`.
+    pub trancount: String,
+    /// `{request_type}`.
+    pub request_type: String,
+    /// `{param_number}`.
+    pub param_number: String,
+    /// `{param_name}` (attacker input).
+    pub param_name: String,
+    /// `{param_type}`.
+    pub param_type: String,
+    /// `{match1}` and `{match1_lower}` (attacker input).
+    pub match1: String,
 }
 
 impl Vars {
@@ -277,7 +332,7 @@ impl Vars {
             Var::Database => out.push_str(&cap(&self.database)),
             Var::OldDatabase => out.push_str(&cap(&self.old_database)),
             Var::RequestedDatabase => out.push_str(&cap(&self.requested_database)),
-            Var::Language => out.push_str(&self.language),
+            Var::Language => out.push_str(&cap(&self.language)),
             Var::App => out.push_str(&cap(&self.app)),
             Var::ClientHost => out.push_str(&cap(&self.client_host)),
             Var::ClientIp => out.push_str(&self.client_ip),
@@ -288,6 +343,18 @@ impl Vars {
             Var::OldPacketSize => out.push_str(&self.old_packet_size),
             Var::Spid => out.push_str(&self.spid),
             Var::Rows => out.push_str(&self.rows),
+            Var::RequestFirstByte => out.push_str(&self.request_first_byte),
+            Var::RequestedLanguage => out.push_str(&cap(&self.requested_language)),
+            Var::RequestedPacketSize => out.push_str(&self.requested_packet_size),
+            Var::Procedure => out.push_str(&cap(&self.procedure.to_lowercase())),
+            Var::Handle => out.push_str(&self.handle),
+            Var::Trancount => out.push_str(&self.trancount),
+            Var::RequestType => out.push_str(&self.request_type),
+            Var::ParamNumber => out.push_str(&self.param_number),
+            Var::ParamName => out.push_str(&cap(&self.param_name)),
+            Var::ParamType => out.push_str(&self.param_type),
+            Var::Match1 => out.push_str(&cap(&self.match1)),
+            Var::Match1Lower => out.push_str(&cap(&self.match1.to_lowercase())),
             Var::UnixTime => out.push_str(&rsh_base::unix_seconds(env).to_string()),
             Var::RandHex(n) => {
                 let mut b = vec![0u8; usize::from(n)];

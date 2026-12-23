@@ -72,6 +72,16 @@ fn set_statement(toks: &[Token]) -> Option<Vec<(String, String)>> {
         }
         return Some(names.into_iter().map(|n| (n, last.value.clone())).collect());
     }
+    // A signed number, as in `SET LOCK_TIMEOUT -1`.
+    if let [_, sign, number] = toks
+        && (sign.is_punct('-') || sign.is_punct('+'))
+        && number.kind == Kind::Number
+    {
+        return Some(vec![(
+            first.value.clone(),
+            format!("{}{}", sign.value, number.raw),
+        )]);
+    }
     if toks.len() == 2
         && matches!(
             toks[1].kind,
@@ -119,6 +129,15 @@ fn tran_tail_ok(rest: &[Token]) -> bool {
         }
         _ => false,
     }
+}
+
+/// The number of `SET` statements in a batch that [`builtin`] reads as
+/// [`Builtin::SetOptions`].
+pub fn set_statement_count(tokens: &[Token]) -> usize {
+    split_semicolons(tokens)
+        .iter()
+        .map(|stmt| stmt.iter().filter(|t| t.is_word("SET")).count())
+        .sum()
 }
 
 /// Recognises a whole batch as one of the built-in forms.

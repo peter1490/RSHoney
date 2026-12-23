@@ -14,10 +14,13 @@ use crate::SERVICE;
 use crate::TdsSummary;
 use crate::codec::bulk::{self, BulkLimits};
 use crate::codec::login7::{self, FedAuthRequest, Login7, LoginLimits, fedauth_library};
-use crate::codec::packet::{Assembler, HEADER_LEN, Message, PacketHeader, frame, ptype, status};
+use crate::codec::packet::{
+    Assembler, HEADER_LEN, Message, PacketHeader, frame, ptype, set_packet_ids, status,
+};
 use crate::codec::prelogin;
 use crate::codec::request::{
-    RpcLimits, parse_fed_auth_token, parse_rpc, parse_sql_batch, parse_transaction_manager, tm,
+    ProcRef, RpcCall, RpcLimits, parse_fed_auth_token, parse_rpc, parse_sql_batch,
+    parse_transaction_manager, proc_name_for_id, tm,
 };
 use crate::codec::smp::{self, flags as smp_flags};
 use crate::codec::token::{TokenWriter, is_wide};
@@ -29,14 +32,14 @@ use crate::events::{
 };
 use crate::handler::{RelayAnswer, RelayRequest, TdsHandler};
 use crate::persona::{
-    EncMode, Failure, HeaderSpid, MarsConfig, PacketIdMode, PreloginValue, Reaction, RelayMode,
-    StrictMode, TdsPersona,
+    EncMode, Failure, HeaderSpid, MarsConfig, OptionOrder, OptionWhen, PacketIdMode, PreloginValue,
+    Reaction, RelayMode, StrictMode, TdsPersona, Then, TypeReaction, Unlisted,
 };
 use crate::responder::{Answer, Request, RequestContext, SessionView, statement_of};
 use crate::spec::{LoginAckData, RenderCtx, TokenSpec, render};
 use crate::sql::classify::{CallArg, Fact, Input, ProcCall, classify};
 use crate::sql::lexer::{lex, normalize};
-use crate::sql::statements::{Builtin, builtin};
+use crate::sql::statements::{Builtin, builtin, set_statement_count};
 use crate::template::Vars;
 use crate::tls::{PacketTlsIo, PrefixedIo, SharedIo, TlsControl};
 use crate::wire::{Wire, WireError};
@@ -115,6 +118,17 @@ pub(crate) struct Session {
     mars: Option<Mars>,
     /// SMP session of the message being answered.
     mars_sid: Option<u16>,
+    /// A reaction left the connection open without anything more being said
+    /// ([`Then::Swallow`], [`Then::CloseOnNext`]).
+    deaf: Option<Then>,
+    /// Open transactions (`BEGIN` minus `COMMIT`; a `ROLLBACK` ends them all).
+    tran_depth: u32,
+    /// Prepared statements: handle and text, oldest first.
+    prepared: VecDeque<(u32, String)>,
+    /// The handle the next prepared statement gets.
+    next_handle: u32,
+    /// The descriptor the next counted transaction gets.
+    next_transaction: Option<u64>,
     gone: Option<Gone>,
 }
 
@@ -296,6 +310,26 @@ fn cap_bytes(b: &[u8]) -> Vec<u8> {
     b.get(..b.len().min(MAX_EVENT_BYTES))
         .unwrap_or(&[])
         .to_vec()
+}
+
+/// The credential a login record with a password presents.
+fn password_credential(login: &Login7) -> CapturedCredential {
+    CapturedCredential {
+        mechanism: "sql-login".into(),
+        username: non_empty(&login.username),
+        domain: non_empty(&login.database),
+        workstation: non_empty(&login.hostname),
+        secret: secret_of(&login.password),
+    }
+}
+
+/// A payload's first byte as C prints a signed `char` with `%02x`.
+fn c_char_hex(b: Option<u8>) -> String {
+    match b {
+        Some(b) if b >= 0x80 => format!("ffffff{b:02x}"),
+        Some(b) => format!("{b:02x}"),
+        None => "00".into(),
+    }
 }
 
 fn mechanism_of(token: &[u8]) -> Mechanism {
@@ -493,6 +527,11 @@ impl Session {
             mars_offered: false,
             mars: None,
             mars_sid: None,
+            deaf: None,
+            tran_depth: 0,
+            prepared: VecDeque::new(),
+            next_handle: 1,
+            next_transaction: None,
             gone: None,
             wire,
             shared,
@@ -773,7 +812,12 @@ impl Session {
         self.mars_sid = None;
         loop {
             let (deadline, what) = self.deadline(phase);
-            let max = self.persona.limits.max_packet_len;
+            let lim = &self.persona.limits;
+            let max = if lim.packet_len_is_packet_size {
+                usize::try_from(self.packet_size).unwrap_or(lim.max_packet_len)
+            } else {
+                lim.max_packet_len
+            };
             let sd = self.shutdown_fn();
             let pkt = self.wire.read_packet(deadline, max, sd).await;
             let (h, payload) = match pkt {
@@ -939,11 +983,12 @@ impl Session {
     async fn send(&mut self, payload: &[u8], stage: Stage) -> Flow<()> {
         let f = &self.persona.framing;
         let first = match f.packet_id {
-            PacketIdMode::PerMessage => f.first_packet_id,
+            PacketIdMode::PerMessage | PacketIdMode::Constant => f.first_packet_id,
             PacketIdMode::PerConnection => self.next_packet_id,
         };
+        let constant = f.packet_id == PacketIdMode::Constant;
         let size = usize::try_from(self.packet_size).unwrap_or(4096);
-        let (bytes, next) = frame(
+        let (mut bytes, next) = frame(
             ptype::TABULAR_RESULT,
             0,
             payload,
@@ -951,6 +996,9 @@ impl Session {
             self.header_spid(stage),
             first,
         );
+        if constant {
+            set_packet_ids(&mut bytes, first);
+        }
         self.next_packet_id = next;
         if self.gone.is_some() {
             return Ok(());
@@ -1003,8 +1051,48 @@ impl Session {
         if r.close && self.gone.is_none() {
             Err(EndReason::PolicyClose)
         } else {
+            if !r.then.is_continue() {
+                self.deaf = Some(r.then);
+            }
             Ok(())
         }
+    }
+
+    /// The reaction to a packet type that has no business before the login.
+    fn unexpected_reaction(&self, list: &[TypeReaction], ptype: u8) -> Reaction {
+        list.iter()
+            .find(|t| t.types.is_empty() || t.types.contains(&ptype))
+            .map_or_else(
+                || self.persona.prelogin.unexpected.clone(),
+                |t| t.reaction.clone(),
+            )
+    }
+
+    /// A message on a connection that nothing more is said to. A login record is still
+    /// recorded, as a credential nobody decided on.
+    async fn unheard(&mut self, msg: &Message) -> Flow<()> {
+        if msg.ptype == ptype::LOGIN7 {
+            let limits = LoginLimits {
+                max_features: self.persona.limits.max_features,
+            };
+            if let Ok(login) = login7::parse(&msg.payload, limits) {
+                let mut shown = login.clone();
+                shown.password.clear();
+                shown.change_password.clear();
+                self.emit(TdsEventKind::Login {
+                    raw_redacted: redact_login(&msg.payload, &login),
+                    login: Box::new(shown),
+                });
+                self.user = non_empty(&login.username);
+                if !login.integrated_security() && login.fed_auth().is_none() {
+                    self.decide(password_credential(&login), true).await;
+                }
+            }
+        }
+        if self.deaf == Some(Then::CloseOnNext) && self.gone.is_none() {
+            return Err(EndReason::PolicyClose);
+        }
+        Ok(())
     }
 
     // ---------------------------------------------------------------------------------------
@@ -1035,6 +1123,10 @@ impl Session {
         let mut pending_login: Option<Message> = None;
         loop {
             let msg = self.read_message(Phase::Login).await?;
+            if self.deaf.is_some() {
+                self.unheard(&msg).await?;
+                continue;
+            }
             match msg.ptype {
                 ptype::PRELOGIN => {
                     if self.handle_prelogin(&msg).await? {
@@ -1063,7 +1155,8 @@ impl Session {
                         AnomalyKind::UnexpectedPacket,
                         format!("type {other:#04x} before login"),
                     );
-                    let r = self.persona.prelogin.unexpected.clone();
+                    let list = &self.persona.prelogin.before_prelogin;
+                    let r = self.unexpected_reaction(list, other);
                     self.react(&r, Stage::Prelogin).await?;
                 }
             }
@@ -1088,6 +1181,10 @@ impl Session {
                 Some(m) => m,
                 None => self.read_message(Phase::Login).await?,
             };
+            if self.deaf.is_some() {
+                self.unheard(&msg).await?;
+                continue;
+            }
             match msg.ptype {
                 ptype::LOGIN7 => {
                     // After a refused login a client that is gone has no second try: the
@@ -1105,7 +1202,8 @@ impl Session {
                         AnomalyKind::UnexpectedPacket,
                         format!("type {other:#04x} before login"),
                     );
-                    let r = self.persona.prelogin.unexpected.clone();
+                    let list = &self.persona.prelogin.before_login;
+                    let r = self.unexpected_reaction(list, other);
                     self.react(&r, Stage::Login).await?;
                 }
             }
@@ -1175,7 +1273,8 @@ impl Session {
             self.persona.framing.first_packet_id,
             self.persona.limits.max_packet_len,
             t.accept_raw_records,
-        );
+        )
+        .constant_packet_id(self.persona.framing.packet_id == PacketIdMode::Constant);
         let summary = self.do_upgrade(Box::new(adapter), false).await?;
         ctl.finish_handshake();
         self.in_band_tls = true;
@@ -1197,13 +1296,25 @@ impl Session {
             Ok(p) => p,
             Err(e) => {
                 self.anomaly(AnomalyKind::MalformedPrelogin, e.to_string());
-                let r = self.persona.prelogin.on_malformed.clone();
+                let cfg = &self.persona.prelogin;
+                let r = match (&cfg.on_empty_payload, &cfg.on_unterminated) {
+                    (Some(r), _) if msg.payload.is_empty() => r,
+                    (_, Some(r)) if !prelogin::is_terminated(&msg.payload) => r,
+                    _ => &cfg.on_malformed,
+                }
+                .clone();
                 self.react(&r, Stage::Prelogin).await?;
                 return Ok(false);
             }
         };
         if !p.issues.is_empty() {
             self.anomaly(AnomalyKind::PreloginIrregular, p.issues.join("; "));
+        }
+        if p.options.is_empty()
+            && let Some(r) = self.persona.prelogin.on_empty.clone()
+        {
+            self.react(&r, Stage::Prelogin).await?;
+            return Ok(false);
         }
         let client_enc = p.encryption();
         self.emit(TdsEventKind::PreLogin {
@@ -1215,28 +1326,49 @@ impl Session {
             fed_auth_required: p.fed_auth_required(),
             prelogin: p.clone(),
         });
-        let (answer, mode) = self.persona.encryption.rule(client_enc);
+        let encryption = &self.persona.encryption;
+        let (answer, mode, reply) = match client_enc {
+            None if p.has(prelogin::option::ENCRYPTION) => encryption.unreadable(),
+            value => encryption.decide(value),
+        };
         self.emit(TdsEventKind::EncryptionNegotiated {
             client: client_enc,
             answer,
             mode,
         });
-        let mut options = Vec::new();
-        for item in &self.persona.prelogin.response {
-            if item.when == crate::persona::OptionWhen::ClientSent && !p.has(item.token) {
-                continue;
-            }
-            let value = match &item.value {
-                PreloginValue::Hex(h) => h.0.clone(),
-                PreloginValue::Encryption => vec![answer],
-                PreloginValue::Random { len } => {
-                    let mut v = vec![0u8; usize::from(*len)];
-                    self.env.fill_random(&mut v);
-                    v
-                }
-            };
-            options.push((item.token, value));
+        if !reply {
+            self.enc_mode = Some(mode);
+            return Err(EndReason::PolicyClose);
         }
+        let cfg = &self.persona.prelogin;
+        let value_of = |value: &PreloginValue| match value {
+            PreloginValue::Hex(h) => Some(h.0.clone()),
+            PreloginValue::Encryption => Some(vec![answer]),
+            PreloginValue::Random { len } => {
+                let mut v = vec![0u8; usize::from(*len)];
+                self.env.fill_random(&mut v);
+                Some(v)
+            }
+            PreloginValue::Omit => None,
+        };
+        let options: Vec<(u8, Vec<u8>)> = match cfg.order {
+            OptionOrder::Persona => cfg
+                .response
+                .iter()
+                .filter(|item| item.when != OptionWhen::ClientSent || p.has(item.token))
+                .filter_map(|item| Some((item.token, value_of(&item.value)?)))
+                .collect(),
+            OptionOrder::Client => p
+                .options
+                .iter()
+                .filter_map(
+                    |o| match cfg.response.iter().find(|item| item.token == o.token) {
+                        Some(item) => Some((o.token, value_of(&item.value)?)),
+                        None => (cfg.unlisted == Unlisted::Empty).then(|| (o.token, Vec::new())),
+                    },
+                )
+                .collect(),
+        };
         self.mars_offered = options
             .iter()
             .any(|(token, value)| *token == prelogin::option::MARS && value.first() == Some(&1));
@@ -1262,7 +1394,13 @@ impl Session {
             Ok(l) => l,
             Err(e) => {
                 self.anomaly(AnomalyKind::MalformedLogin, e.to_string());
-                let r = self.persona.login.malformed.clone();
+                let cfg = &self.persona.login;
+                let r = match (&cfg.malformed_empty, &cfg.malformed_short) {
+                    (Some(r), _) if msg.payload.is_empty() => r,
+                    (_, Some(r)) if msg.payload.len() < login7::FIXED_LEN_70 => r,
+                    _ => &cfg.malformed,
+                }
+                .clone();
                 self.react(&r, Stage::Login).await?;
                 return Ok(false);
             }
@@ -1290,6 +1428,8 @@ impl Session {
         self.vars.app = login.app_name.clone();
         self.vars.client_host = login.hostname.clone();
         self.vars.requested_database = login.database.clone();
+        self.vars.requested_language = login.language.clone();
+        self.vars.requested_packet_size = login.packet_size.to_string();
         self.user = non_empty(&login.username);
 
         let Some(version) = self.persona.login.version_for(login.tds_version) else {
@@ -1311,11 +1451,17 @@ impl Session {
         } else {
             return self.fail(FailureReason::BadPacketSize).await;
         };
+        let negotiated = (negotiated - negotiated % ps.multiple_of.max(1)).max(ps.min);
         self.vars.packet_size = negotiated.to_string();
 
-        let outcome = if login.integrated_security() {
+        let integrated = login.integrated_security()
+            && !(self.persona.login.sspi.ignore_empty && login.sspi.is_empty());
+        let outcome = if integrated {
             self.sspi_auth(&login).await?
-        } else if let Some(fa) = login.fed_auth() {
+        } else if let Some(fa) = login
+            .fed_auth()
+            .filter(|_| !self.persona.login.ignore_fedauth)
+        {
             self.fed_auth(&login, fa).await?
         } else {
             self.sql_auth(&login).await?
@@ -1410,6 +1556,14 @@ impl Session {
             FailureReason::UnknownDatabase => fl.unknown_database.clone(),
             FailureReason::UnsupportedVersion => fl.unsupported_version.clone(),
             FailureReason::BadPacketSize => fl.bad_packet_size.clone(),
+            FailureReason::EmptyPassword => fl
+                .empty_password
+                .clone()
+                .unwrap_or_else(|| fl.wrong_password.clone()),
+            FailureReason::PasswordChangeRefused => fl
+                .password_change
+                .clone()
+                .unwrap_or_else(|| fl.wrong_password.clone()),
             FailureReason::LockedOut => match &self.persona.login.lockout {
                 Some(l) => l.failure.clone(),
                 None => fl.wrong_password.clone(),
@@ -1469,19 +1623,22 @@ impl Session {
     }
 
     async fn sql_auth(&mut self, login: &Login7) -> Flow<Result<String, FailureReason>> {
-        let cred = CapturedCredential {
-            mechanism: "sql-login".into(),
-            username: non_empty(&login.username),
-            domain: non_empty(&login.database),
-            workstation: non_empty(&login.hostname),
-            secret: secret_of(&login.password),
-        };
+        let cred = password_credential(login);
         if login.username.is_empty() {
             self.decide(cred, true).await;
             return Ok(Err(FailureReason::EmptyUser));
         }
+        // Logins the server refuses whatever the policy would say.
+        let failures = &self.persona.login.failures;
+        let refused = if !login.change_password.is_empty() && failures.password_change.is_some() {
+            Some(FailureReason::PasswordChangeRefused)
+        } else if login.password.is_empty() && failures.empty_password.is_some() {
+            Some(FailureReason::EmptyPassword)
+        } else {
+            None
+        };
         let locked = self.locked_out(&login.username);
-        let decision = self.decide(cred, locked).await;
+        let decision = self.decide(cred, locked || refused.is_some()).await;
         if !login.change_password.is_empty() {
             let new_cred = CapturedCredential {
                 mechanism: "sql-login-new-password".into(),
@@ -1498,6 +1655,9 @@ impl Session {
         }
         if locked {
             return Ok(Err(FailureReason::LockedOut));
+        }
+        if let Some(reason) = refused {
+            return Ok(Err(reason));
         }
         Ok(match decision {
             AuthDecision::Accept { principal } => Ok(principal),
@@ -1674,10 +1834,14 @@ impl Session {
     }
 
     fn new_transaction(&mut self) {
-        let mut d = u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref()));
-        if d == 0 {
-            d = 1;
-        }
+        let d = match self.persona.session.transaction_ids {
+            Some(ids) => {
+                let d = self.next_transaction.unwrap_or(ids.first);
+                self.next_transaction = Some(d.saturating_add(ids.step));
+                d
+            }
+            None => u64::from_le_bytes(rsh_base::random_array::<8>(self.env.as_ref())).max(1),
+        };
         self.transaction = Some(d);
     }
 
@@ -1688,7 +1852,7 @@ impl Session {
             if self.messages > self.persona.limits.max_messages {
                 return Err(EndReason::MessageLimit);
             }
-            if msg.ignored {
+            if msg.ignored && self.persona.session.honour_ignore_status {
                 self.anomaly(
                     AnomalyKind::IgnoredMessage,
                     format!("type {:#04x}", msg.ptype),
@@ -1707,6 +1871,7 @@ impl Session {
                 self.vars.language = self.language.clone();
                 if msg.first_status & status::RESET_CONNECTION_SKIP_TRAN == 0 {
                     self.transaction = None;
+                    self.tran_depth = 0;
                 }
                 let specs = self.persona.session.reset_ack.clone();
                 prefix = self.render(&specs)?;
@@ -1732,6 +1897,7 @@ impl Session {
                         AnomalyKind::UnexpectedPacket,
                         format!("type {other:#04x} after login"),
                     );
+                    self.vars.request_first_byte = c_char_hex(msg.payload.first().copied());
                     let r = self.persona.session.unexpected.clone();
                     self.react(&r, Stage::Session).await?;
                 }
@@ -1830,8 +1996,9 @@ impl Session {
         d
     }
 
-    /// The builtin answer for state statements, if the batch is one.
-    fn builtin_answer(&mut self, b: Builtin) -> Flow<(Vec<u8>, &'static str)> {
+    /// The builtin answer for state statements, if the batch is one (`statements`: how many
+    /// `SET` statements it holds).
+    fn builtin_answer(&mut self, b: Builtin, statements: usize) -> Flow<(Vec<u8>, &'static str)> {
         let s = self.persona.session.clone();
         Ok(match b {
             Builtin::Use(db) => match self.persona.login.find_database(&db).map(str::to_owned) {
@@ -1846,6 +2013,9 @@ impl Session {
                 }
             },
             Builtin::SetOptions(opts) => {
+                let own_language = statements == 1
+                    && matches!(opts.as_slice(), [(k, v)] if k == "LANGUAGE"
+                        && v.eq_ignore_ascii_case(&self.persona.login.language));
                 for (k, v) in opts {
                     if k == "LANGUAGE" {
                         self.language = v.clone();
@@ -1857,19 +2027,46 @@ impl Session {
                         self.options.push((k, v));
                     }
                 }
-                (self.render(&s.set_batch)?, "builtin:set")
+                if let Some(specs) = s.set_language.as_deref().filter(|_| own_language) {
+                    (self.render(specs)?, "builtin:set-language")
+                } else {
+                    let mut out = Vec::new();
+                    if let Some(more) = &s.set_batch_more {
+                        for _ in 1..statements {
+                            if out.len() >= self.persona.limits.max_answer_bytes {
+                                break;
+                            }
+                            out.extend(self.render(more)?);
+                        }
+                    }
+                    out.extend(self.render(&s.set_batch)?);
+                    (out, "builtin:set")
+                }
             }
             Builtin::BeginTransaction => {
                 self.new_transaction();
+                self.tran_depth = self.tran_depth.saturating_add(1);
                 (self.render(&s.begin_transaction)?, "builtin:begin")
             }
             Builtin::Commit => {
-                let b = self.render(&s.commit_transaction)?;
-                self.transaction = None;
+                let specs = match &s.commit_without_transaction {
+                    Some(without) if self.tran_depth == 0 => without,
+                    _ => &s.commit_transaction,
+                };
+                let b = self.render(specs)?;
+                self.tran_depth = self.tran_depth.saturating_sub(1);
+                if self.tran_depth == 0 {
+                    self.transaction = None;
+                }
                 (b, "builtin:commit")
             }
             Builtin::Rollback => {
-                let b = self.render(&s.rollback_transaction)?;
+                let specs = match &s.rollback_without_transaction {
+                    Some(without) if self.tran_depth == 0 => without,
+                    _ => &s.rollback_transaction,
+                };
+                let b = self.render(specs)?;
+                self.tran_depth = 0;
                 self.transaction = None;
                 (b, "builtin:rollback")
             }
@@ -1877,6 +2074,7 @@ impl Session {
     }
 
     async fn ask_responder(&mut self, request: Request<'_>) -> Answer {
+        self.vars.trancount = self.tran_depth.to_string();
         let view = self.view();
         let handler = self.handler.clone();
         let ctx = RequestContext {
@@ -1919,11 +2117,24 @@ impl Session {
                 calls: Vec::new(),
             },
         );
+        let odd_length = self
+            .persona
+            .session
+            .batch_odd_length
+            .clone()
+            .filter(|_| batch.text_raw.len() % 2 == 1);
         let (bytes, answer) = match builtin(&lexed.tokens) {
             // Nothing is run or looked up for a client that is gone.
             _ if self.gone.is_some() => (Vec::new(), unanswered()),
+            _ if let Some(specs) = &odd_length => (
+                self.render(specs)?,
+                AnswerInfo {
+                    source: ResponseSource::Exact,
+                    rule: Some("builtin:odd-length".into()),
+                },
+            ),
             Some(b) => {
-                let (bytes, rule) = self.builtin_answer(b)?;
+                let (bytes, rule) = self.builtin_answer(b, set_statement_count(&lexed.tokens))?;
                 (
                     bytes,
                     AnswerInfo {
@@ -2064,7 +2275,15 @@ impl Session {
         let mut full = false;
         for call in &req.calls {
             let proc = call.proc.display_name();
-            let statement = statement_of(call);
+            let prepared = if gone || relayed_first.is_some() {
+                PreparedCall::Plain
+            } else {
+                self.prepared_call(call, &proc)
+            };
+            let statement = match &prepared {
+                PreparedCall::Execute(text) => Some(text.clone()),
+                _ => statement_of(call),
+            };
             let normalized = statement
                 .as_deref()
                 .map(|s| normalize(&lex(s, self.handler.classifier().max_tokens).tokens));
@@ -2126,6 +2345,32 @@ impl Session {
                 );
                 continue;
             }
+            self.vars.procedure.clone_from(&proc);
+            // What the engine answers itself.
+            let own = match (&prepared, &call.proc) {
+                _ if !call.complete && req.unknown_type.is_some() => {
+                    if let Some(u) = &req.unknown_type {
+                        self.vars.param_number = u.parameter.to_string();
+                        self.vars.param_name.clone_from(&u.name);
+                        self.vars.param_type = format!("{:02x}", u.data_type);
+                    }
+                    self.persona.session.rpc_unknown_type.clone()
+                }
+                (PreparedCall::UnknownHandle, _) => self
+                    .persona
+                    .session
+                    .prepared
+                    .as_ref()
+                    .map(|c| c.unknown_handle.clone()),
+                (_, ProcRef::Id { id }) if proc_name_for_id(*id).is_none() => {
+                    self.persona.session.unknown_proc_id.clone()
+                }
+                _ => None,
+            };
+            if let Some(specs) = own {
+                out.extend(self.render(&specs)?);
+                continue;
+            }
             let ans = self
                 .ask_responder(Request::Rpc {
                     call,
@@ -2145,7 +2390,8 @@ impl Session {
                     }
                 }
                 Answer::Miss => {
-                    let specs = self.persona.session.miss.clone();
+                    let session = &self.persona.session;
+                    let specs = session.rpc_miss.as_ref().unwrap_or(&session.miss).clone();
                     out.extend(self.render(&specs)?);
                     answer = AnswerInfo {
                         source: ResponseSource::Miss,
@@ -2194,6 +2440,59 @@ impl Session {
         self.send(&out, Stage::Session).await
     }
 
+    /// Keeps the handle table for `sp_prepare` and friends; sets `{handle}`.
+    fn prepared_call(&mut self, call: &RpcCall, proc: &str) -> PreparedCall {
+        let Some(cfg) = &self.persona.session.prepared else {
+            return PreparedCall::Plain;
+        };
+        let max = cfg.max_statements;
+        let name = proc.rsplit('.').next().unwrap_or(proc).to_lowercase();
+        let first_int = || {
+            call.params
+                .first()
+                .and_then(|p| p.rendered())
+                .and_then(|v| v.parse::<u32>().ok())
+        };
+        match name.as_str() {
+            "sp_prepare" | "sp_prepexec" => {
+                let Some(text) = statement_of(call) else {
+                    return PreparedCall::Plain;
+                };
+                let handle = self.next_handle;
+                self.next_handle = self.next_handle.saturating_add(1);
+                while self.prepared.len() >= max {
+                    self.prepared.pop_front();
+                }
+                // Bounded by the message limit for each of at most `max` statements; the
+                // oldest go first.
+                let kept: usize = self.prepared.iter().map(|(_, t)| t.len()).sum();
+                if kept.saturating_add(text.len()) > self.persona.limits.max_message_bytes {
+                    self.prepared.clear();
+                }
+                self.prepared.push_back((handle, text));
+                self.vars.handle = handle.to_string();
+                PreparedCall::Plain
+            }
+            "sp_execute" => {
+                let handle = first_int().unwrap_or(0);
+                self.vars.handle = handle.to_string();
+                self.prepared
+                    .iter()
+                    .find(|(h, _)| *h == handle)
+                    .map_or(PreparedCall::UnknownHandle, |(_, t)| {
+                        PreparedCall::Execute(t.clone())
+                    })
+            }
+            "sp_unprepare" => {
+                let handle = first_int().unwrap_or(0);
+                self.vars.handle = handle.to_string();
+                self.prepared.retain(|(h, _)| *h != handle);
+                PreparedCall::Plain
+            }
+            _ => PreparedCall::Plain,
+        }
+    }
+
     async fn handle_tm(&mut self, msg: &Message, prefix: Vec<u8>) -> Flow<()> {
         let lim = self.persona.limits.max_headers;
         let req = match parse_transaction_manager(&msg.payload, is_wide(self.tds_version), lim) {
@@ -2216,24 +2515,45 @@ impl Session {
         let (bytes, answer) = match req.request_type {
             tm::BEGIN_XACT => {
                 self.new_transaction();
-                (self.render(&s.tm_begin)?, Some("builtin:tm-begin"))
+                self.tran_depth = self.tran_depth.saturating_add(1);
+                // The request starts with the isolation level (0: unchanged).
+                let isolation = req.data.first().copied().unwrap_or(0);
+                let specs = match &s.tm_begin_isolation {
+                    Some(with) if isolation != 0 => with,
+                    _ => &s.tm_begin,
+                };
+                (self.render(specs)?, Some("builtin:tm-begin"))
             }
             tm::COMMIT_XACT => {
                 let b = self.render(&s.tm_commit)?;
-                self.transaction = None;
+                self.tran_depth = self.tran_depth.saturating_sub(1);
+                if self.tran_depth == 0 {
+                    self.transaction = None;
+                }
                 (b, Some("builtin:tm-commit"))
             }
             tm::ROLLBACK_XACT => {
                 let b = self.render(&s.tm_rollback)?;
+                self.tran_depth = 0;
                 self.transaction = None;
                 (b, Some("builtin:tm-rollback"))
             }
             other => {
-                self.misses = self.misses.saturating_add(1);
-                self.emit(TdsEventKind::Miss(MissRequest::TransactionManager {
-                    request_type: other,
-                }));
-                (self.render(&s.miss)?, None)
+                let own = match other {
+                    tm::SAVE_XACT => &s.tm_save,
+                    tm::GET_DTC_ADDRESS | tm::PROPAGATE_XACT | tm::PROMOTE_XACT => &None,
+                    _ => &s.tm_unknown,
+                };
+                self.vars.request_type = other.to_string();
+                if let Some(specs) = own {
+                    (self.render(specs)?, Some("builtin:tm"))
+                } else {
+                    self.misses = self.misses.saturating_add(1);
+                    self.emit(TdsEventKind::Miss(MissRequest::TransactionManager {
+                        request_type: other,
+                    }));
+                    (self.render(&s.miss)?, None)
+                }
             }
         };
         self.emit(TdsEventKind::TransactionManager {
@@ -2251,6 +2571,16 @@ impl Session {
         out.extend(bytes);
         self.send(&out, Stage::Session).await
     }
+}
+
+/// What the handle table says about one procedure call.
+enum PreparedCall {
+    /// Nothing to add.
+    Plain,
+    /// `sp_execute` of this statement.
+    Execute(String),
+    /// `sp_execute` of a handle nothing was prepared under.
+    UnknownHandle,
 }
 
 /// The answer of a request nothing was done for.
