@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { latin1, utf8 } from './bytes';
 import { alignBytes, diffSequences, positionalDifferenceCount, splitLines } from './diff';
 import { createRng } from './random';
+import { expectWithin } from '@/test/timing';
 
 function apply(a: number[], b: number[]): number[] {
   const { ops } = diffSequences(a, b);
@@ -69,7 +70,9 @@ describe('alignBytes', () => {
     const b = rng.bytes(1024 * 1024);
     const t0 = performance.now();
     const al = alignBytes(a, b);
-    expect(performance.now() - t0).toBeLessThan(5000);
+    expectWithin(performance.now() - t0, 5000);
+    // Past its budget of edits: paired by position instead of searching on.
+    expect(al.exact).toBe(false);
     expect(al.rows.length).toBeGreaterThan(0);
   });
 

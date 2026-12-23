@@ -12,6 +12,7 @@ npm run gen:api      # regenerate src/api/generated/ from ../schemas/openapi.jso
 npm run lint         # ESLint (typescript-eslint strict, react-hooks 7, jsx-a11y), 0 warnings allowed
 npm run typecheck    # tsc -b, strict + noUncheckedIndexedAccess
 npm test             # Vitest + Testing Library (jsdom)
+RSH_CONSOLE_TIMING=1 npm test   # the same, with the time limits of three tests held too
 npm run build        # type-check, then Vite production build into dist/ (refuses mock or dev sign-in)
 npm run format:check # Prettier
 npm run coverage     # write COVERAGE.md: each API operation and the page that calls it
