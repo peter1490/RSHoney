@@ -690,7 +690,7 @@ async fn replay_serves_attacker_bytes_only_as_data() {
 }
 
 /// The sealed manifest of a session with nothing marked.
-async fn sealed_manifest(sid: SessionId) -> Bytes {
+pub(crate) async fn sealed_manifest(sid: SessionId) -> Bytes {
     use rsh_recorder::{ManifestSigner, MemorySink, NullObserver, Recorder, RecorderConfig};
     let recorder = Recorder::new(
         RecorderConfig::default(),

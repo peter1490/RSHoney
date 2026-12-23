@@ -653,7 +653,8 @@ async fn the_download_rule_holds_on_the_buckets() {
         .unwrap()
         .sha256;
     assert_eq!(get(sample).await.code(), "policy_violation");
-    // A recording in the captures bucket: served as an opaque attachment, audited.
+    // A capture that no session is known for: whether it holds a credential cannot be read,
+    // so only who reads clear passwords is given it.
     let pcap = b
         .buckets()
         .captures
@@ -664,6 +665,22 @@ async fn the_download_rule_holds_on_the_buckets() {
         .unwrap()
         .sha256;
     let r = get(pcap).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json["required_permission"], "credentials.cleartext");
+    let ada = h.token("ada", &["admin"]);
+    let r = h
+        .post(
+            "/api/v1/admin/grants",
+            &ada,
+            json!({"principal": "user:ivy", "permission": "credentials.cleartext", "reason": "INC-3: a capture"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let ivy = h.token("ivy", &["intel"]);
+    let r = h
+        .get(&format!("/api/v1/objects/{}", pcap.to_hex()), &ivy)
+        .await;
+    // Served as an opaque attachment, audited.
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.headers["content-type"], "application/octet-stream");
     let rec = h
@@ -708,6 +725,25 @@ async fn the_download_rule_holds_on_the_buckets() {
         .await
         .unwrap();
     assert_eq!(get(other).await.code(), "policy_violation");
+    // The recording of a session the stores know, its manifest readable and nothing marked:
+    // an analyst is given it.
+    let sid = SessionId::generate(h.env.as_ref() as &dyn Env);
+    let manifest = super::mod_sessions::sealed_manifest(sid).await;
+    let manifest = b.buckets().captures.put(manifest).await.unwrap().sha256;
+    let at = Timestamp::from_unix_seconds(common::START as i64).unwrap();
+    let mut e = Event::new(at, Dataset::Http);
+    let mut conn = ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    e.set_conn(&conn);
+    e.rshoney
+        .capture
+        .get_or_insert_with(Default::default)
+        .extra
+        .insert("manifest_sha256".into(), manifest.to_hex().into());
+    let tx = TransactionId::generate(h.env.as_ref() as &dyn Env);
+    common::seed_events(&b, &record_from_events(sid, vec![(tx, e)]).unwrap());
+    let r = get(manifest).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
 #[tokio::test]
