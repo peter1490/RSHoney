@@ -282,7 +282,7 @@ function decode(frame: ReplayFrame): Uint8Array {
 /** Terminal frames as a replayable stream (`i` typed by the client, `o` shown by the decoy). */
 export function terminalEventsOf(frames: readonly ReplayFrame[]): TerminalEvent[] {
   return frames
-    .filter((f) => f.kind === 'terminal')
+    .filter((f) => f.kind === 'terminal' && !f.withheld)
     .map((f) => ({
       t: f.offset_ms,
       kind: f.direction === 'client_to_server' ? ('i' as const) : ('o' as const),

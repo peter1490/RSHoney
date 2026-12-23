@@ -686,7 +686,7 @@ export default defineMock((ctx) => {
       added.length > 0 && (row.status === 'ok' || row.status === 'unknown')
         ? 'lagging'
         : row.status;
-    return { ...row, status, reasons };
+    return { ...row, status, reasons, ...(fresh ? { kill_list_status: kill.status } : {}) };
   };
 
   const leavingRows = (): S.NodeHealth[] =>
@@ -710,6 +710,9 @@ export default defineMock((ctx) => {
           ? Math.max(0, Math.floor((ctx.now - Date.parse(content.reported_at)) / 1000))
           : null,
         leaving: true,
+        ...(kill && ctx.now - kill.reportedAt < CONTENT_STALE_SECONDS * 1000
+          ? { kill_list_status: kill.status }
+          : {}),
       };
     });
 

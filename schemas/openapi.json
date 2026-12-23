@@ -9174,6 +9174,17 @@
           "truncated": {
             "description": "A recording limit cut it.",
             "type": "boolean"
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Withheld"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "It holds, or may hold, a credential and the caller has no `credentials.cleartext`:\nwhy `downloadObject` refuses it."
           }
         },
         "required": [
@@ -12543,6 +12554,17 @@
           "truncated": {
             "description": "The engine cut the bytes.",
             "type": "boolean"
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Withheld"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The example's request holds, or may hold, a credential and the caller has no\n`credentials.cleartext`: why `raw_base64` and `preview` are empty."
           }
         },
         "required": [
@@ -19331,7 +19353,7 @@
                 "type": "null"
               }
             ],
-            "description": "The request bytes in the object store, when they were kept."
+            "description": "The whole request in the object store, as the client sent it, when it can be\nreplayed (absent: not kept whole, truncated or rebuilt)."
           },
           "transaction": {
             "$ref": "#/components/schemas/TransactionId",
@@ -19425,6 +19447,30 @@
         "description": "LabWorker identifier: `lbw_` followed by a UUIDv7 in 26 lower-case Crockford base32 characters.",
         "pattern": "^lbw_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
+      },
+      "LabWorkerPresence": {
+        "description": "Whether a lab worker is there, and nothing else about it.",
+        "properties": {
+          "connected": {
+            "description": "A worker whose key still works called in the last five minutes: a queued job is\ntaken soon.",
+            "type": "boolean"
+          },
+          "last_seen": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Timestamp"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When such a worker last called (to the minute); null: never."
+          }
+        },
+        "required": [
+          "connected"
+        ],
+        "type": "object"
       },
       "LabWorkerRef": {
         "additionalProperties": false,
@@ -22093,6 +22139,13 @@
             "description": "Sensor identifier or farm node name.",
             "type": "string"
           },
+          "kill_list_status": {
+            "description": "What the node last said of its kill list, in its own word (`applied`, `refused`,\n`missing`, `stale`, `unsaved`), while that says something about now; absent: nothing\nrecent was said. Anything but `applied` means a kill switch may not be in force on it.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "kind": {
             "$ref": "#/components/schemas/NodeKind",
             "description": "Kind."
@@ -22111,6 +22164,10 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "removal_unrecorded": {
+            "description": "The removal of this farm node was not recorded: it is not told to stop, and only\nrevoking its credential takes anything from it.",
+            "type": "boolean"
           },
           "state": {
             "$ref": "#/components/schemas/NodeState",
@@ -22517,7 +22574,7 @@
             "description": "Specification."
           },
           "warning": {
-            "description": "Only in the answer to a create or replace, when it was accepted but worth telling its\nauthor about (no alert destination left enabled). To be shown to them.",
+            "description": "What a reader should know although every route was accepted: no alert destination is\nleft enabled, so that nothing is notified. The same on every route. To be shown.",
             "type": [
               "string",
               "null"
@@ -25550,7 +25607,7 @@
             "description": "Comparison with the decoy's response."
           },
           "data_b64": {
-            "description": "The bytes, base64 (decode as data; never render).",
+            "description": "The bytes, base64 (decode as data; never render); empty when `withheld`.",
             "type": "string"
           },
           "decoy_response_sha256": {
@@ -25614,6 +25671,17 @@
           "truncated": {
             "description": "Only the first 64 KiB (or less, within the answer's budget) are in `data_b64`.",
             "type": "boolean"
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Withheld"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The request it answers holds, or may hold, a credential and the caller has no\n`credentials.cleartext`: why none of the answer, nor of its differences, is here."
           }
         },
         "required": [
@@ -25625,6 +25693,24 @@
           "sha256",
           "truncated",
           "data_b64"
+        ],
+        "type": "object"
+      },
+      "RefusedReplay": {
+        "description": "A transaction the lab is not given.",
+        "properties": {
+          "reason": {
+            "description": "Why its request cannot be replayed.",
+            "type": "string"
+          },
+          "transaction": {
+            "$ref": "#/components/schemas/TransactionId",
+            "description": "Transaction."
+          }
+        },
+        "required": [
+          "transaction",
+          "reason"
         ],
         "type": "object"
       },
@@ -25852,7 +25938,7 @@
             "description": "Time."
           },
           "data_b64": {
-            "description": "The bytes (standard base64, at most 64 KiB decoded).",
+            "description": "The bytes (standard base64, at most 64 KiB decoded); empty when `withheld`.",
             "type": "string"
           },
           "direction": {
@@ -25907,6 +25993,17 @@
           "truncated": {
             "description": "The bytes were cut at 64 KiB.",
             "type": "boolean"
+          },
+          "withheld": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Withheld"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The bytes hold, or may hold, a credential and the caller has no\n`credentials.cleartext`: why none of them is here."
           }
         },
         "required": [
@@ -26475,7 +26572,7 @@
           },
           "more": {
             "default": false,
-            "description": "A per-run limit stopped before all of them.",
+            "description": "The counts may not be all of it. True when a per-run limit stopped before all of them\n(captures, and credential rows when deleting); and, for a pass that deletes, when some\ncaptures could not be deleted, nothing was deleted because the event store cannot\ndelete safely, a delete was refused, did not finish in time, got no answer or could not\nbe confirmed stopped, or the pass was cut short (the settings changed while it ran,\nanother process took it over, the server stopped, it failed, or it never recorded its\nend). A pass's `problems` says which, except for a limit or a change of settings.",
             "type": "boolean"
           }
         },
@@ -28858,6 +28955,13 @@
             ],
             "description": "`watch`: the pin (see `getPin`)."
           },
+          "refused": {
+            "description": "`replay_in_lab`: chosen transactions that are not replayed, each with why. When none\ncan be replayed the call is refused instead (`conflict`, the detail gives the reason).",
+            "items": {
+              "$ref": "#/components/schemas/RefusedReplay"
+            },
+            "type": "array"
+          },
           "session": {
             "$ref": "#/components/schemas/SessionId",
             "description": "Session."
@@ -29187,6 +29291,13 @@
             "description": "Vulnerabilities attributed.",
             "items": {
               "type": "string"
+            },
+            "type": "array"
+          },
+          "withheld": {
+            "description": "Transactions whose text holds a password nothing cut: the statement and command text\nare removed for a caller without `credentials.cleartext`.",
+            "items": {
+              "$ref": "#/components/schemas/WithheldTransaction"
             },
             "type": "array"
           }
@@ -34118,6 +34229,34 @@
           "not_found",
           "unannounced",
           "entry_count"
+        ],
+        "type": "object"
+      },
+      "Withheld": {
+        "description": "Why bytes (or the text of an event) are withheld from a caller without `credentials.cleartext`.\n\n* `credential`: Known to hold, or to possibly hold, a credential (`access=credential`), or the\n* `credential_session`: A capture (packet capture, key log, notes, recorded stream) of a session in which\n* `recording_unreadable`: The session's recording manifest cannot be read, so what the recording holds is\n* `owner_unknown`: Which session the capture belongs to cannot be established.",
+        "enum": [
+          "credential",
+          "credential_session",
+          "recording_unreadable",
+          "owner_unknown"
+        ],
+        "type": "string"
+      },
+      "WithheldTransaction": {
+        "description": "A transaction whose text is withheld.",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/Withheld",
+            "description": "Why."
+          },
+          "transaction": {
+            "$ref": "#/components/schemas/TransactionId",
+            "description": "Transaction."
+          }
+        },
+        "required": [
+          "transaction",
+          "reason"
         ],
         "type": "object"
       },
@@ -49155,7 +49294,7 @@
     },
     "/api/v1/artifacts/{sha256}/archive": {
       "post": {
-        "description": "The only way sample bytes leave the platform. Audited with requester and reason before the sample is read. The archive is stored by its digest and downloaded with `downloadObject` (`href`). Password: the conventional `infected` unless given; a given password is never echoed.\n\nRequires `evidence.download` (analyst, intel, detection, deception, admin).",
+        "description": "The only way sample bytes leave the platform. Audited with requester and reason before the sample is read. The archive is stored by its digest and downloaded with `downloadObject` (`href`). Password: the conventional `infected` unless given; a given password is never echoed. A sample that holds, or may hold, a credential needs `credentials.cleartext`, to make the archive and to download it, and each time is audited as a reveal.\n\nRequires `evidence.download` (analyst, intel, detection, deception, admin).",
         "operationId": "createArtifactArchive",
         "parameters": [
           {
@@ -49221,7 +49360,7 @@
                 }
               }
             },
-            "description": "Forbidden: `forbidden`."
+            "description": "Forbidden: `forbidden`, `grant_required`."
           },
           "404": {
             "content": {
@@ -49369,6 +49508,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "grant_required",
           "not_found",
           "conflict",
           "rate_limited",
@@ -49460,7 +49600,7 @@
                 }
               }
             },
-            "description": "Forbidden: `forbidden`."
+            "description": "Forbidden: `forbidden`, `grant_required`."
           },
           "404": {
             "content": {
@@ -49638,6 +49778,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "grant_required",
           "not_found",
           "conflict",
           "precondition_failed",
@@ -64126,7 +64267,7 @@
         "x-rsh-implemented": true
       },
       "post": {
-        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; while that leaves no alert destination enabled, every route read or written says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "createNotificationRoute",
         "requestBody": {
           "content": {
@@ -64723,7 +64864,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; when that leaves no alert destination enabled, the answer says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
+        "description": "Alerts are delivered by the workers, through the destination of their configuration that has the route's name; from then on that destination gets what the route asks for. An enabled route is refused while no running worker has such a destination. A disabled route silences its destination, which gets nothing until the route is enabled or deleted; while that leaves no alert destination enabled, every route read or written says so in `warning`.\n\nRequires `detection.write` (detection, admin).",
         "operationId": "replaceNotificationRoute",
         "parameters": [
           {
@@ -77668,6 +77809,141 @@
         "x-rsh-implemented": true
       }
     },
+    "/api/v1/lab/presence": {
+      "get": {
+        "description": "What a replay or a measurement waits for, for everyone who reads data: whether a worker is connected and when it last called. Nothing else about workers or jobs (those are on the lab routes, with their own permissions).\n\nRequires `data.read` (viewer, analyst, intel, detection, deception, admin, auditor).",
+        "operationId": "getLabPresence",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LabWorkerPresence"
+                }
+              }
+            },
+            "description": "The presence."
+          },
+          "401": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unauthenticated: `unauthenticated`, `invalid_token`, `token_expired`."
+          },
+          "403": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Forbidden: `forbidden`."
+          },
+          "414": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "URI too long: `uri_too_long`."
+          },
+          "429": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Too many requests: `rate_limited`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          },
+          "431": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Request header fields too large: `headers_too_large`."
+          },
+          "500": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Internal error: `internal`."
+          },
+          "503": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Unavailable: `unavailable`, `audit_unavailable`, `overloaded`, `timeout`.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ],
+        "summary": "Whether a lab worker is connected",
+        "tags": [
+          "system"
+        ],
+        "x-rsh-access": {
+          "kind": "permission",
+          "permissions": [
+            "data.read"
+          ]
+        },
+        "x-rsh-audit": "none",
+        "x-rsh-error-codes": [
+          "headers_too_large",
+          "uri_too_long",
+          "unauthenticated",
+          "invalid_token",
+          "token_expired",
+          "forbidden",
+          "rate_limited",
+          "internal",
+          "unavailable",
+          "audit_unavailable",
+          "overloaded",
+          "timeout"
+        ],
+        "x-rsh-implemented": true
+      }
+    },
     "/api/v1/lab/worker/claim": {
       "post": {
         "description": "The oldest waiting job of a wanted kind, under a lease. `job` is absent when there is nothing to do. `conflict` while this worker already holds a job.\n\nThe key of a lab worker (`rshl_…`) only.",
@@ -84128,7 +84404,7 @@
     },
     "/api/v1/objects/{sha256}": {
       "get": {
-        "description": "Every download is audited and checked against the digest; it is served as `application/octet-stream`, as an attachment named `<sha256>.bin`, with `nosniff`, a Content-Security-Policy under which nothing loads or runs, and `no-store`. Captured content (bodies and files an attacker sent, samples the artifacts module catalogues) is never served raw (`policy_violation`): read it as data in the session replay, or request an encrypted archive from the artifacts module. Objects of unknown origin that look runnable or renderable (executables, scripts, HTML, SVG, XML, PDF, WebAssembly) are refused the same way.\n\nRequires `evidence.download` (analyst, intel, detection, deception, admin).",
+        "description": "Every download is audited and checked against the digest; it is served as `application/octet-stream`, as an attachment named `<sha256>.bin`, with `nosniff`, a Content-Security-Policy under which nothing loads or runs, and `no-store`. Captured content (bodies and files an attacker sent, samples the artifacts module catalogues) is never served raw (`policy_violation`): read it as data in the session replay, or request an encrypted archive from the artifacts module. Objects of unknown origin that look runnable or renderable (executables, scripts, HTML, SVG, XML, PDF, WebAssembly) are refused the same way. An object that holds, or may hold, a credential (marked by the farm, a capture of a session with a credential, or a recording whose manifest cannot be read) is served only to who holds `credentials.cleartext` (`forbidden`, `grant_required` otherwise) and audited as a reveal.\n\nRequires `evidence.download` (analyst, intel, detection, deception, admin).",
         "operationId": "downloadObject",
         "parameters": [
           {
@@ -84196,7 +84472,7 @@
                 }
               }
             },
-            "description": "Forbidden: `forbidden`."
+            "description": "Forbidden: `forbidden`, `grant_required`."
           },
           "404": {
             "content": {
@@ -84310,6 +84586,7 @@
           "invalid_token",
           "token_expired",
           "forbidden",
+          "grant_required",
           "not_found",
           "rate_limited",
           "internal",
@@ -101173,7 +101450,7 @@
   ],
   "tags": [
     {
-      "description": "**System** — Health, readiness, the API contract, sign-in discovery and the caller's identity.",
+      "description": "**System** — Health, readiness, the API contract, sign-in discovery, the caller's identity and whether a lab worker is connected.",
       "name": "system",
       "x-rsh-status": "framework"
     },

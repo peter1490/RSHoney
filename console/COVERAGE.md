@@ -9,7 +9,7 @@ page nor a reason.
 not say that every role may use it there: the API decides, and the page says why when it cannot.
 A call inside a shared hook counts for every page that uses the hook.
 
-308 operations: 278 reached from a page, 30 without one.
+309 operations: 279 reached from a page, 30 without one.
 
 ## actors
 
@@ -396,16 +396,17 @@ A call inside a shared hook counts for every page that uses the hook.
 
 ## system
 
-| Operation       | Request                             | Page                                                                        |
-| --------------- | ----------------------------------- | --------------------------------------------------------------------------- |
-| `getAuthConfig` | `GET /api/v1/auth/config`           | every page (start-up)                                                       |
-| `getHealth`     | `GET /healthz`                      | None: Liveness probe for the platform that runs the server.                 |
-| `getListFields` | `GET /api/v1/fields/{operation_id}` | `/actors`, `/actors/campaigns`, `/admin/audit`, `/alerting` and 30 more     |
-| `getMetrics`    | `GET /metrics`                      | None: Prometheus scrape; read in the monitoring system.                     |
-| `getOpenApi`    | `GET /api/v1/openapi.json`          | None: The contract itself, for programs; this console is generated from it. |
-| `getReadiness`  | `GET /readyz`                       | None: Readiness probe for the platform that runs the server.                |
-| `getRoleMatrix` | `GET /api/v1/auth/roles`            | `/admin/roles`                                                              |
-| `whoAmI`        | `GET /api/v1/auth/whoami`           | every page (session and sign-in)                                            |
+| Operation        | Request                             | Page                                                                        |
+| ---------------- | ----------------------------------- | --------------------------------------------------------------------------- |
+| `getAuthConfig`  | `GET /api/v1/auth/config`           | every page (start-up)                                                       |
+| `getHealth`      | `GET /healthz`                      | None: Liveness probe for the platform that runs the server.                 |
+| `getLabPresence` | `GET /api/v1/lab/presence`          | `/sessions/:id`                                                             |
+| `getListFields`  | `GET /api/v1/fields/{operation_id}` | `/actors`, `/actors/campaigns`, `/admin/audit`, `/alerting` and 30 more     |
+| `getMetrics`     | `GET /metrics`                      | None: Prometheus scrape; read in the monitoring system.                     |
+| `getOpenApi`     | `GET /api/v1/openapi.json`          | None: The contract itself, for programs; this console is generated from it. |
+| `getReadiness`   | `GET /readyz`                       | None: Readiness probe for the platform that runs the server.                |
+| `getRoleMatrix`  | `GET /api/v1/auth/roles`            | `/admin/roles`                                                              |
+| `whoAmI`         | `GET /api/v1/auth/whoami`           | every page (session and sign-in)                                            |
 
 ## world
 
