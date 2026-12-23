@@ -26,6 +26,8 @@
     "reactions.no_common_group": "the answer to a no_common_group probe",
     "reactions.no_common_signature": "the answer to a no_common_signature probe",
     "reactions.no_null_compression": "the answer to a no_null_compression probe",
+    "reactions.not_tls": "the answer to bytes that are no request",
+    "reactions.not_tls_prefixed": "a plain request of each method",
     "reactions.record_overflow": "the answer to a record_overflow probe",
     "reactions.sslv2_hello": "the answer to a sslv2_hello probe",
     "reactions.unexpected_message": "the answer to a unexpected_message probe",
@@ -57,6 +59,7 @@
     "versions": "one hello per version"
   },
   "unknown": [
+    "encrypted_extensions: max_fragment_length is not probed over TLS 1.3",
     "reactions.bad_record_mac: not probed",
     "reactions.bad_key_exchange: not probed",
     "reactions.bad_finished: not probed",
@@ -71,7 +74,6 @@
     "server_hello.empty_extensions_block: not observed",
     "sessions.tls12_ticket_lifetime_hint: not observed",
     "sessions.ems_mismatch: not probed",
-    "reactions.not_tls: the reference answered with application bytes (\"HTTP/1.1 400 Bad Request\\r\\nDate: Tue, 22 Dec 2026 00:55:22 GMT\\r\\nS\"), which a persona cannot express",
     "certificate chain: not part of a persona, and no chain template is derived from the observed certificates",
     "encrypted_extensions_resumption: left at the engine's default, null",
     "limits.handshake_timeout_ms: left at the engine's default, 15000",

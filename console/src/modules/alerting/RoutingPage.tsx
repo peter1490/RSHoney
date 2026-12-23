@@ -23,7 +23,7 @@ import type {
   WebhookWithSecret,
 } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -46,6 +46,7 @@ import {
   Textarea,
   TextInput,
   useToast,
+  NotConfiguredNotice,
 } from '@/components';
 import { SEVERITIES, SEVERITY_LABEL, SEVERITY_RANK, isOneOf } from '@/domain/vocab';
 import {
@@ -77,14 +78,19 @@ import {
   useWindow,
   useWindowMutations,
   useWindows,
+  useConfigRefusal,
 } from './data';
 import {
   AlertingNav,
   ListQuery,
+  RefusedBanner,
+  StateBadge,
   fieldError,
   fromLocalInput,
   listFailed,
   otherErrors,
+  refusedIn,
+  writeToast,
   splitList,
   toLocalInput,
 } from './ui';
@@ -357,8 +363,12 @@ function TabList<Row extends { id: string }>({
   createOperation: OperationId;
   createLabel: string;
 }) {
+  const config = useConfigRefusal();
   return (
     <div className={styles.stack}>
+      {/* The engines load no webhook. */}
+      <RefusedBanner refused={tab === 'webhooks' ? null : (refusedIn(list.rows) ?? config)} />
+      <NotConfiguredNotice operation={createOperation} />
       <div className={styles.row} style={{ justifyContent: 'space-between' }}>
         <div style={{ flex: 1, minWidth: 280 }}>
           <ListQuery
@@ -426,11 +436,21 @@ const createdColumn = <R extends { meta: { created_at: string } }>(): ColumnDef<
   sortDescFirst: true,
 });
 
-function enabledBadge(enabled: boolean | null | undefined) {
-  return enabled === false ? (
-    <Badge tone="neutral">Disabled</Badge>
-  ) : (
-    <Badge tone="success">Enabled</Badge>
+function enabledBadge(
+  enabled: boolean | null | undefined,
+  {
+    refused,
+    expired,
+    silences,
+  }: { refused?: string | null | undefined; expired?: boolean; silences?: boolean } = {},
+) {
+  return (
+    <StateBadge
+      enabled={enabled !== false}
+      refused={!!refused}
+      expired={expired ?? false}
+      silences={silences ?? false}
+    />
   );
 }
 
@@ -441,10 +461,17 @@ async function attempt(
   reload: (() => unknown) | null,
   toast: ReturnType<typeof useToast>,
   title: string,
+  /** What the engines refuse, as last read: a deletion's answer says nothing. */
+  refused: string | null = null,
 ) {
   try {
-    await save();
-    toast.show({ title, tone: 'success' });
+    const answer = (await save()) as
+      { body?: { warning?: string | null; refused?: string | null } } | undefined;
+    toast.show(writeToast(title, answer?.body?.refused ?? refused));
+    // Accepted, and worth telling its author about: it stays until it is read.
+    const warning = answer?.body?.warning;
+    if (warning)
+      toast.show({ title: 'Warning', description: warning, tone: 'warning', durationMs: 0 });
     done();
   } catch (err) {
     if (isApiError(err) && err.isPreconditionFailed) void reload?.();
@@ -466,6 +493,7 @@ function RouteDialog({
 }) {
   const m = useRouteMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const [name, setName] = useState(spec?.name ?? '');
   const [channel, setChannel] = useState<RouteChannel>(spec?.channel ?? 'siem');
@@ -500,6 +528,7 @@ function RouteDialog({
       reload,
       toast,
       current ? 'Route saved' : 'Route created',
+      refused,
     );
   };
   return (
@@ -527,12 +556,17 @@ function RouteDialog({
                 reload,
                 toast,
                 'Route deleted',
+                refused,
               )
           : undefined
       }
       onClose={onClose}
     >
-      <Field label="Name" hint="a-z 0-9 _ - (at most 64)" error={fieldError(err, 'name')}>
+      <Field
+        label="Name"
+        hint="a-z 0-9 _ - (at most 64). An enabled route names a destination of the workers."
+        error={fieldError(err, 'name')}
+      >
         <TextInput mono value={name} onChange={(e) => setName(e.target.value)} />
       </Field>
       <div className={styles.grid}>
@@ -566,16 +600,28 @@ function RouteDialog({
       <Field label="Never these rules" hint="Comma-separated rule ids">
         <TextInput mono value={exclude} onChange={(e) => setExclude(e.target.value)} />
       </Field>
-      <Field
-        label="Integration (optional)"
-        hint="int_… from Administration"
-        error={fieldError(err, 'integration')}
-      >
-        <TextInput mono value={integration} onChange={(e) => setIntegration(e.target.value)} />
-      </Field>
+      {spec?.integration && (
+        <Field
+          label="Integration"
+          hint="Not used: the server refuses a route that sets it. Clear it to save."
+          error={fieldError(err, 'integration')}
+        >
+          <TextInput mono value={integration} onChange={(e) => setIntegration(e.target.value)} />
+        </Field>
+      )}
       <RateLimitFields value={rate} onChange={setRate} error={(f) => fieldError(err, f)} />
       <DigestFields value={digest} onChange={setDigest} error={(f) => fieldError(err, f)} />
       <Checkbox label="Enabled" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
+      {channel === 'email' && (
+        <p className={styles.muted}>
+          No component sends alerts by e-mail: the server refuses this.
+        </p>
+      )}
+      {!enabled && (
+        <p className={styles.muted}>
+          Disabled: its destination gets nothing at all while the route is stored disabled.
+        </p>
+      )}
     </SpecDialog>
   );
 }
@@ -637,8 +683,8 @@ function RoutesTab() {
         id: 'enabled',
         header: 'State',
         value: (r) => (r.spec.enabled === false ? 'disabled' : 'enabled'),
-        cell: (r) => enabledBadge(r.spec.enabled),
-        width: 100,
+        cell: (r) => enabledBadge(r.spec.enabled, { refused: r.refused, silences: true }),
+        width: 230,
         sortable: false,
       },
       createdColumn<NotificationRouteView>(),
@@ -1055,16 +1101,17 @@ function SuppressionDialog({
   onClose: () => void;
   reload: (() => unknown) | null;
 }) {
-  const { now } = useTimeRange();
+  const clock = useClock();
   const m = useSuppressionMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const fields = useListFields('listAlerts');
   const [name, setName] = useState(spec?.name ?? '');
   const [kind, setKind] = useState<SuppressionKind>(spec?.kind ?? 'suppress');
   const [filter, setFilter] = useState(spec?.filter ?? '');
   const [reason, setReason] = useState(spec?.reason ?? '');
-  const [days, setDays] = useState(daysUntil(spec?.expires_at, now));
+  const [days, setDays] = useState(() => daysUntil(spec?.expires_at, clock()));
   const [enabled, setEnabled] = useState(spec?.enabled !== false);
   const n = Number.parseInt(days, 10);
   const daysOk = Number.isInteger(n) && n >= 1 && n <= 90;
@@ -1075,7 +1122,7 @@ function SuppressionDialog({
       kind,
       filter,
       reason,
-      expires_at: new Date(now + n * DAY).toISOString(),
+      expires_at: new Date(clock() + n * DAY).toISOString(),
       enabled,
     };
     void attempt(
@@ -1084,6 +1131,7 @@ function SuppressionDialog({
       reload,
       toast,
       current ? 'Suppression saved' : 'Suppression created',
+      refused,
     );
   };
   return (
@@ -1111,6 +1159,7 @@ function SuppressionDialog({
                 reload,
                 toast,
                 'Suppression deleted',
+                refused,
               )
           : undefined
       }
@@ -1155,7 +1204,7 @@ function SuppressionDialog({
 }
 
 function SuppressionsTab() {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const columns = useMemo<ColumnDef<SuppressionView>[]>(
     () => [
       { id: 'name', header: 'Name', value: (s) => s.spec.name, width: 220, required: true },
@@ -1190,7 +1239,11 @@ function SuppressionsTab() {
         id: 'enabled',
         header: 'State',
         value: (s) => (s.spec.enabled === false ? 'disabled' : 'enabled'),
-        cell: (s) => enabledBadge(s.spec.enabled),
+        cell: (s) =>
+          enabledBadge(s.spec.enabled, {
+            refused: s.refused,
+            expired: Date.parse(s.spec.expires_at) <= now,
+          }),
         width: 100,
         sortable: false,
       },
@@ -1249,6 +1302,7 @@ function ScannerDialog({
 }) {
   const m = useScannerMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
   const [name, setName] = useState(spec?.name ?? '');
   const [networks, setNetworks] = useState((spec?.networks ?? []).join('\n'));
@@ -1270,6 +1324,7 @@ function ScannerDialog({
       reload,
       toast,
       current ? 'Scanner saved' : 'Scanner declared',
+      refused,
     );
   };
   return (
@@ -1297,6 +1352,7 @@ function ScannerDialog({
                 reload,
                 toast,
                 'Scanner deleted',
+                refused,
               )
           : undefined
       }
@@ -1423,15 +1479,16 @@ function WindowDialog({
   onClose: () => void;
   reload: (() => unknown) | null;
 }) {
-  const { now } = useTimeRange();
+  const clock = useClock();
   const m = useWindowMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec;
-  const [start, setStart] = useState(
-    toLocalInput(spec?.start ?? new Date(now + DAY).toISOString()),
+  const [start, setStart] = useState(() =>
+    toLocalInput(spec?.start ?? new Date(clock() + DAY).toISOString()),
   );
-  const [end, setEnd] = useState(
-    toLocalInput(spec?.end ?? new Date(now + DAY + 2 * 3_600_000).toISOString()),
+  const [end, setEnd] = useState(() =>
+    toLocalInput(spec?.end ?? new Date(clock() + DAY + 2 * 3_600_000).toISOString()),
   );
   const [decoys, setDecoys] = useState((spec?.decoys ?? []).join(', '));
   const [sensors, setSensors] = useState((spec?.sensors ?? []).join(', '));
@@ -1466,6 +1523,7 @@ function WindowDialog({
       reload,
       toast,
       current ? 'Window saved' : 'Window created',
+      refused,
     );
   };
   return (
@@ -1502,6 +1560,7 @@ function WindowDialog({
                 reload,
                 toast,
                 'Window deleted',
+                refused,
               )
           : undefined
       }

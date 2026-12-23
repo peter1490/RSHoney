@@ -26,7 +26,8 @@ use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 
 use crate::state::MemoryState;
-use crate::values::{Stream, ZSet};
+pub use crate::values::StreamId;
+use crate::values::{Score, Stream, ZSet};
 use crate::waiting::Waiting;
 
 /// A stored value.
@@ -71,6 +72,103 @@ pub struct Entry {
     pub data: Data,
     /// Absolute expiry, Unix milliseconds.
     pub expire_at_ms: Option<u64>,
+}
+
+/// A stream with everything the engine keeps of it: [`View::export`] gives it, and
+/// [`View::import`] takes it back exactly.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamData {
+    /// Entries in identifier order: identifier, then fields and values as sent.
+    pub entries: Vec<(StreamId, Vec<(Bytes, Bytes)>)>,
+    /// The last identifier given out; it outlives the entries.
+    pub last_id: StreamId,
+    /// Entries added since the stream was created.
+    pub entries_added: u64,
+    /// The largest identifier ever removed.
+    pub max_deleted: StreamId,
+    /// Consumer groups: name and last delivered identifier. The engine creates none today.
+    pub groups: Vec<(Bytes, StreamId)>,
+}
+
+/// A sorted set or a stream: the types kept beside [`Data`], which callers match
+/// exhaustively.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Collection {
+    /// Members and scores, lowest first, ties by member.
+    SortedSet(Vec<(Bytes, f64)>),
+    /// A stream, which may hold no entry.
+    Stream(StreamData),
+}
+
+/// A [`Collection`] and its expiry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CollectionEntry {
+    /// Value.
+    pub value: Collection,
+    /// Absolute expiry, Unix milliseconds.
+    pub expire_at_ms: Option<u64>,
+}
+
+/// A value over the bound given to [`View::export`]: it holds `bytes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooLarge {
+    /// Its size, as [`StoreLimits::max_bytes`] counts it.
+    pub bytes: usize,
+}
+
+/// Why [`View::import`] did not write a value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ImportError {
+    /// The overlay cannot hold it.
+    #[error("the overlay is full")]
+    Full,
+    /// Not a value the engine can hold: an empty sorted set, a score that is not a number,
+    /// a member or a group twice, identifiers out of order or after the last one.
+    #[error("not a value the engine can hold")]
+    Invalid,
+}
+
+impl Collection {
+    /// The value the engine keeps for it.
+    fn into_stored(self) -> Result<Stored, ImportError> {
+        match self {
+            Collection::SortedSet(members) => {
+                let mut z = ZSet::default();
+                for (member, score) in members {
+                    let score = Score::new(score).ok_or(ImportError::Invalid)?;
+                    if !z.insert(member, score) {
+                        return Err(ImportError::Invalid);
+                    }
+                }
+                if z.is_empty() {
+                    return Err(ImportError::Invalid);
+                }
+                Ok(Stored::ZSet(z))
+            }
+            Collection::Stream(data) => {
+                let mut s = Stream {
+                    last_id: data.last_id,
+                    entries_added: data.entries_added,
+                    max_deleted: data.max_deleted,
+                    ..Stream::default()
+                };
+                let mut previous = StreamId::MIN;
+                for (id, fields) in data.entries {
+                    if id <= previous || id > data.last_id || fields.is_empty() {
+                        return Err(ImportError::Invalid);
+                    }
+                    previous = id;
+                    s.entries.insert(id, fields);
+                }
+                let mut names = std::collections::HashSet::new();
+                if !data.groups.iter().all(|(name, _)| names.insert(name)) {
+                    return Err(ImportError::Invalid);
+                }
+                s.groups = data.groups;
+                Ok(Stored::Stream(s))
+            }
+        }
+    }
 }
 
 /// A value of any type the engine keeps: the [`Data`] types, sorted sets and streams. The
@@ -634,8 +732,63 @@ impl View<'_> {
         e.expire_at_ms.is_none_or(|t| t > self.now_ms)
     }
 
+    /// The sorted set or stream at `key`, copied when it holds at most `max_bytes` bytes (as
+    /// [`StoreLimits::max_bytes`] counts them). `Ok(None)`: no key, or a key that
+    /// [`View::get`] returns. Reading it counts as no access.
+    pub fn export(
+        &self,
+        db: u32,
+        key: &[u8],
+        max_bytes: usize,
+    ) -> Result<Option<CollectionEntry>, TooLarge> {
+        self.peek_slot(db, key, |slot| {
+            let Some(slot) = slot else {
+                return Ok(None);
+            };
+            if !matches!(slot.data, Stored::ZSet(_) | Stored::Stream(_)) {
+                return Ok(None);
+            }
+            let bytes = slot.data.size();
+            if bytes > max_bytes {
+                return Err(TooLarge { bytes });
+            }
+            let value = match &slot.data {
+                Stored::ZSet(z) => {
+                    Collection::SortedSet(z.iter().map(|(m, s)| (m.clone(), s)).collect())
+                }
+                Stored::Stream(s) => Collection::Stream(StreamData {
+                    entries: s.entries.iter().map(|(id, f)| (*id, f.clone())).collect(),
+                    last_id: s.last_id,
+                    entries_added: s.entries_added,
+                    max_deleted: s.max_deleted,
+                    groups: s.groups.clone(),
+                }),
+                _ => return Ok(None),
+            };
+            Ok(Some(CollectionEntry {
+                value,
+                expire_at_ms: slot.expire_at_ms,
+            }))
+        })
+    }
+
+    /// Writes a sorted set or stream over whatever `key` holds, within the overlay's bounds.
+    pub fn import(
+        &mut self,
+        db: u32,
+        key: &[u8],
+        entry: CollectionEntry,
+    ) -> Result<(), ImportError> {
+        let data = entry.value.into_stored()?;
+        let slot = Slot {
+            data,
+            expire_at_ms: entry.expire_at_ms,
+        };
+        self.set_slot(db, key, slot).map_err(|_| ImportError::Full)
+    }
+
     /// The live entry of `key`. Sorted sets and streams are kept beside [`Data`] and are not
-    /// returned: `None`, although [`View::keys`] lists them.
+    /// returned: `None`, although [`View::keys`] lists them ([`View::export`] reads them).
     pub fn get(&self, db: u32, key: &[u8]) -> Option<Entry> {
         self.slot(db, key).and_then(Slot::into_entry)
     }

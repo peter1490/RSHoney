@@ -224,6 +224,38 @@ fn date_format_and_offset_are_checked() {
 }
 
 #[test]
+fn reference_samples_of_probes_the_candidate_did_not_run_are_not_compared() {
+    let an = model();
+    let mut c = candidate(Faults::default());
+    c.runs.retain(|r| r.run.probe != "get-missing");
+    let r = diff(&an, &c, &DiffOptions::default());
+    // `get-missing` is a class of its own: listed with the reference's samples, not tested.
+    let missing = r.timing.iter().find(|t| t.class == "get-missing").unwrap();
+    assert_eq!(missing.candidate_n, 0);
+    assert_eq!(missing.passed, None);
+    let root = r.timing.iter().find(|t| t.class == "get-root").unwrap();
+    let ref_n: usize = an
+        .probes
+        .iter()
+        .filter(|p| p.probe == "get-root")
+        .flat_map(|p| p.responses.iter().map(|x| x.response_us.len()))
+        .sum();
+    assert_eq!(root.reference_n, ref_n);
+    // The missing probe fails the byte comparison instead.
+    let missing = r.probes.iter().find(|p| p.probe == "get-missing").unwrap();
+    assert!(!missing.passed);
+    // In a class shared with probes the candidate ran, the missing probe's samples are left out.
+    let mut an = an;
+    for p in &mut an.probes {
+        p.route_class = "shared".into();
+    }
+    let r = diff(&an, &c, &DiffOptions::default());
+    let shared = r.timing.iter().find(|t| t.class == "shared").unwrap();
+    assert_eq!(shared.reference_n, ref_n);
+    assert_eq!(shared.candidate_n, root.candidate_n);
+}
+
+#[test]
 fn length_outcome_extra_header_and_timing() {
     let r = diff(
         &model(),
@@ -392,4 +424,61 @@ fn timing_family_holds_its_level_on_identical_distributions() {
     let proc_ = proc_.unwrap();
     assert_eq!(proc_.family, 101);
     assert_eq!(passed, Some(true), "{:#?}", proc_.omnibus);
+}
+
+/// An embed page: one random id, written four times. `ids(run)` gives what each place holds.
+fn embed(capture_id: &str, ids: impl Fn(u64) -> [String; 4]) -> Captures {
+    let mut caps = Captures::default();
+    caps.meta.push(meta(
+        capture_id,
+        "A",
+        ConditionKind::Immediate,
+        &[("hostname", "web-a01")],
+    ));
+    for i in 0..5u64 {
+        let [a, b, c, d] = ids(i);
+        let body = format!(
+            "<blockquote id=\"e-{a}\"></blockquote><a href=\"#?s={b}\"></a>\
+             <iframe data-s=\"{c}\" name=\"e-{d}\"></iframe>\n"
+        );
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut r = run(
+            0,
+            i,
+            "embed",
+            T0 + i64::try_from(i).unwrap() * 2_000,
+            &one("GET /embed HTTP/1.1\r\n\r\n", resp),
+            &[],
+        );
+        set_response_us(&mut r, 100 + i * 2);
+        caps.runs.push(r);
+    }
+    caps
+}
+
+#[test]
+fn values_the_reference_writes_identically_must_be_identical() {
+    let same = |seed: u64| {
+        let v = hex32(seed)[..10].to_owned();
+        [v.clone(), v.clone(), v.clone(), v]
+    };
+    let an = analyze(&embed("a", |i| same(i + 1)), &AnalyzeOptions::default()).unwrap();
+    assert!(an.verdict.ok, "{:#?}", an.issues);
+    let linked: Vec<_> = an.fields.iter().filter(|f| f.same_as.is_some()).collect();
+    assert_eq!(linked.len(), 3, "{:#?}", an.fields);
+    let faithful = diff(&an, &embed("c", |i| same(i + 100)), &DiffOptions::default());
+    assert!(faithful.probes[0].passed, "{:#?}", faithful.probes[0]);
+    // Every value of its class, fresh in every run, and the page is still wrong.
+    let drawn_apart = embed("c", |i| {
+        [0, 1, 2, 3].map(|k| hex32(i * 4 + k + 200)[..10].to_owned())
+    });
+    let r = diff(&an, &drawn_apart, &DiffOptions::default());
+    let v = findings_of(&r, "embed", Check::Variables);
+    assert!(
+        !r.probes[0].passed && v.iter().filter(|f| f.run.is_some()).count() == 15,
+        "{v:#?}"
+    );
 }

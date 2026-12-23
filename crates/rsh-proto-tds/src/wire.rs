@@ -56,6 +56,11 @@ impl Wire {
         }
     }
 
+    /// From now on, at most `more` further bytes are read.
+    pub(crate) fn allow_only(&mut self, more: u64) {
+        self.max_input = self.max_input.min(self.bytes_in.saturating_add(more));
+    }
+
     /// Replaces the transport (TLS upgrade or downgrade).
     pub(crate) fn set_io(&mut self, io: BoxedIo) {
         self.io = Some(io);

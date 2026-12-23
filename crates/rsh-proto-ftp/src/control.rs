@@ -108,11 +108,50 @@ impl Control {
         self.buf.len()
     }
 
-    /// Drops every unconsumed byte and returns how many there were.
-    pub fn discard_buffer(&mut self) -> usize {
-        let n = self.buf.len();
+    /// Drops what is queued for a client that will not take it.
+    pub fn discard_output(&mut self) {
+        self.out.clear();
+    }
+
+    /// Reads nothing more from the transport: [`Self::read_line`] gives what is buffered, then
+    /// the end of the input.
+    pub fn stop_reading(&mut self) {
+        self.eof = true;
+    }
+
+    /// Lets reading go on until `until` at the latest, and for `bytes` more bytes at most.
+    pub fn read_on(&mut self, until: Instant, bytes: u64) {
+        self.deadline = until;
+        self.max_input = self.max_input.min(self.bytes_in.saturating_add(bytes));
+    }
+
+    /// Takes what is buffered behind the last whole line (at most [`EXCERPT`] bytes of it).
+    pub fn take_partial(&mut self) -> Vec<u8> {
+        let partial = self
+            .buf
+            .get(..self.buf.len().min(EXCERPT))
+            .unwrap_or(&[])
+            .to_vec();
         self.buf.clear();
-        n
+        partial
+    }
+
+    /// The next whole line already buffered. Nothing is read.
+    pub fn buffered_line(&mut self, limit: LineLimit, mode: LineEnding) -> Option<Line> {
+        let end = find_eol(&self.buf, 0, mode)?;
+        let raw = self.buf.split_to(end.saturating_add(1));
+        let (length, ending) = classify(&raw);
+        let measured = if limit.with_terminator {
+            raw.len()
+        } else {
+            length
+        };
+        Some(Line {
+            content: raw.get(..length.min(limit.max)).unwrap_or(&[]).to_vec(),
+            ending,
+            too_long: measured > limit.max,
+            length,
+        })
     }
 
     /// Queues reply bytes.

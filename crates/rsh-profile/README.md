@@ -24,6 +24,7 @@ bundle.surfaces(); bundle.connection_policy(); bundle.packs(); bundle.warnings()
 // its probes is incomplete: neither is passed.
 let report: GateReport = bundle.gate_verdict(&GatePolicy::requiring([GateCheck::Bytes]));
 report.passed(); report.status; report.reasons(); report.required_in(CheckState::NotMeasured);
+report.tls_personas; // name and SHA-256 of the TLS personas the measurement served
 bundle.content_sha256(); content_digest(&files)?;
 record_gate(bundle_dir, measurement)?;             // of the content it names, else an error -> GateRecorded { digest, content_sha256, signature_removed }
 
@@ -91,9 +92,10 @@ trailers) }`, `Annotations { route_id, source exact|class|degraded, tier, layer,
   responses, variables and generators, templates and encoders, layers, misses, credentials,
   latency, flows, vuln packs, honeytokens, texts, handlers, manifest and signature).
 - **Persona facts** (`DecoyConfig::facts`): a free JSON tree. The profile names the facts it
-  reads (`fact: host.name`, `${fact.product.version_label}`, time sources `{ fact: … }`);
-  `Runtime::new` refuses a persona that lacks a referenced scalar fact or a parsable time
-  (`InstantiateError::MissingFacts`, with the location of each use).
+  reads (`fact: host.name`, `${fact.product.version_label}`, time sources `{ fact: … }`, a
+  `field` condition's `fact: [users.logins]`, matched against the value or list of values);
+  `Runtime::new` refuses a persona that lacks a referenced fact or holds a time that does
+  not parse (`InstantiateError::MissingFacts`, with the location of each use).
 - **State scopes**: decoy, session (`ConnInfo::session_id`), actor (caller-attributed, else
   `peer:<ip>`); keys are namespaced by decoy and profile; TTLs from `StateTtls` (session 24 h,
   actor 90 d, decoy none by default) or the flow's `ttl_secs`.

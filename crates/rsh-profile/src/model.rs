@@ -212,6 +212,7 @@ pub(crate) enum FramingTemplate {
     Chunked {
         sizes: Vec<usize>,
         rest: usize,
+        tail: Vec<usize>,
         upper: bool,
         width: usize,
         trailers: Vec<HeaderTemplate>,

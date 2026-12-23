@@ -66,6 +66,12 @@ pub enum EndReason {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "anomaly", rename_all = "snake_case")]
 pub enum AnomalyKind {
+    /// A statement writes more passwords than are reported as credentials from one
+    /// statement: these have no credential event.
+    PasswordsNotReported {
+        /// How many.
+        count: u32,
+    },
     /// Startup packet length outside the persona bounds.
     InvalidStartupLength {
         /// Declared length.
@@ -179,6 +185,9 @@ pub enum StatementOutcome {
     },
     /// No exact answer: the persona's miss behaviour was applied.
     Miss,
+    /// Received and not run: the client was gone, or an error before it made the server skip
+    /// it.
+    NotRun,
 }
 
 /// A bound parameter.
@@ -196,6 +205,12 @@ pub struct ParamValue {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PgEventKind {
+    /// What follows was received and is not served: a reply could not be written, or the
+    /// session is over. Nothing behind this is answered or run.
+    Unanswered {
+        /// Why.
+        reason: EndReason,
+    },
     /// The engine took the connection.
     SessionStart {
         /// The connection was already TLS.

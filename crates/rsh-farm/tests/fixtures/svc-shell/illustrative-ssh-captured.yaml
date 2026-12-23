@@ -13,7 +13,7 @@ command_line:
   dialect: illustrative-busybox
   download_outcome: { outcome: connection_refused }
   umask: "0022"
-  logins: { jsmith: root, mlopez: root, deploy: root }
+  logins: { mlopez: root, deploy: root }
   fallback_login: root
   facts:
     kernel: "4.9.0-illustrative"

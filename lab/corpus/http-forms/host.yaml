@@ -2,7 +2,7 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-forms, file host.yaml: The forms of Host.
 set: http-forms
-version: 1
+version: 2
 description: "The forms of Host"
 defaults: { transport: "tcp", service: "http" }
 probes:

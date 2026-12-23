@@ -1,0 +1,460 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "nginx-1.30.9-A-immediate-20261222T112939Z-659c",
+  "created_at": "2026-12-22T11:29:39Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "nginx-1.30.9",
+    "variant": "A",
+    "description": "nginx 1.30.9, persona northwind (www.northwind-trading.example)",
+    "product": {
+      "alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "config": "image nginx.conf + lab/refs/nginx-1.30.9/conf/default.conf.template (server_tokens on, http2 on 443, autoindex on /downloads/)",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/nginx-1.30.9/compose.yaml",
+        "content_dir": "lab/refs/_shared/personas/northwind/site",
+        "internal_http": "web-a:80",
+        "internal_https": "web-a:443",
+        "network": "rshlab-nginx-1-30-9_lab",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-nginx-1-30-9-web-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "web-a"
+      },
+      "image": "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce",
+      "name": "nginx",
+      "os": "Alpine Linux 3.24.4, container",
+      "server_header": "nginx/1.30.9",
+      "tls_library": "OpenSSL 3.5.10 (nginx built with 3.5.9)",
+      "version": "1.30.9",
+      "version_env": "NGINX_VERSION"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18000
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18001,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.1.2"
+      ],
+      "addresses.server": [
+        "10.231.1.10"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "city": [
+        "London"
+      ],
+      "content_mtime.apache_autoindex": [
+        "2026-03-14 09:26"
+      ],
+      "content_mtime.epoch": [
+        "1773480413"
+      ],
+      "content_mtime.epoch_hex": [
+        "69b529dd"
+      ],
+      "content_mtime.epoch_us_hex": [
+        "64cf896087140"
+      ],
+      "content_mtime.http_date": [
+        "Sat, 14 Mar 2026 09:26:53 GMT"
+      ],
+      "content_mtime.iso": [
+        "2026-03-14T09:26:53Z"
+      ],
+      "content_mtime.nginx_autoindex": [
+        "14-Mar-2026 09:26"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-web01.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-web01"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "phone": [
+        "+44 20 7946 0321"
+      ],
+      "server_names": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ]
+    }
+  },
+  "running": {
+    "name": "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce",
+    "id": "sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce",
+    "repo_digests": [
+      "nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce"
+    ],
+    "version": "1.30.9"
+  },
+  "corpus": {
+    "set": "http-state",
+    "version": 1,
+    "sha256": "227988e0db408faa10daa99f65e12fc120ded0989e9791a269b8596ecfd27de1"
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "fresh-get-root",
+      "tags": [
+        "state",
+        "class:fresh-start"
+      ],
+      "route_class": "fresh-start",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "fresh-get-robots",
+      "tags": [
+        "state",
+        "class:fresh-start"
+      ],
+      "route_class": "fresh-start",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "fresh-get-missing",
+      "tags": [
+        "state",
+        "class:fresh-start"
+      ],
+      "route_class": "fresh-start",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "half-close-after-get",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "half-close-after-get-close",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "half-close-pipelined",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "half-close-partial-head",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "half-close-partial-request-line",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "half-close-short-body",
+      "tags": [
+        "state",
+        "class:half-close",
+        "malformed"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "half-close-after-response",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "half-close-immediately",
+      "tags": [
+        "state",
+        "class:half-close"
+      ],
+      "route_class": "half-close",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "follow-directory-redirect",
+      "tags": [
+        "state",
+        "class:redirect-follow"
+      ],
+      "route_class": "redirect-follow",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "follow-admin-redirect",
+      "tags": [
+        "state",
+        "class:redirect-follow"
+      ],
+      "route_class": "redirect-follow",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "etag-if-none-match",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "etag-if-none-match-list",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "etag-if-match",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "last-modified-if-modified-since",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "last-modified-if-unmodified-since",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "if-range-etag",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "if-range-date",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "head-etag-then-get",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    },
+    {
+      "id": "root-etag-if-none-match",
+      "tags": [
+        "state",
+        "class:revalidate"
+      ],
+      "route_class": "revalidate",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1,
+        3
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 110
+}

@@ -1693,3 +1693,73 @@ fn arbitrary_bytes_on_the_rdp_surface_never_panic() {
         panic!("{e}");
     }
 }
+
+/// Connections of one source meet in one world, so a file that one holds unshared is refused
+/// to the next until that connection ends. Another source has its own world: it sees neither
+/// the file nor the hold, or names would leak from one attacker to another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_actors_connections_see_each_others_share_modes() {
+    let front = Arc::new(ChannelFrontend::new(64));
+    let mut farm = Farm::start(FarmOpts {
+        frontend: Some(front.clone()),
+        configure: Some(Box::new(|c: &mut NodeConfig, _| configure_windows(c))),
+        decoys_from: Some(Box::new(|f: &Fleet| {
+            vec![f.decoy_with(&f.decoy, DECOY_IP, smb_surfaces())]
+        })),
+        ..FarmOpts::default()
+    })
+    .await;
+    let logged_in = async |source: u8, port: u16| {
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, source)), port);
+        let io = front
+            .connect(peer, Endpoint::tcp(decoy_addr(DECOY_IP, SMB)), 64 * 1024)
+            .await
+            .expect("endpoint not served");
+        let mut c = SmbClient::over(Box::new(io));
+        c.negotiate_21().await;
+        let login = c.login(JDOE.0, "RETAIL", JDOE.1).await;
+        assert_eq!(login.status(), status::SUCCESS);
+        assert_eq!(c.tree_connect("Public").await.status(), status::SUCCESS);
+        c
+    };
+    let mut unshared = SmbClient::create_body("held.txt", RW_ACCESS, FILE_OPEN_IF, 0);
+    // ShareAccess.
+    unshared[32..36].fill(0);
+
+    let mut a = logged_in(10, 40_000).await;
+    let held = a.call(cmd::CREATE, &unshared).await;
+    assert_eq!(held.status(), status::SUCCESS, "create");
+
+    let mut stranger = logged_in(11, 40_000).await;
+    let theirs = stranger
+        .create("held.txt", RW_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(theirs.status(), status::NAME_NOT_FOUND);
+    let own = stranger.call(cmd::CREATE, &unshared).await;
+    assert_eq!(own.status(), status::SUCCESS, "held by another source");
+
+    let mut again = logged_in(10, 40_001).await;
+    let refused = again
+        .create("held.txt", RW_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+        .await;
+    assert_eq!(refused.status(), status::SHARING_VIOLATION);
+    // The holder leaves without closing: nothing stays held.
+    drop(a);
+    let mut released = false;
+    for _ in 0..200 {
+        let open = again
+            .create("held.txt", RW_ACCESS, FILE_OPEN, NON_DIRECTORY_FILE)
+            .await;
+        if open.status() == status::SUCCESS {
+            released = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    // The other source still holds its own file of that name.
+    assert!(
+        released,
+        "held by the connection that left or by another source"
+    );
+    farm.stop().await;
+}

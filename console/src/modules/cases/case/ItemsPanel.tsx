@@ -1,20 +1,22 @@
 import { useState } from 'react';
 import { fieldErrorsOf, isApiError } from '@/api';
-import type { CaseItem, CaseView } from '@/api/schemas';
+import type { AlertSessionCoverage, CaseItem, CaseView } from '@/api/schemas';
 import { useOperationAccess } from '@/auth';
 import {
   Banner,
   Button,
   Card,
+  CUT_ALERT_RULE,
   describeError,
   EmptyState,
   Field,
   Select,
+  SessionCoverageNote,
   Textarea,
   TextInput,
   useToast,
 } from '@/components';
-import { formatTimestamp } from '@/lib/format';
+import { formatInt, formatTimestamp } from '@/lib/format';
 import { useAddCaseItem } from '../data';
 import { ITEM_KIND_LABEL, ItemRef } from '../ui';
 import styles from '../cases.module.css';
@@ -34,7 +36,15 @@ export function addBlocked(c: CaseView, allowed: boolean, reason: string): strin
   return null;
 }
 
-function AddItemForm({ c, blocked }: { c: CaseView; blocked: string | null }) {
+function AddItemForm({
+  c,
+  blocked,
+  onAttached,
+}: {
+  c: CaseView;
+  blocked: string | null;
+  onAttached: (coverage: AlertSessionCoverage | null) => void;
+}) {
   const add = useAddCaseItem();
   const toast = useToast();
   const [kind, setKind] = useState<AttachableKind>('session');
@@ -44,8 +54,10 @@ function AddItemForm({ c, blocked }: { c: CaseView; blocked: string | null }) {
   const errors = fieldErrorsOf(error);
   const submit = async () => {
     setError(null);
+    onAttached(null);
     try {
-      await add.add(c.id, { kind, ref_id: ref.trim(), text: comment.trim() || null });
+      const r = await add.add(c.id, { kind, ref_id: ref.trim(), text: comment.trim() || null });
+      onAttached(r.body.evidence_sessions ?? null);
       setRef('');
       setComment('');
       toast.show({ title: `${ITEM_KIND_LABEL[kind]} attached`, tone: 'success' });
@@ -167,7 +179,16 @@ function AddNoteForm({ c, blocked }: { c: CaseView; blocked: string | null }) {
  * text, never markup), notes as plain text, and forms to attach an item or write a note
  * (`addCaseItem`). Disabled with the reason when the role cannot write cases or the case is closed.
  */
-export function ItemsPanel({ c }: { c: CaseView }) {
+export function ItemsPanel({
+  c,
+  coverage,
+  onAttached,
+}: {
+  c: CaseView;
+  /** What the case keeps of the alert attached last, when the answer said. */
+  coverage: AlertSessionCoverage | null;
+  onAttached: (coverage: AlertSessionCoverage | null) => void;
+}) {
   const access = useOperationAccess('addCaseItem');
   const blocked = addBlocked(c, access.allowed, access.reason);
   const items = c.items ?? [];
@@ -192,7 +213,15 @@ export function ItemsPanel({ c }: { c: CaseView }) {
               {objects.map((i: CaseItem) => (
                 <tr key={i.id}>
                   <td>{ITEM_KIND_LABEL[i.kind]}</td>
-                  <td>{i.ref_id ? <ItemRef kind={i.kind} refId={i.ref_id} /> : '—'}</td>
+                  <td>
+                    {i.ref_id ? <ItemRef kind={i.kind} refId={i.ref_id} /> : '—'}
+                    {typeof i.sessions_total === 'number' && (
+                      <p className={styles.muted} style={{ margin: 0 }}>
+                        At least {formatInt(i.sessions_total)} sessions; the alert lists only some
+                        of them. {CUT_ALERT_RULE}
+                      </p>
+                    )}
+                  </td>
                   <td>{i.text ?? '—'}</td>
                   <td>
                     <span className="num">{formatTimestamp(i.added_at)}</span>
@@ -205,7 +234,8 @@ export function ItemsPanel({ c }: { c: CaseView }) {
         )}
       </Card>
       <Card title="Attach an alert, session, artifact or token trip">
-        <AddItemForm c={c} blocked={blocked} />
+        {coverage && <SessionCoverageNote coverage={coverage} />}
+        <AddItemForm c={c} blocked={blocked} onAttached={onAttached} />
       </Card>
       <Card title="Notes" subtitle={`${notes.length} written`}>
         {notes.length > 0 && (

@@ -1,177 +1,986 @@
 {
   "schema": "rsh-lab/build@1",
   "bundle": "profiles/wordpress/7.2.0/bundle",
-  "bundle_digest": "b92e7b76642d0a06fb8fb940896a240c05ef80a9a7931215347813788394ab11",
-  "replica": "127.0.0.1:62044",
-  "floor_us": 138,
-  "floors_us": [
-    143,
-    151,
-    128,
-    120,
-    168,
-    121,
-    134,
-    138,
-    96,
-    153
-  ],
-  "floor_corrections_us": [
-    26,
-    38,
-    63,
-    71,
-    28,
-    75,
-    55,
-    53,
-    94,
-    38
-  ],
-  "residuals_us": [
-    27,
-    17,
-    -24,
-    10,
-    -9,
-    -13,
-    -9,
-    -6,
-    7,
-    11
-  ],
-  "residuals_by_class_us": {
-    "admin": [
-      10,
-      -16
-    ],
-    "feed": [
-      10,
-      -11
-    ],
-    "http-host-addr": [
-      10,
-      55
-    ],
-    "http-host-unknown": [
-      10,
-      73
-    ],
-    "http-keepalive-two": [
-      10,
-      46
-    ],
-    "http-readme": [
-      10,
-      -44
-    ],
-    "login": [
-      10,
-      -9
-    ],
-    "notfound": [
-      10,
-      4
-    ],
-    "rest": [
-      20,
-      7
-    ],
-    "root": [
-      10,
-      13
-    ],
-    "user-enum": [
-      10,
-      -11
-    ],
-    "xmlrpc": [
-      10,
-      10
-    ]
-  },
-  "floor_mode": "per-class",
-  "class_floors_us": {
-    "admin": [
-      10,
-      -19
-    ],
-    "feed": [
-      10,
-      -8
-    ],
-    "http-host-addr": [
-      10,
-      60
-    ],
-    "http-host-unknown": [
-      10,
-      71
-    ],
-    "http-keepalive-two": [
-      10,
-      44
-    ],
-    "http-readme": [
-      10,
-      -70
-    ],
-    "login": [
-      10,
-      -17
-    ],
-    "notfound": [
-      10,
-      2
-    ],
-    "rest": [
-      20,
-      29
-    ],
-    "root": [
-      10,
-      13
-    ],
-    "user-enum": [
-      10,
-      -11
-    ],
-    "xmlrpc": [
-      10,
-      -12
-    ]
-  },
+  "bundle_digest": "2580b622d8b752f2d539a2cb4765eaf8fc99758cdb73e48c3a734b0b1ebed049",
+  "replica": "127.0.0.1:57984",
+  "floor_us": 0,
+  "floor_mode": "",
   "sets": [
     {
       "set": "wordpress",
-      "captures": "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164051Z-b2d3",
+      "captures": "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175421Z-0da5",
       "rep_captures": [
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164051Z-b2d3",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164053Z-6b2d",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164056Z-8b32",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164058Z-7812",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164100Z-6c40",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164103Z-33de",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164105Z-6684",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164107Z-5279",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164110Z-685a",
-        "lab/out/replica-wp720/wordpress-7.2.0-replica-replica-20261217T164112Z-711c"
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175421Z-0da5",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175428Z-46f0",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175434Z-5e46"
       ],
-      "probes": 13,
-      "byte_parity": "13/13",
-      "timing": "passed",
-      "verdict": "pass",
+      "probes": 242,
+      "byte_parity": "241/242",
+      "timing": "not measured",
+      "verdict": "fail",
+      "components": [
+        "bytes: failed",
+        "tools: not measured (waived)",
+        "timing: not measured",
+        "fingerprints: failed",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    },
+    {
+      "set": "wordpress-forms",
+      "captures": "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175442Z-2ef1",
+      "rep_captures": [
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175442Z-2ef1",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175535Z-f6b8",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175627Z-e2fe"
+      ],
+      "probes": 267,
+      "byte_parity": "267/267",
+      "timing": "not measured",
+      "verdict": "incomplete",
       "components": [
         "bytes: passed",
         "tools: not measured (waived)",
-        "timing: passed",
+        "timing: not measured",
+        "fingerprints: passed",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "captures": "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175721Z-fd94",
+      "rep_captures": [
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175721Z-fd94",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175815Z-c91b",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T175909Z-a77c"
+      ],
+      "probes": 267,
+      "byte_parity": "267/267",
+      "timing": "not measured",
+      "verdict": "fail",
+      "components": [
+        "bytes: passed",
+        "tools: not measured (waived)",
+        "timing: not measured",
+        "fingerprints: failed",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    }
+  ],
+  "held_out": [
+    {
+      "set": "wordpress-holdout",
+      "captures": "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T180005Z-1f03",
+      "rep_captures": [
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T180005Z-1f03",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T180012Z-2ab8",
+        "lab/out/replica-wordpress-7.2.0/wordpress-7.2.0-replica-replica-20261222T180019Z-f33c"
+      ],
+      "probes": 18,
+      "byte_parity": "9/18",
+      "timing": "not measured",
+      "verdict": "fail",
+      "components": [
+        "bytes: failed",
+        "tools: not measured (waived)",
+        "timing: not measured",
         "fingerprints: not measured (waived)",
         "detectors: not measured (waived)",
         "consistency: not measured (waived)"
       ]
     }
   ],
+  "held_out_probes": [
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-get-absent-admin",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 302 Found\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-get-close-login-old",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-get-ka-env",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-head-close-phpmyadmin-index-php",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-head-absent-config-json",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-post-close-backup-zip",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-get-10-api-v1-users",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-get-iphost-server-status",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 403 Forbidden\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-get-headers-cgi-bin-luci",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "missing-post-absent-vendor-autoload-php",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "login-absent",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "readme-head",
+      "tier": "held-out",
+      "compiled": "held-out"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "license-get",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "content-dir",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "xmlrpc-get",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Method Not Allowed\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "author-2",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "includes-dir",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    },
+    {
+      "set": "wordpress-holdout",
+      "probe": "root-iphost",
+      "tier": "failed",
+      "compiled": "held-out",
+      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+    }
+  ],
   "probes": [
+    {
+      "set": "wordpress",
+      "probe": "login-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-rand",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-email",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-fail-administrator",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-empty",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-no-cookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-lostpassword",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-lostpassword-unknown",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-register",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-logout",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-rp-invalid",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-interim",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-redirect-external",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-checkemail",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "login-rand-action",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "ajax-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "ajax-heartbeat",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "ajax-rand",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-profile",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-plugins",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-options",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-authorize-app",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "admin-post-unauth",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-4",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-5",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-8",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-10",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-12",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-15",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-id-999",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-id-2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-id-999",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "attachment-id-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "cat-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "cat-999",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "tag-rand",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "year-2024",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "year-2026",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "year-1999",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "month-2026-01",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "day-archive",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "paged-2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "paged-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-contact",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about-embed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about-feed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "page-about-no-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "category-rand",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-type-page",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "post-type-rand",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "preview-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "index-php-path-info",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "index-php-p",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "comments-post-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "comments-post-empty",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "replytocom",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-root",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-root-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-root-curl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-license",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-version-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config-bak",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config-tilde",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-config-swp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-content-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-uploads-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-plugins-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-themes-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-includes-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-mu-plugins-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-languages-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-upgrade-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-debug-log",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-no-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-install",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-setup-config",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-upgrade",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-login-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-load-scripts",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-admin-load-styles",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-cron",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-trackback",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-links-opml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-signup",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-activate",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-mail",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-load",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-blog-header",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-settings",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-jquery",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-block-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-wlwmanifest",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-rsd",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-robots",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-favicon",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-style",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-bundled",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-theme-rand",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-dir",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-php",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-png",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-404-head",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-search",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-search-rand",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-search-reflect",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-comments-feed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed-atom",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed-rdf",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-feed-query",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-sitemap-index",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-core-sitemap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-post-sitemap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-page-sitemap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-author-sitemap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-category-sitemap",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "wp-sitemap-xsl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
     {
       "set": "wordpress",
       "probe": "http-root",
@@ -249,247 +1058,3873 @@
       "probe": "http-keepalive-two",
       "tier": "exact",
       "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-yoast-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-classic-editor-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-akismet-readme",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-akismet-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-hello-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-main",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-yoast-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-cf7-license",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-yoast-license",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-revslider",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-wp-file-manager",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-elementor",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-woocommerce",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-wpforms-lite",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-all-in-one-wp-migration",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-litespeed-cache",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-really-simple-ssl",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-duplicator",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-wp-super-cache",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-jetpack",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-absent-updraftplus",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-rand-readme",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-rand-dir",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "plugin-rand-php",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "uploads-year",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-index",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-index-no-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-index-route",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-wp-v2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-posts",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-posts-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-posts-fields",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-pages",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-media",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-categories",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-tags",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-comments",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-types",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-statuses",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-taxonomies",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-settings",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-plugins",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-themes",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-search",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-rand-route",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-rand-endpoint",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-options",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-post-unauth",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-comment-unauth",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-cf7-forms",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-yoast-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-jsonp",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-envelope",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-batch",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-oembed-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-bad-json",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-4",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-5",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-6",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-7",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-99",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-zero",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-non-numeric",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "author-rand-slug",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-per-page",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-route-param",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-999",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-me",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-search",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "rest-users-context-edit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "oembed-author",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-head",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-list-methods",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-capabilities",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-say-hello",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-add",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-users-blogs-admin",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-users-blogs-rand",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-multicall",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-get-options",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-blogger",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-mt-methods",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-pingback-invalid",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-pingbacks-get",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-unknown",
+      "tier": "failed",
+      "compiled": "failed",
+      "first_difference": "m0/h/content-length/0 : bytes differ at byte 0 (expected Content-Length: 435\\r\\n, got Content-Length: 181\\r\\n)"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-no-params",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-empty-array",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-malformed",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-not-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-internal-entity",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress",
+      "probe": "xmlrpc-empty-post",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-login-nocookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-xmlrpc-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-wp-cron-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-wp-content-uploads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-xmlrpc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-login-nocookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-xmlrpc-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-wp-cron-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-wp-content-uploads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-cl0-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-cl0-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-cl0-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-cl0-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-cl0-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-cl0-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-cl0-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-cl0-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-huge-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-huge-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-huge-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-huge-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-huge-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-huge-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-huge-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-huge-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-chunked-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-chunked-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-chunked-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-chunked-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-chunked-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-chunked-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-chunked-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-chunked-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-continue-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-continue-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-continue-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-continue-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-continue-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-continue-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-continue-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-continue-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-continue-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-continue-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-continue-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-continue-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-unknown-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-unknown-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-unknown-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-unknown-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-unknown-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-unknown-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-unknown-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-unknown-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-unknown-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-unknown-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-unknown-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-unknown-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-nohost-hit",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-nohost-dir",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-nohost-err",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-nohost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-nohost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-iphost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-iphost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-iphost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-iphost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-iphost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-iphost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-iphost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-iphost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-iphost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-iphost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-iphost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-iphost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-iphost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-iphost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-iphost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-iphost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-err",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-err",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-err",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-err",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-err",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-err",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-absent-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-close-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "head-ka-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-absent-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-close-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "post-ka-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-err2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-11-err3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-err2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-absent-10-err3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-err2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-11-err3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-err2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-close-10-err3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-err2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-11-err3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-err2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms",
+      "probe": "get-ka-10-err3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-login-nocookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-xmlrpc-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-wp-cron-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-wp-content-uploads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-xmlrpc-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-login-nocookie",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-xmlrpc-login",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-wp-cron-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-wp-content-uploads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-cl0-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-cl0-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-cl0-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-cl0-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-cl0-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-cl0-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-cl0-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-cl0-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-huge-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-huge-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-huge-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-huge-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-huge-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-huge-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-huge-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-huge-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-chunked-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-chunked-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-chunked-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-chunked-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-chunked-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-chunked-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-chunked-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-chunked-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-wp-login-php",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-readme-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-wp-admin-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-feed-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-wp-json-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-continue-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-continue-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-continue-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-continue-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-continue-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-continue-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-continue-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-continue-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-continue-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-continue-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-continue-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-continue-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-continue-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-continue-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-unknown-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-unknown-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-unknown-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-unknown-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-unknown-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-unknown-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-unknown-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-unknown-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-unknown-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-unknown-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-unknown-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-unknown-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-unknown-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-expect-unknown-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-nohost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-nohost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-nohost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-nohost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-nohost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-nohost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-nohost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-nohost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-nohost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-nohost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-iphost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-iphost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-iphost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-iphost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-iphost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-iphost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-iphost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-iphost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-iphost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-iphost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-iphost-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-iphost-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-nohost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-nohost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-nohost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-iphost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-iphost-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-iphost-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-iphost-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-nohost-hit",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-nohost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-nohost-miss2",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-nohost-miss3",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-nohost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-nohost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-nohost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-nohost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-nohost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-nohost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-nohost-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-nohost-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-nohost-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-nohost-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-absent-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-close-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-11-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-11-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-11-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-miss1",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-miss2",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-miss3",
+      "tier": "class",
+      "compiled": "class"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "head-ka-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-11-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-11-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-11-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-10-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-10-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-10-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-absent-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-11-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-11-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-11-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-10-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-10-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-10-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-close-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-11-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-11-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-11-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-11-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-11-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-11-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-10-hit",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-10-miss1",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-10-miss2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-10-miss3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-10-dir",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "post-ka-10-err",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-err2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-11-err3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-err2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-absent-10-err3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-err2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-11-err3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-err2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-close-10-err3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-err2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-11-err3",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-err2",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "wordpress-forms-tls",
+      "probe": "get-ka-10-err3",
+      "tier": "exact",
+      "compiled": "exact"
     }
   ],
-  "skipped": [
-    "wordpress/login-get",
-    "wordpress/login-head",
-    "wordpress/login-fail-admin",
-    "wordpress/login-fail-rand",
-    "wordpress/login-fail-email",
-    "wordpress/login-fail-administrator",
-    "wordpress/login-empty",
-    "wordpress/login-no-cookie",
-    "wordpress/login-lostpassword",
-    "wordpress/login-lostpassword-unknown",
-    "wordpress/login-register",
-    "wordpress/login-logout",
-    "wordpress/login-rp-invalid",
-    "wordpress/login-interim",
-    "wordpress/login-redirect-external",
-    "wordpress/login-checkemail",
-    "wordpress/login-rand-action",
-    "wordpress/ajax-get",
-    "wordpress/ajax-heartbeat",
-    "wordpress/ajax-rand",
-    "wordpress/admin-profile",
-    "wordpress/admin-users",
-    "wordpress/admin-plugins",
-    "wordpress/admin-options",
-    "wordpress/admin-authorize-app",
-    "wordpress/admin-post-unauth",
-    "wordpress/post-id-1",
-    "wordpress/post-id-2",
-    "wordpress/post-id-4",
-    "wordpress/post-id-5",
-    "wordpress/post-id-8",
-    "wordpress/post-id-10",
-    "wordpress/post-id-12",
-    "wordpress/post-id-15",
-    "wordpress/post-id-999",
-    "wordpress/page-id-2",
-    "wordpress/page-id-999",
-    "wordpress/attachment-id-1",
-    "wordpress/cat-1",
-    "wordpress/cat-999",
-    "wordpress/tag-rand",
-    "wordpress/year-2024",
-    "wordpress/year-2026",
-    "wordpress/year-1999",
-    "wordpress/month-2026-01",
-    "wordpress/day-archive",
-    "wordpress/paged-2",
-    "wordpress/paged-query",
-    "wordpress/page-about",
-    "wordpress/page-contact",
-    "wordpress/page-about-embed",
-    "wordpress/page-about-feed",
-    "wordpress/page-about-no-slash",
-    "wordpress/category-rand",
-    "wordpress/post-type-page",
-    "wordpress/post-type-rand",
-    "wordpress/preview-1",
-    "wordpress/index-php-path-info",
-    "wordpress/index-php-p",
-    "wordpress/comments-post-get",
-    "wordpress/comments-post-empty",
-    "wordpress/replytocom",
-    "wordpress/wp-root",
-    "wordpress/wp-root-head",
-    "wordpress/wp-root-curl",
-    "wordpress/wp-readme",
-    "wordpress/wp-license",
-    "wordpress/wp-version-php",
-    "wordpress/wp-config",
-    "wordpress/wp-config-bak",
-    "wordpress/wp-config-tilde",
-    "wordpress/wp-config-swp",
-    "wordpress/wp-content-dir",
-    "wordpress/wp-uploads-dir",
-    "wordpress/wp-plugins-dir",
-    "wordpress/wp-themes-dir",
-    "wordpress/wp-includes-dir",
-    "wordpress/wp-mu-plugins-dir",
-    "wordpress/wp-languages-dir",
-    "wordpress/wp-upgrade-dir",
-    "wordpress/wp-debug-log",
-    "wordpress/wp-admin",
-    "wordpress/wp-admin-no-slash",
-    "wordpress/wp-admin-install",
-    "wordpress/wp-admin-setup-config",
-    "wordpress/wp-admin-upgrade",
-    "wordpress/wp-admin-login-css",
-    "wordpress/wp-admin-load-scripts",
-    "wordpress/wp-admin-load-styles",
-    "wordpress/wp-cron",
-    "wordpress/wp-trackback",
-    "wordpress/wp-links-opml",
-    "wordpress/wp-signup",
-    "wordpress/wp-activate",
-    "wordpress/wp-mail",
-    "wordpress/wp-load",
-    "wordpress/wp-blog-header",
-    "wordpress/wp-settings",
-    "wordpress/wp-jquery",
-    "wordpress/wp-block-css",
-    "wordpress/wp-wlwmanifest",
-    "wordpress/wp-rsd",
-    "wordpress/wp-robots",
-    "wordpress/wp-favicon",
-    "wordpress/wp-theme-style",
-    "wordpress/wp-theme-readme",
-    "wordpress/wp-theme-bundled",
-    "wordpress/wp-theme-rand",
-    "wordpress/wp-404-dir",
-    "wordpress/wp-404-php",
-    "wordpress/wp-404-png",
-    "wordpress/wp-404-head",
-    "wordpress/wp-search",
-    "wordpress/wp-search-rand",
-    "wordpress/wp-search-reflect",
-    "wordpress/wp-feed",
-    "wordpress/wp-comments-feed",
-    "wordpress/wp-feed-atom",
-    "wordpress/wp-feed-rdf",
-    "wordpress/wp-feed-query",
-    "wordpress/wp-sitemap-xml",
-    "wordpress/wp-sitemap-index",
-    "wordpress/wp-core-sitemap",
-    "wordpress/wp-post-sitemap",
-    "wordpress/wp-page-sitemap",
-    "wordpress/wp-author-sitemap",
-    "wordpress/wp-category-sitemap",
-    "wordpress/wp-sitemap-xsl",
-    "wordpress/plugin-cf7-readme",
-    "wordpress/plugin-yoast-readme",
-    "wordpress/plugin-classic-editor-readme",
-    "wordpress/plugin-akismet-readme",
-    "wordpress/plugin-akismet-php",
-    "wordpress/plugin-hello-php",
-    "wordpress/plugin-cf7-main",
-    "wordpress/plugin-cf7-dir",
-    "wordpress/plugin-yoast-dir",
-    "wordpress/plugin-cf7-js",
-    "wordpress/plugin-cf7-css",
-    "wordpress/plugin-cf7-license",
-    "wordpress/plugin-yoast-license",
-    "wordpress/plugin-absent-revslider",
-    "wordpress/plugin-absent-wp-file-manager",
-    "wordpress/plugin-absent-elementor",
-    "wordpress/plugin-absent-woocommerce",
-    "wordpress/plugin-absent-wpforms-lite",
-    "wordpress/plugin-absent-all-in-one-wp-migration",
-    "wordpress/plugin-absent-litespeed-cache",
-    "wordpress/plugin-absent-really-simple-ssl",
-    "wordpress/plugin-absent-duplicator",
-    "wordpress/plugin-absent-wp-super-cache",
-    "wordpress/plugin-absent-jetpack",
-    "wordpress/plugin-absent-updraftplus",
-    "wordpress/plugin-rand-readme",
-    "wordpress/plugin-rand-dir",
-    "wordpress/plugin-rand-php",
-    "wordpress/uploads-year",
-    "wordpress/rest-index",
-    "wordpress/rest-index-no-slash",
-    "wordpress/rest-index-route",
-    "wordpress/rest-wp-v2",
-    "wordpress/rest-posts",
-    "wordpress/rest-posts-1",
-    "wordpress/rest-posts-fields",
-    "wordpress/rest-pages",
-    "wordpress/rest-media",
-    "wordpress/rest-categories",
-    "wordpress/rest-tags",
-    "wordpress/rest-comments",
-    "wordpress/rest-types",
-    "wordpress/rest-statuses",
-    "wordpress/rest-taxonomies",
-    "wordpress/rest-settings",
-    "wordpress/rest-plugins",
-    "wordpress/rest-themes",
-    "wordpress/rest-search",
-    "wordpress/rest-rand-route",
-    "wordpress/rest-rand-endpoint",
-    "wordpress/rest-options",
-    "wordpress/rest-post-unauth",
-    "wordpress/rest-comment-unauth",
-    "wordpress/rest-cf7-forms",
-    "wordpress/rest-yoast-head",
-    "wordpress/rest-jsonp",
-    "wordpress/rest-envelope",
-    "wordpress/rest-batch",
-    "wordpress/rest-oembed-xml",
-    "wordpress/rest-bad-json",
-    "wordpress/author-1",
-    "wordpress/author-2",
-    "wordpress/author-3",
-    "wordpress/author-4",
-    "wordpress/author-5",
-    "wordpress/author-6",
-    "wordpress/author-7",
-    "wordpress/author-99",
-    "wordpress/author-zero",
-    "wordpress/author-non-numeric",
-    "wordpress/author-rand-slug",
-    "wordpress/rest-users",
-    "wordpress/rest-users-1",
-    "wordpress/rest-users-per-page",
-    "wordpress/rest-users-route-param",
-    "wordpress/rest-users-999",
-    "wordpress/rest-users-me",
-    "wordpress/rest-users-search",
-    "wordpress/rest-users-context-edit",
-    "wordpress/oembed-author",
-    "wordpress/xmlrpc-get",
-    "wordpress/xmlrpc-head",
-    "wordpress/xmlrpc-list-methods",
-    "wordpress/xmlrpc-capabilities",
-    "wordpress/xmlrpc-say-hello",
-    "wordpress/xmlrpc-add",
-    "wordpress/xmlrpc-users-blogs-admin",
-    "wordpress/xmlrpc-users-blogs-rand",
-    "wordpress/xmlrpc-multicall",
-    "wordpress/xmlrpc-get-options",
-    "wordpress/xmlrpc-blogger",
-    "wordpress/xmlrpc-mt-methods",
-    "wordpress/xmlrpc-pingback-invalid",
-    "wordpress/xmlrpc-pingbacks-get",
-    "wordpress/xmlrpc-unknown",
-    "wordpress/xmlrpc-no-params",
-    "wordpress/xmlrpc-empty-array",
-    "wordpress/xmlrpc-malformed",
-    "wordpress/xmlrpc-not-xml",
-    "wordpress/xmlrpc-internal-entity",
-    "wordpress/xmlrpc-empty-post"
-  ],
+  "skipped": [],
   "not_measured": [
-    "tools",
-    "fingerprints",
-    "detectors",
-    "consistency",
-    "tls"
+    "tools: build runs no external tool",
+    "detectors: rsh-lab runs no honeypot detector",
+    "timing: response times were not measured"
   ],
-  "answers": 154,
+  "answers": 2331,
   "misses": 0,
-  "verdict": "pass"
+  "verdict": "fail",
+  "timing": false,
+  "checks": [
+    [
+      "tools",
+      "not_measured",
+      "build runs no external tool"
+    ],
+    [
+      "bytes",
+      "failed",
+      "775/776 probes byte-identical after normalisation; replica answers 2331, misses 0"
+    ],
+    [
+      "fingerprints",
+      "failed",
+      "2265/2267 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: wordpress-forms-tls/(jarm) jarm:https"
+    ],
+    [
+      "detectors",
+      "not_measured",
+      "rsh-lab runs no honeypot detector"
+    ],
+    [
+      "consistency",
+      "passed",
+      "6/6 relations between 2 services kept"
+    ],
+    [
+      "timing",
+      "not_measured",
+      "response times were not measured"
+    ],
+    [
+      "generalisation",
+      "failed",
+      "9/18 held-out probes, which the compiler never saw, byte-identical after normalisation"
+    ]
+  ],
+  "release_gate": "failed",
+  "release_reasons": [
+    "tools: not measured (build runs no external tool)",
+    "bytes: failed (775/776 probes byte-identical after normalisation; replica answers 2331, misses 0)",
+    "fingerprints: failed (2265/2267 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: wordpress-forms-tls/(jarm) jarm:https)",
+    "detectors: not measured (rsh-lab runs no honeypot detector)",
+    "timing: not measured (response times were not measured)",
+    "generalisation: failed (9/18 held-out probes, which the compiler never saw, byte-identical after normalisation)"
+  ]
 }

@@ -188,6 +188,12 @@ pub struct Field {
     /// Conditions under which the value was seen to change.
     pub varies_with: Vec<ConditionKind>,
     pub examples: Vec<ByteString>,
+    /// An earlier field of the same response whose value this one equals in every reference
+    /// run, while the value changes from run to run: one draw of the server, written twice
+    /// (an element id, a multipart boundary). A generator uses one variable for both, and the
+    /// differ requires them equal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as: Option<String>,
 }
 
 /// A fixed character at a position of a random value.

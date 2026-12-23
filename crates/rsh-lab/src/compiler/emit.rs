@@ -392,6 +392,9 @@ fn chunked_body(ctx: &mut Ctx<'_>, msg: &MsgIr) -> Result<(Vec<Piece>, ChunkedSp
     };
     let ch = chunks(ctx.rx, body)?;
     let mut pieces = Vec::new();
+    // The first chunks that hold a generated value, and a value of the request.
+    let mut holds: Option<usize> = None;
+    let mut echoes: Option<usize> = None;
     for p in &msg.body {
         match &p.field {
             Some(id) => {
@@ -403,6 +406,15 @@ fn chunked_body(ctx: &mut Ctx<'_>, msg: &MsgIr) -> Result<(Vec<Piece>, ChunkedSp
                 let fe = ctx.field(id)?.clone();
                 match (region, fe.expr) {
                     (Region::Data, Some(e)) if e != "body.length" => {
+                        let chunk = ch
+                            .regions
+                            .iter()
+                            .filter(|(r, k)| matches!(k, Region::Data) && r.end <= p.range.start)
+                            .count();
+                        holds.get_or_insert(chunk);
+                        if e.starts_with("req.") {
+                            echoes.get_or_insert(chunk);
+                        }
                         ctx.wire.push(Span {
                             rx: p.range.clone(),
                             kind: SpanKind::Field {
@@ -472,10 +484,21 @@ fn chunked_body(ctx: &mut Ctx<'_>, msg: &MsgIr) -> Result<(Vec<Piece>, ChunkedSp
             }
         }
     }
-    let n = ch.sizes.len();
+    // One chunk takes what changes in length: the first that holds a value of the request,
+    // else the first that holds a generated value, else the last. The others keep their
+    // captured sizes, counted from the start before it and from the end after it. Which chunk
+    // it is does not depend on the lengths one capture saw, so two captures of one page give
+    // one rule. A second chunk whose values change in length keeps its captured size.
+    let free = echoes.or(holds).unwrap_or(ch.sizes.len().saturating_sub(1));
     let spec = ChunkedSpec {
-        sizes: ch.sizes.iter().take(n.saturating_sub(1)).copied().collect(),
+        sizes: ch.sizes.iter().take(free).copied().collect(),
         rest: 0,
+        tail: ch
+            .sizes
+            .iter()
+            .skip(free.saturating_add(1))
+            .copied()
+            .collect(),
         upper: ch.upper,
         width: u8::try_from(ch.width).map_err(|_| "chunk-size width above 255".to_owned())?,
         trailers: ch

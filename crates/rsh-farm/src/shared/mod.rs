@@ -2,6 +2,7 @@
 //! actor state stores ([`state`]), the WASM handler host ([`handlers`]) and the TLS
 //! handshake capture ([`tls`]).
 
+pub mod access;
 pub mod auth;
 pub mod boxed;
 pub mod credentials;

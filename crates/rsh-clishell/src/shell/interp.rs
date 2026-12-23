@@ -14,6 +14,8 @@ use rsh_base::BoxFuture;
 use super::engine::{Dest, Flow, Job, Outcome, Routing, ShellEngine};
 use super::expand::list_cost;
 use super::fs::FileKind;
+use super::input::Want;
+use super::input::is_stdin_path;
 use super::octets;
 use super::stack;
 use super::syntax::{
@@ -705,11 +707,14 @@ impl ShellEngine {
     // -----------------------------------------------------------------------------------
 
     /// Standard input for a command that reads it and has none of its own: what is left of
-    /// the input of the enclosing compound, else lines typed at the terminal until end of
-    /// input. `Err` when interrupted. `stream` echoes each line as `cat` does.
+    /// the input of the enclosing compound, else what the client sends (`exec`), else lines
+    /// typed at the terminal until end of input. `Err` when interrupted. `stream` writes
+    /// what is read as `cat` does; `want` is how much of the client's input the command
+    /// reads.
     pub(super) async fn inherited_stdin(
         &mut self,
         stream: bool,
+        want: Want,
         out: &mut Response,
         io: &mut dyn Interaction,
     ) -> Result<Option<Vec<u8>>, ()> {
@@ -722,7 +727,31 @@ impl ShellEngine {
             *pos = data.len();
             return Ok(Some(rest));
         }
-        if self.capture > 0 || self.bg_depth > 0 || !self.interactive {
+        if self.input_open() {
+            if self.flush_out(out, io).await {
+                return Err(());
+            }
+            if !stream {
+                return Ok(Some(self.take_input(want, io).await));
+            }
+            // As it arrives, a block at a time.
+            while let Some(block) = self.next_block(io).await {
+                // Past the output budget nothing more is read.
+                let max = self.output_bound();
+                if self.gathers() && !self.hold(block.len().min(max)) {
+                    break;
+                }
+                let room = out.push(Stream::Stdout, &block, 0, max);
+                if self.flush_out(out, io).await {
+                    return Err(());
+                }
+                if !room {
+                    break;
+                }
+            }
+            return Ok(Some(Vec::new()));
+        }
+        if self.capture > 0 || self.bg_depth > 0 || !self.reads_terminal() {
             return Ok(None);
         }
         if self.flush_out(out, io).await {
@@ -735,17 +764,29 @@ impl ShellEngine {
                 InputLine::Line(mut l) => {
                     l.push(b'\n');
                     if stream {
-                        out.push(Stream::Stdout, &l, 0, self.ctx.limits.max_output_bytes);
+                        let max = self.output_bound();
+                        out.push(Stream::Stdout, &l, 0, max);
                         if self.flush_out(out, io).await {
                             return Err(());
                         }
                     }
-                    if data.len().saturating_add(l.len()) > max {
+                    let room = max
+                        .saturating_add(1)
+                        .saturating_sub(data.len())
+                        .min(l.len());
+                    if !self.hold(room) {
                         break;
                     }
-                    data.extend_from_slice(&l);
+                    data.extend_from_slice(l.get(..room).unwrap_or_default());
+                    // One byte over says that this is not all there was.
+                    if data.len() > max {
+                        break;
+                    }
                 }
-                InputLine::Eof => break,
+                InputLine::Eof => {
+                    self.after_terminal_end(io);
+                    break;
+                }
                 InputLine::Interrupt => {
                     self.interrupt();
                     return Err(());
@@ -786,7 +827,13 @@ impl ShellEngine {
         if let Some((data, pos)) = self.stdin_stack.last_mut() {
             return Ok(take_line(data.as_slice(), pos));
         }
-        if self.capture > 0 || self.bg_depth > 0 || !self.interactive {
+        if self.input_open() {
+            if self.flush_out(out, io).await {
+                return Err(());
+            }
+            return Ok(self.next_line(io).await);
+        }
+        if self.capture > 0 || self.bg_depth > 0 || !self.reads_terminal() {
             return Ok(None);
         }
         if self.flush_out(out, io).await {
@@ -797,7 +844,10 @@ impl ShellEngine {
             .unwrap_or_default();
         match io.read_input(p, echo).await {
             InputLine::Line(l) => Ok(Some((l, true))),
-            InputLine::Eof => Ok(None),
+            InputLine::Eof => {
+                self.after_terminal_end(io);
+                Ok(None)
+            }
             InputLine::Interrupt => {
                 self.interrupt();
                 Err(())
@@ -1190,6 +1240,14 @@ impl ShellEngine {
         if let Some(n) = reading {
             self.pop_fd_input(n, depth);
         }
+        // A line longer than a variable holds: the command line ends rather than go on
+        // with a part of it.
+        if chars.iter().map(|c| c.0.len_utf8()).sum::<usize>()
+            > self.ctx.limits.max_variable_bytes.max(4096)
+        {
+            self.ctx.meter.overrun();
+            return Outcome::status(self.status);
+        }
         o.status = i32::from(!complete);
         let whole = |c: &[(char, bool)]| c.iter().map(|c| c.0).collect::<String>();
         if vars.is_empty() && array.is_none() {
@@ -1515,7 +1573,7 @@ impl ShellEngine {
         }
         let data = match stdin {
             Some(d) => d,
-            None => match self.inherited_stdin(false, out, io).await {
+            None => match self.inherited_stdin(false, Want::All, out, io).await {
                 Ok(d) => d.unwrap_or_default(),
                 Err(()) => return Outcome::status(self.status),
             },
@@ -1622,7 +1680,7 @@ impl ShellEngine {
         } else {
             0
         };
-        let max = self.ctx.limits.max_output_bytes;
+        let max = self.output_bound();
         let mut cur = first;
         let mut text = Vec::new();
         let mut any = false;
@@ -2162,7 +2220,8 @@ pub(super) fn is_language_builtin(imp: &str) -> bool {
     )
 }
 
-/// Whether a stdin-reading built-in invoked with `args` has no file operand (or `-`).
+/// Whether a stdin-reading built-in invoked with `args` has no file operand, or one that is
+/// its standard input.
 pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
     let with_value = match imp {
         "head" | "tail" => "nc",
@@ -2173,7 +2232,13 @@ pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
         "uniq" => "fsw",
         "base64" => "w",
         "tr" | "tee" | "xargs" => return true,
-        "dd" => return !args.iter().any(|a| a.starts_with("if=")),
+        "dd" => {
+            return args
+                .iter()
+                .all(|a| a.strip_prefix("if=").is_none_or(is_stdin_path));
+        }
+        // `. /dev/stdin`
+        "source" => return args.first().is_some_and(|a| is_stdin_path(a)),
         "cat" | "wc" | "sh" | "md5sum" | "sha1sum" | "sha256sum" => "",
         "od" => "AtNj",
         "hexdump" => "ns",
@@ -2222,5 +2287,5 @@ pub(super) fn reads_stdin(imp: &str, args: &[String]) -> bool {
         _ => 0,
     };
     let files = operands.get(skip..).unwrap_or_default();
-    files.is_empty() || files.iter().any(|f| f == "-")
+    files.is_empty() || files.iter().any(|f| f == "-" || is_stdin_path(f))
 }

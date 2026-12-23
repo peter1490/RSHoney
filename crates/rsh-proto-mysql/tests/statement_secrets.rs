@@ -191,7 +191,8 @@ async fn only_the_password_is_replaced_and_only_when_it_is_reported() {
         "CREATE TABLE t (i int) CONNECTION='mysql://fed:Pw-fed-8@10.1.1.1:3306/d/t'",
     )
     .await;
-    // Forty passwords in one statement: the first thirty-two are reported.
+    // Forty passwords in one statement: all are reported (the bound is 256, and what
+    // is past it is counted in a `passwords_not_reported` anomaly).
     let many: Vec<String> = (0..40)
         .map(|i| format!("u{i} IDENTIFIED BY 'Pw-many-{i:02}'"))
         .collect();
@@ -200,7 +201,7 @@ async fn only_the_password_is_replaced_and_only_when_it_is_reported() {
     let (_, events) = finish_parts(raw.s, task, log).await;
     let got = captured(&events);
     assert!(got.contains(&("fed".into(), "Pw-fed-8".into())));
-    assert_eq!(got.len(), 33);
+    assert_eq!(got.len(), 41);
     let shown = |text: &str| {
         events
             .iter()

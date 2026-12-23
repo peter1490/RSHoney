@@ -96,10 +96,24 @@ it, or with a handle rsh-vfs no longer knows (world evicted), the path is used a
 The `rshoney.file` event of a written file is emitted at close exactly as before: the path
 is read back first, the handle only when the path no longer names the file.
 
+**What connections see of each other** (`scopes.rs`). The engine applies share modes, oplocks,
+leases, byte-range locks and change notifications between the connections of one
+`rsh_proto_smb::CachingScope`. The scope follows the files. When every share of the surface is
+a `shared` world (home shares included), all its connections are in one scope. When any share
+is `private` (an overlay per actor), each actor has a scope of its own: two connections of one
+source meet, two sources do not, so a directory watch never tells one the names another
+created. A scope lasts as long as a connection holds it. Share modes are enforced only when
+the engine persona sets `status.sharing_violation`; the captured Samba persona does not.
+
+**Path depth.** An engine persona with `files.path_limits` bounds a path by its bytes, so each
+share's filesystem is widened to them: length `max_parent_bytes + max_name_bytes + 2`, depth
+half of `max_parent_bytes` up to 512 levels (a manifest that sets more keeps its own). Without
+`path_limits` the manifest's `rules` stand.
+
 Limits come from documents, never from code: frame size, compound depth, sessions, trees, opens,
 directory entries, pipe buffers, connection lifetime and idle time from the engine persona's
 `limits`; written bytes, files and size of one file from the share's `config.quota`; read
-chunk and path lengths from `config.limits` and the manifest's rules.
+chunk and path lengths from `config.limits` and the manifest's rules (widened as above).
 
 ## Events
 
@@ -131,7 +145,10 @@ client): negotiate answers from the persona and two personas answer differently;
 login, wrong password and unknown account all emit credential events; anonymous access per
 share; listings, reads, honeytokens; writes stay in the actor's overlay and are stored; hostile
 paths stay inside the share; descriptor limits; srvsvc share enumeration; cancellation; arbitrary
-bytes (proptest) end every session.
+bytes (proptest) end every session. A file held unshared is refused to the next connection of
+the same source until the holder's connection ends, and another source sees neither the file nor
+the hold. Locks, leases and notifications between connections are tested in the engine's crate,
+not through the farm.
 
 macOS `smbutil` (a real client) runs when installed; the test skips when it cannot reach the
 decoy. Against the honey account it negotiates SMB 3.1.1, completes NTLMv2 (the decoy's signed
@@ -163,6 +180,11 @@ are plausible, not observed. No Windows, Samba or impacket client was run agains
   engine (transform headers are anomalies).
 * Directory change notifications, oplocks/leases, byte-range locks and DFS referrals are what
   the engine offers (status answers from the persona).
+* Paths stop at 512 levels where the captured Samba takes 2,049: `rsh-vfs` frees an overlay
+  tree by recursion, and 2,049 levels overflow a worker's stack, which would end the node. An
+  iterative drop there would let the limit follow the persona.
+* On a surface with both `private` and `shared` shares, two actors read and write the same
+  files of a `shared` one but do not see each other's locks, share modes or notifications.
 * Status names in events are hex codes, not `STATUS_*` names.
 * macOS `smbutil` share listing and anonymous logon fail in the engine (see above).
 * Handles are matched to engine opens by share and path (the engine's filesystem trait has

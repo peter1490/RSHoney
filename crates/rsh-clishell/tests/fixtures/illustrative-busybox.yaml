@@ -237,6 +237,7 @@ texts:
   file_exists: "{{ cmd }}: {{ path }}: File exists\n"
   directory_not_empty: "{{ cmd }}: {{ path }}: Directory not empty\n"
   no_space: "{{ cmd }}: {{ path }}: No space left on device\n"
+  write_error: "{{ cmd }}: write error: No space left on device\n"
   symlink_loop: "{{ cmd }}: {{ path }}: Too many levels of symbolic links\n"
   file_too_large: "{{ cmd }}: {{ path }}: File too large\n"
   invalid_argument: "{{ cmd }}: {{ path }}: Invalid argument\n"

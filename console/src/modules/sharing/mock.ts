@@ -677,12 +677,16 @@ export default defineMock((ctx) => {
     revision: r.revision,
     etag: etagFor(r.feed.id, r.revision),
   });
+  // Why the workers hold values back from their feeds (`refused`), on every feed and entry.
+  const held = ctx.hasFault('lists_unreadable')
+    ? { refused: 'allow entry ale_illustrative: value: not a network' }
+    : {};
   const viewOf = (r: FeedRecord): S.FeedView => {
     const { delivery: _delivery, ...rest } = detailOf(r);
     void _delivery;
     const { entry_count: _count, ...view } = rest;
     void _count;
-    return view;
+    return { ...view, ...held };
   };
   const disclosureOf = (r: DisclosureRecord): S.DisclosureView => ({
     ...r.d,
@@ -875,7 +879,7 @@ export default defineMock((ctx) => {
       listFeeds: (req) => listPage(req, [...feeds.values()].map(viewOf), feedSpec),
 
       getFeed: (req) => {
-        const body = detailOf(loadFeed(req.path.id));
+        const body = { ...detailOf(loadFeed(req.path.id)), ...held };
         return { status: 200, body, etag: body.etag };
       },
 
@@ -1232,7 +1236,7 @@ export default defineMock((ctx) => {
           etag: etagFor(cur.id, revision),
         };
         allow.set(cur.id, next);
-        return { status: 200, body: next, etag: next.etag };
+        return { status: 200, body: { ...next, ...held }, etag: next.etag };
       },
 
       deleteAllowEntry: (req) => {
@@ -1240,7 +1244,12 @@ export default defineMock((ctx) => {
         return { status: 204, body: undefined };
       },
 
-      listAllowEntries: (req) => listPage(req, [...allow.values()], allowSpec),
+      listAllowEntries: (req) =>
+        listPage(
+          req,
+          [...allow.values()].map((a) => ({ ...a, ...held })),
+          allowSpec,
+        ),
 
       createAllowEntry: (req) => {
         const b = req.body;
@@ -1288,7 +1297,7 @@ export default defineMock((ctx) => {
           etag: etagFor(id, 1),
         };
         allow.set(id, view);
-        return { status: 201, body: view, etag: view.etag };
+        return { status: 201, body: { ...view, ...held }, etag: view.etag };
       },
 
       listDisclosures: (req) =>

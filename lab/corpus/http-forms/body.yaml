@@ -2,7 +2,7 @@
 # (python3 lab/tools/gen-corpus.py); hand edits are overwritten.
 # Set http-forms, file body.yaml: How a request body is framed and how large it is announced.
 set: http-forms
-version: 1
+version: 2
 description: "How a request body is framed and how large it is announced"
 defaults: { transport: "tcp", service: "http" }
 probes:

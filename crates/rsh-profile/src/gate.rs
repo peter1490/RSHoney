@@ -23,7 +23,7 @@ use crate::error::{BundleError, Location};
 use crate::generators::sha256_hex;
 use crate::spec::{
     CheckRecord, CheckState, FidelityGateSpec, GateCheck, GateMeasurement, MeasuredCorpus,
-    ProfileSpec,
+    MeasuredTlsPersona, ProfileSpec,
 };
 
 /// Longest detail or reason copied into a verdict.
@@ -178,6 +178,9 @@ pub struct GateReport {
     pub measured_at: Option<String>,
     /// The tool and version that measured, if the measurement applies.
     pub measured_by: Option<String>,
+    /// The TLS personas the measurement served, if it applies: what it says about TLS holds
+    /// for a surface configured with a persona of the same name and digest only.
+    pub tls_personas: Vec<MeasuredTlsPersona>,
 }
 
 impl GateReport {
@@ -334,8 +337,8 @@ fn check_state(
                         (CheckState::Passed, clip(&record.detail))
                     }
                 }
-                GateCheck::Fingerprints => (CheckState::Passed, clip(&record.detail)),
-                GateCheck::Timing => covered(&record.detail),
+                // Fingerprints and timing are compared probe by probe.
+                GateCheck::Fingerprints | GateCheck::Timing => covered(&record.detail),
             }
         }
     }
@@ -394,6 +397,7 @@ pub(crate) fn evaluate(
         checks,
         measured_at: applies.map(|m| m.at.clone()),
         measured_by: applies.map(|m| m.by.clone()),
+        tls_personas: applies.map(|m| m.tls_personas.clone()).unwrap_or_default(),
     }
 }
 
@@ -544,6 +548,7 @@ mod tests {
                 by: "test".into(),
                 content_sha256: "c".into(),
                 references: Vec::new(),
+                tls_personas: Vec::new(),
                 corpus: vec![corpus(4, 4)],
                 held_out: vec![corpus(2, 2)],
                 checks,
@@ -683,7 +688,12 @@ mod tests {
         assert_eq!(r.status, GateStatus::Incomplete, "{:?}", r.reasons());
         assert_eq!(
             r.required_in(CheckState::Incomplete),
-            [GateCheck::Bytes, GateCheck::Consistency, GateCheck::Timing]
+            [
+                GateCheck::Bytes,
+                GateCheck::Fingerprints,
+                GateCheck::Consistency,
+                GateCheck::Timing
+            ]
         );
         assert!(r.reasons()[0].contains("only 1 of the 100 probes"), "{r:?}");
         let r = judge(&|m| m.held_out = vec![part(2, 3)]);

@@ -33,6 +33,8 @@ pub enum ResponseSource {
     Degraded,
     /// Nothing knew the request; the persona's miss behaviour was used.
     Miss,
+    /// The client was gone: the request was recorded and nothing was done for it.
+    Unanswered,
 }
 
 /// How a request was answered.
@@ -275,6 +277,12 @@ pub enum TdsEventKind {
     },
     /// TLS layer.
     Tls(TlsOutcome),
+    /// The client can no longer be answered: what follows was read from what it had sent,
+    /// and is recorded, not answered or executed.
+    Unanswered {
+        /// Why.
+        reason: EndReason,
+    },
     /// The login record (passwords removed; they are in `credential` events).
     Login {
         /// Fields.

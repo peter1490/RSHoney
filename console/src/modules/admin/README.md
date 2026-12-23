@@ -6,23 +6,23 @@ page, and `getRoleMatrix`.
 
 ## Pages
 
-| Path (`paths.*`)              | Page                                      | Operations                                                                                                    |
-| ----------------------------- | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| `/admin`                      | `AdminHomePage`: sections, or the reason  | (access decisions only)                                                                                       |
-| `/admin/approvals`            | `ApprovalsPage`: inbox, new request       | `listApprovals`, `createApproval`                                                                             |
-| `/admin/approvals/:id`        | `ApprovalPage`: decide, execute, withdraw | `getApproval`, `approveApproval`, `rejectApproval`, `cancelApproval`, `executeApproval`                       |
-| `/admin/changes`              | `AdminChangesPage`: list, request SSO     | `listAdminChanges`, `requestAdminChange`                                                                      |
-| `/admin/changes/:id`          | `AdminChangePage`: current vs requested   | `getAdminChange`, `approveAdminChange`, `rejectAdminChange`, `cancelAdminChange`, `executeAdminChange`, reads |
-| `/admin/api-keys`, `/:id`     | `ApiKeysPage`, `ApiKeyPage`               | `listApiKeys`, `createApiKey` (secret), `getApiKey`, `revokeApiKey`                                           |
-| `/admin/audit`, `/:id`        | `AuditLogPage`, `AuditRecordPage`         | `listAuditRecords` (+ CSV/JSONL export), `getAuditRecord`                                                     |
-| `/admin/grants`, `/:id`       | `GrantsPage`, `GrantPage`                 | `listGrants`, `createGrant`, `getGrant`, `revokeGrant`                                                        |
-| `/admin/integrations`, `/:id` | `IntegrationsPage`, `IntegrationPage`     | `listIntegrations`, `createIntegration`, `getIntegration`, `replaceIntegration`, `deleteIntegration`          |
-| `/admin/retention`            | `RetentionPage`                           | `getRetention`, `replaceRetention`, `requestAdminChange`                                                      |
-| `/admin/licences`, `/:id`     | `LicencesPage`, `LicencePage`             | `listLicences`, `addLicence`, `getLicence`, `replaceLicence`, `deleteLicence`                                 |
-| `/admin/backups`, `/:id`      | `BackupsPage`, `BackupPage`               | `listBackups`, `startBackup` (202), `getBackup`                                                               |
-| `/admin/sso`                  | `SsoPage` (read-only)                     | `getSsoSettings`                                                                                              |
-| `/admin/roles`                | `RoleMatrixPage`                          | `getRoleMatrix`: who holds each permission, and how, as the server answers it                                 |
-| `/admin/maintenance`          | `MaintenancePage`                         | `listQuarantines`, `rebuildRollups`, `resealSecrets`                                                          |
+| Path (`paths.*`)              | Page                                      | Operations                                                                                                                   |
+| ----------------------------- | ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `/admin`                      | `AdminHomePage`: sections, or the reason  | (access decisions only)                                                                                                      |
+| `/admin/approvals`            | `ApprovalsPage`: inbox, new request       | `listApprovals`, `createApproval`                                                                                            |
+| `/admin/approvals/:id`        | `ApprovalPage`: decide, execute, withdraw | `getApproval`, `approveApproval`, `rejectApproval`, `cancelApproval`, `executeApproval`                                      |
+| `/admin/changes`              | `AdminChangesPage`: list, request SSO     | `listAdminChanges`, `requestAdminChange`                                                                                     |
+| `/admin/changes/:id`          | `AdminChangePage`: current vs requested   | `getAdminChange`, `approveAdminChange`, `rejectAdminChange`, `cancelAdminChange`, `executeAdminChange`, reads                |
+| `/admin/api-keys`, `/:id`     | `ApiKeysPage`, `ApiKeyPage`               | `listApiKeys`, `createApiKey` (secret), `getApiKey`, `revokeApiKey`                                                          |
+| `/admin/audit`, `/:id`        | `AuditLogPage`, `AuditRecordPage`         | `listAuditRecords` (+ CSV/JSONL export), `getAuditRecord`                                                                    |
+| `/admin/grants`, `/:id`       | `GrantsPage`, `GrantPage`                 | `listGrants`, `createGrant`, `getGrant`, `revokeGrant`                                                                       |
+| `/admin/integrations`, `/:id` | `IntegrationsPage`, `IntegrationPage`     | `listIntegrations`, `createIntegration`, `getIntegration`, `replaceIntegration`, `deleteIntegration`, `resetAuditForwarding` |
+| `/admin/retention`            | `RetentionPage`                           | `getRetention`, `replaceRetention`, `previewRetention`, `requestAdminChange`                                                 |
+| `/admin/licences`, `/:id`     | `LicencesPage`, `LicencePage`             | `listLicences`, `addLicence`, `getLicence`, `replaceLicence`, `deleteLicence`                                                |
+| `/admin/backups`, `/:id`      | `BackupsPage`, `BackupPage`               | `listBackups`, `startBackup` (202), `getBackup`                                                                              |
+| `/admin/sso`                  | `SsoPage` (read-only)                     | `getSsoSettings`                                                                                                             |
+| `/admin/roles`                | `RoleMatrixPage`                          | `getRoleMatrix`: who holds each permission, and how, as the server answers it                                                |
+| `/admin/maintenance`          | `MaintenancePage`                         | `listQuarantines`, `rebuildRollups`, `resealSecrets`                                                                         |
 
 Links (`src/app/paths.ts`): other modules open an approval request with `paths.approval(id)`
 (e.g. after a 409 `approval_required` carrying `approval_id`) and the inbox with
@@ -38,8 +38,7 @@ Links (`src/app/paths.ts`): other modules open an approval request with `paths.a
 - Writes on versioned objects send `If-Match`; a 412 reloads the object, closes any edit form
   (its values predate the reload) and says so.
 - Destructive or outward actions ask first: revoke key or grant, delete integration or
-  licence, shorten retention ("data older than the new periods is deleted"), approve, reject
-  (reason required), withdraw, execute.
+  licence, change retention, approve, reject (reason required), withdraw, execute.
 - Two-person rules come from the API: self-approval is disabled with its reason; a stale
   request answers `approval_stale` and becomes failed; `approval_required` (retention below a
   floor, stopping audit forwarding) offers to file the administrative change.
@@ -57,7 +56,23 @@ Links (`src/app/paths.ts`): other modules open an approval request with `paths.a
 - The audit chain (`hash`, `prev_hash`) is shown as returned; the console does not verify it.
 - The inbox filters on every approval kind of the contract. "New request" files the four fleet
   kinds by hand; the others are filed from the page of their object.
-- Retention shows `enforced` as the server says it: a setting nothing applies reads as such.
+- Retention shows `enforced` as the server says it. When false, the page lists only what the
+  answer shows (no pass, a pass that only counted, ran before the last change, stopped at a
+  limit or met problems, or a server that cannot apply settings) and says that the full reasons
+  are in the server's log. A form is disabled only by the capability `retention`, not by
+  `enforced`.
+- A retention change is counted (`previewRetention`) before it can be confirmed, and again on
+  the change request that asks a second administrator. The count takes five periods; it leaves
+  out what cases keep, roll-ups and aggregates, and recordings, which do not expire yet.
+  A change deletes nothing by itself: a pass under a shorter period only counts, and deletion
+  starts one interval later. Only a period below its floor takes two administrators.
+- Audit forwarding (`ForwardingCard`): last record taken, when, failures, problem, stopped. A
+  state the server did not report is never shown as healthy, and the header says "receives the
+  audit log" only where records were taken without a failure. A reset sends the log again from
+  its first record. Accepting a break (`accept_break_at`) is offered only where the server names
+  `broken_at`, is not preselected, and is worded as accepting that the log was cut or changed.
+  The status carries only the record numbers of accepted breaks: who, when and why come from
+  the audit records of `integrations.audit_forwarding.reset` (needs `audit.read`).
 - Maintenance: quarantined payloads are never served. A rebuild covers at most 31 whole UTC
   days, asks first and shows the days the server rebuilt. Re-sealing asks first; conflicts and
   unreadable values are shown and the run is not called complete.

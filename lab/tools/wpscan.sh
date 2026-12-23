@@ -13,7 +13,7 @@ lab_require_docker
 ref="$1"; shift; variant=a
 [[ $# -gt 0 && "$1" != "--" ]] && { variant="$1"; shift; }
 [[ "${1:-}" == "--" ]] && shift
-[[ "$ref" == wordpress-* ]] || lab_die "wpscan runs only against WordPress references"
+[[ "$ref" == wordpress-* || "$ref" == cand-wordpress* ]] || lab_die "wpscan runs only against WordPress references"
 tool_target "$ref" "$variant"
 db="$TOOLS_CACHE/wpscan-db"
 [[ -f "$db/metadata.json" ]] || lab_die "no wpscan database: run lab/tools/fetch-tools.sh --wpscan-db"

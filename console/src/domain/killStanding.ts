@@ -20,6 +20,8 @@ export interface NodeRow {
   reportedAt: string | null;
   /** Reports a list carrying the change and calls it applied. */
   confirmed: boolean;
+  /** A deleted or retired farm node whose machine may still run. */
+  leaving: boolean;
   /** Worst first: 0 is the worst. */
   rank: number;
   tone: BadgeTone;
@@ -66,6 +68,7 @@ const LIST_WORD: Readonly<Record<string, string>> = {
   refused: 'refused',
   unreachable: 'unreachable',
   missing: 'missing',
+  unsaved: 'unsaved',
   unknown: 'a word this control plane does not know',
 };
 
@@ -93,12 +96,15 @@ export function nodeRow(n: NodeApplication): NodeRow {
     generation: n.generation ?? null,
     reportedAt: n.reported_at ?? null,
     confirmed,
+    leaving: n.leaving === true,
     rank: doubtful ? 2 : base.rank,
     tone: doubtful ? 'warning' : base.tone,
     label: doubtful ? `Applied, list ${listWordLabel(listStatus)}` : base.label,
-    meaning: doubtful
-      ? 'It reported a list carrying this change, but says it is not applying its list: treat it as not applied.'
-      : base.meaning,
+    meaning: !doubtful
+      ? base.meaning
+      : listStatus === 'unsaved'
+        ? 'It reported a list carrying this change, but could not store it: a restart would not know it. Treat it as not applied.'
+        : 'It reported a list carrying this change, but says it is not applying its list: treat it as not applied.',
   };
 }
 
@@ -147,6 +153,15 @@ function others(rows: readonly NodeRow[]): string {
   const counts = new Map<string, number>();
   for (const r of rows) if (!r.confirmed) counts.set(r.label, (counts.get(r.label) ?? 0) + 1);
   return [...counts].map(([label, n]) => `${formatInt(n)} ${label.toLowerCase()}`).join(', ');
+}
+
+/** Says when unconfirmed nodes are ones that were removed: their machines may still run. */
+function leavingNote(rows: readonly NodeRow[]): string {
+  const n = rows.filter((r) => r.leaving && !r.confirmed).length;
+  if (n === 0) return '';
+  return n === 1
+    ? ' One of them is a deleted or retired node whose machine may still run.'
+    : ` ${formatInt(n)} of them are deleted or retired nodes whose machines may still run.`;
 }
 
 export function standing(k: KillSwitch, now: number): Standing {
@@ -203,7 +218,7 @@ export function standing(k: KillSwitch, now: number): Standing {
     headline: `${formatInt(confirmed)} of ${plural(total, 'node')} ${
       released ? 'have applied the release' : 'apply this switch'
     }`,
-    detail: `Not confirmed: ${others(rows)}.`,
+    detail: `Not confirmed: ${others(rows)}.${leavingNote(rows)}`,
     short: `${formatInt(confirmed)} of ${formatInt(total)} applied`,
   };
 }

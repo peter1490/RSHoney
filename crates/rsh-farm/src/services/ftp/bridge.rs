@@ -27,6 +27,7 @@ use super::descriptor::{CaptureSpec, DataSpec};
 use crate::frontend::data::{DataListenRequest, DataListener, DataListeners};
 use crate::metrics::{DecoyCounter, Metrics};
 use crate::services::SessionCtx;
+use crate::shared::access;
 use crate::shared::auth::HoneyAuth;
 use crate::shared::redact::{Held, is_auth_verb};
 use crate::shared::tls::{Captured, HandshakeCapture, tls_payload};
@@ -507,7 +508,7 @@ impl UploadSink for RecorderSink {
     ) -> BoxFuture<'a, Result<Box<dyn UploadWriter>, SinkError>> {
         Box::pin(async move {
             let mut meta = BodyMeta::new(BodyRole::Upload);
-            meta.label = Some(capped(&info.path));
+            meta.label = Some(access::escaped(&capped(&info.path)));
             meta.stream = self.ctx.wire.as_ref().map(|w| w.id());
             let writer = self
                 .ctx
@@ -704,7 +705,15 @@ impl Bridge {
         }
     }
 
-    fn command(&self, verb: &str, raw: &[u8], redacted: bool, ending: Value, replies: &[u16]) {
+    fn command(
+        &self,
+        verb: &str,
+        raw: &[u8],
+        redacted: bool,
+        ending: Value,
+        replies: &[u16],
+        served: bool,
+    ) {
         Metrics::inc(&self.ctx.metrics.requests);
         self.ctx
             .metrics
@@ -734,6 +743,10 @@ impl Bridge {
         extra.insert("line_ending".into(), ending);
         if redacted {
             extra.insert("redacted".into(), Value::Bool(true));
+        }
+        if !served {
+            // Received and not acted on: nothing was answered or run.
+            extra.insert("answered".into(), Value::Bool(false));
         }
         for (k, v) in std::mem::take(&mut st.details) {
             match extra.get_mut(&k) {
@@ -823,6 +836,7 @@ impl Bridge {
                 redacted,
                 line_ending,
                 replies,
+                served,
             } => {
                 self.release(*redacted || is_auth_verb(verb));
                 self.command(
@@ -831,15 +845,24 @@ impl Bridge {
                     *redacted,
                     Value::String(label(line_ending)),
                     replies,
+                    *served,
                 );
             }
             FtpEventKind::Credential {
                 credential,
                 username_raw,
                 decision,
+                served,
             } => {
-                let mut attempt =
-                    CredentialAttempt::from_captured(PROTOCOL, credential, Some(decision));
+                // A login that was not served was not judged either.
+                let judged = served.then_some(decision);
+                let mut attempt = CredentialAttempt::from_captured(PROTOCOL, credential, judged);
+                if !served {
+                    attempt
+                        .credential
+                        .extra
+                        .insert("answered".into(), Value::Bool(false));
+                }
                 attempt.credential.honey_account = Some(
                     credential
                         .username
@@ -975,6 +998,7 @@ mod tests {
             redacted: false,
             line_ending: rsh_proto_ftp::LineEndingSeen::Crlf,
             replies: vec![150, 226],
+            served: true,
         });
         assert_eq!(
             v.get("raw").and_then(Value::as_str),

@@ -1,0 +1,2117 @@
+{
+  "schema": "rsh-lab/capture@1",
+  "capture_id": "nginx-1.30.9-A-immediate-20261222T113432Z-1607",
+  "created_at": "2026-12-22T11:34:32Z",
+  "tool": "rsh-lab 0.1.0",
+  "condition": {
+    "kind": "immediate",
+    "label": "immediate"
+  },
+  "target": {
+    "ref": "nginx-1.30.9",
+    "variant": "A",
+    "description": "nginx 1.30.9, persona northwind (www.northwind-trading.example)",
+    "product": {
+      "alpn": [
+        "h2",
+        "http/1.1"
+      ],
+      "config": "image nginx.conf + lab/refs/nginx-1.30.9/conf/default.conf.template (server_tokens on, http2 on 443, autoindex on /downloads/)",
+      "deployment": {
+        "certificate_file": "lab/out/certs/northwind/www/cert.pem",
+        "compose": "lab/refs/nginx-1.30.9/compose.yaml",
+        "content_dir": "lab/refs/_shared/personas/northwind/site",
+        "internal_http": "web-a:80",
+        "internal_https": "web-a:443",
+        "network": "rshlab-nginx-1-30-9_lab",
+        "published_via": "socat gateway; the server sees every client as the gateway address",
+        "restart": [
+          "docker",
+          "restart",
+          "rshlab-nginx-1-30-9-web-a-1"
+        ],
+        "restart_settle_ms": 3000,
+        "service": "web-a"
+      },
+      "image": "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce",
+      "name": "nginx",
+      "os": "Alpine Linux 3.24.4, container",
+      "server_header": "nginx/1.30.9",
+      "tls_library": "OpenSSL 3.5.10 (nginx built with 3.5.9)",
+      "version": "1.30.9",
+      "version_env": "NGINX_VERSION"
+    },
+    "host": "www.northwind-trading.example",
+    "services": {
+      "http": {
+        "host": "127.0.0.1",
+        "port": 18000
+      },
+      "https": {
+        "host": "127.0.0.1",
+        "port": 18001,
+        "sni": "www.northwind-trading.example"
+      }
+    },
+    "facts": {
+      "addresses.client_seen_by_server": [
+        "10.231.1.2"
+      ],
+      "addresses.server": [
+        "10.231.1.10"
+      ],
+      "admin_email": [
+        "webmaster@northwind-trading.example"
+      ],
+      "city": [
+        "London"
+      ],
+      "content_mtime.apache_autoindex": [
+        "2026-03-14 09:26"
+      ],
+      "content_mtime.epoch": [
+        "1773480413"
+      ],
+      "content_mtime.epoch_hex": [
+        "69b529dd"
+      ],
+      "content_mtime.epoch_us_hex": [
+        "64cf896087140"
+      ],
+      "content_mtime.http_date": [
+        "Sat, 14 Mar 2026 09:26:53 GMT"
+      ],
+      "content_mtime.iso": [
+        "2026-03-14T09:26:53Z"
+      ],
+      "content_mtime.nginx_autoindex": [
+        "14-Mar-2026 09:26"
+      ],
+      "domain": [
+        "northwind-trading.example"
+      ],
+      "fqdn": [
+        "nwt-web01.northwind-trading.example"
+      ],
+      "hostname": [
+        "nwt-web01"
+      ],
+      "organisation": [
+        "Northwind Trading Ltd"
+      ],
+      "phone": [
+        "+44 20 7946 0321"
+      ],
+      "server_names": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ],
+      "site_title": [
+        "Northwind Trading"
+      ],
+      "tagline": [
+        "Wholesale coffee, tea and dry goods since 1998"
+      ],
+      "tls.c": [
+        "GB"
+      ],
+      "tls.cn": [
+        "www.northwind-trading.example"
+      ],
+      "tls.l": [
+        "London"
+      ],
+      "tls.o": [
+        "Northwind Trading Ltd"
+      ],
+      "tls.san": [
+        "www.northwind-trading.example",
+        "northwind-trading.example"
+      ]
+    }
+  },
+  "running": {
+    "name": "nginx:1.30.9-alpine@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce",
+    "id": "sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce",
+    "repo_digests": [
+      "nginx@sha256:83cc137be6094da4a311e2882a048eb15d463ff06250f4c05dd611d27468bdce"
+    ],
+    "version": "1.30.9"
+  },
+  "corpus": {
+    "set": "http-malformed",
+    "version": 2,
+    "sha256": "6ad3e14b56aa04c849a2bab67a846d4a7576fddd04ab4463aa1561c57218093f"
+  },
+  "reps": 5,
+  "interval_ms": 0,
+  "client": {
+    "tls": {
+      "versions": [],
+      "cipher_suites": [],
+      "alpn": [],
+      "sni": null,
+      "no_sni": false
+    }
+  },
+  "probes": [
+    {
+      "id": "cl-te-both",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-duplicate-differ",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-chunked-twice",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-xchunked",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-chunked-case",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-space-colon",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-obs-fold",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-http10",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-ext",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-upper-hex",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-leading-zeros",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-overflow",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-negative",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-invalid",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-bare-lf",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-missing-crlf",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-trailers",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "chunk-no-last",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-short-smuggle",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-long-wait",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "pipeline-garbage-second",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "pipeline-trailing-crlf",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "get-body-no-length",
+      "tags": [
+        "malformed",
+        "class:framing"
+      ],
+      "route_class": "framing",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-no-colon",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-space-before-colon",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-empty-name",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-name-space",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-name-utf8",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-name-underscore",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-obs-fold",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-obs-fold-first",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-nul-value",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-cr-value",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-high-bytes",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-utf8-value",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-empty-value",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-no-space",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-tab-value",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-duplicate-same",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-negative",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-non-numeric",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-plus",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-huge",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cl-list",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-unknown",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "te-identity",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "expect-unknown",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "upgrade-garbage",
+      "tags": [
+        "malformed",
+        "class:headers"
+      ],
+      "route_class": "headers",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-name-8k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-value-4k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-value-8k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-value-16k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-value-64k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "cookie-16k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-count-100",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-count-99",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "header-count-1000",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "headers-total-40k",
+      "tags": [
+        "malformed",
+        "headers",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-null",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:0"
+      ],
+      "route_class": "nmap-null",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        0
+      ]
+    },
+    {
+      "id": "nmap-genericlines",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:1"
+      ],
+      "route_class": "nmap-genericlines",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-getrequest",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:1"
+      ],
+      "route_class": "nmap-getrequest",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-httpoptions",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:4"
+      ],
+      "route_class": "nmap-httpoptions",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-rtsprequest",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:5"
+      ],
+      "route_class": "nmap-rtsprequest",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-rpccheck",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:4"
+      ],
+      "route_class": "nmap-rpccheck",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-dnsversionbindreqtcp",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:3"
+      ],
+      "route_class": "nmap-dnsversionbindreqtcp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-dnsstatusrequesttcp",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:7"
+      ],
+      "route_class": "nmap-dnsstatusrequesttcp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-help",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:3"
+      ],
+      "route_class": "nmap-help",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-sslsessionreq",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:1"
+      ],
+      "route_class": "nmap-sslsessionreq",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-terminalservercookie",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:7"
+      ],
+      "route_class": "nmap-terminalservercookie",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-tlssessionreq",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:1"
+      ],
+      "route_class": "nmap-tlssessionreq",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-kerberos",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:5"
+      ],
+      "route_class": "nmap-kerberos",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-smbprogneg",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:4"
+      ],
+      "route_class": "nmap-smbprogneg",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-x11probe",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:4"
+      ],
+      "route_class": "nmap-x11probe",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-fourohfourrequest",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-fourohfourrequest",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-lpdstring",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-lpdstring",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-ldapsearchreq",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-ldapsearchreq",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-ldapbindreq",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-ldapbindreq",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-sipoptions",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:5"
+      ],
+      "route_class": "nmap-sipoptions",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-landesk-rc",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-landesk-rc",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-terminalserver",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-terminalserver",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-ncp",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-ncp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-notesrpc",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-notesrpc",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-javarmi",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:7"
+      ],
+      "route_class": "nmap-javarmi",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-wmsrequest",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-wmsrequest",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-oracle-tns",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:7"
+      ],
+      "route_class": "nmap-oracle-tns",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-ms-sql-s",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:7"
+      ],
+      "route_class": "nmap-ms-sql-s",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-afp",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:6"
+      ],
+      "route_class": "nmap-afp",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nmap-giop",
+      "tags": [
+        "tool:nmap",
+        "nmap-rarity:7"
+      ],
+      "route_class": "nmap-giop",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-http12",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-http20-text",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-http3",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-http09-explicit",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-lowercase",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-garbage",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-no-minor",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-big",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-two-digit-minor",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-leading-zero",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-trailing-space",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "version-extra-token",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "double-space",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tab-separator",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "leading-space",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-missing",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-star-get",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-no-slash",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-space",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-nul",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-ctl",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-del",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-high-byte",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-utf8",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-fragment",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-scheme-relative",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "uri-backslash",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "method-only",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "method-nul",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "method-with-slash",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "bare-lf",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "bare-cr",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "mixed-eol",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "leading-crlf",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "many-leading-crlf",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "empty-request",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "request-line-8k",
+      "tags": [
+        "malformed",
+        "request-line",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "request-line-9k",
+      "tags": [
+        "malformed",
+        "request-line",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "request-line-70k",
+      "tags": [
+        "malformed",
+        "request-line",
+        "class:limits"
+      ],
+      "route_class": "limits",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "idle-no-request",
+      "tags": [
+        "malformed",
+        "slow",
+        "class:timeout"
+      ],
+      "route_class": "timeout",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        0
+      ]
+    },
+    {
+      "id": "partial-request-line",
+      "tags": [
+        "malformed",
+        "slow",
+        "class:timeout"
+      ],
+      "route_class": "timeout",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "partial-headers",
+      "tags": [
+        "malformed",
+        "slow",
+        "class:timeout"
+      ],
+      "route_class": "timeout",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "slowloris-5s",
+      "tags": [
+        "malformed",
+        "slow",
+        "class:timeout"
+      ],
+      "route_class": "timeout",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        9
+      ]
+    },
+    {
+      "id": "slowloris-25s",
+      "tags": [
+        "malformed",
+        "slow",
+        "class:timeout"
+      ],
+      "route_class": "timeout",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        3
+      ]
+    },
+    {
+      "id": "slow-body",
+      "tags": [
+        "malformed",
+        "slow",
+        "class:timeout"
+      ],
+      "route_class": "timeout",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        3
+      ]
+    },
+    {
+      "id": "byte-split",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        7
+      ]
+    },
+    {
+      "id": "half-close-partial",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        2
+      ]
+    },
+    {
+      "id": "rst-after-partial",
+      "tags": [
+        "malformed",
+        "class:request-line"
+      ],
+      "route_class": "request-line",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "tls-clienthello-on-http",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ssh-banner-on-http",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "smtp-ehlo-on-http",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "ftp-user-on-http",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "binary-garbage",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "nul-bytes",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "proxy-v1",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "proxy-v2",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "telnet-iac",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "rtsp-describe",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "sip-options",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "json-rpc",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    },
+    {
+      "id": "template-literal",
+      "tags": [
+        "malformed",
+        "class:wrong-protocol"
+      ],
+      "route_class": "wrong-protocol",
+      "transport": "tcp",
+      "service": "http",
+      "recv_steps": [
+        1
+      ]
+    }
+  ],
+  "skipped": [],
+  "runs": 745
+}

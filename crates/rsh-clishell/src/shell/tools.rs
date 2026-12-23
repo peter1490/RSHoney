@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use super::builtins::apply_mode;
 use super::engine::{Outcome, ShellEngine};
 use super::fs::FsError;
+use super::input::Measured;
 use super::octets;
 use super::syntax::{Part, Word};
 use super::text;
@@ -1024,21 +1025,30 @@ impl ShellEngine {
             files.push("-".to_owned());
         }
         let mut status = 0;
+        let mut measured = match self.measured.take() {
+            Some(Measured::Digest(d)) => Some(d),
+            _ => None,
+        };
         for f in files {
-            let Some(data) = self.operand(name, &f, &mut stdin, &mut o) else {
-                status = o.status;
-                if self.exhausted() {
-                    break;
+            let digest = match measured.take() {
+                Some(d) => d,
+                None => {
+                    let Some(data) = self.operand(name, &f, &mut stdin, &mut o) else {
+                        status = o.status;
+                        if self.exhausted() {
+                            break;
+                        }
+                        continue;
+                    };
+                    if !self.ctx.meter.work(64 + data.len() as u64 / 8) {
+                        break;
+                    }
+                    match imp {
+                        "md5sum" => hex_line(&Md5::digest(&data)),
+                        "sha1sum" => hex_line(&Sha1::digest(&data)),
+                        _ => hex_line(&Sha256::digest(&data)),
+                    }
                 }
-                continue;
-            };
-            if !self.ctx.meter.work(64 + data.len() as u64 / 8) {
-                break;
-            }
-            let digest = match imp {
-                "md5sum" => hex_line(&Md5::digest(&data)),
-                "sha1sum" => hex_line(&Sha1::digest(&data)),
-                _ => hex_line(&Sha256::digest(&data)),
             };
             let mark = if binary { '*' } else { ' ' };
             o.stdout
@@ -1208,7 +1218,17 @@ impl ShellEngine {
                 "/dev/stdout" | "/dev/fd/1" => o.stdout.extend_from_slice(&data),
                 "/dev/stderr" | "/dev/fd/2" => o.stderr.extend_from_slice(&data),
                 _ => {
-                    if let Err(e) = self.write_file(&f, &data, append, WriteCause::Builtin) {
+                    // What does not fit is left out, as on a full disk.
+                    let max = self.ctx.limits.max_file_bytes;
+                    let part = data.get(..max).unwrap_or(&data);
+                    let written = self
+                        .write_file(&f, part, append, WriteCause::Builtin)
+                        .and_then(|_| {
+                            (part.len() == data.len())
+                                .then_some(())
+                                .ok_or(FsError::NoSpace)
+                        });
+                    if let Err(e) = written {
                         self.fail_path(&mut o, name, e.key(), &f, 1);
                         status = o.status;
                     }
@@ -1592,7 +1612,7 @@ impl ShellEngine {
             }
         }
         let mut status = 0;
-        let max = self.ctx.limits.max_output_bytes;
+        let max = self.output_bound();
         for words in batches {
             if self.stopped() || !self.spend() {
                 break;

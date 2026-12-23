@@ -13,7 +13,7 @@ import { Link, useLocation } from 'react-router';
 import type { Trend, TrendRow } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
 import { paths } from '@/app/paths';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking, useTimeRange } from '@/app/time';
 import {
   Badge,
   Card,
@@ -82,7 +82,8 @@ const delta = (t: Trend | TrendRow) => formatDelta(relativeChange(t.current, t.p
  * the same length (`getOverview`). Every number links to the sessions behind it.
  */
 export function OverviewPage() {
-  const { range, now } = useTimeRange();
+  const { range } = useTimeRange();
+  const now = useNowTicking();
   const location = useLocation();
   const q = useOverview(range);
   const d = q.data;

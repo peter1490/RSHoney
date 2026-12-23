@@ -1,10 +1,12 @@
 //! `build`: load a compiled bundle with the real loader, serve it with the real runtime behind
 //! the real HTTP engine on an ephemeral loopback port, replay the corpus with the capture rig,
 //! run the differ and the gate, and record in the bundle what was measured
-//! (`fidelity_gate.measured`, see [`rsh_profile::record_gate`]). HTTP over TCP only: tool
-//! parity, detectors and TLS are not measured; cross-protocol consistency needs two services.
-//! Response times are compared only on request ([`BuildOptions::timing`]); otherwise timing is
-//! recorded as not measured.
+//! (`fidelity_gate.measured`, see [`rsh_profile::record_gate`]). HTTP over TCP and, with a
+//! captured TLS persona ([`BuildOptions::tls_persona`]), over TLS: the replica then serves
+//! HTTPS through `rsh-tls` under a certificate shaped like the reference's, and the TLS
+//! fingerprints are compared. Tool parity and detectors are not measured here; cross-protocol
+//! consistency needs two services. Response times are compared only on request
+//! ([`BuildOptions::timing`]); otherwise timing is recorded as not measured.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -13,7 +15,7 @@ use std::sync::Arc;
 use rsh_base::Env;
 use rsh_profile::{
     Bundle, CheckRecord, CheckState, GateCheck, GateMeasurement, GatePolicy, LoadOptions,
-    MeasuredCorpus, MeasuredReference, record_gate,
+    MeasuredCorpus, MeasuredReference, MeasuredTlsPersona, record_gate,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,13 +27,14 @@ use crate::compiler::{
     CompileError, CompileReport, SIDECAR_DIR, Source, candidate_target, first_difference,
     lab_runtime,
 };
-use crate::corpus::{Probe, ProbeSet, RecvSpec, Step, TransportKind, Until, load_set};
+use crate::corpus::{Probe, ProbeSet, RecvSpec, Step, TransportKind, Until, essence, load_set};
 use crate::differ::{DiffOptions, DiffReport, diff};
 use crate::error::LabError;
-use crate::fingerprints::{Observed, compare_consistency};
+use crate::fingerprints::{FingerprintReport, Observed, compare_consistency, compare_fingerprints};
 use crate::replica;
-use crate::score::{ComponentState, GateConfig, GateVerdict, ScoreReport, score};
+use crate::score::{ComponentState, GateConfig, GateVerdict, Measured, ScoreReport, score_with};
 use crate::target::TargetDef;
+use crate::tlsref::certificate;
 
 /// Schema of the build report.
 pub const BUILD_SCHEMA: &str = "rsh-lab/build@1";
@@ -46,9 +49,9 @@ pub const RIG_CALIBRATION_EXCHANGES: u32 = 32;
 /// without `.`).
 pub const CALIBRATION_PROBE: &str = "rsh-lab.calibration";
 
-/// Gate components `build` never measures (tools, fingerprints, detectors) or measures only
-/// with two services (consistency): waived for the build verdict and listed as not measured.
-/// They stay not measured in the bundle.
+/// Gate components `build` never measures (tools, detectors), measures only over TLS
+/// (fingerprints) or only with two services (consistency): waived for the per-set verdict and
+/// listed as not measured. A measured fingerprint or consistency result is never waived.
 pub const NOT_MEASURED: [&str; 4] = ["tools", "fingerprints", "detectors", "consistency"];
 
 /// Build options.
@@ -81,6 +84,10 @@ pub struct BuildOptions {
     /// compiler refuses such captures; only the gate replays them (`generalisation`). Their
     /// sets are looked up in `corpora`.
     pub held_out: Vec<PathBuf>,
+    /// TLS persona (YAML, `rsh-tls`) captured for the product: the replica serves the
+    /// reference's TLS services with it, under a certificate shaped like the reference's.
+    /// Without it, probes of TLS services are not replayed.
+    pub tls_persona: Option<PathBuf>,
 }
 
 impl BuildOptions {
@@ -98,8 +105,143 @@ impl BuildOptions {
             timing: false,
             record: true,
             held_out: Vec::new(),
+            tls_persona: None,
         }
     }
+}
+
+/// The services that a probe of `sources` reached over TLS (from the first byte or after a
+/// STARTTLS step).
+fn tls_services<'a>(sources: impl Iterator<Item = &'a Source>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for s in sources {
+        for p in &s.analysis.probes {
+            if p.transport == TransportKind::Tls
+                || s.captures
+                    .runs_of(&p.probe)
+                    .iter()
+                    .any(|r| !r.run.tls.is_empty())
+            {
+                out.insert(p.service.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The probes of `raw` (plain bytes sent to a TLS port) whose every reference run was
+/// answered with a TLS flight, and the flights' shapes: these are compared by shape.
+fn flights(s: &Source, raw: &BTreeSet<String>) -> BTreeMap<String, BTreeSet<String>> {
+    let mut out = BTreeMap::new();
+    for probe in raw {
+        let Some(model) = s.analysis.probes.iter().find(|p| &p.probe == probe) else {
+            continue;
+        };
+        let shapes: Option<BTreeSet<String>> = s
+            .captures
+            .runs_of(probe)
+            .iter()
+            .flat_map(|r| {
+                model
+                    .responses
+                    .iter()
+                    .map(|resp| crate::tlsref::flight_shape(r.step_rx(resp.step)))
+            })
+            .collect();
+        if let Some(shapes) = shapes.filter(|s| !s.is_empty()) {
+            out.insert(probe.clone(), shapes);
+        }
+    }
+    out
+}
+
+/// The certificate chain the reference sent, and the server name it was asked for: the first
+/// handshake of `sources` that carries one, a named one first.
+fn reference_chain<'a>(
+    sources: impl Iterator<Item = &'a Source> + Clone,
+) -> Result<(Vec<Vec<u8>>, Vec<String>), CompileError> {
+    for named in [true, false] {
+        for s in sources.clone() {
+            for m in &s.captures.meta {
+                let cap =
+                    crate::capture::store::Capture::load(&m.dir).map_err(CompileError::Lab)?;
+                for t in cap.runs.iter().filter_map(|r| r.tls.first()) {
+                    if t.certs.is_empty() || (named && t.sni.is_none()) {
+                        continue;
+                    }
+                    let chain = t
+                        .certs
+                        .iter()
+                        .map(|c| cap.blob(c))
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(CompileError::Lab)?;
+                    return Ok((chain, t.sni.iter().cloned().collect()));
+                }
+            }
+        }
+    }
+    Err(CompileError::Invalid(
+        "a TLS persona was given but no capture holds a server certificate".into(),
+    ))
+}
+
+/// A TLS persona read from its file, checked against the bundle it is to serve.
+struct LoadedPersona {
+    persona: rsh_tls::TlsPersona,
+    /// What the measurement records: the surfaces' name for it and the file's digest.
+    record: MeasuredTlsPersona,
+}
+
+/// Reads the TLS persona of `path` for `bundle`. The persona must be the one every TLS surface
+/// of the bundle names (`surfaces[].tls_persona`, `product/version` for the persona named
+/// `product-version`): a measurement taken with another one says nothing about the bundle.
+fn load_tls_persona(bundle: &Bundle, path: &Path) -> Result<LoadedPersona, CompileError> {
+    let bytes = std::fs::read(path).map_err(|e| LabError::io(path, e))?;
+    let persona: rsh_tls::TlsPersona = serde_yaml_ng::from_slice(&bytes)
+        .map_err(|e| CompileError::Invalid(format!("{}: {e}", path.display())))?;
+    persona
+        .validate()
+        .map_err(|e| CompileError::Invalid(format!("{}: {:?}", path.display(), e.problems)))?;
+    let named: BTreeSet<&str> = bundle
+        .surfaces()
+        .iter()
+        .filter(|s| s.tls)
+        .filter_map(|s| s.tls_persona.as_deref())
+        .collect();
+    let mut names = named.iter();
+    let (Some(&name), None) = (names.next(), names.next()) else {
+        return Err(CompileError::Invalid(format!(
+            "{}: a TLS persona needs a bundle whose TLS surfaces name one persona \
+             (`tls_persona` of the compiler configuration); this one names {named:?}",
+            path.display()
+        )));
+    };
+    if persona.name != name && persona.name != name.replace('/', "-") {
+        return Err(CompileError::Invalid(format!(
+            "{}: the persona is `{}`, and the bundle's TLS surfaces name `{name}`",
+            path.display(),
+            persona.name
+        )));
+    }
+    let record = MeasuredTlsPersona {
+        name: name.to_owned(),
+        sha256: crate::util::sha256_hex(&bytes),
+    };
+    Ok(LoadedPersona { persona, record })
+}
+
+/// The replica's TLS side: `persona` under a certificate shaped like the reference's.
+fn replica_tls<'a>(
+    persona: rsh_tls::TlsPersona,
+    sources: impl Iterator<Item = &'a Source> + Clone,
+    env: &dyn Env,
+) -> Result<replica::ReplicaTls, CompileError> {
+    let (chain, names) = reference_chain(sources)?;
+    let identity = certificate::identity_of(&chain, names, env).map_err(CompileError::Lab)?;
+    Ok(replica::ReplicaTls {
+        persona: Arc::new(persona),
+        identity: Arc::new(identity),
+    })
 }
 
 /// Default of [`BuildOptions::class_floor_min_samples`]: a warm-up and one repetition of a
@@ -303,37 +445,92 @@ fn held_out_sources(dirs: &[PathBuf]) -> Result<Vec<Source>, CompileError> {
         .collect()
 }
 
-/// A held-out probe that sends what a probe of a compiled set sends would measure what the
-/// compiler remembers, not what it generalises.
-fn refuse_repeats(held: &ProbeSet, compiled: &[ProbeSet]) -> Result<(), CompileError> {
-    let sent = |p: &Probe| -> Vec<Step> {
-        p.steps
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s,
-                    Step::Send(_) | Step::SendBytes(_) | Step::StartTls { .. }
-                )
-            })
-            .cloned()
-            .collect()
-    };
+/// A held-out probe that asks what a probe of a compiled set asks ([`essence`]) would measure
+/// what the compiler remembers, not what it generalises.
+fn refuse_repeats(
+    held: &ProbeSet,
+    compiled: &[ProbeSet],
+    hosts: &[String],
+) -> Result<(), CompileError> {
     for p in &held.probes {
-        let mine = sent(p);
+        let mine = essence(p, hosts);
         for set in compiled {
             if let Some(q) = set
                 .probes
                 .iter()
-                .find(|q| q.transport == p.transport && sent(q) == mine)
+                .find(|q| q.transport == p.transport && essence(q, hosts) == mine)
             {
                 return Err(CompileError::Invalid(format!(
-                    "held-out probe {}/{} sends what {}/{} sends: it is not held out",
+                    "held-out probe {}/{} asks what {}/{} asks: it is not held out",
                     held.set, p.id, set.set, q.id
                 )));
             }
         }
     }
     Ok(())
+}
+
+/// A held-out capture measures the bundle only when it was taken from the same product and
+/// version as the captures the bundle was compiled from.
+fn refuse_other_product(held: &Source, sources: &[Source]) -> Result<(), CompileError> {
+    let product = |s: &Source| -> BTreeSet<Option<(String, String)>> {
+        s.captures
+            .meta
+            .iter()
+            .map(|m| {
+                let p = m.target.product.as_ref()?;
+                let text = |k: &str| Some(p.get(k)?.as_str()?.to_ascii_lowercase());
+                Some((text("name")?, text("version")?))
+            })
+            .collect()
+    };
+    let mine: BTreeSet<_> = sources.iter().flat_map(&product).collect();
+    if let Some(other) = product(held).iter().find(|p| !mine.contains(*p)) {
+        let words = |p: &Option<(String, String)>| {
+            p.as_ref().map_or_else(
+                || "an unnamed product".to_owned(),
+                |(n, v)| format!("{n} {v}"),
+            )
+        };
+        return Err(CompileError::Invalid(format!(
+            "held-out set {} was captured from {}; the bundle comes from {}",
+            held.analysis.corpus.set,
+            words(other),
+            mine.iter().map(words).collect::<Vec<_>>().join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// Loads `bundle_dir` and starts its replica as [`build`] does, for programs that need it to
+/// stay up (external tools): the plain port, and the TLS port when `tls_persona` is given and
+/// `sources` reached a service over TLS. `persona` defaults to the bundle's illustrative one.
+pub async fn serve(
+    bundle_dir: &Path,
+    sources: &[Source],
+    persona: Option<serde_json::Value>,
+    tls_persona: Option<&Path>,
+    env: Arc<dyn Env>,
+) -> Result<replica::Replica, CompileError> {
+    let bundle = Bundle::load_dir(bundle_dir, &LoadOptions::default())
+        .map_err(|e| CompileError::Bundle(e.to_string()))?;
+    let persona = persona.unwrap_or_else(|| {
+        illustrative_persona(bundle_dir).unwrap_or_else(|_| serde_json::json!({}))
+    });
+    let policy = replica::policy_of(&bundle).map_err(CompileError::Bundle)?;
+    let tls = tls_persona
+        .map(|path| load_tls_persona(&bundle, path))
+        .transpose()?;
+    let runtime = Arc::new(lab_runtime(Arc::new(bundle), persona, env.clone())?);
+    let tls = match tls {
+        Some(p) if !tls_services(sources.iter()).is_empty() => {
+            Some(replica_tls(p.persona, sources.iter(), env.as_ref())?)
+        }
+        _ => None,
+    };
+    replica::start(runtime, policy, "rsh-lab", env, tls)
+        .await
+        .map_err(|e| CompileError::Lab(LabError::Invalid(format!("replica: {e}"))))
 }
 
 /// Builds `bundle` (a compiled bundle directory) and gates it against `sources`.
@@ -350,6 +547,13 @@ pub async fn build(
         )));
     }
     let held = held_out_sources(&opts.held_out)?;
+    for h in &held {
+        refuse_other_product(h, sources)?;
+    }
+    let hosts: Vec<String> = sources
+        .iter()
+        .flat_map(|s| s.captures.meta.iter().filter_map(|m| m.target.host.clone()))
+        .collect();
     let compiled_sets: Vec<ProbeSet> = sources
         .iter()
         .map(|s| find_set(&opts.corpora, &s.analysis.corpus.set))
@@ -365,9 +569,26 @@ pub async fn build(
         None => illustrative_persona(bundle_dir).unwrap_or_else(|_| serde_json::json!({})),
     };
     let policy = replica::policy_of(&bundle).map_err(CompileError::Bundle)?;
+    let tls = opts
+        .tls_persona
+        .as_deref()
+        .map(|path| load_tls_persona(&bundle, path))
+        .transpose()?;
     let bundle = Arc::new(bundle);
     let runtime = Arc::new(lab_runtime(bundle.clone(), persona.clone(), env.clone())?);
-    let rep = replica::start(runtime, policy, "rsh-lab", env.clone())
+    let tls_services = tls_services(sources.iter().chain(held.iter()));
+    let (tls, tls_record) = match tls {
+        Some(p) if !tls_services.is_empty() => (
+            Some(replica_tls(
+                p.persona,
+                sources.iter().chain(held.iter()),
+                env.as_ref(),
+            )?),
+            Some(p.record),
+        ),
+        _ => (None, None),
+    };
+    let rep = replica::start(runtime, policy, "rsh-lab", env.clone(), tls)
         .await
         .map_err(|e| CompileError::Lab(LabError::Invalid(format!("replica: {e}"))))?;
     let floor = if opts.timing {
@@ -434,7 +655,7 @@ pub async fn build(
             )));
         }
         if held_out {
-            refuse_repeats(&set, &compiled_sets)?;
+            refuse_repeats(&set, &compiled_sets, &hosts)?;
         }
         let Some(m0) = s.captures.meta.first() else {
             continue;
@@ -448,27 +669,52 @@ pub async fn build(
             if let Some(svc) = target.services.get_mut(&name) {
                 svc.vhost = vhost;
                 svc.host = "127.0.0.1".into();
-                svc.port = addr.port();
+                svc.port = match rep.tls_addr() {
+                    Some(tls) if tls_services.contains(&name) => tls.port(),
+                    _ => addr.port(),
+                };
             }
         }
         let mut selected = Vec::new();
+        // Plain requests to a TLS service: the TLS layer answers them, no route is compiled.
+        let mut to_tls_layer = BTreeSet::new();
         for p in &an.probes {
             let tier = tier_of(&an.corpus.set, &p.probe);
-            if tier == "skipped" || p.transport != crate::corpus::TransportKind::Tcp {
-                skipped.push(format!("{}/{}", an.corpus.set, p.probe));
-                let why = if p.transport == TransportKind::Tcp {
-                    "not compiled (no request with a response)".to_owned()
-                } else {
-                    format!("over {}", p.transport)
-                };
-                let why = if held_out {
-                    format!("{why} (held out)")
-                } else {
-                    why
-                };
-                *evidence.skipped.entry(why).or_insert(0) += 1;
+            let tls_service = tls_services.contains(&p.service);
+            let tls_layer = tls_service
+                && rep.tls_addr().is_some()
+                && p.transport == TransportKind::Tcp
+                && s.captures
+                    .runs_of(&p.probe)
+                    .iter()
+                    .all(|r| r.run.tls.is_empty());
+            let why = if p.transport == TransportKind::Udp {
+                Some("over udp")
+            } else if tls_service && rep.tls_addr().is_none() {
+                Some("on a TLS service, and no TLS persona was given")
+            } else if p.responses.is_empty() {
+                Some("without a receive step (no response is observed)")
+            } else if tier == "skipped" && !tls_layer {
+                Some("not compiled")
             } else {
-                selected.push(p.probe.clone());
+                None
+            };
+            match why {
+                Some(why) => {
+                    skipped.push(format!("{}/{}", an.corpus.set, p.probe));
+                    let why = if held_out {
+                        format!("{why} (held out)")
+                    } else {
+                        why.to_owned()
+                    };
+                    *evidence.skipped.entry(why).or_insert(0) += 1;
+                }
+                None => {
+                    if tls_layer {
+                        to_tls_layer.insert(p.probe.clone());
+                    }
+                    selected.push(p.probe.clone());
+                }
             }
         }
         // What was captured must be what its target definition declares.
@@ -522,8 +768,15 @@ pub async fn build(
             let warmup_root = opts.captures_out.join(".warmup");
             for k in 0..=opts.reps.max(1) {
                 let warmup = k == 0;
-                let f = calibrate_with_rig(&rep, &set, &target, env.clone(), &opts.captures_out)
-                    .await?;
+                let f = calibrate_with_rig(
+                    &rep,
+                    &set,
+                    &target,
+                    &tls_services,
+                    env.clone(),
+                    &opts.captures_out,
+                )
+                .await?;
                 let f_us = i64::try_from(f.as_micros()).unwrap_or(i64::MAX);
                 let used_us = median_i64(&insitu).unwrap_or(f_us).max(0);
                 let corr = used_us.saturating_sub(f_us);
@@ -595,17 +848,45 @@ pub async fn build(
         replayed.fields.retain(|f| selected.contains(&f.probe));
         let mut set_diff_opts = diff_opts.clone();
         set_diff_opts.timing &= !held_out;
+        set_diff_opts.tls_flights = flights(s, &to_tls_layer);
         let d = diff(&replayed, &caps, &set_diff_opts);
-        let sc = score(&d, None, &gate);
+        let prints = if rep.tls_addr().is_some() && !held_out {
+            let ids: BTreeSet<String> = selected.iter().cloned().collect();
+            let mut reference = Observed::load(&s.capture_dirs)?;
+            let mut candidate = Observed::load(&dirs)?;
+            reference.retain_probes(&ids);
+            candidate.retain_probes(&ids);
+            Some(compare_fingerprints(&reference, &candidate))
+        } else {
+            None
+        };
+        let sc = score_with(
+            &d,
+            None,
+            Measured {
+                fingerprints: prints.as_ref(),
+                consistency: None,
+            },
+            &gate,
+        );
+        if let Some(f) = &prints {
+            evidence
+                .fingerprints
+                .push((an.corpus.set.clone(), f.clone()));
+        }
         for p in &d.probes {
             if !selected.contains(&p.probe) {
                 continue;
             }
-            let compiled_tier = tier_of(&an.corpus.set, &p.probe);
+            let compiled_tier = if to_tls_layer.contains(&p.probe) {
+                "tls".to_owned()
+            } else {
+                tier_of(&an.corpus.set, &p.probe)
+            };
             let tier = if p.passed
                 && matches!(
                     compiled_tier.as_str(),
-                    "exact" | "parametric" | "class" | "policy"
+                    "exact" | "parametric" | "class" | "policy" | "tls"
                 ) {
                 compiled_tier.clone()
             } else {
@@ -699,6 +980,7 @@ pub async fn build(
         GateVerdict::Incomplete
     };
     let mut measurement = evidence.measure(opts, env.as_ref(), answers, misses)?;
+    measurement.tls_personas = tls_record.into_iter().collect();
     // What was replayed, not what the directory holds by now.
     bundle
         .content_sha256()
@@ -790,13 +1072,15 @@ fn update_provenance_digest(bundle_dir: &Path, digest: &str) -> Result<(), Compi
     };
     prov.bundle_digest = digest.to_owned();
     let path = bundle_dir.join(SIDECAR_DIR).join("provenance.json");
-    let text = serde_json::to_vec_pretty(&prov).map_err(LabError::from)?;
+    let text = serde_json::to_vec(&prov).map_err(LabError::from)?;
     std::fs::write(&path, text).map_err(|e| LabError::io(&path, e))?;
     Ok(())
 }
 
 /// What the replay of every source showed, turned into the measurement recorded in the bundle.
 struct Evidence {
+    /// Fingerprint comparison of each replayed set, when a TLS surface was.
+    fingerprints: Vec<(String, FingerprintReport)>,
     references: Vec<MeasuredReference>,
     corpus: Vec<MeasuredCorpus>,
     held_out: Vec<MeasuredCorpus>,
@@ -813,6 +1097,7 @@ struct Evidence {
 impl Default for Evidence {
     fn default() -> Self {
         Self {
+            fingerprints: Vec::new(),
             references: Vec::new(),
             corpus: Vec::new(),
             held_out: Vec::new(),
@@ -882,6 +1167,45 @@ pub(crate) fn add_references(into: &mut Vec<MeasuredReference>, captures: &Captu
 }
 
 impl Evidence {
+    /// Fingerprints over every replayed set: measured only when a TLS surface was.
+    fn fingerprint_check(&self) -> CheckRecord {
+        let (mut checked, mut passed) = (0usize, 0usize);
+        let mut kinds = BTreeSet::new();
+        let mut failed = BTreeSet::new();
+        for (set, f) in &self.fingerprints {
+            checked += f.checked;
+            passed += f.passed;
+            kinds.extend(f.kinds.iter().cloned());
+            failed.extend(
+                f.items
+                    .iter()
+                    .filter(|i| !i.passed)
+                    .map(|i| format!("{set}/{} {}", i.probe, i.kind)),
+            );
+        }
+        if checked == 0 {
+            return check(
+                CheckState::NotMeasured,
+                None,
+                "no TLS or SSH surface was replayed; TCP/IP fingerprints are not compared",
+            );
+        }
+        let kinds: Vec<String> = kinds.into_iter().collect();
+        let mut detail = format!(
+            "{passed}/{checked} probe fingerprints equal ({}; JA4S not computed; TCP/IP not \
+             compared)",
+            kinds.join(", ")
+        );
+        if let Some(first) = failed.iter().next() {
+            detail.push_str(&format!("; first difference: {first}"));
+        }
+        check(
+            passed_if(passed == checked),
+            Some(passed as f64 / checked as f64),
+            detail,
+        )
+    }
+
     fn reference(&mut self, s: &Source) {
         add_references(&mut self.references, &s.captures);
     }
@@ -955,15 +1279,7 @@ impl Evidence {
             GateCheck::Tools,
             check(CheckState::NotMeasured, None, "build runs no external tool"),
         );
-        checks.insert(
-            GateCheck::Fingerprints,
-            check(
-                CheckState::NotMeasured,
-                None,
-                "no TLS or SSH surface was replayed; TCP/IP and HTTP/2 fingerprints are not \
-                 compared",
-            ),
-        );
+        checks.insert(GateCheck::Fingerprints, self.fingerprint_check());
         checks.insert(
             GateCheck::Detectors,
             check(
@@ -1030,7 +1346,11 @@ impl Evidence {
         checks.insert(GateCheck::Timing, timing);
         // What was compared over the replayed corpus covers only what was replayed.
         let incomplete = self.corpus.iter().any(|c| c.replayed < c.probes);
-        for c in [GateCheck::Consistency, GateCheck::Timing] {
+        for c in [
+            GateCheck::Consistency,
+            GateCheck::Fingerprints,
+            GateCheck::Timing,
+        ] {
             if incomplete
                 && let Some(r) = checks.get_mut(&c)
                 && r.state == CheckState::Passed
@@ -1064,6 +1384,8 @@ impl Evidence {
             // Filled by the caller, which holds the bundle.
             content_sha256: String::new(),
             references: self.references.clone(),
+            // Filled by the caller, which loaded them.
+            tls_personas: Vec::new(),
             corpus: self.corpus.clone(),
             held_out: self.held_out.clone(),
             checks,
@@ -1213,13 +1535,15 @@ async fn calibrate_with_rig(
     rep: &replica::Replica,
     set: &ProbeSet,
     target: &TargetDef,
+    tls_services: &BTreeSet<String>,
     env: Arc<dyn Env>,
     scratch: &Path,
 ) -> Result<std::time::Duration, CompileError> {
+    // The calibration request is plain: it goes to a plain service.
     let service = set
         .probes
         .iter()
-        .find(|p| p.transport == TransportKind::Tcp)
+        .find(|p| p.transport == TransportKind::Tcp && !tls_services.contains(&p.service))
         .map_or_else(|| "http".to_owned(), |p| p.service.clone());
     let probe = Probe {
         id: CALIBRATION_PROBE.into(),
@@ -1496,6 +1820,43 @@ mod tests {
     }
 
     #[test]
+    fn a_held_out_capture_of_another_product_or_version_is_refused() {
+        use crate::analysis::tests::{T0, meta, one, run};
+        let source = |product: Option<(&str, &str)>| {
+            let mut captures = Captures::default();
+            let mut m = meta("a", "A", ConditionKind::Immediate, &[]);
+            Arc::make_mut(&mut m.target).product = product
+                .map(|(name, version)| serde_json::json!({"name": name, "version": version}));
+            captures.meta.push(m);
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned();
+            captures.runs.push(run(
+                0,
+                1,
+                "p",
+                T0,
+                &one("GET / HTTP/1.1\r\n\r\n", resp),
+                &[],
+            ));
+            Source {
+                analysis: analyze(&captures, &AnalyzeOptions::default()).unwrap(),
+                captures,
+                analysis_path: None,
+                capture_dirs: Vec::new(),
+            }
+        };
+        let sources = [source(Some(("nginx", "1.30.9")))];
+        assert!(refuse_other_product(&source(Some(("Nginx", "1.30.9"))), &sources).is_ok());
+        for other in [Some(("nginx", "1.28.3")), Some(("httpd", "1.30.9")), None] {
+            let e = refuse_other_product(&source(other), &sources)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("the bundle comes from nginx 1.30.9"), "{e}");
+        }
+        // Targets that name no product (test fixtures) are held together.
+        assert!(refuse_other_product(&source(None), &[source(None)]).is_ok());
+    }
+
+    #[test]
     fn a_held_out_probe_must_not_send_what_a_compiled_probe_sends() {
         let dir = tempfile::tempdir().unwrap();
         let load = |name: &str, path: &str, held: bool| {
@@ -1514,12 +1875,47 @@ mod tests {
         let compiled = load("seen", "/", false);
         let fresh = load("held-new", "/other", true);
         assert!(fresh.held_out && !compiled.held_out);
-        assert!(refuse_repeats(&fresh, std::slice::from_ref(&compiled)).is_ok());
+        assert!(refuse_repeats(&fresh, std::slice::from_ref(&compiled), &[]).is_ok());
         let repeat = load("held-same", "/", true);
-        let err = refuse_repeats(&repeat, std::slice::from_ref(&compiled))
+        let err = refuse_repeats(&repeat, std::slice::from_ref(&compiled), &[])
             .unwrap_err()
             .to_string();
         assert!(err.contains("not held out"), "{err}");
+        // A near copy: the same request in another casing, from another client.
+        let asked = |name: &str, held: bool, host: &str, extra: &str| {
+            let file = dir.path().join(format!("{name}.yaml"));
+            std::fs::write(
+                &file,
+                format!(
+                    "set: {name}\nversion: 1\nheld_out: {held}\nprobes:\n  - id: p-{name}\n    \
+                     service: http\n    steps:\n      - send: \"GET /a HTTP/1.1\\r\\nHost: \
+                     {host}\\r\\n{extra}\\r\\n\"\n      - recv: {{ until: idle }}\n"
+                ),
+            )
+            .unwrap();
+            load_set(&file).unwrap()
+        };
+        let compiled = asked(
+            "probed",
+            false,
+            "{{target.host}}",
+            "Connection: close\\r\\n",
+        );
+        let copy = asked(
+            "held-cased",
+            true,
+            "WWW.EXAMPLE.TEST:80",
+            "User-Agent: Wget/1\\r\\nConnection: Close\\r\\n",
+        );
+        let hosts = ["www.example.test".to_owned()];
+        assert!(refuse_repeats(&copy, std::slice::from_ref(&compiled), &hosts).is_err());
+        let other = asked(
+            "held-other",
+            true,
+            "{{target.host}}",
+            "Connection: keep-alive\\r\\n",
+        );
+        assert!(refuse_repeats(&other, std::slice::from_ref(&compiled), &hosts).is_ok());
     }
 
     #[test]

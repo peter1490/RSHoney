@@ -1,21 +1,47 @@
 # Build
 
-Bundle `profiles/wordpress/7.2.0/bundle` (manifest b92e7b76642d), replica 127.0.0.1:62044 (floor 138 µs): **Pass**. Runtime answers 154, misses 0.
+Bundle `profiles/wordpress/7.2.0/bundle` (manifest 2580b622d8b7), replica 127.0.0.1:57984: **Fail**. Runtime answers 2331, misses 0.
 
-Floor measured through the capture rig before each repetition (µs): 143, 151, 128, 120, 168, 121, 134, 138, 96, 153.
+Timing: not measured (response times were not compared; run with `--timing`).
 
-Floor in use minus rig floor (the floor in use is the median floor the replica's own answers showed in the warm-up and earlier repetitions) (µs): 26, 38, 63, 71, 28, 75, 55, 53, 94, 38.
+| check | recorded in the bundle | detail |
+|---|---|---|
+| tools | not measured | build runs no external tool |
+| bytes | failed | 775/776 probes byte-identical after normalisation; replica answers 2331, misses 0 |
+| fingerprints | failed | 2265/2267 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: wordpress-forms-tls/(jarm) jarm:https |
+| detectors | not measured | rsh-lab runs no honeypot detector |
+| consistency | passed | 6/6 relations between 2 services kept |
+| timing | not measured | response times were not measured |
+| generalisation | failed | 9/18 held-out probes, which the compiler never saw, byte-identical after normalisation |
 
-Median of first byte measured minus target delay, per repetition (µs): 27, 17, -24, 10, -9, -13, -9, -6, 7, 11.
+Release gate: **failed**.
 
-Timing classes furthest from their targets (answers, median first byte − target, µs): http-host-unknown (10, 73), http-host-addr (10, 55), http-keepalive-two (10, 46), http-readme (10, -44), admin (10, -16), root (10, 13), feed (10, -11), user-enum (10, -11), xmlrpc (10, 10), login (10, -9).
+- wordpress: byte parity 241/242, timing not measured, gate Fail (bytes: failed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
+- wordpress-forms: byte parity 267/267, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
+- wordpress-forms-tls: byte parity 267/267, timing not measured, gate Fail (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
 
-Floors: per class. 12 classes padded to a floor of their own in the last repetition; largest corrections to the base floor (floor samples, µs): http-host-unknown (10, +71), http-readme (10, -70), http-host-addr (10, +60), http-keepalive-two (10, +44), rest (20, +29), admin (10, -19), login (10, -17), root (10, +13), xmlrpc (10, -12), user-enum (10, -11).
+Probes: class 168, exact 584, failed 1, parametric 23.
 
-- wordpress: byte parity 13/13, timing passed, gate Pass (bytes: passed; tools: not measured (waived); timing: passed; fingerprints: not measured (waived); detectors: not measured (waived); consistency: not measured (waived))
+| probe | compiled | first difference |
+|---|---|---|
+| wordpress/xmlrpc-unknown | failed | m0/h/content-length/0 : bytes differ at byte 0 (expected Content-Length: 435\r\n, got Content-Length: 181\r\n) |
 
-Probes: exact 12, parametric 1.
+## Held-out probes
 
-Not replayed (not HTTP over TCP): 229
+Probes the compiler never saw.
 
-Not measured: tools, fingerprints, detectors, consistency, tls.
+- wordpress-holdout: byte parity 9/18
+
+| probe | first difference |
+|---|---|
+| wordpress-holdout/missing-get-absent-admin | m0/status : bytes differ at byte 0 (expected HTTP/1.1 302 Found\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/missing-head-close-phpmyadmin-index-php | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/missing-get-iphost-server-status | m0/status : bytes differ at byte 0 (expected HTTP/1.1 403 Forbidden\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/license-get | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/content-dir | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/xmlrpc-get | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Method Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/author-2 | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/includes-dir | m0/status : bytes differ at byte 0 (expected HTTP/1.1 301 Moved Permanently\r\n, got HTTP/1.1 404 Not Found\r\n) |
+| wordpress-holdout/root-iphost | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
+
+Not measured: tools: build runs no external tool; detectors: rsh-lab runs no honeypot detector; timing: response times were not measured.

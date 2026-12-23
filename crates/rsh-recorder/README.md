@@ -74,6 +74,14 @@ sans-IO), `synth::TcpSynth` (lazy per-packet TCP synthesis), `synth::udp_datagra
 conversation over items recorded later), `packet::{tcp_packet, udp_packet, internet_checksum}`,
 `sink::{ObjectWriter, rehash}`, `MemorySink`, `DirSink`.
 
+A sink that wants to keep room for captures and manifests overrides
+`ObjectSink::begin_body(media_type, from)`: the recorder calls it, and only it, for bodies and
+files (bytes a client sent), with the client's address; `begin` serves everything else. A sink
+declines an object under its own limits with `StorageError::Refused`, at its start or at any
+later step: the body is not stored, the manifest records a `bodies` limit hit, and it is not a
+storage failure, so it never stops a fail-closed session. A sink that wraps another forwards
+`begin_body`.
+
 ## Behaviour
 
 * **Transparency.** `RecordingIo` passes bytes, chunk boundaries, `Pending`, errors and

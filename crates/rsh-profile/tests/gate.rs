@@ -8,8 +8,8 @@ use std::path::Path;
 use common::*;
 use rsh_profile::{
     Bundle, BundleError, CheckRecord, CheckState, GateCheck, GateMeasurement, GatePolicy,
-    GateRecorded, GateStatus, LoadOptions, MeasuredCorpus, content_digest, read_dir_files,
-    record_gate, write_manifest,
+    GateRecorded, GateStatus, LoadOptions, MeasuredCorpus, MeasuredTlsPersona, content_digest,
+    read_dir_files, record_gate, write_manifest,
 };
 use sha2::Digest as _;
 
@@ -54,6 +54,10 @@ fn measurement(others: CheckState) -> GateMeasurement {
         by: "rsh-lab 0.1.0".into(),
         content_sha256: String::new(),
         references: Vec::new(),
+        tls_personas: vec![MeasuredTlsPersona {
+            name: "illustrative/1".into(),
+            sha256: "b".repeat(64),
+        }],
         corpus: vec![MeasuredCorpus {
             set: "illustrative".into(),
             version: 1,
@@ -125,6 +129,8 @@ fn recording_binds_the_measurement_and_keeps_the_bundle_loadable() {
     let r = after.gate_verdict(&GatePolicy::default());
     assert!(r.passed(), "{:?}", r.reasons());
     assert_eq!(r.measured_at.as_deref(), Some("2026-12-22T10:00:00Z"));
+    // What a host compares its own TLS personas with.
+    assert_eq!(r.tls_personas, measurement(CheckState::Passed).tls_personas);
 }
 
 #[test]
@@ -167,6 +173,8 @@ fn editing_what_was_measured_voids_the_measurement() {
         let r = b.gate_verdict(&GatePolicy::requiring([GateCheck::Bytes]));
         assert_eq!(r.status, GateStatus::NotMeasured, "{:?}", r.reasons());
         assert!(r.checks.iter().all(|c| c.reason.contains("other content")));
+        // The personas of a measurement that does not apply are not reported.
+        assert!(r.tls_personas.is_empty());
         assert!(load(dir, &strict()).is_err());
     };
     // A blank line in a route file is a different file.

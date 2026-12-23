@@ -21,6 +21,7 @@ use std::sync::Arc;
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use rsh_base::{BoxFuture, Env};
+use rsh_proto_smb::persona::PathLimitsPersona;
 use rsh_proto_smb::{BasicInfo, FileMeta, FsError, OpenIntent, SmbFilesystem, SmbPath, StreamInfo};
 use rsh_vfs::{
     Actor, BaseTree, CreateOptions, FileHandle, FileType, Manifest, OpenOptions, RenameOptions,
@@ -72,8 +73,46 @@ pub fn share_path(p: &SmbPath) -> String {
     p.to_string()
 }
 
+/// Bytes a stream suffix (`:name:$DATA`) may add to a path as it arrives.
+const STREAM_SUFFIX: usize = 512;
+
+/// Most bytes of a persona path limit a filesystem follows.
+const MAX_PATH_LIMIT: u32 = 64 * 1024;
+
+/// Deepest tree a persona's limits make a share take. rsh-vfs frees a tree by recursion: the
+/// reference's 2,049 levels overflow the 2 MiB stack of a worker thread, which would end the
+/// whole node.
+const MAX_FOLLOWED_DEPTH: usize = 512;
+
+/// Widens a share's filesystem to what the persona's server accepts. That server bounds a
+/// path by its bytes (`files.path_limits`), so neither the depth nor the length limit of the
+/// filesystem may refuse a path those let through, up to [`MAX_FOLLOWED_DEPTH`] levels. A
+/// manifest that sets more than that keeps its own depth.
+fn follow_path_limits(
+    paths: &PathLimitsPersona,
+    rules: &mut rsh_vfs::PathRules,
+    config: &mut rsh_vfs::VfsConfig,
+) {
+    let bytes = |n: u32| usize::try_from(n.min(MAX_PATH_LIMIT)).unwrap_or(usize::MAX);
+    let parent = bytes(paths.max_parent_bytes);
+    // Names of one byte and their separators, then the last name.
+    let depth = (parent.saturating_add(1) / 2)
+        .saturating_add(1)
+        .min(MAX_FOLLOWED_DEPTH);
+    // UTF-16 units are never more than the bytes: both parts, their separator, the root's.
+    let length = parent
+        .saturating_add(bytes(paths.max_name_bytes))
+        .saturating_add(2);
+    rules.max_depth = rules.max_depth.max(depth);
+    rules.max_path_len = rules.max_path_len.max(length);
+    let input = &mut config.limits.max_input_path_bytes;
+    *input = (*input).max(length.saturating_add(STREAM_SUFFIX));
+}
+
 impl ShareWorld {
-    /// Builds the share `name` from its descriptor entry and manifest text.
+    /// Builds the share `name` from its descriptor entry and manifest text. With the
+    /// persona's path limits, the filesystem takes every path they allow.
+    #[allow(clippy::too_many_arguments)]
     pub fn build(
         name: &str,
         spec: &ShareSpec,
@@ -82,6 +121,7 @@ impl ShareWorld {
         env: Arc<dyn Env>,
         observer: Arc<dyn VfsObserver>,
         store: Option<Arc<dyn rsh_vfs::OverlayStore>>,
+        paths: Option<&PathLimitsPersona>,
     ) -> Result<Self, String> {
         let mut manifest =
             Manifest::from_yaml(manifest).map_err(|e| format!("share {name}: manifest: {e}"))?;
@@ -99,6 +139,13 @@ impl ShareWorld {
                 "share {name}: a share manifest has no drive letters (paths start at the share root)"
             ));
         }
+        if manifest.rules.max_depth > MAX_FOLLOWED_DEPTH {
+            return Err(format!(
+                "share {name}: manifest rules.max_depth {} is above {MAX_FOLLOWED_DEPTH}: a \
+                 deeper tree could not be freed without overflowing a worker's stack",
+                manifest.rules.max_depth
+            ));
+        }
         let mut tokens = HashMap::new();
         for e in &manifest.entries {
             if let Some(h) = &e.honeytoken {
@@ -112,8 +159,12 @@ impl ShareWorld {
                 );
             }
         }
+        let mut config = spec.config.clone();
+        if let Some(paths) = paths {
+            follow_path_limits(paths, &mut manifest.rules, &mut config);
+        }
         let base = BaseTree::from_manifest(manifest).map_err(|e| format!("share {name}: {e}"))?;
-        let mut builder = Vfs::builder(Arc::new(base), spec.config.clone(), env).observer(observer);
+        let mut builder = Vfs::builder(Arc::new(base), config, env).observer(observer);
         if let Some(store) = store {
             builder = builder.overlay_store(store);
         }
@@ -1027,6 +1078,14 @@ mod tests {
     }
 
     fn world_with(edit: impl FnOnce(&mut ShareSpec)) -> Arc<ShareWorld> {
+        world_for(edit, None, None)
+    }
+
+    fn world_for(
+        edit: impl FnOnce(&mut ShareSpec),
+        store: Option<Arc<dyn rsh_vfs::OverlayStore>>,
+        paths: Option<&PathLimitsPersona>,
+    ) -> Arc<ShareWorld> {
         let d: SmbDescriptor = parse_descriptor(&fixture("illustrative-smb-service.yaml"))
             .unwrap_or_else(|e| panic!("{e}"));
         let (name, spec) = d
@@ -1045,10 +1104,97 @@ mod tests {
                 d.errors,
                 Arc::new(TestEnv::default()),
                 Arc::new(Router::default()),
-                None,
+                store,
+                paths,
             )
             .unwrap_or_else(|e| panic!("{e}")),
         )
+    }
+
+    /// The reference Samba's limits let a path of 2,049 names through: the manifest's 64
+    /// levels give way to them, up to what a tree can be freed at. Walked, saved, restored
+    /// and freed on a small stack.
+    #[test]
+    fn a_manifest_too_deep_to_free_is_refused_at_build() {
+        let d: SmbDescriptor = parse_descriptor(&fixture("illustrative-smb-service.yaml"))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (name, spec) = d.shares.iter().next().unwrap_or_else(|| panic!("a share"));
+        let manifest =
+            fixture("illustrative-share-public.yaml").replace("max_depth: 64", "max_depth: 2049");
+        let built = ShareWorld::build(
+            name,
+            spec,
+            &manifest,
+            d.errors,
+            Arc::new(TestEnv::default()),
+            Arc::new(Router::default()),
+            None,
+            None,
+        );
+        let why = built.err().unwrap_or_default();
+        assert!(why.contains("max_depth 2049 is above 512"), "{why}");
+    }
+
+    #[test]
+    fn a_share_takes_the_depth_the_personas_server_takes() {
+        const DEEPEST: usize = MAX_FOLLOWED_DEPTH;
+        let limits = PathLimitsPersona {
+            max_name_bytes: 255,
+            max_parent_bytes: 4095,
+        };
+        let path = |depth: usize| vec!["a"; depth].join("/");
+        let test = move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap_or_else(|e| panic!("{e}"));
+            runtime.block_on(async {
+                let store: Arc<dyn rsh_vfs::OverlayStore> =
+                    Arc::new(rsh_vfs::MemoryOverlayStore::new());
+                let room = |s: &mut ShareSpec| s.config.quota.max_nodes = 4096;
+                let world = world_for(room, Some(store.clone()), Some(&limits));
+                let actor = Actor::new("deep").with_session("s");
+                let vfs = world.vfs();
+                for depth in 1..=DEEPEST {
+                    vfs.mkdir(&actor, &vfs_root(), &path(depth), None)
+                        .await
+                        .unwrap_or_else(|e| panic!("depth {depth}: {e:?}"));
+                }
+                let deeper = vfs
+                    .mkdir(&actor, &vfs_root(), &path(DEEPEST + 1), None)
+                    .await;
+                assert_eq!(deeper.map(|_| ()), Err(VfsError::PathTooLong));
+                vfs.persist(&actor)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e:?}"));
+
+                // Restored by another node with the same limits.
+                let other = world_for(room, Some(store), Some(&limits));
+                let vfs = other.vfs();
+                vfs.stat(&actor, &vfs_root(), &path(DEEPEST), true)
+                    .await
+                    .unwrap_or_else(|e| panic!("restored: {e:?}"));
+                vfs.rename(&actor, &vfs_root(), "a", "b", RenameOptions::default())
+                    .await
+                    .unwrap_or_else(|e| panic!("rename: {e:?}"));
+
+                // Without the persona's limits the manifest's depth holds.
+                let shallow = world_for(room, None, None);
+                let vfs = shallow.vfs();
+                for depth in 1..=64 {
+                    vfs.mkdir(&actor, &vfs_root(), &path(depth), None)
+                        .await
+                        .unwrap_or_else(|e| panic!("depth {depth}: {e:?}"));
+                }
+                let deeper = vfs.mkdir(&actor, &vfs_root(), &path(65), None).await;
+                assert_eq!(deeper.map(|_| ()), Err(VfsError::PathTooLong));
+            });
+        };
+        std::thread::Builder::new()
+            .stack_size(768 * 1024)
+            .spawn(test)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .join()
+            .unwrap_or_else(|_| panic!("the deep share test failed"));
     }
 
     fn fs(world: &Arc<ShareWorld>, actor: &str) -> ShareFs {

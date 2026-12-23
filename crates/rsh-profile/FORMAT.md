@@ -89,6 +89,8 @@ fidelity_gate:
     content_sha256: "…64 hex…"   # the content that was measured
     references:                  # what it was compared against
       - { id: lab/illustrative-gateway-4.2.1, variant: a, version: "4.2.1", image: "name@sha256:…", captured: "2026-01-15T00:00:00Z" }
+    tls_personas:                # the TLS personas the replica served, when TLS was measured
+      - { name: illustrative/4.2.1, sha256: "…64 hex, of the persona file…" }
     corpus:
       - { set: corpus-illustrative, version: 1, sha256: "…", probes: 100, replayed: 100, passed: 93, repetitions: 5 }
     held_out:                    # sets the compiler never saw (the `generalisation` check)
@@ -119,9 +121,14 @@ from and not what it remembers. Each record is `passed`, `failed`, `not_measured
 `incomplete`, with a `value` (parity 0..1 for `bytes`, `tools` and `generalisation`, a count for
 `detectors` and `consistency`).
 
-A check passes only when **every probe of its sets was replayed**. `bytes`, `consistency` and
-`timing` are judged over `corpus`, `generalisation` over `held_out`: a recorded pass over a part
-of a set (`replayed` < `probes`) is `incomplete`, which is not a pass.
+A check passes only when **every probe of its sets was replayed**. `bytes`, `fingerprints`,
+`consistency` and `timing` are judged over `corpus`, `generalisation` over `held_out`: a recorded
+pass over a part of a set (`replayed` < `probes`) is `incomplete`, which is not a pass.
+
+What was measured over TLS holds for the personas of `tls_personas` only: `name` is the one of
+`surfaces[].tls_persona`, `sha256` the digest of the persona file served. A host that configures
+TLS personas compares both (`GateReport::tls_personas`); the load itself does not, as it never
+sees a persona.
 
 A check that did not run is **not measured**, never passed. So is every check when:
 
@@ -213,7 +220,7 @@ A condition is one single-key map (or a string for none). All byte comparisons a
 | `header_order` | `{ names: [ByteLit], mode?: exact\|prefix\|subsequence, case_sensitive?: bool }` | header names in arrival order are exactly / start with / contain in order the listed names |
 | `header_count` | Range | number of header lines |
 | `body` | `{ length?: Range, content?: BytesMatch }` | `length` uses the length the engine declared or observed; `content` the inspected prefix (≤ `max_inspect_body`) |
-| `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter |
+| `field` | `{ from: query\|form\|cookie\|param, name: ByteLit, present?: bool, value?: BytesMatch, fact?: [path] }` | first value of a query parameter, `application/x-www-form-urlencoded` field (percent-decoded, `+` as space), cookie, or path parameter; `fact`: the value is, byte for byte, one of these persona facts (each a scalar or a list of scalars), which tells an account the decoy has from one it has not. A decoy without such a fact is refused at instantiation |
 | `tls` | `bool` | the connection is TLS |
 | `sni` | BytesMatch | server name from the TLS handshake |
 | `anomaly` | string | the engine reported this parser anomaly (`bare-lf`, …) |
@@ -256,10 +263,12 @@ response:
   appear only if the template writes them. `${body.length}` (status, headers, trailers only) is
   the byte length of the rendered body.
 - `framing`: `content_length` and `close_delimited` send the body as is; `none` sends no body;
-  `chunked: { sizes: [n…], rest: n, upper: bool, width: n, trailers: [header…] }` sends the body
-  in chunks of the listed sizes, then chunks of `rest` (0: the remainder in one chunk), sizes in
-  hex (upper-case if `upper`, zero-padded to `width` ≤ 32), a `0` chunk, the trailers and CRLF.
-  Chunk lines always use CRLF.
+  `chunked: { sizes: [n…], rest: n, tail: [n…], upper: bool, width: n, trailers: [header…] }`
+  sends the body in chunks of the listed sizes, then chunks of `rest` (0: the remainder in one
+  chunk), sizes in hex (upper-case if `upper`, zero-padded to `width` ≤ 32), a `0` chunk, the
+  trailers and CRLF. `tail` lists the sizes of the last chunks, counted from the end of the body:
+  `sizes` and `rest` split what comes before them, so the chunk before the tail grows with what
+  is echoed into it. Chunk lines always use CRLF.
 - `raw: BodySpec` sends the given bytes verbatim (whole wire answer, no head processing).
 - `handler: { name: <id>, config: any }` delegates to `handlers/<name>.wasm` through the
   caller's `HandlerHost` (§10).
@@ -299,9 +308,9 @@ forms:
 | field | meaning |
 |---|---|
 | `version` | the version token, byte for byte |
-| `connection` | the tokens of every `Connection` header, lower case, sorted, joined by `,`. Absent: the request has none |
+| `connection` | what the `Connection` headers ask of the connection: `close` when a token says so, else `keep-alive` when one does, else absent (no header, or only other options such as `te`) |
 | `host` | `absent` (default), `empty`, `name`, `address` (an IP address), `other`, `repeated` |
-| `expect` | like `connection`, for `Expect` |
+| `expect` | the tokens of every `Expect` header, lower case, sorted, joined by `,`. Absent: the request has none |
 | `body` | `none` (default), `{ length: { min, max? } }` (a declared `Content-Length` in that range), `chunked`, `other` (an unreadable or contradictory length, other transfer codings) |
 
 A `Connection` or `Expect` value longer than 256 bytes is of no listed form. At most 1024 forms

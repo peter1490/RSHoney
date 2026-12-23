@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="UTF-8"?><rdf:RDF
+	xmlns="http://purl.org/rss/1.0/"
+	xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+	xmlns:dc="http://purl.org/dc/elements/1.1/"
+	xmlns:sy="http://purl.org/rss/1.0/modules/syndication/"
+	xmlns:admin="http://webns.net/mvcb/"
+	xmlns:content="http://purl.org/rss/1.0/modules/content/"
+	>
+<channel rdf:="/">
+	<title></title>
+	<link>/</link>
+	<description></description>
+	<dc:date>2026-02-24T11:30:00Z	</dc:date>
+	<sy:updatePeriod>
+	hourly	</sy:updatePeriod>
+	<sy:updateFrequency>
+	1	</sy:updateFrequency>
+	<sy:updateBase>2000-01-01T12:00+00:00</sy:updateBase>
+	<admin:generatorAgent rdf:resource="https://wordpress.org/?v=7.2" />
+	<items>
+		<rdf:Seq>
+					<rdf:li rdf:resource="/2026/02//"/>
+					<rdf:li rdf:resource="/2025/07//"/>
+					<rdf:li rdf:resource="/2024/01//"/>
+					<rdf:li rdf:resource="/2023/03//"/>
+					<rdf:li rdf:resource="/2022/09//"/>
+					<rdf:li rdf:resource="/2021/06//"/>
+					<rdf:li rdf:resource="/2020/11//"/>
+					<rdf:li rdf:resource="/2019/04//"/>
+				</rdf:Seq>
+	</items>
+</channel>
+<item rdf:="/2026/02//">
+	<title></title>
+	<link>/2026/02//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2026-02-24T11:30:00Z</dc:date>
+			<dc:subject><![CDATA[Tea]]></dc:subject>
+		<dc:subject><![CDATA[japan]]></dc:subject>
+		<dc:subject><![CDATA[sencha]]></dc:subject>
+
+			<description><![CDATA[<p>A new direct-trade partnership brings us first-harvest sencha from Shizuoka.</p>
+<p>The post <a href="/2026/02//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>A new direct-trade partnership brings us first-harvest sencha from Shizuoka.</p>
+<p>The post <a href="/2026/02//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2025/07//">
+	<title></title>
+	<link>/2025/07//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2025-07-07T06:45:00Z</dc:date>
+			<dc:subject><![CDATA[]]></dc:subject>
+		<dc:subject><![CDATA[delivery]]></dc:subject>
+
+			<description><![CDATA[<p>Orders placed before 2 pm now ship the same day to every mainland UK address.</p>
+<p>The post <a href="/2025/07//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>Orders placed before 2 pm now ship the same day to every mainland UK address.</p>
+<p>The post <a href="/2025/07//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2024/01//">
+	<title></title>
+	<link>/2024/01//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2024-01-30T12:00:00Z</dc:date>
+			<dc:subject><![CDATA[]]></dc:subject>
+		<dc:subject><![CDATA[trade-show]]></dc:subject>
+
+			<description><![CDATA[<p>Visit stand C42 to taste this season&#8217;s single-origin lots.</p>
+<p>The post <a href="/2024/01//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>Visit stand C42 to taste this season&#8217;s single-origin lots.</p>
+<p>The post <a href="/2024/01//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2023/03//">
+	<title></title>
+	<link>/2023/03//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2023-03-14T08:50:00Z</dc:date>
+			<dc:subject><![CDATA[]]></dc:subject>
+		<dc:subject><![CDATA[pricing]]></dc:subject>
+
+			<description><![CDATA[<p>The  is available from the downloads page. Prices hold until the end of June.</p>
+<p>The post <a href="/2023/03//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>The  is available from the downloads page. Prices hold until the end of June.</p>
+<p>The post <a href="/2023/03//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2022/09//">
+	<title></title>
+	<link>/2022/09//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2022-09-21T15:20:00Z</dc:date>
+			<dc:subject><![CDATA[]]></dc:subject>
+		<dc:subject><![CDATA[warehouse]]></dc:subject>
+
+			<description><![CDATA[<p>We have moved dispatch to a 4,000 square metre site next to the port of Tilbury.</p>
+<p>The post <a href="/2022/09//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>We have moved dispatch to a 4,000 square metre site next to the port of Tilbury.</p>
+<p>The post <a href="/2022/09//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2021/06//">
+	<title></title>
+	<link>/2021/06//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2021-06-08T08:05:00Z</dc:date>
+			<dc:subject><![CDATA[Tea]]></dc:subject>
+		<dc:subject><![CDATA[assam]]></dc:subject>
+		<dc:subject><![CDATA[darjeeling]]></dc:subject>
+
+			<description><![CDATA[<p>Darjeeling and Assam first flush lots arrived at the warehouse this morning.</p>
+<p>The post <a href="/2021/06//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>Darjeeling and Assam first flush lots arrived at the warehouse this morning.</p>
+<p>The post <a href="/2021/06//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2020/11//">
+	<title></title>
+	<link>/2020/11//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2020-11-17T14:40:00Z</dc:date>
+			<dc:subject><![CDATA[]]></dc:subject>
+		<dc:subject><![CDATA[brazil]]></dc:subject>
+		<dc:subject><![CDATA[harvest]]></dc:subject>
+
+			<description><![CDATA[<p>The Minas Gerais harvest closed two weeks early this year. Arabica Supremo stock is secured until next autumn.</p>
+<p>The post <a href="/2020/11//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>The Minas Gerais harvest closed two weeks early this year. Arabica Supremo stock is secured until next autumn.</p>
+<p>The post <a href="/2020/11//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+<item rdf:="/2019/04//">
+	<title></title>
+	<link>/2019/04//</link>
+
+	<dc:creator><![CDATA[]]></dc:creator>
+	<dc:date>2019-04-02T09:15:00Z</dc:date>
+			<dc:subject><![CDATA[]]></dc:subject>
+		<dc:subject><![CDATA[launch]]></dc:subject>
+		<dc:subject><![CDATA[website]]></dc:subject>
+
+			<description><![CDATA[<p>Our trade customers can now browse the full catalogue and download price lists online.</p>
+<p>The post <a href="/2019/04//"></a> appeared first on <a href=""></a>.</p>
+]]></description>
+		<content:encoded><![CDATA[<p>Our trade customers can now browse the full catalogue and download price lists online.</p>
+<p>The post <a href="/2019/04//"></a> appeared first on <a href=""></a>.</p>
+]]></content:encoded>
+	
+	</item>
+</rdf:RDF>

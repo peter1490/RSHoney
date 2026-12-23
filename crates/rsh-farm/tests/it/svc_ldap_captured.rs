@@ -152,7 +152,18 @@ async fn the_farm_answers_the_openldap_reference_scenarios() {
             .unwrap_or_else(|| panic!("{}: no reference transcript", sc.id));
         let direct =
             engine::run_in_memory(sc, &fixture, handler.clone(), tls.clone(), env.clone()).await;
-        let got = replay(sc, ldap, ldaps).await;
+        let mut got = replay(sc, ldap, ldaps).await;
+        // A client that writes to a server that has just closed reads the end or a reset,
+        // whichever packet its kernel sees first. A server that resets does so every time.
+        for _ in 0..3 {
+            let reset = scenario::compare(&sc.id, &direct, &got)
+                .iter()
+                .any(|d| d.detail.contains("reset on the candidate"));
+            if !reset {
+                break;
+            }
+            got = replay(sc, ldap, ldaps).await;
+        }
         compared += 1;
         for d in scenario::compare(&sc.id, &direct, &got) {
             different.push(format!("{}: {}", d.scenario, d.detail));

@@ -1,6 +1,6 @@
 //! Probe → route candidates: request keys, generators, emission.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 
 use indexmap::IndexMap;
@@ -18,11 +18,14 @@ use crate::capture::model::{Dir, ExpansionRecord, OutcomeKind, Party, ProbeRun};
 use crate::capture::view::{CaptureMeta, Captures, RunView};
 use crate::compiler::emit::{Emitted, FieldExpr, emit};
 use crate::compiler::generate::{
-    CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, generate,
+    CANONICAL_HOST_FACT, FactNeed, GenInput, Generated, Namer, Place, RunReq, form_values,
+    generate, is_form,
 };
 use crate::compiler::ir::{MsgIr, instantiate};
-use crate::compiler::request::{ExchangeView, Tail, header_rule, split_run};
+use crate::compiler::policy::AT_ONCE_US;
+use crate::compiler::request::{ExchangeView, Tail, header_rule, split_exchanges, split_run};
 use crate::corpus::TransportKind;
+use crate::util::form_fields;
 
 /// Prefix of the reason a probe is skipped (not measured) rather than failed.
 pub const NOT_COMPILED: &str = "not compiled: ";
@@ -113,6 +116,15 @@ pub enum KeyPlan {
         path: String,
         query: Option<String>,
         params: Vec<ParamPlan>,
+        /// The path is literal and every parameter name of the query is drawn anew in every
+        /// run: the probe asks for a path with a query the reference has no use for.
+        blind_query: bool,
+    },
+    /// A literal path under any query: the reference was seen to answer queries it cannot
+    /// know as it answers the bare path (see `any_query`).
+    AnyQuery {
+        method: Vec<u8>,
+        path: String,
     },
     /// The engine delivers the request as unparseable because it broke a head size limit: a
     /// class route on the limit anomaly (and the method, when no placeholder is in it).
@@ -142,6 +154,9 @@ impl KeyPlan {
             KeyPlan::Exact { method, target } => {
                 format!("exact {} {}", hex::encode(method), hex::encode(target))
             }
+            KeyPlan::AnyQuery { method, path } => {
+                format!("anyquery {} {path}", hex::encode(method))
+            }
             KeyPlan::TargetPattern { method, regex } => {
                 format!("target {} {regex}", hex::encode(method))
             }
@@ -159,6 +174,7 @@ impl KeyPlan {
                 path,
                 query,
                 params,
+                ..
             } => format!(
                 "param {} {path} {query:?} {:?}",
                 hex::encode(method),
@@ -174,7 +190,9 @@ impl KeyPlan {
     pub fn tier(&self) -> &'static str {
         match self {
             KeyPlan::Exact { .. } | KeyPlan::Rendered { .. } | KeyPlan::Limit { .. } => "exact",
-            KeyPlan::Param { .. } | KeyPlan::TargetPattern { .. } => "parametric",
+            KeyPlan::Param { .. } | KeyPlan::AnyQuery { .. } | KeyPlan::TargetPattern { .. } => {
+                "parametric"
+            }
         }
     }
 
@@ -228,6 +246,19 @@ impl KeyPlan {
                     }),
                 ],
             ),
+            KeyPlan::AnyQuery { method, path } => (
+                MatchSpec::Parametric(ParametricMatchSpec {
+                    method: Some(BytesMatchSpec {
+                        equals: Some(ByteLit(method.clone())),
+                        ..BytesMatchSpec::default()
+                    }),
+                    path: path.clone(),
+                    normalise: Vec::new(),
+                    case_insensitive: false,
+                    query: None,
+                }),
+                Vec::new(),
+            ),
             // A request line with an empty method or target (malformed input) has no exact
             // key: a validated class rule requires that exact method and target instead.
             KeyPlan::Exact { method, target } if method.is_empty() || target.is_empty() => {
@@ -265,6 +296,7 @@ impl KeyPlan {
                 path,
                 query,
                 params,
+                ..
             } => {
                 let conds = params
                     .iter()
@@ -277,6 +309,7 @@ impl KeyPlan {
                                 regex: Some(p.regex.clone()),
                                 ..BytesMatchSpec::default()
                             }),
+                            fact: Vec::new(),
                         })
                     })
                     .collect();
@@ -326,6 +359,8 @@ pub struct ProbeIr<'a> {
     /// Interim (1xx) responses the reference sent before each exchange's final response,
     /// byte for byte (empty: none). Only `100 Continue` to `Expect: 100-continue` compiles.
     pub interim: Vec<Vec<Vec<u8>>>,
+    /// Response times of the reference (µs), without those of [`on_a_timer`] answers.
+    pub samples: Vec<u64>,
 }
 
 /// Status code of a message's status line (`HTTP/x.y NNN …`), from the exemplar's bytes.
@@ -818,11 +853,36 @@ fn build_key(
             ));
         }
     }
+    let blind_query = params.is_empty()
+        && query_r
+            .as_ref()
+            .is_some_and(|q| random_names(&target0, q, &exps0));
     Ok(KeyPlan::Param {
         method,
         path,
         query: query_r.map(|_| format!("(?-u)^{query}$")),
         params,
+        blind_query,
+    })
+}
+
+/// Longest query that counts as one the reference has no use for: a longer one may be answered
+/// for its length.
+const MAX_BLIND_QUERY: usize = 128;
+
+/// Whether every `&`-separated parameter of the query at `q` starts with a placeholder.
+fn random_names<T>(target: &[u8], q: &Range<usize>, placeholders: &[(Range<usize>, T)]) -> bool {
+    let Some(query) = target.get(q.clone()) else {
+        return false;
+    };
+    if query.is_empty() || query.len() > MAX_BLIND_QUERY {
+        return false;
+    }
+    let mut start = q.start;
+    query.split(|&c| c == b'&').all(|parameter| {
+        let random = placeholders.iter().any(|(r, _)| r.start == start);
+        start = start.saturating_add(parameter.len()).saturating_add(1);
+        random
     })
 }
 
@@ -926,17 +986,23 @@ pub fn prepare<'a>(
         field,
         message,
     };
-    if model.transport != TransportKind::Tcp {
+    if model.transport == TransportKind::Udp {
         return Err(vec![err(
             None,
             format!(
-                "{NOT_COMPILED}transport {} (HTTP over TCP only)",
+                "{NOT_COMPILED}transport {} (HTTP over TCP or TLS only)",
                 model.transport
             ),
         )]);
     }
-    // Raw TCP to a TLS port (the corpus speaks TLS to that service, or the target names an
-    // SNI for it): TLS bytes, not HTTP.
+    // Over TLS from the first byte, or after a STARTTLS step: the captured bytes are the
+    // HTTP inside. Plain bytes sent to a TLS port (the corpus speaks TLS to that service, or
+    // the target names an SNI for it) never reach HTTP: the TLS layer answers them.
+    let over_tls = model.transport == TransportKind::Tls
+        || caps
+            .runs_of(&model.probe)
+            .iter()
+            .any(|r| !r.run.tls.is_empty());
     let tls_service = an
         .probes
         .iter()
@@ -947,11 +1013,11 @@ pub fn prepare<'a>(
                 .get(&model.service)
                 .is_some_and(|s| s.sni.is_some())
         });
-    if tls_service {
+    if tls_service && !over_tls {
         return Err(vec![err(
             None,
             format!(
-                "{NOT_COMPILED}raw TCP to TLS service {} (HTTP over TCP only)",
+                "{NOT_COMPILED}plain bytes to TLS service {} (the TLS layer answers them)",
                 model.service
             ),
         )]);
@@ -1077,6 +1143,17 @@ pub fn prepare<'a>(
         let mut seen = [false; 2];
         for (r, ex) in runs.iter().zip(&exchanges) {
             let Some(e) = ex.get(k) else { continue };
+            // The engine has a header timer to delegate from (such a request is unparseable);
+            // nothing answers when a timer on the body fires.
+            if e.parsed && on_a_timer(r, m.step, policy) {
+                errs.push(err(
+                    None,
+                    format!(
+                        "request {k}: the reference answers the unfinished request only when a timer of its own expires (no runtime form)"
+                    ),
+                ));
+                break;
+            }
             match answered_early(r, e, m.step) {
                 Early::No => seen[0] = true,
                 Early::AfterHead => seen[1] = true,
@@ -1266,6 +1343,15 @@ pub fn prepare<'a>(
             e.view.body_length = 0;
         }
     }
+    let samples = model
+        .responses
+        .iter()
+        .flat_map(|rm| {
+            runs.iter()
+                .filter(|r| !on_a_timer(r, rm.step, policy))
+                .filter_map(|r| r.run.step(rm.step).and_then(|s| s.response_us))
+        })
+        .collect();
     Ok(ProbeIr {
         src,
         set,
@@ -1280,7 +1366,40 @@ pub fn prepare<'a>(
         reachable,
         early: fates_of_body,
         interim,
+        samples,
     })
+}
+
+/// Whether the answer of step `step` was sent by one of the server's own timers: its first byte
+/// followed the client's last one by a second or more while the request was unfinished. Such a
+/// time says how long the server waits for a client, not how long it takes to answer one:
+/// pooled into a latency class it would hold up ordinary requests for as long.
+fn on_a_timer(r: &RunView, step: usize, policy: &ConnPolicy) -> bool {
+    let Some(s) = r.run.step(step) else {
+        return false;
+    };
+    let (Some([start, _]), Some(AT_ONCE_US..)) = (s.rx, s.response_us) else {
+        return false;
+    };
+    let events = &r.run.events;
+    let Some(first) = events
+        .iter()
+        .find(|e| e.dir == Dir::Rx && e.off.saturating_add(e.len) > start)
+    else {
+        return false;
+    };
+    // What the client had sent when the answer began.
+    let sent = events
+        .iter()
+        .filter(|e| e.dir == Dir::Tx && e.t_us <= first.t_us)
+        .map(|e| e.off.saturating_add(e.len))
+        .max()
+        .and_then(|n| usize::try_from(n).ok());
+    let Some(bytes) = sent.and_then(|n| r.tx.get(..n)) else {
+        return false;
+    };
+    let (requests, tail) = split_exchanges(bytes, &[], policy);
+    tail.is_some_and(|t| t.incomplete) || requests.last().is_some_and(|e| !e.body_complete)
 }
 
 /// Whether `policy` alone reproduces a probe that sends no complete request and gets no
@@ -1643,6 +1762,7 @@ pub async fn cands_of(
                     .collect(),
                 KeyPlan::Exact { .. }
                 | KeyPlan::Rendered { .. }
+                | KeyPlan::AnyQuery { .. }
                 | KeyPlan::Limit { .. }
                 | KeyPlan::TargetPattern { .. } => Vec::new(),
             })
@@ -1662,6 +1782,8 @@ pub async fn cands_of(
             .collect();
         let mut namer = Namer::default();
         let mut exprs: HashMap<String, FieldExpr> = HashMap::new();
+        // Fields that hold one value of the server (`Field::same_as`) read one variable.
+        let mut shared: HashMap<String, FieldExpr> = HashMap::new();
         let mut vars = IndexMap::new();
         let mut profile_vars = Vec::new();
         let mut facts = key.facts();
@@ -1674,6 +1796,14 @@ pub async fn cands_of(
                     ok = false;
                     continue;
                 };
+                let group = f.same_as.as_ref().unwrap_or(id);
+                if let Some(e) = shared.get(group) {
+                    if let Some(expr) = &e.expr {
+                        g.exprs.insert((p.src, id.clone()), expr.clone());
+                    }
+                    exprs.insert(id.clone(), e.clone());
+                    continue;
+                }
                 let value = r0.rx.get(part.range.clone()).unwrap_or(&[]);
                 let input = GenInput {
                     field: f,
@@ -1715,13 +1845,12 @@ pub async fn cands_of(
                         }
                         facts.extend(fs);
                         g.exprs.insert((p.src, id.clone()), expr.clone());
-                        exprs.insert(
-                            id.clone(),
-                            FieldExpr {
-                                expr: Some(expr),
-                                class: note,
-                            },
-                        );
+                        let e = FieldExpr {
+                            expr: Some(expr),
+                            class: note,
+                        };
+                        shared.insert(group.clone(), e.clone());
+                        exprs.insert(id.clone(), e);
                     }
                     Ok(Generated::ChunkLength) => {
                         exprs.insert(
@@ -1820,6 +1949,57 @@ pub struct Feature {
     /// For a header-presence feature: the header's value as the request holds it, so that a
     /// value condition of another route (a pattern in particular) can be evaluated on it.
     pub header_value: Option<Vec<u8>>,
+    /// Tells captured requests apart where nothing else does, but no server answers by it: the
+    /// bytes of a body or of a form value, which the next client writes otherwise.
+    pub last_resort: bool,
+}
+
+/// Which persona facts the values of a form field were found among, across every probe: by
+/// field name and by whether the value holds `@` (an address and a name are answered apart).
+pub(crate) type FieldFacts = BTreeMap<(Vec<u8>, bool), BTreeSet<String>>;
+
+/// Shortest form value looked up among the persona facts: a shorter one is there by chance.
+const MIN_ACCOUNT_LEN: usize = 3;
+
+/// Longest form value a condition may hold as written.
+const MAX_WRITTEN_VALUE: usize = 64;
+
+/// The persona facts each form field was seen to take a value of.
+pub(crate) fn field_facts(probes: &[ProbeIr<'_>]) -> FieldFacts {
+    let mut found = FieldFacts::new();
+    for p in probes {
+        for e in p.exchanges.iter().flatten() {
+            for (name, value) in form_values(&e.view) {
+                if value.len() < MIN_ACCOUNT_LEN {
+                    continue;
+                }
+                for (key, values) in &p.meta.target.facts {
+                    if values.iter().any(|v| v.as_bytes() == value.as_slice()) {
+                        found
+                            .entry((name.clone(), value.contains(&b'@')))
+                            .or_default()
+                            .insert(key.clone());
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The name of the method an XML-RPC call names, and where in `body`.
+fn method_name(body: &[u8]) -> Option<(&[u8], Range<usize>)> {
+    let open = b"<methodName>";
+    let from = crate::util::find(body, open)?.checked_add(open.len())?;
+    let length = crate::util::find(body.get(from..)?, b"</methodName>")?;
+    let range = from..from.checked_add(length)?;
+    let name = body.get(range.clone())?;
+    let plain = !name.is_empty()
+        && name.len() <= MAX_WRITTEN_VALUE
+        && name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    plain.then_some((name, range))
 }
 
 /// Request features usable to tell routes with the same key apart: version, anomalies,
@@ -1876,7 +2056,24 @@ fn value_pattern(run: &RunView, from: usize, v: &[u8]) -> Option<String> {
 /// An IPv4 address in dotted form or a bracketed IPv6 address (a `Host` value or authority).
 const IP_LITERAL: &str = r"[0-9]{1,3}(?:\.[0-9]{1,3}){3}|\[[0-9A-Fa-f:.]+\]";
 
-pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
+/// What the runtime sees of a captured run's TLS connection; `None` for a plain one.
+pub fn tls_of(run: &crate::capture::model::ProbeRun) -> Option<rsh_base::TlsSummary> {
+    run.tls.first().map(|t| rsh_base::TlsSummary {
+        version: t.version.clone(),
+        cipher_suite: t.cipher_suite.clone(),
+        sni: t.sni.clone(),
+        alpn: t.alpn.clone(),
+    })
+}
+
+/// `fields`: which facts each form field takes values of ([`field_facts`]); `facts`: the
+/// persona of the instance the request was captured from.
+pub(crate) fn features(
+    e: &ExchangeView,
+    run: &RunView,
+    fields: &FieldFacts,
+    facts: &BTreeMap<String, Vec<String>>,
+) -> Vec<Feature> {
     let mut out = Vec::new();
     let tainted = |span: Option<Range<usize>>| {
         span.is_some_and(|s| {
@@ -1894,6 +2091,17 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
         rank: 0,
         label: format!("version {}", String::from_utf8_lossy(&e.view.version)),
         header_value: None,
+        last_resort: false,
+    });
+    // Ranked after what the request says: it separates answers only when the same request
+    // was answered differently in the clear and over TLS (a redirect's scheme, say).
+    let tls = !run.run.tls.is_empty();
+    out.push(Feature {
+        cond: ConditionSpec::Tls(tls),
+        rank: 4,
+        label: if tls { "over TLS" } else { "in the clear" }.to_owned(),
+        header_value: None,
+        last_resort: false,
     });
     for a in &e.view.anomalies {
         out.push(Feature {
@@ -1901,6 +2109,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             rank: 1,
             label: format!("anomaly {a}"),
             header_value: None,
+            last_resort: false,
         });
     }
     let req = run.tx.get(e.tx.clone()).unwrap_or(&[]);
@@ -1917,7 +2126,19 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             rank: 2,
             label: format!("header {}", String::from_utf8_lossy(n)),
             header_value: Some(v.to_vec()),
+            last_resort: false,
         });
+        // The declared length of a body sent in full says how long what the client typed is,
+        // never what it typed: no answer follows from it.
+        let own_length = n.eq_ignore_ascii_case(b"content-length")
+            && e.body_complete
+            && std::str::from_utf8(v.trim_ascii())
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                == Some(e.view.body.len());
+        if own_length {
+            continue;
+        }
         // Value: only when no placeholder expansion falls inside the header line.
         let line_off = crate::util::find(req, n).map(|o| e.tx.start + o);
         let span = line_off.map(|o| o..o + n.len() + v.len() + 4);
@@ -1943,6 +2164,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
                     String::from_utf8_lossy(v)
                 ),
                 header_value: None,
+                last_resort: false,
             });
         } else if let Some(re) = line_off.and_then(|o| value_pattern(run, o + n.len(), v)) {
             out.push(Feature {
@@ -1960,11 +2182,110 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
                 rank: 3,
                 label: format!("header {} ~ {re}", String::from_utf8_lossy(n)),
                 header_value: None,
+                last_resort: false,
             });
         }
     }
-    let body_span = e.tx.end.saturating_sub(e.view.body.len())..e.tx.end;
-    if !tainted(Some(body_span)) {
+    let body_from = e.tx.end.saturating_sub(e.view.body.len());
+    let at = |r: &Range<usize>| Some(body_from + r.start..body_from + r.end);
+    for (name, value) in form_values(&e.view) {
+        let field = |present, value: Option<BytesMatchSpec>, fact: Vec<String>| {
+            ConditionSpec::Field(FieldCondSpec {
+                from: FieldFromSpec::Form,
+                name: ByteLit(name.clone()),
+                present,
+                value,
+                fact,
+            })
+        };
+        let shown = String::from_utf8_lossy(&name).into_owned();
+        let mut push = |cond, rank, label: String, last_resort| {
+            out.push(Feature {
+                cond,
+                rank,
+                label,
+                header_value: None,
+                last_resort,
+            });
+        };
+        push(
+            field(Some(true), None, Vec::new()),
+            3,
+            format!("form field {shown}"),
+            false,
+        );
+        let equals = |b: &[u8]| BytesMatchSpec {
+            equals: Some(ByteLit(b.to_vec())),
+            ..BytesMatchSpec::default()
+        };
+        if value.is_empty() {
+            push(
+                field(None, Some(equals(b"")), Vec::new()),
+                3,
+                format!("empty form field {shown}"),
+                false,
+            );
+        }
+        let address = value.contains(&b'@');
+        if address {
+            let holds_at = BytesMatchSpec {
+                contains: Some(ByteLit(b"@".to_vec())),
+                ..BytesMatchSpec::default()
+            };
+            push(
+                field(None, Some(holds_at), Vec::new()),
+                3,
+                format!("form field {shown} holding @"),
+                false,
+            );
+        }
+        if let Some(keys) = fields.get(&(name.clone(), address))
+            && keys.iter().any(|k| {
+                facts
+                    .get(k)
+                    .is_some_and(|vs| vs.iter().any(|v| v.as_bytes() == value.as_slice()))
+            })
+        {
+            let keys: Vec<String> = keys.iter().cloned().collect();
+            let label = format!("form field {shown} among {}", keys.join(", "));
+            push(field(None, None, keys), 3, label, false);
+        }
+        let written = form_fields(&e.view.body)
+            .into_iter()
+            .find(|f| f.name == name)
+            .is_some_and(|f| !tainted(at(&f.raw)));
+        if written && !value.is_empty() && value.len() <= MAX_WRITTEN_VALUE {
+            let label = format!("form field {shown} = {}", String::from_utf8_lossy(&value));
+            push(
+                field(None, Some(equals(&value)), Vec::new()),
+                5,
+                label,
+                true,
+            );
+        }
+    }
+    if let Some((name, range)) = method_name(&e.view.body)
+        && !tainted(at(&range))
+    {
+        let regex = format!(
+            "(?-u)<methodName>\\s*{}\\s*</methodName>",
+            regex_bytes(name)
+        );
+        out.push(Feature {
+            cond: ConditionSpec::Body(rsh_profile::spec::BodyCondSpec {
+                length: None,
+                content: Some(BytesMatchSpec {
+                    regex: Some(regex),
+                    ..BytesMatchSpec::default()
+                }),
+            }),
+            rank: 3,
+            label: format!("XML-RPC method {}", String::from_utf8_lossy(name)),
+            header_value: None,
+            last_resort: false,
+        });
+    }
+    if !is_form(&e.view) && !tainted(Some(body_from..e.tx.end)) {
         out.push(Feature {
             cond: ConditionSpec::Body(rsh_profile::spec::BodyCondSpec {
                 length: None,
@@ -1976,6 +2297,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
             rank: 4,
             label: format!("body of {} bytes", e.view.body.len()),
             header_value: None,
+            last_resort: true,
         });
     }
     out.push(Feature {
@@ -1986,6 +2308,7 @@ pub fn features(e: &ExchangeView, run: &RunView) -> Vec<Feature> {
         rank: 5,
         label: format!("{} header lines", e.view.headers.len()),
         header_value: None,
+        last_resort: false,
     });
     out
 }

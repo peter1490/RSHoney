@@ -263,6 +263,137 @@ async fn get(route: &Route, request: &[u8]) -> std::io::Result<Vec<u8>> {
 const REQUEST: &[u8] = b"GET /robots.txt HTTP/1.1\r\nHost: www.northwind-trading.example\r\n\
                          Connection: close\r\n\r\n";
 
+/// Output of a command run in `container`; the command must succeed.
+fn exec_ok(container: &str, args: &[&str]) -> String {
+    let out = Command::new("docker")
+        .args(["exec", container])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{container} {args:?}: {out:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The devices of the container's namespace: name and flags (`lo`, `UP`…).
+fn links(container: &str) -> Vec<(String, Vec<String>)> {
+    exec_ok(container, &["ip", "-o", "link"])
+        .lines()
+        .map(|line| {
+            let mut parts = line.splitn(3, ": ");
+            let name = parts
+                .nth(1)
+                .and_then(|n| n.split('@').next())
+                .unwrap_or_else(|| panic!("no device name: {line}"));
+            let flags = parts
+                .next()
+                .and_then(|r| r.strip_prefix('<'))
+                .and_then(|r| r.split_once('>'))
+                .unwrap_or_else(|| panic!("no flags: {line}"))
+                .0;
+            (
+                name.to_owned(),
+                flags.split(',').map(str::to_owned).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Nothing but loopback is up, has an address or appears in a route, IPv4 or IPv6. A kernel may
+/// give every namespace dormant tunnel devices (`tunl0`, `sit0`…); they are accepted only
+/// down, without address and without route.
+fn assert_only_loopback(container: &str) {
+    let devices = links(container);
+    assert!(
+        devices
+            .iter()
+            .any(|(n, f)| n == "lo" && f.contains(&"LOOPBACK".to_owned())),
+        "{devices:?}"
+    );
+    for (name, flags) in devices.iter().filter(|(n, _)| n != "lo") {
+        assert!(
+            !flags.iter().any(|f| f == "UP" || f == "LOWER_UP"),
+            "{container}: {name} is up: {flags:?}"
+        );
+    }
+    for line in exec_ok(container, &["ip", "-o", "addr"]).lines() {
+        let device = line.split_whitespace().nth(1);
+        assert_eq!(
+            device,
+            Some("lo"),
+            "{container}: address outside loopback: {line}"
+        );
+    }
+    for family in ["-4", "-6"] {
+        let routes = exec_ok(container, &["ip", family, "route", "show", "table", "all"]);
+        for line in routes.lines().filter(|l| !l.trim().is_empty()) {
+            let device = line.split_whitespace().skip_while(|w| *w != "dev").nth(1);
+            assert_eq!(
+                device,
+                Some("lo"),
+                "{container}: route outside loopback: {line}"
+            );
+        }
+    }
+    // The kernel's own tables say the same: no IPv4 route of the main table (the first line is
+    // the header), and every IPv6 route and address on loopback.
+    let main = exec_ok(container, &["cat", "/proc/net/route"]);
+    assert_eq!(main.lines().count(), 1, "{container}: {main}");
+    for file in ["/proc/net/ipv6_route", "/proc/net/if_inet6"] {
+        for line in exec_ok(container, &["cat", file]).lines() {
+            assert_eq!(line.split_whitespace().last(), Some("lo"), "{file}: {line}");
+        }
+    }
+}
+
+/// The container holds neither `NET_ADMIN` nor `NET_RAW` (the relay: no capability at all), and
+/// every attempt to bring a device up, add one, or give it an address or a route is refused.
+fn assert_cannot_configure_network(container: &str, no_capability: bool) {
+    const NET_ADMIN: u64 = 1 << 12;
+    const NET_RAW: u64 = 1 << 13;
+    let status = exec_ok(container, &["cat", "/proc/self/status"]);
+    for set in ["CapPrm", "CapEff", "CapBnd", "CapAmb"] {
+        let value = status
+            .lines()
+            .find_map(|l| l.strip_prefix(&format!("{set}:")))
+            .and_then(|v| u64::from_str_radix(v.trim(), 16).ok())
+            .unwrap_or_else(|| panic!("{container}: no {set}: {status}"));
+        let forbidden = if no_capability {
+            u64::MAX
+        } else {
+            NET_ADMIN | NET_RAW
+        };
+        assert_eq!(value & forbidden, 0, "{container}: {set} is {value:016x}");
+    }
+    // `not permitted` proves the refusal is the kernel's, not a command that does not exist.
+    let refused = |args: &[&str], message: bool| {
+        let out = Command::new("docker")
+            .args(["exec", container])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{container} {args:?} succeeded");
+        if message {
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("not permitted"), "{container} {args:?}: {err}");
+        }
+    };
+    let devices = links(container);
+    for (name, _) in devices.iter().filter(|(n, _)| n != "lo") {
+        refused(&["ip", "link", "set", name, "up"], true);
+        refused(&["ip", "addr", "add", "10.231.253.1/32", "dev", name], true);
+    }
+    refused(
+        &["ip", "link", "add", "name", "rshlab0", "type", "dummy"],
+        false,
+    );
+    refused(&["ip", "addr", "add", "10.231.253.1/32", "dev", "lo"], true);
+    refused(
+        &["ip", "route", "add", "10.231.254.0/24", "dev", "lo"],
+        true,
+    );
+    assert_eq!(links(container), devices, "{container}: a device changed");
+}
+
 #[test]
 fn the_requests_of_an_export_are_captured_from_a_reference_of_its_own() {
     let Some(()) = ready() else { return };
@@ -332,7 +463,13 @@ async fn whatever_happens_to_the_reference_the_requests_have_nowhere_to_go() {
     let answer = get(&route, REQUEST).await.unwrap();
     assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
 
-    // There is no network: nothing but loopback, no route.
+    // There is no network: nothing but loopback is up, addressed or routed, and neither the
+    // relay nor the reference may change that.
+    for (container, no_capability) in [(&relay, true), (&reference, false)] {
+        assert_only_loopback(container);
+        assert_cannot_configure_network(container, no_capability);
+        assert_only_loopback(container);
+    }
     let exec = |args: &[&str]| {
         Command::new("docker")
             .args(["exec", &relay])
@@ -340,9 +477,6 @@ async fn whatever_happens_to_the_reference_the_requests_have_nowhere_to_go() {
             .output()
             .unwrap()
     };
-    let links = String::from_utf8_lossy(&exec(&["ip", "-o", "link"]).stdout).into_owned();
-    assert_eq!(links.lines().count(), 1, "{links}");
-    assert!(exec(&["ip", "route"]).stdout.is_empty());
     let reach = exec(&[
         "socat",
         "-T2",

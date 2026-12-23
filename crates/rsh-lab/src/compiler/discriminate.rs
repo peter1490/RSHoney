@@ -5,7 +5,12 @@
 //! The compiler repeatedly puts first a route each of whose members has a conjunction of
 //! request features, held by every run of that member, that no run of the other remaining
 //! routes satisfies (greedy: the feature excluding most of what is left first, simpler on
-//! ties). The route left last is the key's default and needs no condition. Routes that no
+//! ties). The route left last is the key's default and needs no condition.
+//!
+//! Routes are first looked for among those told apart by what their requests have (a header,
+//! its value, an anomaly), then also by what they lack, and only then by the number of header
+//! lines ([`Terms`]). The plainest request of a key so stays its default, and a request no
+//! capture holds is answered like it rather than like a conditional or partial one. Routes that no
 //! request feature separates fall back to the request's position in its connection (a
 //! request-count condition), then to connection history (the route that answered the
 //! previous request); if neither separates them, they are reported as conflicts.
@@ -166,6 +171,7 @@ fn holds_reference_value(f: &Feature, ref_values: &[Vec<u8>]) -> bool {
     let value = match &f.cond {
         ConditionSpec::Header(h) => h.value.as_ref().and_then(|v| v.equals.as_ref()),
         ConditionSpec::Body(b) => b.content.as_ref().and_then(|v| v.equals.as_ref()),
+        ConditionSpec::Field(f) => f.value.as_ref().and_then(|v| v.equals.as_ref()),
         _ => None,
     };
     value.is_some_and(|v| {
@@ -180,6 +186,7 @@ fn holds_reference_value(f: &Feature, ref_values: &[Vec<u8>]) -> bool {
 fn member_runs(
     r: &RouteOut,
     probes: &[ProbeIr<'_>],
+    fields: &plan::FieldFacts,
     ref_values: &[Vec<u8>],
     head: bool,
 ) -> Vec<Vec<Vec<Feature>>> {
@@ -200,9 +207,9 @@ fn member_runs(
                             }
                             let mut h = e.clone();
                             h.view = head_view(&e.view);
-                            plan::features(&h, run)
+                            plan::features(&h, run, fields, &p.meta.target.facts)
                         } else {
-                            plan::features(e, run)
+                            plan::features(e, run, fields, &p.meta.target.facts)
                         };
                         f.retain(|x| !holds_reference_value(x, ref_values));
                         Some(f)
@@ -299,12 +306,29 @@ fn member_forms(
         .collect()
 }
 
+/// What a separator may be made of, from the most to the least telling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Terms {
+    /// What the member's requests have.
+    Present,
+    /// Also what they lack and others have.
+    PresentOrAbsent,
+    /// Also how many header lines they hold, and the bytes of a body or of a form value
+    /// ([`Feature::last_resort`]): these tell captured requests apart, but a server reads no
+    /// such thing, so another client's request would fall to another route.
+    Any,
+}
+
 /// A conjunction of separators that every run in `mine` satisfies and no run in `others` does;
 /// `None` when no such conjunction exists within [`MAX_CONJUNCTION`] terms.
-fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>]) -> Option<Vec<Sep>> {
+fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>], terms: Terms) -> Option<Vec<Sep>> {
     let first = mine.first()?;
     let mut cands: Vec<Sep> = first
         .iter()
+        .filter(|f| {
+            terms == Terms::Any
+                || !f.last_resort && !matches!(f.cond, ConditionSpec::HeaderCount(_))
+        })
         .filter(|f| mine.iter().all(|r| r.iter().any(|y| y.cond == f.cond)))
         .filter_map(|f| {
             let test = ValueTest::of(f).ok()?;
@@ -331,8 +355,10 @@ fn separate(mine: &[Vec<Feature>], others: &[&Vec<Feature>]) -> Option<Vec<Sep>>
             }
         }
     }
-    cands.extend(lacks.into_iter().map(Sep::Lacks));
-    cands.extend(lacks_anomaly.into_iter().map(Sep::LacksAnomaly));
+    if terms != Terms::Present {
+        cands.extend(lacks.into_iter().map(Sep::Lacks));
+        cands.extend(lacks_anomaly.into_iter().map(Sep::LacksAnomaly));
+    }
     let mut left: Vec<&Vec<Feature>> = others.to_vec();
     let mut chosen: Vec<Sep> = Vec::new();
     while !left.is_empty() {
@@ -398,11 +424,25 @@ fn pick_with(
     early: &[bool],
     formed: &Formed,
 ) -> Option<(usize, usize, Option<ConditionSpec>)> {
+    [Terms::Present, Terms::PresentOrAbsent, Terms::Any]
+        .into_iter()
+        .find_map(|terms| pick_by(remaining, runs, heads, early, formed, terms))
+}
+
+/// [`pick_with`] with separators made of `terms` only.
+fn pick_by(
+    remaining: &[usize],
+    runs: &[Vec<Vec<Vec<Feature>>>],
+    heads: &[Vec<Vec<Vec<Feature>>>],
+    early: &[bool],
+    formed: &Formed,
+    terms: Terms,
+) -> Option<(usize, usize, Option<ConditionSpec>)> {
     'routes: for (pos, &j) in remaining.iter().enumerate() {
         let others = others_of(j, remaining, runs, heads, early, formed);
         let mut alts: Vec<ConditionSpec> = Vec::new();
         for m in runs[j].iter().filter(|m| !m.is_empty()) {
-            let Some(seps) = separate(m, &others) else {
+            let Some(seps) = separate(m, &others, terms) else {
                 continue 'routes;
             };
             if let Some(c) = conjunction(seps)
@@ -526,6 +566,7 @@ pub(crate) fn discriminate(
     report: &mut Vec<FlowReport>,
 ) -> Vec<Conflict> {
     let mut conflicts = Vec::new();
+    let fields = plan::field_facts(probes);
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, r) in routes.iter().enumerate() {
         groups.entry(r.key.clone()).or_default().push(i);
@@ -533,11 +574,11 @@ pub(crate) fn discriminate(
     for idxs in groups.values().filter(|g| g.len() > 1) {
         let runs: Vec<Vec<Vec<Vec<Feature>>>> = idxs
             .iter()
-            .map(|&i| member_runs(&routes[i], probes, ref_values, false))
+            .map(|&i| member_runs(&routes[i], probes, &fields, ref_values, false))
             .collect();
         let heads: Vec<Vec<Vec<Vec<Feature>>>> = idxs
             .iter()
-            .map(|&i| member_runs(&routes[i], probes, ref_values, true))
+            .map(|&i| member_runs(&routes[i], probes, &fields, ref_values, true))
             .collect();
         let early: Vec<bool> = idxs
             .iter()
@@ -600,7 +641,7 @@ pub(crate) fn discriminate(
                 runs[a]
                     .iter()
                     .filter(|m| !m.is_empty())
-                    .any(|m| separate(m, &others).is_none())
+                    .any(|m| separate(m, &others, Terms::Any).is_none())
             };
             let mut by_size: Vec<usize> = (0..remaining.len()).collect();
             by_size.sort_by_key(|&p| {
@@ -639,7 +680,7 @@ pub(crate) fn discriminate(
             let mut failing: Vec<usize> = runs[victim]
                 .iter()
                 .enumerate()
-                .filter(|(_, m)| !m.is_empty() && separate(m, &left).is_none())
+                .filter(|(_, m)| !m.is_empty() && separate(m, &left, Terms::Any).is_none())
                 .map(|(mi, _)| mi)
                 .collect();
             if failing.is_empty() {
@@ -745,6 +786,7 @@ mod tests {
             rank: 2,
             label: format!("header {name}"),
             header_value: Some(Vec::new()),
+            last_resort: false,
         }
     }
 
@@ -757,6 +799,7 @@ mod tests {
             rank: 5,
             label: format!("{n} header lines"),
             header_value: None,
+            last_resort: false,
         }
     }
 
@@ -765,7 +808,7 @@ mod tests {
         // Mine: Host only. Others: Host + If-Modified-Since.
         let mine = vec![vec![present("Host"), count(1)]];
         let other = vec![present("Host"), present("If-Modified-Since"), count(2)];
-        let seps = separate(&mine, &[&other]).expect("separable");
+        let seps = separate(&mine, &[&other], Terms::Any).expect("separable");
         assert_eq!(seps.len(), 1);
         // Header presence (rank 2) beats header count (rank 5).
         assert!(matches!(&seps[0], Sep::Lacks(n) if n == b"if-modified-since"));
@@ -794,6 +837,7 @@ mod tests {
             rank: 3,
             label: format!("header Host ~ {re}"),
             header_value: None,
+            last_resort: false,
         }
     }
 
@@ -811,13 +855,14 @@ mod tests {
             host_pattern("(?-u)^.*\\x3Aabc$"),
             count(1),
         ];
-        assert!(separate(&mine, &[&other]).is_none());
+        assert!(separate(&mine, &[&other], Terms::Any).is_none());
         // The other way round, the other's pattern rejects my value: it separates.
-        let seps = separate(std::slice::from_ref(&other), &[&mine[0]]).expect("separable");
+        let seps =
+            separate(std::slice::from_ref(&other), &[&mine[0]], Terms::Any).expect("separable");
         assert!(matches!(&seps[0], Sep::Has(f, Some(_)) if f.label.contains("abc")));
         // A value of another request without a Host header never satisfies a Host pattern.
         let bare = vec![count(1)];
-        assert!(separate(&mine, &[&bare]).is_some());
+        assert!(separate(&mine, &[&bare], Terms::Any).is_some());
     }
 
     #[test]
@@ -828,10 +873,11 @@ mod tests {
             rank: 1,
             label: format!("anomaly {a}"),
             header_value: None,
+            last_resort: false,
         };
         let mine = vec![vec![present("Host"), count(1)]];
         let other = vec![present("Host"), anomaly("pipelined-data"), count(1)];
-        let seps = separate(&mine, &[&other]).expect("separable");
+        let seps = separate(&mine, &[&other], Terms::Any).expect("separable");
         assert!(matches!(&seps[0], Sep::LacksAnomaly(a) if a == "pipelined-data"));
         assert!(matches!(
             seps[0].cond(),
@@ -843,7 +889,7 @@ mod tests {
     fn identical_requests_do_not_separate() {
         let mine = vec![vec![present("Host"), count(1)]];
         let other = vec![present("Host"), count(1)];
-        assert!(separate(&mine, &[&other]).is_none());
+        assert!(separate(&mine, &[&other], Terms::Any).is_none());
     }
 
     #[test]
@@ -854,13 +900,34 @@ mod tests {
             vec![present("Host"), present("X-B"), count(2)],
         ];
         let other = vec![present("Host"), present("X-A"), count(3)];
-        let seps = separate(&mine, &[&other]).expect("separable");
+        let seps = separate(&mine, &[&other], Terms::Any).expect("separable");
         assert!(
             seps.iter()
                 .all(|s| !matches!(s, Sep::Has(f, _) if f.label == "header X-A"))
         );
         assert!(seps.iter().all(|s| mine.iter().all(|r| s.holds(r))));
         assert!(!seps.iter().all(|s| s.holds(&other)));
+    }
+
+    #[test]
+    fn the_plainest_request_stays_the_default() {
+        // Route 0, tried first: a plain request. Route 1: the same with one more header.
+        // Route 0 could be told apart by what it lacks or by its two header lines, but then
+        // any request with another header would get route 1's answer.
+        let runs = vec![
+            vec![vec![vec![present("Host"), count(1)]]],
+            vec![vec![vec![
+                present("Host"),
+                present("If-Modified-Since"),
+                count(2),
+            ]]],
+        ];
+        let (_, j, cond) = pick(&[0, 1], &runs).expect("a separable route");
+        assert_eq!(j, 1);
+        assert!(
+            matches!(&cond, Some(ConditionSpec::Header(h)) if h.name.0 == b"If-Modified-Since"),
+            "{cond:?}"
+        );
     }
 
     #[test]

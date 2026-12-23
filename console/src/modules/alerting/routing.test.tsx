@@ -3,7 +3,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
 import { HOSTILE } from '@/api/mock';
-import { renderApp, testRuntime } from '@/test/utils';
+import { NOW_TICK_MS } from '@/app/time';
+import { renderApp, TEST_NOW, testRuntime } from '@/test/utils';
 import { paths } from '@/app/paths';
 
 /** Nothing attacker-controlled became markup, a script or a link target. */
@@ -56,18 +57,29 @@ describe('routing: notification routes', () => {
 
   it('creates a route: refuses a bad name, then saves', async () => {
     const user = userEvent.setup();
-    renderApp({ path: `${paths.alertRouting('routes')}&new=1`, roles: ['detection'] });
+    // The server only takes an enabled route under the name of a worker destination, so the
+    // one for chat is removed first and made again.
+    const runtime = testRuntime({ roles: ['detection'] });
+    const before = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const chat = before.find((r) => r.spec.name === 'chat-soc');
+    if (!chat) throw new Error('no route');
+    await runtime.transport.call('deleteNotificationRoute', {
+      path: { id: chat.id },
+      ifMatch: chat.meta.etag,
+    });
+    renderApp({ path: `${paths.alertRouting('routes')}&new=1`, runtime });
     const dialog = await screen.findByRole('dialog', { name: 'New notification route' });
-    const name = within(dialog).getByRole('textbox', { name: 'Name' });
+    const name = within(dialog).getByRole('textbox', { name: /^Name/ });
     await user.type(name, 'Bad Name');
     await user.click(within(dialog).getByRole('button', { name: 'Create' }));
     expect(await within(dialog).findByText(/1–64 characters/)).toBeInTheDocument();
     await user.clear(name);
-    await user.type(name, 'email-leads');
+    await user.type(name, 'chat-soc');
+    await user.selectOptions(within(dialog).getByRole('combobox', { name: 'Channel' }), 'chat');
     await user.click(within(dialog).getByRole('button', { name: 'Create' }));
     expect(await screen.findByText('Route created')).toBeInTheDocument();
     const grid = screen.getByRole('grid', { name: 'Notification routes' });
-    expect(await within(grid).findByText('email-leads')).toBeInTheDocument();
+    expect(await within(grid).findByText('chat-soc')).toBeInTheDocument();
   });
 
   it('says so when the route changed meanwhile (412), and deletes after confirmation', async () => {
@@ -97,9 +109,28 @@ describe('routing: notification routes', () => {
 });
 
 describe('routing: what the server cannot apply', () => {
+  it('does not offer a save the server says it cannot apply', async () => {
+    const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
+    const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
+    const chat = routes.find((r) => r.spec.name === 'chat-soc');
+    if (!chat) throw new Error('no route');
+    renderApp({ path: `${paths.alertRouting('routes')}&edit=${chat.id}`, runtime });
+    const dialog = await screen.findByRole('dialog', { name: 'Route chat-soc' });
+    await waitFor(() =>
+      expect(within(dialog).getByRole('button', { name: 'Save' })).toBeDisabled(),
+    );
+    expect(dialog).toHaveTextContent('nothing was stored');
+    // Deleting a route is not refused: only the writes the engine would have to apply.
+    expect(within(dialog).getByRole('button', { name: 'Delete' })).toBeEnabled();
+  });
+
   it('does not offer the refused save again when the dialog is opened again', async () => {
     const user = userEvent.setup();
-    const runtime = testRuntime({ roles: ['detection'], unconfigured: ['live_alert_config'] });
+    const runtime = testRuntime({
+      roles: ['detection'],
+      unconfigured: ['live_alert_config'],
+      noCapabilityList: true,
+    });
     const routes = (await runtime.transport.call('listNotificationRoutes', {})).body.items;
     const chat = routes.find((r) => r.spec.name === 'chat-soc');
     if (!chat) throw new Error('no route');
@@ -272,5 +303,33 @@ describe('routing: suppressions, scanners, windows', () => {
           )) as typeof runtime.transport.call);
     renderApp({ path: paths.alertRouting('suppressions'), runtime });
     expect(await screen.findByRole('button', { name: 'Retry' })).toBeInTheDocument();
+  });
+});
+
+describe('A suppression list left open', () => {
+  it('calls a suppression expired once its time passes', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let now = TEST_NOW;
+      renderApp({
+        path: paths.alertRouting('suppressions'),
+        roles: ['detection'],
+        clock: () => now,
+      });
+      const grid = await screen.findByRole('grid', { name: 'Suppressions' });
+      await within(grid).findByText('Red-team exercise (illustrative)');
+      const row = within(grid)
+        .getAllByRole('row')
+        .find((r) => r.textContent?.includes('Red-team exercise (illustrative)'));
+      expect(row).toHaveTextContent('Enabled');
+      expect(row).not.toHaveTextContent('Expired');
+      now += 6 * 24 * 3_600_000;
+      await act(() => vi.advanceTimersByTimeAsync(NOW_TICK_MS));
+      expect(row).toHaveTextContent('Enabled, expired');
+      for (const badge of within(row as HTMLElement).getAllByText(/expired/i))
+        expect(badge).toHaveAttribute('data-tone', 'neutral');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
