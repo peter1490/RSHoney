@@ -84,7 +84,7 @@ export function RetentionCount({
             items={[
               ['Events', formatInt(q.data.would_delete.events)],
               ['Attempted-credential records', formatInt(q.data.would_delete.credential_records)],
-              ['Packet captures', formatInt(q.data.would_delete.captures)],
+              ['Session recordings', formatInt(q.data.would_delete.captures)],
             ]}
           />
           {q.data.would_delete.more && (

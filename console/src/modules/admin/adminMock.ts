@@ -954,6 +954,10 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     revision: 0,
   };
   // A server that applies no retention runs no pass and keeps none.
+  const recordings: S.RecordingsView = {
+    unreadable: 1,
+    unnamed: { objects: 1240, bytes: 73_400_320, counted_at: iso(now - 5 * HOUR) },
+  };
   let lastPass: S.RetentionPassView | null = ctx.hasCapability('retention')
     ? {
         finished_at: iso(now - 25 * MINUTE),
@@ -961,6 +965,7 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         counts: { events: 1_843, credential_records: 212, captures: 0, more: false },
         held: true,
         problems: [],
+        recordings,
       }
     : null;
   /** The pass a change wakes: it only counts when a period got shorter. */
@@ -975,18 +980,10 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         : { events: 0, credential_records: 0, captures: 0, more: false },
       held: true,
       problems: [],
+      recordings,
     };
   };
   ctx.caseLegalDays = () => retention.value.settings.case_legal_days ?? 395;
-  /** The server's own words (`not_covered` in its `settings.rs`). */
-  const notCovered: S.NotCovered[] = [
-    {
-      what: 'captures',
-      reason:
-        'no component registers session recordings yet: `captures_days` deletes none, a legal ' +
-        'hold does not lock them and an erasure does not find them; they are kept',
-    },
-  ];
   const retentionView = (): S.RetentionView => ({
     settings: retention.value.settings,
     enforced:
@@ -1002,7 +999,6 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
     ...(retention.value.updated_by ? { updated_by: retention.value.updated_by } : {}),
     ...(retention.value.approval ? { approval: retention.value.approval } : {}),
     ...(lastPass ? { last_pass: lastPass } : {}),
-    not_covered: notCovered,
   });
 
   // Single sign-on ---------------------------------------------------------------------------
@@ -1765,7 +1761,6 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
         body: {
           settings,
           would_delete: wouldDelete(settings, retention.value.settings),
-          not_covered: notCovered,
         },
       };
     },

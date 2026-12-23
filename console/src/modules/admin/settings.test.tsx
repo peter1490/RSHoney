@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { cleanup, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { ApiError } from '@/api';
@@ -149,11 +149,6 @@ describe('Retention', () => {
     expect(valueOf(counted, 'Events')).toHaveTextContent(
       formatInt(answer.body.would_delete.events),
     );
-    expect(
-      within(await within(dialog).findByRole('list', { name: 'Not covered' })).getByRole(
-        'listitem',
-      ),
-    ).toHaveTextContent('Session recordings: no component registers session recordings yet');
     expect(dialog).toHaveTextContent('What cases keep is left out.');
     expect(dialog).toHaveTextContent('No period gets shorter.');
     expect(dialog).not.toHaveTextContent('cannot be recovered');
@@ -312,11 +307,36 @@ describe('Retention', () => {
     );
   });
 
-  it('says nothing is left out once the server says so', async () => {
-    const runtime = testRuntime({ roles: ['admin'] });
-    answerRetention(runtime, ({ not_covered: _, ...v }) => v);
-    await retentionPage(runtime);
+  it('names what the server says the settings do not reach, and nothing otherwise', async () => {
+    const all = testRuntime({ roles: ['admin'] });
+    await retentionPage(all);
     expect(screen.queryByRole('list', { name: 'Not covered' })).not.toBeInTheDocument();
+    cleanup();
+    const older = testRuntime({ roles: ['admin'] });
+    const reason = 'no component registers session recordings yet';
+    answerRetention(older, (v) => ({ ...v, not_covered: [{ what: 'captures', reason }] }));
+    await retentionPage(older);
+    expect(screen.getByRole('list', { name: 'Not covered' })).toHaveTextContent(
+      `Session recordings: ${reason}`,
+    );
+  });
+
+  it('says what no pass removes of the session recordings', async () => {
+    const runtime = testRuntime({ roles: ['admin'] });
+    await retentionPage(runtime);
+    const pass = screen.getByLabelText('Last expiry pass', { selector: 'dl' });
+    expect(valueOf(pass, 'Recordings that cannot be read')).toHaveTextContent(
+      '1: what they name is kept',
+    );
+    expect(valueOf(pass, 'Stored files no record names')).toHaveTextContent('never deleted');
+    cleanup();
+    const older = testRuntime({ roles: ['admin'] });
+    answerRetention(older, ({ last_pass, ...v }) => {
+      const { recordings: _, ...pass } = last_pass!;
+      return { ...v, last_pass: pass };
+    });
+    await retentionPage(older);
+    expect(screen.queryByText('Recordings that cannot be read')).not.toBeInTheDocument();
   });
 
   it('names the volume older events move to', async () => {
@@ -479,10 +499,7 @@ describe('Admin changes', () => {
         'shorter than the last pass used only counts; deletion starts one interval later',
     );
     const counted = await screen.findByLabelText('Counted for these periods');
-    expect(valueOf(counted, 'Packet captures')).toHaveTextContent('0');
-    expect(screen.getByRole('list', { name: 'Not covered' })).toHaveTextContent(
-      'Session recordings',
-    );
+    expect(valueOf(counted, 'Session recordings')).toHaveTextContent('0');
   });
 
   it('lists changes with the status in the URL and hostile reasons as text', async () => {

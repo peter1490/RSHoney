@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { Link, useNavigate } from 'react-router';
 import { ApiError, fieldProblemsOf, isApiError, useNotConfigured } from '@/api';
 import type { RetentionSettings, RetentionView } from '@/api/schemas';
@@ -23,6 +23,7 @@ import {
   failureTitle,
 } from '@/components';
 import { useNowTicking } from '@/app/time';
+import { formatBytes } from '@/lib/bytes';
 import { formatInt } from '@/lib/format';
 import { RequestChangeDialog } from './changes';
 import { useReplaceRetention, useRetention } from './data';
@@ -221,6 +222,32 @@ function passResult(pass: NonNullable<RetentionView['last_pass']>): string {
   return pass.problems.length > 0 ? 'Ran to delete, and reported problems' : 'Ran to delete';
 }
 
+/** What no pass removes of the session recordings, when the server says it. */
+function recordingRows(
+  pass: NonNullable<RetentionView['last_pass']>,
+  now: number,
+): [string, ReactNode][] {
+  const r = pass.recordings;
+  if (!r) return [];
+  return [
+    [
+      'Recordings that cannot be read',
+      r.unreadable === 0 ? 'None' : `${formatInt(r.unreadable)}: what they name is kept`,
+    ],
+    [
+      'Stored files no record names',
+      r.unnamed ? (
+        <span key="n">
+          {formatInt(r.unnamed.objects)} ({formatBytes(r.unnamed.bytes)}), never deleted; counted{' '}
+          <When at={r.unnamed.counted_at} now={now} />
+        </span>
+      ) : (
+        'Not counted yet'
+      ),
+    ],
+  ];
+}
+
 /** `last_pass`: what the last expiry pass deleted, or only counted. */
 function LastPass({ view }: { view: RetentionView }) {
   const now = useNowTicking();
@@ -242,10 +269,11 @@ function LastPass({ view }: { view: RetentionView }) {
             ['Result', passResult(pass)],
             [`Events ${said}`, formatInt(pass.counts.events)],
             [`Attempted-credential records ${said}`, formatInt(pass.counts.credential_records)],
-            [`Packet captures ${said}`, formatInt(pass.counts.captures)],
+            [`Session recordings ${said}`, formatInt(pass.counts.captures)],
             // `more`: a per-run limit, but also a pass that failed or was overtaken.
             ['Left some for a later pass', pass.counts.more ? 'Yes' : 'No'],
             ['What cases keep', pass.held ? 'Left out' : 'No case was keeping anything'],
+            ...recordingRows(pass, now),
             [
               'Problems',
               pass.problems.length === 0 ? (
