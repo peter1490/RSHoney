@@ -1379,17 +1379,17 @@ const MIXED: &str = r#"  - id: miss-a
   - id: miss-b
     tags: ["class:miss"]
     steps:
-      - send: 'GET /gone-b?z=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - send: 'GET /gone-b?y=2 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
       - recv: { until: close, timeout_ms: 5000 }
   - id: miss-c
     tags: ["class:miss"]
     steps:
-      - send: 'GET /gone-c?z=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - send: 'GET /gone-c?x=3 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
       - recv: { until: close, timeout_ms: 5000 }
   - id: miss-d
     tags: ["class:miss"]
     steps:
-      - send: 'GET /gone-d?z=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
+      - send: 'GET /gone-d?w=4 HTTP/1.1\r\nHost: {{target.host}}\r\n\r\n'
       - recv: { until: close, timeout_ms: 5000 }
   - id: mixed-x1
     tags: ["class:mixed"]

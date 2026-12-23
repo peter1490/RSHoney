@@ -1,11 +1,11 @@
 coverage:
   connection_outcomes:
-    fin by server: 1040
-    open by none: 545
+    fin by server: 1154
+    open by none: 637
     rst by client: 1
     timeout by none: 4
   distinct_paths: 509
-  exact_share: 0.48580441640378547
+  exact_share: 0.5421552205471803
   families:
   - compiled: 16
     family: absolute-uri
@@ -755,7 +755,7 @@ coverage:
     - http-forms/post-ka-11-miss1
     - http-forms/post-ka-11-miss2
     - http-forms/post-ka-11-miss3
-  generalised_share: 0.5072555205047319
+  generalised_share: 0.4517029592406477
   methods:
     '': 1
     )r\xbb\x04M\x96\xdf(q\xba\x03L\x95\xde'p\xb9\x02K\x94\xdd&o\xb8\x01J\x93\xdc%n\xb7\x00: 1
@@ -771,17 +771,17 @@ coverage:
     FOO: 1
     G3T: 1
     GE/T: 1
-    GET: 1118
+    GET: 1198
     G\x00ET: 1
     GeT: 1
-    HEAD: 304
+    HEAD: 354
     'Host:': 1
     LOCK: 1
     MKCOL: 1
     MOVE: 1
-    OPTIONS: 10
+    OPTIONS: 48
     PATCH: 1
-    POST: 222
+    POST: 260
     PRI: 1
     PROPFIND: 2
     PROXY: 1
@@ -820,7 +820,7 @@ coverage:
     get: 1
     '{"jsonrpc":"2.0","method":"ping"': 1
   missing: []
-  probes: 1590
+  probes: 1796
   request_anomalies:
     absolute-form-target: 16
     asterisk-form-target: 3
@@ -871,27 +871,30 @@ coverage:
     unusual-version: 5
     whitespace-before-colon: 2
     whitespace-in-target: 5
-  requests: 1718
+  requests: 1924
   response_framing:
     chunked: 24
-    contentlength: 1385
-    incomplete: 292
-    nobody: 23
+    closedelimited: 10
+    contentlength: 1531
+    incomplete: 336
+    nobody: 29
     none: 1
   stateful_flows: 20
   status_classes:
     1xx: 4
-    2xx: 833
-    3xx: 88
-    4xx: 788
+    2xx: 955
+    3xx: 96
+    4xx: 864
     5xx: 7
   tiers:
-    class: 627
-    exact: 770
-    parametric: 177
+    class: 630
+    exact: 971
+    parametric: 179
     policy: 11
     skipped: 5
 required_facts:
+- note: persona fact addresses.server
+  path: addresses.server
 - note: persona fact admin_email
   path: admin_email
 - note: host name the reference names without reading it from the request
@@ -927,9 +930,9 @@ tiers:
   http-class/case-mixed: exact
   http-class/case-upper: exact
   http-class/cors-preflight: exact
-  http-class/deep-10: parametric
-  http-class/deep-200: parametric
-  http-class/deep-50: parametric
+  http-class/deep-10: class
+  http-class/deep-200: class
+  http-class/deep-50: class
   http-class/deep-existing: parametric
   http-class/dir-semicolon: exact
   http-class/dot-dot-above-root: exact
@@ -2337,6 +2340,212 @@ tiers:
   http-forms/post-ka-11-miss1: class
   http-forms/post-ka-11-miss2: class
   http-forms/post-ka-11-miss3: class
+  http-known/get-absent-10-about-html: exact
+  http-known/get-absent-10-assets-css-site-css: exact
+  http-known/get-absent-10-assets-img-logo-svg: exact
+  http-known/get-absent-10-assets-js-site-js: exact
+  http-known/get-absent-10-contact-html: exact
+  http-known/get-absent-10-docs-getting-started-html: exact
+  http-known/get-absent-10-docs-slash: exact
+  http-known/get-absent-10-downloads: exact
+  http-known/get-absent-10-downloads-archive-slash: exact
+  http-known/get-absent-10-downloads-price-list-2026-csv: exact
+  http-known/get-absent-10-downloads-slash: exact
+  http-known/get-absent-10-downloads-terms-txt: exact
+  http-known/get-absent-10-favicon-ico: exact
+  http-known/get-absent-10-index-html: exact
+  http-known/get-absent-10-nohost-about-html: exact
+  http-known/get-absent-10-nohost-assets-css-site-css: exact
+  http-known/get-absent-10-nohost-assets-img-logo-svg: exact
+  http-known/get-absent-10-nohost-assets-js-site-js: exact
+  http-known/get-absent-10-nohost-contact-html: exact
+  http-known/get-absent-10-nohost-docs-getting-started-html: exact
+  http-known/get-absent-10-nohost-docs-slash: exact
+  http-known/get-absent-10-nohost-downloads: exact
+  http-known/get-absent-10-nohost-downloads-archive-slash: exact
+  http-known/get-absent-10-nohost-downloads-price-list-2026-csv: exact
+  http-known/get-absent-10-nohost-downloads-slash: exact
+  http-known/get-absent-10-nohost-downloads-terms-txt: exact
+  http-known/get-absent-10-nohost-favicon-ico: exact
+  http-known/get-absent-10-nohost-index-html: exact
+  http-known/get-absent-10-nohost-robots-txt: exact
+  http-known/get-absent-10-nohost-sitemap-xml: exact
+  http-known/get-absent-10-nohost-well-known-security-txt: exact
+  http-known/get-absent-10-robots-txt: exact
+  http-known/get-absent-10-sitemap-xml: exact
+  http-known/get-absent-10-well-known-security-txt: exact
+  http-known/get-close-10-about-html: exact
+  http-known/get-close-10-assets-css-site-css: exact
+  http-known/get-close-10-assets-img-logo-svg: exact
+  http-known/get-close-10-assets-js-site-js: exact
+  http-known/get-close-10-contact-html: exact
+  http-known/get-close-10-docs-getting-started-html: exact
+  http-known/get-close-10-docs-slash: exact
+  http-known/get-close-10-downloads: exact
+  http-known/get-close-10-downloads-archive-slash: exact
+  http-known/get-close-10-downloads-price-list-2026-csv: exact
+  http-known/get-close-10-downloads-slash: exact
+  http-known/get-close-10-downloads-terms-txt: exact
+  http-known/get-close-10-favicon-ico: exact
+  http-known/get-close-10-index-html: exact
+  http-known/get-close-10-robots-txt: exact
+  http-known/get-close-10-well-known-security-txt: exact
+  http-known/get-ka-10-assets-css-site-css: exact
+  http-known/get-ka-10-assets-img-logo-svg: exact
+  http-known/get-ka-10-contact-html: exact
+  http-known/get-ka-10-docs-getting-started-html: exact
+  http-known/get-ka-10-docs-slash: exact
+  http-known/get-ka-10-downloads: exact
+  http-known/get-ka-10-downloads-archive-slash: exact
+  http-known/get-ka-10-downloads-price-list-2026-csv: exact
+  http-known/get-ka-10-downloads-slash: exact
+  http-known/get-ka-10-downloads-terms-txt: exact
+  http-known/get-ka-10-favicon-ico: exact
+  http-known/get-ka-10-index-html: exact
+  http-known/get-ka-10-nohost-assets-css-site-css: exact
+  http-known/get-ka-10-nohost-assets-img-logo-svg: exact
+  http-known/get-ka-10-nohost-contact-html: exact
+  http-known/get-ka-10-nohost-docs-getting-started-html: exact
+  http-known/get-ka-10-nohost-docs-slash: exact
+  http-known/get-ka-10-nohost-downloads: exact
+  http-known/get-ka-10-nohost-downloads-archive-slash: exact
+  http-known/get-ka-10-nohost-downloads-price-list-2026-csv: exact
+  http-known/get-ka-10-nohost-downloads-slash: exact
+  http-known/get-ka-10-nohost-downloads-terms-txt: exact
+  http-known/get-ka-10-nohost-favicon-ico: exact
+  http-known/get-ka-10-nohost-index-html: exact
+  http-known/get-ka-10-nohost-robots-txt: exact
+  http-known/get-ka-10-nohost-sitemap-xml: exact
+  http-known/get-ka-10-nohost-well-known-security-txt: exact
+  http-known/get-ka-10-robots-txt: exact
+  http-known/get-ka-10-sitemap-xml: exact
+  http-known/get-ka-10-well-known-security-txt: exact
+  http-known/head-absent-10-about-html: exact
+  http-known/head-absent-10-assets-css-site-css: exact
+  http-known/head-absent-10-assets-img-logo-svg: exact
+  http-known/head-absent-10-assets-js-site-js: exact
+  http-known/head-absent-10-contact-html: exact
+  http-known/head-absent-10-docs-getting-started-html: exact
+  http-known/head-absent-10-docs-slash: exact
+  http-known/head-absent-10-downloads: exact
+  http-known/head-absent-10-downloads-archive-slash: exact
+  http-known/head-absent-10-downloads-price-list-2026-csv: exact
+  http-known/head-absent-10-downloads-slash: exact
+  http-known/head-absent-10-downloads-terms-txt: exact
+  http-known/head-absent-10-favicon-ico: exact
+  http-known/head-absent-10-index-html: exact
+  http-known/head-absent-10-nohost-about-html: exact
+  http-known/head-absent-10-nohost-assets-css-site-css: exact
+  http-known/head-absent-10-nohost-assets-img-logo-svg: exact
+  http-known/head-absent-10-nohost-assets-js-site-js: exact
+  http-known/head-absent-10-nohost-contact-html: exact
+  http-known/head-absent-10-nohost-docs-getting-started-html: exact
+  http-known/head-absent-10-nohost-docs-slash: exact
+  http-known/head-absent-10-nohost-downloads: exact
+  http-known/head-absent-10-nohost-downloads-archive-slash: exact
+  http-known/head-absent-10-nohost-downloads-price-list-2026-csv: exact
+  http-known/head-absent-10-nohost-downloads-slash: exact
+  http-known/head-absent-10-nohost-downloads-terms-txt: exact
+  http-known/head-absent-10-nohost-favicon-ico: exact
+  http-known/head-absent-10-nohost-index-html: exact
+  http-known/head-absent-10-nohost-robots-txt: exact
+  http-known/head-absent-10-nohost-sitemap-xml: exact
+  http-known/head-absent-10-nohost-well-known-security-txt: exact
+  http-known/head-absent-10-robots-txt: exact
+  http-known/head-absent-10-sitemap-xml: exact
+  http-known/head-absent-10-well-known-security-txt: exact
+  http-known/head-ka-10-about-html: exact
+  http-known/head-ka-10-assets-img-logo-svg: exact
+  http-known/head-ka-10-assets-js-site-js: exact
+  http-known/head-ka-10-contact-html: exact
+  http-known/head-ka-10-docs-getting-started-html: exact
+  http-known/head-ka-10-docs-slash: exact
+  http-known/head-ka-10-downloads: exact
+  http-known/head-ka-10-downloads-archive-slash: exact
+  http-known/head-ka-10-downloads-price-list-2026-csv: exact
+  http-known/head-ka-10-downloads-slash: exact
+  http-known/head-ka-10-downloads-terms-txt: exact
+  http-known/head-ka-10-favicon-ico: exact
+  http-known/head-ka-10-index-html: exact
+  http-known/head-ka-10-robots-txt: exact
+  http-known/head-ka-10-sitemap-xml: exact
+  http-known/head-ka-10-well-known-security-txt: exact
+  http-known/options-absent-assets-css-site-css: exact
+  http-known/options-absent-assets-img-logo-svg: exact
+  http-known/options-absent-assets-js-site-js: exact
+  http-known/options-absent-contact-html: parametric
+  http-known/options-absent-docs-getting-started-html: exact
+  http-known/options-absent-downloads-price-list-2026-csv: exact
+  http-known/options-absent-downloads-terms-txt: exact
+  http-known/options-absent-favicon-ico: parametric
+  http-known/options-absent-index-html: parametric
+  http-known/options-absent-robots-txt: parametric
+  http-known/options-absent-sitemap-xml: parametric
+  http-known/options-absent-well-known-security-txt: exact
+  http-known/options-close-about-html: exact
+  http-known/options-close-assets-css-site-css: exact
+  http-known/options-close-assets-img-logo-svg: exact
+  http-known/options-close-assets-js-site-js: exact
+  http-known/options-close-contact-html: exact
+  http-known/options-close-docs-getting-started-html: exact
+  http-known/options-close-downloads-price-list-2026-csv: exact
+  http-known/options-close-downloads-terms-txt: exact
+  http-known/options-close-favicon-ico: exact
+  http-known/options-close-index-html: exact
+  http-known/options-close-robots-txt: exact
+  http-known/options-close-sitemap-xml: exact
+  http-known/options-close-well-known-security-txt: exact
+  http-known/options-ka-about-html: exact
+  http-known/options-ka-assets-css-site-css: exact
+  http-known/options-ka-assets-img-logo-svg: exact
+  http-known/options-ka-assets-js-site-js: exact
+  http-known/options-ka-contact-html: exact
+  http-known/options-ka-docs-getting-started-html: exact
+  http-known/options-ka-downloads-price-list-2026-csv: exact
+  http-known/options-ka-downloads-terms-txt: exact
+  http-known/options-ka-favicon-ico: exact
+  http-known/options-ka-index-html: exact
+  http-known/options-ka-robots-txt: exact
+  http-known/options-ka-sitemap-xml: exact
+  http-known/options-ka-well-known-security-txt: exact
+  http-known/post-absent-assets-css-site-css: exact
+  http-known/post-absent-assets-img-logo-svg: exact
+  http-known/post-absent-assets-js-site-js: exact
+  http-known/post-absent-contact-html: exact
+  http-known/post-absent-docs-getting-started-html: exact
+  http-known/post-absent-downloads-price-list-2026-csv: exact
+  http-known/post-absent-downloads-terms-txt: exact
+  http-known/post-absent-favicon-ico: exact
+  http-known/post-absent-index-html: exact
+  http-known/post-absent-robots-txt: exact
+  http-known/post-absent-sitemap-xml: exact
+  http-known/post-absent-well-known-security-txt: exact
+  http-known/post-close-about-html: exact
+  http-known/post-close-assets-css-site-css: exact
+  http-known/post-close-assets-img-logo-svg: exact
+  http-known/post-close-assets-js-site-js: exact
+  http-known/post-close-contact-html: exact
+  http-known/post-close-docs-getting-started-html: exact
+  http-known/post-close-downloads-price-list-2026-csv: exact
+  http-known/post-close-downloads-terms-txt: exact
+  http-known/post-close-favicon-ico: exact
+  http-known/post-close-index-html: exact
+  http-known/post-close-robots-txt: exact
+  http-known/post-close-sitemap-xml: exact
+  http-known/post-close-well-known-security-txt: exact
+  http-known/post-ka-about-html: exact
+  http-known/post-ka-assets-css-site-css: exact
+  http-known/post-ka-assets-img-logo-svg: exact
+  http-known/post-ka-assets-js-site-js: exact
+  http-known/post-ka-contact-html: exact
+  http-known/post-ka-docs-getting-started-html: exact
+  http-known/post-ka-downloads-price-list-2026-csv: exact
+  http-known/post-ka-downloads-terms-txt: exact
+  http-known/post-ka-favicon-ico: exact
+  http-known/post-ka-index-html: exact
+  http-known/post-ka-robots-txt: exact
+  http-known/post-ka-sitemap-xml: exact
+  http-known/post-ka-well-known-security-txt: exact
   http-malformed/bare-cr: class
   http-malformed/bare-lf: class
   http-malformed/binary-garbage: exact

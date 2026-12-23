@@ -1,8 +1,8 @@
 # Compile
 
-Profile `nginx-1.28.3`, 609 route(s), manifest bfa6bdca8461.
+Profile `nginx-1.28.3`, 607 route(s), manifest d2f290198714.
 
-Probes: class 627, exact 770, parametric 177, policy 11, skipped 5.
+Probes: class 630, exact 770, parametric 174, policy 11, skipped 5.
 
 | proposal | family | members | accepted | reason | exceptions |
 |---|---|---|---|---|---|
@@ -79,6 +79,7 @@ Probes: class 627, exact 770, parametric 177, policy 11, skipped 5.
 | class | `dir-redirect path /docs` | 3 | false | http-core/get-dir-no-slash-query#0 answers differently from http-core/get-dir-no-slash#0: first differing byte 189: "?x=1\\r\\nConnection: close\\r\\n\\r\\n<html>\\r\\n<head…(+156 bytes)" vs "\\r\\nConnection: close\\r\\n\\r\\n<html>\\r\\n<head><ti…(+152 bytes)"; generalised forms differ: "- raw: 'Location: http://${v2}${req.path}/?x=1'" vs "- raw: 'Location: http://${v2}${req.path}/'" |  |
 | class | `notfound@GET` | 4 | true | trained on 3 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `deep` | 4 | false | http-class/deep-existing#0 answers differently from http-class/deep-200#0: first differing byte 9: "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+278 bytes)" vs "404 Not Found\\r\\nServer: nginx/1.28.3\\r\\nDat…(+254 bytes)"; generalised forms differ: "status: HTTP/1.1 200 OK" vs "status: HTTP/1.1 404 Not Found" |  |
+| class | `deep answered mostly` | 3 | true | trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `bad-uri@GET.plain` | 4 | true | trained on 3 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `bad-uri@GET.close` | 4 | true | trained on 3 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `bad-uri@GET.plain` | 4 | true | trained on 3 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
@@ -141,7 +142,7 @@ Probes: class 627, exact 770, parametric 177, policy 11, skipped 5.
 | class | `bad-uri@GET@HTTP_1.0.close` | 3 | true | trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `bad-uri@GET@HTTP_1.0.keep-alive` | 3 | true | trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `bad-uri@GET.keep-alive` | 3 | true | trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
-| class | `dir-redirect@GET.plain` | 3 | false | class.http-forms.notfound-GET.plain has the same conditions and answers differently: the request features do not tell the two families apart |  |
+| class | `dir-redirect@GET.plain` | 3 | false | class.http-forms-tls.notfound-GET.plain has the same conditions and answers differently: the request features do not tell the two families apart |  |
 | class | `dir-redirect@GET.close` | 3 | false | http-forms-tls/get-close-otherhost-dir#0 answers differently from http-forms-tls/get-close-downloads#0: first differing byte 83: "29 GMT\\r\\nContent-Type: text/html\\r\\nContent…(+247 bytes)" vs "07 GMT\\r\\nContent-Type: text/html\\r\\nContent…(+264 bytes)"; generalised forms differ: "- raw: 'Location: https://other.example.net${req.path}/'" vs "- raw: 'Location: https://${v2}${req.path}/'" |  |
 | class | `notfound@GET@HTTP_1.0.plain-host-absent` | 3 | true | trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
 | class | `notfound@GET@HTTP_1.0.plain` | 3 | true | trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed) |  |
@@ -201,15 +202,15 @@ Probes: class 627, exact 770, parametric 177, policy 11, skipped 5.
 | parametric | `/{p}` | 3 | false | http-forms/get-absent-iphost-dir#0 answers differently from http-forms/get-absent-iphost-hit#0: first differing byte 9: "301 Moved Permanently\\r\\nServer: nginx/1.2…(+318 bytes)" vs "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+1570 bytes)"; generalised forms differ: "status: HTTP/1.1 301 Moved Permanently" vs "status: HTTP/1.1 200 OK" |  |
 | parametric | `/{p}` | 3 | false | trial bundle refused: the runtime refuses the compiled bundle:
 profile bundle refused (1 error(s))
-  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms._-p-` |  |
+  error: routes/compiled.yaml: routes[606].id: duplicate route id `param.http-forms._-p-` |  |
 | parametric | `/{p}` | 16 | false | http-forms/get-absent-spelled-encoded-slash#0 answers differently from http-forms/get-absent-contact-html#0: first differing byte 63: "1:02:12 GMT\\r\\nContent-Type: text/html\\r\\nCo…(+1094 bytes)" vs "0:59:56 GMT\\r\\nContent-Type: text/html\\r\\nCo…(+1237 bytes)"; generalised forms differ: "- raw: 'ETag: \"${v3}-3bf\"'" vs "- raw: 'ETag: \"${v3}-44d\"'" |  |
 | parametric | `/{p}` | 3 | false | trial bundle refused: the runtime refuses the compiled bundle:
 profile bundle refused (1 error(s))
-  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms._-p-` |  |
+  error: routes/compiled.yaml: routes[606].id: duplicate route id `param.http-forms._-p-` |  |
 | parametric | `/{p}` | 3 | false | http-forms/get-close-iphost-hit#0 answers differently from http-forms/get-close-iphost-err#0: first differing byte 9: "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+1565 bytes)" vs "400 Bad Request\\r\\nServer: nginx/1.28.3\\r\\nD…(+260 bytes)"; generalised forms differ: "status: HTTP/1.1 200 OK" vs "status: HTTP/1.1 400 Bad Request" |  |
 | parametric | `/{p}` | 3 | false | trial bundle refused: the runtime refuses the compiled bundle:
 profile bundle refused (1 error(s))
-  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms._-p-` |  |
+  error: routes/compiled.yaml: routes[606].id: duplicate route id `param.http-forms._-p-` |  |
 | parametric | `/{p}` | 5 | false | http-forms/get-close-11-dir#0 answers differently from http-forms/get-close-11-hit#0: first differing byte 9: "301 Moved Permanently\\r\\nServer: nginx/1.2…(+332 bytes)" vs "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+1565 bytes)"; generalised forms differ: "status: HTTP/1.1 301 Moved Permanently" vs "status: HTTP/1.1 200 OK" |  |
 | parametric | `/{p}` | 14 | false | http-forms/get-ka-about-html#0 answers differently from http-forms/get-ka-sitemap-xml#0: first differing byte 63: "0:59:55 GMT\\r\\nContent-Type: text/html\\r\\nCo…(+1115 bytes)" vs "1:00:04 GMT\\r\\nContent-Type: text/xml\\r\\nCon…(+515 bytes)"; generalised forms differ: "- raw: 'Content-Type: text/html'" vs "- raw: 'Content-Type: text/xml'" |  |
 | parametric | `/{p}` | 3 | false | http-forms/head-absent-10-dir#0 answers differently from http-forms/head-absent-10-err#0: first differing byte 9: "301 Moved Permanently\\r\\nServer: nginx/1.2…(+163 bytes)" vs "400 Bad Request\\r\\nServer: nginx/1.28.3\\r\\nD…(+103 bytes)"; generalised forms differ: "status: HTTP/1.1 301 Moved Permanently" vs "status: HTTP/1.1 400 Bad Request" |  |
@@ -228,15 +229,15 @@ profile bundle refused (1 error(s))
 | parametric | `/{p}` | 3 | false | http-forms-tls/get-absent-iphost-dir#0 answers differently from http-forms-tls/get-absent-iphost-hit#0: first differing byte 9: "301 Moved Permanently\\r\\nServer: nginx/1.2…(+319 bytes)" vs "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+1570 bytes)"; generalised forms differ: "status: HTTP/1.1 301 Moved Permanently" vs "status: HTTP/1.1 200 OK" |  |
 | parametric | `/{p}` | 3 | false | trial bundle refused: the runtime refuses the compiled bundle:
 profile bundle refused (1 error(s))
-  error: routes/compiled.yaml: routes[609].id: duplicate route id `param.http-forms-tls._-p-` |  |
+  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms-tls._-p-` |  |
 | parametric | `/{p}` | 16 | false | http-forms-tls/get-absent-robots-txt#0 answers differently from http-forms-tls/get-absent-downloads#0: first differing byte 9: "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+283 bytes)" vs "301 Moved Permanently\\r\\nServer: nginx/1.2…(+343 bytes)"; generalised forms differ: "status: HTTP/1.1 200 OK" vs "status: HTTP/1.1 301 Moved Permanently" |  |
 | parametric | `/{p}` | 3 | false | trial bundle refused: the runtime refuses the compiled bundle:
 profile bundle refused (1 error(s))
-  error: routes/compiled.yaml: routes[609].id: duplicate route id `param.http-forms-tls._-p-` |  |
+  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms-tls._-p-` |  |
 | parametric | `/{p}` | 3 | false | http-forms-tls/get-close-iphost-err#0 answers differently from http-forms-tls/get-close-iphost-hit#0: first differing byte 9: "400 Bad Request\\r\\nServer: nginx/1.28.3\\r\\nD…(+260 bytes)" vs "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+1565 bytes)"; generalised forms differ: "status: HTTP/1.1 400 Bad Request" vs "status: HTTP/1.1 200 OK" |  |
 | parametric | `/{p}` | 3 | false | trial bundle refused: the runtime refuses the compiled bundle:
 profile bundle refused (1 error(s))
-  error: routes/compiled.yaml: routes[609].id: duplicate route id `param.http-forms-tls._-p-` |  |
+  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms-tls._-p-` |  |
 | parametric | `/{p}` | 5 | false | http-forms-tls/get-close-downloads#0 answers differently from http-forms-tls/get-close-11-hit#0: first differing byte 9: "301 Moved Permanently\\r\\nServer: nginx/1.2…(+338 bytes)" vs "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+1565 bytes)"; generalised forms differ: "status: HTTP/1.1 301 Moved Permanently" vs "status: HTTP/1.1 200 OK" |  |
 | parametric | `/{p}` | 14 | false | http-forms-tls/get-ka-about-html#0 answers differently from http-forms-tls/get-ka-spelled-encoded-slash#0: first differing byte 66: "3:35 GMT\\r\\nContent-Type: text/html\\r\\nConte…(+1112 bytes)" vs "5:55 GMT\\r\\nContent-Type: text/html\\r\\nConte…(+1091 bytes)"; generalised forms differ: "- raw: 'ETag: \"${v3}-3d4\"'" vs "- raw: 'ETag: \"${v3}-3bf\"'" |  |
 | parametric | `/{p}` | 3 | false | http-forms-tls/head-absent-10-err#0 answers differently from http-forms-tls/head-absent-10-hit#0: first differing byte 9: "400 Bad Request\\r\\nServer: nginx/1.28.3\\r\\nD…(+103 bytes)" vs "200 OK\\r\\nServer: nginx/1.28.3\\r\\nDate: Tue,…(+185 bytes)"; generalised forms differ: "status: HTTP/1.1 400 Bad Request" vs "status: HTTP/1.1 200 OK" |  |

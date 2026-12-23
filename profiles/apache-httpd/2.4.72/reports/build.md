@@ -1,14 +1,14 @@
 # Build
 
-Bundle `profiles/apache-httpd/2.4.72/bundle` (manifest 49f3cf50f8a4), replica 127.0.0.1:59794: **Fail**. Runtime answers 3328, misses 38.
+Bundle `profiles/apache-httpd/2.4.72/bundle` (manifest 298b17ab0b1d), replica 127.0.0.1:60905: **Fail**. Runtime answers 3740, misses 38.
 
 Timing: not measured (response times were not compared; run with `--timing`).
 
 | check | recorded in the bundle | detail |
 |---|---|---|
 | tools | not measured | build runs no external tool |
-| bytes | failed | 1585/1590 probes byte-identical after normalisation; replica answers 3328, misses 38 |
-| fingerprints | failed | 3107/3113 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https |
+| bytes | failed | 1791/1796 probes byte-identical after normalisation; replica answers 3740, misses 38 |
+| fingerprints | failed | 3313/3319 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https |
 | detectors | not measured | rsh-lab runs no honeypot detector |
 | consistency | passed | 6/6 relations between 2 services kept |
 | timing | not measured | response times were not measured |
@@ -22,8 +22,9 @@ Release gate: **failed**.
 - http-forms-tls: byte parity 505/505, timing not measured, gate Fail (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
 - http-state: byte parity 22/22, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 - http-malformed: byte parity 145/149, timing not measured, gate Fail (bytes: failed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
+- http-known: byte parity 206/206, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 
-Probes: class 297, exact 986, failed 7, parametric 254, policy 42, tls 4.
+Probes: class 582, exact 987, failed 7, parametric 174, policy 42, tls 4.
 
 | probe | compiled | first difference |
 |---|---|---|

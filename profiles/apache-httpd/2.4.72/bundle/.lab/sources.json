@@ -100,6 +100,15 @@
       "captures": [
         "lab/out/captures/httpd-2.4.72-A-immediate-20261222T150646Z-ec5d"
       ]
+    },
+    {
+      "set": "http-known",
+      "version": 1,
+      "sha256": "926363e431426357a4342979dbf2dd61f0c2ed2c293209e21c382b6a4642ac5d",
+      "analysis": "lab/out/work/httpd-2.4.72/analysis-http-known.json",
+      "captures": [
+        "lab/out/captures/httpd-2.4.72-A-immediate-20261222T235450Z-f1ab"
+      ]
     }
   ]
 }

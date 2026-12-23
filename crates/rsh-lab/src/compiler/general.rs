@@ -9,12 +9,14 @@ use std::sync::Arc;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use rsh_base::{ConnInfo, Env, Transport};
+use rsh_base::{ConnInfo, Env, TlsSummary, Transport};
 use rsh_profile::spec::{
     BeforeBodySpec, BytesMatchSpec, ClassMatchSpec, ConditionSpec, MatchSpec, ParametricMatchSpec,
     RouteSpec,
 };
-use rsh_profile::{ByteLit, FormSpec, HttpRequestView, RequestContext};
+use rsh_profile::{
+    ByteLit, FormSpec, HttpRequestView, PlannedHeader, PlannedMessage, RequestContext,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::compiler::emit::{Emitted, FieldExpr, emit};
@@ -24,6 +26,7 @@ use crate::compiler::interim;
 use crate::compiler::ir::{MsgIr, PartIr};
 use crate::compiler::plan::{Cand, KeyPlan, ProbeIr};
 use crate::compiler::predict::Layout;
+use crate::compiler::surface;
 use crate::compiler::{
     Assembly, CompileError, CompilerConfig, RouteMembers, Source, first_difference, ident,
     replay_all,
@@ -299,11 +302,42 @@ fn split(members: &[usize], labels: &[String], holdout: f64) -> (Vec<usize>, Vec
     (order, held)
 }
 
+/// What a rule requires, the surface apart, and the surface it is held to.
+fn claims(rule: &RouteSpec) -> (Vec<&ConditionSpec>, Option<bool>) {
+    let all: Vec<&ConditionSpec> = match &rule.when {
+        Some(ConditionSpec::All(all)) => all.iter().collect(),
+        other => other.iter().collect(),
+    };
+    let surface = all.iter().find_map(|c| match c {
+        ConditionSpec::Tls(tls) => Some(*tls),
+        _ => None,
+    });
+    let rest = all.into_iter();
+    (
+        rest.filter(|c| !matches!(c, ConditionSpec::Tls(_)))
+            .collect(),
+        surface,
+    )
+}
+
+/// The surface every one of these probes was asked on, when it is one.
+fn surface_of(mut pis: impl Iterator<Item = usize>, probes: &[ProbeIr<'_>]) -> Option<bool> {
+    let tls = |pi: usize| {
+        let run = probes.get(pi)?.runs.first()?;
+        Some(!run.run.tls.is_empty())
+    };
+    let first = tls(pis.next()?)?;
+    pis.all(|pi| tls(pi) == Some(first)).then_some(first)
+}
+
 /// Whether two class rules claim the same requests and answer them differently.
 fn contradicts(a: &RouteSpec, b: &RouteSpec) -> bool {
+    let (wa, sa) = claims(a);
+    let (wb, sb) = claims(b);
     matches!(a.matcher, MatchSpec::Class(_))
         && matches!(b.matcher, MatchSpec::Class(_))
-        && a.when == b.when
+        && wa == wb
+        && sa.zip(sb).is_none_or(|(a, b)| a == b)
         && (a.forms.is_empty() || b.forms.is_empty() || a.forms.iter().any(|f| b.forms.contains(f)))
         && a.response != b.response
 }
@@ -387,13 +421,29 @@ async fn try_family(
         .collect();
     route.forms = forms::forms_of(&trained, probes, &cfg.forms);
     report.route = route.id.clone();
-    if let Some(other) = asm.routes.iter().find(|r| contradicts(r, &route)) {
-        report.reason = format!(
-            "{} has the same conditions and answers differently: the request features do not \
-             tell the two families apart",
-            other.id
-        );
-        return Ok(report);
+    // Rules that claim the same requests and answer them differently are told apart by the
+    // surface, when one family was asked in clear only and the other over TLS only.
+    let ours = surface_of(members.iter().map(|m| m.pi), probes);
+    let mut apart: Vec<(String, bool)> = Vec::new();
+    for other in asm.routes.iter().filter(|r| contradicts(r, &route)) {
+        let theirs = route_members
+            .iter()
+            .find(|m| m.0 == other.id)
+            .and_then(|m| surface_of(m.1.iter().map(|x| x.0), probes));
+        match ours.zip(theirs) {
+            Some((ours, theirs)) if ours != theirs => apart.push((other.id.clone(), theirs)),
+            _ => {
+                report.reason = format!(
+                    "{} has the same conditions and answers differently: the request features \
+                     do not tell the two families apart",
+                    other.id
+                );
+                return Ok(report);
+            }
+        }
+    }
+    if let Some(ours) = ours.filter(|_| !apart.is_empty()) {
+        surface::require(&mut route, ConditionSpec::Tls(ours));
     }
     let route_interim = if asm.per_route_interim {
         match interim::route_interim(&route.id, &trained, probes) {
@@ -425,6 +475,11 @@ async fn try_family(
         !all_in
     });
     trial.routes.retain(|r| !removed.contains(&r.id));
+    for (id, theirs) in &apart {
+        for other in trial.routes.iter_mut().filter(|r| &r.id == id) {
+            surface::require(other, ConditionSpec::Tls(*theirs));
+        }
+    }
     for b in &em0.blobs {
         trial.blobs.insert(b.sha256.clone(), b.bytes.clone());
     }
@@ -506,6 +561,21 @@ async fn try_family(
             return Ok(report);
         }
     }
+    // (c) Its redirects, followed, leave it, and it claims no directory nobody captured.
+    let rt = match trial
+        .bundle()
+        .and_then(|(b, _)| crate::compiler::lab_runtime(Arc::new(b), persona.clone(), env))
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            report.reason = format!("trial bundle refused: {e}");
+            return Ok(report);
+        }
+    };
+    if let Some(why) = redirect_fault(&rt, &route, &members, probes).await {
+        report.reason = why;
+        return Ok(report);
+    }
     report.accepted = true;
     report.reason = format!(
         "trained on {} member(s); {} held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
@@ -518,6 +588,210 @@ async fn try_family(
     *asm = trial;
     *route_members = trial_members;
     Ok(report)
+}
+
+/// Most redirects followed when looking for a loop.
+const MAX_REDIRECT_HOPS: usize = 8;
+/// A path segment no capture asks for: what a rule answers to it, it answers to any such path.
+const UNCAPTURED: &str = "rsh-lab-uncaptured";
+
+/// Whether the rule is held to paths it was captured with.
+fn path_pinned(rule: &RouteSpec) -> bool {
+    matches!(&rule.when, Some(ConditionSpec::All(all))
+        if all.iter().any(|c| matches!(c, ConditionSpec::Path(m) if m.equals.is_some())))
+}
+
+/// Scheme and authority of an absolute URL, and what follows them.
+fn split_url(url: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let (tls, rest) = match url.strip_prefix(b"https://") {
+        Some(rest) => (true, rest),
+        None => (false, url.strip_prefix(b"http://")?),
+    };
+    let end = rest
+        .iter()
+        .position(|&b| b == b'/' || b == b'?')
+        .unwrap_or(rest.len());
+    let (authority, after) = rest.split_at_checked(end)?;
+    Some((tls, authority, after))
+}
+
+/// Path of a request target or of a `Location`: no scheme, authority or query.
+fn path_of(target: &[u8]) -> &[u8] {
+    split_target(split_url(target).map_or(target, |u| u.2)).0
+}
+
+/// The request a client makes after being redirected from `from` to `location`.
+fn followed(
+    from: &HttpRequestView,
+    tls: Option<&TlsSummary>,
+    status: u16,
+    location: &[u8],
+) -> (HttpRequestView, Option<TlsSummary>) {
+    let mut next = from.clone();
+    let mut over = tls.cloned();
+    if let Some((https, authority, after)) = split_url(location) {
+        over = https.then(|| over.unwrap_or_default());
+        for (name, value) in &mut next.headers {
+            if name.eq_ignore_ascii_case(b"host") {
+                *value = authority.to_vec().into();
+            }
+        }
+        next.target = if after.starts_with(b"/") {
+            after.to_vec().into()
+        } else {
+            [b"/", after].concat().into()
+        };
+    } else if location.starts_with(b"/") {
+        next.target = location.to_vec().into();
+    } else {
+        // Relative to the directory of the request's path.
+        let path = path_of(&from.target);
+        let dir = path.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
+        next.target = [path.get(..dir).unwrap_or(b"/"), location].concat().into();
+    }
+    // Clients turn a redirected POST into a GET, except for 307 and 308.
+    if matches!(status, 301..=303) && next.method.eq_ignore_ascii_case(b"POST") {
+        next.method = b"GET".to_vec().into();
+        next.body = Vec::new().into();
+        next.body_length = 0;
+        next.headers.retain(|(n, _)| {
+            !n.eq_ignore_ascii_case(b"content-length") && !n.eq_ignore_ascii_case(b"content-type")
+        });
+    }
+    (next, over)
+}
+
+/// The value of a `Location` header line, however the line is written.
+fn location_of(header: &PlannedHeader) -> Option<&[u8]> {
+    let (name, value) = match header {
+        PlannedHeader::Pair { name, value, .. } => (&name[..], &value[..]),
+        PlannedHeader::Raw(line) => {
+            let colon = line.iter().position(|&b| b == b':')?;
+            (line.get(..colon)?, line.get(colon + 1..)?)
+        }
+    };
+    name.eq_ignore_ascii_case(b"location")
+        .then(|| value.trim_ascii())
+}
+
+/// The route that answers `view`, and the status and `Location` of a redirect.
+async fn redirect_of(
+    rt: &rsh_profile::Runtime,
+    view: &HttpRequestView,
+    tls: Option<&TlsSummary>,
+) -> Option<(String, Option<(u16, Vec<u8>)>)> {
+    let conn = ConnInfo {
+        peer: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10)), 40_000),
+        local: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 80),
+        transport: Transport::Tcp,
+        decoy_id: "rsh-lab-redirects".into(),
+        session_id: "redirects".into(),
+        tls: tls.cloned(),
+    };
+    let outcome = rt
+        .respond(
+            view,
+            &RequestContext {
+                conn: &conn,
+                actor: None,
+            },
+        )
+        .await;
+    let plan = outcome.plan()?;
+    let redirect = match &plan.message {
+        Some(PlannedMessage::Http(m)) => {
+            m.status_code
+                .filter(|c| (300..400).contains(c))
+                .and_then(|code| {
+                    m.headers
+                        .iter()
+                        .find_map(location_of)
+                        .map(|v| (code, v.to_vec()))
+                })
+        }
+        _ => None,
+    };
+    Some((plan.annotations.route_id.clone(), redirect))
+}
+
+/// Why the redirects of a generalised rule are not safe to serve, if they are not.
+///
+/// The rule is asked for its members' requests and for the same requests on paths nobody
+/// captured. A redirect to the request's own path plus `/` says the path is a directory: a rule
+/// that is not held to its captured paths cannot say so. A redirect that, followed, comes back
+/// to the rule may never end.
+async fn redirect_fault(
+    rt: &rsh_profile::Runtime,
+    rule: &RouteSpec,
+    members: &[Member],
+    probes: &[ProbeIr<'_>],
+) -> Option<String> {
+    for member in members {
+        let Some(p) = probes.get(member.pi) else {
+            continue;
+        };
+        let Some(view) = p.exchanges.first().and_then(|e| e.first()).map(|e| &e.view) else {
+            continue;
+        };
+        let tls = p
+            .runs
+            .first()
+            .and_then(|r| crate::compiler::plan::tls_of(&r.run));
+        let (path, query) = split_target(&view.target);
+        let base = path.strip_suffix(b"/").unwrap_or(path);
+        let unknown: Vec<Vec<u8>> = match &rule.matcher {
+            MatchSpec::Parametric(m) => vec![m.path.replace("{p}", UNCAPTURED).into_bytes()],
+            _ => vec![
+                [base, b"/", UNCAPTURED.as_bytes()].concat(),
+                [b"/", UNCAPTURED.as_bytes()].concat(),
+            ],
+        };
+        let mut asked = vec![view.clone()];
+        for mut target in unknown {
+            if let Some(q) = query {
+                target.push(b'?');
+                target.extend_from_slice(q);
+            }
+            let mut other = view.clone();
+            other.target = target.into();
+            asked.push(other);
+        }
+        for start in asked {
+            let mut next = (start.clone(), tls.clone());
+            let mut answered = false;
+            for hop in 0..MAX_REDIRECT_HOPS {
+                let Some((route, redirect)) = redirect_of(rt, &next.0, next.1.as_ref()).await
+                else {
+                    break;
+                };
+                let own = route == rule.id;
+                let shown = escape_bytes(path_of(&next.0.target), 60);
+                if own && answered {
+                    return Some(format!(
+                        "{}: its redirect, followed, is answered by the same rule again (at \
+                         {shown})",
+                        member.label
+                    ));
+                }
+                answered |= own;
+                let Some((status, location)) = redirect else {
+                    break;
+                };
+                if hop == 0 && own && !path_pinned(rule) {
+                    let directory = [path_of(&next.0.target), b"/"].concat();
+                    if path_of(&location) == directory {
+                        return Some(format!(
+                            "{}: it redirects {shown} to the same path plus '/', which says the \
+                             path is a directory; only a rule held to captured directories may",
+                            member.label
+                        ));
+                    }
+                }
+                next = followed(&next.0, next.1.as_ref(), status, &location);
+            }
+        }
+    }
+    None
 }
 
 /// Fills `exceptions` of the accepted class rules: probes outside every accepted family, keyed
@@ -920,7 +1194,22 @@ pub(crate) fn class_conditions(
             when.push(ConditionSpec::Query(eq(q)));
         }
         Some(None) => when.push(ConditionSpec::QueryPresent(false)),
-        None => {}
+        // Queries that differ in their values only: the rule is for those parameters, not for
+        // whatever else may be asked of the path.
+        None => {
+            let names: Vec<Option<Vec<String>>> = targets
+                .iter()
+                .map(|t| t.1.as_deref().and_then(parameter_names))
+                .collect();
+            if let Some(Some(names)) = shared(&names) {
+                let values: Vec<String> = names.iter().map(|n| format!("{n}=[^&]*")).collect();
+                when.push(ConditionSpec::QueryPresent(true));
+                when.push(ConditionSpec::Query(BytesMatchSpec {
+                    regex: Some(format!("^{}$", values.join("&"))),
+                    ..BytesMatchSpec::default()
+                }));
+            }
+        }
     }
     if let Some(v) = shared(&views.iter().map(|v| v.version.to_vec()).collect::<Vec<_>>()) {
         when.push(ConditionSpec::Version(eq(v)));
@@ -942,6 +1231,39 @@ pub(crate) fn class_conditions(
         when.push(ConditionSpec::Not(Box::new(ConditionSpec::Anomaly(a))));
     }
     when
+}
+
+/// Whether a generalised response form (see [`form_of`]) has status 404.
+fn says_not_found(form: &str) -> bool {
+    form.lines()
+        .any(|l| l.starts_with("status: ") && l.split_whitespace().nth(2) == Some("404"))
+}
+
+/// Which members share the form that more than half of them, but not all, are answered in.
+fn mostly(shapes: &[Option<String>]) -> Option<Vec<bool>> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for shape in shapes.iter().flatten() {
+        *counts.entry(shape).or_default() += 1;
+    }
+    let (most, n) = counts.into_iter().max_by_key(|c| c.1)?;
+    (n * 2 > shapes.len() && n < shapes.len())
+        .then(|| shapes.iter().map(|s| s.as_deref() == Some(most)).collect())
+}
+
+/// Names of a `name=value&…` query, when it is one and its names are plain words.
+fn parameter_names(query: &[u8]) -> Option<Vec<String>> {
+    query
+        .split(|&b| b == b'&')
+        .map(|pair| {
+            let eq = pair.iter().position(|&b| b == b'=')?;
+            let name = pair.get(..eq)?;
+            let plain = !name.is_empty()
+                && name
+                    .iter()
+                    .all(|&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+            plain.then(|| String::from_utf8_lossy(name).into_owned())
+        })
+        .collect()
 }
 
 /// Most anomaly labels a class rule excludes.
@@ -1092,6 +1414,10 @@ pub(crate) async fn generalise(
                 .map_or("", |s| s.analysis.corpus.set.as_str())
                 .to_owned();
             let (family, rid) = match &part {
+                Some(path) if path.is_empty() => (
+                    format!("{class} answered mostly"),
+                    ident(&format!("class.{set}.{class}.most")),
+                ),
                 Some(path) => (
                     format!("{class} path {}", escape_bytes(path, 40)),
                     ident(&format!(
@@ -1122,6 +1448,10 @@ pub(crate) async fn generalise(
                 before_body: c.before_body.map(|body| BeforeBodySpec { body }),
                 forms: Vec::new(),
             };
+            let shapes: Vec<Option<String>> = members
+                .iter()
+                .map(|m| m.form.as_ref().ok().map(|f| f.0.clone()))
+                .collect();
             let r = try_family(
                 "class",
                 &family,
@@ -1155,10 +1485,41 @@ pub(crate) async fn generalise(
                 }
                 if by_path.len() > 1 {
                     for (path, pm) in by_path.into_iter().rev() {
-                        if pm.len() >= cfg.generalise.min_members {
+                        if pm.len() >= cfg.generalise.min_members && !path.is_empty() {
                             queue.push_front(((src, class.clone()), pm, Some(path)));
                         }
                     }
+                }
+                // Tried before the paths: the way more than half the family is answered, by
+                // itself (an empty path marks it). The others keep their own routes, and the
+                // rule excludes the shapes that set them apart.
+                // Members of one path are the business of that path's part.
+                let path_of_probe = |pi: usize| {
+                    probes
+                        .get(pi)
+                        .and_then(|p| p.exchanges.first())
+                        .and_then(|e| e.first())
+                        .map(|e| split_target(&e.view.target).0.to_vec())
+                };
+                // Only for a missing page. A rule that stands for part of a family answers
+                // requests of the other part too, ones nobody asked: it may say "not found"
+                // there, never that something exists.
+                let missing: Vec<Option<String>> = shapes
+                    .iter()
+                    .map(|s| s.clone().filter(|form| says_not_found(form)))
+                    .collect();
+                let most = mostly(&missing)
+                    .map(|keep| ms.iter().zip(keep).filter(|m| m.1).map(|m| *m.0).collect())
+                    .filter(|m: &FamilyMembers| {
+                        m.len() >= cfg.generalise.min_members
+                            && m.iter()
+                                .map(|&(pi, _)| path_of_probe(pi))
+                                .collect::<BTreeSet<_>>()
+                                .len()
+                                > 1
+                    });
+                if let Some(most) = most {
+                    queue.push_front(((src, class.clone()), most, Some(Vec::new())));
                 }
             }
             out.push(r);
@@ -1406,6 +1767,17 @@ mod tests {
         assert!(!missing.iter().any(|c| matches!(c, ConditionSpec::Path(_))));
         assert!(missing.contains(&ConditionSpec::QueryPresent(false)));
         assert!(missing.iter().any(|c| matches!(c, ConditionSpec::Not(_))));
+        // One path, one parameter with varying values: that parameter, whatever its value.
+        let search = class_conditions(
+            &[view("/?s=test"), view("/?s=x%20y"), view("/?s=")],
+            &none,
+            false,
+        );
+        assert!(search.contains(&ConditionSpec::QueryPresent(true)));
+        assert!(search.contains(&ConditionSpec::Query(BytesMatchSpec {
+            regex: Some("^s=[^&]*$".into()),
+            ..BytesMatchSpec::default()
+        })));
         // Varying paths, one query: that query, present.
         let query = class_conditions(&[view("/a?x=1"), view("/b?x=1")], &none, false);
         assert!(query.contains(&ConditionSpec::QueryPresent(true)));

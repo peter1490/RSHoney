@@ -1,18 +1,17 @@
 {
   "schema": "rsh-lab/build@1",
   "bundle": "profiles/nginx/1.28.3/bundle",
-  "bundle_digest": "cda9e643331b50ec355190f5f1e2ab0c9e8e30a7a25b0e018be46c89b7e97420",
-  "replica": "127.0.0.1:51668",
+  "bundle_digest": "7376734238175f771439edd68e4c5ef2a49eb69de6cb16cba1de8ffe51f19a1b",
+  "replica": "127.0.0.1:52776",
   "floor_us": 0,
   "floor_mode": "",
   "sets": [
     {
       "set": "http-core",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T222824Z-b34d",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015559Z-6ad6",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T222824Z-b34d",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223001Z-def7",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223138Z-8514"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015559Z-6ad6",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015736Z-be0a"
       ],
       "probes": 176,
       "byte_parity": "176/176",
@@ -29,11 +28,10 @@
     },
     {
       "set": "http-class",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223316Z-6fed",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015914Z-bfbc",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223316Z-6fed",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223317Z-1c75",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223318Z-1f7b"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015914Z-bfbc",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015914Z-da5a"
       ],
       "probes": 233,
       "byte_parity": "233/233",
@@ -50,11 +48,10 @@
     },
     {
       "set": "http-forms",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223319Z-b2a3",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015915Z-12fe",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223319Z-b2a3",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223604Z-504d",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T223849Z-d2be"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T015915Z-12fe",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T020159Z-3e65"
       ],
       "probes": 505,
       "byte_parity": "505/505",
@@ -71,11 +68,10 @@
     },
     {
       "set": "http-forms-tls",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T224136Z-4b45",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T020444Z-20ff",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T224136Z-4b45",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T224428Z-e177",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T224714Z-7ad4"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T020444Z-20ff",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T020729Z-6440"
       ],
       "probes": 505,
       "byte_parity": "505/505",
@@ -92,11 +88,10 @@
     },
     {
       "set": "http-state",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225002Z-fe23",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T021017Z-fbb3",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225002Z-fe23",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225030Z-8e01",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225058Z-c483"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T021017Z-fbb3",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T021045Z-b09e"
       ],
       "probes": 22,
       "byte_parity": "22/22",
@@ -113,11 +108,10 @@
     },
     {
       "set": "http-malformed",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225127Z-f1ff",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T021113Z-dcb1",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225127Z-f1ff",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T225655Z-1f31",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T230223Z-b49a"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T021113Z-dcb1",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T021641Z-659d"
       ],
       "probes": 149,
       "byte_parity": "149/149",
@@ -136,11 +130,10 @@
   "held_out": [
     {
       "set": "http-holdout",
-      "captures": "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T230752Z-2406",
+      "captures": "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T022210Z-7fef",
       "rep_captures": [
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T230752Z-2406",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T230810Z-d9b6",
-        "lab/out/replica-nginx-1.28.3/nginx-1.28.3-replica-replica-20261222T230827Z-1c9e"
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T022210Z-7fef",
+        "lab/out/replica-check-check-nginx1283/nginx-1.28.3-replica-replica-20261223T022227Z-da56"
       ],
       "probes": 53,
       "byte_parity": "34/53",
@@ -2329,20 +2322,20 @@
     {
       "set": "http-class",
       "probe": "deep-10",
-      "tier": "parametric",
-      "compiled": "parametric"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "http-class",
       "probe": "deep-50",
-      "tier": "parametric",
-      "compiled": "parametric"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "http-class",
       "probe": "deep-200",
-      "tier": "parametric",
-      "compiled": "parametric"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "http-class",
@@ -10043,7 +10036,7 @@
     "detectors: rsh-lab runs no honeypot detector",
     "timing: response times were not measured"
   ],
-  "answers": 5142,
+  "answers": 3428,
   "misses": 0,
   "verdict": "fail",
   "timing": false,
@@ -10056,7 +10049,7 @@
     [
       "bytes",
       "passed",
-      "1590/1590 probes byte-identical after normalisation; replica answers 5142, misses 0"
+      "1590/1590 probes byte-identical after normalisation; replica answers 3428, misses 0"
     ],
     [
       "fingerprints",

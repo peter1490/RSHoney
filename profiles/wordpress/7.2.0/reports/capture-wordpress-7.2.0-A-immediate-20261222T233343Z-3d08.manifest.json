@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/capture@1",
-  "capture_id": "wordpress-7.2.0-A-immediate-20261222T174958Z-13ce",
-  "created_at": "2026-12-22T17:49:58Z",
+  "capture_id": "wordpress-7.2.0-A-immediate-20261222T233343Z-3d08",
+  "created_at": "2026-12-22T23:33:43Z",
   "tool": "rsh-lab 0.1.0",
   "condition": {
     "kind": "immediate",
@@ -194,15 +194,15 @@
   },
   "running": {
     "name": "rshlab/wordpress-lamp:deb13-apache2.4.71-php8.4.28-mariadb11.8.9",
-    "id": "sha256:cd49f57b0883742f4a67aee585fc025fdabcd17f4f6030e096184396fcfa7f56",
+    "id": "sha256:247356178c87ee3510e36ca848dba6aa4cc406fc82a837f5a42c8bf6476b0202",
     "repo_digests": [
-      "rshlab/wordpress-lamp@sha256:cd49f57b0883742f4a67aee585fc025fdabcd17f4f6030e096184396fcfa7f56"
+      "rshlab/wordpress-lamp@sha256:247356178c87ee3510e36ca848dba6aa4cc406fc82a837f5a42c8bf6476b0202"
     ]
   },
   "corpus": {
     "set": "wordpress-holdout",
-    "version": 1,
-    "sha256": "76c12c37ee7ecdcbde06bcbfd48f7c9865b612e7292f965d8f0aa22fca496e9b",
+    "version": 2,
+    "sha256": "902072362ab6655ddbc9292c42e349081cbeed0784ead7dfaea6111c4ef9e8e4",
     "held_out": true
   },
   "reps": 5,
@@ -338,11 +338,11 @@
       ]
     },
     {
-      "id": "login-absent",
+      "id": "login-return",
       "tags": [
         "held-out"
       ],
-      "route_class": "login-absent",
+      "route_class": "login-return",
       "transport": "tcp",
       "service": "http",
       "recv_steps": [
@@ -350,11 +350,11 @@
       ]
     },
     {
-      "id": "readme-head",
+      "id": "readme-head-10",
       "tags": [
         "held-out"
       ],
-      "route_class": "readme-head",
+      "route_class": "readme-head-10",
       "transport": "tcp",
       "service": "http",
       "recv_steps": [
@@ -362,11 +362,11 @@
       ]
     },
     {
-      "id": "license-get",
+      "id": "logo-get",
       "tags": [
         "held-out"
       ],
-      "route_class": "license-get",
+      "route_class": "logo-get",
       "transport": "tcp",
       "service": "http",
       "recv_steps": [
@@ -374,11 +374,11 @@
       ]
     },
     {
-      "id": "content-dir",
+      "id": "mu-plugins-dir",
       "tags": [
         "held-out"
       ],
-      "route_class": "content-dir",
+      "route_class": "mu-plugins-dir",
       "transport": "tcp",
       "service": "http",
       "recv_steps": [
@@ -398,11 +398,11 @@
       ]
     },
     {
-      "id": "author-2",
+      "id": "author-8",
       "tags": [
         "held-out"
       ],
-      "route_class": "author-2",
+      "route_class": "author-8",
       "transport": "tcp",
       "service": "http",
       "recv_steps": [

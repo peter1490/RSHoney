@@ -45,6 +45,12 @@ users:
   - Dev Patel
   - Emma Wright
   - Newsletter
+  emails:
+  - john.smith@northwind-trading.example
+  - maria.lopez@northwind-trading.example
+  - dev.patel@northwind-trading.example
+  - emma.wright@northwind-trading.example
+  - newsletter@northwind-trading.example
   logins:
   - jsmith
   - mlopez

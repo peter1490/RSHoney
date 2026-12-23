@@ -67,6 +67,8 @@ SET_DOC = {
                   "client half-close, and first requests after a server start (fresh_server).",
     "http-forms": "Request forms: version, Connection, Host, Expect and body framing for an existing resource, "
                   "missing paths, a directory and a malformed target.",
+    "http-known": "What scanners ask of a resource they know: HTTP/1.0 with and without Host, and the "
+                  "methods a file has no use for.",
     "http-forms-tls": "The probes of http-forms over HTTPS: what a server answers there holds its own "
                       "scheme, and no request asked only in clear shows it.",
     "wordpress-forms": "The request forms of http-forms on the WordPress site, every resource of the "

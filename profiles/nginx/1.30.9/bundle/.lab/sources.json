@@ -100,6 +100,15 @@
       "captures": [
         "lab/out/captures/nginx-1.30.9-A-immediate-20261222T113432Z-1607"
       ]
+    },
+    {
+      "set": "http-known",
+      "version": 1,
+      "sha256": "926363e431426357a4342979dbf2dd61f0c2ed2c293209e21c382b6a4642ac5d",
+      "analysis": "lab/out/work/nginx-1.30.9/analysis-http-known.json",
+      "captures": [
+        "lab/out/captures/nginx-1.30.9-A-immediate-20261222T234931Z-6b42"
+      ]
     }
   ]
 }

@@ -1,4 +1,34 @@
 interim:
+- route: class.http-forms-tls.notfound-POST.close-expect-100-continue-body1
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
+- route: class.http-forms-tls.notfound-POST.plain-expect-100-continue-body1
+  when:
+    all:
+    - header:
+        name: expect
+        value:
+          case_insensitive: true
+          equals: 100-continue
+        occurrence: any
+    - version:
+        one_of:
+        - HTTP/1.1
+  before: body
+  status: HTTP/1.1 100 Continue
+  line_ending: crlf
 - route: class.http-forms.notfound-POST.close-expect-100-continue-body1
   when:
     all:

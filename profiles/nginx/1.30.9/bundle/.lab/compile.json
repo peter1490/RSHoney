@@ -1,8 +1,8 @@
 {
   "schema": "rsh-lab/compile@1",
   "profile": "nginx-1.30.9",
-  "digest": "f816aa015a258a1a70bb356e35849d4a90afc594f74729b0101ccfba90665f3a",
-  "routes": 608,
+  "digest": "f993219059b1899e87d0a48f0cbcfaa998593d435fd66e0763d5fb51be2fb7a4",
+  "routes": 680,
   "probes": [
     {
       "set": "http-core",
@@ -714,7 +714,7 @@
       "tier": "exact",
       "routes": [
         "http-core.get-root.0",
-        "http-core.http10-keepalive.0"
+        "http-core.keepalive-two.0"
       ]
     },
     {
@@ -2562,25 +2562,25 @@
     {
       "set": "http-class",
       "probe": "deep-10",
-      "tier": "parametric",
+      "tier": "class",
       "routes": [
-        "http-class.deep-10.0"
+        "class.http-class.deep.most"
       ]
     },
     {
       "set": "http-class",
       "probe": "deep-50",
-      "tier": "parametric",
+      "tier": "class",
       "routes": [
-        "http-class.deep-50.0"
+        "class.http-class.deep.most"
       ]
     },
     {
       "set": "http-class",
       "probe": "deep-200",
-      "tier": "parametric",
+      "tier": "class",
       "routes": [
-        "http-class.deep-200.0"
+        "class.http-class.deep.most"
       ]
     },
     {
@@ -13203,6 +13203,1654 @@
       "routes": [
         "http-malformed.template-literal.0"
       ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-about.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-about.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-about.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-contact.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-contact.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-contact.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-robots.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-robots.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-two.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-robots.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.keepalive-two.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-favicon.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-favicon.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-favicon.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-sitemap.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-sitemap.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-index.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-index.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-dir-index.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-docs-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-docs-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-page-in-dir.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-page-in-dir.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-page-in-dir.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-autoindex-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-core.get-autoindex-no-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.get-absent-downloads.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-nohost-downloads.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-ka-10-nohost-downloads.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads",
+      "tier": "exact",
+      "routes": [
+        "http-known.head-absent-10-nohost-downloads.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-absent-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-known.get-absent-10-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-archive-slash",
+      "tier": "exact",
+      "routes": [
+        "http-forms.head-close-downloads-archive-slash.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-index-html",
+      "tier": "parametric",
+      "routes": [
+        "param.http-known._-p-"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-index-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-index-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-about-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-about-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-contact-html",
+      "tier": "parametric",
+      "routes": [
+        "param.http-known._-p-"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-contact-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-contact-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-robots-txt",
+      "tier": "parametric",
+      "routes": [
+        "param.http-known._-p-"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.options-static.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-core.post-static.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-robots-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-robots-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-favicon-ico",
+      "tier": "parametric",
+      "routes": [
+        "param.http-known._-p-"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-favicon-ico",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-favicon-ico.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-sitemap-xml",
+      "tier": "parametric",
+      "routes": [
+        "param.http-known._-p-"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-sitemap-xml",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-sitemap-xml.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-well-known-security-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-well-known-security-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-assets-css-site-css",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-assets-css-site-css.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-assets-js-site-js",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-assets-js-site-js.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-assets-img-logo-svg",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-assets-img-logo-svg.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-downloads-price-list-2026-csv.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-downloads-terms-txt",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-downloads-terms-txt.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-close-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.options-ka-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-absent-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-close-docs-getting-started-html.0"
+      ]
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-docs-getting-started-html",
+      "tier": "exact",
+      "routes": [
+        "http-known.post-ka-docs-getting-started-html.0"
+      ]
     }
   ],
   "proposals": [
@@ -15263,6 +16911,186 @@
     },
     {
       "kind": "class",
+      "family": "static@GET@HTTP_1.0.plain-host-absent",
+      "route": "",
+      "members": [
+        "http-known/get-absent-10-nohost-index-html#0",
+        "http-known/get-absent-10-nohost-about-html#0",
+        "http-known/get-absent-10-nohost-contact-html#0",
+        "http-known/get-absent-10-nohost-robots-txt#0",
+        "http-known/get-absent-10-nohost-favicon-ico#0",
+        "http-known/get-absent-10-nohost-sitemap-xml#0",
+        "http-known/get-absent-10-nohost-well-known-security-txt#0",
+        "http-known/get-absent-10-nohost-assets-css-site-css#0",
+        "http-known/get-absent-10-nohost-assets-js-site-js#0",
+        "http-known/get-absent-10-nohost-assets-img-logo-svg#0",
+        "http-known/get-absent-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/get-absent-10-nohost-downloads-terms-txt#0",
+        "http-known/get-absent-10-nohost-docs-slash#0",
+        "http-known/get-absent-10-nohost-docs-getting-started-html#0",
+        "http-known/get-absent-10-nohost-downloads-slash#0",
+        "http-known/get-absent-10-nohost-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/get-absent-10-nohost-downloads-slash#0",
+        "http-known/get-absent-10-nohost-contact-html#0",
+        "http-known/get-absent-10-nohost-downloads-terms-txt#0",
+        "http-known/get-absent-10-nohost-assets-img-logo-svg#0",
+        "http-known/get-absent-10-nohost-docs-slash#0",
+        "http-known/get-absent-10-nohost-assets-js-site-js#0",
+        "http-known/get-absent-10-nohost-about-html#0",
+        "http-known/get-absent-10-nohost-robots-txt#0",
+        "http-known/get-absent-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/get-absent-10-nohost-favicon-ico#0",
+        "http-known/get-absent-10-nohost-assets-css-site-css#0"
+      ],
+      "held_out": [
+        "http-known/get-absent-10-nohost-sitemap-xml#0",
+        "http-known/get-absent-10-nohost-downloads-archive-slash#0",
+        "http-known/get-absent-10-nohost-index-html#0",
+        "http-known/get-absent-10-nohost-well-known-security-txt#0",
+        "http-known/get-absent-10-nohost-docs-getting-started-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-absent-10-nohost-contact-html#0 answers differently from http-known/get-absent-10-nohost-downloads-slash#0: first differing byte 68: \"35 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent…(+1227 bytes)\" vs \"56 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nConnect…(+520 bytes)\"; generalised forms differ: \"- raw: 'Content-Length: ${body.length}'\" vs \"- raw: 'Connection: close'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@GET@HTTP_1.0.plain",
+      "route": "",
+      "members": [
+        "http-known/get-absent-10-index-html#0",
+        "http-known/get-absent-10-about-html#0",
+        "http-known/get-absent-10-contact-html#0",
+        "http-known/get-absent-10-robots-txt#0",
+        "http-known/get-absent-10-favicon-ico#0",
+        "http-known/get-absent-10-sitemap-xml#0",
+        "http-known/get-absent-10-well-known-security-txt#0",
+        "http-known/get-absent-10-assets-css-site-css#0",
+        "http-known/get-absent-10-assets-js-site-js#0",
+        "http-known/get-absent-10-assets-img-logo-svg#0",
+        "http-known/get-absent-10-downloads-price-list-2026-csv#0",
+        "http-known/get-absent-10-downloads-terms-txt#0",
+        "http-known/get-absent-10-docs-slash#0",
+        "http-known/get-absent-10-docs-getting-started-html#0",
+        "http-known/get-absent-10-downloads-slash#0",
+        "http-known/get-absent-10-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/get-absent-10-assets-img-logo-svg#0",
+        "http-known/get-absent-10-well-known-security-txt#0",
+        "http-known/get-absent-10-index-html#0",
+        "http-known/get-absent-10-downloads-terms-txt#0",
+        "http-known/get-absent-10-favicon-ico#0",
+        "http-known/get-absent-10-downloads-price-list-2026-csv#0",
+        "http-known/get-absent-10-docs-slash#0",
+        "http-known/get-absent-10-downloads-archive-slash#0",
+        "http-known/get-absent-10-docs-getting-started-html#0",
+        "http-known/get-absent-10-downloads-slash#0",
+        "http-known/get-absent-10-sitemap-xml#0"
+      ],
+      "held_out": [
+        "http-known/get-absent-10-about-html#0",
+        "http-known/get-absent-10-assets-css-site-css#0",
+        "http-known/get-absent-10-assets-js-site-js#0",
+        "http-known/get-absent-10-robots-txt#0",
+        "http-known/get-absent-10-contact-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-absent-10-well-known-security-txt#0 answers differently from http-known/get-absent-10-assets-img-logo-svg#0: first differing byte 69: \"1 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nContent…(+234 bytes)\" vs \"5 GMT\\\\r\\\\nContent-Type: image/svg+xml\\\\r\\\\nCont…(+365 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/plain'\" vs \"- raw: 'Content-Type: image/svg+xml'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@HEAD@HTTP_1.0.plain-host-absent",
+      "route": "",
+      "members": [
+        "http-known/head-absent-10-nohost-index-html#0",
+        "http-known/head-absent-10-nohost-about-html#0",
+        "http-known/head-absent-10-nohost-contact-html#0",
+        "http-known/head-absent-10-nohost-robots-txt#0",
+        "http-known/head-absent-10-nohost-favicon-ico#0",
+        "http-known/head-absent-10-nohost-sitemap-xml#0",
+        "http-known/head-absent-10-nohost-well-known-security-txt#0",
+        "http-known/head-absent-10-nohost-assets-css-site-css#0",
+        "http-known/head-absent-10-nohost-assets-js-site-js#0",
+        "http-known/head-absent-10-nohost-assets-img-logo-svg#0",
+        "http-known/head-absent-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/head-absent-10-nohost-downloads-terms-txt#0",
+        "http-known/head-absent-10-nohost-docs-slash#0",
+        "http-known/head-absent-10-nohost-docs-getting-started-html#0",
+        "http-known/head-absent-10-nohost-downloads-slash#0",
+        "http-known/head-absent-10-nohost-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/head-absent-10-nohost-downloads-terms-txt#0",
+        "http-known/head-absent-10-nohost-docs-getting-started-html#0",
+        "http-known/head-absent-10-nohost-well-known-security-txt#0",
+        "http-known/head-absent-10-nohost-robots-txt#0",
+        "http-known/head-absent-10-nohost-sitemap-xml#0",
+        "http-known/head-absent-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/head-absent-10-nohost-docs-slash#0",
+        "http-known/head-absent-10-nohost-index-html#0",
+        "http-known/head-absent-10-nohost-assets-img-logo-svg#0",
+        "http-known/head-absent-10-nohost-downloads-archive-slash#0",
+        "http-known/head-absent-10-nohost-assets-js-site-js#0"
+      ],
+      "held_out": [
+        "http-known/head-absent-10-nohost-about-html#0",
+        "http-known/head-absent-10-nohost-assets-css-site-css#0",
+        "http-known/head-absent-10-nohost-contact-html#0",
+        "http-known/head-absent-10-nohost-downloads-slash#0",
+        "http-known/head-absent-10-nohost-favicon-ico#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/head-absent-10-nohost-docs-getting-started-html#0 answers differently from http-known/head-absent-10-nohost-downloads-terms-txt#0: first differing byte 69: \"4 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+124 bytes)\" vs \"0 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nContent…(+123 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/html'\" vs \"- raw: 'Content-Type: text/plain'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@HEAD@HTTP_1.0.plain",
+      "route": "",
+      "members": [
+        "http-known/head-absent-10-index-html#0",
+        "http-known/head-absent-10-about-html#0",
+        "http-known/head-absent-10-contact-html#0",
+        "http-known/head-absent-10-robots-txt#0",
+        "http-known/head-absent-10-favicon-ico#0",
+        "http-known/head-absent-10-sitemap-xml#0",
+        "http-known/head-absent-10-well-known-security-txt#0",
+        "http-known/head-absent-10-assets-css-site-css#0",
+        "http-known/head-absent-10-assets-js-site-js#0",
+        "http-known/head-absent-10-assets-img-logo-svg#0",
+        "http-known/head-absent-10-downloads-price-list-2026-csv#0",
+        "http-known/head-absent-10-downloads-terms-txt#0",
+        "http-known/head-absent-10-docs-slash#0",
+        "http-known/head-absent-10-docs-getting-started-html#0",
+        "http-known/head-absent-10-downloads-slash#0",
+        "http-known/head-absent-10-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/head-absent-10-favicon-ico#0",
+        "http-known/head-absent-10-assets-js-site-js#0",
+        "http-known/head-absent-10-well-known-security-txt#0",
+        "http-known/head-absent-10-assets-img-logo-svg#0",
+        "http-known/head-absent-10-robots-txt#0",
+        "http-known/head-absent-10-assets-css-site-css#0",
+        "http-known/head-absent-10-downloads-terms-txt#0",
+        "http-known/head-absent-10-sitemap-xml#0",
+        "http-known/head-absent-10-docs-getting-started-html#0",
+        "http-known/head-absent-10-index-html#0",
+        "http-known/head-absent-10-contact-html#0"
+      ],
+      "held_out": [
+        "http-known/head-absent-10-docs-slash#0",
+        "http-known/head-absent-10-downloads-slash#0",
+        "http-known/head-absent-10-about-html#0",
+        "http-known/head-absent-10-downloads-price-list-2026-csv#0",
+        "http-known/head-absent-10-downloads-archive-slash#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/head-absent-10-assets-js-site-js#0 answers differently from http-known/head-absent-10-favicon-ico#0: first differing byte 68: \"44 GMT\\\\r\\\\nContent-Type: application/javasc…(+137 bytes)\" vs \"38 GMT\\\\r\\\\nContent-Type: image/x-icon\\\\r\\\\nCont…(+129 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: application/javascript'\" vs \"- raw: 'Content-Type: image/x-icon'\""
+    },
+    {
+      "kind": "class",
       "family": "static",
       "route": "",
       "members": [
@@ -15306,6 +17134,92 @@
     },
     {
       "kind": "class",
+      "family": "static@GET@HTTP_1.0.close",
+      "route": "",
+      "members": [
+        "http-known/get-close-10-index-html#0",
+        "http-known/get-close-10-about-html#0",
+        "http-known/get-close-10-contact-html#0",
+        "http-known/get-close-10-robots-txt#0",
+        "http-known/get-close-10-favicon-ico#0",
+        "http-known/get-close-10-well-known-security-txt#0",
+        "http-known/get-close-10-assets-css-site-css#0",
+        "http-known/get-close-10-assets-js-site-js#0",
+        "http-known/get-close-10-assets-img-logo-svg#0",
+        "http-known/get-close-10-downloads-price-list-2026-csv#0",
+        "http-known/get-close-10-downloads-terms-txt#0",
+        "http-known/get-close-10-docs-slash#0",
+        "http-known/get-close-10-docs-getting-started-html#0",
+        "http-known/get-close-10-downloads-slash#0",
+        "http-known/get-close-10-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/get-close-10-downloads-terms-txt#0",
+        "http-known/get-close-10-robots-txt#0",
+        "http-known/get-close-10-assets-js-site-js#0",
+        "http-known/get-close-10-docs-getting-started-html#0",
+        "http-known/get-close-10-assets-css-site-css#0",
+        "http-known/get-close-10-downloads-archive-slash#0",
+        "http-known/get-close-10-docs-slash#0",
+        "http-known/get-close-10-assets-img-logo-svg#0",
+        "http-known/get-close-10-contact-html#0",
+        "http-known/get-close-10-downloads-slash#0"
+      ],
+      "held_out": [
+        "http-known/get-close-10-favicon-ico#0",
+        "http-known/get-close-10-well-known-security-txt#0",
+        "http-known/get-close-10-about-html#0",
+        "http-known/get-close-10-downloads-price-list-2026-csv#0",
+        "http-known/get-close-10-index-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-close-10-robots-txt#0 answers differently from http-known/get-close-10-downloads-terms-txt#0: first differing byte 68: \"36 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nConten…(+219 bytes)\" vs \"48 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nConten…(+195 bytes)\"; generalised forms differ: \"- raw: 'ETag: \\\"${v3}-5f\\\"'\" vs \"- raw: 'ETag: \\\"${v3}-47\\\"'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@HEAD@HTTP_1.0.keep-alive",
+      "route": "",
+      "members": [
+        "http-known/head-ka-10-index-html#0",
+        "http-known/head-ka-10-about-html#0",
+        "http-known/head-ka-10-contact-html#0",
+        "http-known/head-ka-10-robots-txt#0",
+        "http-known/head-ka-10-favicon-ico#0",
+        "http-known/head-ka-10-sitemap-xml#0",
+        "http-known/head-ka-10-well-known-security-txt#0",
+        "http-known/head-ka-10-assets-js-site-js#0",
+        "http-known/head-ka-10-assets-img-logo-svg#0",
+        "http-known/head-ka-10-downloads-price-list-2026-csv#0",
+        "http-known/head-ka-10-downloads-terms-txt#0",
+        "http-known/head-ka-10-docs-slash#0",
+        "http-known/head-ka-10-docs-getting-started-html#0",
+        "http-known/head-ka-10-downloads-slash#0",
+        "http-known/head-ka-10-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/head-ka-10-downloads-archive-slash#0",
+        "http-known/head-ka-10-downloads-slash#0",
+        "http-known/head-ka-10-assets-img-logo-svg#0",
+        "http-known/head-ka-10-assets-js-site-js#0",
+        "http-known/head-ka-10-downloads-terms-txt#0",
+        "http-known/head-ka-10-robots-txt#0",
+        "http-known/head-ka-10-docs-slash#0",
+        "http-known/head-ka-10-contact-html#0",
+        "http-known/head-ka-10-docs-getting-started-html#0",
+        "http-known/head-ka-10-downloads-price-list-2026-csv#0"
+      ],
+      "held_out": [
+        "http-known/head-ka-10-sitemap-xml#0",
+        "http-known/head-ka-10-about-html#0",
+        "http-known/head-ka-10-index-html#0",
+        "http-known/head-ka-10-favicon-ico#0",
+        "http-known/head-ka-10-well-known-security-txt#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/head-ka-10-assets-img-logo-svg#0 answers differently from http-known/head-ka-10-downloads-archive-slash#0: first differing byte 68: \"45 GMT\\\\r\\\\nContent-Type: image/svg+xml\\\\r\\\\nCon…(+133 bytes)\" vs \"56 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nConnect…(+19 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: image/svg+xml'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "class",
       "family": "framing@POST.close-body-chunked",
       "route": "",
       "members": [
@@ -15344,6 +17258,88 @@
       ],
       "accepted": false,
       "reason": "http-malformed/chunk-upper-hex#0 and http-malformed/chunk-no-last#0 differ in when they are answered (before or after the body)"
+    },
+    {
+      "kind": "class",
+      "family": "static@GET@HTTP_1.0.keep-alive-host-absent",
+      "route": "",
+      "members": [
+        "http-known/get-ka-10-nohost-index-html#0",
+        "http-known/get-ka-10-nohost-contact-html#0",
+        "http-known/get-ka-10-nohost-robots-txt#0",
+        "http-known/get-ka-10-nohost-favicon-ico#0",
+        "http-known/get-ka-10-nohost-sitemap-xml#0",
+        "http-known/get-ka-10-nohost-well-known-security-txt#0",
+        "http-known/get-ka-10-nohost-assets-css-site-css#0",
+        "http-known/get-ka-10-nohost-assets-img-logo-svg#0",
+        "http-known/get-ka-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/get-ka-10-nohost-downloads-terms-txt#0",
+        "http-known/get-ka-10-nohost-docs-slash#0",
+        "http-known/get-ka-10-nohost-docs-getting-started-html#0",
+        "http-known/get-ka-10-nohost-downloads-slash#0",
+        "http-known/get-ka-10-nohost-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/get-ka-10-nohost-downloads-archive-slash#0",
+        "http-known/get-ka-10-nohost-contact-html#0",
+        "http-known/get-ka-10-nohost-robots-txt#0",
+        "http-known/get-ka-10-nohost-index-html#0",
+        "http-known/get-ka-10-nohost-downloads-slash#0",
+        "http-known/get-ka-10-nohost-favicon-ico#0",
+        "http-known/get-ka-10-nohost-downloads-terms-txt#0",
+        "http-known/get-ka-10-nohost-well-known-security-txt#0",
+        "http-known/get-ka-10-nohost-downloads-price-list-2026-csv#0"
+      ],
+      "held_out": [
+        "http-known/get-ka-10-nohost-docs-getting-started-html#0",
+        "http-known/get-ka-10-nohost-docs-slash#0",
+        "http-known/get-ka-10-nohost-assets-img-logo-svg#0",
+        "http-known/get-ka-10-nohost-sitemap-xml#0",
+        "http-known/get-ka-10-nohost-assets-css-site-css#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-ka-10-nohost-contact-html#0 answers differently from http-known/get-ka-10-nohost-downloads-archive-slash#0: first differing byte 68: \"35 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent…(+1232 bytes)\" vs \"57 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nConnect…(+309 bytes)\"; generalised forms differ: \"- raw: 'Content-Length: ${body.length}'\" vs \"- raw: 'Connection: close'\""
+    },
+    {
+      "kind": "class",
+      "family": "static@GET@HTTP_1.0.keep-alive",
+      "route": "",
+      "members": [
+        "http-known/get-ka-10-index-html#0",
+        "http-known/get-ka-10-contact-html#0",
+        "http-known/get-ka-10-robots-txt#0",
+        "http-known/get-ka-10-favicon-ico#0",
+        "http-known/get-ka-10-sitemap-xml#0",
+        "http-known/get-ka-10-well-known-security-txt#0",
+        "http-known/get-ka-10-assets-css-site-css#0",
+        "http-known/get-ka-10-assets-img-logo-svg#0",
+        "http-known/get-ka-10-downloads-price-list-2026-csv#0",
+        "http-known/get-ka-10-downloads-terms-txt#0",
+        "http-known/get-ka-10-docs-slash#0",
+        "http-known/get-ka-10-docs-getting-started-html#0",
+        "http-known/get-ka-10-downloads-slash#0",
+        "http-known/get-ka-10-downloads-archive-slash#0"
+      ],
+      "trained": [
+        "http-known/get-ka-10-well-known-security-txt#0",
+        "http-known/get-ka-10-contact-html#0",
+        "http-known/get-ka-10-downloads-terms-txt#0",
+        "http-known/get-ka-10-downloads-slash#0",
+        "http-known/get-ka-10-favicon-ico#0",
+        "http-known/get-ka-10-assets-css-site-css#0",
+        "http-known/get-ka-10-docs-slash#0",
+        "http-known/get-ka-10-sitemap-xml#0",
+        "http-known/get-ka-10-index-html#0"
+      ],
+      "held_out": [
+        "http-known/get-ka-10-docs-getting-started-html#0",
+        "http-known/get-ka-10-downloads-price-list-2026-csv#0",
+        "http-known/get-ka-10-assets-img-logo-svg#0",
+        "http-known/get-ka-10-robots-txt#0",
+        "http-known/get-ka-10-downloads-archive-slash#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-ka-10-contact-html#0 answers differently from http-known/get-ka-10-well-known-security-txt#0: first differing byte 68: \"34 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent…(+1232 bytes)\" vs \"41 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nConten…(+240 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/html'\" vs \"- raw: 'Content-Type: text/plain'\""
     },
     {
       "kind": "class",
@@ -16174,6 +18170,25 @@
     },
     {
       "kind": "class",
+      "family": "deep answered mostly",
+      "route": "class.http-class.deep.most",
+      "members": [
+        "http-class/deep-10#0",
+        "http-class/deep-50#0",
+        "http-class/deep-200#0"
+      ],
+      "trained": [
+        "http-class/deep-200#0",
+        "http-class/deep-50#0"
+      ],
+      "held_out": [
+        "http-class/deep-10#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
       "family": "bad-uri@GET.plain",
       "route": "class.http-forms.bad-uri-GET.plain",
       "members": [
@@ -16431,7 +18446,24 @@
         "http-core/tls-http10-no-host#0",
         "http-forms/get-absent-10-nohost-hit#0",
         "http-forms-tls/get-absent-10-nohost-hit#0",
-        "http-malformed/nmap-getrequest#0"
+        "http-malformed/nmap-getrequest#0",
+        "http-known/get-absent-10-nohost-index-html#0",
+        "http-known/get-absent-10-nohost-about-html#0",
+        "http-known/get-absent-10-nohost-contact-html#0",
+        "http-known/get-absent-10-nohost-robots-txt#0",
+        "http-known/get-absent-10-nohost-favicon-ico#0",
+        "http-known/get-absent-10-nohost-sitemap-xml#0",
+        "http-known/get-absent-10-nohost-well-known-security-txt#0",
+        "http-known/get-absent-10-nohost-assets-css-site-css#0",
+        "http-known/get-absent-10-nohost-assets-js-site-js#0",
+        "http-known/get-absent-10-nohost-assets-img-logo-svg#0",
+        "http-known/get-absent-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/get-absent-10-nohost-downloads-terms-txt#0",
+        "http-known/get-absent-10-nohost-docs-slash#0",
+        "http-known/get-absent-10-nohost-docs-getting-started-html#0",
+        "http-known/get-absent-10-nohost-downloads#0",
+        "http-known/get-absent-10-nohost-downloads-slash#0",
+        "http-known/get-absent-10-nohost-downloads-archive-slash#0"
       ]
     },
     {
@@ -16457,7 +18489,24 @@
         "http-forms/get-absent-10-hit#0",
         "http-forms/get-absent-10-dir#0",
         "http-forms-tls/get-absent-10-hit#0",
-        "http-forms-tls/get-absent-10-dir#0"
+        "http-forms-tls/get-absent-10-dir#0",
+        "http-known/get-absent-10-index-html#0",
+        "http-known/get-absent-10-about-html#0",
+        "http-known/get-absent-10-contact-html#0",
+        "http-known/get-absent-10-robots-txt#0",
+        "http-known/get-absent-10-favicon-ico#0",
+        "http-known/get-absent-10-sitemap-xml#0",
+        "http-known/get-absent-10-well-known-security-txt#0",
+        "http-known/get-absent-10-assets-css-site-css#0",
+        "http-known/get-absent-10-assets-js-site-js#0",
+        "http-known/get-absent-10-assets-img-logo-svg#0",
+        "http-known/get-absent-10-downloads-price-list-2026-csv#0",
+        "http-known/get-absent-10-downloads-terms-txt#0",
+        "http-known/get-absent-10-docs-slash#0",
+        "http-known/get-absent-10-docs-getting-started-html#0",
+        "http-known/get-absent-10-downloads#0",
+        "http-known/get-absent-10-downloads-slash#0",
+        "http-known/get-absent-10-downloads-archive-slash#0"
       ]
     },
     {
@@ -16482,7 +18531,23 @@
         "http-forms/get-close-10-hit#0",
         "http-forms/get-close-10-dir#0",
         "http-forms-tls/get-close-10-hit#0",
-        "http-forms-tls/get-close-10-dir#0"
+        "http-forms-tls/get-close-10-dir#0",
+        "http-known/get-close-10-index-html#0",
+        "http-known/get-close-10-about-html#0",
+        "http-known/get-close-10-contact-html#0",
+        "http-known/get-close-10-robots-txt#0",
+        "http-known/get-close-10-favicon-ico#0",
+        "http-known/get-close-10-well-known-security-txt#0",
+        "http-known/get-close-10-assets-css-site-css#0",
+        "http-known/get-close-10-assets-js-site-js#0",
+        "http-known/get-close-10-assets-img-logo-svg#0",
+        "http-known/get-close-10-downloads-price-list-2026-csv#0",
+        "http-known/get-close-10-downloads-terms-txt#0",
+        "http-known/get-close-10-docs-slash#0",
+        "http-known/get-close-10-docs-getting-started-html#0",
+        "http-known/get-close-10-downloads#0",
+        "http-known/get-close-10-downloads-slash#0",
+        "http-known/get-close-10-downloads-archive-slash#0"
       ]
     },
     {
@@ -16505,16 +18570,22 @@
       "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
       "exceptions": [
         "http-forms/get-ka-10-nohost-hit#0",
-        "http-forms-tls/get-ka-10-nohost-hit#0"
-      ],
-      "exclusions": [
-        {
-          "condition": "path one of \"/\"",
-          "covers": [
-            "http-forms/get-ka-10-nohost-hit#0",
-            "http-forms-tls/get-ka-10-nohost-hit#0"
-          ]
-        }
+        "http-forms-tls/get-ka-10-nohost-hit#0",
+        "http-known/get-ka-10-nohost-index-html#0",
+        "http-known/get-ka-10-nohost-contact-html#0",
+        "http-known/get-ka-10-nohost-robots-txt#0",
+        "http-known/get-ka-10-nohost-favicon-ico#0",
+        "http-known/get-ka-10-nohost-sitemap-xml#0",
+        "http-known/get-ka-10-nohost-well-known-security-txt#0",
+        "http-known/get-ka-10-nohost-assets-css-site-css#0",
+        "http-known/get-ka-10-nohost-assets-img-logo-svg#0",
+        "http-known/get-ka-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/get-ka-10-nohost-downloads-terms-txt#0",
+        "http-known/get-ka-10-nohost-docs-slash#0",
+        "http-known/get-ka-10-nohost-docs-getting-started-html#0",
+        "http-known/get-ka-10-nohost-downloads#0",
+        "http-known/get-ka-10-nohost-downloads-slash#0",
+        "http-known/get-ka-10-nohost-downloads-archive-slash#0"
       ]
     },
     {
@@ -16539,7 +18610,22 @@
         "http-forms/get-ka-10-hit#0",
         "http-forms/get-ka-10-dir#0",
         "http-forms-tls/get-ka-10-hit#0",
-        "http-forms-tls/get-ka-10-dir#0"
+        "http-forms-tls/get-ka-10-dir#0",
+        "http-known/get-ka-10-index-html#0",
+        "http-known/get-ka-10-contact-html#0",
+        "http-known/get-ka-10-robots-txt#0",
+        "http-known/get-ka-10-favicon-ico#0",
+        "http-known/get-ka-10-sitemap-xml#0",
+        "http-known/get-ka-10-well-known-security-txt#0",
+        "http-known/get-ka-10-assets-css-site-css#0",
+        "http-known/get-ka-10-assets-img-logo-svg#0",
+        "http-known/get-ka-10-downloads-price-list-2026-csv#0",
+        "http-known/get-ka-10-downloads-terms-txt#0",
+        "http-known/get-ka-10-docs-slash#0",
+        "http-known/get-ka-10-docs-getting-started-html#0",
+        "http-known/get-ka-10-downloads#0",
+        "http-known/get-ka-10-downloads-slash#0",
+        "http-known/get-ka-10-downloads-archive-slash#0"
       ]
     },
     {
@@ -16840,16 +18926,24 @@
       "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)",
       "exceptions": [
         "http-forms/head-absent-10-nohost-hit#0",
-        "http-forms-tls/head-absent-10-nohost-hit#0"
-      ],
-      "exclusions": [
-        {
-          "condition": "path one of \"/\"",
-          "covers": [
-            "http-forms/head-absent-10-nohost-hit#0",
-            "http-forms-tls/head-absent-10-nohost-hit#0"
-          ]
-        }
+        "http-forms-tls/head-absent-10-nohost-hit#0",
+        "http-known/head-absent-10-nohost-index-html#0",
+        "http-known/head-absent-10-nohost-about-html#0",
+        "http-known/head-absent-10-nohost-contact-html#0",
+        "http-known/head-absent-10-nohost-robots-txt#0",
+        "http-known/head-absent-10-nohost-favicon-ico#0",
+        "http-known/head-absent-10-nohost-sitemap-xml#0",
+        "http-known/head-absent-10-nohost-well-known-security-txt#0",
+        "http-known/head-absent-10-nohost-assets-css-site-css#0",
+        "http-known/head-absent-10-nohost-assets-js-site-js#0",
+        "http-known/head-absent-10-nohost-assets-img-logo-svg#0",
+        "http-known/head-absent-10-nohost-downloads-price-list-2026-csv#0",
+        "http-known/head-absent-10-nohost-downloads-terms-txt#0",
+        "http-known/head-absent-10-nohost-docs-slash#0",
+        "http-known/head-absent-10-nohost-docs-getting-started-html#0",
+        "http-known/head-absent-10-nohost-downloads#0",
+        "http-known/head-absent-10-nohost-downloads-slash#0",
+        "http-known/head-absent-10-nohost-downloads-archive-slash#0"
       ]
     },
     {
@@ -16874,7 +18968,24 @@
         "http-forms/head-absent-10-hit#0",
         "http-forms/head-absent-10-dir#0",
         "http-forms-tls/head-absent-10-hit#0",
-        "http-forms-tls/head-absent-10-dir#0"
+        "http-forms-tls/head-absent-10-dir#0",
+        "http-known/head-absent-10-index-html#0",
+        "http-known/head-absent-10-about-html#0",
+        "http-known/head-absent-10-contact-html#0",
+        "http-known/head-absent-10-robots-txt#0",
+        "http-known/head-absent-10-favicon-ico#0",
+        "http-known/head-absent-10-sitemap-xml#0",
+        "http-known/head-absent-10-well-known-security-txt#0",
+        "http-known/head-absent-10-assets-css-site-css#0",
+        "http-known/head-absent-10-assets-js-site-js#0",
+        "http-known/head-absent-10-assets-img-logo-svg#0",
+        "http-known/head-absent-10-downloads-price-list-2026-csv#0",
+        "http-known/head-absent-10-downloads-terms-txt#0",
+        "http-known/head-absent-10-docs-slash#0",
+        "http-known/head-absent-10-docs-getting-started-html#0",
+        "http-known/head-absent-10-downloads#0",
+        "http-known/head-absent-10-downloads-slash#0",
+        "http-known/head-absent-10-downloads-archive-slash#0"
       ]
     },
     {
@@ -16956,7 +19067,23 @@
         "http-forms/head-ka-10-hit#0",
         "http-forms/head-ka-10-dir#0",
         "http-forms-tls/head-ka-10-hit#0",
-        "http-forms-tls/head-ka-10-dir#0"
+        "http-forms-tls/head-ka-10-dir#0",
+        "http-known/head-ka-10-index-html#0",
+        "http-known/head-ka-10-about-html#0",
+        "http-known/head-ka-10-contact-html#0",
+        "http-known/head-ka-10-robots-txt#0",
+        "http-known/head-ka-10-favicon-ico#0",
+        "http-known/head-ka-10-sitemap-xml#0",
+        "http-known/head-ka-10-well-known-security-txt#0",
+        "http-known/head-ka-10-assets-js-site-js#0",
+        "http-known/head-ka-10-assets-img-logo-svg#0",
+        "http-known/head-ka-10-downloads-price-list-2026-csv#0",
+        "http-known/head-ka-10-downloads-terms-txt#0",
+        "http-known/head-ka-10-docs-slash#0",
+        "http-known/head-ka-10-docs-getting-started-html#0",
+        "http-known/head-ka-10-downloads#0",
+        "http-known/head-ka-10-downloads-slash#0",
+        "http-known/head-ka-10-downloads-archive-slash#0"
       ]
     },
     {
@@ -17258,7 +19385,19 @@
         "http-forms/post-absent-11-hit#0",
         "http-forms/post-absent-11-dir#0",
         "http-forms-tls/post-absent-11-hit#0",
-        "http-forms-tls/post-absent-11-dir#0"
+        "http-forms-tls/post-absent-11-dir#0",
+        "http-known/post-absent-index-html#0",
+        "http-known/post-absent-contact-html#0",
+        "http-known/post-absent-robots-txt#0",
+        "http-known/post-absent-favicon-ico#0",
+        "http-known/post-absent-sitemap-xml#0",
+        "http-known/post-absent-well-known-security-txt#0",
+        "http-known/post-absent-assets-css-site-css#0",
+        "http-known/post-absent-assets-js-site-js#0",
+        "http-known/post-absent-assets-img-logo-svg#0",
+        "http-known/post-absent-downloads-price-list-2026-csv#0",
+        "http-known/post-absent-downloads-terms-txt#0",
+        "http-known/post-absent-docs-getting-started-html#0"
       ]
     },
     {
@@ -17456,7 +19595,20 @@
         "http-forms-tls/post-close-11-dir#0",
         "http-state/half-close-short-body#0",
         "http-malformed/cl-long-wait#0",
-        "http-malformed/slow-body#0"
+        "http-malformed/slow-body#0",
+        "http-known/post-close-index-html#0",
+        "http-known/post-close-about-html#0",
+        "http-known/post-close-contact-html#0",
+        "http-known/post-close-robots-txt#0",
+        "http-known/post-close-favicon-ico#0",
+        "http-known/post-close-sitemap-xml#0",
+        "http-known/post-close-well-known-security-txt#0",
+        "http-known/post-close-assets-css-site-css#0",
+        "http-known/post-close-assets-js-site-js#0",
+        "http-known/post-close-assets-img-logo-svg#0",
+        "http-known/post-close-downloads-price-list-2026-csv#0",
+        "http-known/post-close-downloads-terms-txt#0",
+        "http-known/post-close-docs-getting-started-html#0"
       ]
     },
     {
@@ -17598,7 +19750,20 @@
         "http-forms/post-ka-11-hit#0",
         "http-forms/post-ka-11-dir#0",
         "http-forms-tls/post-ka-11-hit#0",
-        "http-forms-tls/post-ka-11-dir#0"
+        "http-forms-tls/post-ka-11-dir#0",
+        "http-known/post-ka-index-html#0",
+        "http-known/post-ka-about-html#0",
+        "http-known/post-ka-contact-html#0",
+        "http-known/post-ka-robots-txt#0",
+        "http-known/post-ka-favicon-ico#0",
+        "http-known/post-ka-sitemap-xml#0",
+        "http-known/post-ka-well-known-security-txt#0",
+        "http-known/post-ka-assets-css-site-css#0",
+        "http-known/post-ka-assets-js-site-js#0",
+        "http-known/post-ka-assets-img-logo-svg#0",
+        "http-known/post-ka-downloads-price-list-2026-csv#0",
+        "http-known/post-ka-downloads-terms-txt#0",
+        "http-known/post-ka-docs-getting-started-html#0"
       ]
     },
     {
@@ -17694,7 +19859,7 @@
         "http-forms-tls/get-absent-otherhost-dir#0"
       ],
       "accepted": false,
-      "reason": "class.http-forms.notfound-GET.plain has the same conditions and answers differently: the request features do not tell the two families apart"
+      "reason": "class.http-forms-tls.notfound-GET.plain has the same conditions and answers differently: the request features do not tell the two families apart"
     },
     {
       "kind": "class",
@@ -18966,7 +21131,7 @@
         "http-forms/get-absent-emptyhost-err#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[683].id: duplicate route id `param.http-forms._-p-`"
     },
     {
       "kind": "parametric",
@@ -19030,7 +21195,7 @@
         "http-forms/get-close-nohost-dir#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[683].id: duplicate route id `param.http-forms._-p-`"
     },
     {
       "kind": "parametric",
@@ -19068,7 +21233,7 @@
         "http-forms/get-close-emptyhost-dir#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[683].id: duplicate route id `param.http-forms._-p-`"
     },
     {
       "kind": "parametric",
@@ -19459,7 +21624,7 @@
         "http-forms-tls/get-absent-emptyhost-dir#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms-tls._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[684].id: duplicate route id `param.http-forms-tls._-p-`"
     },
     {
       "kind": "parametric",
@@ -19523,7 +21688,7 @@
         "http-forms-tls/get-close-nohost-hit#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms-tls._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[684].id: duplicate route id `param.http-forms-tls._-p-`"
     },
     {
       "kind": "parametric",
@@ -19561,7 +21726,7 @@
         "http-forms-tls/get-close-emptyhost-hit#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms-tls._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[684].id: duplicate route id `param.http-forms-tls._-p-`"
     },
     {
       "kind": "parametric",
@@ -19980,6 +22145,362 @@
       ],
       "accepted": false,
       "reason": "http-malformed/uri-nul#0 answers differently from http-malformed/header-utf8-value#0: first differing byte 9: \"400 Bad Request\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nD…(+260 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1565 bytes)\"; generalised forms differ: \"status: HTTP/1.1 400 Bad Request\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/get-absent-10-nohost-index-html#0",
+        "http-known/get-absent-10-nohost-about-html#0",
+        "http-known/get-absent-10-nohost-contact-html#0",
+        "http-known/get-absent-10-nohost-robots-txt#0",
+        "http-known/get-absent-10-nohost-favicon-ico#0",
+        "http-known/get-absent-10-nohost-sitemap-xml#0",
+        "http-known/get-absent-10-nohost-downloads#0"
+      ],
+      "trained": [
+        "http-known/get-absent-10-nohost-downloads#0",
+        "http-known/get-absent-10-nohost-contact-html#0",
+        "http-known/get-absent-10-nohost-about-html#0",
+        "http-known/get-absent-10-nohost-robots-txt#0",
+        "http-known/get-absent-10-nohost-favicon-ico#0"
+      ],
+      "held_out": [
+        "http-known/get-absent-10-nohost-sitemap-xml#0",
+        "http-known/get-absent-10-nohost-index-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-absent-10-nohost-contact-html#0 answers differently from http-known/get-absent-10-nohost-downloads#0: first differing byte 9: \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+1286 bytes)\" vs \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+319 bytes)\"; generalised forms differ: \"status: HTTP/1.1 200 OK\" vs \"status: HTTP/1.1 301 Moved Permanently\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/get-absent-10-index-html#0",
+        "http-known/get-absent-10-about-html#0",
+        "http-known/get-absent-10-contact-html#0",
+        "http-known/get-absent-10-robots-txt#0",
+        "http-known/get-absent-10-favicon-ico#0",
+        "http-known/get-absent-10-sitemap-xml#0",
+        "http-known/get-absent-10-downloads#0"
+      ],
+      "trained": [
+        "http-known/get-absent-10-index-html#0",
+        "http-known/get-absent-10-favicon-ico#0",
+        "http-known/get-absent-10-downloads#0",
+        "http-known/get-absent-10-sitemap-xml#0",
+        "http-known/get-absent-10-about-html#0"
+      ],
+      "held_out": [
+        "http-known/get-absent-10-robots-txt#0",
+        "http-known/get-absent-10-contact-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-absent-10-favicon-ico#0 answers differently from http-known/get-absent-10-index-html#0: first differing byte 69: \"7 GMT\\\\r\\\\nContent-Type: image/x-icon\\\\r\\\\nConte…(+1278 bytes)\" vs \"1 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1505 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: image/x-icon'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/get-close-10-index-html#0",
+        "http-known/get-close-10-about-html#0",
+        "http-known/get-close-10-contact-html#0",
+        "http-known/get-close-10-robots-txt#0",
+        "http-known/get-close-10-favicon-ico#0",
+        "http-known/get-close-10-downloads#0"
+      ],
+      "trained": [
+        "http-known/get-close-10-robots-txt#0",
+        "http-known/get-close-10-downloads#0",
+        "http-known/get-close-10-contact-html#0",
+        "http-known/get-close-10-favicon-ico#0"
+      ],
+      "held_out": [
+        "http-known/get-close-10-about-html#0",
+        "http-known/get-close-10-index-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-close-10-downloads#0 answers differently from http-known/get-close-10-robots-txt#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+337 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+278 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/get-ka-10-nohost-index-html#0",
+        "http-known/get-ka-10-nohost-contact-html#0",
+        "http-known/get-ka-10-nohost-robots-txt#0",
+        "http-known/get-ka-10-nohost-favicon-ico#0",
+        "http-known/get-ka-10-nohost-sitemap-xml#0",
+        "http-known/get-ka-10-nohost-downloads#0"
+      ],
+      "trained": [
+        "http-known/get-ka-10-nohost-contact-html#0",
+        "http-known/get-ka-10-nohost-robots-txt#0",
+        "http-known/get-ka-10-nohost-index-html#0",
+        "http-known/get-ka-10-nohost-favicon-ico#0"
+      ],
+      "held_out": [
+        "http-known/get-ka-10-nohost-downloads#0",
+        "http-known/get-ka-10-nohost-sitemap-xml#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-ka-10-nohost-robots-txt#0 answers differently from http-known/get-ka-10-nohost-contact-html#0: first differing byte 69: \"7 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nContent…(+223 bytes)\" vs \"5 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1231 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/plain'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/get-ka-10-index-html#0",
+        "http-known/get-ka-10-contact-html#0",
+        "http-known/get-ka-10-robots-txt#0",
+        "http-known/get-ka-10-favicon-ico#0",
+        "http-known/get-ka-10-sitemap-xml#0",
+        "http-known/get-ka-10-downloads#0"
+      ],
+      "trained": [
+        "http-known/get-ka-10-contact-html#0",
+        "http-known/get-ka-10-favicon-ico#0",
+        "http-known/get-ka-10-sitemap-xml#0",
+        "http-known/get-ka-10-index-html#0"
+      ],
+      "held_out": [
+        "http-known/get-ka-10-downloads#0",
+        "http-known/get-ka-10-robots-txt#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/get-ka-10-favicon-ico#0 answers differently from http-known/get-ka-10-contact-html#0: first differing byte 69: \"7 GMT\\\\r\\\\nContent-Type: image/x-icon\\\\r\\\\nConte…(+1283 bytes)\" vs \"4 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+1231 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: image/x-icon'\" vs \"- raw: 'Content-Type: text/html'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/head-absent-10-nohost-index-html#0",
+        "http-known/head-absent-10-nohost-about-html#0",
+        "http-known/head-absent-10-nohost-contact-html#0",
+        "http-known/head-absent-10-nohost-robots-txt#0",
+        "http-known/head-absent-10-nohost-favicon-ico#0",
+        "http-known/head-absent-10-nohost-sitemap-xml#0",
+        "http-known/head-absent-10-nohost-downloads#0"
+      ],
+      "trained": [
+        "http-known/head-absent-10-nohost-robots-txt#0",
+        "http-known/head-absent-10-nohost-sitemap-xml#0",
+        "http-known/head-absent-10-nohost-downloads#0",
+        "http-known/head-absent-10-nohost-index-html#0",
+        "http-known/head-absent-10-nohost-about-html#0"
+      ],
+      "held_out": [
+        "http-known/head-absent-10-nohost-contact-html#0",
+        "http-known/head-absent-10-nohost-favicon-ico#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/head-absent-10-nohost-sitemap-xml#0 answers differently from http-known/head-absent-10-nohost-robots-txt#0: first differing byte 68: \"41 GMT\\\\r\\\\nContent-Type: text/xml\\\\r\\\\nContent-…(+124 bytes)\" vs \"37 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nConten…(+124 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/xml'\" vs \"- raw: 'Content-Type: text/plain'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/head-absent-10-index-html#0",
+        "http-known/head-absent-10-about-html#0",
+        "http-known/head-absent-10-contact-html#0",
+        "http-known/head-absent-10-robots-txt#0",
+        "http-known/head-absent-10-favicon-ico#0",
+        "http-known/head-absent-10-sitemap-xml#0",
+        "http-known/head-absent-10-downloads#0"
+      ],
+      "trained": [
+        "http-known/head-absent-10-favicon-ico#0",
+        "http-known/head-absent-10-downloads#0",
+        "http-known/head-absent-10-robots-txt#0",
+        "http-known/head-absent-10-sitemap-xml#0",
+        "http-known/head-absent-10-index-html#0"
+      ],
+      "held_out": [
+        "http-known/head-absent-10-contact-html#0",
+        "http-known/head-absent-10-about-html#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/head-absent-10-downloads#0 answers differently from http-known/head-absent-10-favicon-ico#0: first differing byte 9: \"301 Moved Permanently\\\\r\\\\nServer: nginx/1.3…(+168 bytes)\" vs \"200 OK\\\\r\\\\nServer: nginx/1.30.9\\\\r\\\\nDate: Tue,…(+188 bytes)\"; generalised forms differ: \"status: HTTP/1.1 301 Moved Permanently\" vs \"status: HTTP/1.1 200 OK\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "",
+      "members": [
+        "http-known/head-ka-10-index-html#0",
+        "http-known/head-ka-10-about-html#0",
+        "http-known/head-ka-10-contact-html#0",
+        "http-known/head-ka-10-robots-txt#0",
+        "http-known/head-ka-10-favicon-ico#0",
+        "http-known/head-ka-10-sitemap-xml#0",
+        "http-known/head-ka-10-downloads#0"
+      ],
+      "trained": [
+        "http-known/head-ka-10-robots-txt#0",
+        "http-known/head-ka-10-contact-html#0",
+        "http-known/head-ka-10-sitemap-xml#0",
+        "http-known/head-ka-10-downloads#0",
+        "http-known/head-ka-10-about-html#0"
+      ],
+      "held_out": [
+        "http-known/head-ka-10-index-html#0",
+        "http-known/head-ka-10-favicon-ico#0"
+      ],
+      "accepted": false,
+      "reason": "http-known/head-ka-10-contact-html#0 answers differently from http-known/head-ka-10-robots-txt#0: first differing byte 69: \"4 GMT\\\\r\\\\nContent-Type: text/html\\\\r\\\\nContent-…(+130 bytes)\" vs \"6 GMT\\\\r\\\\nContent-Type: text/plain\\\\r\\\\nContent…(+128 bytes)\"; generalised forms differ: \"- raw: 'Content-Type: text/html'\" vs \"- raw: 'Content-Type: text/plain'\""
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-known._-p-",
+      "members": [
+        "http-known/options-absent-index-html#0",
+        "http-known/options-absent-contact-html#0",
+        "http-known/options-absent-robots-txt#0",
+        "http-known/options-absent-favicon-ico#0",
+        "http-known/options-absent-sitemap-xml#0"
+      ],
+      "trained": [
+        "http-known/options-absent-favicon-ico#0",
+        "http-known/options-absent-index-html#0",
+        "http-known/options-absent-sitemap-xml#0"
+      ],
+      "held_out": [
+        "http-known/options-absent-contact-html#0",
+        "http-known/options-absent-robots-txt#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 3 member(s); 2 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-known._-p-",
+      "members": [
+        "http-known/options-close-index-html#0",
+        "http-known/options-close-about-html#0",
+        "http-known/options-close-contact-html#0",
+        "http-known/options-close-robots-txt#0",
+        "http-known/options-close-favicon-ico#0",
+        "http-known/options-close-sitemap-xml#0"
+      ],
+      "trained": [
+        "http-known/options-close-about-html#0",
+        "http-known/options-close-contact-html#0",
+        "http-known/options-close-sitemap-xml#0",
+        "http-known/options-close-robots-txt#0"
+      ],
+      "held_out": [
+        "http-known/options-close-favicon-ico#0",
+        "http-known/options-close-index-html#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[675].id: duplicate route id `param.http-known._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-known._-p-",
+      "members": [
+        "http-known/options-ka-index-html#0",
+        "http-known/options-ka-about-html#0",
+        "http-known/options-ka-contact-html#0",
+        "http-known/options-ka-robots-txt#0",
+        "http-known/options-ka-favicon-ico#0",
+        "http-known/options-ka-sitemap-xml#0"
+      ],
+      "trained": [
+        "http-known/options-ka-index-html#0",
+        "http-known/options-ka-sitemap-xml#0",
+        "http-known/options-ka-robots-txt#0",
+        "http-known/options-ka-about-html#0"
+      ],
+      "held_out": [
+        "http-known/options-ka-favicon-ico#0",
+        "http-known/options-ka-contact-html#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[674].id: duplicate route id `param.http-known._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-known._-p-",
+      "members": [
+        "http-known/post-absent-index-html#0",
+        "http-known/post-absent-contact-html#0",
+        "http-known/post-absent-robots-txt#0",
+        "http-known/post-absent-favicon-ico#0",
+        "http-known/post-absent-sitemap-xml#0"
+      ],
+      "trained": [
+        "http-known/post-absent-contact-html#0",
+        "http-known/post-absent-robots-txt#0",
+        "http-known/post-absent-index-html#0"
+      ],
+      "held_out": [
+        "http-known/post-absent-favicon-ico#0",
+        "http-known/post-absent-sitemap-xml#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[675].id: duplicate route id `param.http-known._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-known._-p-",
+      "members": [
+        "http-known/post-close-index-html#0",
+        "http-known/post-close-about-html#0",
+        "http-known/post-close-contact-html#0",
+        "http-known/post-close-robots-txt#0",
+        "http-known/post-close-favicon-ico#0",
+        "http-known/post-close-sitemap-xml#0"
+      ],
+      "trained": [
+        "http-known/post-close-about-html#0",
+        "http-known/post-close-robots-txt#0",
+        "http-known/post-close-favicon-ico#0",
+        "http-known/post-close-contact-html#0"
+      ],
+      "held_out": [
+        "http-known/post-close-index-html#0",
+        "http-known/post-close-sitemap-xml#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[675].id: duplicate route id `param.http-known._-p-`"
+    },
+    {
+      "kind": "parametric",
+      "family": "/{p}",
+      "route": "param.http-known._-p-",
+      "members": [
+        "http-known/post-ka-index-html#0",
+        "http-known/post-ka-about-html#0",
+        "http-known/post-ka-contact-html#0",
+        "http-known/post-ka-robots-txt#0",
+        "http-known/post-ka-favicon-ico#0",
+        "http-known/post-ka-sitemap-xml#0"
+      ],
+      "trained": [
+        "http-known/post-ka-robots-txt#0",
+        "http-known/post-ka-favicon-ico#0",
+        "http-known/post-ka-contact-html#0",
+        "http-known/post-ka-index-html#0"
+      ],
+      "held_out": [
+        "http-known/post-ka-about-html#0",
+        "http-known/post-ka-sitemap-xml#0"
+      ],
+      "accepted": false,
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[674].id: duplicate route id `param.http-known._-p-`"
     }
   ],
   "flows": [
@@ -20067,6 +22588,10 @@
   "unproven": [],
   "required_facts": [
     {
+      "path": "addresses.server",
+      "note": "persona fact addresses.server"
+    },
+    {
       "path": "admin_email",
       "note": "persona fact admin_email"
     },
@@ -20142,6 +22667,7 @@
     "latency class autoindex merged into static: the same answer, and no request feature tells http-core/get-autoindex#0 from http-forms/get-close-downloads-slash#0",
     "latency class autoindex merged into static: the same answer, and no request feature tells http-core/get-autoindex-sub#0 from http-forms/get-close-downloads-archive-slash#0",
     "latency class half-close-after-request merged into timeout: the same answer, and no request feature tells http-core/half-close-after-request#0 from http-core/keepalive-timeout#0",
+    "latency class version merged into static: the same answer, and no request feature tells http-core/http10-keepalive#0 from http-forms/get-absent-robots-txt#0",
     "latency class ims-persona-a merged into revalidate: the same answer, and no request feature tells http-core/ims-persona-a#0 from http-state/etag-if-none-match#1",
     "latency class keepalive-default-11 merged into static: the same answer, and no request feature tells http-core/keepalive-default-11#0 from http-forms/get-absent-robots-txt#0",
     "latency class timeout merged into keepalive-two: the same answer, and no request feature tells http-core/keepalive-timeout#0 from http-core/keepalive-two#0",
@@ -20153,9 +22679,11 @@
     "latency class fresh-start merged into static: the same answer, and no request feature tells http-state/fresh-get-robots#0 from http-core/get-robots#0",
     "latency class static merged into revalidate: the same answer, and no request feature tells http-forms/get-absent-robots-txt#0 from http-state/etag-if-none-match#0",
     "latency class revalidate merged into static: the same answer, and no request feature tells http-state/head-etag-then-get#0 from http-forms/head-absent-robots-txt#0",
+    "latency class options-static merged into options-close-robots-txt: the same answer, and no request feature tells http-core/options-static#0 from http-known/options-close-robots-txt#0",
     "latency class post-empty merged into root: the same answer, and no request feature tells http-core/post-empty#0 from http-forms/post-close-cl0-hit#0",
     "latency class post-no-length merged into root: the same answer, and no request feature tells http-core/post-no-length#0 from http-forms/post-close-cl0-hit#0",
     "latency class post-root merged into root: the same answer, and no request feature tells http-core/post-root#0 from http-forms/post-close-cl0-hit#0",
+    "latency class post-static merged into post-close-robots-txt: the same answer, and no request feature tells http-core/post-static#0 from http-known/post-close-robots-txt#0",
     "head-as-get: not set: http-forms/head-absent-downloads-slash and http-forms/get-absent-downloads-slash are answered differently (header names or order)"
   ],
   "errors": []

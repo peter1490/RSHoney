@@ -925,9 +925,9 @@
     }
   ],
   "tiers": {
-    "class": 627,
+    "class": 630,
     "exact": 770,
-    "parametric": 177,
+    "parametric": 174,
     "policy": 11,
     "skipped": 5
   },

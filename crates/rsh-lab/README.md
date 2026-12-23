@@ -253,8 +253,10 @@ the compile with the field and the probe named (`--partial` drops such probes an
    TLS can tell the two apart. A route keeps answering on both surfaces unless a captured
    request told them apart, or its answer names its own scheme or port (a redirect to
    `http://…` sent in clear), or moves the client to the same resource on the other surface:
-   then it stays on the surface it was captured on. A form asked only in clear
-   is otherwise answered over TLS as it was in clear. Each surface needs its own probes
+   then it stays on the surface it was captured on. A class or parametric rule also stays on
+   its surface when the identical request of one of its members got another status on the
+   other one. Two such rules that contradict each other, each learned on its own surface, are
+   both kept, each held to its surface. A form asked only in clear is otherwise answered over TLS as it was in clear. Each surface needs its own probes
    (`lab/corpus/http-forms-tls`, `wordpress-forms-tls`). UDP probes,
    and plain bytes sent to a TLS port (the TLS engine answers them from its persona), are not
    compiled; probes without a `recv` step are not measured.
@@ -279,9 +281,17 @@ the compile with the field and the probe named (`--partial` drops such probes an
 4. **Generalisation**: class rules for `class:<x>` families and parametric routes for probes
    that differ in one path segment are trained on part of the family and must predict the
    held-out members through the runtime and the differ, then reproduce every member.
-   Rejected proposals keep exact routes and report a counter-example. A path asked with query
+   Rejected proposals keep exact routes and report a counter-example. When a class family is
+   refused, the members that share the response form of more than half of it, on two paths or
+   more, are tried as a rule of their own (`... answered mostly`), only when that form is a
+   404: a rule that stands for part of a family never says that something exists. A path asked with query
    strings whose names are drawn anew, in two shapes at least, and always answered as the
    bare path, takes any query; the queries that were captured still come first.
+   A class rule whose members' queries differ in their values only is for those parameter
+   names (`^s=[^&]*$`). Redirects are checked on the members' requests and on the same
+   requests for paths nobody captured. A redirect to the request's own path plus `/` says the
+   path is a directory: a rule that is not held to its captured paths is refused for it. A
+   rule whose redirect, followed, comes back to the rule is refused too (8 redirects).
 5. **Provenance** (`.lab/provenance.json`) maps every byte of every route and blob to a capture,
    a run and a byte range. Compile fails if any byte is uncovered. `explain` prints the origin
    of a byte offset.
@@ -502,15 +512,16 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
   replayed classes on the right side of the midpoint between a 2 ms and a 30 ms answer
   (`answers_given_at_different_speeds_keep_their_latency`). The timing gate's pass on real
   references is verified through the CLI on a quiet host (below), not in `cargo test`.
-- Lab references, verified through the CLI (2026-12-22 and 23; variant A, no `--timing`;
-  bundles, reports and commands in `profiles/`). nginx 1.30.9 and 1.28.3 compile strict from
-  `http-core`, `http-class`, `http-forms`, `http-forms-tls`, `http-state` and `http-malformed`
-  and replay byte-identical (1590/1590, TLS probes included; held out 34/53). Apache httpd
-  2.4.72 compiles from the same sets with `--partial` (6 probes dropped): 1585/1590, held out
-  26/53, 2 replica repetitions (3 elsewhere). The WordPress bundle in `profiles/` predates the
-  last review (775/776, held out 9/18); the rebuild is not published (known gaps). No release
-  gate passes: `tools`, `detectors` and `timing` are not measured, JARM differs, and held-out
-  probes fail.
+- Lab references, verified through the CLI (2026-12-22 and 23; variant A, no `--timing`, 2
+  replica repetitions; bundles, reports and commands in `profiles/`). nginx 1.30.9 compiles
+  strict from `http-core`, `http-class`, `http-forms`, `http-forms-tls`, `http-state`,
+  `http-malformed` and `http-known` and replays byte-identical (1796/1796, TLS probes included;
+  held out 35/53). nginx 1.28.3, without `http-known`: 1590/1590, held out 34/53. Apache httpd
+  2.4.72 compiles from the sets of 1.30.9 with `--partial` (6 probes dropped): 1791/1796, held
+  out 26/53. WordPress 7.2.0 compiles from `wordpress`, `wordpress-forms` and
+  `wordpress-forms-tls` with `--partial` (3 probes dropped): 3158/3160, held out 7/18, 1
+  repetition. No release gate passes: `tools`, `detectors` and `timing` are not measured, JARM differs, and
+  held-out probes fail.
 - Tool parity through `lab/candidate.sh` and `rsh-lab serve`: see `profiles/README.md`.
 - Timing on lab references: measured on 2026-12-15 to 2026-12-17 only, on bundles since
   replaced (`http-core`, 10 runs per probe): they passed the timing family. The replica
@@ -530,10 +541,10 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
 - A route asked with one `Connection` form is not answered in another: nothing merges the two,
   because the answers differ in their `Connection` header. A corpus has to ask each resource
   in the three forms.
-- A class rule has no path condition. A family of answers that depend on the path (directory
-  redirects) can then answer every unknown one: WordPress rebuilt from the new sets redirects
-  any unknown path over plain HTTP to the path plus `/`, in a loop. Held-out probes catch it
-  (4/18); nothing in the compiler refuses such a rule.
+- Redirects are followed for one request per member and two uncaptured paths. A loop that
+  needs another request (a query, a header) is not looked for.
+- A parametric route is named after its set and pattern. A second rule of one set with the
+  same pattern gets the same name, the runtime refuses the duplicate, and the rule is lost.
 - Chunked answers: only one chunk grows. When a second chunk holds a value whose length
   changes, it keeps its captured size, so its end falls at another place in the page than the
   product's would.

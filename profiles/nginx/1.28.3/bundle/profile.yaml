@@ -95,9 +95,9 @@ fidelity_gate:
   timing_test: true
   held_out_parity: 1.0
   measured:
-    at: 2026-12-22T23:08:48Z
+    at: 2026-12-23T02:22:47Z
     by: rsh-lab 0.1.0
-    content_sha256: 06325fd581e63c52c21e6b0e971f77dcf0cc112266b6089aaf6b7bcf6eb44345
+    content_sha256: 84dfc5d6f9206b248fdc60e0a4b757e3d52e44b2896d9b48e6042c1e63ebcab8
     references:
     - id: nginx-1.28.3
       variant: A
@@ -114,42 +114,42 @@ fidelity_gate:
       probes: 176
       replayed: 176
       passed: 176
-      repetitions: 3
+      repetitions: 2
     - set: http-class
       version: 1
       sha256: 6392f0e0162e8574b67f326f61aeb07629964b92bcd72859df66f106ef47bc4a
       probes: 233
       replayed: 233
       passed: 233
-      repetitions: 3
+      repetitions: 2
     - set: http-forms
       version: 2
       sha256: ebb152493a9fab87d96eb5f34041c1444b2e6c46eaf9ddf008ea83bf37a15167
       probes: 505
       replayed: 505
       passed: 505
-      repetitions: 3
+      repetitions: 2
     - set: http-forms-tls
       version: 1
       sha256: b011248281a1a25d1c6bb9db65c84be17986f89b051da6144f3090c670fde7f8
       probes: 505
       replayed: 505
       passed: 505
-      repetitions: 3
+      repetitions: 2
     - set: http-state
       version: 1
       sha256: 227988e0db408faa10daa99f65e12fc120ded0989e9791a269b8596ecfd27de1
       probes: 22
       replayed: 22
       passed: 22
-      repetitions: 3
+      repetitions: 2
     - set: http-malformed
       version: 2
       sha256: 6ad3e14b56aa04c849a2bab67a846d4a7576fddd04ab4463aa1561c57218093f
       probes: 149
       replayed: 149
       passed: 149
-      repetitions: 3
+      repetitions: 2
     held_out:
     - set: http-holdout
       version: 2
@@ -157,12 +157,12 @@ fidelity_gate:
       probes: 53
       replayed: 53
       passed: 34
-      repetitions: 3
+      repetitions: 2
     checks:
       bytes:
         state: passed
         value: 1.0
-        detail: 1590/1590 probes byte-identical after normalisation; replica answers 5142, misses 0
+        detail: 1590/1590 probes byte-identical after normalisation; replica answers 3428, misses 0
       generalisation:
         state: failed
         value: 0.6415094339622641
@@ -26575,6 +26575,23 @@ latency:
       - 1539
       - 1732
       - 1833
+    class.http-class.deep.most:
+      quantiles_us:
+      - 1855
+      - 1997
+      - 2684
+      - 2872
+      - 4450
+      - 4810
+      - 5623
+      - 7865
+      - 7906
+      - 8021
+      - 8223
+      - 9848
+      - 10838
+      - 12348
+      - 12486
     class.http-forms.bad-uri-GET.plain:
       quantiles_us:
       - 1238

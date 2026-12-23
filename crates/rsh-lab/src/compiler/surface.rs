@@ -1,8 +1,12 @@
 //! Answers that belong to the surface they were captured on: one that names its own scheme or
 //! port (a redirect to `http://…` sent in clear, say), or that sends the client to the same
-//! resource on the other surface, is not what the server says on the other surface.
+//! resource on the other surface, is not what the server says on the other surface. Nor is the
+//! answer of a generalised rule when the server gave one of its requests another status there.
 
-use rsh_profile::spec::{ConditionSpec, RouteSpec};
+use std::collections::HashMap;
+
+use bytes::Bytes;
+use rsh_profile::spec::{ConditionSpec, MatchSpec, RouteSpec};
 
 use crate::compiler::RouteMembers;
 use crate::compiler::plan::ProbeIr;
@@ -10,14 +14,48 @@ use crate::compiler::plan::ProbeIr;
 /// Ports a URL leaves out for its scheme.
 const DEFAULT_PORTS: [u16; 2] = [80, 443];
 
+/// A request, byte for byte.
+type Request<'a> = (&'a [u8], &'a [u8], &'a [u8], &'a [(Bytes, Bytes)], &'a [u8]);
+
+/// The request of exchange `k` of `p` and the status code it was answered with.
+fn exchange<'a>(p: &'a ProbeIr<'_>, k: usize) -> Option<(Request<'a>, &'a [u8])> {
+    let view = &p.exchanges.first()?.get(k)?.view;
+    let answer = p.runs.first()?.rx.get(p.msgs.get(k)?.range.clone())?;
+    let status = answer.split(|&b| b == b' ').nth(1)?.get(..3)?;
+    Some((
+        (
+            &view.method,
+            &view.target,
+            &view.version,
+            &view.headers,
+            &view.body,
+        ),
+        status,
+    ))
+}
+
 /// Restricts to its surface every route that was captured on one surface only and whose
 /// captured answer names the scheme or the port of that surface, or moves the client to the
-/// same resource on the other one.
+/// same resource on the other one. A class or parametric rule is restricted too when the very
+/// request of one of its members was answered with another status on the other surface: the
+/// requests it generalises to would not be answered there as it answers them.
 pub(crate) fn keep_to_surface(
     routes: &mut [RouteSpec],
     route_members: &[RouteMembers],
     probes: &[ProbeIr<'_>],
 ) {
+    // What each request was answered with, per surface.
+    let mut answered: HashMap<Request<'_>, Vec<(bool, &[u8])>> = HashMap::new();
+    for p in probes {
+        let Some(tls) = p.runs.first().map(|r| !r.run.tls.is_empty()) else {
+            continue;
+        };
+        for k in 0..p.msgs.len() {
+            if let Some((request, status)) = exchange(p, k) {
+                answered.entry(request).or_default().push((tls, status));
+            }
+        }
+    }
     for (id, members, _) in route_members {
         let mut surfaces = members.iter().filter_map(|&(pi, _)| {
             let run = probes.get(pi)?.runs.first()?;
@@ -52,17 +90,30 @@ pub(crate) fn keep_to_surface(
                     || sent.is_some_and(|sent| moves_over(answer, tls, &hosts, &sent.view.target))
             })
         });
-        if !named {
-            continue;
-        }
+        let differs = members.iter().any(|&(pi, k)| {
+            probes
+                .get(pi)
+                .and_then(|p| exchange(p, k))
+                .is_some_and(|(request, status)| {
+                    answered.get(&request).is_some_and(|all| {
+                        all.iter().any(|&(t, other)| t != tls && other != status)
+                    })
+                })
+        });
         for route in routes.iter_mut().filter(|r| &r.id == id) {
-            require(route, ConditionSpec::Tls(tls));
+            let generalised = matches!(
+                route.matcher,
+                MatchSpec::Class(_) | MatchSpec::Parametric(_)
+            );
+            if named || (differs && generalised) {
+                require(route, ConditionSpec::Tls(tls));
+            }
         }
     }
 }
 
 /// Adds `condition` to what `route` requires.
-fn require(route: &mut RouteSpec, condition: ConditionSpec) {
+pub(crate) fn require(route: &mut RouteSpec, condition: ConditionSpec) {
     route.when = Some(match route.when.take() {
         None => condition,
         Some(ConditionSpec::All(mut all)) => {

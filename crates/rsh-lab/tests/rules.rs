@@ -365,6 +365,226 @@ async fn of_two_rules_that_claim_the_same_requests_the_larger_family_is_kept() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_rule_learned_from_redirects_answers_an_unknown_path_with_a_loop() {
+    // Four directories are moved to their path plus `/`; four old pages are moved to one page
+    // nobody captured.
+    let handler: Handler = Arc::new(|a: &Asked| {
+        let moved = |to: String| {
+            (
+                "301 Moved Permanently",
+                format!("Location: http://{}{to}\r\n", a.host),
+                "<p>moved</p>\n".to_owned(),
+            )
+        };
+        if ["/alpha", "/beta", "/gamma", "/delta"].contains(&a.path.as_str()) {
+            moved(format!("{}/", a.path))
+        } else if a.path.starts_with("/old/") {
+            moved("/new".to_owned())
+        } else {
+            (
+                "404 Not Found",
+                String::new(),
+                "<p>nothing</p>\n".to_owned(),
+            )
+        }
+    });
+    let mut probes: Vec<String> = ["alpha", "beta", "gamma", "delta"]
+        .iter()
+        .map(|p| get(p, "directory", false, &format!("/{p}")))
+        .collect();
+    probes.extend(
+        ["one", "two", "three", "four"]
+            .iter()
+            .map(|p| get(p, "moved", false, &format!("/old/{p}"))),
+    );
+    let c = compiled(handler, &probes, "{}").await;
+    assert!(c.report.errors.is_empty(), "{:#?}", c.report.errors);
+    let reason = |kind: &str, family: &str| {
+        let p = c
+            .report
+            .proposals
+            .iter()
+            .find(|p| p.kind == kind && p.family == family)
+            .unwrap_or_else(|| panic!("no {kind} {family}: {:#?}", c.report.proposals));
+        assert!(!p.accepted, "{p:#?}");
+        p.reason.clone()
+    };
+    // Any path would be called a directory.
+    for (kind, family) in [("class", "directory"), ("parametric", "/{p}a")] {
+        let why = reason(kind, family);
+        assert!(why.contains("captured directories"), "{kind}: {why}");
+    }
+    // The answer to `/new` would again be a move to `/new`.
+    let why = reason("class", "moved");
+    assert!(why.contains("answered by the same rule again"), "{why}");
+    let generalised: Vec<&RouteSpec> = c
+        .routes
+        .iter()
+        .filter(|r| matches!(r.matcher, MatchSpec::Class(_)))
+        .collect();
+    assert!(generalised.is_empty(), "{generalised:#?}");
+    // Under `/old/` the move leaves the rule, so that one stays.
+    assert!(
+        c.report
+            .proposals
+            .iter()
+            .any(|p| p.family == "/old/{p}" && p.accepted),
+        "{:#?}",
+        c.report.proposals
+    );
+    // Each captured directory keeps its own answer.
+    for p in ["/alpha", "/beta", "/gamma", "/delta"] {
+        assert_eq!(exact(&c, p).len(), 1, "{p}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_learned_on_one_surface_stays_there_when_the_other_answers_otherwise() {
+    // Missing in clear, refused over TLS.
+    let handler: Handler = Arc::new(|a: &Asked| {
+        if a.tls {
+            (
+                "400 Bad Request",
+                String::new(),
+                "<p>refused</p>\n".to_owned(),
+            )
+        } else {
+            (
+                "404 Not Found",
+                String::new(),
+                "<p>nothing</p>\n".to_owned(),
+            )
+        }
+    });
+    // Over TLS, paths alike in shape only. In clear, a class of missing paths, one of which
+    // (`/q-two`) is also asked over TLS.
+    let mut probes: Vec<String> = ["one", "two", "three", "four"]
+        .iter()
+        .map(|n| get(&format!("a-tls-{n}"), "", true, &format!("/q-{n}")))
+        .collect();
+    probes.extend(
+        ["/c-one", "/c-two", "/c-three", "/c-four", "/q-two"]
+            .iter()
+            .enumerate()
+            .map(|(i, path)| get(&format!("b-clear-{i}"), "missing", false, path)),
+    );
+    let c = compiled(handler, &probes, "{}").await;
+    let surfaces = |parametric: bool| {
+        c.routes
+            .iter()
+            .filter(|r| match r.matcher {
+                MatchSpec::Parametric(_) => parametric,
+                MatchSpec::Class(_) => !parametric,
+                _ => false,
+            })
+            .map(surface_of)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(surfaces(false), [vec![false]], "{:#?}", c.routes);
+    assert_eq!(surfaces(true), [vec![true]], "{:#?}", c.routes);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_class_answered_mostly_one_way_keeps_that_way_as_its_rule() {
+    // Missing pages, and among them two missing API routes with an answer of their own.
+    let handler: Handler = Arc::new(|a: &Asked| {
+        let body = if a.path.starts_with("/api/") {
+            "{\"code\":\"no_route\"}\n"
+        } else {
+            "<p>nothing</p>\n"
+        };
+        ("404 Not Found", String::new(), body.to_owned())
+    });
+    let probes: Vec<String> = [
+        "/a-one", "/a-two", "/a-three", "/a-four", "/a-five", "/api/one", "/api/two",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, path)| get(&format!("p{i}"), "missing", false, path))
+    .collect();
+    let c = compiled(handler, &probes, "{}").await;
+    assert!(c.report.errors.is_empty(), "{:#?}", c.report.errors);
+    let most = c
+        .report
+        .proposals
+        .iter()
+        .find(|p| p.family == "missing answered mostly")
+        .unwrap_or_else(|| panic!("{:#?}", c.report.proposals));
+    assert!(most.accepted, "{most:#?}");
+    assert_eq!(most.members.len(), 5);
+    // The API probes keep their own answer, and the rule does not claim their shape.
+    assert_eq!(most.exceptions.len(), 2, "{most:#?}");
+    assert!(!most.exclusions.is_empty(), "{most:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_majority_rule_says_that_something_exists() {
+    // Five spellings that lead to the index, and two that lead nowhere. A rule for the index
+    // alone would hand it to every path nobody asked.
+    let handler: Handler = Arc::new(|a: &Asked| {
+        if a.path.starts_with("/no/") {
+            (
+                "404 Not Found",
+                String::new(),
+                "<p>nothing</p>\n".to_owned(),
+            )
+        } else {
+            ("200 OK", String::new(), "<p>home</p>\n".to_owned())
+        }
+    });
+    let probes: Vec<String> = [
+        "/a-one", "/a-two", "/a-three", "/a-four", "/a-five", "/no/one", "/no/two",
+    ]
+    .iter()
+    .enumerate()
+    .map(|(i, path)| get(&format!("p{i}"), "spelled", false, path))
+    .collect();
+    let c = compiled(handler, &probes, "{}").await;
+    assert!(c.report.errors.is_empty(), "{:#?}", c.report.errors);
+    assert!(
+        c.report
+            .proposals
+            .iter()
+            .all(|p| p.family != "spelled answered mostly"),
+        "{:#?}",
+        c.report.proposals
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_missing_page_rules_that_differ_by_surface_are_both_kept() {
+    let handler: Handler = Arc::new(|a: &Asked| {
+        let body = if a.tls {
+            "<p>sealed</p>\n"
+        } else {
+            "<p>clear</p>\n"
+        };
+        ("404 Not Found", String::new(), body.to_owned())
+    });
+    let mut probes = Vec::new();
+    for (class, over_tls, letter) in [("clear-miss", false, "c"), ("tls-miss", true, "t")] {
+        for n in ["one", "two", "three", "four"] {
+            let path = format!("/{letter}-{n}");
+            probes.push(get(&format!("{letter}{n}"), class, over_tls, &path));
+        }
+    }
+    let c = compiled(handler, &probes, "{}").await;
+    let mut surfaces: Vec<Vec<bool>> = c
+        .routes
+        .iter()
+        .filter(|r| matches!(r.matcher, MatchSpec::Class(_)))
+        .map(surface_of)
+        .collect();
+    surfaces.sort();
+    assert_eq!(
+        surfaces,
+        [vec![false], vec![true]],
+        "{:#?}",
+        c.report.proposals
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paths_with_a_malformed_escape_have_their_own_rule() {
     let handler: Handler = Arc::new(|a: &Asked| {
         if a.path.contains('%') {
