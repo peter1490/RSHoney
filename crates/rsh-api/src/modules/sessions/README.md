@@ -43,16 +43,17 @@ Bytes are checked against the digest and the read is audited before anything is 
 |---|---|
 | Known as captured content by `ObjectCatalog` (a transaction's request or response body, an uploaded file), or a sample of the artifacts module's `ArtifactCatalog`, also when the captures bucket holds it | `policy_violation`, pointing to the session replay (bytes as base64 data) and the artifacts module's encrypted archive |
 | Built from a marked sample (its archive) | `credentials.cleartext`, recorded as a reveal |
-| A body listed by the manifest of a session the server has read | `policy_violation` |
-| A file the platform built (registered as built: archive, report, disclosure package, evidence export), or a profile bundle | served |
+| A file the platform built (registered in `built_object`: archive, report, disclosure package, evidence export), or a profile bundle | served |
 | A session's sealed manifest (the bytes name the session, and that session records their digest) | served |
 | A capture (pcap, key log, notes) listed by the manifest of a session the server has read | served when that session holds nothing marked; else `credentials.cleartext`, recorded as a reveal |
 | Anything else that looks runnable or renderable (PE, ELF, Mach-O, Java class, `#!`, PDF, WebAssembly, HTML, SVG, XML, `<script`/`javascript:` in the first 512 bytes) | `policy_violation` |
-| Anything else: what it is cannot be established (`owner_unknown`) | `credentials.cleartext`, recorded as a reveal |
+| Anything else, a body of a recorded session among it: what it is cannot be established (`owner_unknown`) | `credentials.cleartext`, recorded as a reveal |
 
-No download searches the events. A session is "read" when its custody record, detail or replay
-was asked, or its manifest downloaded: what its manifest lists is then remembered
-(`recording_object`). The console reads the custody record before it offers a capture.
+No download searches the events. A session is "read" when its custody record, replay or lab
+evidence was asked, or its manifest downloaded: its manifest and captures are then remembered
+(`recording_object`, never its bodies; while that collection is full they stay
+`owner_unknown`). The session detail remembers nothing. The console reads the custody record
+before it offers a capture. What the platform builds is registered apart (`built_object`).
 
 Session detail links point the capture to `downloadObject` and the bodies to the replay. Refusals
 are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser_something_to_run`,
@@ -78,10 +79,15 @@ the bytes. The server decides from what it reads itself:
   names are read; then one question to the events store, "is there one event that names this
   digest and carries a mark", between the file's first and last sighting, limit 1. The catalogue
   lists the newest sessions only: past its bound the first and the last sighting are asked for on
-  their own, and the first is never later than the day the file was stored. When the question
-  cannot be answered the file is withheld (`mark_unknown`). A holder of the permission is not
+  their own, and the first is never later than the day the file was stored. The events store
+  searches at most 400 days at once, so a longer time is asked window by window, newest first,
+  five at most, within 10 s. When the question cannot be answered, or a session that names the
+  file cannot be read, the file is withheld (`mark_unknown`). A holder of the permission is not
   asked it: the reveal is then recorded as `mark_unknown` and the archive is as closed as a
   marked one.
+- **Secret headers**: the farm cuts only the passwords it reported, so for a marked request the
+  values of `Cookie`, `Authorization` and `Proxy-Authorization` in its event read
+  `[withheld: credential]` without the permission (names and order stay).
 
 Ways bytes of a recording leave the API:
 
@@ -90,21 +96,20 @@ Ways bytes of a recording leave the API:
 | `downloadObject` | refused (`grant_required` or `forbidden`), or served and recorded as a reveal |
 | `getSessionReplay` | frame with empty `data_b64` and `withheld` |
 | `getSessionLabEvidence` | reference answer, differences and notes of the request left out, `withheld` |
-| `getSession` | statement, command line and detail texts of an event that still holds a password are removed; `withheld` lists the transactions |
+| `getSession` | statement, command line and detail texts of an event that still holds a password are removed and `withheld` lists the transactions; secret header values are replaced; a holder's read is recorded |
 | `getSessionCustody` | metadata only; each artifact says `withheld` |
 | `getNoveltyCandidate`, `triageNoveltyCandidate` | the example request is left out, `example.withheld` |
 | `createArtifactArchive`, `shareArtifact` with `include_sample` (also when approved) | need the grant; the archive is marked in turn |
 | Lab worker's job input | unchanged: the worker replays the request against an isolated reference |
-| Session search (`searchSessions`, global search, assistant) | without the permission, a filter over event text (`event.*`, free text) skips the events that say `access: credential` or still hold passwords |
-| Test and backtest of a rule draft | such text is removed before the rule sees the event, for every caller (a test run has none to ask) |
+| Session search (`searchSessions`, global search, assistant) | without the permission, a filter over event text (`event.*`, free text) skips the events that say `access: credential` or still hold passwords, and reads secret headers as withheld |
+| Test and backtest of a rule draft, a draft derived from a session | such text and secret header values are removed first, for every caller (a test run has none to ask) |
 | Case evidence bundle, session and list exports, reports, live view, feeds | carry no recording bytes (summaries and indicators only) |
 
 Limits: the mark is a lower bound (a secret nothing recognised stays unmarked). The replay view
 of session B shows a body that is marked in session A and unmarked in B: the farm's contract
 marks per session. A marked lab answer is remembered only once its session was read. A
-disclosure package carries the request the caller pastes, not one read from the server. The one
-question about a captured file fails (and the file is withheld) when its sightings span more
-than the events store searches at once.
+disclosure package carries the request the caller pastes, not one read from the server. A
+captured file seen over more than five windows is withheld.
 
 ## Safety rules (tests in `tests/mod_sessions.rs`)
 

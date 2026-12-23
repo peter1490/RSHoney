@@ -16,8 +16,8 @@
 //!   JavaScript, PDF) is refused the same way;
 //! * only what is identified is served to who has `evidence.download` alone ([`marks::raw`]):
 //!   a session's manifest, a capture of a session with nothing marked, a package the platform
-//!   built. A body of a session is served to nobody; anything else needs
-//!   `credentials.cleartext` and is recorded as a reveal.
+//!   built. Anything else, a body of a session among it, needs `credentials.cleartext` and is
+//!   recorded as a reveal.
 
 use std::collections::HashMap;
 use std::sync::Arc;
