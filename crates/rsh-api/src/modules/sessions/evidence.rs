@@ -919,9 +919,10 @@ fn queued(q: LabReplayRequest) -> LabReplayResult {
 
 async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiError> {
     let sessions = ctx.port::<dyn SessionStore>()?;
-    if sessions.get(id, 1).await?.is_none() {
-        return Err(ApiError::not_found("session"));
-    }
+    let (record, _) = sessions
+        .get(id, MAX_REPLAYED_TRANSACTIONS)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session"))?;
     let port = ctx.port::<dyn LabEvidence>()?;
     let mut replays: Vec<LabReplayResult> = port
         .replays(id, MAX_LAB_REPLAYS)
@@ -971,6 +972,19 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
     } else {
         None
     };
+    // A request the lab was not given says why, rather than what the worker could know.
+    for t in replays.iter_mut().flat_map(|r| &mut r.transactions) {
+        if t.comparison.is_none()
+            && t.reference_response_sha256.is_none()
+            && let Some(Err(why)) = record
+                .transactions
+                .iter()
+                .find(|x| x.id == t.transaction)
+                .map(|x| super::actions::whole_request(&x.event))
+        {
+            t.detail = Some(why);
+        }
+    }
     let mut revealed: Vec<TransactionId> = Vec::new();
     // What the lab noted of a marked request can quote it.
     for r in &mut replays {

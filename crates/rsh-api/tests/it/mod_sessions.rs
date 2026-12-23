@@ -126,6 +126,69 @@ fn act(id: SessionId, action: &str) -> String {
     format!("/api/v1/sessions/{id}/actions/{action}")
 }
 
+/// What the farm says of a request it kept whole.
+fn whole_request_kept() -> Value {
+    json!({"request_sha256": "ab".repeat(32), "request_form": "exact",
+           "request_truncated": false})
+}
+
+/// The lab is given the whole request as the client sent it, or nothing: never the body alone,
+/// a cut request or a rebuilt one.
+#[tokio::test]
+async fn a_replay_takes_only_a_whole_exact_request() {
+    let t = setup().await;
+    let w = &t.w;
+    let c = w.h.contract();
+    let dec = w.h.token("dec", &["deception"]);
+    let whole = "ab".repeat(32);
+    let body = "cd".repeat(32);
+    let with = |capture: Value| {
+        w.session_with(Spec::http(PUBLIC, "/login"), |doc| {
+            doc["rshoney"]["capture"] = capture
+        })
+    };
+    let mut truncated = whole_request_kept();
+    truncated["request_truncated"] = json!(true);
+    let mut rebuilt = whole_request_kept();
+    rebuilt["request_form"] = json!("rebuilt");
+    for (capture, why) in [
+        (
+            json!({"request_body_sha256": body}),
+            "no complete request was kept",
+        ),
+        (
+            json!({"request_body_sha256": body, "request_not_kept": "budget"}),
+            "no room",
+        ),
+        (truncated, "truncated"),
+        (rebuilt, "rebuilt"),
+    ] {
+        let sid = with(capture);
+        let r = w.h.post(&act(sid, "replay_in_lab"), &dec, json!({})).await;
+        assert_eq!(r.code(), "conflict", "{why}: {}", r.text());
+        c.check("runSessionAction", &r);
+        assert!(
+            r.json["detail"].as_str().unwrap().contains(why),
+            "{}",
+            r.text()
+        );
+    }
+    assert!(t.lab.queued.lock().is_empty());
+
+    let mut capture = whole_request_kept();
+    capture["request_body_sha256"] = json!(body);
+    let sid = with(capture);
+    let r = w.h.post(&act(sid, "replay_in_lab"), &dec, json!({})).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    c.check("runSessionAction", &r);
+    assert!(r.json.get("refused").is_none(), "{}", r.text());
+    let queued = t.lab.queued.lock();
+    assert_eq!(
+        queued[0].requests[0].request_sha256.map(|s| s.to_hex()),
+        Some(whole)
+    );
+}
+
 #[tokio::test]
 async fn each_action_needs_its_own_permission() {
     let t = setup().await;
@@ -164,7 +227,10 @@ async fn each_action_needs_its_own_permission() {
         ("hand_over_to_twin", reason.clone(), &deception, &analyst),
     ];
     for (action, body, allowed, refused) in table {
-        let sid = w.session(Spec::http(PUBLIC, "/remote/logincheck").stage(AttackStage::Trigger));
+        let sid = w.session_with(
+            Spec::http(PUBLIC, "/remote/logincheck").stage(AttackStage::Trigger),
+            |doc| doc["rshoney"]["capture"] = whole_request_kept(),
+        );
         if !std::ptr::eq(allowed, refused) {
             let r = w.h.post(&act(sid, action), refused, body.clone()).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{action}: {}", r.text());

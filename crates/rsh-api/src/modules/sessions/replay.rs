@@ -176,7 +176,16 @@ impl MemoryReplaySource {
                 });
                 continue;
             }
-            let request = match t.request_sha256 {
+            // The whole request where it was kept; older events have only its body.
+            let whole = t
+                .event
+                .rshoney
+                .capture
+                .as_ref()
+                .and_then(|c| c.extra.get("request_sha256"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<Sha256Digest>().ok());
+            let request = match whole.or(t.request_sha256) {
                 Some(h) => self.object(&h).await.map(|b| (b, FrameOrigin::Object)),
                 None => None,
             };

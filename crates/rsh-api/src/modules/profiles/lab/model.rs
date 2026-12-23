@@ -101,7 +101,8 @@ pub struct LabRequest {
     pub transaction: TransactionId,
     /// Protocol as recorded (`http`, `https`…).
     pub protocol: String,
-    /// The request bytes in the object store, when they were kept.
+    /// The whole request in the object store, as the client sent it, when it can be
+    /// replayed (absent: not kept whole, truncated or rebuilt).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sha256: Option<Sha256Digest>,
     /// The response the decoy gave.

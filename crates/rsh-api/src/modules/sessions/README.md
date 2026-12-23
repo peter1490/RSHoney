@@ -22,6 +22,13 @@ session actions and replay, which used to be stubs. Status: `complete`.
 
 `end_session` and `hand_over_to_twin` are new values of `SessionAction` (the enum was closed).
 
+`replay_in_lab` gives the lab the whole request as the client sent it
+(`rshoney.capture.request_sha256`, `request_form: exact`, `request_truncated: false`), never
+the body alone. A request that was not kept whole, was cut, or was rebuilt (HTTP/2) is not
+replayed: `refused` names it with the reason (and the lab evidence repeats it), and when
+nothing can be replayed the call answers `conflict` with that reason. Events from before the
+farm kept whole requests have none. The replay view shows the whole request where there is one.
+
 ### `downloadObject` (`GET /api/v1/objects/{sha256}`, `evidence.download`, audited read)
 
 Rule: **only the platform's own recordings and packages leave as raw bytes; captured content

@@ -121,9 +121,14 @@ impl ObjectCatalog for SessionObjectCatalog {
                 else {
                     continue;
                 };
+                let hex = sha256.to_hex();
                 let hit = rec.transactions.iter().any(|t| {
                     t.request_sha256.as_ref() == Some(sha256)
                         || t.response_sha256.as_ref() == Some(sha256)
+                        || t.event.rshoney.capture.as_ref().is_some_and(|c| {
+                            c.extra.get("request_sha256").and_then(|v| v.as_str())
+                                == Some(hex.as_str())
+                        })
                 });
                 if hit {
                     return Ok(Some(ObjectKind::CapturedContent));

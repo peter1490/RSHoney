@@ -146,7 +146,9 @@ async fn a_session(h: &Harness, rows: &[(Option<&str>, Option<&str>)]) -> (Sessi
             doc["network"]["protocol"] = json!("http");
             doc["rshoney"]["decoy"]["profile"] = json!("nginx@1.30.9");
             doc["rshoney"]["capture"] = json!({
-                "request_body_sha256": request,
+                "request_sha256": request,
+                "request_form": "exact",
+                "request_truncated": false,
                 "response_body_sha256": response,
             });
             let e: Event = serde_json::from_value(doc).expect("event shape");
