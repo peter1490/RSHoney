@@ -53,6 +53,9 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
       - run: cargo fmt --all --check
+      # `cargo fmt` follows `mod` items only: files whose module a macro declares (the
+      # modules of rsh-api) are checked here.
+      - run: git ls-files -z 'crates/*.rs' | xargs -0 -n 40 -P 4 rustfmt --edition 2024 --check
 
   clippy:
     name: clippy

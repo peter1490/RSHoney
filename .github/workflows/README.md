@@ -10,7 +10,7 @@
 
 | Job | What fails it |
 |---|---|
-| `rustfmt` | `cargo fmt --all --check` |
+| `rustfmt` | `cargo fmt --all --check`, then `rustfmt --check` on every tracked source file (`cargo fmt` does not see modules that a macro declares) |
 | `clippy` | `cargo clippy --workspace --all-targets --features rsh-farm/all-services --locked -- -D warnings` |
 | `test (x86_64, aarch64)` | `cargo test` of the workspace with `rsh-farm/all-services`, on native x86_64 and arm64 runners, without the performance and scale tests; then any test that skipped itself and is not on the allow list |
 | `network namespace tests` | `crates/rsh-fakenet/tests/netns.sh`, `crates/rsh-edge/tests/netns.sh`: netfilter, TPROXY and packet sockets in containers with their own network namespace |
