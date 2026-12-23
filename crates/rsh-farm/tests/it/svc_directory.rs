@@ -1546,6 +1546,35 @@ async fn kerberos_as_exchange_with_preauthentication_over_udp_and_tcp() {
             .any(|l| l.pointer("/rshoney/line/reply_code") == Some(&serde_json::json!(25)))
     );
     assert!(anomalies(&v, "verdict_mismatch").is_empty(), "{v:?}");
+    // What can be cracked is in its credential event only; the rest of the request stays.
+    let responses: Vec<String> = v
+        .iter()
+        .filter_map(|e| {
+            let bytes = e
+                .pointer("/rshoney/credential/secret/value/response")?
+                .as_array()?;
+            let bytes: Option<Vec<u8>> = bytes
+                .iter()
+                .map(|b| u8::try_from(b.as_u64()?).ok())
+                .collect();
+            Some(hex::encode(bytes?))
+        })
+        .collect();
+    assert_eq!(responses.len(), 3, "{v:?}");
+    let mut cut = 0;
+    for line in &as_lines {
+        let raw = line
+            .pointer("/rshoney/line/raw_hex")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(!raw.is_empty());
+        assert!(
+            responses.iter().all(|r| !raw.contains(r.as_str())),
+            "{line}"
+        );
+        cut += usize::from(raw.contains(&hex::encode("[redacted]")));
+    }
+    assert_eq!(cut, 3, "{as_lines:?}");
     assert_events_valid(&v);
     d.farm.stop().await;
 }

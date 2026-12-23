@@ -445,6 +445,25 @@ impl std::fmt::Debug for Bridge {
     }
 }
 
+/// Whether an integrated-authentication token is more than the opening of an NTLM exchange:
+/// the answer to a challenge can be cracked, and a ticket or another mechanism's token is not
+/// read here.
+fn holds_login(token: &[u8]) -> bool {
+    const SIGNATURE: &[u8] = b"NTLMSSP\0";
+    const NEGOTIATE: &[u8] = &[1, 0, 0, 0];
+    let mut openings = 0u32;
+    for (at, w) in token.windows(SIGNATURE.len()).enumerate() {
+        if w == SIGNATURE {
+            let kind = token.get(at.saturating_add(SIGNATURE.len())..);
+            if !kind.is_some_and(|k| k.starts_with(NEGOTIATE)) {
+                return true;
+            }
+            openings = openings.saturating_add(1);
+        }
+    }
+    openings == 0 && !token.is_empty()
+}
+
 fn hex_capped(b: &[u8]) -> String {
     crate::shared::redact::cut_hex(b, 512)
 }
@@ -542,6 +561,9 @@ impl Bridge {
                 );
                 d.extra
                     .insert("server_token_len".into(), json!(server_token_len));
+                if holds_login(client_token) {
+                    d.extra.insert("access".into(), json!("credential"));
+                }
                 self.emit_db(d, false);
             }
             TdsEventKind::FedAuth { request, token_len } => {

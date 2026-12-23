@@ -748,7 +748,21 @@ async fn integrated_logins_go_through_the_ntlm_persona() {
     for e in &creds {
         assert_eq!(str_at(e, "/user/name"), Some(REPORTING.0), "{e}");
     }
-    assert!(db_commands(&events, "SSPI").len() >= 4);
+    let legs = db_commands(&events, "SSPI");
+    assert!(legs.len() >= 4);
+    // The answer to a challenge is the login: that event says so, the opening does not.
+    for e in &legs {
+        let token = str_at(e, "/rshoney/db/client_token").unwrap_or_else(|| panic!("{e}"));
+        assert_eq!(
+            str_at(e, "/rshoney/db/access") == Some("credential"),
+            token.contains(&hex::encode(b"NTLMSSP\0\x03\0\0\0")),
+            "{e}"
+        );
+    }
+    let marked = legs
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/db/access").is_some());
+    assert_eq!(marked.count(), 2);
     for p in raw_payloads(&farm) {
         assert!(!p.contains(REPORTING.1), "{p}");
     }

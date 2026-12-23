@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use rsh_base::AuthDecision;
+use rsh_base::{AuthDecision, CapturedSecret};
 use rsh_core::event::{CredentialAttempt, Event, LineCommand, LineDetail, Payload};
 use rsh_proto_kerberos::KdcEvent;
 use rsh_proto_kerberos::events::{
@@ -25,6 +25,7 @@ use crate::events::{Basis, Emitter, annotate_response};
 use crate::services::kerberos::auth::{KerberosAuth, SERVICE};
 use crate::shared::honeytokens::NodeHoneytokens;
 use crate::shared::honeytokens::TokenPlace;
+use crate::shared::redact::cut_hex_without;
 use crate::shared::text::{
     EVENT_ITEMS as MAX_EVENT_ITEMS, EVENT_TEXT as MAX_EVENT_TEXT, capped, label_any as label,
 };
@@ -47,6 +48,8 @@ pub struct Item {
 pub struct Pending {
     request: Option<Box<RequestRecord>>,
     notes: Map<String, Value>,
+    /// The responses that the credential events of this request report.
+    reported: Vec<Vec<u8>>,
 }
 
 impl Pending {
@@ -94,10 +97,6 @@ fn verb(kind: RequestKind) -> &'static str {
     }
 }
 
-fn hex_capped(b: &[u8]) -> String {
-    crate::shared::redact::cut_hex(b, MAX_EVENT_TEXT / 2)
-}
-
 fn to_value<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
@@ -112,6 +111,7 @@ impl KdcTelemetry {
     fn line(&self, emitter: &Emitter, p: &mut Pending, reply: Option<&ReplyRecord>) -> Item {
         let req = p.request.take();
         let notes = std::mem::take(&mut p.notes);
+        let reported = std::mem::take(&mut p.reported);
         let verb = req.as_ref().map_or("REPLY", |r| verb(r.kind));
         let client = req
             .as_ref()
@@ -196,7 +196,9 @@ impl KdcTelemetry {
                 r.decode_error.as_ref().map_or(Value::Null, to_value),
             );
             put(x, "shape", json!(capped(&r.shape)));
-            put(x, "raw_hex", json!(hex_capped(&r.raw)));
+            // Its credential event holds the encrypted timestamp, which can be cracked.
+            let raw = cut_hex_without(&r.raw, &reported, MAX_EVENT_TEXT / 2);
+            put(x, "raw_hex", json!(raw));
         }
         if let Some(r) = reply {
             put(
@@ -334,7 +336,14 @@ impl KdcTelemetry {
                 pending.request = Some(r.clone());
             }
             KdcEventKind::Reply(r) => out.push(self.line(emitter, pending, Some(r))),
-            KdcEventKind::Credential(c) => out.extend(self.credential(emitter, c)),
+            KdcEventKind::Credential(c) => {
+                if let CapturedSecret::ChallengeResponse { response, .. } = &c.credential.secret
+                    && pending.reported.len() < MAX_EVENT_ITEMS
+                {
+                    pending.reported.push(response.clone());
+                }
+                out.extend(self.credential(emitter, c));
+            }
             KdcEventKind::Honeytoken(h) => out.push(self.honeytoken(emitter, h)),
             KdcEventKind::TicketIssued(t) => pending.note("tickets_issued", to_value(t)),
             KdcEventKind::TicketPresented(t) => pending.note("tickets_presented", to_value(t)),

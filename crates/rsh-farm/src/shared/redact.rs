@@ -346,6 +346,19 @@ pub fn cut_hex(b: &[u8], max: usize) -> String {
     hex::encode(clean.get(..max).unwrap_or(&clean))
 }
 
+/// [`cut_hex`] of `b` without `reported`: login responses that credential events of the same
+/// request carry. Reading one there takes a reveal, so it is in no other event.
+#[cfg_attr(not(feature = "svc-directory"), allow(dead_code))]
+pub(crate) fn cut_hex_without(b: &[u8], reported: &[Vec<u8>], max: usize) -> String {
+    let mut out = Cow::Borrowed(b);
+    for r in reported.iter().filter(|r| !r.is_empty()) {
+        if out.windows(r.len()).any(|w| w == r.as_slice()) {
+            out = Cow::Owned(replace(&out, r, REDACTED.as_bytes()));
+        }
+    }
+    cut_hex(&out, max)
+}
+
 /// `b` with every persona password of [`MIN_HEX_PASSWORD`] bytes or more replaced.
 fn without(b: &[u8]) -> Cow<'_, [u8]> {
     let all = PASSWORDS.read();
