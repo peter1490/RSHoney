@@ -222,6 +222,14 @@ describe('Card, StatTile, states, Skeleton', () => {
     expect(screen.getByRole('region', { name: 'Top exploits' })).toHaveTextContent('body');
   });
 
+  it('StatTile says there is no value, instead of loading for ever', () => {
+    const { container } = render(
+      <StatTile label="Median hours" value={undefined} previous={3} hint="No miss closed" />,
+    );
+    expect(container).toHaveTextContent('Median hours—No miss closed');
+    expect(container.querySelector('[class*="skeleton"]')).toBeNull();
+  });
+
   it('StatTile shows value, change and link, and keeps its size while loading', () => {
     const { rerender, container } = render(
       <MemoryRouter>

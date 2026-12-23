@@ -370,7 +370,11 @@ export default defineMock((ctx) => {
           .filter((f) => kind === null || f.kind === kind)
           .map((f, index) => ({ ...f, index }));
         const from = req.query.from ?? 0;
-        const limit = Math.min(req.query.limit || 200, 1000);
+        const limit = req.query.limit ?? 100;
+        if (limit < 1 || limit > 500)
+          problem('invalid_parameter', 'limit: between 1 and 500', {
+            errors: [{ location: 'query', field: 'limit', message: 'between 1 and 500' }],
+          });
         const frames = all.slice(from, from + limit);
         return {
           status: 200,

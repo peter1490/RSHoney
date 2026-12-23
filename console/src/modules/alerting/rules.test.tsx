@@ -28,6 +28,14 @@ describe('rule logic editor', () => {
 });
 
 describe('alert rules', () => {
+  it('explains a rule name the API does not know (a rule of a worker file)', async () => {
+    renderApp({ path: paths.alertRule('low.credential-attempt'), roles: ['analyst'] });
+    expect(await screen.findByText('No rule of this name is managed here')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'All alert rules' })).toBeInTheDocument();
+    expect(screen.queryByText('Not found')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+  });
+
   it('lists rules with sort and query in the URL', async () => {
     const user = userEvent.setup();
     const { router } = renderApp({ path: paths.alertRules, roles: ['viewer'] });
