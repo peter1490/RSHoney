@@ -48,9 +48,14 @@ fn bulk_array(items: &[&str]) -> String {
 
 const KEYS: [&str; 3] = ["a", "b", "c"];
 
+/// The timeout of a client that does not wait for ever: more than all the pauses of one run
+/// add up to (24 steps of [`settle`] and one [`sent`] per waiting client, about 4 s), so that
+/// it passes in a [`Act::Tick`] only.
+const SHORT_SECS: u64 = 30;
+
 #[derive(Clone, Debug)]
 enum Act {
-    /// `BLPOP` on these keys, with a short timeout or none.
+    /// `BLPOP` on these keys, with a timeout ([`SHORT_SECS`]) or none.
     Block(Vec<usize>, bool),
     /// `RPUSH` of so many values.
     Push(usize, usize),
@@ -92,7 +97,8 @@ async fn run(acts: Vec<Act>) {
                 let (mut client, task) = join(&h, &p);
                 let mut cmd = vec!["BLPOP"];
                 cmd.extend(keys.iter().map(|&k| KEYS[k]));
-                cmd.push(if short { "1" } else { "0" });
+                let timeout = if short { SHORT_SECS } else { 0 }.to_string();
+                cmd.push(&timeout);
                 client.put(&cmd).await;
                 // Served at once from the first key that holds something.
                 if let Some(&k) = keys.iter().find(|&&k| !lists[k].is_empty()) {
@@ -136,7 +142,7 @@ async fn run(acts: Vec<Act>) {
                 }
             }
             Act::Tick => {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(SHORT_SECS + 1)).await;
                 let mut i = 0;
                 while i < waiting.len() {
                     if waiting[i].short {
@@ -179,6 +185,12 @@ proptest! {
             .expect("runtime")
             .block_on(run(acts));
     }
+}
+
+/// The run that once failed: the pauses for a long queue passed for the short timeout.
+#[tokio::test(start_paused = true)]
+async fn a_long_queue_does_not_use_up_a_timeout() {
+    run((0..14).map(|i| Act::Block(vec![0], i == 2)).collect()).await;
 }
 
 /// A transaction serves those waiting when it is done, not between its commands.
