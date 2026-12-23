@@ -44,6 +44,11 @@ pub use s3::S3ObjectStore;
 pub const OBJECTS_DIR: &str = "sha256/";
 /// Directory of in-flight uploads whose digest is not known yet.
 pub const STAGING_DIR: &str = "staging/";
+/// Suffix, on the key of an object, of the mark that it was offered again while it was already
+/// stored ([`ObjectStoreExt::seen_again`]); captures bucket only. The mark is next to its
+/// object so that whoever may write the object may write it; [`digest_from_key`] reads no
+/// digest from such a key, so no listing takes it for an object.
+pub const SEEN_SUFFIX: &str = ".seen";
 
 /// A stream of object bytes. Streams returned by [`ObjectStoreExt::get_stream`] verify the
 /// digest: the last item is an `Err(StoreError::Integrity)` when the bytes do not match, so a
@@ -142,6 +147,17 @@ pub trait ObjectStoreExt: ObjectStore {
         after: Option<Sha256Digest>,
         limit: usize,
     ) -> BoxFuture<'a, StoreResult<Vec<ObjectInfo>>>;
+
+    /// When an upload last found this object already stored and did not rewrite it (content
+    /// addressed objects are written once). Retention keeps an object that was offered lately:
+    /// the session that offered it may not be known yet. `None` when never, or when the store
+    /// does not record it.
+    fn seen_again<'a>(
+        &'a self,
+        _sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Option<Timestamp>>> {
+        Box::pin(async { Ok(None) })
+    }
 
     /// Sets or clears a legal hold (S3 object lock; the bucket must have it enabled).
     fn set_legal_hold<'a>(

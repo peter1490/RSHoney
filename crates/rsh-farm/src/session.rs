@@ -189,6 +189,22 @@ pub fn actor_for(key: ActorKey, ip: IpAddr) -> Option<String> {
     }
 }
 
+/// Puts the recording on the last event of a session: the digest of its manifest, and that
+/// this node marks the bytes it offers to the store again. Retention deletes no recorded
+/// object while the last event of a recent recording lacks the mark.
+fn recorded(event: &mut Event, manifest_sha256: &str) {
+    let extra = &mut event
+        .rshoney
+        .capture
+        .get_or_insert_with(Capture::default)
+        .extra;
+    extra.insert(
+        "manifest_sha256".into(),
+        serde_json::Value::String(manifest_sha256.to_owned()),
+    );
+    extra.insert("marks_reoffers".into(), serde_json::Value::Bool(true));
+}
+
 /// How a session ended, for callers and tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionOutcome {
@@ -475,15 +491,7 @@ impl Pipeline {
             duration_ns: u64::try_from(duration.as_nanos()).ok(),
         }));
         if let Some(m) = &manifest {
-            event
-                .rshoney
-                .capture
-                .get_or_insert_with(Capture::default)
-                .extra
-                .insert(
-                    "manifest_sha256".into(),
-                    serde_json::Value::String(m.clone()),
-                );
+            recorded(&mut event, m);
         }
         emitter.flush_dropped().await;
         emitter.emit(event).await;
@@ -974,15 +982,7 @@ impl Pipeline {
             event.rshoney.actor = None;
         }
         if let Some(m) = &manifest {
-            event
-                .rshoney
-                .capture
-                .get_or_insert_with(Capture::default)
-                .extra
-                .insert(
-                    "manifest_sha256".into(),
-                    serde_json::Value::String(m.clone()),
-                );
+            recorded(&mut event, m);
         }
         agg.emitter.flush_dropped().await;
         agg.emitter.emit(event).await;

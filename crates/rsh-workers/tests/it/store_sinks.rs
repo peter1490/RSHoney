@@ -17,18 +17,18 @@ use rsh_store::events::{
     SearchQuery, TailPage, TailQuery, TimeRange,
 };
 use rsh_store::health::HealthReport;
-use rsh_store::state::StateStoreExt;
 use rsh_store::state::model::{
     Actor, ActorLink, Alert, AlertStatus, Campaign, CampaignStatus, Feed, Honeytoken, Indicator,
     ObjectRecord, TokenState, TokenTrip,
 };
+use rsh_store::state::{RecordingRow, RecordingStatus, StateStoreExt};
 use rsh_workers::harness::{Harness, TEST_START_UNIX_SECS};
 use rsh_workers::records::{
     AlertAction, AlertRecord, AlertState, Derived, DerivedRecord, FindingRecord, FindingSubject,
     IndicatorRecord, PlacementInfo, TokenTripRecord, TripObservation,
 };
-use rsh_workers::sinks::DerivedStore;
 use rsh_workers::sinks::store::{DocKind, StoreBackends, StoreSinkSettings, StoreSinks};
+use rsh_workers::sinks::{DerivedStore, StoredEvent};
 use serde_json::{Value, json};
 
 fn settings() -> StoreSinkSettings {
@@ -160,6 +160,71 @@ async fn samples_go_through_the_store_doubles_once() {
         sessions.len(),
         sinks.derived.stats().docs_written.load(Ordering::Relaxed)
     );
+}
+
+/// The last event of a session, or of an aggregate of datagrams, writes the row that lets
+/// retention know which recording is whose; a redelivery writes no second one.
+#[tokio::test]
+async fn the_last_event_of_a_session_registers_its_recording_once() {
+    let env = env(23);
+    let backends = StoreBackends::memory(env.clone());
+    let sinks = StoreSinks::build(&backends, env.clone(), &settings()).unwrap();
+    let events = sinks.sinks().events.unwrap();
+    let decoy = support::decoy_id(&env);
+    let (one, many) = (support::session_id(&env), support::session_id(&env));
+    let digest = "AB".repeat(32);
+    let last = |sid: &str, n: u64, manifest: Option<&str>, action: &str| {
+        let base = support::sample(rsh_core::Dataset::Connection);
+        let mut ev = support::readdress(base, sid, "198.51.100.9", &decoy, 5, n);
+        ev.event.action = Some(action.to_owned());
+        ev.rshoney.capture = manifest.map(|m| {
+            let mut capture = rsh_core::event::rshoney::Capture::default();
+            capture
+                .extra
+                .insert("manifest_sha256".into(), Value::String(m.to_owned()));
+            capture
+        });
+        StoredEvent {
+            key: format!("evt:{n}"),
+            event: ev,
+        }
+    };
+    let mut batch = [
+        last(&one, 1, None, "connection-open"),
+        last(&one, 2, Some(&digest), "connection-close"),
+        last(&many, 3, Some(&digest), "datagram-summary"),
+        last(&many, 4, Some("not a digest"), "datagram-summary"),
+    ];
+    // Only the second session's node says that it marks the bytes it offers again.
+    if let Some(capture) = batch[2].event.rshoney.capture.as_mut() {
+        capture
+            .extra
+            .insert("marks_reoffers".into(), Value::Bool(true));
+    }
+    for _ in 0..2 {
+        events.write(&batch).await.unwrap();
+        events.flush().await.unwrap();
+    }
+    let mut rows: Vec<RecordingRow> = backends
+        .state
+        .list_all::<RecordingRow>(vec![], 100)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|v| v.record)
+        .collect();
+    rows.sort_by_key(|r| r.aggregate);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].session_id, one);
+    assert_eq!(rows[1].session_id, many);
+    assert!(!rows[0].aggregate && rows[1].aggregate);
+    assert!(!rows[0].marks_reoffers && rows[1].marks_reoffers);
+    for r in &rows {
+        assert_eq!(r.manifest_sha256, digest.to_lowercase());
+        assert_eq!(r.status, RecordingStatus::Registered);
+        assert_eq!(r.last_event, support::at(5));
+        assert_eq!(r.source_ip.unwrap().to_string(), "198.51.100.9/32");
+    }
 }
 
 /// Throughput of the whole chain (admission, every stage, the commit task, the rsh-store sinks

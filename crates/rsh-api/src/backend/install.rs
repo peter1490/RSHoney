@@ -47,6 +47,7 @@ use crate::modules::exploits::stats::ExploitStats;
 use crate::modules::fleet::delivery::BundleObjects;
 use crate::modules::fleet::health::FleetTelemetry;
 use crate::modules::honeytokens::model::TripStore;
+use crate::modules::live::pins::{MAX_PINS_SCANNED, Pin};
 use crate::modules::overview::ports::{ActivityStats, PlatformSignals};
 use crate::modules::profiles::lab::model::{LabQueueJob, LabSessionRecord, LabWorkerKey};
 use crate::modules::profiles::lab::queue::{LabDoneJob, LabSlot};
@@ -55,6 +56,7 @@ use crate::modules::profiles::ports::FidelityLab;
 use crate::modules::sessions::actions::LabReplayQueue;
 use crate::modules::sessions::evidence::LabEvidence;
 use crate::modules::sessions::model::SessionStore;
+use crate::modules::shared::Resource as _;
 use crate::modules::sharing::ports::PipelineFeeds;
 use crate::modules::system::{Check, ReadinessProbe};
 use crate::modules::world::model::GeneratedWorld;
@@ -268,7 +270,7 @@ impl StoreBackend {
         every: std::time::Duration,
         rebuild_days: u32,
     ) -> Arc<super::retention::StoreRetention> {
-        Arc::new(super::retention::StoreRetention::new(
+        let retention = super::retention::StoreRetention::new(
             self.events.clone(),
             self.shared.state.clone(),
             self.buckets.clone(),
@@ -290,7 +292,15 @@ impl StoreBackend {
             self.env.clone(),
             every,
             rebuild_days,
-        ))
+        );
+        Arc::new(
+            retention.with_recordings(super::retention::RecordingSources {
+                record: self.documents(super::retention::RECORDINGS, 4),
+                pins: self.documents(Pin::KIND, MAX_PINS_SCANNED),
+                built: self.built_objects(),
+                disclosures: self.documents("disclosure_archive", self.limits.max_collection_scan),
+            }),
+        )
     }
 
     /// Health of every store.

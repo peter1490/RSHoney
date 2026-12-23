@@ -132,10 +132,13 @@ async fn serve(mut io: tokio::net::TcpStream, seen: Arc<Mutex<Vec<Seen>>>, scrip
         };
         buf.drain(..head_end + length);
         let (status, body) = script(&request).unwrap_or_else(|| usual(&request));
+        let head_only = request.method == "HEAD";
         seen.lock().push(request);
+        // A HEAD answer says how long the object is and carries none of it.
         let answer = format!(
-            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len()
+            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            if head_only { "" } else { body.as_str() }
         );
         if io.write_all(answer.as_bytes()).await.is_err() {
             return;
@@ -265,6 +268,66 @@ async fn sizes_that_cannot_be_copied_are_refused() {
     let e = s.copy_multipart("a", "b", u64::MAX).await.unwrap_err();
     assert!(matches!(e, StoreError::LimitExceeded { .. }), "{e:?}");
     assert!(kinds(&d).is_empty());
+}
+
+/// The farm's user may write under `sha256/` and `staging/` only (`deploy/compose`): the mark
+/// of a re-offer has to be there, or every upload of bytes the store holds would fail.
+#[tokio::test]
+async fn the_re_offer_mark_is_within_what_the_farm_may_write() {
+    let data = Bytes::from_static(b"a recording");
+    let size = data.len();
+    let d = double(Arc::new(move |r: &Seen| match r.method.as_str() {
+        "HEAD" => Some((200, "x".repeat(size))),
+        "PUT" if !r.path.contains("/sha256/") && !r.path.contains("/staging/") => {
+            Some((403, "<Error><Code>AccessDenied</Code></Error>".into()))
+        }
+        "PUT" => Some((200, String::new())),
+        _ => None,
+    }))
+    .await;
+    store(d.port).put(data.clone()).await.unwrap();
+    let written: Vec<String> = d
+        .seen
+        .lock()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| r.path.clone())
+        .collect();
+    let hex = Sha256Digest::of(&data).to_hex();
+    let bucket = &S3Config::default().buckets.captures;
+    assert_eq!(
+        written,
+        [format!("/{bucket}/sha256/{}/{hex}.seen", &hex[..2])]
+    );
+}
+
+/// A mark that cannot be written must not stop an upload: the object is written again, which
+/// renews the date retention reads.
+#[tokio::test]
+async fn a_refused_re_offer_mark_writes_the_object_again() {
+    let data = Bytes::from_static(b"a recording");
+    let size = data.len();
+    let d = double(Arc::new(move |r: &Seen| match r.method.as_str() {
+        "HEAD" => Some((200, "x".repeat(size))),
+        "PUT" if r.path.ends_with(".seen") => {
+            Some((403, "<Error><Code>AccessDenied</Code></Error>".into()))
+        }
+        "PUT" => Some((200, String::new())),
+        _ => None,
+    }))
+    .await;
+    store(d.port).put(data.clone()).await.unwrap();
+    let written: Vec<(String, String)> = d
+        .seen
+        .lock()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| (r.path.clone(), r.body.clone()))
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert!(written[0].0.ends_with(".seen"));
+    assert_eq!(format!("{}.seen", written[1].0), written[0].0);
+    assert_eq!(written[1].1, "a recording");
 }
 
 /// The same requests against RustFS, with parts small enough to need three of them.

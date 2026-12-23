@@ -118,6 +118,12 @@ async fn tls_http1_matches_golden_and_reports_the_handshake() {
     let key = farm.node().manifest_key();
     rsh_recorder::verify_manifest_json(&bytes, std::slice::from_ref(&key))
         .unwrap_or_else(|e| panic!("manifest: {e}"));
+    // What the workers read to know that this node marks the bytes it offers again.
+    assert_eq!(
+        summary.pointer("/rshoney/capture/marks_reoffers"),
+        Some(&serde_json::Value::Bool(true)),
+        "{summary}"
+    );
     farm.stop().await;
 }
 

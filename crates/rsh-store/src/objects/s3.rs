@@ -30,7 +30,8 @@ use super::lifecycle::{
 };
 use super::{
     ByteStream, MAX_VERSIONS, OBJECTS_DIR, ObjectInfo, ObjectKind, ObjectStoreExt, ObjectVersion,
-    PutOptions, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key, verifying,
+    PutOptions, SEEN_SUFFIX, STAGING_DIR, collect_bounded, digest_from_key, len_u64, object_key,
+    verifying,
 };
 use crate::config::{ObjectLockMode, S3Config, SseConfig};
 use crate::error::{StoreError, StoreResult};
@@ -52,6 +53,8 @@ const COPY_PART: u64 = 1 << 30;
 const MIN_PART: u64 = 5 << 20;
 /// Largest error or XML response read.
 const MAX_XML: usize = 8 << 20;
+/// How old a re-offer mark may be and still do.
+const MARKED_LATELY: Duration = Duration::from_secs(86_400);
 
 /// Object store over the S3 API, bound to the bucket of one [`ObjectKind`].
 /// Cloning is cheap; [`S3ObjectStore::for_kind`] shares the HTTP client.
@@ -470,6 +473,58 @@ impl S3ObjectStore {
         }
     }
 
+    /// The key of the marker of [`ObjectStoreExt::seen_again`].
+    fn seen_key(&self, sha256: &Sha256Digest) -> String {
+        format!("{}{SEEN_SUFFIX}", self.key(sha256))
+    }
+
+    /// Called when a capture is offered that the store already holds. Says so before the
+    /// caller is told it is stored, then looks that it is still there: retention may have been
+    /// about to take it. `false` when it has to be written: it is gone, or the mark cannot be
+    /// written (writing the object again renews its date, which retention reads as well).
+    ///
+    /// A mark of the last day is left as it is: retention reads marks over a week, and on a
+    /// versioned bucket each writing is one more version.
+    async fn found_again(&self, sha256: &Sha256Digest) -> StoreResult<bool> {
+        if self.kind != ObjectKind::Capture {
+            return Ok(true);
+        }
+        let day_ago = Timestamp::now(self.shared.env.as_ref()).checked_sub(MARKED_LATELY);
+        let lately = matches!(
+            self.head_key(&self.seen_key(sha256)).await,
+            Ok(Some((_, Some(at)))) if day_ago.is_some_and(|d| at > d)
+        );
+        if !lately {
+            let marker = Bytes::from_static(b"seen");
+            let digest = Sha256Digest::of(&marker);
+            if let Err(e) = self
+                .put_single(&self.seen_key(sha256), marker, &digest)
+                .await
+            {
+                tracing::warn!(error = %e, "the re-offer mark is refused: the object is written again");
+                return Ok(false);
+            }
+        }
+        Ok(self.head_key(&self.key(sha256)).await?.is_some())
+    }
+
+    /// Removes every version of the mark of a purged object. A mark that stays is harmless.
+    async fn purge_mark(&self, sha256: &Sha256Digest) {
+        let key = self.seen_key(sha256);
+        let removed = async {
+            for v in self.versions_of(&key).await? {
+                match &v.version_id {
+                    Some(id) => self.delete_version(&key, id).await?,
+                    None => self.delete_key(&key).await?,
+                }
+            }
+            StoreResult::Ok(())
+        };
+        if let Err(e) = removed.await {
+            tracing::warn!(error = %e, "the re-offer marker of a purged object stays");
+        }
+    }
+
     async fn require(&self, sha256: &Sha256Digest) -> StoreResult<String> {
         let key = self.key(sha256);
         if self.head_key(&key).await?.is_none() {
@@ -776,7 +831,9 @@ impl S3ObjectStore {
         let key = self.key(&sha256);
         // Content addressing: an object of the right size under the key is this object (a
         // corrupted one is caught on read). Not rewriting it keeps object-lock versions few.
-        if self.head_key(&key).await?.is_some_and(|(s, _)| s == size) {
+        if self.head_key(&key).await?.is_some_and(|(s, _)| s == size)
+            && self.found_again(&sha256).await?
+        {
             return Ok(StoredObject { sha256, size });
         }
         if size >= cfg.multipart_threshold.max(1) && size > cfg.part_size {
@@ -821,7 +878,7 @@ impl S3ObjectStore {
         let mut parts = Parts::new(head.freeze(), body, cfg);
         if let Some(expected) = opts.expected {
             let key = self.key(&expected);
-            if self.head_key(&key).await?.is_some() {
+            if self.head_key(&key).await?.is_some() && self.found_again(&expected).await? {
                 // Stored already: read the body anyway to check the caller's claim.
                 let (digest, size) = parts.drain().await?;
                 if digest != expected {
@@ -843,7 +900,9 @@ impl S3ObjectStore {
         let (sha256, size) = self.multipart(&staging, &mut parts, opts).await?;
         let key = self.key(&sha256);
         let placed = async {
-            if self.head_key(&key).await?.is_some_and(|(s, _)| s == size) {
+            if self.head_key(&key).await?.is_some_and(|(s, _)| s == size)
+                && self.found_again(&sha256).await?
+            {
                 return Ok(());
             }
             if size > COPY_LIMIT {
@@ -1099,6 +1158,18 @@ impl ObjectStoreExt for S3ObjectStore {
         })
     }
 
+    fn seen_again<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, StoreResult<Option<Timestamp>>> {
+        Box::pin(async move {
+            Ok(self
+                .head_key(&self.seen_key(sha256))
+                .await?
+                .and_then(|(_, at)| at))
+        })
+    }
+
     fn delete<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, StoreResult<bool>> {
         Box::pin(async move {
             let key = self.key(sha256);
@@ -1111,6 +1182,11 @@ impl ObjectStoreExt for S3ObjectStore {
                 )));
             }
             self.delete_key(&key).await?;
+            if self.kind == ObjectKind::Capture
+                && let Err(e) = self.delete_key(&self.seen_key(sha256)).await
+            {
+                tracing::warn!(error = %e, "the re-offer marker of a deleted object stays");
+            }
             Ok(true)
         })
     }
@@ -1142,6 +1218,9 @@ impl ObjectStoreExt for S3ObjectStore {
                     None => self.delete_key(&key).await?,
                 }
                 removed = removed.saturating_add(1);
+            }
+            if self.kind == ObjectKind::Capture {
+                self.purge_mark(sha256).await;
             }
             Ok(removed)
         })

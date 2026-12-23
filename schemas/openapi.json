@@ -22345,7 +22345,7 @@
             "type": "string"
           },
           "what": {
-            "description": "The data: `captures` (session recordings).",
+            "description": "The kind of data.",
             "type": "string"
           }
         },
@@ -25531,6 +25531,33 @@
         ],
         "type": "object"
       },
+      "RecordingsView": {
+        "additionalProperties": false,
+        "description": "What no period removes in the captures bucket.",
+        "properties": {
+          "unnamed": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UnnamedObjects"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored objects that no recording or record names, at the last whole count (counted at\nmost daily): recordings from before they were registered or whose last event was lost,\nand files the platform built. They are never deleted."
+          },
+          "unreadable": {
+            "description": "Recordings whose manifest cannot be read: what they name is kept.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "unreadable"
+        ],
+        "type": "object"
+      },
       "ReferenceResponse": {
         "description": "A reference response, served as data.",
         "properties": {
@@ -26584,6 +26611,17 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "recordings": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RecordingsView"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "What the passes know of the session recordings in the captures bucket."
           }
         },
         "required": [
@@ -26641,7 +26679,7 @@
             "type": "integer"
           },
           "captures_days": {
-            "description": "Packet captures of unflagged sessions, days. **Without effect** while `not_covered` of\nthe retention view names `captures`.",
+            "description": "Session recordings, days: those of sessions that no case refers to, that nothing\nfollows or flags and that no alert above low severity names. Each stored file goes when\nno other recording, record or case names it.",
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
@@ -32801,6 +32839,34 @@
         },
         "required": [
           "reason"
+        ],
+        "type": "object"
+      },
+      "UnnamedObjects": {
+        "additionalProperties": false,
+        "description": "A count of the objects that nothing names.",
+        "properties": {
+          "bytes": {
+            "description": "Their size in bytes.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "counted_at": {
+            "$ref": "#/components/schemas/Timestamp",
+            "description": "When the count ended."
+          },
+          "objects": {
+            "description": "Objects.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "objects",
+          "bytes",
+          "counted_at"
         ],
         "type": "object"
       },

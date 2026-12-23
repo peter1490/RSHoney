@@ -77,8 +77,9 @@ pub struct RetentionSettings {
     pub aggregates_days: Option<u32>,
     /// Per-source roll-ups, days.
     pub source_rollup_days: u32,
-    /// Packet captures of unflagged sessions, days. **Without effect** while `not_covered` of
-    /// the retention view names `captures`.
+    /// Session recordings, days: those of sessions that no case refers to, that nothing
+    /// follows or flags and that no alert above low severity names. Each stored file goes when
+    /// no other recording, record or case names it.
     pub captures_days: u32,
     /// The legal period: evidence of a closed case is kept this long after the closure, days.
     /// A case records its date when it is closed.
@@ -337,22 +338,16 @@ pub struct RetentionView {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NotCovered {
-    /// The data: `captures` (session recordings).
+    /// The kind of data.
     pub what: String,
     /// Why, and what that means.
     pub reason: String,
 }
 
-/// What no period, hold or erasure reaches in this build. Recordings stay here until a
-/// component registers them (writes their `objects` rows).
+/// What no period, hold or erasure reaches in this build: nothing by kind. The recordings no
+/// pass can remove are counted in the last pass.
 fn not_covered() -> Vec<NotCovered> {
-    vec![NotCovered {
-        what: "captures".to_owned(),
-        reason: "no component registers session recordings yet: `captures_days` deletes none, \
-                 a legal hold does not lock them and an erasure does not find them; they are \
-                 kept"
-            .to_owned(),
-    }]
+    Vec::new()
 }
 
 /// What expiry deletes, or would delete.
@@ -386,6 +381,34 @@ pub struct RetentionPassView {
     pub held: bool,
     /// What it could not do.
     pub problems: Vec<String>,
+    /// What the passes know of the session recordings in the captures bucket.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recordings: Option<RecordingsView>,
+}
+
+/// What no period removes in the captures bucket.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingsView {
+    /// Recordings whose manifest cannot be read: what they name is kept.
+    pub unreadable: u64,
+    /// Stored objects that no recording or record names, at the last whole count (counted at
+    /// most daily): recordings from before they were registered or whose last event was lost,
+    /// and files the platform built. They are never deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unnamed: Option<UnnamedObjects>,
+}
+
+/// A count of the objects that nothing names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnnamedObjects {
+    /// Objects.
+    pub objects: u64,
+    /// Their size in bytes.
+    pub bytes: u64,
+    /// When the count ended.
+    pub counted_at: Timestamp,
 }
 
 /// What settings would delete.
@@ -454,6 +477,8 @@ pub struct Uncovered {
     pub store: &'static str,
     /// The store's own words, for the log.
     pub error: String,
+    /// What is not covered, when the answer to the caller can name it.
+    pub detail: Option<String>,
 }
 
 /// What the stores can do whether or not retention is applied: keep what cases refer to, and

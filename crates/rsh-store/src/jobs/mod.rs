@@ -74,11 +74,18 @@ use crate::state::{
 
 mod erasure;
 mod expiry;
+mod recordings;
 mod sessions;
 
 pub use expiry::{
     CAPTURES_PER_STEP, CREDENTIAL_ROWS_PER_STEP, CaptureWalk, CredentialWalk, DayDelete,
     EventClass, MAX_DAYS_PER_RUN, StepGate,
+};
+pub use recordings::{
+    LISTING_PATIENCE, LISTINGS_PER_STEP, ListingWalk, MAX_MANIFEST_BYTES, MAX_MANIFEST_OBJECTS,
+    Manifest, ManifestReader, NewRecording, OBJECTS_PER_STEP, RECORDINGS_PER_STEP,
+    RecordingErasure, RecordingExpiryReport, RecordingHold, RecordingWalk, UNREADABLE_AFTER,
+    UPLOAD_GRACE, UnnamedWalk, recordings_since, register_recording,
 };
 pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, UNRECORDED_CUT, alert_key_digest};
 
@@ -97,6 +104,8 @@ pub const MAX_ERASURE_ADDRESSES: u32 = 10_000;
 #[derive(Default)]
 pub struct Buckets<'a> {
     stores: Vec<(ObjectKind, &'a dyn ObjectStoreExt)>,
+    /// How the manifests of recordings in the captures store are read.
+    manifests: Option<&'a dyn ManifestReader>,
 }
 
 impl<'a> Buckets<'a> {
@@ -110,6 +119,18 @@ impl<'a> Buckets<'a> {
         self.stores.retain(|(k, _)| *k != kind);
         self.stores.push((kind, store));
         self
+    }
+
+    /// Says how the manifests of the recordings in the captures store are read. Without it
+    /// the jobs know nothing of recordings: they neither expire nor mark them.
+    pub fn reading(mut self, manifests: &'a dyn ManifestReader) -> Self {
+        self.manifests = Some(manifests);
+        self
+    }
+
+    /// The reader of [`Buckets::reading`].
+    pub fn manifests(&self) -> Option<&'a dyn ManifestReader> {
+        self.manifests
     }
 
     /// The store of `kind`.
@@ -270,6 +291,17 @@ pub struct ErasureReport {
     pub alert_details_rewritten: u64,
     /// History snapshots rewritten (alerts and alert details).
     pub history_rewritten: u64,
+    /// Recordings removed, with the objects that nothing else names.
+    pub recordings_deleted: u64,
+    /// Recordings kept as held case evidence.
+    pub recordings_held: u64,
+    /// Recordings whose manifest has not been read, so whose objects are not known: they are
+    /// kept, and the request is not complete.
+    pub recordings_unlisted: u64,
+    /// Objects of recordings removed.
+    pub recording_objects_deleted: u64,
+    /// Objects left because something else names them, or may.
+    pub recording_objects_kept: u64,
     /// The per-run limit stopped one of the table passes; run the request again.
     pub more: bool,
     /// Where the passes that examine rows go on, when `more`.
@@ -292,6 +324,16 @@ pub struct LegalHoldReport {
     pub storage_missing: u64,
     /// Object-store errors (for example a bucket without object lock).
     pub storage_errors: Vec<String>,
+    /// Object-lock holds set or lifted on the objects of the case's recordings.
+    pub recording_holds_applied: u64,
+    /// Recordings of the case whose manifest has not arrived: their objects are not marked.
+    pub recordings_unlisted: u64,
+    /// Recordings of the case that cannot be read: their objects are not marked.
+    pub recordings_unreadable: u64,
+    /// Sessions of the case that were recorded and whose recording cannot be told.
+    pub recordings_unknown: u64,
+    /// The sessions of the three counts above, the first few.
+    pub recordings_uncovered: Vec<String>,
 }
 
 /// Which cases a question is about.
@@ -764,6 +806,15 @@ impl Jobs<'_> {
             report.objects_deleted += 1;
         }
 
+        // Recordings: the objects of the source's sessions that nothing else needs.
+        let recordings = self.erase_recordings(subject, &held).await?;
+        report.recordings_deleted = recordings.deleted;
+        report.recordings_held = recordings.held;
+        report.recordings_unlisted = recordings.unlisted;
+        report.recording_objects_deleted = recordings.objects_deleted;
+        report.recording_objects_kept = recordings.objects_kept;
+        report.more |= recordings.more;
+
         // Honeytoken trips.
         let trips = self
             .state
@@ -944,6 +995,8 @@ impl Jobs<'_> {
             on,
             ..LegalHoldReport::default()
         };
+        // Buckets without object lock: none of their objects is asked about again.
+        let mut unlockable = Vec::new();
         for v in self.objects_of(&of_case).await? {
             let r = &v.record;
             let desired = on || others.covers(r);
@@ -959,15 +1012,35 @@ impl Jobs<'_> {
             else {
                 continue;
             };
+            if unlockable.contains(&r.kind) {
+                continue;
+            }
             match store.set_legal_hold(&sha, desired).await {
                 Ok(()) => report.storage_holds_applied += 1,
                 Err(StoreError::NotFound { .. }) => report.storage_missing += 1,
                 Err(e) if !e.is_retryable() => {
+                    if matches!(e, StoreError::Rejected(_)) {
+                        unlockable.push(r.kind);
+                    }
                     if report.storage_errors.len() < 20 {
                         report.storage_errors.push(e.to_string());
                     }
                 }
                 Err(e) => return Err(e),
+            }
+        }
+        let recordings = self
+            .mark_recordings(&of_case.references.sessions, on, &others)
+            .await?;
+        report.recording_holds_applied = recordings.applied;
+        report.recordings_unlisted = recordings.unlisted;
+        report.recordings_unreadable = recordings.unreadable;
+        report.recordings_unknown = recordings.unknown;
+        report.recordings_uncovered = recordings.uncovered;
+        report.storage_missing += recordings.missing;
+        for e in recordings.errors {
+            if report.storage_errors.len() < 20 {
+                report.storage_errors.push(e);
             }
         }
         self.audit("case.legal_hold", "Case", &case.to_string(), &report)

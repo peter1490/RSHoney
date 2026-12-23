@@ -62,6 +62,12 @@ Verification: `verify_manifest_json(bytes, &[TrustedKey])`, `verify_manifest`,
 (any order; a crash duplicate is reported in `orphans` rather than as a fork),
 `verify_artifacts(&manifest, &dyn ObjectSource)`, `manifest_sha256`, `to_canonical_json`.
 
+Retention: `manifest_refs(bytes) -> Result<ManifestRefs, RefsError>` returns the session id
+and the digests of the stored artifacts a manifest names, and nothing else of it. It takes at
+most `MAX_MANIFEST_BYTES` and `MAX_MANIFEST_ARTIFACTS`, refuses other formats and unknown
+fields, does not check the signature, and skips timestamps (`time` 0.3 panics on some of them
+in builds with overflow checks).
+
 Lower-level building blocks, all public: `pcapng::PcapngBuffer` (SHB/IDB/EPB/DSB encoder,
 sans-IO), `synth::TcpSynth` (lazy per-packet TCP synthesis), `synth::udp_datagram`,
 `synth::MergeByTime`, `synth::SynthCursor` (`TcpSynth::cursor`, `TcpSynth::resume`: continue a

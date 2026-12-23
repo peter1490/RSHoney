@@ -2,6 +2,7 @@
 //! rows, a page of captures. The caller of a step holds the rules lock ([`super`]) for that
 //! step only, and for an event delete until the events store says it is finished.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use rsh_base::BoxFuture;
@@ -585,6 +586,14 @@ impl Jobs<'_> {
     /// would delete now, under this policy and with the same evidence spared. Nothing is
     /// deleted. Roll-up rows are aggregates and are not counted.
     pub async fn expiry_preview(&self) -> StoreResult<ExpiryPreview> {
+        self.expiry_preview_keeping(&BTreeSet::new()).await
+    }
+
+    /// [`Jobs::expiry_preview`] with the sessions that are flagged, whose recordings stay.
+    pub async fn expiry_preview_keeping(
+        &self,
+        flagged: &BTreeSet<String>,
+    ) -> StoreResult<ExpiryPreview> {
         let p = self.policy;
         let now = self.state.now();
         // A set of its own: a count never changes what a delete under way reads.
@@ -626,6 +635,15 @@ impl Jobs<'_> {
             }
             preview.captures = walk.report.deleted;
             preview.more = walk.report.more;
+            if self.objects.manifests().is_some() {
+                let mut walk = self.recording_walk();
+                while !walk.done() {
+                    self.expire_recordings_step(&mut walk, true, flagged, None)
+                        .await?;
+                }
+                preview.captures = preview.captures.saturating_add(walk.report.deleted);
+                preview.more |= walk.report.more;
+            }
         }
         Ok(preview)
     }

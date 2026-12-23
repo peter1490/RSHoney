@@ -48,6 +48,9 @@ use serde_json::{Value, json};
 
 const RET: &str = "/api/v1/admin/retention";
 
+#[path = "retention_recordings.rs"]
+mod recordings;
+
 struct World {
     env: Arc<TestEnv>,
     backend: Arc<StoreBackend>,
@@ -3035,10 +3038,10 @@ async fn retention_does_not_run_where_a_delete_cannot_be_seen_to_end() {
     w.retention.prepare(true).await.unwrap();
 }
 
-/// The retention page cannot say that recordings go after `captures_days`: nothing registers
-/// them yet, and the view and the preview say so.
+/// The view and the preview name nothing that retention does not reach: recordings are
+/// registered, so `captures_days` acts on them.
 #[tokio::test]
-async fn the_view_and_the_preview_say_that_recordings_are_not_covered() {
+async fn the_view_and_the_preview_name_no_data_left_uncovered() {
     let w = world().await;
     let ada = w.h.token("ada", &["admin"]);
     for (operation, path) in [
@@ -3048,9 +3051,6 @@ async fn the_view_and_the_preview_say_that_recordings_are_not_covered() {
         let r = w.h.get(path, &ada).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.text());
         w.h.contract().check(operation, &r);
-        let left = &r.json["not_covered"];
-        assert_eq!(left[0]["what"], "captures", "{}", r.text());
-        let why = left[0]["reason"].as_str().unwrap();
-        assert!(why.contains("they are kept"), "{why}");
+        assert!(r.json.get("not_covered").is_none(), "{}", r.text());
     }
 }

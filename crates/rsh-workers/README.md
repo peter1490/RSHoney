@@ -199,6 +199,15 @@ windows: they have no effect on such an instance.
   rsh-store deduplicates on `(timestamp, event.id)`; an event without an id is stored with the
   pipeline's idempotency key as `event.id`. A write the store refuses for good (an invalid row)
   becomes a `rejected_event` document holding the reason and the already-protected event.
+- **Recordings.** The last event of a session, or of a `datagram-summary`, names the manifest
+  of its recording (`rshoney.capture.manifest_sha256`). The event sink writes one
+  `recordings` row for it (session, aggregate or not, digest, event time, source address,
+  and `rshoney.capture.marks_reoffers`: absent from the events of earlier farm nodes, and
+  rsh-store deletes no recorded object while a recent row lacks it)
+  before it queues the event; a failure fails the write. A redelivery writes nothing. No
+  object is read here. rsh-store's jobs list the row and expire, hold and erase recordings
+  with it. An event that never reaches the sink leaves its objects unnamed: they are counted
+  and never deleted. Upgrade every worker before retention of captures is applied.
 - **Derived records** are written as keyed documents (the generic form below) and, where a
   typed rsh-store entity fits, projected onto it. Row ids are UUIDv7 derived from the record's
   idempotency key and time, so a replay writes the same rows; updates are read-merge-write with

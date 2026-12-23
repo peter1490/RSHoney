@@ -33,6 +33,10 @@
 //! * **What is not expired.** The session, visit, finding, source-link and alert rows of the
 //!   state store: the policy names no period for them. The audit log is never deleted.
 
+mod recordings;
+
+pub use recordings::{RECORDINGS, RecordingSources, RecordingsRecord};
+
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -45,7 +49,7 @@ use rsh_core::{AlertId, CaseId, Timestamp};
 use rsh_store::events::EventStore;
 use rsh_store::jobs::{
     Buckets as JobBuckets, CaptureWalk, CredentialExpiryReport, CredentialWalk, DownsampleReport,
-    EventClass, ExpiryPreview, Jobs, StepGate,
+    EventClass, ExpiryPreview, Jobs, RecordingExpiryReport, StepGate,
 };
 use rsh_store::objects::{ObjectKind, ObjectStoreExt};
 use rsh_store::retention::{RetentionPolicy, Transition};
@@ -241,6 +245,7 @@ impl PassRecord {
             }),
             held: self.held,
             problems: self.problems.clone(),
+            recordings: None,
         }
     }
 }
@@ -320,6 +325,8 @@ pub struct StoreRetention {
     state: Arc<dyn StateStore>,
     buckets: Buckets,
     baseline: RetentionPolicy,
+    /// What the recordings part of a pass reads.
+    recordings: Option<RecordingSources>,
     passes: Arc<dyn Repository<PassRecord>>,
     cases: Arc<dyn Repository<Case>>,
     /// The stored settings, once the server runs.
@@ -438,6 +445,7 @@ struct Tally {
     credentials: CredentialExpiryReport,
     rows: CredentialWalk,
     captures: CaptureWalk,
+    recordings: RecordingExpiryReport,
 }
 
 /// Asked before each delete of a page of captures.
@@ -512,6 +520,7 @@ impl StoreRetention {
             state,
             buckets,
             baseline,
+            recordings: None,
             passes,
             cases,
             settings: OnceLock::new(),
@@ -649,7 +658,9 @@ impl StoreRetention {
         Jobs {
             events: self.events.as_ref(),
             state: self.state.as_ref(),
-            objects: JobBuckets::new().with(ObjectKind::Capture, captures),
+            objects: JobBuckets::new()
+                .with(ObjectKind::Capture, captures)
+                .reading(&recordings::Manifests),
             policy,
             actor: ACTOR,
         }
@@ -1061,6 +1072,11 @@ impl StoreRetention {
             }
             problems.extend(self.reconcile(&policy).await);
         }
+        self.list_recordings(lease, &policy, &mut problems).await?;
+        // Says when recordings were first looked at, whether this pass deletes or counts.
+        if let Err(e) = self.recordings_counting().await {
+            problems.push(format!("recordings not counted: {e}"));
+        }
         let last = previous.as_ref().and_then(|p| p.periods);
         let shortened = record
             .periods
@@ -1085,11 +1101,9 @@ impl StoreRetention {
             .is_empty();
         if counting {
             // Deletes nothing, so it holds nobody up.
-            let preview = self
-                .jobs(&policy)
-                .expiry_preview()
-                .await
-                .map_err(|e| e.to_string())?;
+            let preview = self.recordings_preview(&policy).await?;
+            self.recording_problems(&policy, &RecordingExpiryReport::default(), &mut problems)
+                .await;
             record.counted_at = counted_at;
             record.would_delete = Some(counts(preview));
         } else if let Err(e) = self.events.delete_preconditions().await {
@@ -1121,6 +1135,9 @@ impl StoreRetention {
                     failed = Some(e);
                 }
             }
+        }
+        if !lost && let Err(e) = self.count_unnamed(lease, &policy, &mut problems).await {
+            problems.push(format!("stored objects not counted: {e}"));
         }
         record.finished_at = self.now();
         record.problems = problems.into_iter().take(MAX_REASONS).map(reason).collect();
@@ -1173,6 +1190,7 @@ impl StoreRetention {
             },
             rows: CredentialWalk::default(),
             captures: jobs.capture_walk(),
+            recordings: RecordingExpiryReport::default(),
         };
         let end = self
             .steps(settings, lease, &jobs, record, problems, &mut tally)
@@ -1183,9 +1201,12 @@ impl StoreRetention {
             mut credentials,
             rows,
             captures,
+            recordings,
         } = tally;
         record.records_deleted = rows.deleted;
-        record.captures_deleted = captures.report.deleted;
+        record.captures_deleted = captures.report.deleted.saturating_add(recordings.deleted);
+        record.more |= recordings.more;
+        self.recording_problems(policy, &recordings, problems).await;
         record.more |= rows.more || captures.report.more;
         problems.extend(captures.report.failures.iter().cloned());
         if captures.report.failed > 0 {
@@ -1201,6 +1222,7 @@ impl StoreRetention {
             jobs.record_credential_expiry(&credentials).await,
             jobs.record_downsample(&events).await,
             jobs.record_capture_expiry(&captures.report).await,
+            jobs.record_recording_expiry(&recordings).await,
         ];
         for e in written.into_iter().filter_map(Result::err) {
             problems.push(format!("not written to the audit log: {e}"));
@@ -1349,6 +1371,21 @@ impl StoreRetention {
                 problems.push(format!("expired captures not deleted: {e}"));
                 break;
             }
+        }
+        self.mark(began, "session recordings past their period")
+            .await?;
+        match self
+            .expire_recordings(
+                settings,
+                lease,
+                &record.settings,
+                problems,
+                &mut tally.recordings,
+            )
+            .await?
+        {
+            PassEnd::Done => {}
+            end => return Ok(end),
         }
         if self.halting() {
             return Ok(PassEnd::Stopped);
@@ -1795,6 +1832,7 @@ impl RetentionGuard for StoreRetention {
                 move |e: rsh_store::StoreError| Uncovered {
                     store,
                     error: e.to_string(),
+                    detail: None,
                 }
             };
             self.token_trip_rows(Some(case))
@@ -1802,6 +1840,7 @@ impl RetentionGuard for StoreRetention {
                 .map_err(|error| Uncovered {
                     store: "state store",
                     error,
+                    detail: None,
                 })?;
             let jobs = self.jobs_for_objects(&self.baseline);
             // From here on every delete of events spares what the case refers to, one that was
@@ -1816,6 +1855,11 @@ impl RetentionGuard for StoreRetention {
                     .await
                     .map_err(of("events store"))?;
             }
+            // Held or not, the case's sessions have their recordings' rows from here on: no
+            // pass takes what they name before it has read them.
+            jobs.register_case_recordings(case)
+                .await
+                .map_err(of("state store or captures bucket"))?;
             let row = self
                 .state
                 .get::<CaseRow>(case)
@@ -1835,6 +1879,7 @@ impl RetentionGuard for StoreRetention {
                         "stored objects carry no legal hold of their own"
                     );
                 }
+                recordings::covered(&report)?;
             }
             Ok(())
         })
@@ -1877,15 +1922,18 @@ impl RetentionGuard for StoreRetention {
         Box::pin(async move {
             let policy = policy_of(s);
             policy.validate()?;
-            self.jobs(&policy)
-                .expiry_preview()
-                .await
-                .map(counts)
-                .map_err(|e| e.to_string())
+            self.recordings_preview(&policy).await.map(counts)
         })
     }
 
     fn last_pass(&self) -> BoxFuture<'_, Result<Option<RetentionPassView>, String>> {
-        Box::pin(async move { Ok(self.previous().await?.map(|p| p.view())) })
+        Box::pin(async move {
+            let Some(pass) = self.previous().await? else {
+                return Ok(None);
+            };
+            let mut view = pass.view();
+            view.recordings = self.recordings_view().await?;
+            Ok(Some(view))
+        })
     }
 }
