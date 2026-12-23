@@ -257,6 +257,30 @@ def main():
         return bool(during), f"{len(during)} session events while the attack ran ({len(follower.events)} in all)"
     check("live.stream_during_attack", live)
 
+    # A capture of a session with a credential holds the password as the attacker sent it: refused
+    # to the development key, served to a person of the intel role (the grant adds no role)
+    # while an administrator's grant lasts.
+    recorded = [s for s in sessions if s.get("capture_sha256") and s.get("credential_count")]
+
+    def withheld():
+        if not recorded:
+            return False, "no recorded session with a credential"
+        try:
+            recording_streams(api, recorded[0], {})
+            return False, f"the capture of {recorded[0]['id']} was served without a grant"
+        except demolib.ApiError as e:
+            return e.status == 403 and e.code() == "grant_required", f"refused: HTTP {e.status} {e.code()} (session {recorded[0]['id']})"
+    check("recording.withheld_without_grant", withheld)
+
+    admin = demolib.Api(API, demolib.oidc_login(API, "admin@rsh-dev.test"))
+    intel = demolib.Api(API, demolib.oidc_login(API, "intel@rsh-dev.test"))
+    grant = admin.post("/api/v1/admin/grants", {
+        "principal": intel.get("/api/v1/auth/whoami")["id"],
+        "permission": "credentials.cleartext",
+        "reason": "local demo: compare the recordings with what the attack sent",
+        "expires_at": iso(datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(minutes=30)),
+    })
+
     cache = {}
     for proto in PROTOCOLS:
         port = ports[proto]
@@ -275,7 +299,7 @@ def main():
                 return False, "no session with a recording"
             seen = []
             for s in rec:
-                _, streams = recording_streams(api, s, cache)
+                _, streams = recording_streams(intel, s, cache)
                 seen.extend(streams)
             if proto == "ssh":
                 hits = [x for x in seen if x.startswith(b"SSH-2.0-")]
@@ -285,6 +309,15 @@ def main():
             matched = sum(1 for c in sent if base64.b64decode(c["sent_b64"]) in seen)
             return matched == len(sent), f"{len(rec)} recordings downloaded; {matched}/{len(sent)} connections' bytes found exactly as sent"
         check(f"recording.{proto}", recording)
+
+    def grant_ends():
+        admin.request("DELETE", f"/api/v1/admin/grants/{grant['id']}", headers={"If-Match": grant["etag"]})
+        try:
+            recording_streams(intel, recorded[0], {})
+            return False, "the capture is still served after the grant was revoked"
+        except demolib.ApiError as e:
+            return e.status == 403, f"revoked, then refused: HTTP {e.status} {e.code()}"
+    check("recording.withheld_after_grant", grant_ends)
 
     # Credentials: every attempt the attack made, captured with its outcome.
     attempts = api.list_all("/api/v1/credentials/attempts", **{"from": window})

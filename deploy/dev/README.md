@@ -272,7 +272,8 @@ API reserves to people (two Dex users sign in with authorization code + PKCE).
 | --- | --- |
 | `live.stream_during_attack` | `GET /api/v1/live/sessions` (server-sent events) delivered decoy sessions while the attack ran |
 | `session.<protocol>` | sessions exist for each of the seven protocols |
-| `recording.<protocol>` | the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
+| `recording.withheld_without_grant`, `recording.withheld_after_grant` | the capture of a session with a credential is refused to the development key, and again once the grant below is revoked |
+| `recording.<protocol>` | to a person of the intel role with a named grant for `credentials.cleartext`: the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
 | `credentials.captured` | every attempt the attack made is captured, right ones `accepted`, wrong ones not |
 | `credentials.one_record_per_attempt` | one stored attempt per attempt made (known gap: a MySQL plugin switch counts twice; both secrets are kept on purpose) |
 | `credentials.patterns_served`, `.directory_matches_served`, `.honey_credentials_served` | the API serves the attack's credential patterns, the directory matches of the names tried and the use of the planted credential |
@@ -313,9 +314,8 @@ It does not prove:
 
 ### Verified (2026-12-23, macOS arm64, Docker 29.10.2)
 
-`demo.sh e2e` from empty volumes on the merged tree: 30 passed, 0 failed, 1
-known gap (the MySQL double count), 1 skipped (the console's dependencies were
-not installed). On a disk that does not tell `KILL` from `kill`, as macOS's by
+`demo.sh e2e` from empty volumes on the merged tree: 33 passed, 0 failed, 1
+known gap (the MySQL double count), 0 skipped. On a disk that does not tell `KILL` from `kill`, as macOS's by
 default, the farm had held every decoy: its kill file and its kill directory now
 have different names.
 
