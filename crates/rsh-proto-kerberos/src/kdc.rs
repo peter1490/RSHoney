@@ -34,14 +34,14 @@ use crate::msg::{
     flags,
 };
 use crate::persona::{
-    Delay, EData, ErrorAction, FlagRules, HintEtypes, KdcPersona, KeyExpiration, LastReqValue,
-    Outcome, PaHint, Preference, Presence, RealmSource, ReplyName, SnameSource, StateCheck,
-    TicketEtypeChoice, UnknownClient, UsecMode,
+    Delay, EData, ErrorAction, ErrorCase, FlagRules, HintEtypes, KdcPersona, KeyExpiration,
+    LastReqValue, NoClientKey, Outcome, PaHint, PacBuffer, Preference, Presence, RealmSource,
+    RenewPolicy, ReplyName, SnameSource, StateCheck, TicketEtypeChoice, UnknownClient, UsecMode,
 };
 use crate::principal::{
     KeySource, Lookup, PlantedKeys, PlantedPassword, Principal, PrincipalKind, PrincipalState,
 };
-use crate::state::{IssuedTicket, ticket_fingerprint};
+use crate::state::{CachedReply, IssuedTicket, ticket_fingerprint};
 use crate::time::KerberosTime;
 
 /// Protocol name passed to `AuthPolicy`.
@@ -230,6 +230,30 @@ impl Answer {
     }
 }
 
+/// The digest a repeated request is recognised by.
+fn request_digest(raw: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    sha2::Sha256::digest(raw).into()
+}
+
+impl Answer {
+    /// The reply to a repeated request.
+    fn from_cached(c: CachedReply) -> Self {
+        Self {
+            issued: !c.pending.is_empty(),
+            bytes: Some(c.bytes),
+            outcome: c.outcome,
+            action: c.action,
+            message: c.message,
+            error_code: c.error_code,
+            delay_ms: 0,
+            too_big: false,
+            dropped: false,
+            on_sent: c.pending,
+        }
+    }
+}
+
 /// Emits the reply record and the events that depend on delivery.
 pub(crate) fn report(ctx: &Ctx<'_>, ans: &mut Answer) {
     ctx.emit(KdcEventKind::Reply(ReplyRecord {
@@ -267,6 +291,8 @@ pub(crate) struct ErrCtx {
     fast: Option<FastState>,
     /// The AS-REQ as received, kept when a reply must carry its checksum.
     raw_request: Option<Vec<u8>>,
+    /// The request being answered is a TGS-REQ (`errors.tgs` applies).
+    tgs: bool,
 }
 
 /// Whose key material hints describe.
@@ -350,18 +376,18 @@ fn s2kparams(e: Etype, subj: &HintSubject, p: Presence) -> Option<Vec<u8>> {
     let default = e.default_iterations()?;
     let n = subj.iterations.unwrap_or(default);
     match p {
-        Presence::Always => Some(n.to_be_bytes().to_vec()),
+        Presence::Always | Presence::AllTypes => Some(n.to_be_bytes().to_vec()),
         Presence::NonDefault if n != default => Some(n.to_be_bytes().to_vec()),
         _ => None,
     }
 }
 
 fn salt_for(e: Etype, subj: &HintSubject, p: Presence) -> Option<Vec<u8>> {
-    if !e.uses_salt() {
+    if !e.uses_salt() && p != Presence::AllTypes {
         return None;
     }
     match p {
-        Presence::Always => Some(subj.salt.clone()),
+        Presence::Always | Presence::AllTypes => Some(subj.salt.clone()),
         Presence::NonDefault if !subj.default_salt => Some(subj.salt.clone()),
         _ => None,
     }
@@ -425,6 +451,14 @@ fn build_hints(
                 }
             }
             PaHint::Empty { pa_type } => out.push(PaData::new(*pa_type, Vec::new())),
+            PaHint::EmptyIfKey { pa_type } => {
+                let has_key = subj.is_some_and(|s| {
+                    !hint_etypes(ctx, HintEtypes::ClientOrder, s, client).is_empty()
+                });
+                if has_key {
+                    out.push(PaData::new(*pa_type, Vec::new()));
+                }
+            }
             PaHint::Raw { pa_type, hex } => {
                 out.push(PaData::new(*pa_type, hex::decode(hex).unwrap_or_default()))
             }
@@ -440,6 +474,15 @@ fn build_hints(
 
 /// The persona's answer for `outcome`.
 pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
+    error_answer(ctx, ectx, outcome, None)
+}
+
+/// The persona's answer for the condition `case`, or else its answer for `outcome`.
+fn error_case(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome, case: ErrorCase) -> Answer {
+    error_answer(ctx, ectx, outcome, Some(case))
+}
+
+fn error_answer(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome, case: Option<ErrorCase>) -> Answer {
     let p = ctx.persona;
     let mut ans = Answer {
         bytes: None,
@@ -453,7 +496,11 @@ pub(crate) fn error(ctx: &Ctx<'_>, ectx: &ErrCtx, outcome: Outcome) -> Answer {
         issued: false,
         on_sent: Vec::new(),
     };
-    let Some(spec) = p.error(outcome) else {
+    let Some(spec) = case
+        .and_then(|c| p.errors.cases.get(&c))
+        .or_else(|| ectx.tgs.then(|| p.errors.tgs.get(&outcome)).flatten())
+        .or_else(|| p.error(outcome))
+    else {
         return ans;
     };
     ans.action = spec.action;
@@ -815,6 +862,8 @@ fn etype_signals(ctx: &Ctx<'_>, etypes: &[i32]) {
 
 /// Processes one KDC message. `max_reply` bounds the reply (datagrams).
 pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>) -> Answer {
+    let lookaside = ctx.persona.transport.lookaside.as_ref();
+    let mut request_key = None;
     let mut dec = ctx.decoder();
     let decoded = decode_message(&mut dec, raw);
     let (deviations, _) = dec.take_anomalies();
@@ -862,7 +911,32 @@ pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>)
                 None,
             ))));
             ectx.set_request(&req.body);
-            if kind == RequestKind::AsReq {
+            ectx.tgs = kind == RequestKind::TgsReq;
+            if let Some(cfg) = lookaside {
+                let key = request_digest(raw);
+                if let Some(cached) =
+                    ctx.handler
+                        .state()
+                        .replay(cfg, &key, ctx.mono_secs(), max_reply)
+                {
+                    ctx.emit(KdcEventKind::Extension(ExtensionRecord {
+                        kind: "retransmission",
+                        detail: hex::encode(key.get(..8).unwrap_or_default()),
+                        honoured: true,
+                    }));
+                    let ans = Answer::from_cached(cached);
+                    return finish(ctx, &ectx, ans, max_reply);
+                }
+                request_key = Some(key);
+            }
+            let mismatch = (req.msg_type != i64::from(req.app_tag)).then_some(if ectx.tgs {
+                ErrorCase::TgsMsgType
+            } else {
+                ErrorCase::AsMsgType
+            });
+            if let Some(case) = mismatch.filter(|c| ctx.persona.errors.cases.contains_key(c)) {
+                error_case(ctx, &ectx, Outcome::Malformed, case)
+            } else if kind == RequestKind::AsReq {
                 if wants_enc_pa_rep(ctx.persona) {
                     ectx.raw_request = Some(raw.to_vec());
                 }
@@ -905,6 +979,11 @@ pub(crate) async fn process(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>)
             error(ctx, &ectx, Outcome::MsgTypeUnsupported)
         }
     };
+    if let (Some(cfg), Some(key)) = (lookaside, request_key) {
+        ctx.handler
+            .state()
+            .remember_reply(cfg, key, ctx.mono_secs(), &ans, max_reply);
+    }
     finish(ctx, &ectx, ans, max_reply)
 }
 
@@ -1050,6 +1129,18 @@ enum Target {
     Service(Arc<Principal>),
 }
 
+/// Whether two names are the same under the persona's case rule.
+fn same_name(p: &KdcPersona, a: &[&[u8]], b: &[&[u8]]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            if p.names.case_insensitive {
+                x.eq_ignore_ascii_case(y)
+            } else {
+                x == y
+            }
+        })
+}
+
 fn is_krbtgt_for_us(p: &KdcPersona, n: &PrincipalName) -> Option<bool> {
     let parts = n.parts();
     let [first, second] = parts.as_slice() else {
@@ -1071,7 +1162,27 @@ fn resolve_target(ctx: &Ctx<'_>, sname: &PrincipalName, from_as: bool) -> Result
     let p = ctx.persona;
     match is_krbtgt_for_us(p, sname) {
         Some(true) => return Ok(Target::Tgt),
-        Some(false) => return Err(Outcome::CrossRealmRefused),
+        // `krbtgt/<other realm>`: a trust the directory holds is a service like any other
+        // when the persona says so.
+        Some(false) => {
+            return ctx
+                .handler
+                .principals()
+                .find(
+                    &sname.parts(),
+                    Lookup::Service {
+                        by_account_name: false,
+                    },
+                    p.names.case_insensitive,
+                )
+                .filter(|s| {
+                    p.names.issue_trust_tickets
+                        && s.state == PrincipalState::Active
+                        && s.kind != PrincipalKind::TicketGranting
+                })
+                .map(Target::Service)
+                .ok_or(Outcome::CrossRealmRefused);
+        }
         None => {}
     }
     // Password-change clients get their `kadmin/changepw` ticket from the AS: without it
@@ -1347,7 +1458,12 @@ async fn as_exchange(
     }
     let (Some(cname), Some(sname)) = (&body.cname, &body.sname) else {
         ctx.anomaly(AnomalyKind::Malformed, "AS-REQ without cname or sname");
-        return error(ctx, ectx, Outcome::Malformed);
+        let case = if body.cname.is_none() {
+            ErrorCase::AsMissingCname
+        } else {
+            ErrorCase::AsMissingSname
+        };
+        return error_case(ctx, ectx, Outcome::Malformed, case);
     };
     etype_signals(ctx, &body.etypes);
     if body.kdc_options.has(flags::POSTDATED) {
@@ -1515,10 +1631,6 @@ async fn as_exchange(
         &body.etypes,
         |e| pr.etypes.contains(&e),
     );
-    let Some(reply_etype) = reply_etype else {
-        capture_without_verdict(ctx, req, ectx, &username, &realm_disp, ws.clone(), &pr);
-        return error(ctx, ectx, Outcome::EtypeUnsupported);
-    };
     let lockout = p.lockout.as_ref();
     let locked = ctx
         .handler
@@ -1533,6 +1645,26 @@ async fn as_exchange(
     let st = state_outcome(eff_state).filter(|o| {
         !(*o == Outcome::PasswordExpired && p.kpasswd.ticket.expired_password && is_changepw(sname))
     });
+    let refused = match p.as_exchange.no_client_key {
+        NoClientKey::Refuse => reply_etype.is_none(),
+        // The session key type is settled first; a client without a key of a requested type
+        // is refused further down.
+        NoClientKey::AfterPreauth => session_choice(ctx, &body.etypes, |e| match &target {
+            Target::Tgt => tgs_accepts(ctx, e),
+            Target::Service(s) => s.etypes.contains(&e),
+        })
+        .is_none(),
+    };
+    if refused {
+        capture_without_verdict(ctx, req, ectx, &username, &realm_disp, ws.clone(), &pr);
+        // With `no_client_key: after_preauth` an account state that shows before
+        // pre-authentication also shows before the encryption type is judged.
+        let early = st.filter(|_| {
+            p.as_exchange.no_client_key == NoClientKey::AfterPreauth
+                && p.as_exchange.state_check == StateCheck::BeforePreauth
+        });
+        return error(ctx, ectx, early.unwrap_or(Outcome::EtypeUnsupported));
+    }
 
     let keys = principal_keys(ctx, &pr);
     let verdict = match enc_ts {
@@ -1609,6 +1741,14 @@ async fn as_exchange(
     }
     let Some(keys) = keys else {
         return error(ctx, ectx, Outcome::ClientWithoutKey);
+    };
+    let Some(reply_etype) = reply_etype else {
+        return error_case(
+            ctx,
+            ectx,
+            Outcome::EtypeUnsupported,
+            ErrorCase::AsNoClientKey,
+        );
     };
     let Some(client_key) = keys.get(reply_etype) else {
         return error(ctx, ectx, Outcome::ClientWithoutKey);
@@ -1716,8 +1856,28 @@ fn capture_without_verdict(
     });
 }
 
-fn requested(opts: &KerberosFlags, b: u32) -> bool {
-    opts.has(b) || (b == flags::RENEWABLE && opts.has(flags::RENEWABLE_OK))
+/// Whether the request asks for a renewable ticket, given the end time it gets. `till` is
+/// the request's own value (zero: none).
+fn wants_renewable(policy: RenewPolicy, opts: &KerberosFlags, till: i64, endtime: i64) -> bool {
+    opts.has(flags::RENEWABLE)
+        || (opts.has(flags::RENEWABLE_OK)
+            && (policy == RenewPolicy::AtLeastEndtime || till > endtime))
+}
+
+/// The renew-till a renewable ticket asks for, before the parent ticket's and the persona's
+/// limits.
+fn wanted_renew_till(
+    policy: RenewPolicy,
+    opts: &KerberosFlags,
+    rtime: Option<&KerberosTime>,
+    till: i64,
+    endtime: i64,
+) -> i64 {
+    match policy {
+        RenewPolicy::AtLeastEndtime => rtime.map_or(till, infinite).max(endtime),
+        RenewPolicy::AsRequested if opts.has(flags::RENEWABLE) => rtime.map_or(i64::MAX, infinite),
+        RenewPolicy::AsRequested => till,
+    }
 }
 
 /// Ticket flags from persona rules. `mask` limits the flags that need the parent ticket's
@@ -1728,6 +1888,7 @@ fn ticket_flags(
     preauth: bool,
     canonicalized: bool,
     mask: Option<u32>,
+    renewable: bool,
 ) -> u32 {
     let consent = bit(flags::FORWARDABLE) | bit(flags::PROXIABLE) | bit(flags::RENEWABLE);
     let mut f = 0u32;
@@ -1735,7 +1896,12 @@ fn ticket_flags(
         f |= bit(*b);
     }
     for b in &rules.on_request {
-        if requested(opts, *b) {
+        let asked = if *b == flags::RENEWABLE {
+            renewable
+        } else {
+            opts.has(*b)
+        };
+        if asked {
             let allowed = mask.is_none_or(|m| bit(*b) & consent == 0 || m & bit(*b) != 0);
             if allowed {
                 f |= bit(*b);
@@ -1830,7 +1996,16 @@ fn pac_for(
     requested: Option<bool>,
 ) -> Option<PacFor> {
     let cfg = ctx.persona.tickets.pac.as_ref()?;
-    principal.pac.as_ref()?;
+    // A PAC that names no account is built for any principal.
+    let names_account = cfg.buffers.iter().any(|b| {
+        matches!(
+            b,
+            PacBuffer::LogonInfo | PacBuffer::UpnDnsInfo | PacBuffer::Requestor
+        )
+    });
+    if names_account {
+        principal.pac.as_ref()?;
+    }
     let wanted = if is_tgt {
         cfg.in_tgt
     } else {
@@ -1881,11 +2056,21 @@ fn ticket_lifetime(p: &KdcPersona, sname: Option<&PrincipalName>, is_tgt: bool) 
     if is_tgt {
         return p.tickets.tgt_lifetime_secs;
     }
-    p.kpasswd
+    let longest = p
+        .kpasswd
         .ticket
         .lifetime_secs
         .filter(|_| sname.is_some_and(is_changepw))
-        .unwrap_or(p.tickets.service_lifetime_secs)
+        .unwrap_or(p.tickets.service_lifetime_secs);
+    let Some(name) = sname else {
+        return longest;
+    };
+    let asked = joined(name);
+    p.tickets
+        .service_max_life
+        .iter()
+        .find(|(n, _)| n.as_bytes().eq_ignore_ascii_case(&asked))
+        .map_or(longest, |(_, l)| longest.min(*l))
 }
 
 /// Whether `sname` is the password-change service of RFC 3244.
@@ -1910,7 +2095,8 @@ fn pac_entry(
     let kdc_key = pac_kdc_key(ctx)?;
     let built = match source {
         PacSource::Build(pf) => {
-            let identity = pf.principal.pac.as_ref()?;
+            let unnamed = crate::pac::PacIdentity::default();
+            let identity = pf.principal.pac.as_ref().unwrap_or(&unnamed);
             // PAC_CLIENT_INFO names the client exactly as the ticket does.
             let client_name = String::from_utf8_lossy(&joined(cname)).into_owned();
             let subject = crate::pac::PacSubject {
@@ -2100,16 +2286,24 @@ fn build_rep(ctx: &Ctx<'_>, iss: Issue<'_>) -> Result<(Vec<u8>, String), ReplyFa
                 &ts.encode(),
                 ctx.env,
             )?;
-            padata.push(PaData::new(
-                pa::PA_ENCRYPTED_CHALLENGE,
-                EncryptedData {
-                    etype: kdc_key.etype().id(),
-                    kvno: None,
-                    cipher,
-                    extra: Vec::new(),
-                }
-                .encode(),
-            ));
+            let at = if p.fast.as_ref().is_some_and(|f| f.challenge_first) {
+                0
+            } else {
+                padata.len()
+            };
+            padata.insert(
+                at,
+                PaData::new(
+                    pa::PA_ENCRYPTED_CHALLENGE,
+                    EncryptedData {
+                        etype: kdc_key.etype().id(),
+                        kvno: None,
+                        cipher,
+                        extra: Vec::new(),
+                    }
+                    .encode(),
+                ),
+            );
         }
         let armor = &state.armor_key;
         let (now, micros) = ctx.now();
@@ -2170,6 +2364,26 @@ fn ticket_etype(ctx: &Ctx<'_>, client: &[i32], has: impl Fn(Etype) -> bool) -> O
     }
 }
 
+/// The session key type: among the permitted types the client offered, the first (by the
+/// persona's preference) that the service accepts or that every service is assumed to accept.
+fn session_choice(ctx: &Ctx<'_>, client: &[i32], accepts: impl Fn(Etype) -> bool) -> Option<Etype> {
+    let e = &ctx.persona.encryption;
+    let permitted = e.session_etypes.as_deref().unwrap_or(&e.supported);
+    choose(e.session_etype, permitted, client, |t| {
+        accepts(t) || e.session_assumed.contains(&t)
+    })
+}
+
+/// Whether the ticket-granting service has a key of type `e`.
+fn tgs_accepts(ctx: &Ctx<'_>, e: Etype) -> bool {
+    ctx.persona
+        .encryption
+        .tgs_etypes
+        .as_ref()
+        .is_none_or(|l| l.contains(&e))
+        && ctx.handler.state().secrets().tgt_key(e).is_some()
+}
+
 /// Service key material: the decoy's own keys for the ticket-granting service, planted keys
 /// for a service.
 enum ServiceKeys {
@@ -2187,7 +2401,7 @@ impl ServiceKeys {
 
     fn supports(&self, ctx: &Ctx<'_>, e: Etype) -> bool {
         match self {
-            Self::Tgs => ctx.handler.state().secrets().tgt_key(e).is_some(),
+            Self::Tgs => tgs_accepts(ctx, e),
             Self::Planted(p, k) => p.etypes.contains(&e) && k.get(e).is_some(),
         }
     }
@@ -2240,12 +2454,7 @@ fn issue_as(
     let Some(tk_etype) = ticket_etype(ctx, &body.etypes, |e| svc.supports(ctx, e)) else {
         return error(ctx, ectx, Outcome::EtypeUnsupported);
     };
-    let Some(session_etype) = choose(
-        p.encryption.session_etype,
-        &p.encryption.supported,
-        &body.etypes,
-        |e| svc.supports(ctx, e),
-    ) else {
+    let Some(session_etype) = session_choice(ctx, &body.etypes, |e| svc.supports(ctx, e)) else {
         return error(ctx, ectx, Outcome::EtypeUnsupported);
     };
     let Some(ticket_key) = svc.get(ctx, tk_etype) else {
@@ -2255,7 +2464,7 @@ fn issue_as(
     let lifetime = ticket_lifetime(p, body.sname.as_ref(), is_tgt);
     let till = infinite(&body.till);
     let endtime = till.min(now.saturating_add(i64::from(lifetime)));
-    if endtime <= now {
+    if endtime <= now && !(p.tickets.past_endtime && till <= now) {
         return error(ctx, ectx, Outcome::NeverValid);
     }
     let rules = if is_tgt {
@@ -2280,25 +2489,29 @@ fn issue_as(
         }
     };
     let canonicalized = canonicalize && reply_cname == canonical;
+    let policy = p.tickets.renew_policy;
     let mut fl = ticket_flags(
         rules,
         &body.kdc_options,
         preauthenticated,
         canonicalized,
         None,
+        wants_renewable(policy, &body.kdc_options, body.till.unix, endtime),
     );
     let renew_till = if fl & bit(flags::RENEWABLE) != 0 && p.tickets.max_renew_secs > 0 {
-        let wanted = body.rtime.as_ref().map_or(till, infinite);
-        Some(
-            wanted
-                .max(endtime)
-                .min(now.saturating_add(i64::from(p.tickets.max_renew_secs))),
-        )
+        let wanted = wanted_renew_till(
+            policy,
+            &body.kdc_options,
+            body.rtime.as_ref(),
+            till,
+            endtime,
+        );
+        Some(wanted.min(now.saturating_add(i64::from(p.tickets.max_renew_secs))))
     } else {
         fl &= !bit(flags::RENEWABLE);
         None
     };
-    let sname = if is_tgt {
+    let sname = if is_tgt && !p.names.tgt_sname_as_requested {
         ctx.krbtgt()
     } else {
         body.sname.clone().unwrap_or_else(|| ctx.krbtgt())
@@ -2337,24 +2550,34 @@ fn issue_as(
                 }
                 build_hints(ctx, &hints, Some(&subject), &[reply_etype.id()])
             },
-            encrypted_pa_data: p.as_exchange.encrypted_pa_data.as_ref().map(|h| {
-                // The checksum entry is written only for clients that asked for it.
-                let hints: Vec<PaHint> = h
-                    .iter()
-                    .filter(|h| enc_pa_rep || !matches!(h, PaHint::ReqEncPaRep { .. }))
-                    .cloned()
-                    .collect();
-                build_hints(ctx, &hints, Some(&subject), &body.etypes)
-            }),
+            encrypted_pa_data: p
+                .as_exchange
+                .encrypted_pa_data
+                .as_ref()
+                .filter(|_| enc_pa_rep || !p.as_exchange.encrypted_pa_data_on_request)
+                .map(|h| {
+                    // The checksum entry is written only for clients that asked for it.
+                    let hints: Vec<PaHint> = h
+                        .iter()
+                        .filter(|h| enc_pa_rep || !matches!(h, PaHint::ReqEncPaRep { .. }))
+                        .cloned()
+                        .collect();
+                    build_hints(ctx, &hints, Some(&subject), &body.etypes)
+                }),
             enc_pa_rep: enc_pa_rep
                 .then(|| enc_pa_rep_type(p).zip(ectx.raw_request.clone()))
                 .flatten(),
             fast: ectx.fast.clone(),
-            key_expiration: match p.tickets.key_expiration {
-                KeyExpiration::Omit => None,
-                KeyExpiration::Fixed(t) => Some(t),
-                KeyExpiration::AfterSecs(s) => Some(now.saturating_add(i64::from(s))),
-            },
+            key_expiration: p
+                .kpasswd
+                .ticket
+                .expired_key_expiration
+                .filter(|_| pr.state == PrincipalState::PasswordExpired)
+                .or(match p.tickets.key_expiration {
+                    KeyExpiration::Omit => None,
+                    KeyExpiration::Fixed(t) => Some(t),
+                    KeyExpiration::AfterSecs(s) => Some(now.saturating_add(i64::from(s))),
+                }),
             pac: pac_for(ctx, pr, is_tgt, pac_request(ctx, req)).map(PacSource::Build),
         },
     );
@@ -2423,14 +2646,14 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     etype_signals(ctx, &body.etypes);
     let Some(pa_tgs) = req.padata_of(pa::PA_TGS_REQ) else {
         ctx.anomaly(AnomalyKind::Malformed, "TGS-REQ without PA-TGS-REQ");
-        return error(ctx, ectx, Outcome::Malformed);
+        return error_case(ctx, ectx, Outcome::Malformed, ErrorCase::TgsNoApReq);
     };
     let mut dec = ctx.decoder();
     let ap = match ApReq::decode_bytes(&mut dec, &pa_tgs.value, 0) {
         Ok(a) => a,
         Err(e) => {
             ctx.anomaly(AnomalyKind::Malformed, format!("PA-TGS-REQ: {e}"));
-            return error(ctx, ectx, Outcome::Malformed);
+            return error_case(ctx, ectx, Outcome::Malformed, ErrorCase::TgsBadApReq);
         }
     };
     let t = &ap.ticket;
@@ -2449,6 +2672,12 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     };
     if !(p.realm_matches(&t.realm.bytes) && is_krbtgt_for_us(p, &t.sname) == Some(true)) {
         reject_ticket(ctx, rec, TicketRejection::NotTgt);
+        if p.tgs_exchange.name_client_of_service_tickets
+            && let Some(etp) = decrypt_ticket(ctx, &ap)
+        {
+            ectx.cname = Some(etp.cname);
+            ectx.crealm = Some(etp.crealm.bytes);
+        }
         return error(ctx, ectx, Outcome::TicketNotTgt);
     }
     let Some(tgt_key) =
@@ -2518,14 +2747,31 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     }
     match &auth.cksum {
         None if p.tgs_exchange.require_checksum => {
-            return error(ctx, ectx, Outcome::ChecksumInvalid);
+            return error_case(
+                ctx,
+                ectx,
+                Outcome::ChecksumInvalid,
+                ErrorCase::TgsChecksumMissing,
+            );
         }
         None => {}
         Some(c) => {
             if c.cksumtype == crypto::RSA_MD5 || c.cksumtype == skey.etype().checksum_type() {
                 match crypto::verify_checksum(c.cksumtype, &skey, 6, &body.raw, &c.checksum) {
                     Ok(true) => {}
-                    _ => return error(ctx, ectx, Outcome::ChecksumInvalid),
+                    _ => {
+                        let length = crypto::checksum(c.cksumtype, &skey, 6, &[]).map(|v| v.len());
+                        return if length.is_ok_and(|n| n != c.checksum.len()) {
+                            error_case(
+                                ctx,
+                                ectx,
+                                Outcome::ChecksumInvalid,
+                                ErrorCase::TgsChecksumLength,
+                            )
+                        } else {
+                            error(ctx, ectx, Outcome::ChecksumInvalid)
+                        };
+                    }
                 }
             } else if p.tgs_exchange.accept_unverifiable_checksum {
                 ctx.anomaly(
@@ -2615,14 +2861,42 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     }
     let forwarded = opts.has(flags::FORWARDED);
     let proxy = opts.has(flags::PROXY);
+    let rules = p.tgs_exchange.option_server_rules;
     if forwarded || proxy {
-        let consent = (!forwarded || etp.flags.has(flags::FORWARDABLE))
-            && (!proxy || etp.flags.has(flags::PROXIABLE));
-        let honoured = p.tgs_exchange.forward == crate::persona::Allow::Allow && consent;
+        let allowed = p.tgs_exchange.forward == crate::persona::Allow::Allow;
+        let case = if forwarded && !etp.flags.has(flags::FORWARDABLE) {
+            Some(ErrorCase::TgsNotForwardable)
+        } else if proxy && !etp.flags.has(flags::PROXIABLE) {
+            Some(ErrorCase::TgsNotProxiable)
+        } else if rules
+            && proxy
+            && body
+                .sname
+                .as_ref()
+                .is_some_and(|n| is_krbtgt_for_us(p, n).is_some())
+        {
+            Some(ErrorCase::TgsProxyTgt)
+        } else {
+            None
+        };
+        let honoured = allowed && case.is_none();
         ext("forward", hex::encode(&opts.bits), honoured);
         if !honoured {
-            return error(ctx, ectx, Outcome::ForwardRefused);
+            return match case {
+                Some(c) => error_case(ctx, ectx, Outcome::ForwardRefused, c),
+                None => error(ctx, ectx, Outcome::ForwardRefused),
+            };
         }
+    }
+    if rules
+        && (forwarded || proxy || renew)
+        && body
+            .sname
+            .as_ref()
+            .is_some_and(|n| !same_name(p, &n.parts(), &t.sname.parts()))
+    {
+        ext("option_server", hex::encode(&opts.bits), false);
+        return error_case(ctx, ectx, Outcome::BadOption, ErrorCase::TgsServerMismatch);
     }
     if renew {
         let honoured = p.tgs_exchange.renew == crate::persona::Allow::Allow
@@ -2635,7 +2909,12 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     }
 
     if !p.realm_matches(&body.realm.bytes) {
-        return error(ctx, ectx, Outcome::CrossRealmRefused);
+        return error_case(
+            ctx,
+            ectx,
+            Outcome::CrossRealmRefused,
+            ErrorCase::TgsWrongRealm,
+        );
     }
     let Some(sname) = &body.sname else {
         ctx.anomaly(AnomalyKind::Malformed, "TGS-REQ without sname");
@@ -2662,6 +2941,15 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         Err(o) => return error(ctx, ectx, o),
     };
     let sname = referral.as_ref().unwrap_or(sname);
+    let asked = joined(sname);
+    if !renew
+        && p.tgs_exchange
+            .initial_only
+            .iter()
+            .any(|n| n.as_bytes().eq_ignore_ascii_case(&asked))
+    {
+        return error_case(ctx, ectx, Outcome::Policy, ErrorCase::TgsInitialOnly);
+    }
     if !renew
         && is_changepw(sname)
         && let Some(o) = p.kpasswd.ticket.tgs
@@ -2678,12 +2966,7 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
     let Some(tk_etype) = ticket_etype(ctx, &body.etypes, |e| svc.supports(ctx, e)) else {
         return error(ctx, ectx, Outcome::EtypeUnsupported);
     };
-    let Some(session_etype) = choose(
-        p.encryption.session_etype,
-        &p.encryption.supported,
-        &body.etypes,
-        |e| svc.supports(ctx, e),
-    ) else {
+    let Some(session_etype) = session_choice(ctx, &body.etypes, |e| svc.supports(ctx, e)) else {
         return error(ctx, ectx, Outcome::EtypeUnsupported);
     };
     let Some(ticket_key) = svc.get(ctx, tk_etype) else {
@@ -2703,15 +2986,15 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         )
     } else {
         let end = till.min(now.saturating_add(lifetime)).min(etp.endtime.unix);
-        let rt = if requested(opts, flags::RENEWABLE)
+        let policy = p.tickets.renew_policy;
+        let rt = if wants_renewable(policy, opts, body.till.unix, end)
             && etp.flags.has(flags::RENEWABLE)
             && p.tickets.max_renew_secs > 0
         {
-            let wanted = body.rtime.as_ref().map_or(till, infinite);
+            let wanted = wanted_renew_till(policy, opts, body.rtime.as_ref(), till, end);
             let parent = etp.renew_till.as_ref().map_or(i64::MAX, |r| r.unix);
             Some(
                 wanted
-                    .max(end)
                     .min(parent)
                     .min(now.saturating_add(i64::from(p.tickets.max_renew_secs))),
             )
@@ -2720,16 +3003,25 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
         };
         (end, rt)
     };
-    if endtime <= now {
+    if endtime <= now && !(p.tickets.past_endtime && !renew && till <= now) {
         return error(ctx, ectx, Outcome::NeverValid);
     }
     let rules = if is_tgt {
-        &p.tickets.tgt_flags
+        p.tickets
+            .tgs_tgt_flags
+            .as_ref()
+            .unwrap_or(&p.tickets.tgt_flags)
     } else {
-        &p.tickets.service_flags
+        p.tickets
+            .tgs_service_flags
+            .as_ref()
+            .unwrap_or(&p.tickets.service_flags)
     };
     let mut fl = if renew {
-        etp.flags.value()
+        p.tgs_exchange
+            .renew_flags
+            .iter()
+            .fold(etp.flags.value(), |f, b| f | bit(*b))
     } else {
         ticket_flags(
             rules,
@@ -2737,6 +3029,7 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
             etp.flags.has(flags::PRE_AUTHENT),
             false,
             Some(etp.flags.value()),
+            wants_renewable(p.tickets.renew_policy, opts, body.till.unix, endtime),
         )
     };
     if forwarded {
@@ -2777,7 +3070,9 @@ async fn tgs_exchange(ctx: &Ctx<'_>, req: &KdcReq, ectx: &mut ErrCtx) -> Answer 
             }),
             flags: fl,
             authtime: etp.authtime.unix,
-            starttime: p.tickets.starttime.then_some(now),
+            starttime: (p.tickets.starttime
+                || (p.tickets.starttime_if_later && now > etp.authtime.unix))
+                .then_some(now),
             endtime,
             renew_till,
             caddr: if forwarded || proxy {
@@ -2936,21 +3231,42 @@ fn in_domain(host: &[u8], domain: &[u8]) -> bool {
 // Password change
 // ---------------------------------------------------------------------------------------------
 
-/// Processes one password-change message. Password changes are never performed: every
-/// request gets the persona's failure result.
-pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>) -> Answer {
-    let p = ctx.persona;
-    let k = &p.kpasswd;
-    let mut ectx = ErrCtx::default();
+/// `kadmin/changepw` as this decoy writes it.
+fn changepw_name(p: &KdcPersona, name_type: i32) -> PrincipalName {
     let tag = p.encoding.string_tag;
-    ectx.sname = Some(PrincipalName {
-        name_type: 2,
+    PrincipalName {
+        name_type,
         components: vec![
             KString::with_tag(tag, b"kadmin"),
             KString::with_tag(tag, b"changepw"),
         ],
         extra: Vec::new(),
-    });
+    }
+}
+
+/// The answer of the password-change port to a transport-level condition.
+pub(crate) fn kpasswd_transport_error(ctx: &Ctx<'_>, outcome: Outcome) -> Answer {
+    let ectx = ErrCtx {
+        sname: ctx
+            .persona
+            .kpasswd
+            .sname_type
+            .map(|t| changepw_name(ctx.persona, t)),
+        ..ErrCtx::default()
+    };
+    let ans = error(ctx, &ectx, outcome);
+    finish(ctx, &ectx, ans, None)
+}
+
+/// Processes one password-change message. Password changes are never performed: every
+/// request gets the persona's failure result.
+pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize>) -> Answer {
+    let p = ctx.persona;
+    let k = &p.kpasswd;
+    let ectx = ErrCtx {
+        sname: Some(changepw_name(p, k.sname_type.unwrap_or(2))),
+        ..ErrCtx::default()
+    };
     let mut record = KpasswdRecord {
         version: None,
         ap_req_len: 0,
@@ -2972,6 +3288,8 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
         return finish(ctx, &ectx, ans, max_reply);
     }
     let mut result = &k.malformed;
+    // The request could not be read at all (`kpasswd.malformed_action` applies).
+    let mut unread = true;
     match crate::msg::kpasswd::parse(raw) {
         Err(e) => {
             request.decode_error = Some(e.clone());
@@ -2987,13 +3305,27 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
                     format!("declared {} received {}", frame.declared_length, raw.len()),
                 );
             }
+            let version_served = k
+                .accepted_versions
+                .as_ref()
+                .is_none_or(|v| v.contains(&frame.version));
+            if !version_served {
+                ctx.anomaly(
+                    AnomalyKind::KpasswdFraming,
+                    format!("version {:#06x}", frame.version),
+                );
+            }
+            let readable = version_served && !(k.strict_length && frame.length_mismatch);
             let mut dec = ctx.decoder();
-            match ApReq::decode_bytes(&mut dec, &frame.ap_req, 0) {
+            let ap = ApReq::decode_bytes(&mut dec, &frame.ap_req, 0);
+            // A request that is not served is still looked at for the record.
+            match ap {
                 Err(e) => {
                     request.decode_error = Some(e.clone());
                     ctx.anomaly(AnomalyKind::Malformed, format!("kpasswd AP-REQ: {e}"));
                 }
-                Ok(ap) => {
+                Ok(ap) if readable => {
+                    unread = false;
                     let t = &ap.ticket;
                     record.ticket_service =
                         Some(format!("{}@{}", t.sname.display(), t.realm.display()));
@@ -3002,7 +3334,7 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
                         .state()
                         .find_ticket(&ticket_fingerprint(&t.enc_part.cipher));
                     // Only tickets this decoy could have issued can verify: its own keys.
-                    let etp = kpasswd_ticket(ctx, &ap);
+                    let etp = decrypt_ticket(ctx, &ap);
                     record.verified = etp.is_some();
                     record.client = etp
                         .as_ref()
@@ -3049,11 +3381,33 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
                         }
                     }
                 }
+                Ok(ap) => {
+                    record.ticket_service = Some(format!(
+                        "{}@{}",
+                        ap.ticket.sname.display(),
+                        ap.ticket.realm.display()
+                    ));
+                }
             }
         }
     }
     ctx.emit(KdcEventKind::Request(Box::new(request)));
     record.result_code = result.code;
+    if unread && k.malformed_action != ErrorAction::Reply {
+        ctx.emit(KdcEventKind::Kpasswd(record));
+        return Answer {
+            bytes: None,
+            outcome: None,
+            action: k.malformed_action,
+            message: "kpasswd_reply",
+            error_code: None,
+            delay_ms: 0,
+            too_big: false,
+            dropped: false,
+            issued: false,
+            on_sent: Vec::new(),
+        };
+    }
     let priv_bytes = priv_reply
         .as_ref()
         .and_then(|ch| kpasswd_priv_reply(ctx, ch, result, k.reply_version));
@@ -3092,7 +3446,7 @@ pub(crate) fn process_kpasswd(ctx: &Ctx<'_>, raw: &[u8], max_reply: Option<usize
         ctime: None,
         cusec: None,
         stime: KerberosTime::format(now, micros, p.encoding.time_precision),
-        susec: match p.encoding.susec {
+        susec: match k.susec.unwrap_or(p.encoding.susec) {
             UsecMode::Zero => 0,
             UsecMode::Random => ctx.random_u32() % 1_000_000,
             UsecMode::Clock => micros,
@@ -3159,11 +3513,12 @@ struct ChangeRequest {
     ctime: KerberosTime,
     cusec: u32,
     seq_number: Option<u32>,
+    subkey: Option<EncryptionKey>,
 }
 
-/// The ticket of a password-change AP-REQ, decrypted with the decoy's ticket-granting key or
-/// with the planted key of its service. Whether it may change a password is up to the caller.
-fn kpasswd_ticket(ctx: &Ctx<'_>, ap: &ApReq) -> Option<EncTicketPart> {
+/// The ticket of an AP-REQ, decrypted with the decoy's ticket-granting key or with the
+/// planted key of its service. What it may be used for is up to the caller.
+fn decrypt_ticket(ctx: &Ctx<'_>, ap: &ApReq) -> Option<EncTicketPart> {
     let t = &ap.ticket;
     let e = Etype::from_id(t.enc_part.etype)?;
     let p = ctx.persona;
@@ -3263,6 +3618,7 @@ fn kpasswd_change(
         ctime: auth.ctime,
         cusec: auth.cusec,
         seq_number: auth.seq_number,
+        subkey: auth.subkey,
     })
 }
 
@@ -3318,8 +3674,8 @@ fn kpasswd_priv_reply(
     let enc_rep = crate::msg::EncApRepPart {
         ctime: ch.ctime.clone(),
         cusec: ch.cusec,
-        subkey: None,
-        seq_number: ch.seq_number.map(|_| seq),
+        subkey: ch.subkey.clone().filter(|_| change.echo_subkey),
+        seq_number: (change.always_seq_number || ch.seq_number.is_some()).then_some(seq),
     };
     let rep_cipher = crypto::encrypt_with_env(&ch.session, 12, &enc_rep.encode(), ctx.env).ok()?;
     let ap_rep = crate::msg::ApRep {
@@ -3348,9 +3704,9 @@ fn kpasswd_priv_reply(
     });
     let part = crate::msg::EncKrbPrivPart {
         user_data: crate::msg::kpasswd::result_data(result.code, result.text.as_bytes()),
-        timestamp: Some(ctx.time(now)),
-        usec: Some(micros),
-        seq_number: ch.seq_number.map(|_| seq),
+        timestamp: (!change.no_priv_timestamp).then(|| ctx.time(now)),
+        usec: (!change.no_priv_timestamp).then_some(micros),
+        seq_number: (change.always_seq_number || ch.seq_number.is_some()).then_some(seq),
         s_address,
         r_address: None,
     };

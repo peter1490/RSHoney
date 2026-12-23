@@ -240,6 +240,12 @@ pub struct FastConfig {
     pub invalid_armor: Outcome,
     /// Outcome for a critical FAST option the façade does not implement.
     pub unsupported_option: Outcome,
+    /// Write `preauth_padata` before `error_padata` instead of after it.
+    #[serde(default)]
+    pub preauth_padata_first: bool,
+    /// Write the KDC's encrypted challenge before the reply padata instead of after it.
+    #[serde(default)]
+    pub challenge_first: bool,
 }
 
 /// Realm configuration.
@@ -359,6 +365,17 @@ pub struct EncryptionConfig {
     pub session_etype: Preference,
     /// Choice of the ticket type.
     pub ticket_etype: TicketEtypeChoice,
+    /// Types the ticket-granting service has keys for: ticket-granting tickets and their
+    /// session keys use these. Absent: every supported type.
+    #[serde(default)]
+    pub tgs_etypes: Option<Vec<Etype>>,
+    /// Types permitted as a session key, whatever keys the service has. Absent: the supported
+    /// types.
+    #[serde(default)]
+    pub session_etypes: Option<Vec<Etype>>,
+    /// Types every service is taken to accept as a session key even without a key of that type.
+    #[serde(default)]
+    pub session_assumed: Vec<Etype>,
 }
 
 /// How an AS-REQ for an unknown client name is answered.
@@ -403,6 +420,14 @@ pub struct NameConfig {
     pub reply_cname: ReplyName,
     /// name-type of the ticket-granting service name in tickets this KDC issues.
     pub krbtgt_name_type: i32,
+    /// Name the ticket-granting service of an AS-REP and its ticket as the request did
+    /// (name-type and spelling), instead of with `krbtgt_name_type`.
+    #[serde(default)]
+    pub tgt_sname_as_requested: bool,
+    /// Issue tickets for `krbtgt/<other realm>` when the directory holds it (a trust), like for
+    /// any service; otherwise `cross_realm_refused`.
+    #[serde(default)]
+    pub issue_trust_tickets: bool,
 }
 
 /// Hint material for a name that does not exist (indistinguishable mode).
@@ -424,6 +449,19 @@ pub enum StateCheck {
     BeforePreauth,
     /// Only after correct pre-authentication; wrong or missing pre-authentication gets the
     /// usual answers.
+    AfterPreauth,
+}
+
+/// When an AS-REQ whose client has no key of any requested type is refused.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoClientKey {
+    /// At once, with `etype_unsupported`.
+    #[default]
+    Refuse,
+    /// Only once a session key type has been found and pre-authentication (when required) has
+    /// passed: the client is first asked to pre-authenticate, with no encryption hint. The
+    /// refusal is the `as_no_client_key` case.
     AfterPreauth,
 }
 
@@ -453,6 +491,13 @@ pub struct AsConfig {
     /// encrypted-pa-data of the AS-REP enc-part. Absent: field omitted.
     #[serde(default)]
     pub encrypted_pa_data: Option<Vec<PaHint>>,
+    /// Write `encrypted_pa_data` only when the request asked for the request checksum
+    /// (PA-REQ-ENC-PA-REP). False: whenever it is configured.
+    #[serde(default)]
+    pub encrypted_pa_data_on_request: bool,
+    /// When a client without a key of a requested type is refused.
+    #[serde(default)]
+    pub no_client_key: NoClientKey,
 }
 
 /// One flag rule set.
@@ -512,6 +557,20 @@ pub struct AuthDataBlob {
     pub hex: String,
 }
 
+/// How renewable-ok and renew-till are treated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RenewPolicy {
+    /// renewable-ok counts as renewable; renew-till (the request's rtime, else till) is never
+    /// before the end time.
+    #[default]
+    AtLeastEndtime,
+    /// renewable: renew-till is the request's rtime (absent or zero: the longest allowed), even
+    /// before the end time. renewable-ok alone takes effect only when till is after the end
+    /// time, and renew-till is then till.
+    AsRequested,
+}
+
 /// Ticket contents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -545,6 +604,26 @@ pub struct TicketConfig {
     /// Absent: no PAC (only `authorization_data`).
     #[serde(default)]
     pub pac: Option<PacConfig>,
+    /// Flags of ticket-granting tickets issued by the TGS. Absent: `tgt_flags`.
+    #[serde(default)]
+    pub tgs_tgt_flags: Option<FlagRules>,
+    /// Flags of service tickets issued by the TGS. Absent: `service_flags`.
+    #[serde(default)]
+    pub tgs_service_flags: Option<FlagRules>,
+    /// With `starttime` off, still write starttime when it is later than authtime.
+    #[serde(default)]
+    pub starttime_if_later: bool,
+    /// Renewable life rules.
+    #[serde(default)]
+    pub renew_policy: RenewPolicy,
+    /// Issue a ticket whose requested end time is already past (with that end time) instead of
+    /// answering `never_valid`.
+    #[serde(default)]
+    pub past_endtime: bool,
+    /// Services (`name/instance`) with a shorter longest ticket life than the others,
+    /// seconds.
+    #[serde(default)]
+    pub service_max_life: BTreeMap<String, u32>,
 }
 
 /// One buffer of a built PAC, in emission order.
@@ -661,6 +740,22 @@ pub struct TgsConfig {
     /// of the directory principal `krbtgt/<realm>`.
     #[serde(default)]
     pub referrals: Vec<ServiceReferral>,
+    /// Flag bit numbers added to the flags copied into a renewed ticket.
+    #[serde(default)]
+    pub renew_flags: Vec<u32>,
+    /// Forwarded, proxy and renew requests must name the server of the presented ticket (case
+    /// `tgs_server_mismatch`), and proxy never applies to a ticket-granting ticket (case
+    /// `tgs_proxy_tgt`).
+    #[serde(default)]
+    pub option_server_rules: bool,
+    /// Services (`name/instance`) that no ticket-granting ticket can obtain (case
+    /// `tgs_initial_only`).
+    #[serde(default)]
+    pub initial_only: Vec<String>,
+    /// Decrypt a presented ticket that is not a ticket-granting ticket with the service's
+    /// planted key, so that the `ticket_not_tgt` answer names its client.
+    #[serde(default)]
+    pub name_client_of_service_tickets: bool,
 }
 
 /// One trusted realm the KDC refers clients to.
@@ -754,6 +849,53 @@ pub struct ErrorTable {
     pub layout: ErrorLayout,
     /// Every [`Outcome`] mapped to its answer.
     pub outcomes: BTreeMap<Outcome, ErrorSpec>,
+    /// Answers that replace those of `outcomes` for TGS-REQs.
+    #[serde(default)]
+    pub tgs: BTreeMap<Outcome, ErrorSpec>,
+    /// Answers for conditions a product tells apart within one outcome. They win over `tgs`
+    /// and `outcomes`; telemetry reports the outcome.
+    #[serde(default)]
+    pub cases: BTreeMap<ErrorCase, ErrorSpec>,
+}
+
+/// A condition that shares an [`Outcome`] with others but that a product may answer in its own
+/// way ([`ErrorTable::cases`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCase {
+    /// AS-REQ without cname (`malformed`).
+    AsMissingCname,
+    /// AS-REQ without sname (`malformed`).
+    AsMissingSname,
+    /// AS-REQ whose msg-type does not match its application tag, when the decoder tolerates it.
+    /// Without this entry such a request is served.
+    AsMsgType,
+    /// The client has no key of a requested type, with `no_client_key: after_preauth`
+    /// (`etype_unsupported`).
+    AsNoClientKey,
+    /// TGS-REQ whose msg-type does not match its application tag, when tolerated.
+    TgsMsgType,
+    /// TGS-REQ body names another realm (`cross_realm_refused`).
+    TgsWrongRealm,
+    /// TGS-REQ without PA-TGS-REQ (`malformed`).
+    TgsNoApReq,
+    /// PA-TGS-REQ that is not an AP-REQ (`malformed`).
+    TgsBadApReq,
+    /// Authenticator without a checksum (`checksum_invalid`).
+    TgsChecksumMissing,
+    /// Checksum of the wrong length for its type (`checksum_invalid`).
+    TgsChecksumLength,
+    /// Forwarded ticket asked with a ticket that is not forwardable (`forward_refused`).
+    TgsNotForwardable,
+    /// Proxy ticket asked with a ticket that is not proxiable (`forward_refused`).
+    TgsNotProxiable,
+    /// Proxy asked for a ticket-granting ticket (`forward_refused`).
+    TgsProxyTgt,
+    /// Forwarded, proxy or renew naming another server than the presented ticket's
+    /// (`bad_option`).
+    TgsServerMismatch,
+    /// A service that only the AS issues tickets for (`policy`).
+    TgsInitialOnly,
 }
 
 /// e-data of a KRB-ERROR.
@@ -821,6 +963,8 @@ pub enum Presence {
     /// Included only when different from the type's default (salt: the realm-and-name
     /// default salt; s2kparams: the default iteration count).
     NonDefault,
+    /// As `always`, and also for types whose string-to-key ignores the salt (such as RC4).
+    AllTypes,
 }
 
 /// One PA-DATA entry the façade writes (in an error's METHOD-DATA or in a reply).
@@ -860,6 +1004,11 @@ pub enum PaHint {
     },
     /// An empty padata-value.
     Empty {
+        /// padata-type.
+        pa_type: i32,
+    },
+    /// An empty padata-value, written only when the principal has a key of a requested type.
+    EmptyIfKey {
         /// padata-type.
         pa_type: i32,
     },
@@ -1000,6 +1149,9 @@ pub struct TransportConfig {
     pub stream: StreamConfig,
     /// Datagram (UDP) transport.
     pub datagram: DatagramConfig,
+    /// Replay of replies to repeated requests. Absent: every request is processed anew.
+    #[serde(default)]
+    pub lookaside: Option<Lookaside>,
 }
 
 /// Stream transport.
@@ -1016,6 +1168,33 @@ pub struct StreamConfig {
     pub max_requests: u32,
     /// Close the connection after each reply.
     pub close_after_reply: bool,
+    /// What a record of length zero gets.
+    #[serde(default)]
+    pub empty_record: EmptyRecord,
+}
+
+/// What a stream record of length zero gets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyRecord {
+    /// The `malformed` answer.
+    #[default]
+    Malformed,
+    /// Nothing: the next record is read.
+    Ignore,
+}
+
+/// A replay cache: a KDC request repeated octet for octet gets the same reply octet for octet,
+/// over either transport.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lookaside {
+    /// How long a reply is kept, seconds.
+    pub ttl_secs: u32,
+    /// Most replies kept (the oldest are forgotten).
+    pub max_entries: usize,
+    /// Most reply octets kept in total.
+    pub max_bytes: usize,
 }
 
 /// Datagram transport.
@@ -1157,6 +1336,25 @@ pub struct KpasswdConfig {
     /// a service ticket like any other.
     #[serde(default)]
     pub ticket: ChangepwTicket,
+    /// name-type of the `kadmin/changepw` sname in every KRB-ERROR of this port, the
+    /// transport's included. Absent: type 2, and the transport's errors name the
+    /// ticket-granting service.
+    #[serde(default)]
+    pub sname_type: Option<i32>,
+    /// `susec` of this port's KRB-ERRORs. Absent: `encoding.susec`.
+    #[serde(default)]
+    pub susec: Option<UsecMode>,
+    /// Request versions served (RFC 3244 uses 1 and 0xff80). Any other is `malformed`.
+    /// Absent: every version.
+    #[serde(default)]
+    pub accepted_versions: Option<Vec<u16>>,
+    /// A request whose declared length differs from the received one is `malformed`.
+    #[serde(default)]
+    pub strict_length: bool,
+    /// What a request that cannot be decoded gets: the KRB-ERROR with `malformed` (`reply`),
+    /// nothing (`silence`), or nothing and a closed stream (`close`).
+    #[serde(default)]
+    pub malformed_action: ErrorAction,
 }
 
 /// The KDC's rules for the `kadmin/changepw` ticket, each off by default.
@@ -1172,6 +1370,9 @@ pub struct ChangepwTicket {
     pub expired_password: bool,
     /// Longest lifetime of the ticket, seconds. Absent: `tickets.service_lifetime_secs`.
     pub lifetime_secs: Option<u32>,
+    /// key-expiration (Unix seconds) of the AS reply that grants the ticket to a principal
+    /// whose password has expired. Absent: `tickets.key_expiration` applies.
+    pub expired_key_expiration: Option<i64>,
 }
 
 /// How the result of an authenticated password change is carried.
@@ -1199,10 +1400,41 @@ pub struct KpasswdChange {
     /// Result when the ticket verifies but the authenticator or KRB-PRIV does not decrypt or
     /// decode.
     pub undecryptable: KpasswdResult,
+    /// Put the authenticator's subkey into the AP-REP.
+    #[serde(default)]
+    pub echo_subkey: bool,
+    /// Write a sequence number in the AP-REP and KRB-PRIV even when the authenticator had none.
+    #[serde(default)]
+    pub always_seq_number: bool,
+    /// Leave timestamp and usec out of the KRB-PRIV.
+    #[serde(default)]
+    pub no_priv_timestamp: bool,
 }
 
 fn yes() -> bool {
     true
+}
+
+fn check_error_spec(path: &str, spec: &ErrorSpec) -> Result<(), PersonaError> {
+    if let Some(text) = &spec.text
+        && text.len() > 1024
+    {
+        return Err(perr(format!("{path}.text"), "longer than 1024"));
+    }
+    match &spec.e_data {
+        EData::None => {}
+        EData::MethodData { entries } => check_hints(&format!("{path}.e_data"), entries)?,
+        EData::TypedData { entries } => {
+            for (i, en) in entries.iter().enumerate() {
+                if let Some(h) = &en.hex {
+                    check_hex(&format!("{path}.e_data.entries[{i}]"), h, 4096)?;
+                }
+            }
+        }
+        EData::Der { value } => value.check(&format!("{path}.e_data"), 0)?,
+        EData::Raw { hex } => check_hex(&format!("{path}.e_data"), hex, 4096)?,
+    }
+    Ok(())
 }
 
 fn check_hex(path: &str, hex: &str, max: usize) -> Result<(), PersonaError> {
@@ -1513,25 +1745,84 @@ impl KdcPersona {
             let Some(spec) = self.errors.outcomes.get(&o) else {
                 return Err(perr(format!("errors.outcomes.{}", o.name()), "missing"));
             };
-            let path = format!("errors.outcomes.{}", o.name());
-            if let Some(text) = &spec.text
-                && text.len() > 1024
+            check_error_spec(&format!("errors.outcomes.{}", o.name()), spec)?;
+        }
+        for (o, spec) in &self.errors.tgs {
+            check_error_spec(&format!("errors.tgs.{}", o.name()), spec)?;
+        }
+        for (c, spec) in &self.errors.cases {
+            check_error_spec(&format!("errors.cases.{c:?}"), spec)?;
+        }
+        for (name, list) in [
+            (
+                "encryption.tgs_etypes",
+                self.encryption.tgs_etypes.as_deref(),
+            ),
+            (
+                "encryption.session_etypes",
+                self.encryption.session_etypes.as_deref(),
+            ),
+        ] {
+            if let Some(list) = list
+                && (list.is_empty() || list.len() > 16)
             {
-                return Err(perr(format!("{path}.text"), "longer than 1024"));
+                return Err(perr(name, "1..=16 types"));
             }
-            match &spec.e_data {
-                EData::None => {}
-                EData::MethodData { entries } => check_hints(&format!("{path}.e_data"), entries)?,
-                EData::TypedData { entries } => {
-                    for (i, en) in entries.iter().enumerate() {
-                        if let Some(h) = &en.hex {
-                            check_hex(&format!("{path}.e_data.entries[{i}]"), h, 4096)?;
-                        }
-                    }
-                }
-                EData::Der { value } => value.check(&format!("{path}.e_data"), 0)?,
-                EData::Raw { hex } => check_hex(&format!("{path}.e_data"), hex, 4096)?,
+        }
+        if let Some(list) = &self.encryption.tgs_etypes
+            && list.iter().any(|t| !self.encryption.supported.contains(t))
+        {
+            return Err(perr(
+                "encryption.tgs_etypes",
+                "types of encryption.supported",
+            ));
+        }
+        if self.encryption.session_assumed.len() > 16 {
+            return Err(perr("encryption.session_assumed", "at most 16 types"));
+        }
+        for rules in [&t.tgs_tgt_flags, &t.tgs_service_flags]
+            .into_iter()
+            .flatten()
+        {
+            if rules
+                .always
+                .iter()
+                .chain(&rules.on_request)
+                .chain(&rules.on_preauth)
+                .chain(&rules.on_canonicalize)
+                .any(|b| *b > 31)
+            {
+                return Err(perr("tickets.tgs_flags", "flag bits are 0..=31"));
             }
+        }
+        if self.tgs_exchange.renew_flags.iter().any(|b| *b > 31) {
+            return Err(perr("tgs_exchange.renew_flags", "flag bits are 0..=31"));
+        }
+        if self.tgs_exchange.initial_only.len() > 32
+            || self.tgs_exchange.initial_only.iter().any(|n| n.len() > 255)
+        {
+            return Err(perr(
+                "tgs_exchange.initial_only",
+                "at most 32 names of at most 255 characters",
+            ));
+        }
+        if let Some(l) = &self.transport.lookaside
+            && !((1..=3600).contains(&l.ttl_secs)
+                && (1..=65_536).contains(&l.max_entries)
+                && (1..=64 << 20).contains(&l.max_bytes))
+        {
+            return Err(perr(
+                "transport.lookaside",
+                "ttl_secs 1..=3600, max_entries 1..=65536, max_bytes 1..=67108864",
+            ));
+        }
+        if self
+            .kpasswd
+            .accepted_versions
+            .as_ref()
+            .is_some_and(|v| v.len() > 16)
+        {
+            return Err(perr("kpasswd.accepted_versions", "at most 16 versions"));
         }
         for (path, o) in [
             (
@@ -1602,6 +1893,16 @@ impl KdcPersona {
             && text.len() > 1024
         {
             return Err(perr("kpasswd.error_text", "longer than 1024"));
+        }
+        if t.service_max_life.len() > 64
+            || t.service_max_life
+                .iter()
+                .any(|(n, l)| n.len() > 255 || *l == 0)
+        {
+            return Err(perr(
+                "tickets.service_max_life",
+                "at most 64 names of at most 255 characters with positive lifetimes",
+            ));
         }
         if self.kpasswd.ticket.lifetime_secs == Some(0) {
             return Err(perr("kpasswd.ticket.lifetime_secs", "must be positive"));

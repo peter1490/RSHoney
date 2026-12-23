@@ -1,0 +1,55 @@
+# The realm of the lab reference lab/refs/krb5-kdc-1.21.3, account for account as seed.sh
+# creates it. Every account is invented; every password is bait, not a secret of any system.
+realm: NORTHWIND-TRADING.EXAMPLE
+principals:
+  - { name: [krbtgt, NORTHWIND-TRADING.EXAMPLE], name_type: 2, kind: ticket_granting, state: active, preauth_required: true, etypes: [18, 17], kvno: 1 }
+  - { name: [jsmith], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-jsmith, password: "Northwind2026!" } }
+  - { name: [mlopez], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-mlopez, password: Welcome123 } }
+  - { name: [dpatel], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-dpatel, password: "P@ssw0rd-IT" } }
+  - { name: [pw.change], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-pwchange, password: Change-Me-2026 } }
+  # AS-REP roasting bait.
+  - { name: [legacy.scan], name_type: 1, kind: user, state: active, preauth_required: false, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-legacy, password: Summer2019 } }
+  - { name: [old.admin], name_type: 1, kind: user, state: disabled, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-oldadmin, password: OldAdmin-2018 } }
+  - { name: [temp.contractor], name_type: 1, kind: user, state: expired, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-contractor, password: Contractor-2018 } }
+  - { name: [pw.expired], name_type: 1, kind: user, state: password_expired, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-pwexpired, password: Expired-2019 } }
+  # The reference locks these two after two failures (a per-account policy the engine does
+  # not have): here they stay usable.
+  - { name: [locked.user], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-locked, password: Locked-2019 } }
+  - { name: [locked.tool], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-lockedtool, password: Locked-2019 } }
+  - { name: [multi.etypes], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17, 20, 19, 23], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-multi, password: Etypes-2026 } }
+  - { name: [rc4.only], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [23], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-rc4only, password: Rc4Only-2016 } }
+  - { name: [old.nopreauth], name_type: 1, kind: user, state: disabled, preauth_required: false, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-oldnp, password: Disabled-Np-2019 } }
+  # Services. Kerberoasting bait.
+  - { name: [HTTP, intranet.northwind-trading.example], name_type: 1, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-http, password: Intranet-Svc-2019 } }
+  - { name: [MSSQLSvc, "db01.northwind-trading.example:1433"], name_type: 1, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-sql, password: Sql-Svc-2018 } }
+  - { name: [MSSQLSvc, "legacy01.northwind-trading.example:1433"], name_type: 1, kind: service, state: active, preauth_required: true, etypes: [23], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-legacysql, password: Legacy-Sql-2012 } }
+  - { name: [svc-backup], name_type: 1, kind: user, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-backup, password: Backup-2019 } }
+  - { name: [HTTP, old.northwind-trading.example], name_type: 1, kind: service, state: disabled, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-oldweb, password: Old-Web-2015 } }
+  - { name: [host, fs01.northwind-trading.example], name_type: 1, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: roastable, honeytoken_id: ht-krb-fs01, password: Fs-Host-2020 } }
+  # The trust used by the referral variant.
+  - { name: [krbtgt, PARTNER.KESTREL.TEST], name_type: 2, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-trust, password: Trust-Partner-2026 } }
+  # The reference keys these two at random; the decoy needs some password to serve them.
+  - { name: [kadmin, changepw], name_type: 2, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-changepw, password: "Lab-Changepw-b7Qk2!xr94mZ" } }
+  - { name: [kadmin, admin], name_type: 2, kind: service, state: active, preauth_required: true, etypes: [18, 17], kvno: 1,
+      bait: { role: honey_account, honeytoken_id: ht-krb-kadmin, password: "Lab-Kadmin-s4Vd9#pL1cWq" } }

@@ -1,0 +1,9 @@
+Keytab name: FILE:/tmp/lab.keytab
+KVNO Principal
+---- --------------------------------------------------------------------------
+   1 krbtgt/NORTHWIND-TRADING.EXAMPLE@NORTHWIND-TRADING.EXAMPLE (aes256-cts-hmac-sha1-96)  (0xc0d6ef16daa620a5eea087885dd70eacf9111f48858d34365d3004fb7e0f0dbf)
+   1 krbtgt/NORTHWIND-TRADING.EXAMPLE@NORTHWIND-TRADING.EXAMPLE (aes128-cts-hmac-sha1-96)  (0x0bdcdc588c0d76a9653d1fee9063960a)
+   1 kadmin/changepw@NORTHWIND-TRADING.EXAMPLE (aes256-cts-hmac-sha1-96)  (0xbcfc439b4001699452f21088b17056998046679ffa8a2acd542fa86ec6be4667)
+   1 kadmin/changepw@NORTHWIND-TRADING.EXAMPLE (aes128-cts-hmac-sha1-96)  (0x158849a90f3c667413cb3c82ef005d3e)
+   1 krbtgt/PARTNER.KESTREL.TEST@NORTHWIND-TRADING.EXAMPLE (aes256-cts-hmac-sha1-96)  (0x77725f7fa1149e6267e6dc32056bc00ad40b64914ea45a74f516142ba4a0f6fd)
+   1 krbtgt/PARTNER.KESTREL.TEST@NORTHWIND-TRADING.EXAMPLE (aes128-cts-hmac-sha1-96)  (0x1bd4f58fc11716fe75354530cfd50009)

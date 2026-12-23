@@ -1,0 +1,259 @@
+# MIT Kerberos KDC 1.21.3 as packaged by Debian 13 (krb5-kdc 1.21.3-5+deb13u2), stock kdc.conf,
+# captured from the lab reference lab/refs/krb5-kdc-1.21.3. PROVENANCE.md says which capture
+# each value comes from and which values are assumed (marked "assumed" below).
+#
+# The realm and every principal of directory.yaml are invented bait.
+realm:
+  name: NORTHWIND-TRADING.EXAMPLE
+  accepted: []
+  case_insensitive: false
+served: { as_req: true, tgs_req: true, kpasswd: true }
+encoding:
+  string_tag: 27
+  time_precision: seconds
+  susec: clock
+  enc_as_rep_part_tag: 26
+  ticket_kvno: true
+  as_rep_enc_part_kvno: false
+  tgs_rep_enc_part_kvno: false
+decoding:
+  # max_elements and max_string_octets cover the captured 200 etypes and 30000-octet name.
+  limits: { max_depth: 32, max_elements: 512, max_string_octets: 65536, max_octet_string: 65536, max_length_octets: 4 }
+  tolerances:
+    non_minimal_length: accept
+    indefinite_length: reject
+    non_minimal_integer: accept   # assumed
+    string_tag: accept            # assumed
+    time_format: accept           # assumed
+    short_bit_string: accept      # assumed
+    unknown_field: accept         # assumed
+    field_order: reject           # assumed
+    trailing_bytes: accept
+    negative_unsigned: accept     # assumed
+    bad_pvno: reject
+    msg_type_mismatch: accept
+    empty_sequence: accept        # assumed
+    boolean_encoding: accept      # assumed
+encryption:
+  supported: [18, 17, 20, 19, 23]
+  tgs_etypes: [18, 17]
+  session_etypes: [18, 17]
+  session_assumed: [18, 17]
+  reply_etype: client
+  session_etype: client
+  ticket_etype: service_strongest
+names:
+  case_insensitive: false
+  enterprise_names: false
+  service_by_account_name: true
+  unknown_client: distinguishable
+  phantom: { etypes: [18, 17] }   # unused: unknown clients are told apart
+  reply_cname: as_requested
+  krbtgt_name_type: 2
+  tgt_sname_as_requested: true
+  issue_trust_tickets: true
+clock_skew_secs: 300
+as_exchange:
+  state_check: before_preauth
+  unsupported_preauth: preauth_required
+  service_tickets: true
+  no_client_key: after_preauth
+  reply_padata:
+    - { kind: etype_info2, pa_type: 19, etypes: reply, salt: all_types, s2kparams: never }
+  encrypted_pa_data:
+    - { kind: req_enc_pa_rep, pa_type: 149 }
+    - { kind: empty, pa_type: 136 }
+  encrypted_pa_data_on_request: true
+tickets:
+  tgt_lifetime_secs: 36000
+  service_lifetime_secs: 36000
+  max_renew_secs: 604800
+  tgt_flags: { always: [9, 15], on_request: [1, 3, 5, 8], on_preauth: [10], on_canonicalize: [] }
+  service_flags: { always: [9, 15], on_request: [1, 3, 5, 8], on_preauth: [10], on_canonicalize: [] }
+  tgs_tgt_flags: { always: [12, 15], on_request: [1, 3, 8], on_preauth: [10], on_canonicalize: [] }
+  tgs_service_flags: { always: [12, 15], on_request: [1, 3, 8], on_preauth: [10], on_canonicalize: [] }
+  starttime: false
+  starttime_if_later: true
+  caddr: true
+  authorization_data: []
+  transited_type: 1
+  transited_hex: ""
+  last_req:
+    - { lr_type: 0, value: !fixed 0 }
+  key_expiration: omit
+  renew_policy: as_requested
+  past_endtime: true
+  service_max_life: { kadmin/admin: 10800 }
+  # MIT's minimal PAC: client info and signatures, nothing about the account. The account
+  # fields below are required by the engine and never written with these buffers.
+  pac:
+    in_tgt: true
+    in_service_tickets: true
+    honour_pac_request: true
+    version: 0
+    # AS-issued service tickets: 16, 10, 6, 7, 19. Ticket-granting tickets: 10, 6, 7.
+    buffers: [ticket_checksum, client_info, server_checksum, kdc_checksum, full_checksum]
+    domain_sid: S-1-5-21-0-0-0
+    logon_domain_name: unused
+    logon_server: unused
+    dns_domain_name: unused
+    upn_dns_flags: 0
+    logon: { user_flags: 0, group_attributes: 0, extra_sid_attributes: 0, logoff_time: 0, kickoff_time: 0, password_must_change: 0 }
+tgs_exchange:
+  renew: allow
+  forward: allow
+  require_checksum: true
+  accept_unverifiable_checksum: false
+  reply_padata: []
+  renew_flags: [12]
+  option_server_rules: true
+  initial_only: [kadmin/changepw, kadmin/admin]
+  name_client_of_service_tickets: true
+errors:
+  layout: { echo_ctime: false, crealm: true, cname: true, sname: request, realm: request }
+  outcomes:
+    client_unknown: { code: 6, text: CLIENT_NOT_FOUND }
+    server_unknown: { code: 7, text: SERVER_NOT_FOUND }
+    preauth_required:
+      code: 25
+      text: NEEDED_PREAUTH
+      e_data:
+        kind: method_data
+        entries: &preauth_data
+          - { kind: empty, pa_type: 136 }
+          - { kind: etype_info2, pa_type: 19, etypes: reply, salt: all_types, s2kparams: never, omit_if_empty: true }
+          - { kind: empty_if_key, pa_type: 2 }
+          - { kind: raw, pa_type: 133, hex: "4d4954" }
+    preauth_failed:
+      code: 24
+      text: PREAUTH_FAILED
+      e_data:
+        kind: method_data
+        entries: *preauth_data
+    client_disabled: { code: 18, text: CLIENT LOCKED OUT }
+    client_locked: { code: 18, text: LOCKED_OUT }
+    client_expired: { code: 1, text: CLIENT EXPIRED }
+    password_expired: { code: 23, text: CLIENT KEY EXPIRED }
+    clock_skew: { code: 37, text: PREAUTH_FAILED }
+    never_valid: { code: 11, text: NEVER_VALID }                 # assumed
+    # A realm this KDC does not serve is an unknown client to MIT.
+    wrong_realm: { code: 6, text: CLIENT_NOT_FOUND }
+    wrong_realm_referral: { code: 6, text: CLIENT_NOT_FOUND }    # unused: no realm.referrals
+    policy: { code: 12, text: TGT BASED NOT ALLOWED }
+    # MIT postdates tickets; the engine does not. Text assumed for an AS request.
+    bad_option: { code: 13, text: TGT NOT POSTDATABLE }
+    etype_unsupported: { code: 14, text: BAD_ENCRYPTION_TYPE }
+    padata_unsupported: { code: 16, text: PADATA_TYPE_NOSUPP }  # assumed, unused
+    malformed: { code: 60, action: close }
+    bad_pvno: { code: 3, action: close }
+    msg_type_unsupported: { code: 40, action: close }
+    response_too_big:
+      code: 52
+      layout: { echo_ctime: false, crealm: false, cname: false, sname: krbtgt, realm: canonical }
+    rate_limited: { code: 60, action: silence }                  # assumed: a decoy limit
+    request_too_large: { code: 61, action: reply_close }
+    length_high_bit: { code: 61, action: reply_close }
+    service_not_served: { code: 60, action: close }              # assumed, unused
+    client_without_key: { code: 14, text: CANT_FIND_CLIENT_KEY }
+    service_without_key: { code: 7, text: SERVER_NOT_FOUND }     # assumed
+    service_disabled: { code: 7, text: SERVICE LOCKED OUT }
+    ticket_invalid: { code: 31, text: PROCESS_TGS }
+    ticket_expired: { code: 32, text: PROCESS_TGS }
+    ticket_not_tgt: { code: 35, text: BAD TGS SERVER NAME }
+    authenticator_invalid: { code: 31, text: PROCESS_TGS }
+    client_mismatch: { code: 36, text: PROCESS_TGS }
+    checksum_invalid: { code: 31, text: PROCESS_TGS }
+    checksum_unsupported: { code: 15, text: PROCESS_TGS }
+    renew_refused: { code: 13, text: TICKET NOT RENEWABLE }
+    validate_refused: { code: 13, text: VALIDATE VALID TICKET }
+    forward_refused: { code: 13, text: TGT NOT FORWARDABLE }
+    # MIT serves S4U2self and user-to-user; the engine refuses them. The codes are MIT's
+    # answers to related requests, not to these.
+    s4u_refused: { code: 36, text: INVALID_S4U2SELF_REQUEST_SERVER_MISMATCH }
+    delegation_refused: { code: 13, text: UNSUPPORTED_S4U2PROXY_REQUEST }
+    user_to_user_refused: { code: 26, text: 2ND_TKT_MISMATCH }
+    cross_realm_refused: { code: 7, text: SERVER_NOT_FOUND }
+  tgs:
+    server_unknown: { code: 7, text: LOOKING_UP_SERVER }
+    service_without_key: { code: 7, text: LOOKING_UP_SERVER }    # assumed
+    service_disabled: { code: 7, text: SERVER LOCKED OUT }
+    cross_realm_refused: { code: 7, text: UNKNOWN_SERVER }
+    clock_skew: { code: 37, text: PROCESS_TGS }
+    bad_option: { code: 13, text: TGT NOT POSTDATABLE }
+  cases:
+    as_missing_cname: { code: 6, text: NULL_CLIENT }
+    as_missing_sname: { code: 60, action: close }
+    as_msg_type: { code: 60, text: VALIDATE_MESSAGE_TYPE }
+    as_no_client_key: { code: 14, text: CANT_FIND_CLIENT_KEY }
+    tgs_msg_type:
+      code: 60
+      text: UNKNOWN_REASON
+      layout: { echo_ctime: false, crealm: false, cname: false, sname: request, realm: request }
+    tgs_wrong_realm: { code: 60, text: GET_LOCAL_TGT }
+    tgs_no_ap_req: { code: 16, text: PROCESS_TGS }
+    tgs_bad_ap_req: { code: 60, text: PROCESS_TGS }
+    tgs_checksum_missing: { code: 50, text: PROCESS_TGS }
+    tgs_checksum_length: { code: 60, text: PROCESS_TGS }
+    tgs_not_forwardable: { code: 13, text: TGT NOT FORWARDABLE }
+    tgs_not_proxiable: { code: 13, text: TGT NOT PROXIABLE }
+    tgs_proxy_tgt: { code: 13, text: CAN'T PROXY TGT }
+    tgs_server_mismatch: { code: 26, text: SERVER DIDN'T MATCH TICKET FOR RENEW/FORWARD/ETC }
+    tgs_initial_only: { code: 12, text: TGT BASED NOT ALLOWED }
+transport:
+  stream:
+    max_request_bytes: 1048576   # 1048577 refused; the exact boundary is assumed
+    idle_timeout_ms: 60000       # assumed: still open after 6 s
+    max_session_ms: 300000       # assumed
+    max_requests: 16             # assumed: only empty records add up
+    close_after_reply: true
+    empty_record: ignore
+  datagram:
+    max_request_bytes: 65507
+    max_reply_bytes: 65507       # MIT's kdc_max_dgram_reply_size default is 65536
+    rate:                        # assumed: limits of the decoy, MIT has none
+      per_source: { burst: 60, per_second: 30 }
+      global: { burst: 2000, per_second: 1000 }
+      max_sources: 4096
+      over_budget: silence
+  lookaside: { ttl_secs: 120, max_entries: 1024, max_bytes: 4194304 }
+pacing:
+  success: { min_ms: 0, max_ms: 0 }   # assumed: the reference answered in milliseconds
+  error: { min_ms: 0, max_ms: 0 }
+kpasswd:
+  reply_version: 1
+  error_code: 60
+  error_framing: framed
+  malformed: { code: 1, text: "" }    # never sent: malformed_action closes
+  auth_error: { code: 3, text: Failed reading application request }
+  change:
+    result: { code: 0, text: "" }
+    reply: priv
+    s_address: true
+    undecryptable: { code: 3, text: Failed reading application request }
+    echo_subkey: true
+    always_seq_number: true
+    no_priv_timestamp: true
+  ticket:
+    expired_password: true
+    lifetime_secs: 300
+    expired_key_expiration: 1546300800   # the seeded 2019-01-01T00:00:00Z
+  sname_type: 1
+  susec: zero
+  accepted_versions: [1, 65408]
+  strict_length: true
+  malformed_action: close
+fast:
+  error_padata:
+    - { kind: fx_error, pa_type: 137 }
+  preauth_padata:
+    - { kind: empty, pa_type: 136 }
+    - { kind: etype_info2, pa_type: 19, etypes: reply, salt: all_types, s2kparams: never, omit_if_empty: true }
+    - { kind: empty, pa_type: 138 }
+    - { kind: raw, pa_type: 133, hex: "4d4954" }
+  preauth_padata_first: true
+  reply_padata: []
+  challenge_first: true
+  strengthen_key: true
+  tgs: true
+  invalid_armor: ticket_invalid            # assumed
+  unsupported_option: padata_unsupported   # assumed

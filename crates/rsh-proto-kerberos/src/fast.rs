@@ -198,13 +198,16 @@ pub(crate) fn armor_error(
     .encode();
     let preauth = matches!(outcome, Outcome::PreauthRequired | Outcome::PreauthFailed);
     let mut padata = Vec::new();
+    if preauth && cfg.preauth_padata_first {
+        padata.extend(hints(&cfg.preauth_padata));
+    }
     for h in &cfg.error_padata {
         match h {
             PaHint::FxError { pa_type } => padata.push(PaData::new(*pa_type, inner.clone())),
             other => padata.extend(hints(std::slice::from_ref(other))),
         }
     }
-    if preauth {
+    if preauth && !cfg.preauth_padata_first {
         padata.extend(hints(&cfg.preauth_padata));
     }
     let response = FastResponse {
