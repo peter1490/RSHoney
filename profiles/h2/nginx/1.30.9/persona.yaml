@@ -1,0 +1,535 @@
+# Compiled by `h2observe compile` from observation.json; see provenance.json and
+# check.json beside this file. Do not edit by hand.
+label: nginx/1.30.9
+preface:
+  timing: on_connect
+  settings:
+  - id: MAX_CONCURRENT_STREAMS
+    value: 128
+  - id: INITIAL_WINDOW_SIZE
+    value: 65536
+  - id: MAX_FRAME_SIZE
+    value: 16777215
+  then:
+  - frame: window_update
+    increment: 2147418112
+  join_pending_input: true
+  reject_mismatch: true
+settings_ack:
+  send: true
+  delay_ms: 0
+  before_server_preface: false
+hpack:
+  max_table_size: 0
+  size_update: on_peer_setting
+  huffman: shorter
+  default_literal: without_indexing
+  static_exact: true
+  static_name: false
+  dynamic_exact: false
+  dynamic_name: false
+  prefer: static
+  max_entry_size: 4294967295
+  unindexed_when_too_large: false
+  rules:
+  - name: :status
+    literal: incremental_indexing
+    huffman: never
+    indexed: null
+    name_ref: true
+  - name: content-length
+    literal: incremental_indexing
+    huffman: never
+    indexed: null
+    name_ref: true
+  - name: content-type
+    literal: incremental_indexing
+    huffman: null
+    indexed: null
+    name_ref: true
+  - name: date
+    literal: incremental_indexing
+    huffman: null
+    indexed: null
+    name_ref: true
+  - name: last-modified
+    literal: incremental_indexing
+    huffman: null
+    indexed: null
+    name_ref: true
+  - name: location
+    literal: incremental_indexing
+    huffman: null
+    indexed: null
+    name_ref: true
+  - name: server
+    literal: incremental_indexing
+    huffman: null
+    indexed: null
+    name_ref: true
+response_headers:
+  pseudo_placement: first
+  name_case: lowercase
+  last_fields: []
+  max_fragment_size: 16384
+data:
+  max_frame_size: 8192
+  end_stream: on_last_data
+  empty_body: end_stream_on_headers
+  padding: 0
+  split_to_window: true
+  scheduling: sequential
+  flush: batch
+  priority: ignore
+  priority_share: order
+  respond_inline: true
+  read_buffers:
+    buffer: 32768
+    count: 2
+  cut_as_written: false
+  reset_joins_response: false
+  reset_unfinished_request: NO_ERROR
+flow_control:
+  connection:
+    mode: threshold
+    bytes: 1073741824
+  stream:
+    mode: threshold
+    bytes: 32768
+ping:
+  respond: true
+  delay_ms: 0
+goaway:
+  last_stream: highest_opened
+  linger_ms: 50
+  on_client_goaway:
+    action: ignore
+  after_streams: 1000
+  shutdown_on_peer_close: false
+  on_peer_close: null
+errors:
+  fallback:
+    action: goaway
+    code: ENHANCE_YOUR_CALM
+    debug: ''
+  reactions:
+    bad_preface:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    first_frame_not_settings:
+      action: ignore
+    invalid_frame_length:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+    invalid_priority_frame:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+    stream_id_required:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    stream_id_forbidden:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    invalid_padding:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    reserved_bit_set:
+      action: ignore
+    unknown_frame_type:
+      action: ignore
+    even_stream_id:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    stream_id_regression:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    frame_on_idle_stream:
+      action: ignore
+    stream_closed:
+      action: ignore
+    self_dependency:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    push_promise_received:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    invalid_setting_value:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    initial_window_too_large:
+      action: goaway
+      code: FLOW_CONTROL_ERROR
+      debug: ''
+    zero_window_increment:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    window_overflow:
+      action: goaway
+      code: FLOW_CONTROL_ERROR
+      debug: ''
+    compression_error:
+      action: goaway
+      code: COMPRESSION_ERROR
+      debug: ''
+    continuation_expected:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    unexpected_continuation:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    pseudo_header_after_regular:
+      action: deliver
+    unknown_pseudo_header:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    duplicate_pseudo_header:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    missing_pseudo_header:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    uppercase_header_name:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    invalid_header_name:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    invalid_header_value:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    connection_specific_header:
+      action: deliver
+    content_length_mismatch:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    protocol_not_enabled:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    concurrent_streams_exceeded:
+      action: rst_stream
+      code: REFUSED_STREAM
+    header_list_too_large:
+      action: goaway
+      code: ENHANCE_YOUR_CALM
+      debug: ''
+    rapid_reset:
+      action: close
+    priority_flood:
+      action: goaway
+      code: ENHANCE_YOUR_CALM
+      debug: ''
+    preface_timeout:
+      action: goaway
+      code: NO_ERROR
+      debug: ''
+    idle_timeout:
+      action: goaway
+      code: NO_ERROR
+      debug: ''
+    send_stall:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    empty_header_block:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+    header_block_truncated:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+    empty_header_name:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    header_value_whitespace:
+      action: deliver
+    connect_request:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    invalid_method:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    invalid_path:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    missing_authority:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    invalid_authority:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    host_mismatch:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '157'
+      body: "<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    header_field_too_large:
+      action: goaway
+      code: ENHANCE_YOUR_CALM
+      debug: ''
+    too_many_header_fields:
+      action: respond
+      status: 400
+      headers:
+      - - server
+        - nginx/1.30.9
+      - - date
+        - '{date}'
+      - - content-type
+        - text/html
+      - - content-length
+        - '233'
+      body: "<html>\r\n<head><title>400 Request Header Or Cookie Too Large</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<center>Request Header Or Cookie Too Large</center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    refused_streams_exceeded:
+      action: goaway
+      code: NO_ERROR
+      debug: ''
+    headers_after_reset:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    header_block_timeout:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    incomplete_frame_timeout:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+    invalid_scheme:
+      action: deliver
+    data_after_end_stream:
+      action: ignore
+    zero_increment_on_closed_stream:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: ''
+  overrides: []
+  abrupt_close:
+  - rapid_reset
+  - refused_streams_exceeded
+limits:
+  max_concurrent_streams: 128
+  max_streams_per_connection: 2000
+  max_header_list_size: 1048576
+  max_header_block_bytes: 262144
+  max_continuation_frames: 100000
+  max_request_body_bytes: 1048576
+  max_http1_head_bytes: 8192
+  rapid_reset:
+    max: 230
+    window_ms: 30000
+  settings_flood:
+    max: 20000
+    window_ms: 1000
+  ping_flood:
+    max: 20000
+    window_ms: 1000
+  priority_flood:
+    max: 127
+    window_ms: 3600000
+  window_update_flood:
+    max: 100000
+    window_ms: 1000
+  empty_frame_flood:
+    max: 100000
+    window_ms: 1000
+  reset_flood:
+    max: 10000
+    window_ms: 1000
+  max_pending_control_frames: 10000
+  max_telemetry_items: 256
+  max_anomaly_events_per_kind: 32
+  max_queued_response_bytes: 65536
+  max_header_field_bytes: 8192
+  max_header_bytes: 32768
+  max_header_fields: 1000
+  max_refused_streams: 129
+  priority_flood_per_stream: 128
+  rapid_reset_counts_closed_streams: true
+  max_header_line_bytes: null
+  max_path_bytes: null
+  max_header_field_bytes_hard: null
+  max_header_fields_hard: null
+timeouts:
+  preface_ms: 60000
+  idle_ms: 60000
+  send_stall_ms: 61000
+  write_ms: 60000
+  lifetime_ms: 3600000
+  settings_ack_ms: null
+  idle_after_request_ms: 65000
+  header_block_ms: 61000
+cleartext:
+  prior_knowledge: false
+  h2c_upgrade: null
+http1_on_h2_endpoint:
+  action: goaway
+  code: PROTOCOL_ERROR
+  debug: ''
+connect:
+  check_protocol: false
+push: null
+decoder:
+  allow_long_huffman_padding: true
+  allow_late_size_update: true
+request_checks:
+  method_uppercase: true
+  method_token: true
+  path_origin_form: true
+  options_asterisk: false
+  require_authority: true
+  authority_token: true
+  host_matches_authority: true
+  scheme_http_or_https: false

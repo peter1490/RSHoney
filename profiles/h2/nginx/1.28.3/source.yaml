@@ -1,0 +1,14 @@
+# Where the observation in this directory was taken: a private copy of the lab reference
+# (same image, configuration, site content and certificate), reached directly rather than
+# through the lab gateway. The site has three extra generated files (h2-200k.bin,
+# h2-40k.bin, h2-20k.bin; `h2observe site` writes them) with the mtime of the others.
+reference: lab/refs/nginx-1.28.3
+variant: a
+image: "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
+port: 443   # TLS, ALPN h2
+observed_at: "2026-12-23T19:26:54Z"   # start; the probes took about 15 minutes
+runs_per_probe: 3
+tool: "rsh-http2 h2observe 1"
+# The observation was rewritten in the tool's stored form after the capture
+# (`h2observe trim`): runs of one byte in the scripts abbreviated, and the payloads that
+# are slices of the generated files dropped (their length and SHA-256 are kept).

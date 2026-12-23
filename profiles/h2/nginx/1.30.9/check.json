@@ -1,0 +1,7 @@
+[
+  {
+    "field": "range-multi: event 8",
+    "reference": "{\"event\":\"frame\",\"record\":1,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":38}",
+    "candidate": "{\"event\":\"frame\",\"record\":0,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":38}"
+  }
+]

@@ -406,11 +406,22 @@ impl ClientFingerprint {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum AppliedReaction {
-    Goaway { code: ErrorCode, debug: String },
-    RstStream { stream_id: u32, code: ErrorCode },
+    Goaway {
+        code: ErrorCode,
+        debug: String,
+    },
+    RstStream {
+        stream_id: u32,
+        code: ErrorCode,
+    },
     Close,
     Ignore,
     Deliver,
+    /// The engine answered the request with the persona's response.
+    Respond {
+        stream_id: u32,
+        status: u16,
+    },
 }
 
 /// Telemetry emitted through [`H2Handler::on_event`].
@@ -449,6 +460,14 @@ pub enum H2Event {
         stream_id: Option<u32>,
         detail: String,
         reaction: AppliedReaction,
+    },
+    /// The engine answered a request itself (a `respond` reaction): the handler never saw
+    /// it, so its fields are recorded here.
+    RequestRefused {
+        stream_id: u32,
+        violation: Violation,
+        status: u16,
+        fields: Vec<crate::hpack::DecodedField>,
     },
     /// A frame of an unknown type.
     UnknownFrame {

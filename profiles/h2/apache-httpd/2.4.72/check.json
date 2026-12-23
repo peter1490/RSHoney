@@ -1,0 +1,7 @@
+[
+  {
+    "field": "close-write-early: event 8",
+    "reference": "{\"event\":\"frame\",\"record\":0,\"type\":\"GOAWAY\",\"flags\":0,\"stream\":0,\"length\":8,\"code\":\"NO_ERROR\",\"last_stream\":1,\"debug\":\"\"}",
+    "candidate": "{\"event\":\"frame\",\"record\":0,\"type\":\"DATA\",\"flags\":1,\"stream\":1,\"length\":1380}"
+  }
+]

@@ -4938,6 +4938,7 @@ dependencies = [
  "bytes",
  "clap",
  "ed25519-dalek 3.0.0",
+ "flate2",
  "futures",
  "hex",
  "hmac 0.13.0",
@@ -4980,6 +4981,7 @@ dependencies = [
  "serde_urlencoded",
  "serde_yaml_ng",
  "sha2 0.11.3",
+ "subsetter",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -4990,6 +4992,7 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
+ "ttf-parser",
  "uuid",
  "zeroize",
 ]
@@ -5049,11 +5052,15 @@ name = "rsh-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "bytes",
  "clap",
  "hex",
  "proptest",
  "regex",
  "reqwest",
+ "ring",
+ "rsh-api",
+ "rsh-base",
  "rustix",
  "rustls",
  "rustls-platform-verifier",
@@ -5426,14 +5433,19 @@ dependencies = [
  "bytes",
  "futures",
  "h2",
+ "hex",
  "http",
  "proptest",
+ "rcgen",
  "rsh-base",
+ "rustls",
  "serde",
  "serde_json",
  "serde_yaml_ng",
+ "sha2 0.11.3",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tracing",
 ]
 
@@ -7379,6 +7391,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "subsetter"
+version = "0.2.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "38803281d1c23166c5ebcb455439a5d2afe711cc909cf88af72448c297756ad6"
+dependencies = [
+ "rustc-hash",
+]
+
+[[package]]
 name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8002,6 +8023,12 @@ dependencies = [
  "pin-project-lite",
  "tokio",
 ]
+
+[[package]]
+name = "ttf-parser"
+version = "0.25.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "tun-rs"

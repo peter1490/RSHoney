@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::{Buf, Bytes, BytesMut};
+use futures::FutureExt as _;
 use futures::future::{AbortHandle, Aborted, abortable};
 use futures::stream::{FuturesUnordered, StreamExt};
 use rsh_base::{CapturedCredential, CapturedSecret, ConnInfo, Env, Io};
@@ -21,13 +22,13 @@ use crate::frame::{
     self, ErrorCode, FRAME_HEADER_LEN, Frame, FrameError, FrameHeader, MAX_WINDOW, PREFACE,
     PrioritySpec, SettingEntry, SettingId, kind,
 };
-use crate::hpack::{DecodedField, Decoder, EncField, Encoder, FieldRepresentation};
+use crate::hpack::{DecodeError, DecodedField, Decoder, EncField, Encoder, FieldRepresentation};
 use crate::http1::{self, Sniff};
 use crate::persona::{
     ClientGoawayReaction, EmptyBodyPolicy, EndStreamPlacement, FlushPolicy, H2Persona,
     Http1Reaction, LastStreamPolicy, LocalSettings, NameCase, PrefaceFrame, PrefaceTiming,
     PriorityMode, PriorityShare, PseudoPlacement, PushPlacement, PushPromiseSpec, RateLimit,
-    Reaction, RfcDefault, Scheduling, Violation, WindowUpdatePolicy,
+    Reaction, ReadBuffers, RequestChecks, RfcDefault, Scheduling, Violation, WindowUpdatePolicy,
 };
 use crate::stream::{BodyChunk, Ctl, RequestBodyStream, ResponseWriter, StreamingRequest};
 use crate::types::{
@@ -100,6 +101,8 @@ struct Stream {
     /// The server may still send on the stream.
     local_open: bool,
     dispatched: bool,
+    /// The engine answered it (`respond` reaction): its fields go out in the order given.
+    refused: bool,
     recv_window: i64,
     recv_unacked: u64,
     send_window: i64,
@@ -185,6 +188,44 @@ struct Job {
     stall_since: Option<Instant>,
     /// Virtual finishing time under `priority_share: proportional`.
     pass: u64,
+    /// Body bytes held in read buffers (`data.read_buffers`).
+    chain: Option<Chain>,
+}
+
+/// Position of a response in its read buffers.
+#[derive(Clone, Copy)]
+struct Chain {
+    buffer: u64,
+    count: u64,
+    /// Body bytes written.
+    offset: u64,
+    /// Body offset up to which data is held.
+    end: u64,
+    /// A closed window stopped the response: more buffers were filled meanwhile.
+    refill: bool,
+}
+
+impl Chain {
+    fn new(b: ReadBuffers) -> Self {
+        Self {
+            buffer: u64::from(b.buffer.max(1)),
+            count: u64::from(b.count.max(1)),
+            offset: 0,
+            end: 0,
+            refill: true,
+        }
+    }
+
+    /// Most bytes the next DATA frame may carry.
+    fn limit(&mut self) -> usize {
+        if self.refill || self.offset >= self.end {
+            self.end = (self.offset / self.buffer)
+                .saturating_add(self.count)
+                .saturating_mul(self.buffer);
+            self.refill = false;
+        }
+        usize::try_from(self.end.saturating_sub(self.offset)).unwrap_or(usize::MAX)
+    }
 }
 
 enum StepResult {
@@ -224,11 +265,22 @@ impl Outcome {
 }
 
 enum Resolved {
-    Goaway(ErrorCode, String),
+    Goaway(ErrorCode, String, Option<ErrorCode>),
     Rst(u32, ErrorCode),
     Close,
+    /// Refuse the streams that follow.
+    RefuseStreams,
     Ignore,
     Deliver,
+    /// Answer the request of this stream with the persona's response.
+    Respond(u32, Box<Refusal>),
+}
+
+/// The response of a `respond` reaction.
+struct Refusal {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: String,
 }
 
 enum ReadResult {
@@ -299,6 +351,8 @@ struct Engine {
     drain_reason: CloseReason,
     stop: Option<CloseReason>,
     linger: bool,
+    /// Drop the transport without shutting it down (`errors.abrupt_close`).
+    abrupt: bool,
     write_failed: bool,
 
     rates: Rates,
@@ -325,6 +379,20 @@ struct Engine {
     boundaries: Vec<usize>,
     /// Per violation kind: `Anomaly` events emitted, and occurrences not emitted.
     anomaly_counts: BTreeMap<Violation, (u32, u32)>,
+    /// Highest stream opened by an acceptable HEADERS frame (`last_stream: highest_opened`).
+    last_opened: u32,
+    /// When the last stream was closed: the idle time starts no earlier.
+    last_stream_closed: Instant,
+    /// When the header block still open was begun.
+    block_started: Option<Instant>,
+    /// Streams refused for the concurrency limit.
+    refused: u32,
+    /// Every further stream is refused (`refuse_streams`).
+    refusing: bool,
+    /// Type of the frame being processed, for `errors.overrides`.
+    current_frame: Option<u8>,
+    /// Identifier of the SETTINGS parameter being processed.
+    current_setting: Option<u16>,
 }
 
 impl Engine {
@@ -344,8 +412,22 @@ impl Engine {
             settings_ack_deadline: None,
             boundaries: Vec::new(),
             anomaly_counts: BTreeMap::new(),
+            last_opened: 0,
+            last_stream_closed: now,
+            block_started: None,
+            refused: 0,
+            refusing: false,
+            current_frame: None,
+            current_setting: None,
             encoder: Encoder::new(persona.hpack.clone()),
-            decoder: Decoder::for_connection(decoder_max),
+            decoder: {
+                let mut d = Decoder::for_connection(decoder_max);
+                d.set_leniency(
+                    persona.decoder.allow_long_huffman_padding,
+                    persona.decoder.allow_late_size_update,
+                );
+                d
+            },
             is_tls: conn.tls.is_some(),
             local,
             rbuf: BytesMut::new(),
@@ -379,6 +461,7 @@ impl Engine {
             drain_reason: CloseReason::Handler,
             stop: None,
             linger: false,
+            abrupt: false,
             write_failed: false,
             rates: Rates::default(),
             buffered_body: 0,
@@ -452,6 +535,13 @@ impl Engine {
                 r = rd.read(tmp), if reading => match r {
                     Ok(0) => {
                         self.peer_eof = true;
+                        self.current_frame = None;
+                        if let Some(code) = self.persona.goaway.on_peer_close
+                            && self.first_frame_seen
+                        {
+                            self.send_goaway(code, b"");
+                            self.drain_reason = CloseReason::PeerClosed;
+                        }
                     }
                     Ok(n) => {
                         self.summary.bytes_received += n as u64;
@@ -498,7 +588,9 @@ impl Engine {
                 tokio::task::coop::consume_budget().await;
             }
         }
-        if !self.write_failed {
+        let quiet_close = !self.persona.goaway.shutdown_on_peer_close
+            && self.stop == Some(CloseReason::PeerClosed);
+        if !self.write_failed && !quiet_close && !self.abrupt {
             let _ = tokio::time::timeout(ms(self.persona.timeouts.write_ms), wr.shutdown()).await;
         }
         for (_, s) in std::mem::take(&mut self.streams) {
@@ -559,13 +651,34 @@ impl Engine {
         R: AsyncRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        if !self.flush(wr).await {
+        let preface_allowed = self.is_tls || self.persona.cleartext.prior_knowledge;
+        if self.persona.preface.join_pending_input
+            && let Some(Ok(n)) = rd.read(tmp).now_or_never()
+            && n > 0
+        {
+            self.summary.bytes_received += n as u64;
+            self.rbuf
+                .extend_from_slice(tmp.get(..n).unwrap_or_default());
+            self.last_input = Instant::now();
+        }
+        // With the client preface already here, the answers to what follows it are
+        // written together with ours.
+        let joined = preface_allowed && matches!(http1::sniff(&self.rbuf), Sniff::Preface);
+        if !joined && !self.flush(wr).await {
             return false;
         }
         let deadline = self.started + ms(self.persona.timeouts.preface_ms);
-        let preface_allowed = self.is_tls || self.persona.cleartext.prior_knowledge;
         loop {
-            match http1::sniff(&self.rbuf) {
+            let n = self.rbuf.len().min(PREFACE.len());
+            let sniffed = if self.is_tls
+                && self.persona.preface.reject_mismatch
+                && self.rbuf.get(..n) != PREFACE.get(..n)
+            {
+                Sniff::Garbage
+            } else {
+                http1::sniff(&self.rbuf)
+            };
+            match sniffed {
                 Sniff::Preface if preface_allowed => {
                     self.rbuf.advance(PREFACE.len());
                     self.set_mode(if self.is_tls {
@@ -827,6 +940,9 @@ impl Engine {
         let last = match self.persona.goaway.last_stream {
             LastStreamPolicy::HighestProcessed => self.highest_accepted,
             LastStreamPolicy::HighestSeen => self.last_client_stream,
+            LastStreamPolicy::HighestOpened | LastStreamPolicy::HighestWithinLimit => {
+                self.last_opened
+            }
             LastStreamPolicy::Zero => 0,
         };
         frame::encode_goaway(&mut self.out, last, code, debug, self.peer_max_frame);
@@ -892,6 +1008,14 @@ impl Engine {
             }
         }
         self.jobs.remove(&sid);
+        self.last_stream_closed = Instant::now();
+    }
+
+    /// Ends a transport write here.
+    fn end_write(&mut self) {
+        if self.boundaries.last() != Some(&self.out.len()) {
+            self.boundaries.push(self.out.len());
+        }
     }
 
     /// Ends a transport write here when `data.flush` asks for it after this kind of frame.
@@ -1036,6 +1160,7 @@ impl Engine {
             remote_open: true,
             local_open: true,
             dispatched: false,
+            refused: false,
             recv_window: i64::from(recv),
             recv_unacked: 0,
             send_window: i64::from(self.peer_initial_window),
@@ -1076,8 +1201,11 @@ impl Engine {
         if let Some(s) = self.settings_ack_deadline {
             d = d.min(s);
         }
-        if !self.has_work() && !self.peer_eof {
-            d = d.min(self.last_input + ms(t.idle_ms));
+        if let Some(at) = self.idle_deadline() {
+            d = d.min(at);
+        }
+        if let (Some(started), Some(limit)) = (self.block_started, t.header_block_ms) {
+            d = d.min(started + ms(limit));
         }
         for x in &self.timed {
             d = d.min(x.due);
@@ -1091,6 +1219,24 @@ impl Engine {
             }
         }
         d.max(now)
+    }
+
+    /// When the connection counts as idle too long; `None` while something is under way.
+    fn idle_deadline(&self) -> Option<Instant> {
+        let t = &self.persona.timeouts;
+        // A header block with a time limit of its own holds the idle timer off.
+        if self.has_work()
+            || self.peer_eof
+            || (self.block_started.is_some() && t.header_block_ms.is_some())
+        {
+            return None;
+        }
+        let limit = if self.summary.streams_opened > 0 {
+            t.idle_after_request_ms.unwrap_or(t.idle_ms)
+        } else {
+            t.idle_ms
+        };
+        Some(self.last_input.max(self.last_stream_closed) + ms(limit))
     }
 
     fn on_timer(&mut self, now: Instant) {
@@ -1125,8 +1271,35 @@ impl Engine {
                 return;
             }
         }
-        if !self.has_work() && !self.peer_eof && now >= self.last_input + ms(t.idle_ms) {
-            self.violation(Violation::IdleTimeout, None, "idle connection".into(), true);
+        if let (Some(started), Some(limit)) = (self.block_started, t.header_block_ms)
+            && now >= started + ms(limit)
+        {
+            self.block_started = None;
+            let sid = self.pending_block.as_ref().map(|p| p.stream_id);
+            let o = self.violation(
+                Violation::HeaderBlockTimeout,
+                sid,
+                "header block not finished".into(),
+                false,
+            );
+            if o == Outcome::StreamReset
+                && let Some(sid) = sid
+            {
+                // The block is still decoded when it ends; the stream is gone.
+                self.last_client_stream = self.last_client_stream.max(sid);
+            }
+            if !o.proceed() && self.stop.is_some() {
+                return;
+            }
+        }
+        if self.idle_deadline().is_some_and(|at| now >= at) {
+            let incomplete = !self.rbuf.is_empty() || !self.first_frame_seen;
+            let v = if incomplete && self.listed(Violation::IncompleteFrameTimeout) {
+                Violation::IncompleteFrameTimeout
+            } else {
+                Violation::IdleTimeout
+            };
+            self.violation(v, None, "idle connection".into(), true);
             return;
         }
         let stalled: Vec<u32> = self
@@ -1160,17 +1333,35 @@ impl Engine {
     // Violations
     // -----------------------------------------------------------------------------------------
 
+    /// Whether the persona names a reaction for `v`.
+    fn listed(&self, v: Violation) -> bool {
+        self.persona.errors.reactions.contains_key(&v)
+            || self
+                .persona
+                .errors
+                .overrides
+                .iter()
+                .any(|o| o.violation == v)
+    }
+
     fn resolve_explicit(r: &Reaction, stream: Option<u32>) -> Option<Resolved> {
         Some(match r {
             Reaction::Rfc => return None,
-            Reaction::Goaway { code, debug } => Resolved::Goaway(*code, debug.clone()),
+            Reaction::Goaway {
+                code,
+                debug,
+                followed_by,
+            } => Resolved::Goaway(*code, debug.clone(), *followed_by),
             Reaction::RstStream { code } => match stream {
                 Some(s) => Resolved::Rst(s, *code),
-                None => Resolved::Goaway(*code, String::new()),
+                None => Resolved::Goaway(*code, String::new(), None),
             },
             Reaction::Close => Resolved::Close,
+            Reaction::RefuseStreams => Resolved::RefuseStreams,
             Reaction::Ignore => Resolved::Ignore,
             Reaction::Deliver => Resolved::Deliver,
+            // Applies only to a request not yet handed over ([`Engine::resolve`]).
+            Reaction::Respond { .. } => return None,
         })
     }
 
@@ -1178,18 +1369,43 @@ impl Engine {
         let configured = self
             .persona
             .errors
-            .reactions
-            .get(&v)
+            .overrides
+            .iter()
+            .find(|o| {
+                o.violation == v
+                    && o.frame.is_none_or(|f| self.current_frame == Some(f))
+                    && o.setting.is_none_or(|s| self.current_setting == Some(s))
+            })
+            .map(|o| &o.reaction)
+            .or_else(|| self.persona.errors.reactions.get(&v))
             .cloned()
             .unwrap_or(Reaction::Rfc);
+        if let Reaction::Respond {
+            status,
+            headers,
+            body,
+        } = &configured
+            && v.is_request_level()
+            && let Some(sid) = stream
+            && self.streams.get(&sid).is_some_and(|s| !s.dispatched)
+        {
+            return Resolved::Respond(
+                sid,
+                Box::new(Refusal {
+                    status: *status,
+                    headers: headers.clone(),
+                    body: body.clone(),
+                }),
+            );
+        }
         if let Some(r) = Self::resolve_explicit(&configured, stream) {
             return r;
         }
         match v.rfc_default() {
-            RfcDefault::Connection(c) => Resolved::Goaway(c, String::new()),
+            RfcDefault::Connection(c) => Resolved::Goaway(c, String::new(), None),
             RfcDefault::Stream(c) | RfcDefault::Either(c) => match stream {
                 Some(s) => Resolved::Rst(s, c),
-                None => Resolved::Goaway(c, String::new()),
+                None => Resolved::Goaway(c, String::new(), None),
             },
             RfcDefault::Ignore => Resolved::Ignore,
             RfcDefault::Unspecified => {
@@ -1213,9 +1429,23 @@ impl Engine {
             self.summary.violations.push(v);
         }
         let resolved = self.resolve(v, stream);
+        if matches!(resolved, Resolved::Goaway(..) | Resolved::Close)
+            && self.persona.errors.abrupt_close.contains(&v)
+        {
+            self.abrupt = true;
+            // Input left unread would turn the close into a reset.
+            self.linger = true;
+        }
         let (applied, outcome) = match resolved {
-            Resolved::Goaway(code, debug) => {
+            Resolved::Goaway(code, debug, followed_by) => {
+                let first = self.summary.goaway_sent.is_none();
                 self.send_goaway(code, debug.as_bytes());
+                if first && let Some(second) = followed_by {
+                    // From another part of the server: in a write of its own.
+                    self.end_write();
+                    frame::encode_goaway(&mut self.out, 0, second, &[], self.peer_max_frame);
+                    self.summary.frames_sent += 1;
+                }
                 self.linger = true;
                 self.stop_with(CloseReason::Violation { violation: v });
                 (AppliedReaction::Goaway { code, debug }, Outcome::Closed)
@@ -1233,9 +1463,30 @@ impl Engine {
                 }
                 return Outcome::StreamReset;
             }
+            Resolved::Respond(sid, refusal) => {
+                let applied = AppliedReaction::Respond {
+                    stream_id: sid,
+                    status: refusal.status,
+                };
+                self.emit_anomaly(v, stream, detail, applied);
+                self.refuse(sid, v, *refusal);
+                return Outcome::StreamReset;
+            }
             Resolved::Close => {
                 self.stop_with(CloseReason::Violation { violation: v });
                 (AppliedReaction::Close, Outcome::Closed)
+            }
+            Resolved::RefuseStreams => {
+                self.refusing = true;
+                if fatal {
+                    self.stop_with(CloseReason::Violation { violation: v });
+                    (AppliedReaction::Ignore, Outcome::Closed)
+                } else {
+                    (
+                        AppliedReaction::Ignore,
+                        Outcome::Continue { deliver: false },
+                    )
+                }
             }
             Resolved::Ignore if fatal => {
                 self.stop_with(CloseReason::Violation { violation: v });
@@ -1256,6 +1507,38 @@ impl Engine {
         };
         self.emit_anomaly(v, stream, detail, applied);
         outcome
+    }
+
+    /// Answers the request of `sid` with `r`; the handler never sees it.
+    fn refuse(&mut self, sid: u32, v: Violation, r: Refusal) {
+        let Some(s) = self.streams.get_mut(&sid) else {
+            return;
+        };
+        s.dispatched = true;
+        s.refused = true;
+        s.content_length = None;
+        let fields = std::mem::take(&mut s.fields);
+        let held = std::mem::take(&mut s.body);
+        self.buffered_body = self.buffered_body.saturating_sub(held.len() as u64);
+        let head = fields
+            .iter()
+            .any(|f| f.name.as_ref() == b":method" && f.value.as_ref() == b"HEAD");
+        self.extract_credentials(sid, &fields);
+        self.emit(H2Event::RequestRefused {
+            stream_id: sid,
+            violation: v,
+            status: r.status,
+            fields,
+        });
+        let date = crate::date::imf_fixdate(self.env.now());
+        let mut response = Response::new(r.status);
+        for (name, value) in r.headers {
+            response = response.header(name, value.replace("{date}", &date));
+        }
+        if !head {
+            response = response.body(r.body);
+        }
+        self.on_plan(sid, ResponsePlan::Respond(response));
     }
 
     /// Emits an `Anomaly` event unless this kind already reached
@@ -1332,6 +1615,16 @@ impl Engine {
             bytes.advance(FRAME_HEADER_LEN);
             self.summary.frames_received += 1;
             self.on_frame(h, bytes.freeze());
+            if self.persona.data.respond_inline && self.stop.is_none() {
+                // What the handler answers without waiting is written before the next
+                // frame is looked at. (The main loop polls the rest with its own waker.)
+                while let Some(Some(res)) = self.handlers.next().now_or_never() {
+                    if let Ok((sid, plan)) = res {
+                        self.on_plan(sid, plan);
+                    }
+                }
+                self.pump(Instant::now());
+            }
         }
     }
 
@@ -1351,6 +1644,8 @@ impl Engine {
         if !self.fp.done && self.fp.fp.frames_before_request.len() < self.tel() {
             self.fp.fp.frames_before_request.push(h.kind);
         }
+        self.current_frame = Some(h.kind);
+        self.current_setting = None;
         if !self.first_frame_seen {
             self.first_frame_seen = true;
             if h.kind != kind::SETTINGS {
@@ -1553,6 +1848,8 @@ impl Engine {
     fn apply_settings(&mut self, params: &[SettingEntry]) -> bool {
         for e in params {
             let v = e.value;
+            // For `errors.overrides`.
+            self.current_setting = Some(e.id.0);
             match e.id {
                 SettingId::HEADER_TABLE_SIZE => self.encoder.set_peer_table_size(v),
                 SettingId::ENABLE_PUSH if v <= 1 => self.peer_enable_push = v == 1,
@@ -1678,6 +1975,16 @@ impl Engine {
                 self.linger = true;
                 self.drain_reason = CloseReason::ClientGoaway;
             }
+            ClientGoawayReaction::Ignore => {}
+            ClientGoawayReaction::ReplyWhenIdle { code, debug } => {
+                if self.streams.is_empty() {
+                    self.send_goaway(code, debug.as_bytes());
+                    self.linger = true;
+                    self.drain_reason = CloseReason::ClientGoaway;
+                } else {
+                    self.stop_with(CloseReason::ClientGoaway);
+                }
+            }
         }
     }
 
@@ -1722,12 +2029,13 @@ impl Engine {
             return;
         }
         if inc == 0 {
-            self.violation(
-                Violation::ZeroWindowIncrement,
-                Some(sid),
-                "stream WINDOW_UPDATE of 0".into(),
-                false,
-            );
+            let closed = !self.streams.contains_key(&sid) && !self.is_idle(sid);
+            let v = if closed && self.listed(Violation::ZeroIncrementOnClosedStream) {
+                Violation::ZeroIncrementOnClosedStream
+            } else {
+                Violation::ZeroWindowIncrement
+            };
+            self.violation(v, Some(sid), "stream WINDOW_UPDATE of 0".into(), false);
             return;
         }
         if let Some(s) = self.streams.get_mut(&sid) {
@@ -1766,6 +2074,22 @@ impl Engine {
         if !open {
             // Legal when it crosses the end of the stream, so only the rate is a violation.
             let now = self.env.monotonic();
+            if self.persona.limits.rapid_reset_counts_closed_streams
+                && sid % 2 == 1
+                && !self.recently_reset.contains(&sid)
+                && self
+                    .rates
+                    .rapid_reset
+                    .hit(now, self.persona.limits.rapid_reset)
+            {
+                self.violation(
+                    Violation::RapidReset,
+                    None,
+                    "streams reset by the client in rapid succession".into(),
+                    false,
+                );
+                return;
+            }
             if self
                 .rates
                 .late_reset
@@ -1812,11 +2136,14 @@ impl Engine {
 
     fn on_priority(&mut self, sid: u32, spec: PrioritySpec) {
         let now = self.env.monotonic();
-        if self
-            .rates
-            .priority
-            .hit(now, self.persona.limits.priority_flood)
-        {
+        let mut limit = self.persona.limits.priority_flood;
+        limit.max = limit.max.saturating_add(
+            self.persona
+                .limits
+                .priority_flood_per_stream
+                .saturating_mul(self.summary.streams_opened),
+        );
+        if self.rates.priority.hit(now, limit) {
             self.violation(
                 Violation::PriorityFlood,
                 None,
@@ -2027,6 +2354,32 @@ impl Engine {
             );
             return;
         }
+        if fragment.is_empty()
+            && end_headers
+            && self.listed(Violation::EmptyHeaderBlock)
+            && !self
+                .violation(
+                    Violation::EmptyHeaderBlock,
+                    Some(sid),
+                    "HEADERS with no header block".into(),
+                    false,
+                )
+                .proceed()
+        {
+            return;
+        }
+        let over_limit = self.persona.goaway.last_stream == LastStreamPolicy::HighestWithinLimit
+            && self.open_client_streams() >= self.persona.limits.max_concurrent_streams as usize;
+        if sid % 2 == 1
+            && sid > self.last_client_stream
+            && priority.is_none_or(|p| p.dependency != sid)
+            && !over_limit
+        {
+            self.last_opened = self.last_opened.max(sid);
+        }
+        if !end_headers {
+            self.block_started = Some(Instant::now());
+        }
         self.pending_block = Some(PendingBlock {
             stream_id: sid,
             block: BytesMut::from(&fragment[..]),
@@ -2086,6 +2439,7 @@ impl Engine {
         let Some(p) = self.pending_block.take() else {
             return;
         };
+        self.block_started = None;
         let block = p.block.freeze();
         let decoded = match self
             .decoder
@@ -2093,12 +2447,13 @@ impl Engine {
         {
             Ok(d) => d,
             Err(e) => {
-                self.violation(
-                    Violation::CompressionError,
-                    Some(p.stream_id),
-                    e.to_string(),
-                    true,
-                );
+                let v = match e {
+                    DecodeError::Truncated if self.listed(Violation::HeaderBlockTruncated) => {
+                        Violation::HeaderBlockTruncated
+                    }
+                    _ => Violation::CompressionError,
+                };
+                self.violation(v, Some(p.stream_id), e.to_string(), true);
                 return;
             }
         };
@@ -2168,6 +2523,14 @@ impl Engine {
         }
         if sid <= self.last_client_stream {
             if self.recently_reset.contains(&sid) {
+                if self.listed(Violation::HeadersAfterReset) {
+                    self.violation(
+                        Violation::HeadersAfterReset,
+                        Some(sid),
+                        "HEADERS on a stream the server reset".into(),
+                        false,
+                    );
+                }
                 return;
             }
             self.violation(
@@ -2193,8 +2556,20 @@ impl Engine {
             return;
         }
         // Pushed (even) streams count against the client's limit, not ours.
-        let open = self.streams.keys().filter(|k| *k % 2 == 1).count();
-        if open >= self.persona.limits.max_concurrent_streams as usize {
+        let open = self.open_client_streams();
+        if self.refusing || open >= self.persona.limits.max_concurrent_streams as usize {
+            if let Some(max) = self.persona.limits.max_refused_streams {
+                if self.refused >= max {
+                    self.violation(
+                        Violation::RefusedStreamsExceeded,
+                        None,
+                        format!("{} streams refused", self.refused),
+                        false,
+                    );
+                    return;
+                }
+                self.refused = self.refused.saturating_add(1);
+            }
             self.violation(
                 Violation::ConcurrentStreamsExceeded,
                 Some(sid),
@@ -2229,12 +2604,20 @@ impl Engine {
         if !self.fp.done {
             self.fingerprint_first_request(p.flags, p.priority, &decoded.fields, &block);
         }
-        let check = self
-            .persona
-            .connect
-            .check_protocol
-            .then_some(self.local.connect_protocol);
-        let (mut problems, content_length) = validate_request_with(&decoded.fields, check);
+        self.current_frame = Some(kind::HEADERS);
+        let rules = Refinements {
+            connect_protocol: self
+                .persona
+                .connect
+                .check_protocol
+                .then_some(self.local.connect_protocol),
+            checks: self.persona.request_checks,
+            empty_name: self.listed(Violation::EmptyHeaderName),
+            value_whitespace: self.listed(Violation::HeaderValueWhitespace),
+            connect: self.listed(Violation::ConnectRequest),
+        };
+        let (mut problems, content_length) = validate_request_with(&decoded.fields, rules);
+        self.check_sizes(&decoded.fields, &mut problems);
         if self.persona.data.priority == PriorityMode::Rfc9218 {
             let values = || {
                 decoded
@@ -2268,6 +2651,19 @@ impl Engine {
         if let Some(spec) = p.priority {
             self.set_dependency(sid, spec);
         }
+        if self.persona.goaway.after_streams == Some(self.summary.streams_opened) {
+            self.send_goaway(ErrorCode::NO_ERROR, b"");
+            self.drain_reason = CloseReason::Violation {
+                violation: Violation::StreamsPerConnectionExceeded,
+            };
+        }
+        // Without this, a request answered below would not know it has ended.
+        if p.end_stream
+            && !problems.is_empty()
+            && let Some(s) = self.streams.get_mut(&sid)
+        {
+            s.remote_open = false;
+        }
         for (v, detail) in problems {
             match self.violation(v, Some(sid), detail, false) {
                 Outcome::Continue { deliver } => {
@@ -2293,6 +2689,89 @@ impl Engine {
         }) && self.handler.stream_request(&self.conn, &preview)
         {
             self.dispatch_streaming(sid);
+        }
+    }
+
+    /// The request-size limits that are not the header list size.
+    fn check_sizes(&self, fields: &[DecodedField], problems: &mut Vec<(Violation, String)>) {
+        let l = &self.persona.limits;
+        let regular = || {
+            fields
+                .iter()
+                .filter(|f| f.name.first() != Some(&b':'))
+                .count()
+        };
+        // The harder limits first: a server that has them stops there.
+        if let Some(max) = l.max_header_field_bytes_hard
+            && fields
+                .iter()
+                .any(|f| f.name.len() > max as usize || f.value.len() > max as usize)
+        {
+            problems.insert(
+                0,
+                (
+                    Violation::HeaderFieldExcessive,
+                    format!("a field name or value above {max} bytes"),
+                ),
+            );
+        }
+        if let Some(max) = l.max_header_fields_hard
+            && regular() > max as usize
+        {
+            problems.insert(
+                0,
+                (
+                    Violation::HeaderFieldsExcessive,
+                    format!("{} header fields", regular()),
+                ),
+            );
+        }
+        if let Some(max) = l.max_path_bytes
+            && fields
+                .iter()
+                .any(|f| f.name.as_ref() == b":path" && f.value.len() > max as usize)
+        {
+            problems.push((Violation::PathTooLong, format!("a path above {max} bytes")));
+        }
+        if let Some(max) = l.max_header_line_bytes
+            && fields.iter().any(|f| {
+                f.name.first() != Some(&b':') && f.name.len() + f.value.len() + 2 > max as usize
+            })
+        {
+            problems.push((
+                Violation::HeaderFieldTooLarge,
+                format!("a header field above {max} bytes"),
+            ));
+        }
+        if let Some(max) = l.max_header_field_bytes
+            && fields
+                .iter()
+                .any(|f| f.name.len() > max as usize || f.value.len() > max as usize)
+        {
+            problems.push((
+                Violation::HeaderFieldTooLarge,
+                format!("a field name or value above {max} bytes"),
+            ));
+        }
+        if let Some(max) = l.max_header_bytes {
+            let sum: u64 = fields
+                .iter()
+                .map(|f| (f.name.len() + f.value.len()) as u64)
+                .sum();
+            if sum > u64::from(max) {
+                problems.push((
+                    Violation::HeaderListTooLarge,
+                    format!("{sum} bytes of names and values"),
+                ));
+            }
+        }
+        if let Some(max) = l.max_header_fields
+            && regular() > max as usize
+        {
+            problems.push((
+                Violation::TooManyHeaderFields,
+                format!("{} header fields", regular()),
+            ));
         }
     }
 
@@ -2369,12 +2848,12 @@ impl Engine {
             }
             Some(false) => {
                 self.credit_connection();
-                self.violation(
-                    Violation::StreamClosed,
-                    Some(sid),
-                    "DATA after END_STREAM".into(),
-                    false,
-                );
+                let v = if self.listed(Violation::DataAfterEndStream) {
+                    Violation::DataAfterEndStream
+                } else {
+                    Violation::StreamClosed
+                };
+                self.violation(v, Some(sid), "DATA after END_STREAM".into(), false);
                 return;
             }
             Some(true) => {}
@@ -2664,7 +3143,7 @@ impl Engine {
                 if !self.streams.get(&sid).is_some_and(|s| s.local_open) {
                     return;
                 }
-                let fields = self.out_fields(status, &fields);
+                let fields = self.out_fields(status, &fields, true);
                 self.jobs
                     .entry(sid)
                     .or_default()
@@ -2783,6 +3262,7 @@ impl Engine {
             return;
         };
         s.abort = None;
+        let ordered = !s.refused;
         let mut job = Job::default();
         let sleep = |job: &mut Job, d: u64| {
             if d > 0 {
@@ -2792,7 +3272,7 @@ impl Engine {
         match plan {
             ResponsePlan::Respond(r) => {
                 let promises = self.plan_pushes(sid, &r);
-                self.plan_response(&mut job, r);
+                self.plan_response(&mut job, r, ordered);
                 self.place_pushes(&mut job, promises);
             }
             ResponsePlan::Reset { code, delay_ms } => {
@@ -2825,8 +3305,19 @@ impl Engine {
         }
     }
 
-    fn out_fields(&self, status: Option<u16>, fields: &[ResponseField]) -> Vec<OutField> {
-        let rules = self.persona.response_headers;
+    /// Streams of the client's numbering that are not closed.
+    fn open_client_streams(&self) -> usize {
+        self.streams.keys().filter(|k| *k % 2 == 1).count()
+    }
+
+    /// The fields of a header block; `ordered` applies `response_headers.last_fields`.
+    fn out_fields(
+        &self,
+        status: Option<u16>,
+        fields: &[ResponseField],
+        ordered: bool,
+    ) -> Vec<OutField> {
+        let rules = &self.persona.response_headers;
         let mut out: Vec<OutField> = fields
             .iter()
             .map(|f| OutField {
@@ -2839,6 +3330,15 @@ impl Engine {
             })
             .collect();
         if let Some(status) = status {
+            // Stable: every field not named keeps its place, the named ones follow in the
+            // persona's order.
+            let last_fields: &[String] = if ordered { &rules.last_fields } else { &[] };
+            out.sort_by_key(|f| {
+                last_fields
+                    .iter()
+                    .position(|n| n.as_bytes() == &f.name[..])
+                    .map_or(0, |i| i.saturating_add(1))
+            });
             let st = OutField {
                 name: Bytes::from_static(b":status"),
                 value: Bytes::from(status.to_string()),
@@ -2852,14 +3352,14 @@ impl Engine {
         out
     }
 
-    fn plan_response(&self, job: &mut Job, r: Response) {
+    fn plan_response(&self, job: &mut Job, r: Response, ordered: bool) {
         let d = self.persona.data;
         let ends = matches!(r.end, StreamEnd::EndStream);
         let has_trailers = !r.trailers.is_empty();
         if r.delay_ms > 0 {
             job.steps.push_back(Step::Sleep(ms(r.delay_ms)));
         }
-        let headers = self.out_fields(Some(r.status), &r.headers);
+        let headers = self.out_fields(Some(r.status), &r.headers, ordered);
         if r.body.is_empty() && !has_trailers {
             match d.empty_body {
                 EmptyBodyPolicy::EndStreamOnHeaders => {
@@ -2887,7 +3387,23 @@ impl Engine {
                 fields: headers,
                 end_stream: false,
             });
-            let chunks = split_body(&r.body, &r.framing, d.max_frame_size as usize);
+            let chunks = match d.read_buffers {
+                // Frames are cut as they are written.
+                Some(b) if matches!(r.framing, BodyFraming::PolicyDefault) => {
+                    job.chain = Some(Chain::new(b));
+                    vec![r.body.clone()]
+                }
+                None if d.cut_as_written && matches!(r.framing, BodyFraming::PolicyDefault) => {
+                    // One buffer as large as any body: only the frame size and the window
+                    // bound a frame.
+                    job.chain = Some(Chain::new(ReadBuffers {
+                        buffer: u32::MAX,
+                        count: 1,
+                    }));
+                    vec![r.body.clone()]
+                }
+                _ => split_body(&r.body, &r.framing, d.max_frame_size as usize),
+            };
             let n = chunks.len();
             let separate = d.end_stream == EndStreamPlacement::SeparateEmptyFrame;
             for (i, chunk) in chunks.into_iter().enumerate() {
@@ -2913,7 +3429,7 @@ impl Engine {
                     job.steps.push_back(Step::Sleep(ms(r.trailers_delay_ms)));
                 }
                 job.steps.push_back(Step::Headers {
-                    fields: self.out_fields(None, &r.trailers),
+                    fields: self.out_fields(None, &r.trailers, false),
                     end_stream: ends,
                 });
             }
@@ -3350,7 +3866,30 @@ impl Engine {
                     end_stream,
                     release,
                 } => {
-                    match self.write_data(sid, chunk, end_stream) {
+                    let (limit, length) = match job.chain.as_mut() {
+                        Some(c) => (
+                            c.limit().min(self.persona.data.max_frame_size as usize),
+                            chunk.len(),
+                        ),
+                        None => (usize::MAX, chunk.len()),
+                    };
+                    let outcome = self.write_data(sid, chunk, end_stream, limit);
+                    let mut drained = false;
+                    if let Some(c) = self.jobs.get_mut(&sid).and_then(|j| j.chain.as_mut()) {
+                        match &outcome {
+                            DataOutcome::Done => c.offset += length as u64,
+                            DataOutcome::Partial(rest) => {
+                                c.offset += (length - rest.len()) as u64;
+                                drained = c.offset >= c.end;
+                            }
+                            DataOutcome::Blocked(_) => c.refill = true,
+                        }
+                    }
+                    if drained {
+                        // The buffers are written out before the next are filled.
+                        self.end_write();
+                    }
+                    match outcome {
                         DataOutcome::Done => {
                             if let Some(j) = self.jobs.get_mut(&sid) {
                                 j.stall_since = None;
@@ -3414,6 +3953,26 @@ impl Engine {
     }
 
     fn maybe_close_stream(&mut self, sid: u32) {
+        if let Some(code) = self.persona.data.reset_unfinished_request
+            && !self.jobs.contains_key(&sid)
+            && self.streams.get(&sid).is_some_and(|s| {
+                !s.local_open && s.remote_open && s.dispatched && s.abort.is_none()
+            })
+        {
+            // In a write of its own, after the response, unless the persona joins them.
+            if !self.persona.data.reset_joins_response {
+                self.end_write();
+            }
+            frame::encode_rst_stream(&mut self.out, sid, code);
+            self.summary.frames_sent += 1;
+            self.summary.server_resets += 1;
+            self.drop_stream(sid);
+            self.recently_reset.push_back(sid);
+            while self.recently_reset.len() > self.persona.limits.max_concurrent_streams as usize {
+                self.recently_reset.pop_front();
+            }
+            return;
+        }
         let done = self
             .streams
             .get(&sid)
@@ -3445,7 +4004,14 @@ impl Engine {
         }
     }
 
-    fn write_data(&mut self, sid: u32, chunk: Bytes, end_stream: bool) -> DataOutcome {
+    /// Writes the next DATA frame of `chunk`, of at most `limit` body bytes.
+    fn write_data(
+        &mut self,
+        sid: u32,
+        chunk: Bytes,
+        end_stream: bool,
+        limit: usize,
+    ) -> DataOutcome {
         let pad = self.persona.data.padding;
         let overhead: usize = if pad > 0 { 1 + usize::from(pad) } else { 0 };
         let stream_window = self.streams.get(&sid).map_or(0, |s| s.send_window);
@@ -3460,8 +4026,8 @@ impl Engine {
             0
         } else {
             let avail = window.saturating_sub(overhead);
-            let n = chunk.len().min(max_payload).min(avail);
-            let full = chunk.len().min(max_payload);
+            let full = chunk.len().min(max_payload).min(limit.max(1));
+            let n = full.min(avail);
             if n == 0 || (n < full && !self.persona.data.split_to_window) {
                 return DataOutcome::Blocked(chunk);
             }
@@ -3594,15 +4160,28 @@ fn is_tchar(b: u8) -> bool {
 /// once) and the declared content length.
 #[cfg(test)]
 fn validate_request(fields: &[DecodedField]) -> (Vec<(Violation, String)>, Option<u64>) {
-    validate_request_with(fields, None)
+    validate_request_with(fields, Refinements::default())
 }
 
-/// [`validate_request`]; `connect_protocol` is `Some(advertised)` when `:protocol` is checked
-/// against RFC 8441 (allowed on CONNECT only, and only once advertised).
+/// What [`validate_request_with`] checks beyond RFC 9113 §8.
+#[derive(Clone, Copy, Default)]
+struct Refinements {
+    /// `Some(advertised)` when `:protocol` is checked against RFC 8441.
+    connect_protocol: Option<bool>,
+    checks: RequestChecks,
+    /// The persona tells empty names, outer white space and CONNECT apart.
+    empty_name: bool,
+    value_whitespace: bool,
+    connect: bool,
+}
+
+/// [`validate_request`] with the persona's refinements; `:protocol` is allowed on CONNECT
+/// only, and only once advertised, when `connect_protocol` is checked.
 fn validate_request_with(
     fields: &[DecodedField],
-    connect_protocol: Option<bool>,
+    rules: Refinements,
 ) -> (Vec<(Violation, String)>, Option<u64>) {
+    let connect_protocol = rules.connect_protocol;
     let mut problems: Vec<(Violation, String)> = Vec::new();
     let mut add = |v: Violation, d: String| {
         if !problems.iter().any(|(x, _)| *x == v) {
@@ -3632,7 +4211,9 @@ fn validate_request_with(
             }
         } else {
             seen_regular = true;
-            if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
+            if name.is_empty() && rules.empty_name {
+                add(Violation::EmptyHeaderName, lossy());
+            } else if name.is_empty() || !name.iter().all(|&b| is_tchar(b)) {
                 add(Violation::InvalidHeaderName, lossy());
             } else if name.iter().any(u8::is_ascii_uppercase) {
                 add(Violation::UppercaseHeaderName, lossy());
@@ -3660,11 +4241,17 @@ fn validate_request_with(
             }
         }
         let v = &f.value[..];
-        if v.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n'))
-            || v.first().is_some_and(|b| matches!(b, b' ' | b'\t'))
-            || v.last().is_some_and(|b| matches!(b, b' ' | b'\t'))
-        {
+        let outer_space = v.first().is_some_and(|b| matches!(b, b' ' | b'\t'))
+            || v.last().is_some_and(|b| matches!(b, b' ' | b'\t'));
+        if v.iter().any(|&b| matches!(b, 0 | b'\r' | b'\n')) {
             add(Violation::InvalidHeaderValue, lossy());
+        } else if outer_space {
+            let v = if rules.value_whitespace {
+                Violation::HeaderValueWhitespace
+            } else {
+                Violation::InvalidHeaderValue
+            };
+            add(v, lossy());
         }
     }
     let has = |n: &[u8]| pseudo.contains(&n);
@@ -3683,6 +4270,63 @@ fn validate_request_with(
                 },
             );
         }
+    }
+    let checks = rules.checks;
+    let method = field(b":method");
+    let is_connect = method.as_deref() == Some(b"CONNECT".as_slice());
+    if is_connect && rules.connect {
+        add(Violation::ConnectRequest, "CONNECT".into());
+    }
+    if method.as_ref().is_some_and(|m| {
+        (checks.method_uppercase
+            && (m.is_empty()
+                || !m
+                    .iter()
+                    .all(|b| b.is_ascii_uppercase() || matches!(b, b'_' | b'-'))))
+            || (checks.method_token && (m.is_empty() || !m.iter().all(|&b| http1::is_tchar(b))))
+    }) {
+        add(Violation::InvalidMethod, ":method".into());
+    }
+    let unsafe_byte = |b: &u8| *b <= b' ' || *b == 0x7f;
+    let asterisk = checks.options_asterisk
+        && method.as_deref() == Some(b"OPTIONS".as_slice())
+        && field(b":path").as_deref() == Some(b"*".as_slice());
+    if checks.path_origin_form
+        && !is_connect
+        && !asterisk
+        && field(b":path").is_some_and(|p| {
+            !p.is_empty() && (p.first() != Some(&b'/') || p.iter().any(unsafe_byte))
+        })
+    {
+        add(Violation::InvalidPath, ":path".into());
+    }
+    let authority = field(b":authority");
+    let host = field(b"host");
+    if checks.require_authority && !is_connect && authority.is_none() && host.is_none() {
+        add(Violation::MissingAuthority, "no :authority or host".into());
+    }
+    if checks.authority_token
+        && authority
+            .iter()
+            .chain(host.iter())
+            .any(|a| a.iter().any(unsafe_byte))
+    {
+        add(Violation::InvalidAuthority, "authority".into());
+    }
+    if checks.scheme_http_or_https
+        && !is_connect
+        && field(b":scheme").is_some_and(|s| !matches!(s.as_ref(), b"http" | b"https"))
+    {
+        add(Violation::InvalidScheme, ":scheme".into());
+    }
+    if checks.host_matches_authority
+        && let (Some(a), Some(h)) = (&authority, &host)
+        && !a.eq_ignore_ascii_case(h)
+    {
+        add(
+            Violation::HostMismatch,
+            "host differs from :authority".into(),
+        );
     }
     match field(b":method") {
         None => add(Violation::MissingPseudoHeader, ":method".into()),

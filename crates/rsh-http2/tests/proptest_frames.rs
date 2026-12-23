@@ -30,7 +30,7 @@ fn run_case(persona: H2Persona, input: Vec<u8>, close: bool) -> (H2Summary, usiz
         let (client, server) = tokio::io::duplex(64 * 1024);
         let task = tokio::spawn(serve_connection(
             server,
-            ConnInfo::for_test(),
+            conn_for(&persona),
             Arc::new(persona),
             TestHandler::hello(),
             test_env(),
@@ -65,6 +65,30 @@ fn run_case(persona: H2Persona, input: Vec<u8>, close: bool) -> (H2Summary, usiz
             .expect("valid persona");
         (summary, sent)
     })
+}
+
+/// The connection a persona is for: one without prior knowledge is served over TLS only.
+fn conn_for(persona: &H2Persona) -> ConnInfo {
+    let mut conn = ConnInfo::for_test();
+    if !persona.cleartext.prior_knowledge {
+        conn.tls = Some(rsh_base::TlsSummary {
+            version: "TLSv1.3".into(),
+            cipher_suite: "TLS13_AES_128_GCM_SHA256".into(),
+            sni: None,
+            alpn: Some("h2".into()),
+        });
+    }
+    conn
+}
+
+/// A persona compiled from a capture: they turn on most of the engine's options.
+fn captured(profile: &str) -> H2Persona {
+    let path = format!(
+        "{}/../../profiles/h2/{profile}/persona.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let yaml = std::fs::read_to_string(path).expect("captured persona");
+    serde_yaml_ng::from_str(&yaml).expect("captured persona parses")
 }
 
 /// Upper bound on attacker-driven buffering for a persona.
@@ -167,10 +191,12 @@ fn sharing(priority: PriorityMode) -> H2Persona {
 
 fn personas() -> impl Strategy<Value = H2Persona> {
     prop_oneof![
-        Just(alpha()),
-        Just(beta()),
-        Just(sharing(PriorityMode::Rfc7540)),
-        Just(sharing(PriorityMode::Rfc9218)),
+        1 => Just(alpha()),
+        1 => Just(beta()),
+        1 => Just(sharing(PriorityMode::Rfc7540)),
+        1 => Just(sharing(PriorityMode::Rfc9218)),
+        2 => Just(captured("nginx/1.30.9")),
+        2 => Just(captured("apache-httpd/2.4.72")),
     ]
 }
 
@@ -219,8 +245,9 @@ proptest! {
     }
 
     #[test]
-    fn hpack_decoding_is_bounded(block in proptest::collection::vec(any::<u8>(), 0..512), limit in 0u64..2048) {
+    fn hpack_decoding_is_bounded(block in proptest::collection::vec(any::<u8>(), 0..512), limit in 0u64..2048, long_padding in any::<bool>(), late_update in any::<bool>()) {
         let mut d = Decoder::for_connection(4096);
+        d.set_leniency(long_padding, late_update);
         if let Ok(b) = d.decode(&block, limit) {
             let kept: u64 = b.fields.iter().map(|f| (f.name.len() + f.value.len() + 32) as u64).sum();
             prop_assert!(kept <= limit);
@@ -228,6 +255,9 @@ proptest! {
         }
         let mut out = Vec::new();
         let _ = huffman::decode(&block, &mut out, 100);
+        prop_assert!(out.len() <= 100);
+        out.clear();
+        let _ = huffman::decode_with(&block, &mut out, 100, long_padding);
         prop_assert!(out.len() <= 100);
     }
 }

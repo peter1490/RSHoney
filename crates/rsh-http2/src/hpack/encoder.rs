@@ -20,6 +20,9 @@ pub enum SizeUpdatePolicy {
     FirstBlockAndOnChange,
     /// Never. Non-compliant if the size changes; models encoders that never signal.
     Never,
+    /// At the start of the next header block after each `SETTINGS_HEADER_TABLE_SIZE` the
+    /// peer sends, changed or not, and at no other time.
+    OnPeerSetting,
 }
 
 /// Whether a string literal is Huffman-coded.
@@ -66,7 +69,9 @@ pub struct FieldRule {
     /// Allow a fully indexed representation when a table holds the exact field.
     #[serde(default)]
     pub indexed: Option<bool>,
-    /// Allow the name to be referenced from a table.
+    /// Whether the name may be referenced from a table: `false` always sends it as a
+    /// literal; `true` references a static-table name even when the policy's
+    /// `static_name` is false (a server that indexes the names of some fields only).
     #[serde(default)]
     pub name_ref: Option<bool>,
 }
@@ -95,6 +100,10 @@ pub struct HpackEncoderPolicy {
     /// Fields whose entry size (name + value + 32) exceeds this are not inserted: their
     /// incremental-indexing representation becomes without-indexing.
     pub max_entry_size: u32,
+    /// The same for entries larger than the current dynamic table. Absent: they are sent
+    /// with incremental indexing anyway (which empties the table).
+    #[serde(default)]
+    pub unindexed_when_too_large: bool,
     /// Overrides by field name; the first matching rule applies.
     #[serde(default)]
     pub rules: Vec<FieldRule>,
@@ -135,6 +144,8 @@ pub struct Encoder {
     /// Smallest size the table passed through since the last signal.
     pending_min: Option<usize>,
     first_block: bool,
+    /// The peer has sent its table size since the last header block.
+    peer_setting: bool,
 }
 
 /// Initial `SETTINGS_HEADER_TABLE_SIZE` of every HTTP/2 endpoint.
@@ -151,6 +162,7 @@ impl Encoder {
             peer_view: DEFAULT_TABLE_SIZE,
             pending_min,
             first_block: true,
+            peer_setting: false,
         }
     }
 
@@ -161,6 +173,7 @@ impl Encoder {
 
     /// Applies the peer's `SETTINGS_HEADER_TABLE_SIZE`.
     pub fn set_peer_table_size(&mut self, peer: u32) {
+        self.peer_setting = true;
         let eff = (self.policy.max_table_size.min(peer)) as usize;
         if eff != self.table.max_size() {
             self.table.set_max_size(eff);
@@ -182,6 +195,17 @@ impl Encoder {
         match self.policy.size_update {
             SizeUpdatePolicy::Never => {
                 self.pending_min = None;
+            }
+            SizeUpdatePolicy::OnPeerSetting => {
+                if std::mem::take(&mut self.peer_setting) {
+                    if let Some(min) = self.pending_min.take()
+                        && min < current
+                    {
+                        encode_int(dst, min, 5, 0x20);
+                    }
+                    encode_int(dst, current, 5, 0x20);
+                    self.peer_view = current;
+                }
             }
             SizeUpdatePolicy::OnChange | SizeUpdatePolicy::FirstBlockAndOnChange => {
                 let force =
@@ -219,20 +243,22 @@ impl Encoder {
             .as_ref()
             .and_then(|r| r.indexed)
             .unwrap_or(literal != LiteralKind::NeverIndexed);
-        let allow_name = rule.as_ref().and_then(|r| r.name_ref).unwrap_or(true);
+        let name_ref = rule.as_ref().and_then(|r| r.name_ref);
 
         if allow_indexed && let Some(idx) = self.find_exact(f.name, f.value) {
             encode_int(dst, idx, 7, 0x80);
             return;
         }
-        let name_idx = if allow_name {
-            self.find_name(f.name)
-        } else {
-            None
+        let name_idx = match name_ref {
+            Some(false) => None,
+            forced => self.find_name(f.name, forced == Some(true)),
         };
         let mut kind = literal;
         let entry = DynamicTable::entry_size(f.name, f.value);
-        if kind == LiteralKind::IncrementalIndexing && entry > p.max_entry_size as usize {
+        if kind == LiteralKind::IncrementalIndexing
+            && (entry > p.max_entry_size as usize
+                || (p.unindexed_when_too_large && entry > self.table.max_size()))
+        {
             kind = LiteralKind::WithoutIndexing;
         }
         let (n, flags) = match kind {
@@ -268,9 +294,13 @@ impl Encoder {
         }
     }
 
-    fn find_name(&self, name: &[u8]) -> Option<usize> {
+    fn find_name(&self, name: &[u8], forced: bool) -> Option<usize> {
         let p = &self.policy;
-        let s = || p.static_name.then(|| static_name(name)).flatten();
+        let s = || {
+            (p.static_name || forced)
+                .then(|| static_name(name))
+                .flatten()
+        };
         let d = || {
             p.dynamic_name
                 .then(|| self.table.find_name(name))
@@ -322,6 +352,7 @@ mod tests {
             dynamic_name: true,
             prefer: TablePreference::Static,
             max_entry_size: 4096,
+            unindexed_when_too_large: false,
             rules: vec![],
         }
     }

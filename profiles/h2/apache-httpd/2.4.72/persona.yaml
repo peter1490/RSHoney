@@ -1,0 +1,526 @@
+# Compiled by `h2observe compile` from observation.json; see provenance.json and
+# check.json beside this file. Do not edit by hand.
+label: apache-httpd/2.4.72
+preface:
+  timing: on_connect
+  settings:
+  - id: MAX_CONCURRENT_STREAMS
+    value: 100
+  then:
+  - frame: window_update
+    increment: 2147418112
+  join_pending_input: false
+  reject_mismatch: true
+settings_ack:
+  send: true
+  delay_ms: 0
+  before_server_preface: false
+hpack:
+  max_table_size: 4096
+  size_update: on_peer_setting
+  huffman: shorter
+  default_literal: incremental_indexing
+  static_exact: true
+  static_name: true
+  dynamic_exact: true
+  dynamic_name: true
+  prefer: static
+  max_entry_size: 4096
+  unindexed_when_too_large: true
+  rules:
+  - name: content-length
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+  - name: etag
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+  - name: location
+    literal: without_indexing
+    huffman: null
+    indexed: null
+    name_ref: null
+response_headers:
+  pseudo_placement: first
+  name_case: lowercase
+  last_fields:
+  - date
+  - server
+  max_fragment_size: 16384
+data:
+  max_frame_size: 16375
+  end_stream: on_last_data
+  empty_body: end_stream_on_headers
+  padding: 0
+  split_to_window: true
+  scheduling: sequential
+  flush: batch
+  priority: ignore
+  priority_share: order
+  respond_inline: false
+  read_buffers: null
+  cut_as_written: true
+  reset_joins_response: true
+  reset_unfinished_request: NO_ERROR
+flow_control:
+  connection:
+    mode: threshold
+    bytes: 1073741824
+  stream:
+    mode: threshold
+    bytes: 32768
+ping:
+  respond: true
+  delay_ms: 0
+goaway:
+  last_stream: highest_within_limit
+  linger_ms: 50
+  on_client_goaway:
+    action: reply_when_idle
+    code: NO_ERROR
+    debug: ''
+  after_streams: null
+  shutdown_on_peer_close: true
+  on_peer_close: NO_ERROR
+errors:
+  fallback:
+    action: goaway
+    code: ENHANCE_YOUR_CALM
+    debug: ''
+  reactions:
+    bad_preface:
+      action: goaway
+      code: INTERNAL_ERROR
+      debug: Received bad client magic byte string
+    first_frame_not_settings:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: SETTINGS expected
+    frame_too_large:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: too large frame size
+    invalid_frame_length:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+    invalid_priority_frame:
+      action: goaway
+      code: FRAME_SIZE_ERROR
+      debug: ''
+    stream_id_required:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'DATA: stream_id == 0'
+    stream_id_forbidden:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'PING: stream_id != 0'
+    invalid_padding:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'HEADERS: invalid padding'
+    reserved_bit_set:
+      action: ignore
+    unknown_frame_type:
+      action: ignore
+    even_stream_id:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'request HEADERS: invalid stream_id'
+    stream_id_regression:
+      action: ignore
+    frame_on_idle_stream:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'DATA: stream in idle'
+    stream_closed:
+      action: ignore
+    self_dependency:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'request HEADERS: depend on itself'
+    push_promise_received:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'PUSH_PROMISE: push disabled'
+    invalid_setting_value:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'SETTINGS: invalid SETTINGS_ENBLE_PUSH'
+    initial_window_too_large:
+      action: goaway
+      code: FLOW_CONTROL_ERROR
+      debug: 'SETTINGS: too large SETTINGS_INITIAL_WINDOW_SIZE'
+    zero_window_increment:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'WINDOW_UPDATE: window_size_increment == 0'
+    window_overflow:
+      action: goaway
+      code: FLOW_CONTROL_ERROR
+      debug: ''
+    compression_error:
+      action: goaway
+      code: COMPRESSION_ERROR
+      debug: ''
+    continuation_expected:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: unexpected non-CONTINUATION frame or stream_id is invalid
+    unexpected_continuation:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'CONTINUATION: unexpected'
+    pseudo_header_after_regular:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    unknown_pseudo_header:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    duplicate_pseudo_header:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    missing_pseudo_header:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    uppercase_header_name:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    invalid_header_name:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    invalid_header_value:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    connection_specific_header:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    content_length_mismatch:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    protocol_not_enabled:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    concurrent_streams_exceeded:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'request HEADERS: max concurrent streams exceeded'
+    continuation_flood:
+      action: close
+    rapid_reset:
+      action: goaway
+      code: INTERNAL_ERROR
+      debug: ''
+      followed_by: NO_ERROR
+    preface_timeout:
+      action: goaway
+      code: NO_ERROR
+      debug: timeout
+    idle_timeout:
+      action: goaway
+      code: NO_ERROR
+      debug: timeout
+    send_stall:
+      action: goaway
+      code: NO_ERROR
+      debug: ''
+    empty_header_block:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    header_block_truncated:
+      action: goaway
+      code: COMPRESSION_ERROR
+      debug: ''
+    empty_header_name:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    header_value_whitespace:
+      action: deliver
+    connect_request:
+      action: respond
+      status: 400
+      headers:
+      - - date
+        - '{date}'
+      - - server
+        - Apache/2.4.72 (Unix) OpenSSL/3.5.10
+      - - content-length
+        - '375'
+      - - content-type
+        - text/html; charset=iso-8859-1
+      body: |
+        <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+        <html><head>
+        <title>400 Bad Request</title>
+        </head><body>
+        <h1>Bad Request</h1>
+        <p>Your browser sent a request that this server could not understand.<br />
+        </p>
+        <hr>
+        <address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 443</address>
+        </body></html>
+    invalid_method:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    invalid_path:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    missing_authority:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    invalid_authority:
+      action: rst_stream
+      code: PROTOCOL_ERROR
+    host_mismatch:
+      action: deliver
+    header_field_too_large:
+      action: respond
+      status: 431
+      headers:
+      - - date
+        - '{date}'
+      - - server
+        - Apache/2.4.72 (Unix) OpenSSL/3.5.10
+      - - content-length
+        - '422'
+      - - content-type
+        - text/html; charset=iso-8859-1
+      body: |
+        <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+        <html><head>
+        <title>431 Request Header Fields Too Large</title>
+        </head><body>
+        <h1>Request Header Fields Too Large</h1>
+        <p>The server refused this request because
+        the request header fields are too large.</p>
+        <hr>
+        <address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 443</address>
+        </body></html>
+    too_many_header_fields:
+      action: respond
+      status: 431
+      headers:
+      - - date
+        - '{date}'
+      - - server
+        - Apache/2.4.72 (Unix) OpenSSL/3.5.10
+      - - content-length
+        - '422'
+      - - content-type
+        - text/html; charset=iso-8859-1
+      body: |
+        <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+        <html><head>
+        <title>431 Request Header Fields Too Large</title>
+        </head><body>
+        <h1>Request Header Fields Too Large</h1>
+        <p>The server refused this request because
+        the request header fields are too large.</p>
+        <hr>
+        <address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 443</address>
+        </body></html>
+    headers_after_reset:
+      action: ignore
+    header_block_timeout:
+      action: close
+    incomplete_frame_timeout:
+      action: goaway
+      code: NO_ERROR
+      debug: timeout
+    path_too_long:
+      action: respond
+      status: 414
+      headers:
+      - - date
+        - '{date}'
+      - - server
+        - Apache/2.4.72 (Unix) OpenSSL/3.5.10
+      - - content-length
+        - '518'
+      - - content-type
+        - text/html; charset=iso-8859-1
+      body: |
+        <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+        <html><head>
+        <title>414 Request-URI Too Long</title>
+        </head><body>
+        <h1>Request-URI Too Long</h1>
+        <p>The requested URL's length exceeds the capacity
+        limit for this server.<br />
+        </p>
+        <p>Additionally, a 400 Bad Request
+        error was encountered while trying to use an ErrorDocument to handle the request.</p>
+        <hr>
+        <address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 443</address>
+        </body></html>
+    invalid_scheme:
+      action: respond
+      status: 400
+      headers:
+      - - content-length
+        - '375'
+      - - content-type
+        - text/html; charset=iso-8859-1
+      - - date
+        - '{date}'
+      - - server
+        - Apache/2.4.72 (Unix) OpenSSL/3.5.10
+      body: |
+        <!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01//EN" "http://www.w3.org/TR/html4/strict.dtd">
+        <html><head>
+        <title>400 Bad Request</title>
+        </head><body>
+        <h1>Bad Request</h1>
+        <p>Your browser sent a request that this server could not understand.<br />
+        </p>
+        <hr>
+        <address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 443</address>
+        </body></html>
+    header_field_excessive:
+      action: goaway
+      code: COMPRESSION_ERROR
+      debug: ''
+    header_fields_excessive:
+      action: rst_stream
+      code: ENHANCE_YOUR_CALM
+    data_after_end_stream:
+      action: goaway
+      code: STREAM_CLOSED
+      debug: 'DATA: stream in half-closed(remote)'
+    zero_increment_on_closed_stream:
+      action: ignore
+  overrides:
+  - violation: stream_id_required
+    frame: 1
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'request HEADERS: stream_id == 0'
+  - violation: stream_id_required
+    frame: 2
+    reaction:
+      action: ignore
+  - violation: stream_id_required
+    frame: 3
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'RST_STREAM: stream_id == 0'
+  - violation: stream_id_forbidden
+    frame: 4
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'SETTINGS: stream_id != 0'
+  - violation: stream_id_forbidden
+    frame: 7
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'GOAWAY: stream_id != 0'
+  - violation: invalid_padding
+    frame: 0
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'DATA: stream in idle'
+  - violation: frame_on_idle_stream
+    frame: 3
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'RST_STREAM: stream in idle'
+  - violation: frame_on_idle_stream
+    frame: 8
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: WINDOW_UPDATE to idle stream
+  - violation: self_dependency
+    frame: 2
+    reaction:
+      action: ignore
+  - violation: invalid_setting_value
+    setting: 5
+    reaction:
+      action: goaway
+      code: PROTOCOL_ERROR
+      debug: 'SETTINGS: invalid SETTINGS_MAX_FRAME_SIZE'
+limits:
+  max_concurrent_streams: 100
+  max_streams_per_connection: 1073741824
+  max_header_list_size: 1048576
+  max_header_block_bytes: 262144
+  max_continuation_frames: 8
+  max_request_body_bytes: 1048576
+  max_http1_head_bytes: 8192
+  rapid_reset:
+    max: 1000
+    window_ms: 30000
+  settings_flood:
+    max: 20000
+    window_ms: 1000
+  ping_flood:
+    max: 20000
+    window_ms: 1000
+  priority_flood:
+    max: 100000
+    window_ms: 3600000
+  window_update_flood:
+    max: 100000
+    window_ms: 1000
+  empty_frame_flood:
+    max: 100000
+    window_ms: 1000
+  reset_flood:
+    max: 10000
+    window_ms: 1000
+  max_pending_control_frames: 10000
+  max_telemetry_items: 256
+  max_anomaly_events_per_kind: 32
+  max_queued_response_bytes: 65536
+  max_header_field_bytes: null
+  max_header_bytes: null
+  max_header_fields: 100
+  max_refused_streams: null
+  priority_flood_per_stream: 0
+  rapid_reset_counts_closed_streams: false
+  max_header_line_bytes: 8190
+  max_path_bytes: 8190
+  max_header_field_bytes_hard: 65536
+  max_header_fields_hard: 200
+timeouts:
+  preface_ms: 60000
+  idle_ms: 60000
+  send_stall_ms: 61000
+  write_ms: 60000
+  lifetime_ms: 3600000
+  settings_ack_ms: null
+  idle_after_request_ms: 5000
+  header_block_ms: 6000
+cleartext:
+  prior_knowledge: false
+  h2c_upgrade: null
+http1_on_h2_endpoint:
+  action: goaway
+  code: INTERNAL_ERROR
+  debug: Received bad client magic byte string
+connect:
+  check_protocol: true
+push: null
+decoder:
+  allow_long_huffman_padding: false
+  allow_late_size_update: false
+request_checks:
+  method_uppercase: false
+  method_token: true
+  path_origin_form: true
+  options_asterisk: true
+  require_authority: true
+  authority_token: true
+  host_matches_authority: false
+  scheme_http_or_https: true

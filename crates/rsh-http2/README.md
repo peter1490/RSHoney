@@ -70,7 +70,10 @@ beyond that. CONNECT tunnels and RFC 8441 extended CONNECT (`:protocol`) use thi
 * `H2Event` (serde): `Entry`, `Http1Request` (raw head), `ClientFingerprint`,
   `ClientSettings`, `StreamReset`, `ClientGoaway`, `Anomaly { violation, stream_id, detail,
   reaction }` (at most `limits.max_anomaly_events_per_kind` per violation kind), `UnknownFrame`,
-  `Credential` (HTTP Basic, as `rsh_base::CapturedCredential`), `AnomaliesSuppressed {
+  `Credential` (HTTP Basic, as `rsh_base::CapturedCredential`), `RequestRefused {
+  stream_id, violation, status, fields }` (a request the engine answered itself, see the
+  `respond` reaction: the handler never sees it, so its fields are recorded here),
+  `AnomaliesSuppressed {
   violation, count }` (once per kind at the end, for the occurrences not emitted),
   `PushPromised { stream_id, promised_stream_id, method, path }`.
 * `ClientFingerprint`: first SETTINGS in order (or `HTTP2-Settings` of an h2c upgrade),
@@ -85,7 +88,10 @@ beyond that. CONNECT tunnels and RFC 8441 extended CONNECT (`:protocol`) use thi
 
 The caller records the raw stream by wrapping `io`; the engine does not duplicate it.
 
-## Persona reference (`H2Persona`, all sections required, unknown keys rejected)
+## Persona reference (`H2Persona`, unknown keys rejected)
+
+The sections without "(optional)" are required. Every field in the second table is optional
+and off by default, so a persona written before it loads unchanged.
 
 | Section | Fields | Drives |
 |---|---|---|
@@ -98,13 +104,39 @@ The caller records the raw stream by wrapping `io`; the engine does not duplicat
 | `flow_control` | `connection`, `stream`: `{mode: never}`, `{mode: every_frame}`, `{mode: threshold, bytes}` | WINDOW_UPDATEs for received DATA |
 | `ping` | `respond`, `delay_ms` | PING ACKs |
 | `goaway` | `last_stream` (`highest_processed`, `highest_seen`, `zero`), `linger_ms`, `on_client_goaway` (`close`, `finish_streams`, `reply{code,debug}`) | GOAWAY contents and closing |
-| `errors` | `fallback` reaction, `reactions: {violation: reaction}` | the visible reaction to each of the 53 `Violation`s |
+| `errors` | `fallback` reaction, `reactions: {violation: reaction}` | the visible reaction to each of the 75 `Violation`s |
 | `limits` | concurrent streams, streams per connection, header list size, header block bytes, CONTINUATION frames, request body bytes, HTTP/1 head bytes, rate limits `{max, window_ms}` for rapid reset, SETTINGS, PING, PRIORITY, WINDOW_UPDATE, empty frames, provoked resets; pending control frames; telemetry items; `max_anomaly_events_per_kind` (default 32); `max_queued_response_bytes` (default 65536) | abuse bounds (CVE-2023-44487, CVE-2019-9512/9513/9514/9515/9518, CONTINUATION floods) |
 | `timeouts` | `preface_ms`, `idle_ms`, `send_stall_ms`, `write_ms`, `lifetime_ms`, `settings_ack_ms` (optional; `settings_timeout` violation) | bounded time |
 | `cleartext` | `prior_knowledge`, `h2c_upgrade: {response: raw 101 bytes}` or absent | h2c behaviour |
 | `http1_on_h2_endpoint` | `close`, `respond{raw}`, `goaway{code,debug}` | answer to an HTTP/1 request that is not upgraded |
 | `connect` (optional) | `check_protocol` (default `false`) | `:protocol` allowed only on CONNECT once `SETTINGS_ENABLE_CONNECT_PROTOCOL = 1` is advertised (`protocol_not_enabled`) |
 | `push` (optional, default absent: never push) | `placement` (`before_headers`, `after_headers`), `pseudo_order` (permutation of `:method :scheme :authority :path`), `copy_headers`, `max_per_response`, `max_per_connection`, `urgency` (default 3), `incremental` (default `false`), `rules[] {path (exact or `prefix*`), method (default GET), statuses (default [200]), promises[] {path, method (GET or HEAD), headers[] {name, value}}}` | server push: which responses carry PUSH_PROMISE, the promised request block, the frame position |
+
+Options a capture showed to be needed:
+
+| Field | Values | Drives |
+|---|---|---|
+| `decoder` | `allow_long_huffman_padding`, `allow_late_size_update` | where the HPACK decoder is more lenient than RFC 7541 |
+| `request_checks` | `method_uppercase`, `method_token`, `path_origin_form`, `options_asterisk`, `require_authority`, `authority_token`, `host_matches_authority`, `scheme_http_or_https` | request values some servers refuse (violations `invalid_method`, `invalid_path`, `missing_authority`, `invalid_authority`, `host_mismatch`, `invalid_scheme`) |
+| `preface.join_pending_input` | bool | client bytes already received are read before the preface is written, so the preface and the answers leave in one write |
+| `preface.reject_mismatch` | bool | over TLS, bytes that are not the client preface are a bad preface at once, not an HTTP/1 request |
+| `hpack.size_update: on_peer_setting`, `hpack.unindexed_when_too_large` | | when the table size update is sent; how a field larger than the table is written |
+| `response_headers.last_fields` | names | fields written after all others, whatever order the handler gave (not on the engine's own refusals) |
+| `data.respond_inline` | bool | a response ready at once is written before the next client frame is read |
+| `data.read_buffers` | `buffer`, `count` | DATA frames bounded by the buffers a server reads a file into |
+| `data.cut_as_written` | bool | frames cut when written, so a small window leaves no short remainder |
+| `data.reset_unfinished_request`, `data.reset_joins_response` | error code; bool | RST_STREAM after a response that ends before the request, and whether it shares the response's write |
+| `goaway.last_stream: highest_opened`, `highest_within_limit` | | the stream a GOAWAY names |
+| `goaway.on_client_goaway: ignore`, `reply_when_idle{code,debug}` | | answer to the client's GOAWAY |
+| `goaway.after_streams` | count | GOAWAY(NO_ERROR) once this many requests were accepted on the connection |
+| `goaway.on_peer_close`, `goaway.shutdown_on_peer_close` | code; bool | GOAWAY when the client half-closes; whether the transport is then shut down (`close_notify`) |
+| `errors.overrides[]` | `violation`, `frame?`, `setting?`, `reaction` | a reaction for one frame type or setting (texts differ between frames) |
+| `errors.abrupt_close[]` | violations | the close that follows drops the transport without shutting it down |
+| reaction `goaway.followed_by` | error code | a second GOAWAY, last stream 0, in its own write |
+| reaction `refuse_streams` | | every further stream is refused, until `limits.max_refused_streams` ends the connection |
+| reaction `respond{status, headers, body}` | | the engine answers the request; `{date}` in a header value is the current date |
+| `limits` | `max_header_field_bytes`, `max_header_field_bytes_hard`, `max_header_line_bytes`, `max_header_bytes`, `max_header_fields`, `max_header_fields_hard`, `max_path_bytes`, `max_refused_streams`, `priority_flood_per_stream`, `rapid_reset_counts_closed_streams` | request size limits and abuse bounds as servers count them |
+| `timeouts.idle_after_request_ms`, `timeouts.header_block_ms` | ms | idle time once a request was made; time to finish a header block |
 
 `priority_share: proportional` (with `priority` other than `ignore`; `scheduling` is then not
 used) serves one frame at a time to the eligible stream with the smallest virtual time, which
@@ -144,14 +176,71 @@ Reactions: `rfc` (what RFC 9113 prescribes, see `Violation::rfc_default`; the `f
 where it prescribes nothing), `goaway{code, debug}`, `rst_stream{code}` (GOAWAY with that code
 when no stream is concerned), `close`, `ignore` (drop the offending frame; still counted for
 flow control and HPACK), `deliver` (request-level violations: hand the request to the handler
-with the anomaly listed). Fatal conditions (HPACK state lost, framing lost, timeouts) close
+with the anomaly listed), `respond` and `refuse_streams` (above). Fatal conditions (HPACK state lost, framing lost, timeouts) close
 the connection after a non-terminal reaction.
 
-Example personas: `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.yaml`.
-**Both are UNVERIFIED — written for tests, not captured from any product.**
+Captured personas are in `profiles/h2/` (next section). Example personas for tests:
+`tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.yaml`; **both are UNVERIFIED —
+written for tests, not captured from any product.**
+
+## Captured personas and the observation tool
+
+`examples/h2observe` is a frame-level client over TLS with ALPN `h2`, built on this crate's
+codec. A probe is a script of writes and waits; what the server does is recorded per TLS
+record: frames, SETTINGS in order, each header field with its HPACK representation, index
+and Huffman use, DATA sizes, how and when the connection ends. There are 210 probes:
+connection start, request and response forms (GET, HEAD, 404, 304, ranges, POST), header
+encoding and the dynamic table, flow control, PING, PRIORITY, one probe per protocol error,
+limits (streams, header list, stream ids, rapid reset, floods), push, idle and graceful
+close. Each probe runs three times; the runs that differ are kept as variants.
+
+```
+cd crates/rsh-http2
+H=../../profiles/h2/nginx/1.30.9
+cargo run --example h2observe -- site <docroot>          # adds the three large files
+cargo run --example h2observe -- observe --addr <ip:port> --authority <name> --out obs.json
+cargo run --example h2observe -- stability obs.json      # probes whose runs disagree
+cargo run --example h2observe -- compare $H/observation.json obs.json   # observed again
+cargo run --example h2observe -- compile $H --label nginx/1.30.9   # persona + provenance
+cargo run --example h2observe -- check $H [--only ids] [--show]    # check.json
+```
+
+The site is `lab/refs/_shared/personas/northwind/site` plus the files `site` writes, all with
+one mtime. A profile directory holds `source.yaml` (reference, image digest, date),
+`observation.json`, `persona.yaml`, `provenance.json` (for every value, the probes it was
+read from, or `assumed: ...`) and `check.json` (the persona served by this engine and
+observed by the same tool: what differs).
+
+| Profile | Reference | Probes that differ |
+|---|---|---|
+| `profiles/h2/nginx/1.30.9` | `nginx:1.30.9-alpine`, TLS port | 1 of 210 |
+| `profiles/h2/nginx/1.28.3` | `nginx:1.28.3-alpine`, TLS port | 3 of 210 |
+| `profiles/h2/apache-httpd/2.4.72` | `httpd:2.4.72-alpine`, TLS port, `mod_http2` enabled | 1 of 210 |
+
+The Apache reference of the lab does not offer `h2` and its TLS persona offers `http/1.1`
+only: the Apache persona is for a deployment that enables HTTP/2, not for a replica of that
+reference.
+
+A comparison ignores what a server cannot repeat (dates and times, header block bytes, how
+the frames of concurrent streams interleave within a record, multipart boundaries), compares
+DATA payloads by digest, allows 2 s on close and frame times, and zeroes the counts of the
+two rapid-reset floods (`normalise` in `examples/h2observe/tool/observe.rs`).
 
 ## Verified against real systems
 
+* The three captured personas against their captures: `tests/captured.rs` runs every
+  probe's script against the engine (TLS over an in-memory pipe, paused clock) with a
+  handler that answers with the reference's status, fields and body, and fails on any probe
+  that differs and is not listed in the profile's `check.json`. It also checks that
+  `persona.yaml` and `provenance.json` are what the compiler makes of `observation.json`,
+  that every persona value has a provenance entry, and that a changed persona is noticed.
+  This compares the engine with a recording; it does not contact the reference.
+* The captures repeat: the three references observed a second time with the same tool
+  (one run per probe, `h2observe compare`) behaved as one of the first capture's runs in
+  209 (nginx 1.30.9, the other `flood-rapid-reset`), 210 (nginx 1.28.3) and 208 (Apache,
+  the others `data-concurrent` and `header-name-8193`) of 210 probes.
+* The captured personas serve the `h2` crate and `curl --http2` over TLS (GET, a 200 000
+  byte file, HEAD).
 * RFC 9113 §8.8.1 to §8.8.4 message examples as frame sequences.
 * RFC 7541 Appendix C.1, C.3, C.4, C.5, C.6 vectors (integers, requests and responses, with
   and without Huffman, dynamic-table eviction) pass for decoder and encoder.
@@ -175,7 +264,20 @@ Example personas: `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.y
 
 ## Not verified (assumptions)
 
-* No persona has been compiled from a real product; the fixtures are illustrative only.
+* The captures were taken from private copies of the lab references (same image,
+  configuration, content and certificate) reached directly, not through the lab gateway, on
+  one x86_64 host. Times are those of that host; nothing was observed over a network with
+  latency or loss.
+* Values the probes do not determine are marked `assumed` in `provenance.json`: the flood
+  limits for SETTINGS, PING, WINDOW_UPDATE and empty DATA (10 000 were tolerated; the limit
+  was not found), the reaction to violations no probe raises, `timeouts.lifetime_ms` and
+  `write_ms`, `goaway.linger_ms`, stream-level WINDOW_UPDATE, the order and interleaving of
+  concurrent responses, and the engine's own memory bounds.
+* Not observed at all: cleartext h2c, anything with the client's `ENABLE_CONNECT_PROTOCOL`,
+  server push (none of the three pushed in these configurations), proxying and CGI.
+* The response a persona is served with comes from the handler. The status and fields of an
+  application's answers (which resources exist, their headers, `range` and conditional
+  handling) are the HTTP profile's business, not this persona's.
 * Which error a server reports first when a frame is wrong in two ways (stream identifier is
   checked before length) is an engine choice, not a persona field.
 * Effective local settings apply immediately (the client is allowed the default 65 535-byte
@@ -184,8 +286,23 @@ Example personas: `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.y
 
 ## Known gaps
 
-* Push and scheduling are not checked against a real server, and no persona captures a
-  product's choices. No `Link: rel=preload` reading; a streaming handler that answers with
+* Differences left in the captured personas (`check.json`):
+  * nginx 1.30.9 and 1.28.3, `range-multi`: nginx writes the last DATA frame of a
+    multipart response (the last part's content and the closing boundary) in a TLS record of
+    its own; the engine puts it with the frame before.
+  * nginx 1.28.3, `flood-rapid-reset`, `flood-rapid-reset-1001`: the reference's most common
+    run ends with a `close_notify` after its GOAWAY, the engine does not.
+    `errors.abrupt_close` is per violation, and the same violation closed without one when
+    responses were still held back (`limit-blocked-258`). The reference's own runs disagree
+    on these probes (some end with no GOAWAY).
+  * Apache 2.4.72, `close-write-early`: for a client that half-closes right after its
+    request, the reference's most common run wrote HEADERS, GOAWAY, DATA in one write. The
+    engine writes its GOAWAY before or after the whole response, depending on when the
+    handler answers. The reference's runs disagree here too (some send only the GOAWAY).
+* Probes whose three runs differed are compared with every run seen
+  (`h2observe stability`); a run the capture never saw would differ.
+* Push and scheduling are not checked against a real server: the three references did not
+  push, and their interleaving varies. No `Link: rel=preload` reading; a streaming handler that answers with
   its writer gets no promises from the persona's rules (only those it makes itself);
   promised requests are always `GET`/`HEAD` without a body.
 * `priority_share: order` (the default) still only orders the streams of each turn and
@@ -202,9 +319,11 @@ Example personas: `tests/fixtures/illustrative-alpha.yaml`, `illustrative-beta.y
 
 ```
 cd crates/rsh-http2
-cargo test                                   # unit, behaviour, interop, preface, proptest
+cargo test                                   # unit, behaviour, interop, preface, captured, proptest
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-curl tests skip (with a message) when `/usr/bin/curl` lacks HTTP2 support.
+The curl tests in `tests/interop.rs` skip (with a message) when `/usr/bin/curl` lacks HTTP/2
+support, and the curl part of `real_clients_are_served` when `curl` does. No test needs
+Docker or the network.

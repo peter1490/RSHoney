@@ -43,6 +43,54 @@ pub struct H2Persona {
     /// Server push (RFC 9113 §8.4). Absent: no PUSH_PROMISE is ever sent.
     #[serde(default)]
     pub push: Option<PushPolicy>,
+    /// Leniencies of the HPACK decoder. Absent: strict (RFC 7541).
+    #[serde(default)]
+    pub decoder: DecoderPolicy,
+    /// Request checks beyond RFC 9113 that some servers apply. Absent: none.
+    #[serde(default)]
+    pub request_checks: RequestChecks,
+}
+
+/// Where the engine's HPACK decoder is more lenient than RFC 7541.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DecoderPolicy {
+    /// Accept Huffman padding longer than 7 bits when it is all one bits (§5.2 requires a
+    /// decoding error).
+    pub allow_long_huffman_padding: bool,
+    /// Accept a dynamic table size update after a header field (§4.2 requires a decoding
+    /// error).
+    pub allow_late_size_update: bool,
+}
+
+/// Checks on request values that RFC 9113 does not make a protocol error but that some
+/// servers refuse. Each failed check raises its [`Violation`]; CONNECT requests are not
+/// checked for a path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestChecks {
+    /// `:method` must be one or more of `A`–`Z`, `_` and `-`
+    /// ([`Violation::InvalidMethod`]).
+    pub method_uppercase: bool,
+    /// `:method` must be a non-empty token of RFC 9110 §5.6.2
+    /// ([`Violation::InvalidMethod`]).
+    pub method_token: bool,
+    /// `:path` must start with `/` and hold no byte of 0x20 or below, or 0x7f
+    /// ([`Violation::InvalidPath`]; so `*` is refused, unless `options_asterisk`).
+    pub path_origin_form: bool,
+    /// With `path_origin_form`: `OPTIONS *` is accepted.
+    pub options_asterisk: bool,
+    /// `:authority` or `host` must be present ([`Violation::MissingAuthority`]).
+    pub require_authority: bool,
+    /// `:authority` and `host` must hold no byte of 0x20 or below, or 0x7f
+    /// ([`Violation::InvalidAuthority`]).
+    pub authority_token: bool,
+    /// When both are sent, `host` must equal `:authority` (ASCII case aside)
+    /// ([`Violation::HostMismatch`]).
+    pub host_matches_authority: bool,
+    /// `:scheme` of a request other than CONNECT must be `http` or `https`
+    /// ([`Violation::InvalidScheme`]).
+    pub scheme_http_or_https: bool,
 }
 
 /// Server push: which responses carry promises, what the promised requests look like and
@@ -242,6 +290,19 @@ pub struct ConnectPolicy {
     pub check_protocol: bool,
 }
 
+/// Response bytes read and held in buffers, as a server that reads a file into a chain of
+/// buffers does: a DATA frame never goes past the end of the data held. That end is set,
+/// to the buffer boundary `count` buffers on, when the response starts, when the held data
+/// has been sent and when the response resumes after a closed flow-control window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadBuffers {
+    /// Size of one buffer in bytes.
+    pub buffer: u32,
+    /// Buffers held at once.
+    pub count: u32,
+}
+
 /// How written frames are grouped into transport writes (each group is one `write_all`
 /// followed by a flush, which usually becomes its own TCP segment or TLS record).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -305,6 +366,15 @@ pub struct PrefacePolicy {
     /// Frames following the SETTINGS frame.
     #[serde(default)]
     pub then: Vec<PrefaceFrame>,
+    /// With timing `on_connect`: before writing, take the client bytes that have already
+    /// arrived, so that the preface and the answers to them leave in one write. Absent:
+    /// the preface is written first.
+    #[serde(default)]
+    pub join_pending_input: bool,
+    /// On a TLS connection: bytes that differ from the client preface are a bad preface as
+    /// soon as they arrive, instead of being read as an HTTP/1 request. Absent: `false`.
+    #[serde(default)]
+    pub reject_mismatch: bool,
 }
 
 /// How the client's SETTINGS frames are acknowledged.
@@ -339,12 +409,16 @@ pub enum NameCase {
 }
 
 /// Response header block rules owned by the persona (ordering of regular fields is the
-/// handler's).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// handler's, `last_fields` apart).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResponseHeaderPolicy {
     pub pseudo_placement: PseudoPlacement,
     pub name_case: NameCase,
+    /// Regular fields written after all others, in this order, whatever order the handler
+    /// gave them (lowercase names). Absent: the handler's order.
+    #[serde(default)]
+    pub last_fields: Vec<String>,
     /// Largest header block fragment per HEADERS or CONTINUATION frame (also capped by the
     /// peer's `SETTINGS_MAX_FRAME_SIZE`).
     pub max_fragment_size: u32,
@@ -403,6 +477,30 @@ pub struct DataPolicy {
     /// How streams share the connection when `priority` is not `ignore`. Absent: `order`.
     #[serde(default)]
     pub priority_share: PriorityShare,
+    /// Write a response that is ready at once before the next client frame is processed (a
+    /// server that serves requests as it parses them). It keeps quickly answered requests
+    /// from counting against `limits.max_concurrent_streams`. Absent: `false`.
+    #[serde(default)]
+    pub respond_inline: bool,
+    /// Buffering that bounds DATA frames of responses with `BodyFraming::PolicyDefault`.
+    /// Absent: frames are cut from the whole body.
+    #[serde(default)]
+    pub read_buffers: Option<ReadBuffers>,
+    /// Bodies of `BodyFraming::PolicyDefault` are cut into frames as they are written: each
+    /// takes what the frame size and the window allow, so a window smaller than a frame
+    /// leaves no short remainder. Absent: frames are cut in advance, and one split by the
+    /// window is completed by a frame of its own. `read_buffers` implies it.
+    #[serde(default)]
+    pub cut_as_written: bool,
+    /// The RST_STREAM of `reset_unfinished_request` shares a write with the end of the
+    /// response. Absent: it is written on its own.
+    #[serde(default)]
+    pub reset_joins_response: bool,
+    /// RST_STREAM sent, with this code, after a response that ends while the client is
+    /// still sending the request (RFC 9113 §8.1 allows `no_error`), once the handler has
+    /// returned. Absent: the stream stays half-closed.
+    #[serde(default)]
+    pub reset_unfinished_request: Option<ErrorCode>,
 }
 
 /// How priority signals divide the connection between ready streams.
@@ -462,6 +560,13 @@ pub enum LastStreamPolicy {
     HighestProcessed,
     /// Highest client stream identifier seen, accepted or not.
     HighestSeen,
+    /// Highest client stream that began with a HEADERS frame that passed the frame-level
+    /// checks (odd, higher than the last, not depending on itself, not an empty block),
+    /// whether or not its header block then decoded.
+    HighestOpened,
+    /// [`LastStreamPolicy::HighestOpened`], but a stream above
+    /// `limits.max_concurrent_streams` is not counted.
+    HighestWithinLimit,
     Zero,
 }
 
@@ -479,6 +584,14 @@ pub enum ClientGoawayReaction {
         #[serde(default)]
         debug: String,
     },
+    /// Take no notice: the connection goes on as before.
+    Ignore,
+    /// With no stream open, `reply`; with streams open, `close` (they are not finished).
+    ReplyWhenIdle {
+        code: ErrorCode,
+        #[serde(default)]
+        debug: String,
+    },
 }
 
 /// GOAWAY behaviour.
@@ -490,6 +603,22 @@ pub struct GoawayPolicy {
     /// (lets the peer receive the GOAWAY before the socket closes).
     pub linger_ms: u64,
     pub on_client_goaway: ClientGoawayReaction,
+    /// After the header block of the request that brings the connection to this many
+    /// accepted streams, send GOAWAY(NO_ERROR) naming it, serve what is open and close;
+    /// later streams are ignored. Absent: no such limit.
+    #[serde(default)]
+    pub after_streams: Option<u32>,
+    /// Whether the transport is shut down (on TLS: a close_notify) when the connection
+    /// ends because the client closed its side. `false` drops it without. Absent: `true`.
+    #[serde(default = "default_true")]
+    pub shutdown_on_peer_close: bool,
+    /// GOAWAY with this code when the client closes its sending side. Absent: none.
+    #[serde(default)]
+    pub on_peer_close: Option<ErrorCode>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Visible reaction to a [`Violation`].
@@ -504,17 +633,69 @@ pub enum Reaction {
         code: ErrorCode,
         #[serde(default)]
         debug: String,
+        /// A second GOAWAY with this code, no debug data and last stream 0, written after
+        /// the first (a server whose shutdown path sends one of its own).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        followed_by: Option<ErrorCode>,
     },
     /// RST_STREAM on the stream concerned; GOAWAY with the same code when no stream is.
     RstStream { code: ErrorCode },
     /// Close the transport without a frame.
     Close,
+    /// Keep the connection and refuse every further stream as one over
+    /// `limits.max_concurrent_streams`: the reaction to
+    /// [`Violation::ConcurrentStreamsExceeded`] applies to each, and each counts toward
+    /// `limits.max_refused_streams`, which ends the connection (a server that throttles a
+    /// client resetting its streams).
+    RefuseStreams,
     /// Continue as if the offending frame had not been received (it still counts for flow
     /// control and HPACK). For request-level violations, the request is processed.
     Ignore,
     /// For request-level violations: hand the request to the handler with the violation
     /// listed in [`crate::H2Request::anomalies`]. Otherwise the same as `ignore`.
     Deliver,
+    /// For request-level violations: the engine answers the request itself with this
+    /// response; the handler does not see it and an [`crate::H2Event::RequestRefused`] is
+    /// emitted. `{date}` in a header value is replaced by the current date in the IMF
+    /// format of RFC 9110 §5.6.7. Otherwise the same as `rfc`.
+    Respond {
+        status: u16,
+        /// Name and value of each regular field, in order.
+        #[serde(default)]
+        headers: Vec<(String, String)>,
+        #[serde(default)]
+        body: String,
+    },
+}
+
+impl Reaction {
+    /// Longest body of a `respond` reaction.
+    pub const MAX_BODY: usize = 64 * 1024;
+
+    fn validate(&self) -> Result<(), String> {
+        let Reaction::Respond {
+            status,
+            headers,
+            body,
+        } = self
+        else {
+            return Ok(());
+        };
+        if !(100..=599).contains(status) {
+            return Err(format!("respond.status {status}"));
+        }
+        if body.len() > Self::MAX_BODY {
+            return Err(format!("respond.body above {} bytes", Self::MAX_BODY));
+        }
+        if headers.len() > 64
+            || !headers.iter().all(|(n, v)| {
+                is_lower_token(n) && !v.bytes().any(|b| matches!(b, 0 | b'\r' | b'\n'))
+            })
+        {
+            return Err("respond.headers: at most 64 lowercase fields".into());
+        }
+        Ok(())
+    }
 }
 
 /// Reactions to protocol errors, limits and timeouts.
@@ -527,6 +708,29 @@ pub struct ErrorPolicy {
     /// Per-violation reactions; unlisted violations use `rfc`.
     #[serde(default)]
     pub reactions: BTreeMap<Violation, Reaction>,
+    /// Reactions for a violation raised by a particular frame or setting, taking
+    /// precedence over `reactions`; the first that matches applies.
+    #[serde(default)]
+    pub overrides: Vec<ReactionOverride>,
+    /// When the reaction to one of these violations ends the connection, the transport is
+    /// dropped without being shut down (over TLS: no `close_notify`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub abrupt_close: Vec<Violation>,
+}
+
+/// A [`Reaction`] that applies to a violation only when it comes from a given frame type
+/// or setting (a server's texts and behaviour often differ between frames).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReactionOverride {
+    pub violation: Violation,
+    /// Type of the frame being processed when the violation was found. Absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<u8>,
+    /// Identifier of the SETTINGS parameter being processed. Absent: any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setting: Option<u16>,
+    pub reaction: Reaction,
 }
 
 /// A count of events allowed within a sliding window.
@@ -581,6 +785,45 @@ pub struct Limits {
     /// `ResponseWriter`) before its writes wait for the engine. Absent: 65536.
     #[serde(default = "default_queued_response")]
     pub max_queued_response_bytes: u32,
+    /// Longest single field name or value of a request
+    /// ([`Violation::HeaderFieldTooLarge`]). Absent: no limit beyond the list size.
+    #[serde(default)]
+    pub max_header_field_bytes: Option<u32>,
+    /// Sum of the name and value lengths of a request's fields, without the 32 bytes per
+    /// field of `max_header_list_size` ([`Violation::HeaderListTooLarge`]). Absent: no
+    /// such limit.
+    #[serde(default)]
+    pub max_header_bytes: Option<u32>,
+    /// Regular (not pseudo) fields in a request ([`Violation::TooManyHeaderFields`]).
+    /// Absent: no limit beyond the list size.
+    #[serde(default)]
+    pub max_header_fields: Option<u32>,
+    /// REFUSED_STREAM answers to streams over the concurrency limit after which the next
+    /// one raises [`Violation::RefusedStreamsExceeded`] instead. Absent: no limit.
+    #[serde(default)]
+    pub max_refused_streams: Option<u32>,
+    /// Added to `priority_flood.max` for every stream the client has opened. Absent: 0.
+    #[serde(default)]
+    pub priority_flood_per_stream: u32,
+    /// Count the client's RST_STREAMs on streams the server has already answered towards
+    /// `rapid_reset` too. Absent: only those on streams still in progress.
+    #[serde(default)]
+    pub rapid_reset_counts_closed_streams: bool,
+    /// Longest field of a request counted as `name: value`
+    /// ([`Violation::HeaderFieldTooLarge`]). Absent: no such limit.
+    #[serde(default)]
+    pub max_header_line_bytes: Option<u32>,
+    /// Longest `:path` ([`Violation::PathTooLong`]). Absent: no such limit.
+    #[serde(default)]
+    pub max_path_bytes: Option<u32>,
+    /// A second, larger limit on a single name or value
+    /// ([`Violation::HeaderFieldExcessive`]), for servers that answer a long field with a
+    /// status and a far longer one with an error. Absent: no such limit.
+    #[serde(default)]
+    pub max_header_field_bytes_hard: Option<u32>,
+    /// The same for the number of regular fields ([`Violation::HeaderFieldsExcessive`]).
+    #[serde(default)]
+    pub max_header_fields_hard: Option<u32>,
 }
 
 fn default_anomaly_events() -> u32 {
@@ -610,6 +853,14 @@ pub struct Timeouts {
     /// limit.
     #[serde(default)]
     pub settings_ack_ms: Option<u64>,
+    /// `idle_ms` once a request has been made on the connection. Absent: `idle_ms`.
+    #[serde(default)]
+    pub idle_after_request_ms: Option<u64>,
+    /// Time allowed from a HEADERS frame without END_HEADERS to the end of its block
+    /// ([`Violation::HeaderBlockTimeout`]); the idle timer does not run meanwhile. Absent:
+    /// no separate limit.
+    #[serde(default)]
+    pub header_block_ms: Option<u64>,
 }
 
 /// HTTP/2 over cleartext TCP.
@@ -717,6 +968,55 @@ pub enum Violation {
     LifetimeExceeded,
     /// The client did not acknowledge our SETTINGS within `timeouts.settings_ack_ms`.
     SettingsTimeout,
+    // Refinements. Unless the persona's `errors.reactions` lists them (or the limit or
+    // check that raises them is configured), the engine treats them as the violation named.
+    /// A HEADERS frame with END_HEADERS and no fragment (else: the request it makes).
+    EmptyHeaderBlock,
+    /// A header block that ends inside a field (else: `compression_error`).
+    HeaderBlockTruncated,
+    /// A field with an empty name (else: `invalid_header_name`).
+    EmptyHeaderName,
+    /// A value with leading or trailing space or tab and nothing else wrong (else:
+    /// `invalid_header_value`).
+    HeaderValueWhitespace,
+    /// A CONNECT request (else: none).
+    ConnectRequest,
+    /// `request_checks.method_uppercase` failed.
+    InvalidMethod,
+    /// `request_checks.path_origin_form` failed.
+    InvalidPath,
+    /// `request_checks.require_authority` failed.
+    MissingAuthority,
+    /// `request_checks.authority_token` failed.
+    InvalidAuthority,
+    /// `request_checks.host_matches_authority` failed.
+    HostMismatch,
+    /// `limits.max_header_field_bytes` exceeded.
+    HeaderFieldTooLarge,
+    /// `limits.max_header_fields` exceeded.
+    TooManyHeaderFields,
+    /// `limits.max_refused_streams` exceeded.
+    RefusedStreamsExceeded,
+    /// HEADERS on a stream the server has reset (else: ignored).
+    HeadersAfterReset,
+    /// `timeouts.header_block_ms` passed.
+    HeaderBlockTimeout,
+    /// The idle time passed with a frame half received or before the client's SETTINGS
+    /// (else: `idle_timeout`).
+    IncompleteFrameTimeout,
+    /// `limits.max_path_bytes` exceeded.
+    PathTooLong,
+    /// `request_checks.scheme_http_or_https` failed.
+    InvalidScheme,
+    /// `limits.max_header_field_bytes_hard` exceeded.
+    HeaderFieldExcessive,
+    /// `limits.max_header_fields_hard` exceeded.
+    HeaderFieldsExcessive,
+    /// DATA on a stream whose request has ended and whose response has not (else:
+    /// `stream_closed`).
+    DataAfterEndStream,
+    /// A WINDOW_UPDATE of 0 on a stream that is closed (else: `zero_window_increment`).
+    ZeroIncrementOnClosedStream,
 }
 
 /// What RFC 9113 prescribes for a violation.
@@ -770,6 +1070,19 @@ impl Violation {
             | InvalidTrailers
             | ProtocolNotEnabled => Stream(ErrorCode::PROTOCOL_ERROR),
             SettingsTimeout => Connection(ErrorCode::SETTINGS_TIMEOUT),
+            EmptyHeaderBlock => Connection(ErrorCode::PROTOCOL_ERROR),
+            HeaderBlockTruncated => Connection(ErrorCode::COMPRESSION_ERROR),
+            EmptyHeaderName
+            | HeaderValueWhitespace
+            | InvalidMethod
+            | InvalidPath
+            | MissingAuthority
+            | InvalidAuthority
+            | HostMismatch
+            | InvalidScheme => Stream(ErrorCode::PROTOCOL_ERROR),
+            ConnectRequest | HeadersAfterReset => Ignore,
+            DataAfterEndStream => Stream(ErrorCode::STREAM_CLOSED),
+            ZeroIncrementOnClosedStream => Either(ErrorCode::PROTOCOL_ERROR),
             ZeroWindowIncrement => Either(ErrorCode::PROTOCOL_ERROR),
             WindowOverflow | FlowControlViolation => Either(ErrorCode::FLOW_CONTROL_ERROR),
             ConcurrentStreamsExceeded => Stream(ErrorCode::REFUSED_STREAM),
@@ -789,7 +1102,15 @@ impl Violation {
             | PrefaceTimeout
             | IdleTimeout
             | SendStall
-            | LifetimeExceeded => Unspecified,
+            | LifetimeExceeded
+            | HeaderFieldTooLarge
+            | TooManyHeaderFields
+            | RefusedStreamsExceeded
+            | HeaderBlockTimeout
+            | IncompleteFrameTimeout
+            | PathTooLong
+            | HeaderFieldExcessive
+            | HeaderFieldsExcessive => Unspecified,
         }
     }
 
@@ -812,6 +1133,20 @@ impl Violation {
                 | ProtocolNotEnabled
                 | HeaderListTooLarge
                 | RequestBodyTooLarge
+                | EmptyHeaderName
+                | HeaderValueWhitespace
+                | ConnectRequest
+                | InvalidMethod
+                | InvalidPath
+                | MissingAuthority
+                | InvalidAuthority
+                | HostMismatch
+                | HeaderFieldTooLarge
+                | TooManyHeaderFields
+                | PathTooLong
+                | InvalidScheme
+                | HeaderFieldExcessive
+                | HeaderFieldsExcessive
         )
     }
 }
@@ -888,6 +1223,62 @@ impl H2Persona {
         }
         if let Some(p) = &self.push {
             p.validate()?;
+        }
+        for (name, v) in [
+            ("limits.max_header_field_bytes", l.max_header_field_bytes),
+            ("limits.max_header_bytes", l.max_header_bytes),
+            ("limits.max_header_fields", l.max_header_fields),
+            ("limits.max_header_line_bytes", l.max_header_line_bytes),
+            ("limits.max_path_bytes", l.max_path_bytes),
+            (
+                "limits.max_header_field_bytes_hard",
+                l.max_header_field_bytes_hard,
+            ),
+            ("limits.max_header_fields_hard", l.max_header_fields_hard),
+            ("limits.max_refused_streams", l.max_refused_streams),
+            ("goaway.after_streams", self.goaway.after_streams),
+        ] {
+            if v == Some(0) {
+                return Err(format!("{name} must be greater than zero"));
+            }
+        }
+        for (name, v) in [
+            (
+                "timeouts.idle_after_request_ms",
+                self.timeouts.idle_after_request_ms,
+            ),
+            ("timeouts.header_block_ms", self.timeouts.header_block_ms),
+        ] {
+            if v == Some(0) {
+                return Err(format!("{name} must be greater than zero"));
+            }
+        }
+        if let Some(b) = self.data.read_buffers
+            && (b.buffer == 0 || b.buffer > 1 << 24 || b.count == 0 || b.count > 64)
+        {
+            return Err("data.read_buffers: buffer in 1..=2^24, count in 1..=64".into());
+        }
+        self.errors.fallback.validate()?;
+        if self.errors.overrides.len() > 64 {
+            return Err("errors.overrides: at most 64".into());
+        }
+        for o in &self.errors.overrides {
+            o.reaction
+                .validate()
+                .map_err(|e| format!("errors.overrides.{:?}: {e}", o.violation))?;
+        }
+        if self.response_headers.last_fields.len() > 16
+            || !self
+                .response_headers
+                .last_fields
+                .iter()
+                .all(|n| is_lower_token(n))
+        {
+            return Err("response_headers.last_fields: at most 16 lowercase names".into());
+        }
+        for (v, r) in &self.errors.reactions {
+            r.validate()
+                .map_err(|e| format!("errors.reactions.{v:?}: {e}"))?;
         }
         let local = self.local_settings();
         if local.header_table_size > MAX_DECODER_TABLE_SIZE {
