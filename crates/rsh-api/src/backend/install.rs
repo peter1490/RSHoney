@@ -54,6 +54,7 @@ use crate::modules::profiles::model::{DiffReport, Miss, Scorecard};
 use crate::modules::profiles::ports::FidelityLab;
 use crate::modules::sessions::actions::LabReplayQueue;
 use crate::modules::sessions::evidence::LabEvidence;
+use crate::modules::sessions::marks::{BuiltStore, RECORDING_OBJECTS};
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::sharing::ports::PipelineFeeds;
 use crate::modules::system::{Check, ReadinessProbe};
@@ -485,8 +486,12 @@ impl StoreBackend {
         use crate::modules::sharing::ports::DisclosurePackager;
         use crate::modules::sharing::publish::PublishDisclosurePackager;
         let bucket: Arc<dyn ObjectStore> = self.buckets.artifacts.clone();
-        // Packages the API builds go to the captures bucket, without the expiry tag.
-        let built: Arc<dyn ObjectStore> = self.buckets.captures.clone();
+        // Packages the API builds go to the captures bucket, without the expiry tag, and are
+        // registered as built: what is not identified there is not served.
+        let built: Arc<dyn ObjectStore> = Arc::new(BuiltStore::new(
+            self.buckets.captures.clone(),
+            self.documents(RECORDING_OBJECTS, 1_000_000),
+        ));
         let index = Arc::new(super::docs::DocRepository::new(
             self.shared.clone(),
             "disclosure_archive",

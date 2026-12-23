@@ -342,6 +342,16 @@ fn store(ctx: &Ctx) -> Result<Arc<dyn SessionStore>, ApiError> {
     ctx.port::<dyn SessionStore>()
 }
 
+/// [`session_source`] for a caller who may read what is withheld.
+fn cleartext_source(store: Arc<dyn SessionStore>) -> Arc<dyn ListSource<SessionSummary>> {
+    Arc::new(
+        move |q: ListQuery| -> rsh_base::BoxFuture<'static, Result<PageOut<SessionSummary>, ApiError>> {
+            let store = store.clone();
+            Box::pin(async move { Ok(store.search_cleartext(&q).await?) })
+        },
+    )
+}
+
 /// A list source over the session store.
 pub fn session_source(store: Arc<dyn SessionStore>) -> Arc<dyn ListSource<SessionSummary>> {
     Arc::new(
@@ -353,7 +363,13 @@ pub fn session_source(store: Arc<dyn SessionStore>) -> Arc<dyn ListSource<Sessio
 }
 
 async fn search(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
-    let source = session_source(store(&ctx)?);
+    let store = store(&ctx)?;
+    // Whoever may read what is withheld searches it too.
+    let source = if marks::cleartext(&ctx).await.is_some() {
+        cleartext_source(store)
+    } else {
+        session_source(store)
+    };
     ctx.list(req, source).await
 }
 

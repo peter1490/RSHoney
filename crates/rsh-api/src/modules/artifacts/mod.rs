@@ -643,10 +643,8 @@ async fn archive(
             tracing::error!(error = %e, "object store refused an archive");
             ApiError::unavailable().detail("the object store is unavailable")
         })?;
-    // Downloading the archive asks for the same as making it.
-    if marked {
-        marks::mark_built(&ctx, &stored.sha256).await?;
-    }
+    // The platform built it; downloading it asks for the same as making it.
+    marks::mark_built(&ctx, &stored.sha256, marked).await?;
     let job = ArchiveJob {
         id,
         sha256: sha,
@@ -694,7 +692,9 @@ async fn sample_mark(
         .iter()
         .filter_map(|s| s.session_id)
         .collect();
-    let Some(why) = marks::of_sample(ctx, sha, &seen_in).await? else {
+    let holder = marks::cleartext(ctx).await.is_some();
+    let seen = (artifact.artifact.first_seen, artifact.artifact.last_seen);
+    let Some(why) = marks::of_sample(ctx, sha, &seen_in, seen, holder).await? else {
         return Ok(None);
     };
     let decision = ctx

@@ -14,8 +14,10 @@
 //! * an object of unknown origin whose first bytes look like something an operating system or a
 //!   browser would run or render (PE, ELF, Mach-O, scripts with `#!`, HTML, SVG, XML,
 //!   JavaScript, PDF) is refused the same way;
-//! * recordings (packet captures, key logs, notes) and packages the platform built (encrypted
-//!   archives, reports) are served.
+//! * only what is identified is served to who has `evidence.download` alone ([`marks::raw`]):
+//!   a session's manifest, a capture of a session with nothing marked, a package the platform
+//!   built. A body of a session is served to nobody; anything else needs
+//!   `credentials.cleartext` and is recorded as a reveal.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -233,8 +235,12 @@ pub(super) async fn download(
             tracing::warn!(error = %e, "object catalog unavailable");
             ApiError::unavailable()
         })?;
+    // What the captures bucket alone says is a recording is asked about too: a farm keeps the
+    // files an attacker uploads there.
     let kind = match kind {
-        None if known_artifact(&ctx, &sha).await? => Some(ObjectKind::CapturedContent),
+        None | Some(ObjectKind::Recording) if known_artifact(&ctx, &sha).await? => {
+            Some(ObjectKind::CapturedContent)
+        }
         k => k,
     };
     if kind == Some(ObjectKind::CapturedContent) {
@@ -253,29 +259,25 @@ pub(super) async fn download(
         tracing::error!(sha256 = %sha, "object store returned bytes that do not match the digest");
         return Err(ApiError::internal());
     }
-    if kind.is_none()
-        && let Some(why) = runnable_or_renderable(&bytes)
-    {
-        return Err(refuse(
-            &format!("An object of unknown origin that looks like {why}"),
-            &sha,
-        ));
-    }
-    // What holds a credential leaves in clear only for who may read clear passwords, recorded
-    // as a reveal before a byte goes.
-    if let Some(why) = marks::of_object(&ctx, &sha, kind, &bytes).await? {
-        let decision = ctx
-            .require(Permission::CleartextPasswords)
-            .await
-            .map_err(|e| e.detail(why.detail()))?;
-        marks::reveal(
-            &ctx,
-            &decision,
-            "object",
-            sha.to_hex(),
-            json!({ "why": why, "bytes": bytes.len() }),
-        )
-        .await?;
+    // Only what is identified is served raw. What holds a credential, or may, leaves only for
+    // who may read clear passwords, recorded as a reveal before a byte goes.
+    match marks::raw(&ctx, &sha, kind, &bytes).await? {
+        marks::Raw::Open => {}
+        marks::Raw::Never(what) => return Err(refuse(&what, &sha)),
+        marks::Raw::Reveal(why) => {
+            let decision = ctx
+                .require(Permission::CleartextPasswords)
+                .await
+                .map_err(|e| e.detail(why.detail()))?;
+            marks::reveal(
+                &ctx,
+                &decision,
+                "object",
+                sha.to_hex(),
+                json!({ "why": why, "bytes": bytes.len() }),
+            )
+            .await?;
+        }
     }
     ctx.audit(AuditEvent::object("object", sha.to_hex()).detail(json!({
         "sha256": sha.to_hex(),

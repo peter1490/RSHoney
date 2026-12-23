@@ -1109,3 +1109,43 @@ async fn an_exploit_page_names_the_rules_and_campaigns_about_it() {
         .collect();
     assert_eq!(listed, ["CVE-2026-0001", "CVE-2026-00012"]);
 }
+
+#[tokio::test]
+async fn marked_events_are_asked_about_and_hidden_from_a_search_of_their_text() {
+    let env = Arc::new(TestEnv::new(common::START, 41));
+    let backend = StoreBackend::memory(env.clone());
+    let at = Timestamp::from_unix_seconds(common::START as i64).unwrap();
+    let (marked, plain) = (
+        Sha256Digest::of(b"marked file"),
+        Sha256Digest::of(b"plain file"),
+    );
+    for (file, access, statement) in [
+        (marked, true, "CREATE USER x IDENTIFIED BY 'synthetic'"),
+        (plain, false, "SELECT 1 FROM plain"),
+    ] {
+        let sid = SessionId::generate(env.as_ref() as &dyn Env);
+        let mut e = Event::new(at, Dataset::Http);
+        let mut conn = ConnInfo::for_test();
+        conn.session_id = sid.to_string();
+        e.set_conn(&conn);
+        let mut doc = serde_json::to_value(&e).unwrap();
+        doc["file"]["hash"]["sha256"] = json!(file.to_hex());
+        doc["rshoney"]["db"] = json!({ "statement": statement });
+        if access {
+            doc["rshoney"]["db"]["access"] = json!("credential");
+        }
+        let e: Event = serde_json::from_value(doc).unwrap();
+        let tx = TransactionId::generate(env.as_ref() as &dyn Env);
+        common::seed_events(&backend, &record_from_events(sid, vec![(tx, e)]).unwrap());
+    }
+    let store = backend.sessions();
+    assert!(store.marked_naming(&marked, at, at).await.unwrap());
+    assert!(!store.marked_naming(&plain, at, at).await.unwrap());
+
+    let found = |q: &str| query(q, "-started_at", 10);
+    let guess = found(r#"event.rshoney.db.statement:"*BY 's*""#);
+    assert!(store.search(&guess).await.unwrap().items.is_empty());
+    assert_eq!(store.search_cleartext(&guess).await.unwrap().items.len(), 1);
+    let other = found(r#"event.rshoney.db.statement:"*FROM plain*""#);
+    assert_eq!(store.search(&other).await.unwrap().items.len(), 1);
+}

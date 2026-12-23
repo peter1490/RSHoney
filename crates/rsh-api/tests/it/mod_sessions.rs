@@ -837,6 +837,7 @@ async fn downloads_never_hand_a_browser_something_to_run() {
     }
     // An encrypted package (what the artifacts module builds) is served.
     let zip = put(b"PK\x03\x04\x14\x00\x01\x00encrypted").await;
+    common::built(&w.h, zip).await;
     assert_eq!(get(zip, ann.clone()).await.status, StatusCode::OK);
     // Every refusal is recorded as a failed sensitive read; no refused byte left.
     let failed: Vec<Value> = w
@@ -876,8 +877,11 @@ async fn catalogued_captures_and_samples_are_refused_even_when_they_look_inert()
             .await
     };
 
-    // An archive is not something a browser runs: served while nobody says what it is...
+    // An object nobody can say anything about is given only to who reads clear passwords.
     let jar = put(b"PK\x03\x04META-INF/MANIFEST.MF").await;
+    assert_eq!(get(jar).await.code(), "forbidden");
+    // A file the platform built is served...
+    common::built(h, jar).await;
     assert_eq!(get(jar).await.status, StatusCode::OK);
     // ... and refused once the catalog knows an attacker sent it.
     assert!(catalog.register(jar, ObjectKind::CapturedContent));
@@ -918,11 +922,14 @@ async fn catalogued_captures_and_samples_are_refused_even_when_they_look_inert()
     c.check("downloadObject", &r);
     assert!(r.text().contains("/archive"), "{}", r.text());
 
-    // The platform's own recordings are served whatever their first bytes (the response is
-    // still an opaque, sandboxed attachment).
+    // What the platform built is served whatever its first bytes (the response is still an
+    // opaque, sandboxed attachment). A catalogue that only calls it a recording does not
+    // identify it.
     let keylog = put(b"<?xml version=\"1.0\"?><keylog/>").await;
     assert_eq!(get(keylog).await.code(), "policy_violation");
     assert!(catalog.register(keylog, ObjectKind::Recording));
+    assert_eq!(get(keylog).await.code(), "policy_violation");
+    common::built(h, keylog).await;
     let r = get(keylog).await;
     assert_eq!(r.status, StatusCode::OK);
     c.check("downloadObject", &r);

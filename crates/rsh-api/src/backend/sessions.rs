@@ -42,6 +42,7 @@ use super::{BackendLimits, store_error};
 use crate::list::eval::select;
 use crate::list::filter::{Cmp, Filter, Predicate};
 use crate::list::{FieldSet, ListQuery, PageOut};
+use crate::modules::sessions::marks;
 use crate::modules::sessions::model::{
     SessionRecord, SessionStore, SessionSummary, record_from_events, session_fields,
 };
@@ -672,54 +673,88 @@ pub(crate) fn query_error(e: rsh_store::StoreError) -> StoreError {
     }
 }
 
+impl EventSessionStore {
+    async fn select_page(
+        &self,
+        query: &ListQuery,
+        hide: bool,
+    ) -> Result<PageOut<SessionSummary>, StoreError> {
+        let pushed = query.filter.as_ref().map_or(EvFilter::All, |f| {
+            Translator::new(query.fields, &self.query).translate(f)
+        });
+        let Some(range) = self.search_range(query, pushed != EvFilter::All)? else {
+            return Ok(PageOut {
+                items: Vec::new(),
+                next: None,
+                total: Some(0),
+            });
+        };
+        let (ids, capped) = self.candidates(range, pushed).await?;
+        let (records, cut) = self.assemble(ids).await?;
+        let hide = hide && marks::searches_text(query);
+        let rows: Vec<(String, Value, &SessionRecord)> = records
+            .iter()
+            .filter_map(|r| {
+                // A search over the text of events does not look at those hidden from it.
+                let shown = if hide {
+                    let mut shown = r.clone();
+                    shown.transactions.retain(|t| !marks::hides_text(&t.event));
+                    serde_json::to_value(&shown)
+                } else {
+                    serde_json::to_value(r)
+                };
+                shown.ok().map(|j| (r.summary.id.to_string(), j, r))
+            })
+            .collect();
+        let sel = select(rows.iter().map(|(id, j, _)| (id.as_str(), j)), query);
+        let index: HashMap<&str, &SessionRecord> =
+            rows.iter().map(|(id, _, r)| (id.as_str(), *r)).collect();
+        Ok(PageOut {
+            items: sel
+                .ids
+                .iter()
+                .filter_map(|id| index.get(id.as_str()).map(|r| r.summary.clone()))
+                .collect(),
+            next: sel.next,
+            total: (!capped && !cut).then_some(sel.total),
+        })
+    }
+}
+
 impl SessionStore for EventSessionStore {
-    fn naming<'a>(
+    fn marked_naming<'a>(
         &'a self,
         sha: &'a Sha256Digest,
-        max: usize,
-    ) -> BoxFuture<'a, Result<Vec<SessionId>, StoreError>> {
+        from: Timestamp,
+        to: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
         Box::pin(async move {
-            // No column holds the digest of every kind of object: the event documents are
-            // searched, over the longest window the store takes.
-            let now = Timestamp::now(self.env.as_ref());
-            let to = now.checked_add(SKEW).unwrap_or(now);
-            let from = now
-                .checked_sub(self.max_span().saturating_sub(SKEW))
-                .unwrap_or(Timestamp::UNIX_EPOCH);
-            let filter = EvFilter::Contains {
+            let contains = |value: &str| EvFilter::Contains {
                 column: EVENT_COLUMN.to_owned(),
-                value: sha.to_hex(),
+                value: value.to_owned(),
                 case_insensitive: false,
             };
+            // One row is enough; the digest is not in a column of its own.
             let q = SearchQuery {
-                range: TimeRange::new(from, to),
+                range: TimeRange::new(
+                    from.checked_sub(SKEW).unwrap_or(from),
+                    to.checked_add(SKEW).unwrap_or(to),
+                ),
                 filter: EvFilter::And {
                     filters: vec![
-                        filter,
-                        EvFilter::NotNull {
-                            column: SESSION_COLUMN.to_owned(),
+                        contains(&sha.to_hex()),
+                        EvFilter::Or {
+                            filters: marks::MARK_TEXTS.iter().map(|m| contains(m)).collect(),
                         },
                     ],
                 },
                 columns: Some(vec![SESSION_COLUMN.to_owned()]),
                 order: Order::NewestFirst,
-                limit: self.page_rows(),
+                limit: 1,
                 after: None,
             };
             let page = self.events.search(&q).await.map_err(store_error)?;
-            let mut out: Vec<SessionId> = Vec::new();
-            for row in &page.rows {
-                if out.len() >= max {
-                    break;
-                }
-                if let Some(FlatValue::String(s)) = row.row.get(SESSION_COLUMN)
-                    && let Ok(id) = SessionId::from_str(s)
-                    && !out.contains(&id)
-                {
-                    out.push(id);
-                }
-            }
-            Ok(out)
+            Ok(!page.rows.is_empty())
         })
     }
 
@@ -727,40 +762,14 @@ impl SessionStore for EventSessionStore {
         &'a self,
         query: &'a ListQuery,
     ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
-        Box::pin(async move {
-            let pushed = query.filter.as_ref().map_or(EvFilter::All, |f| {
-                Translator::new(query.fields, &self.query).translate(f)
-            });
-            let Some(range) = self.search_range(query, pushed != EvFilter::All)? else {
-                return Ok(PageOut {
-                    items: Vec::new(),
-                    next: None,
-                    total: Some(0),
-                });
-            };
-            let (ids, capped) = self.candidates(range, pushed).await?;
-            let (records, cut) = self.assemble(ids).await?;
-            let rows: Vec<(String, Value, &SessionRecord)> = records
-                .iter()
-                .filter_map(|r| {
-                    serde_json::to_value(r)
-                        .ok()
-                        .map(|j| (r.summary.id.to_string(), j, r))
-                })
-                .collect();
-            let sel = select(rows.iter().map(|(id, j, _)| (id.as_str(), j)), query);
-            let index: HashMap<&str, &SessionRecord> =
-                rows.iter().map(|(id, _, r)| (id.as_str(), *r)).collect();
-            Ok(PageOut {
-                items: sel
-                    .ids
-                    .iter()
-                    .filter_map(|id| index.get(id.as_str()).map(|r| r.summary.clone()))
-                    .collect(),
-                next: sel.next,
-                total: (!capped && !cut).then_some(sel.total),
-            })
-        })
+        Box::pin(self.select_page(query, true))
+    }
+
+    fn search_cleartext<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+        Box::pin(self.select_page(query, false))
     }
 
     fn get<'a>(

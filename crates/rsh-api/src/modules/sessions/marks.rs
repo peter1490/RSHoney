@@ -10,8 +10,13 @@
 //! that says why the bytes are withheld: never the bytes, never a part of them.
 //!
 //! The same rule holds for the **captures** (packet captures, TLS key log, notes and the
-//! recorded streams) of a session in which a credential was presented, and for the reference
-//! system's lab answers to a marked request (they can repeat it).
+//! recorded streams) of a session that holds anything marked, a credential event or not, and
+//! for the reference system's lab answers to a marked request (they can repeat it).
+//!
+//! A raw download is decided by **identifying** the object, never by failing to find a mark
+//! ([`raw`]): a session's manifest, a capture of a remembered session, a package the platform
+//! built. Anything else is served only to who reads clear passwords, and a body of a session
+//! to nobody.
 //!
 //! Everything is decided on what the server read: the manifest (checked against its digest) and
 //! the session's events. A manifest that the session names and that cannot be read, or a
@@ -21,21 +26,26 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::Duration;
 
-use rsh_core::ports::ObjectStore;
-use rsh_core::{SessionId, Sha256Digest, TransactionId};
+use bytes::Bytes;
+use rsh_base::BoxFuture;
+use rsh_core::ports::{ObjectStore, PortError, StoredObject};
+use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
 use rsh_recorder::{ArtifactKind, SessionManifest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::evidence::{LabEvidence, MAX_MANIFEST_BYTES, MAX_REFERENCES};
 use super::model::{SessionRecord, SessionStore};
-use super::objects::ObjectKind;
+use super::objects::{ObjectKind, runnable_or_renderable};
 use super::replay::{FrameDirection, FrameOrigin, SourceFrame};
 use crate::app::Ctx;
 use crate::audit::AuditEvent;
 use crate::authz::{Access, Decision, Permission};
 use crate::error::ApiError;
+use crate::list::filter::Filter;
+use crate::list::{FieldSet, ListQuery};
 use crate::macros::api_enum;
 use crate::store::{Repository, StoreError};
 
@@ -44,7 +54,16 @@ use crate::store::{Repository, StoreError};
 pub const CREDENTIAL_MARK: &str = ";access=credential";
 /// The audit action of every read of something withheld: the password reveal's.
 pub const REVEAL_ACTION: &str = "revealCredentialSecret";
-/// Most sessions looked at to decide about one object named by several of them.
+/// What the JSON of an event holds when it carries a mark.
+pub const MARK_TEXTS: [&str; 4] = [
+    "\"access\":\"credential\"",
+    "\"request_access\":\"credential\"",
+    "\"passwords_not_reported\"",
+    "\"passwords_uncounted\"",
+];
+/// Longest the one question about a captured file may take ([`of_sample`]).
+pub const MARK_QUESTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Most sessions remembered for one object, and looked at to decide about it.
 pub const MAX_OWNERS: usize = 16;
 /// Most events of a session read to find its marks.
 const MAX_MARK_TRANSACTIONS: usize = usize::MAX;
@@ -58,14 +77,17 @@ api_enum! {
         /// Known to hold, or to possibly hold, a credential (`access=credential`), or the
         /// reference system's answer to such a request.
         Credential => "credential",
-        /// A capture (packet capture, key log, notes, recorded stream) of a session in which
-        /// a credential was presented.
+        /// A capture (packet capture, key log, notes, recorded stream) of a session that
+        /// holds a credential or something marked.
         CredentialSession => "credential_session",
         /// The session's recording manifest cannot be read, so what the recording holds is
         /// not known.
         RecordingUnreadable => "recording_unreadable",
-        /// Which session the capture belongs to cannot be established.
+        /// What the object is cannot be established: no session is known to list it and the
+        /// platform did not build it.
         OwnerUnknown => "owner_unknown",
+        /// Whether a captured file holds a credential could not be established.
+        MarkUnknown => "mark_unknown",
     }
 }
 
@@ -77,15 +99,18 @@ impl Withheld {
                 "withheld: it holds, or may hold, a credential (access=credential)"
             }
             Withheld::CredentialSession => {
-                "withheld: a capture of a session in which a credential was presented"
+                "withheld: a capture of a session that holds a credential"
             }
             Withheld::RecordingUnreadable => {
                 "withheld: the session's recording manifest cannot be read, so what it holds is \
                  not known"
             }
             Withheld::OwnerUnknown => {
-                "withheld: the session this capture belongs to cannot be established (read that \
+                "withheld: what this object is cannot be established (for a capture, read its \
                  session's custody record first: GET /api/v1/sessions/{id}/custody)"
+            }
+            Withheld::MarkUnknown => {
+                "withheld: whether it holds a credential could not be established"
             }
         }
     }
@@ -102,6 +127,15 @@ pub struct RecordingObject {
     /// Built from a marked object (an encrypted archive of a marked sample).
     #[serde(default)]
     pub marked: bool,
+    /// Built and stored by the platform (an archive, a report, a disclosure package).
+    #[serde(default)]
+    pub built: bool,
+    /// A body a manifest lists: an attacker's bytes, never served raw.
+    #[serde(default)]
+    pub body: bool,
+    /// A manifest whose artifacts are all remembered.
+    #[serde(default)]
+    pub indexed: bool,
 }
 
 /// The collection of [`RecordingObject`]s, keyed by the hexadecimal SHA-256.
@@ -118,6 +152,8 @@ pub struct SessionMarks {
     objects: BTreeSet<Sha256Digest>,
     /// Packet captures, key log and notes of the manifest.
     captures: BTreeSet<Sha256Digest>,
+    /// The bodies the manifest lists.
+    bodies: BTreeSet<Sha256Digest>,
     /// The manifest's own digest.
     manifest: Option<Sha256Digest>,
     /// Transactions whose request is marked.
@@ -127,11 +163,19 @@ pub struct SessionMarks {
 }
 
 impl SessionMarks {
+    /// Whether anything in the session holds a credential: its captures hold the same bytes.
+    pub fn any(&self) -> bool {
+        self.credential_session
+            || !self.objects.is_empty()
+            || !self.requests.is_empty()
+            || !self.text.is_empty()
+    }
+
     /// Why the object `sha` of this session is withheld, if it is.
     pub fn object(&self, sha: &Sha256Digest) -> Option<Withheld> {
         if self.objects.contains(sha) {
             Some(Withheld::Credential)
-        } else if self.credential_session && self.captures.contains(sha) {
+        } else if self.any() && self.captures.contains(sha) {
             Some(Withheld::CredentialSession)
         } else if self.unreadable {
             Some(Withheld::RecordingUnreadable)
@@ -170,7 +214,7 @@ impl SessionMarks {
             // not cut is in `text`.
             FrameOrigin::Event => None,
             // The recorder's streams are captures.
-            FrameOrigin::Recorded if self.credential_session => Some(Withheld::CredentialSession),
+            FrameOrigin::Recorded if self.any() => Some(Withheld::CredentialSession),
             FrameOrigin::Recorded | FrameOrigin::Object => {
                 self.object(&Sha256Digest::of(&f.bytes))
             }
@@ -316,6 +360,7 @@ fn manifest_marks(marks: &mut SessionMarks, manifest: &SessionManifest) {
         let sha = Sha256Digest(a.sha256.0);
         match &a.kind {
             ArtifactKind::Body { label, .. } => {
+                marks.bodies.insert(sha);
                 if label
                     .as_deref()
                     .is_some_and(|l| l.ends_with(CREDENTIAL_MARK))
@@ -336,65 +381,128 @@ fn index(ctx: &Ctx) -> Result<Arc<dyn Repository<RecordingObject>>, ApiError> {
     ctx.port::<dyn Repository<RecordingObject>>()
 }
 
-/// Remembers that `session`'s recording (or lab evidence) lists `sha`. Best effort: a digest
-/// that is not remembered is withheld when its session cannot be found otherwise.
-async fn remember(
-    repo: &dyn Repository<RecordingObject>,
-    sha: &Sha256Digest,
+/// What to remember about an object.
+#[derive(Clone, Copy, Default)]
+struct Note {
     session: Option<SessionId>,
     marked: bool,
-) {
-    let key = sha.to_hex();
-    let result = async {
-        for _ in 0..3 {
-            match repo.get(&key).await? {
-                None => {
-                    let v = RecordingObject {
-                        sessions: session.into_iter().collect(),
-                        marked,
-                    };
-                    match repo.insert(&key, v).await {
-                        Ok(_) => return Ok(()),
-                        Err(StoreError::AlreadyExists) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-                Some(cur) => {
-                    let mut next = cur.value.clone();
-                    next.marked |= marked;
-                    if let Some(s) = session
-                        && !next.sessions.contains(&s)
-                        && next.sessions.len() < MAX_OWNERS
-                    {
-                        next.sessions.push(s);
-                    }
-                    if next == cur.value {
-                        return Ok(());
-                    }
-                    match repo.update(&key, cur.revision, next).await {
-                        Ok(_) => return Ok(()),
-                        Err(StoreError::Conflict { .. }) => continue,
-                        Err(e) => return Err(e),
-                    }
-                }
-            }
+    built: bool,
+    body: bool,
+    indexed: bool,
+}
+
+impl Note {
+    fn of(session: SessionId) -> Self {
+        Self {
+            session: Some(session),
+            ..Self::default()
         }
-        Ok::<(), StoreError>(())
-    }
-    .await;
-    if let Err(e) = result {
-        tracing::warn!(error = %e, "recording object not indexed");
     }
 }
 
-/// Records that `sha` was built from something marked (an archive of a marked sample). An
-/// error means it could not be recorded: the caller must not hand the object out.
-pub async fn mark_built(ctx: &Ctx, sha: &Sha256Digest) -> Result<(), ApiError> {
-    let repo = index(ctx)?;
-    remember(repo.as_ref(), sha, None, true).await;
-    match repo.get(&sha.to_hex()).await? {
-        Some(v) if v.value.marked => Ok(()),
-        _ => Err(ApiError::unavailable().detail("the access mark could not be recorded")),
+/// Remembers `note` about `sha` (flags are only ever added). `false`: not recorded. A digest
+/// that is not remembered is not identified, so it is withheld.
+async fn remember(repo: &dyn Repository<RecordingObject>, sha: &Sha256Digest, note: Note) -> bool {
+    let key = sha.to_hex();
+    let result = async {
+        for _ in 0..3 {
+            let cur = repo.get(&key).await?;
+            let mut next = cur.as_ref().map(|c| c.value.clone()).unwrap_or_default();
+            next.marked |= note.marked;
+            next.built |= note.built;
+            next.body |= note.body;
+            next.indexed |= note.indexed;
+            if let Some(s) = note.session
+                && !next.sessions.contains(&s)
+                && next.sessions.len() < MAX_OWNERS
+            {
+                next.sessions.push(s);
+            }
+            let written = match cur {
+                None => repo.insert(&key, next).await.map(|_| ()),
+                Some(c) if c.value == next => return Ok(true),
+                Some(c) => repo.update(&key, c.revision, next).await.map(|_| ()),
+            };
+            match written {
+                Ok(()) => return Ok(true),
+                Err(StoreError::AlreadyExists | StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok::<bool, StoreError>(false)
+    }
+    .await;
+    result.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "recording object not indexed");
+        false
+    })
+}
+
+/// Records that the platform built and stored `sha` (an archive, a report, a package), and
+/// whether it was built from something marked. `false`: not recorded, so the object would be
+/// withheld: the caller must not hand it out.
+pub async fn register_built(
+    repo: &dyn Repository<RecordingObject>,
+    sha: &Sha256Digest,
+    marked: bool,
+) -> bool {
+    remember(
+        repo,
+        sha,
+        Note {
+            built: true,
+            marked,
+            ..Note::default()
+        },
+    )
+    .await
+}
+
+/// [`register_built`] for a request handler.
+pub async fn mark_built(ctx: &Ctx, sha: &Sha256Digest, marked: bool) -> Result<(), ApiError> {
+    if register_built(index(ctx)?.as_ref(), sha, marked).await {
+        Ok(())
+    } else {
+        Err(ApiError::unavailable().detail("the built object could not be recorded"))
+    }
+}
+
+/// An [`ObjectStore`] whose writes are the platform's own (the packagers and the report
+/// renderer of a deployment): each is registered as built before it is reported as stored.
+pub struct BuiltStore {
+    inner: Arc<dyn ObjectStore>,
+    index: Arc<dyn Repository<RecordingObject>>,
+}
+
+impl BuiltStore {
+    /// Writing to `inner`, registering in `index`.
+    pub fn new(inner: Arc<dyn ObjectStore>, index: Arc<dyn Repository<RecordingObject>>) -> Self {
+        Self { inner, index }
+    }
+}
+
+impl ObjectStore for BuiltStore {
+    fn put<'a>(&'a self, data: Bytes) -> BoxFuture<'a, Result<StoredObject, PortError>> {
+        Box::pin(async move {
+            let stored = self.inner.put(data).await?;
+            if !register_built(self.index.as_ref(), &stored.sha256, false).await {
+                return Err(PortError::Unavailable(
+                    "the built object could not be recorded".to_owned(),
+                ));
+            }
+            Ok(stored)
+        })
+    }
+
+    fn get<'a>(
+        &'a self,
+        sha256: &'a Sha256Digest,
+    ) -> BoxFuture<'a, Result<Option<Bytes>, PortError>> {
+        self.inner.get(sha256)
+    }
+
+    fn exists<'a>(&'a self, sha256: &'a Sha256Digest) -> BoxFuture<'a, Result<bool, PortError>> {
+        self.inner.exists(sha256)
     }
 }
 
@@ -421,9 +529,31 @@ async fn marks_of(ctx: &Ctx, record: &SessionRecord, truncated: bool) -> Result<
         {
             marks.captures.insert(p);
         }
-        remember(repo.as_ref(), &sha, Some(id), false).await;
-        for c in &marks.captures {
-            remember(repo.as_ref(), c, Some(id), false).await;
+        // What the manifest lists is remembered once, so that a download can identify it.
+        let done = repo
+            .get(&sha.to_hex())
+            .await?
+            .is_some_and(|v| v.value.indexed && v.value.sessions.contains(&id));
+        if !done {
+            let mut all = remember(repo.as_ref(), &sha, Note::of(id)).await;
+            for c in &marks.captures {
+                all &= remember(repo.as_ref(), c, Note::of(id)).await;
+            }
+            for b in &marks.bodies {
+                let note = Note {
+                    body: true,
+                    ..Note::of(id)
+                };
+                all &= remember(repo.as_ref(), b, note).await;
+            }
+            // Only a readable manifest is complete.
+            if all && !marks.unreadable {
+                let note = Note {
+                    indexed: true,
+                    ..Note::of(id)
+                };
+                remember(repo.as_ref(), &sha, note).await;
+            }
         }
     }
     Ok(marks)
@@ -443,108 +573,173 @@ pub async fn of_session(ctx: &Ctx, id: SessionId) -> Result<Option<SessionMarks>
             if marks.request(r.transaction).is_some() {
                 let sha = Sha256Digest::of(&r.bytes);
                 marks.objects.insert(sha);
-                remember(repo.as_ref(), &sha, Some(id), false).await;
+                remember(repo.as_ref(), &sha, Note::of(id)).await;
             }
         }
     }
     Ok(Some(marks))
 }
 
-/// Whether bytes look like a capture the recorder writes (packet capture, TLS key log, notes):
-/// those are named by manifests only.
-fn stream_shaped(bytes: &[u8]) -> bool {
-    let magic: [&[u8]; 5] = [
-        b"\x0a\x0d\x0d\x0a",
-        b"\xd4\xc3\xb2\xa1",
-        b"\xa1\xb2\xc3\xd4",
-        b"\x4d\x3c\xb2\xa1",
-        b"\xa1\xb2\x3c\x4d",
-    ];
-    if magic.iter().any(|m| bytes.starts_with(m)) {
-        return true;
-    }
-    let head = bytes.get(..bytes.len().min(4096)).unwrap_or_default();
-    let line = head.split(|b| *b == b'\n').next().unwrap_or_default();
-    let keylog: [&[u8]; 6] = [
-        b"CLIENT_RANDOM ",
-        b"CLIENT_EARLY_TRAFFIC_SECRET ",
-        b"CLIENT_HANDSHAKE_TRAFFIC_SECRET ",
-        b"SERVER_HANDSHAKE_TRAFFIC_SECRET ",
-        b"EXPORTER_SECRET ",
-        b"CLIENT_TRAFFIC_SECRET_0 ",
-    ];
-    // A note line is `{"at":…,"mono_ns":…,"kind":…`.
-    keylog.iter().any(|p| line.starts_with(p))
-        || (line.starts_with(b"{\"at\":") && line.windows(10).any(|w| w == b"\"mono_ns\":"))
+/// What the raw download of an object is.
+pub enum Raw {
+    /// Identified: a session's manifest, an unmarked capture, a package of the platform.
+    Open,
+    /// An attacker's bytes: never raw, for nobody.
+    Never(String),
+    /// Only to who reads clear passwords, recorded as a reveal.
+    Reveal(Withheld),
 }
 
-/// Why the object `sha` is marked by any of the sessions it belongs to (those whose events
-/// name it, those remembered, and `extra`), and whether any session was found for it.
-async fn by_owners(
-    ctx: &Ctx,
-    sha: &Sha256Digest,
-    known: Option<RecordingObject>,
-    extra: &[SessionId],
-) -> Result<(Option<Withheld>, bool), ApiError> {
+/// Whether `bytes` (of digest `sha`) are the manifest of the session they name, as that
+/// session records it. Reads that one session; what the manifest lists is then remembered.
+async fn is_manifest(ctx: &Ctx, sha: &Sha256Digest, bytes: &[u8]) -> Result<bool, ApiError> {
+    if bytes.len() > MAX_MANIFEST_BYTES || bytes.first() != Some(&b'{') {
+        return Ok(false);
+    }
+    let Ok(m) = serde_json::from_slice::<SessionManifest>(bytes) else {
+        return Ok(false);
+    };
+    let Ok(id) = m.session_id.parse::<SessionId>() else {
+        return Ok(false);
+    };
     let sessions = ctx.port::<dyn SessionStore>()?;
-    let mut owners = sessions.naming(sha, MAX_OWNERS).await?;
-    for s in known
-        .into_iter()
-        .flat_map(|k| k.sessions)
-        .chain(extra.iter().copied().take(MAX_OWNERS))
-    {
-        if !owners.contains(&s) {
-            owners.push(s);
-        }
+    let Some((record, truncated)) = sessions.get(id, MAX_MARK_TRANSACTIONS).await? else {
+        return Ok(false);
+    };
+    if record.summary.capture_sha256 != Some(*sha) && manifest_digest(&record) != Some(*sha) {
+        return Ok(false);
     }
-    let mut found = false;
-    for id in owners {
-        if let Some(marks) = of_session(ctx, id).await? {
-            found = true;
-            if let Some(why) = marks.object(sha) {
-                return Ok((Some(why), true));
-            }
-        }
-    }
-    Ok((None, found))
+    marks_of(ctx, &record, truncated).await?;
+    Ok(true)
 }
 
-/// Why the raw bytes of the object `sha` are withheld, if they are: by every session that
-/// names it, by what the server remembers of it, and, for a recording that looks like a
-/// capture and that no session can be found for, because its mark cannot be read.
-pub async fn of_object(
+/// What the raw download of `sha`, an object that is not catalogued as captured content, is.
+/// Nothing here searches the events: an object is identified by what it is (a manifest), by
+/// what the server remembered when it read its session or built it, or not at all.
+pub async fn raw(
     ctx: &Ctx,
     sha: &Sha256Digest,
     kind: Option<ObjectKind>,
     bytes: &[u8],
-) -> Result<Option<Withheld>, ApiError> {
-    let known = index(ctx)?.get(&sha.to_hex()).await?.map(|v| v.value);
-    if known.as_ref().is_some_and(|k| k.marked) {
-        return Ok(Some(Withheld::Credential));
+) -> Result<Raw, ApiError> {
+    const BODY: &str = "A body of a recorded session";
+    let known = index(ctx)?
+        .get(&sha.to_hex())
+        .await?
+        .map(|v| v.value)
+        .unwrap_or_default();
+    if known.marked {
+        return Ok(Raw::Reveal(Withheld::Credential));
     }
-    // A package the platform built is nobody's recording.
-    if kind == Some(ObjectKind::Package) {
-        return Ok(None);
+    if known.body {
+        return Ok(Raw::Never(BODY.to_owned()));
     }
-    let (why, found) = by_owners(ctx, sha, known, &[]).await?;
-    if why.is_none() && !found && kind == Some(ObjectKind::Recording) && stream_shaped(bytes) {
-        return Ok(Some(Withheld::OwnerUnknown));
+    if known.built || kind == Some(ObjectKind::Package) || is_manifest(ctx, sha, bytes).await? {
+        return Ok(Raw::Open);
     }
-    Ok(why)
+    let mut capture = false;
+    for id in known.sessions.into_iter().take(MAX_OWNERS) {
+        // A session whose events are gone says nothing.
+        let Some(marks) = of_session(ctx, id).await? else {
+            continue;
+        };
+        if marks.bodies.contains(sha) {
+            return Ok(Raw::Never(BODY.to_owned()));
+        }
+        if marks.captures.contains(sha) {
+            capture = true;
+            if let Some(why) = marks.object(sha) {
+                return Ok(Raw::Reveal(why));
+            }
+        } else if marks.objects.contains(sha) {
+            return Ok(Raw::Reveal(Withheld::Credential));
+        }
+    }
+    if capture {
+        return Ok(Raw::Open);
+    }
+    if let Some(why) = runnable_or_renderable(bytes) {
+        return Ok(Raw::Never(format!(
+            "An object of unknown origin that looks like {why}"
+        )));
+    }
+    Ok(Raw::Reveal(Withheld::OwnerUnknown))
 }
 
-/// Why the bytes of the captured file `sha` are withheld, if they are; `seen_in` are sessions
-/// the artifact catalogue says it was seen in.
+/// Why the bytes of the captured file `sha` are withheld from a caller without
+/// `credentials.cleartext`, if they are. Looks, in order, at what the server remembers, at
+/// the sessions the artifact catalogue names (`seen_in`), and asks the events store one
+/// question over the time the file was seen. A `holder` of the permission is not asked that
+/// question: what the first two do not settle is then recorded as not established.
 pub async fn of_sample(
     ctx: &Ctx,
     sha: &Sha256Digest,
     seen_in: &[SessionId],
+    seen: (Timestamp, Timestamp),
+    holder: bool,
 ) -> Result<Option<Withheld>, ApiError> {
-    let known = index(ctx)?.get(&sha.to_hex()).await?.map(|v| v.value);
-    if known.as_ref().is_some_and(|k| k.marked) {
+    let known = index(ctx)?
+        .get(&sha.to_hex())
+        .await?
+        .map(|v| v.value)
+        .unwrap_or_default();
+    if known.marked {
         return Ok(Some(Withheld::Credential));
     }
-    Ok(by_owners(ctx, sha, known, seen_in).await?.0)
+    let mut owners = known.sessions;
+    for s in seen_in.iter().take(MAX_OWNERS) {
+        if !owners.contains(s) {
+            owners.push(*s);
+        }
+    }
+    for id in owners {
+        // Only what is marked counts here: an ordinary file needs no manifest.
+        if let Ok(Some(marks)) = of_session(ctx, id).await
+            && marks.objects.contains(sha)
+        {
+            return Ok(Some(Withheld::Credential));
+        }
+    }
+    if holder {
+        return Ok(Some(Withheld::MarkUnknown));
+    }
+    let sessions = ctx.port::<dyn SessionStore>()?;
+    let question = sessions.marked_naming(sha, seen.0, seen.1);
+    match tokio::time::timeout(MARK_QUESTION_TIMEOUT, question).await {
+        Ok(Ok(false)) => Ok(None),
+        Ok(Ok(true)) => Ok(Some(Withheld::Credential)),
+        Ok(Err(e)) => {
+            tracing::warn!(error = %e, "the mark of a captured file could not be asked");
+            Ok(Some(Withheld::MarkUnknown))
+        }
+        Err(_) => Ok(Some(Withheld::MarkUnknown)),
+    }
+}
+
+/// Whether the text of an event is hidden from a search by who may not read it.
+pub fn hides_text(event: &rsh_core::Event) -> bool {
+    let Ok(v) = serde_json::to_value(event) else {
+        return true;
+    };
+    let mut e = EventMark::default();
+    walk(&v, 0, &mut e);
+    e.access || e.text
+}
+
+/// Whether a search looks at the text of events (an `event.*` field or free text).
+pub fn searches_text(query: &ListQuery) -> bool {
+    fn text(f: &Filter, fields: &FieldSet) -> bool {
+        match f {
+            Filter::And(c) | Filter::Or(c) => c.iter().any(|c| text(c, fields)),
+            Filter::Not(c) => text(c, fields),
+            Filter::Term(t) => t.field.is_none_or(|i| {
+                fields
+                    .at(i)
+                    .is_none_or(|def| def.name.starts_with("event."))
+            }),
+        }
+    }
+    query.filter.as_ref().is_some_and(|f| text(f, query.fields))
 }
 
 /// Whether an event says that its request, or its text, holds a credential.
@@ -649,18 +844,23 @@ mod tests {
     }
 
     #[test]
-    fn captures_are_recognised() {
-        for yes in [
-            &b"\x0a\x0d\x0d\x0a...."[..],
-            b"\xd4\xc3\xb2\xa1",
-            b"CLIENT_RANDOM 00 11\n",
-            b"SERVER_HANDSHAKE_TRAFFIC_SECRET 00 11\n",
-            b"{\"at\":\"x\",\"mono_ns\":1,\"kind\":\"k\"}\n",
-        ] {
-            assert!(stream_shaped(yes), "{yes:?}");
-        }
-        for no in [&b"PK\x03\x04"[..], b"%PDF-1.7", b"{\"a\":1}", b""] {
-            assert!(!stream_shaped(no), "{no:?}");
-        }
+    fn what_is_hidden_from_a_search_is_what_holds_it_in_its_text() {
+        let hidden = |doc: Value| {
+            let mut v = serde_json::to_value(rsh_core::Event::new(
+                rsh_core::Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+                rsh_core::event::Dataset::Http,
+            ))
+            .unwrap();
+            for (k, x) in doc.as_object().unwrap() {
+                v["rshoney"][k] = x.clone();
+            }
+            hides_text(&serde_json::from_value(v).unwrap())
+        };
+        assert!(hidden(json!({"db": {"access": "credential"}})));
+        assert!(hidden(json!({"command": {"passwords_uncounted": true}})));
+        // A marked request field: the farm cut it, the rest of the event is searched.
+        assert!(!hidden(
+            json!({"capture": {"request_access": "credential"}})
+        ));
     }
 }

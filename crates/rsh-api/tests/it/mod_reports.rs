@@ -1035,6 +1035,7 @@ async fn the_file_of_a_report_with_internals_is_downloaded_by_those_who_may_read
         .put(bytes::Bytes::from_static(b"a report, as a file"))
         .await
         .unwrap();
+    common::built(&h, stored.sha256).await;
     let path = format!("/api/v1/objects/{}", stored.sha256.to_hex());
     let ann = h.token("ann", &["analyst"]);
     assert_eq!(h.get(&path, &ann).await.status, StatusCode::OK);
@@ -1080,6 +1081,7 @@ async fn an_unrecorded_report_with_internals_is_still_restricted() {
         assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
         let bytes = w.renderer.output(r.json["job"].as_str().unwrap()).unwrap();
         let stored = objects.put(bytes.into()).await.unwrap();
+        common::built(h, stored.sha256).await;
         files.push(format!("/api/v1/objects/{}", stored.sha256.to_hex()));
     }
     let [scrubbed, with_internals] = [&files[0], &files[1]];

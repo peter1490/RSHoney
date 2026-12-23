@@ -17,6 +17,7 @@ use http::StatusCode;
 use rsh_api::modules::artifacts::{
     ArtifactCatalog, MemoryArtifactCatalog, MemorySampleVault, SampleVault, StoredArtifact,
 };
+use rsh_api::modules::sessions::evidence::{LabEvidence, MemoryLabEvidence, StoredReference};
 use rsh_api::modules::sessions::model::{MemorySessionStore, record_from_events};
 use rsh_api::modules::sessions::objects::{ObjectCatalog, ObjectKind, SessionObjectCatalog};
 use rsh_api::modules::sessions::replay::{
@@ -41,6 +42,10 @@ struct Marked {
     request: Sha256Digest,
     plain: Sha256Digest,
     notes: Sha256Digest,
+    manifest: Sha256Digest,
+    catalog: Arc<SessionObjectCatalog>,
+    login: TransactionId,
+    lab: Arc<MemoryLabEvidence>,
 }
 
 fn now() -> Timestamp {
@@ -75,10 +80,12 @@ async fn marked() -> Marked {
             rsh_core::ports::memory::ObjectStoreLimits::default(),
         ));
     let replay = Arc::new(MemoryReplaySource::new(replay_objects));
-    let (c, r) = (catalog.clone(), replay.clone());
+    let lab = Arc::new(MemoryLabEvidence::default());
+    let (c, r, l) = (catalog.clone(), replay.clone(), lab.clone());
     let w = World::new(move |b| {
         b.with_port::<dyn ObjectCatalog>(c)
             .with_port::<dyn ReplaySource>(r)
+            .with_port::<dyn LabEvidence>(l)
     })
     .await;
     let env = Arc::new(TestEnv::new(common::START, 57));
@@ -175,7 +182,53 @@ async fn marked() -> Marked {
         request,
         plain,
         notes,
+        manifest,
+        catalog,
+        login,
+        lab,
     }
+}
+
+/// Seals a recording of `sid` holding `bodies` (label, bytes) and a note, and puts it in the
+/// object store as a farm's recordings. Returns the manifest, the notes and the bodies.
+async fn sealed(
+    m: &Marked,
+    seed: u64,
+    sid: SessionId,
+    bodies: &[(&str, &[u8])],
+) -> (Sha256Digest, Sha256Digest, Vec<Sha256Digest>) {
+    let sink = Arc::new(MemorySink::new());
+    let recorder = Recorder::new(
+        RecorderConfig::default(),
+        sink.clone(),
+        Arc::new(NullObserver),
+        Arc::new(TestEnv::new(common::START, seed)),
+        ManifestSigner::from_seed([7; 32], "test"),
+    );
+    let mut conn = ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    let session = recorder.start_session(conn);
+    for (label, bytes) in bodies {
+        let mut meta = BodyMeta::new(BodyRole::Request);
+        meta.label = Some((*label).to_owned());
+        session.store_body(meta, bytes).await.unwrap();
+    }
+    // Each recording's notes are its own.
+    session.note("response_source", None, &seed).unwrap();
+    let done = session.finish().await.unwrap();
+    let mut notes = None;
+    for a in &done.manifest.artifacts {
+        let bytes = sink.get(&a.sha256).expect("artifact stored");
+        let sha = m.w.objects.put(bytes).await.unwrap().sha256;
+        m.catalog.register(sha, ObjectKind::Recording);
+        if a.name == "notes.jsonl" {
+            notes = Some(sha);
+        }
+    }
+    let manifest = m.w.objects.put(done.manifest_json).await.unwrap().sha256;
+    m.catalog.register(manifest, ObjectKind::Recording);
+    let bodies = bodies.iter().map(|(_, b)| Sha256Digest::of(b)).collect();
+    (manifest, notes.expect("notes"), bodies)
 }
 
 async fn grant(w: &World, sub: &str) {
@@ -200,52 +253,163 @@ fn b64(s: &str) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn a_marked_object_is_downloaded_only_with_the_grant_and_each_time_recorded() {
+async fn a_raw_download_serves_only_what_is_identified() {
     let m = marked().await;
     let w = &m.w;
     let c = w.h.contract();
     let ann = w.h.token("ann", &["analyst"]);
     let ivy = w.h.token("ivy", &["intel"]);
 
-    // Intel without a grant and an analyst, who can never hold one: metadata only.
+    // Before the server has read the session nothing says what these digests are: only who
+    // may read clear passwords is given them.
     for (token, code) in [(&ivy, "grant_required"), (&ann, "forbidden")] {
-        for sha in [m.request, m.notes] {
+        for sha in [m.request, m.plain, m.notes] {
             let r = w.h.get(&path(sha), token).await;
             assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
             assert_eq!(r.code(), code, "{}", r.text());
             c.check("downloadObject", &r);
-            assert!(r.text().contains("credential"), "{}", r.text());
             assert!(!r.text().contains(PASSWORD));
         }
     }
-    assert!(w.audited("revealCredentialSecret").is_empty());
-    assert!(w.audited("downloadObject").is_empty());
-
-    // What is not marked stays as before.
-    let r = w.h.get(&path(m.plain), &ann).await;
+    // The manifest identifies itself; what it lists is known from then on.
+    let r = w.h.get(&path(m.manifest), &ann).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert!(w.audited("revealCredentialSecret").is_empty());
 
     grant(w, "ivy").await;
+    // A body is an attacker's bytes: never raw, for nobody, marked or not.
+    for token in [&ann, &ivy] {
+        for sha in [m.request, m.plain] {
+            let r = w.h.get(&path(sha), token).await;
+            assert_eq!(r.code(), "policy_violation", "{}", r.text());
+            c.check("downloadObject", &r);
+            assert!(!r.text().contains(PASSWORD));
+        }
+    }
+    // A capture of a session that holds a credential: with the grant, each time recorded.
+    let r = w.h.get(&path(m.notes), &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    assert!(r.text().contains("credential"), "{}", r.text());
+    assert!(w.audited("revealCredentialSecret").is_empty());
     // The reveal is recorded before anything leaves: no audit log, no bytes.
     w.h.audit.set_failing(true);
-    let r = w.h.get(&path(m.request), &ivy).await;
+    let r = w.h.get(&path(m.notes), &ivy).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
-    assert!(!r.text().contains(PASSWORD));
     w.h.audit.set_failing(false);
-
-    let r = w.h.get(&path(m.request), &ivy).await;
-    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    c.check("downloadObject", &r);
-    assert!(r.text().contains(PASSWORD));
-    let reveals = w.audited("revealCredentialSecret");
-    assert_eq!(reveals.len(), 1, "{reveals:?}");
-    assert_eq!(reveals[0]["object"]["id"], m.request.to_hex());
-    assert_eq!(reveals[0]["detail"]["why"], "credential");
-    assert!(!reveals[0].to_string().contains(PASSWORD));
     let r = w.h.get(&path(m.notes), &ivy).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    assert_eq!(w.audited("revealCredentialSecret").len(), 2);
+    c.check("downloadObject", &r);
+    let reveals = w.audited("revealCredentialSecret");
+    assert_eq!(reveals.len(), 1, "{reveals:?}");
+    assert_eq!(reveals[0]["object"]["id"], m.notes.to_hex());
+    assert_eq!(reveals[0]["detail"]["why"], "credential_session");
+    assert!(!reveals[0].to_string().contains(PASSWORD));
+}
+
+#[tokio::test]
+async fn a_body_whose_event_was_dropped_is_still_not_served() {
+    let m = marked().await;
+    let w = &m.w;
+    let ann = w.h.token("ann", &["analyst"]);
+    let env = TestEnv::new(common::START, 71);
+    let sid = SessionId::generate(&env);
+    let elf: &[u8] = b"\x7fELF\x02\x01\x01 synthetic";
+    let (manifest, _, bodies) = sealed(
+        &m,
+        72,
+        sid,
+        &[
+            (
+                "request /dropped;access=credential",
+                b"token=synthetic-secret",
+            ),
+            ("request /upload", elf),
+        ],
+    )
+    .await;
+    // No event names either body: a flood dropped them.
+    let e = event(
+        sid,
+        json!({"manifest_sha256": manifest.to_hex()}),
+        Value::Null,
+    );
+    w.store
+        .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+        .unwrap();
+
+    // Unknown until the session is read: withheld, and what could run is served to nobody.
+    let r = w.h.get(&path(bodies[0]), &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    let r = w.h.get(&path(bodies[1]), &ann).await;
+    assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    let r =
+        w.h.get(&format!("/api/v1/sessions/{sid}/custody"), &ann)
+            .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    for sha in &bodies {
+        let r = w.h.get(&path(*sha), &ann).await;
+        assert_eq!(r.code(), "policy_violation", "{}", r.text());
+        assert!(!r.text().contains("synthetic-secret"));
+    }
+}
+
+#[tokio::test]
+async fn the_captures_of_a_session_with_a_marked_request_are_withheld() {
+    let m = marked().await;
+    let w = &m.w;
+    let ann = w.h.token("ann", &["analyst"]);
+    let env = TestEnv::new(common::START, 81);
+    // No credential event: a `Cookie` field marks the request. And one ordinary session.
+    for (seed, access, status) in [
+        (82, json!("credential"), StatusCode::FORBIDDEN),
+        (83, Value::Null, StatusCode::OK),
+    ] {
+        let sid = SessionId::generate(&env);
+        let (manifest, notes, _) = sealed(&m, seed, sid, &[]).await;
+        let mut capture = json!({"manifest_sha256": manifest.to_hex()});
+        if !access.is_null() {
+            capture["request_access"] = access;
+        }
+        let e = event(sid, capture, Value::Null);
+        w.store
+            .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+            .unwrap();
+        let custody = format!("/api/v1/sessions/{sid}/custody");
+        assert_eq!(w.h.get(&custody, &ann).await.status, StatusCode::OK);
+        let r = w.h.get(&path(notes), &ann).await;
+        assert_eq!(r.status, status, "{}", r.text());
+    }
+}
+
+#[tokio::test]
+async fn a_search_does_not_read_a_withheld_statement() {
+    let m = marked().await;
+    let w = &m.w;
+    let vic = w.h.token("vic", &["viewer"]);
+    let ivy = w.h.token("ivy", &["intel"]);
+    let found = |q: &'static str, token: String| async move {
+        let q: String = q.bytes().map(|b| format!("%{b:02X}")).collect();
+        let r = w.h.get(&format!("/api/v1/sessions?q={q}"), &token).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+        r.json["items"].as_array().unwrap().len()
+    };
+    let guess = r#"event.rshoney.db.statement:"*BY 'h*""#;
+    assert_eq!(found(guess, vic.clone()).await, 0, "a letter at a time");
+    // What is not hidden is searched as before.
+    let env = TestEnv::new(common::START, 85);
+    let sid = SessionId::generate(&env);
+    let e = event(
+        sid,
+        Value::Null,
+        json!({"statement": "SELECT 1 FROM plain"}),
+    );
+    w.store
+        .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+        .unwrap();
+    let plain = r#"event.rshoney.db.statement:"*FROM plain*""#;
+    assert_eq!(found(plain, vic.clone()).await, 1);
+    // Who may read the statement may search it.
+    grant(w, "ivy").await;
+    assert_eq!(found(guess, ivy.clone()).await, 1);
 }
 
 #[tokio::test]
@@ -308,6 +472,49 @@ async fn replay_and_session_detail_withhold_what_is_marked() {
     assert!(r.text().contains(PASSWORD));
     assert!(r.json.get("withheld").is_none());
     assert_eq!(w.audited("revealCredentialSecret").len(), 2);
+}
+
+#[tokio::test]
+async fn a_reference_answer_to_a_marked_request_is_withheld() {
+    let m = marked().await;
+    let w = &m.w;
+    let answer = format!("HTTP/1.1 200\r\n\r\nwelcome, password={PASSWORD}");
+    assert!(m.lab.record_reference(
+        m.sid,
+        StoredReference {
+            transaction: m.login,
+            reference: "synthetic-reference".into(),
+            patched: None,
+            captured_at: now(),
+            lab_replay: None,
+            bytes: Bytes::from(answer),
+            full_length: None,
+            decoy_response_sha256: None,
+            comparison: None,
+            differences: vec![format!("body: {PASSWORD}")],
+        },
+    ));
+    let lab = format!("/api/v1/sessions/{}/lab", m.sid);
+    let vic = w.h.token("vic", &["viewer"]);
+    let r = w.h.get(&lab, &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    w.h.contract().check("getSessionLabEvidence", &r);
+    let reference = &r.json["references"][0];
+    assert_eq!(reference["withheld"], "credential", "{reference}");
+    assert_eq!(reference["data_b64"], "");
+    assert!(
+        reference["differences"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert!(!r.text().contains(PASSWORD), "{}", r.text());
+
+    let ivy = w.h.token("ivy", &["intel"]);
+    grant(w, "ivy").await;
+    let r = w.h.get(&lab, &ivy).await;
+    let data = r.json["references"][0]["data_b64"].as_str().unwrap();
+    assert!(String::from_utf8_lossy(&b64(data)).contains(PASSWORD));
+    assert_eq!(w.audited("revealCredentialSecret").len(), 1);
 }
 
 #[tokio::test]
@@ -406,4 +613,64 @@ async fn a_sample_that_holds_a_credential_leaves_only_with_the_grant() {
     let r = w.h.get(&href, &ivy).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(w.audited("revealCredentialSecret").len(), 2);
+}
+
+#[tokio::test]
+async fn newer_sessions_naming_a_captured_file_do_not_clear_its_mark() {
+    let catalog = Arc::new(MemoryArtifactCatalog::new(10));
+    let vault = Arc::new(MemorySampleVault::new(1 << 20));
+    let marked_sample = vault.put(Bytes::from_static(b"creds.txt")).unwrap();
+    let plain_sample = vault.put(Bytes::from_static(b"dropper")).unwrap();
+    let (c, v) = (catalog.clone(), vault.clone());
+    let w = World::new(move |b| {
+        b.with_port::<dyn ArtifactCatalog>(c)
+            .with_port::<dyn SampleVault>(v)
+    })
+    .await;
+    let env = TestEnv::new(common::START, 65);
+    // Marked in the oldest session, then named by twenty newer ones, which are all the
+    // catalogue still lists.
+    let mut sightings = Vec::new();
+    for i in 0..21 {
+        let sid = SessionId::generate(&env);
+        let capture = if i == 0 {
+            json!({"access": "credential"})
+        } else {
+            sightings.push(
+                json!({"observed_at": "2026-01-01T00:00:00Z", "channel": "upload",
+                                  "session_id": sid}),
+            );
+            Value::Null
+        };
+        let mut doc = serde_json::to_value(event(sid, capture, Value::Null)).unwrap();
+        doc["file"]["hash"]["sha256"] = json!(marked_sample.to_hex());
+        let e: Event = serde_json::from_value(doc).unwrap();
+        w.store
+            .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+            .unwrap();
+    }
+    for (sha, seen) in [(marked_sample, sightings), (plain_sample, Vec::new())] {
+        let stored: StoredArtifact = serde_json::from_value(json!({
+            "sha256": sha.to_hex(), "sha1": "0".repeat(40), "md5": "0".repeat(32),
+            "size": 9, "tlsh": null, "file_type": "text", "mime": null, "names": ["f"],
+            "family": null, "family_confidence": null, "capabilities": [],
+            "detonation": "not_submitted", "verdict": null,
+            "first_seen": "2026-01-01T00:00:00Z", "last_seen": "2026-01-01T00:00:00Z",
+            "sightings": 21, "decoys": [], "source_ips": [], "channels": [], "tags": [],
+            "sample_held": true, "recent_sightings": seen
+        }))
+        .unwrap();
+        catalog.upsert(stored).await.unwrap();
+    }
+    let ann = w.h.token("ann", &["analyst"]);
+    let body = json!({"reason": "Offline analysis for INC-7"});
+    let archive = |sha: Sha256Digest| format!("/api/v1/artifacts/{}/archive", sha.to_hex());
+    let r = w.h.post(&archive(marked_sample), &ann, body.clone()).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    // An ordinary file needs no manifest, and its archive is the analyst's to download.
+    let r = w.h.post(&archive(plain_sample), &ann, body).await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let href = r.json["href"].as_str().unwrap().to_owned();
+    let r = w.h.get(&href, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
