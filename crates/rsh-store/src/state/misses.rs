@@ -7,7 +7,8 @@
 //!
 //! * [`MISS_COLLECTION`]: the record ([`MissDoc`], the JSON of the API's `Miss`). Written
 //!   when the shape is first seen, and again only when a better example or a worse answer is
-//!   seen (at most four times more). Analysts and the lab write their decisions on it.
+//!   seen, or when the bytes of its example have expired. Analysts and the lab write their
+//!   decisions on it.
 //! * [`MISS_TALLY_COLLECTION`]: the counters ([`MissTally`]), rewritten with every batch that
 //!   holds sightings. The API lays them over the record. Counting therefore never changes the
 //!   record's revision, so it does not defeat an analyst's `If-Match`.
@@ -15,6 +16,10 @@
 //! **One event counts once.** Each counted sighting leaves a mark keyed by the event, written
 //! in the same transaction as the counters, so a redelivery or a second worker process adds
 //! nothing. Marks older than the retention are removed by [`purge_miss_marks`].
+//!
+//! **Examples expire.** The request of an example is in the object store for the captures'
+//! retention. One older than [`MissLimits::example_retention_days`] gives way to the next
+//! sighting's, so that no replay is offered for bytes that are gone.
 //!
 //! **Bounds** ([`MissLimits`]). A new shape is left out when its profile version already has
 //! too many open misses, when its source already made too many new ones this hour, or when the
@@ -24,6 +29,8 @@
 //!
 //! A closed record that is seen again is counted and stays closed: closing is a person's
 //! decision about one profile version, and a fix is a later version with records of its own.
+//! An overflow record is not such a decision's object: it is opened again when it counts
+//! again, so that what is left out does not hide behind a closed row.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
@@ -38,9 +45,10 @@ use uuid::Uuid;
 use super::api::{ChangeSet, Cond, ListQuery, Op, StateStore};
 use super::entity::{Entity, kinds};
 use super::model::Setting;
-use super::records::{api_collection_range, api_record_id, api_record_row, api_records};
+use super::records::{ApiRecord, api_collection_range, api_record_id, api_record_row, api_records};
 use super::table::StoredRow;
 use super::value::SqlValue;
+use crate::RetentionPolicy;
 use crate::error::{StoreError, StoreResult};
 
 /// The records the API serves.
@@ -170,6 +178,9 @@ pub struct MissTally {
     /// The latest sessions that sent it, newest last.
     #[serde(default)]
     pub sessions: Vec<SessionId>,
+    /// When the record's example request was received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub example_at: Option<Timestamp>,
 }
 
 impl MissTally {
@@ -180,6 +191,7 @@ impl MissTally {
             last_seen: at,
             decoys: Vec::new(),
             sessions: Vec::new(),
+            example_at: None,
         }
     }
 
@@ -245,8 +257,13 @@ pub struct MissLimits {
     pub max_new_per_source_per_hour: u32,
     /// Most records in all, closed ones included (the API lists the collection whole).
     pub max_records: u32,
-    /// Days a counted event is remembered: longer than a message can wait to be redelivered.
+    /// Days a counted event is remembered. A message is redelivered within minutes
+    /// (`ack_wait` times `max_deliveries`); the rest is for workers stopped with counted,
+    /// unacknowledged messages, over a weekend. After a longer stop at most `max_ack_pending`
+    /// messages count twice.
     pub seen_retention_days: u32,
+    /// Days the bytes of an example request are expected to be kept: the captures' retention.
+    pub example_retention_days: u32,
 }
 
 impl Default for MissLimits {
@@ -255,7 +272,8 @@ impl Default for MissLimits {
             max_open_per_profile: 500,
             max_new_per_source_per_hour: 30,
             max_records: 20_000,
-            seen_retention_days: 8,
+            seen_retention_days: 3,
+            example_retention_days: RetentionPolicy::default().captures_days,
         }
     }
 }
@@ -268,6 +286,9 @@ impl MissLimits {
         }
         if self.seen_retention_days == 0 || self.seen_retention_days > 365 {
             return Err("misses.seen_retention_days: 1 to 365".into());
+        }
+        if self.example_retention_days == 0 || self.example_retention_days > 3650 {
+            return Err("misses.example_retention_days: 1 to 3650".into());
         }
         Ok(())
     }
@@ -517,16 +538,8 @@ impl Counter {
     }
 }
 
-/// The records of `profile` that are not closed (overflow records aside).
-async fn count_open(
-    state: &dyn StateStore,
-    profile: &str,
-    limits: &MissLimits,
-) -> StoreResult<u64> {
-    let max = usize::try_from(limits.max_records)
-        .unwrap_or(usize::MAX)
-        .saturating_add(1_000);
-    let records = api_records(state, MISS_COLLECTION, max).await?;
+/// The records of `profile` among `records` that are not closed (overflow records aside).
+fn count_open(records: &[ApiRecord], profile: &str) -> u64 {
     let open = records
         .iter()
         .filter(|r| {
@@ -539,7 +552,7 @@ async fn count_open(
                     .is_some_and(|x| x.starts_with("left_out_"))
         })
         .count();
-    Ok(u64::try_from(open).unwrap_or(u64::MAX))
+    u64::try_from(open).unwrap_or(u64::MAX)
 }
 
 /// Admits one new shape of `profile` sent by `source`, or says which limit refuses it.
@@ -549,11 +562,54 @@ struct Admission<'a> {
     open: BTreeMap<String, Counter>,
     sources: BTreeMap<(String, String), Counter>,
     records: Option<u64>,
+    /// The records, read at most once in a transaction.
+    read: Option<Vec<ApiRecord>>,
 }
 
 impl Admission<'_> {
-    async fn admit(&mut self, s: &MissSighting) -> StoreResult<Result<(), LeftOut>> {
+    async fn count_open(&mut self, profile: &str) -> StoreResult<u64> {
+        if self.read.is_none() {
+            let max = usize::try_from(self.limits.max_records)
+                .unwrap_or(usize::MAX)
+                .saturating_add(1_000);
+            self.read = Some(api_records(self.state, MISS_COLLECTION, max).await?);
+        }
+        Ok(count_open(
+            self.read.as_deref().unwrap_or_default(),
+            profile,
+        ))
+    }
+
+    /// Whether `profile` has room for one more open record.
+    async fn has_room(&mut self, profile: &str) -> StoreResult<bool> {
         let now = self.state.now().unix_millis() / 1_000;
+        let max_open = u64::from(self.limits.max_open_per_profile);
+        if !self.open.contains_key(profile) {
+            let mut c =
+                Counter::load(self.state, OPEN_COLLECTION.to_owned(), profile.to_owned()).await?;
+            if c.row.is_none() {
+                c.value = self.count_open(profile).await?;
+                c.counted_at = now;
+                c.changed = true;
+            }
+            self.open.insert(profile.to_owned(), c);
+        }
+        // Analysts close misses without telling: count them again, now and then.
+        let stale = self.open.get(profile).is_some_and(|c| {
+            c.value >= max_open && now.saturating_sub(c.counted_at) >= RECOUNT_SECS
+        });
+        if stale {
+            let value = self.count_open(profile).await?;
+            if let Some(c) = self.open.get_mut(profile) {
+                c.value = value;
+                c.counted_at = now;
+                c.changed = true;
+            }
+        }
+        Ok(self.open.get(profile).is_some_and(|c| c.value < max_open))
+    }
+
+    async fn admit(&mut self, s: &MissSighting) -> StoreResult<Result<(), LeftOut>> {
         let records = match self.records {
             Some(n) => n,
             None => {
@@ -568,6 +624,11 @@ impl Admission<'_> {
         self.records = Some(records);
         if records >= u64::from(self.limits.max_records) {
             return Ok(Err(LeftOut::Records));
+        }
+        // The profile before the source: a full queue costs no read per source.
+        let profile = s.profile.to_string();
+        if !self.has_room(&profile).await? {
+            return Ok(Err(LeftOut::Profile));
         }
         let source = s
             .source
@@ -588,33 +649,9 @@ impl Admission<'_> {
         if made >= u64::from(self.limits.max_new_per_source_per_hour) {
             return Ok(Err(LeftOut::Source));
         }
-        let profile = s.profile.to_string();
-        if !self.open.contains_key(&profile) {
-            let mut c =
-                Counter::load(self.state, OPEN_COLLECTION.to_owned(), profile.clone()).await?;
-            if c.row.is_none() {
-                c.value = count_open(self.state, &profile, self.limits).await?;
-                c.counted_at = now;
-                c.changed = true;
-            }
-            self.open.insert(profile.clone(), c);
-        }
-        let max_open = u64::from(self.limits.max_open_per_profile);
-        if let Some(c) = self.open.get_mut(&profile)
-            && c.value >= max_open
-            && now.saturating_sub(c.counted_at) >= RECOUNT_SECS
-        {
-            // Analysts close misses without telling: count them again, now and then.
-            c.value = count_open(self.state, &profile, self.limits).await?;
-            c.counted_at = now;
+        if let Some(c) = self.open.get_mut(&profile) {
+            c.value += 1;
             c.changed = true;
-        }
-        match self.open.get_mut(&profile) {
-            Some(c) if c.value < max_open => {
-                c.value += 1;
-                c.changed = true;
-            }
-            _ => return Ok(Err(LeftOut::Profile)),
         }
         if let Some(c) = self.sources.get_mut(&source) {
             c.value += 1;
@@ -644,9 +681,19 @@ struct Group<'a> {
     left_out: Option<LeftOut>,
 }
 
-impl Group<'_> {
-    /// The record to create.
-    fn doc(&self, tally: &MissTally) -> Option<MissDoc> {
+impl<'a> Group<'a> {
+    /// The first of the best examples among the sightings `wanted`.
+    fn best(&self, wanted: impl Fn(&MissSighting) -> bool) -> Option<&'a MissSighting> {
+        self.sightings
+            .iter()
+            .copied()
+            .filter(|s| wanted(s))
+            .rev()
+            .max_by_key(|s| s.request.rank())
+    }
+
+    /// The record to create, and the note of its example's time in `tally`.
+    fn doc(&self, tally: &mut MissTally) -> Option<MissDoc> {
         let first = self.sightings.first()?;
         let request = match self.left_out {
             Some(l) => MissRequest {
@@ -658,14 +705,11 @@ impl Group<'_> {
                 ),
                 ..MissRequest::default()
             },
-            None => self
-                .sightings
-                .iter()
-                .map(|s| &s.request)
-                // The first of the best examples.
-                .rev()
-                .max_by_key(|r| r.rank())?
-                .clone(),
+            None => {
+                let example = self.best(|_| true)?;
+                tally.example_at = Some(example.at);
+                example.request.clone()
+            }
         };
         Some(MissDoc {
             id: self.key.clone(),
@@ -684,12 +728,27 @@ impl Group<'_> {
         })
     }
 
-    /// The change an existing record needs: a worse answer, or a better example.
-    fn improve(&self, record: &Value) -> StoreResult<Option<Value>> {
-        if self.left_out.is_some() {
-            return Ok(None);
-        }
+    /// The change an existing record needs: an overflow record that counts again is open; a
+    /// record takes a worse answer, a better example, or a newer one once the bytes of its
+    /// own are no longer kept (`kept_since`: unix milliseconds).
+    fn improve(
+        &self,
+        record: &Value,
+        tally: &mut MissTally,
+        kept_since: i64,
+    ) -> StoreResult<Option<Value>> {
         let mut next = record.clone();
+        let Some(o) = next.as_object_mut() else {
+            return Ok(None);
+        };
+        if self.left_out.is_some() {
+            if o.get("status").and_then(Value::as_str) != Some("closed") {
+                return Ok(None);
+            }
+            o.insert("status".into(), "open".into());
+            o.remove("closure");
+            return Ok(Some(next));
+        }
         let mut changed = false;
         let was: MissBasis = record
             .get("basis")
@@ -697,7 +756,6 @@ impl Group<'_> {
             .unwrap_or(MissBasis::None);
         if let Some(worst) = self.sightings.iter().map(|s| s.basis).max()
             && worst > was
-            && let Some(o) = next.as_object_mut()
         {
             o.insert("basis".into(), to_json(&worst)?);
             changed = true;
@@ -706,16 +764,14 @@ impl Group<'_> {
             .get("request")
             .and_then(|r| serde_json::from_value::<MissRequest>(r.clone()).ok())
             .map_or(0, |r| r.rank());
-        if let Some(best) = self
-            .sightings
-            .iter()
-            .map(|s| &s.request)
-            .rev()
-            .max_by_key(|r| r.rank())
-            && best.rank() > rank
-            && let Some(o) = next.as_object_mut()
-        {
-            o.insert("request".into(), to_json(best)?);
+        let taken = tally.example_at.unwrap_or(tally.first_seen).unix_millis();
+        let gone = rank > 0 && taken < kept_since;
+        let example = self
+            .best(|s| !gone || s.at.unix_millis() >= kept_since)
+            .filter(|s| gone || s.request.rank() > rank);
+        if let Some(example) = example {
+            o.insert("request".into(), to_json(&example.request)?);
+            tally.example_at = Some(example.at);
             changed = true;
         }
         Ok(changed.then_some(next))
@@ -784,6 +840,7 @@ async fn write_chunk(
         open: BTreeMap::new(),
         sources: BTreeMap::new(),
         records: None,
+        read: None,
     };
     let mut admitted: Vec<Group<'_>> = Vec::with_capacity(groups.len());
     let mut over: BTreeMap<(String, LeftOut), Vec<&MissSighting>> = BTreeMap::new();
@@ -847,6 +904,10 @@ async fn write_chunk(
         });
     }
 
+    let kept_since = state
+        .now()
+        .unix_millis()
+        .saturating_sub(i64::from(limits.example_retention_days).saturating_mul(86_400_000));
     for g in &admitted {
         let record = rows.get(&api_record_id(MISS_COLLECTION, &g.key));
         let tally_row = rows.get(&api_record_id(MISS_TALLY_COLLECTION, &g.key));
@@ -861,26 +922,26 @@ async fn write_chunk(
             tally.add(s);
         }
         report.counted += u64::try_from(g.sightings.len()).unwrap_or(u64::MAX);
+        match record {
+            None => {
+                if let Some(doc) = g.doc(&mut tally) {
+                    ops.push(put(MISS_COLLECTION, &g.key, to_json(&doc)?, None)?);
+                }
+            }
+            Some(row) => {
+                if let Some((_, value)) = row_of(row)
+                    && let Some(next) = g.improve(value, &mut tally, kept_since)?
+                {
+                    ops.push(put(MISS_COLLECTION, &g.key, next, Some(row))?);
+                }
+            }
+        }
         ops.push(put(
             MISS_TALLY_COLLECTION,
             &g.key,
             to_json(&tally)?,
             tally_row,
         )?);
-        match record {
-            None => {
-                if let Some(doc) = g.doc(&tally) {
-                    ops.push(put(MISS_COLLECTION, &g.key, to_json(&doc)?, None)?);
-                }
-            }
-            Some(row) => {
-                if let Some((_, value)) = row_of(row)
-                    && let Some(next) = g.improve(value)?
-                {
-                    ops.push(put(MISS_COLLECTION, &g.key, next, Some(row))?);
-                }
-            }
-        }
     }
     ops.extend(admission.ops()?);
     ops.sort_by_key(lock_order);
@@ -893,8 +954,8 @@ async fn write_chunk(
     Ok(report)
 }
 
-/// Removes up to `max` marks of counted events older than the retention, and old source
-/// counters. Returns how many were removed.
+/// Removes up to `max` rows: old source counters first, then marks of counted events older
+/// than the retention. Returns how many were removed; `max` of them means there may be more.
 pub async fn purge_miss_marks(
     state: &dyn StateStore,
     limits: &MissLimits,
@@ -911,7 +972,8 @@ pub async fn purge_miss_marks(
     let page = page.min(u32::try_from(store.max_ops.max(1)).unwrap_or(page));
     let mut removed = 0_u64;
     let mut left = max;
-    for collection in old_days.chain(old_hours) {
+    // The hour counters first: few rows, which a backlog of marks must not put off.
+    for collection in old_hours.chain(old_days) {
         let (low, high) = api_collection_range(&collection);
         while left > 0 {
             let mut q = ListQuery::new(page.min(u32::try_from(left).unwrap_or(page)));

@@ -1,20 +1,26 @@
 //! The miss records (`rsh_store::state::misses`), run on the in-memory store and on
 //! PostgreSQL.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use rsh_base::{Env, TestEnv};
+use rsh_base::{BoxFuture, Env, TestEnv};
 use rsh_core::{DecoyId, ProfileRef, SessionId, Sha256Digest, Timestamp};
+use rsh_store::StoreResult;
+use rsh_store::health::{HealthReport, SchemaVersion};
 use rsh_store::state::misses::{
     MISS_COLLECTION, MISS_TALLY_COLLECTION, MissBasis, MissLimits, MissRequest, MissSighting,
     MissTally, miss_key, purge_miss_marks, record_misses,
 };
 use rsh_store::state::model::Setting;
 use rsh_store::state::{
-    ChangeSet, Entity, Op, StateStore, StoredRow, api_record_id, api_record_row, api_records,
+    Applied, AuditRecord, ChangeSet, Cond, Entity, HistoryEntry, ListQuery, Op, OutboxMessage,
+    RowPage, SqlValue, StateLimits, StateStore, StoredRow, TableSpec, api_collection_range,
+    api_record_id, api_record_row, api_records,
 };
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 type R = Result<(), String>;
 
@@ -98,6 +104,7 @@ fn limits() -> MissLimits {
         max_new_per_source_per_hour: 100,
         max_records: 1_000,
         seen_retention_days: 8,
+        example_retention_days: 30,
     }
 }
 
@@ -258,6 +265,27 @@ async fn bounds(state: &dyn StateStore, env: &TestEnv) -> R {
         "8 left out".into()
     })?;
 
+    // Closing the overflow record does not hide what it goes on counting.
+    edit(state, overflow, |v| {
+        v["status"] = "closed".into();
+        v["closure"] = json!({"resolution": "accepted"});
+    })
+    .await;
+    record_misses(state, &[sighting(env, p, 51, 150)], &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    let v = value(
+        &row(state, MISS_COLLECTION, overflow)
+            .await
+            .expect("overflow"),
+    );
+    check(v["status"] == "open" && v.get("closure").is_none(), || {
+        format!("reopened: {v}")
+    })?;
+    check(tally(state, overflow).await.count == 9, || {
+        "9 left out".into()
+    })?;
+
     // One closed: room for one more, seen when the open ones are counted again.
     let closed = miss_key(&batch[0].profile, &batch[0].shape);
     edit(state, &closed, |v| v["status"] = "closed".into()).await;
@@ -365,7 +393,66 @@ async fn writers_and_purge(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
     env.advance(Duration::from_secs(3 * 86_400));
     let late = purge().await?;
     check(late >= 60, || format!("{late} removed"))?;
-    check(purge().await? == 0, || "nothing left".into())
+    check(purge().await? == 0, || "nothing left".into())?;
+
+    // The hour counters go first: one row removed leaves every old mark.
+    let mut old = sighting(env, "acme-order@1.0", 1, 1);
+    old.at = Timestamp::from_unix_seconds(old.at.unix_millis() / 1_000 - 12 * 86_400)
+        .ok_or("an old time")?;
+    let mut recent = sighting(env, "acme-order@1.0", 2, 2);
+    recent.at = Timestamp::from_unix_seconds(recent.at.unix_millis() / 1_000 - 3 * 3_600)
+        .ok_or("a recent time")?;
+    let both = [old.clone(), recent];
+    record_misses(state, &both, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    let one = purge_miss_marks(state, &l, 1)
+        .await
+        .map_err(|e| e.to_string())?;
+    let r = record_misses(state, std::slice::from_ref(&old), &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(one == 1 && r.duplicates == 1, || {
+        format!("{one} removed, then {r:?}")
+    })?;
+    let rest = purge().await?;
+    check(rest == 1, || format!("the old mark: {rest}"))
+}
+
+/// An example whose bytes are no longer kept gives way to a newer one.
+async fn expiry(state: &dyn StateStore, env: &TestEnv) -> R {
+    let p = "acme-expiry@1.0";
+    let l = limits();
+    let first = sighting(env, p, 1, 1);
+    let key = miss_key(&first.profile, &first.shape);
+    let see = async |s: MissSighting| -> Result<Value, String> {
+        record_misses(state, &[s], &l)
+            .await
+            .map_err(|e| e.to_string())?;
+        let v = value(&row(state, MISS_COLLECTION, &key).await.expect("record"));
+        Ok(v["request"]["request_sha256"].clone())
+    };
+    let day = |n: u64| env.advance(Duration::from_secs(n * 86_400));
+    see(first.clone()).await?;
+    // Within the retention the example stays.
+    day(29);
+    let kept = see(sighting(env, p, 1, 2)).await?;
+    check(kept == json!(first.request.request_sha256), || {
+        format!("day 29: {kept}")
+    })?;
+    // Past it, the newer one takes its place.
+    day(2);
+    let third = sighting(env, p, 1, 3);
+    let replaced = see(third.clone()).await?;
+    check(replaced == json!(third.request.request_sha256), || {
+        format!("day 31: {replaced}")
+    })?;
+    // Past it again, a request that cannot be replayed: no replay of bytes that are gone.
+    day(31);
+    let mut fourth = sighting(env, p, 1, 4);
+    fourth.request.request_sha256 = None;
+    let gone = see(fourth).await?;
+    check(gone.is_null(), || format!("day 62: {gone}"))
 }
 
 /// Everything, on an empty store whose clock is `env`.
@@ -375,7 +462,163 @@ pub async fn suite(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
     writers_and_purge(state.clone(), env).await?;
     opposite_orders(state.clone(), env).await?;
     clients(state.as_ref(), env).await?;
-    bounds(state.as_ref(), env).await
+    bounds(state.as_ref(), env).await?;
+    reads(state.clone(), env).await?;
+    expiry(state.as_ref(), env).await
+}
+
+/// What a transaction reads: the records once, whatever the number of profile versions, and
+/// nothing about a source once the profile is full.
+async fn reads(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
+    let seen = Recording::new(state);
+    let l = MissLimits {
+        max_open_per_profile: 1,
+        ..limits()
+    };
+    let counter = |s: &MissSighting| {
+        let hour = s.at.unix_millis().div_euclid(3_600_000);
+        let source = s.source.expect("source").to_string();
+        api_record_id(
+            &format!("miss_source.h{hour}"),
+            &Sha256Digest::of(source.as_bytes()).to_hex(),
+        )
+    };
+    // Three versions not met before, in one transaction.
+    let batch: Vec<MissSighting> = ["reads-a@1.0", "reads-b@1.0", "reads-c@1.0"]
+        .iter()
+        .zip(0..)
+        .map(|(p, n)| sighting(env, p, 1, n))
+        .collect();
+    let r = record_misses(&seen, &batch, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 3 && seen.scans() == 1, || {
+        format!("{} scans, {r:?}", seen.scans())
+    })?;
+    check(seen.read(counter(&batch[0])), || {
+        "the source counter was not read".into()
+    })?;
+    // Full now: a new shape in a new hour reads no source counter.
+    env.advance(Duration::from_secs(3_600));
+    let more = sighting(env, "reads-a@1.0", 2, 10);
+    let r = record_misses(&seen, std::slice::from_ref(&more), &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(
+        r.left_out_profile == 1 && !seen.read(counter(&more)),
+        || format!("full: {r:?}"),
+    )
+}
+
+/// A state store that notes the rows read by identifier and the scans of the miss records.
+struct Recording {
+    inner: Arc<dyn StateStore>,
+    rows: Mutex<Vec<Uuid>>,
+    scans: AtomicUsize,
+}
+
+impl Recording {
+    fn new(inner: Arc<dyn StateStore>) -> Self {
+        Self {
+            inner,
+            rows: Mutex::default(),
+            scans: AtomicUsize::new(0),
+        }
+    }
+
+    fn scans(&self) -> usize {
+        self.scans.load(Ordering::Relaxed)
+    }
+
+    fn read(&self, id: Uuid) -> bool {
+        self.rows.lock().expect("rows").contains(&id)
+    }
+}
+
+impl StateStore for Recording {
+    fn now(&self) -> Timestamp {
+        self.inner.now()
+    }
+
+    fn limits(&self) -> StateLimits {
+        self.inner.limits()
+    }
+
+    fn apply<'a>(&'a self, changes: &'a ChangeSet) -> BoxFuture<'a, StoreResult<Applied>> {
+        self.inner.apply(changes)
+    }
+
+    fn get_row<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        id: Uuid,
+    ) -> BoxFuture<'a, StoreResult<Option<StoredRow>>> {
+        self.rows.lock().expect("rows").push(id);
+        self.inner.get_row(table, id)
+    }
+
+    fn list_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, StoreResult<RowPage>> {
+        let (low, _) = api_collection_range(MISS_COLLECTION);
+        let scan = Cond::Ge("id".into(), SqlValue::Uuid(low));
+        if query.after.is_none() && query.conditions.contains(&scan) {
+            self.scans.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.list_rows(table, query)
+    }
+
+    fn count_rows<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        conditions: &'a [Cond],
+        include_deleted: bool,
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        self.inner.count_rows(table, conditions, include_deleted)
+    }
+
+    fn history<'a>(
+        &'a self,
+        table: &'static TableSpec,
+        id: Uuid,
+    ) -> BoxFuture<'a, StoreResult<Vec<HistoryEntry>>> {
+        self.inner.history(table, id)
+    }
+
+    fn audit_records(
+        &self,
+        after: i64,
+        limit: u32,
+    ) -> BoxFuture<'_, StoreResult<Vec<AuditRecord>>> {
+        self.inner.audit_records(after, limit)
+    }
+
+    fn claim_outbox<'a>(
+        &'a self,
+        consumer: &'a str,
+        limit: u32,
+        lease: Duration,
+    ) -> BoxFuture<'a, StoreResult<Vec<OutboxMessage>>> {
+        self.inner.claim_outbox(consumer, limit, lease)
+    }
+
+    fn ack_outbox<'a>(
+        &'a self,
+        consumer: &'a str,
+        seqs: &'a [i64],
+    ) -> BoxFuture<'a, StoreResult<u64>> {
+        self.inner.ack_outbox(consumer, seqs)
+    }
+
+    fn schema_version(&self) -> BoxFuture<'_, StoreResult<Option<SchemaVersion>>> {
+        self.inner.schema_version()
+    }
+
+    fn health(&self) -> BoxFuture<'_, HealthReport> {
+        self.inner.health()
+    }
 }
 
 /// The source limit holds for a client, not an address: a whole IPv6 /64 is one, and an

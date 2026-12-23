@@ -318,8 +318,11 @@ a conflict and the transaction is read and built again. Every transaction takes 
 one order (table, row id), so writers that meet the same rows wait and do not deadlock. New
 shapes are bounded per profile version, per source (an IPv4 address or an IPv6 /64) and hour,
 and in all; what is over a bound is counted in one record per
-profile version and bound. `purge_miss_marks` removes marks older than
-`seen_retention_days` and old source counters. Records themselves are never purged.
+profile version and bound, which opens again if it was closed. The example of a record
+gives way to a newer one once it is older than `example_retention_days` (default: the
+captures' retention), so that nobody is offered a replay of bytes that are gone.
+`purge_miss_marks` removes old source counters, then marks older than
+`seen_retention_days` (3). Records themselves are never purged.
 
 ### Actor state
 - The `actor_state` table stores values with an expiry (from `Env` wall-clock time).
