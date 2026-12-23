@@ -297,7 +297,7 @@ impl HttpInstance {
             bundle.clone(),
             DecoyConfig {
                 decoy_id: ctx.decoy.id.to_string(),
-                facts: ctx.facts.clone(),
+                facts: profile_facts(ctx.facts, &ctx.decoy.addresses),
                 enabled_packs: ctx.binding.vuln_packs.clone(),
                 state_ttls: StateTtls::default(),
             },
@@ -460,6 +460,35 @@ impl ServiceInstance for HttpInstance {
     }
 }
 
+/// The fact tree as a profile reads it: the persona's, with `addresses.server`, the address a
+/// server without a configured name shows as its own (nginx redirects a request without `Host`
+/// there). It is the persona's first interface address or, when the persona lists none, the
+/// decoy's first address. The persona's list keeps its paths (`addresses.0.ip`).
+fn profile_facts(facts: &Value, decoy: &[std::net::IpAddr]) -> Value {
+    let mut tree = facts.clone();
+    let Some(root) = tree.as_object_mut() else {
+        return tree;
+    };
+    let mut addresses = match root.remove("addresses") {
+        Some(Value::Array(items)) => items
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (i.to_string(), v))
+            .collect(),
+        Some(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if !addresses.contains_key("server") {
+        let own = addresses.get("0").and_then(|a| a.get("ip")).cloned();
+        let server = own.or_else(|| decoy.first().map(|ip| Value::String(ip.to_string())));
+        if let Some(server) = server {
+            addresses.insert("server".into(), server);
+        }
+    }
+    root.insert("addresses".into(), Value::Object(addresses));
+    tree
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +509,91 @@ mod tests {
                 .is_some_and(|w| w.contains("not the document"))
         );
         assert!(tls_not_measured(Some(&m), "other/1", "ab").is_some());
+    }
+
+    const PERSONA: &str = r#"
+persona: gw-edge-01
+host: { hostname: gw-edge-01 }
+os: { family: other, name: Demo, version: "1" }
+timezone: UTC
+install_date: 2025-01-01T00:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+"#;
+
+    /// The fact tree a decoy builds from a persona written as `yaml`.
+    fn tree(yaml: &str) -> Value {
+        let p = rsh_core::persona::Persona::from_yaml_str(yaml).unwrap_or_else(|e| panic!("{e}"));
+        crate::catalog::runtime_facts(&p)
+    }
+
+    #[test]
+    fn a_profile_reads_the_servers_own_address() {
+        let decoy: Vec<std::net::IpAddr> = ["192.0.2.10", "192.0.2.11"]
+            .map(|a| a.parse().unwrap_or_else(|e| panic!("{e}")))
+            .to_vec();
+        let facts = profile_facts(&tree(PERSONA), &decoy);
+        assert_eq!(facts["addresses"]["server"], "192.0.2.10");
+        assert_eq!(facts["host"]["hostname"], "gw-edge-01");
+
+        let own = format!("{PERSONA}addresses: [{{ ip: 10.0.0.5, interface: eth0 }}]\n");
+        let facts = profile_facts(&tree(&own), &decoy);
+        assert_eq!(facts["addresses"]["server"], "10.0.0.5");
+        assert_eq!(
+            rsh_core::persona::lookup(&facts, "addresses.0.interface"),
+            Some(&Value::String("eth0".into()))
+        );
+    }
+
+    /// A persona the platform accepts, with the values a published profile was compiled with as
+    /// its free facts, serves that profile: no name the compiler gave a fact is one the
+    /// persona's typed fields hide.
+    #[test]
+    fn every_published_profile_is_served_with_a_platform_persona() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+        let dirs = |p: &std::path::Path| -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(p)
+                .unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.is_dir())
+                .collect()
+        };
+        let bundles: Vec<_> = dirs(&root)
+            .iter()
+            .flat_map(|p| dirs(p))
+            .map(|v| v.join("bundle"))
+            .filter(|b| b.join("manifest.yaml").is_file())
+            .collect();
+        assert!(bundles.len() >= 4, "{bundles:?}");
+        let decoy = ["192.0.2.10".parse().unwrap_or_else(|e| panic!("{e}"))];
+        std::thread::scope(|scope| {
+            for dir in &bundles {
+                scope.spawn(move || {
+                    let lab = std::fs::read_to_string(dir.join(".lab/persona-illustrative.yaml"))
+                        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    // The lab's own address is not something an operator would write.
+                    let lab: String = lab
+                        .lines()
+                        .filter(|l| *l != "addresses:" && !l.starts_with("  server: "))
+                        .map(|l| format!("  {l}\n"))
+                        .collect();
+                    let facts = profile_facts(&tree(&format!("{PERSONA}facts:\n{lab}")), &decoy);
+                    let bundle = Bundle::load_dir(dir, &rsh_profile::LoadOptions::default())
+                        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                    let env: Arc<dyn rsh_base::Env> = Arc::new(rsh_base::TestEnv::default());
+                    let state = Arc::new(rsh_profile::MemoryStateStore::new(env.clone(), 100));
+                    Runtime::new(
+                        Arc::new(bundle),
+                        DecoyConfig {
+                            decoy_id: "dcy_1".into(),
+                            facts,
+                            enabled_packs: Default::default(),
+                            state_ttls: StateTtls::default(),
+                        },
+                        RuntimeDeps::new(env, state),
+                    )
+                    .unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+                });
+            }
+        });
     }
 }

@@ -1152,10 +1152,13 @@ async fn over_https(h: &Harness) -> (u16, String) {
 
 /// One request to a decoy; the whole answer.
 async fn ask(addr: SocketAddr) -> String {
+    let request = b"GET / HTTP/1.1\r\nHost: web-01.corp.example\r\nConnection: close\r\n\r\n";
+    ask_raw(addr, request).await
+}
+
+async fn ask_raw(addr: SocketAddr, request: &[u8]) -> String {
     let mut s = TcpStream::connect(addr).await.expect("connect");
-    s.write_all(b"GET / HTTP/1.1\r\nHost: web-01.corp.example\r\nConnection: close\r\n\r\n")
-        .await
-        .expect("send");
+    s.write_all(request).await.expect("send");
     let mut answer = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), s.read_to_end(&mut answer))
         .await
@@ -1244,6 +1247,10 @@ async fn a_farm_node_pulls_and_serves_what_the_console_wrote() {
     let answer = ask(addr).await;
     assert!(answer.starts_with("HTTP/1.1 200 OK\r\n"), "{answer}");
     assert!(answer.contains("\r\nServer: nginx/1.30.9\r\n"), "{answer}");
+    // Without a Host, nginx redirects to its own address: the decoy's, which no persona gives.
+    let answer = ask_raw(addr, b"GET /downloads HTTP/1.0\r\n\r\n").await;
+    let location = format!("\r\nLocation: http://{ADDRESS}/downloads/\r\n");
+    assert!(answer.contains(&location), "{answer}");
 
     // The control plane hears which release the decoy runs.
     let health = fx.h.get("/api/v1/fleet/health", &fx.dee).await;

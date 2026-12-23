@@ -397,7 +397,9 @@ certificates), the profile bundle (routes, flows, packs, connection policy), the
 the certificate template, the HTTP/2 persona and the NTLM persona named in the catalogue. A
 profile's fidelity gate records the TLS personas it was measured with: a surface that serves
 another one, or another version of the document, gets a warning, and is refused when
-`require_gate_pass` is set. The test persona `tests/fixtures/illustrative-persona-gw-edge-01.yaml` is illustrative and marked
+`require_gate_pass` is set. An HTTP profile reads the server's own
+address as `addresses.server` (nginx redirects a request without `Host` there): the persona's first
+interface address or, when it lists none, the decoy's first address, shown on all of them. The test persona `tests/fixtures/illustrative-persona-gw-edge-01.yaml` is illustrative and marked
 `UNVERIFIED`; the tests reference rsh-profile's, rsh-tls's and rsh-http2's illustrative
 fixtures in place.
 
