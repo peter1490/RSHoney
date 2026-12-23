@@ -55,27 +55,27 @@
       "set": "wordpress",
       "version": 1,
       "sha256": "995ca4eb4f389785c6fee61c4fcceb11553978884903fe9946c4172d0873d8f5",
-      "analysis": "lab/out/work/wordpress-7.2.0/analysis-wordpress.json",
+      "analysis": "lab/out/work/wordpress-r4/analysis-wordpress.json",
       "captures": [
-        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T174029Z-86c4"
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T220051Z-2316"
       ]
     },
     {
       "set": "wordpress-forms",
-      "version": 2,
-      "sha256": "2236f2b6a42521f633abe9854bdf89917302ef233d5478ac7d747ee079deadff",
-      "analysis": "lab/out/work/wordpress-7.2.0/analysis-wordpress-forms.json",
+      "version": 3,
+      "sha256": "998032c0f831ef618152974ea2c4ea45f8ad37901c54be8d9c3826ff60e97adf",
+      "analysis": "lab/out/work/wordpress-r4/analysis-wordpress-forms.json",
       "captures": [
-        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T174103Z-e096"
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T220131Z-7bfc"
       ]
     },
     {
       "set": "wordpress-forms-tls",
-      "version": 2,
-      "sha256": "0ec8ef351c095604197acf8fd1b47a6ec2be3097d68668e32267ac788792c054",
-      "analysis": "lab/out/work/wordpress-7.2.0/analysis-wordpress-forms-tls.json",
+      "version": 3,
+      "sha256": "b009b319828f0b7e4a46013f137e18d4f4afab62da4443cca1653340ef6d64b3",
+      "analysis": "lab/out/work/wordpress-r4/analysis-wordpress-forms-tls.json",
       "captures": [
-        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T174529Z-c775"
+        "lab/out/captures/wordpress-7.2.0-A-immediate-20261222T224747Z-1feb"
       ]
     }
   ]

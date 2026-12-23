@@ -1,18 +1,18 @@
 # Build
 
-Bundle `profiles/nginx/1.30.9/bundle` (manifest 3754c5cd951a), replica 127.0.0.1:63392: **Fail**. Runtime answers 5142, misses 0.
+Bundle `profiles/nginx/1.30.9/bundle` (manifest 3731b58f9515), replica 127.0.0.1:60901: **Fail**. Runtime answers 3840, misses 0.
 
 Timing: not measured (response times were not compared; run with `--timing`).
 
 | check | recorded in the bundle | detail |
 |---|---|---|
 | tools | not measured | build runs no external tool |
-| bytes | passed | 1590/1590 probes byte-identical after normalisation; replica answers 5142, misses 0 |
-| fingerprints | failed | 3144/3146 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https |
+| bytes | passed | 1796/1796 probes byte-identical after normalisation; replica answers 3840, misses 0 |
+| fingerprints | failed | 3350/3352 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https |
 | detectors | not measured | rsh-lab runs no honeypot detector |
 | consistency | passed | 6/6 relations between 2 services kept |
 | timing | not measured | response times were not measured |
-| generalisation | failed | 34/53 held-out probes, which the compiler never saw, byte-identical after normalisation |
+| generalisation | failed | 35/53 held-out probes, which the compiler never saw, byte-identical after normalisation |
 
 Release gate: **failed**.
 
@@ -22,14 +22,15 @@ Release gate: **failed**.
 - http-forms-tls: byte parity 505/505, timing not measured, gate Fail (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: failed; detectors: not measured (waived); consistency: not measured (waived))
 - http-state: byte parity 22/22, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 - http-malformed: byte parity 149/149, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
+- http-known: byte parity 206/206, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 
-Probes: class 627, exact 770, parametric 177, policy 11, tls 5.
+Probes: class 630, exact 971, parametric 179, policy 11, tls 5.
 
 ## Held-out probes
 
 Probes the compiler never saw.
 
-- http-holdout: byte parity 34/53
+- http-holdout: byte parity 35/53
 
 | probe | first difference |
 |---|---|
@@ -49,7 +50,6 @@ Probes the compiler never saw.
 | http-holdout/norm-dotdot | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
 | http-holdout/expect-head | m0/status : bytes differ at byte 0 (expected HTTP/1.1 100 Continue\r\n, got HTTP/1.1 404 Not Found\r\n) |
 | http-holdout/expect-other | m0/status : bytes differ at byte 0 (expected HTTP/1.1 200 OK\r\n, got HTTP/1.1 404 Not Found\r\n) |
-| http-holdout/options-about | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
 | http-holdout/put-shell | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
 | http-holdout/delete-index | m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\r\n, got HTTP/1.1 404 Not Found\r\n) |
 

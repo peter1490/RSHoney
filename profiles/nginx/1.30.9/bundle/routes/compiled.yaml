@@ -386,6 +386,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -504,11 +514,21 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
     body: none
-  priority: 2
+  priority: 1
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -616,6 +636,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -710,11 +740,24 @@ routes:
     all:
     - not:
         anomaly: unparseable
-    - header:
-        name: User-Agent
-        present: true
-        occurrence: any
+    - any:
+      - header:
+          name: User-Agent
+          present: true
+          occurrence: any
+      - version:
+          equals: HTTP/1.0
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -771,6 +814,16 @@ routes:
         in:
         - start
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -816,6 +869,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -886,6 +945,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -937,6 +1006,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -982,11 +1061,21 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
     body: none
-  priority: 2
+  priority: 1
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -1031,6 +1120,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -1077,6 +1176,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -1127,6 +1236,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -1278,6 +1397,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -1366,6 +1495,16 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -1464,7 +1603,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 1
+  priority: 2
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -1523,7 +1662,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 2
+  priority: 3
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -1568,11 +1707,18 @@ routes:
         anomaly: unparseable
     - tls: false
   forms:
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
     body: none
-  priority: 3
+  priority: 2
   response:
     status: HTTP/1.1 301 Moved Permanently
     headers:
@@ -2374,7 +2520,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 4
+  priority: 5
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -3071,7 +3217,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 3
+  priority: 4
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -3167,11 +3313,22 @@ routes:
     all:
     - not:
         anomaly: unparseable
-    - header:
-        name: User-Agent
-        present: true
-        occurrence: any
+    - any:
+      - header:
+          name: User-Agent
+          present: true
+          occurrence: any
+      - version:
+          equals: HTTP/1.0
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -3200,7 +3357,7 @@ routes:
     connection: keep_alive
     line_ending: crlf
     send_body: true
-  latency: pool.half-close-after-request.keepalive-default-11.keepalive-two.revalidate.static.timeout.tls-keepalive-two
+  latency: pool.half-close-after-request.keepalive-default-11.keepalive-two.revalidate.static.timeout.tls-keepalive-two.version
   vars:
     v1:
       clock:
@@ -3566,57 +3723,6 @@ routes:
       fact: server_names.0
       scope: request
   evidence: nginx-1.30.9-A-immediate-20261222T110916Z-f4ee/66#119
-- id: http-core.http10-keepalive.0
-  match:
-    exact:
-      method: GET
-      target: /robots.txt
-  when:
-    not:
-      anomaly: unparseable
-  forms:
-  - version: HTTP/1.0
-    connection: keep-alive
-    host: name
-    body: none
-  priority: 33
-  response:
-    status: HTTP/1.1 200 OK
-    headers:
-    - raw: 'Server: nginx/1.30.9'
-    - raw: 'Date: ${v1}'
-    - raw: 'Content-Type: text/plain'
-    - raw: 'Content-Length: ${body.length}'
-    - raw: 'Last-Modified: ${v2}'
-    - raw: 'Connection: keep-alive'
-    - raw: 'ETag: "${v3}-5f"'
-    - raw: 'Accept-Ranges: bytes'
-    body:
-      text: |
-        User-agent: *
-        Disallow: /downloads/
-        Sitemap: https://${v4}/sitemap.xml
-    framing: content_length
-    connection: keep_alive
-    line_ending: crlf
-    send_body: true
-  latency: version
-  vars:
-    v1:
-      clock:
-        format: http_date
-        offset_secs: 0
-      scope: request
-    v2:
-      fact: content_mtime.http_date
-      scope: request
-    v3:
-      fact: content_mtime.epoch_hex
-      scope: request
-    v4:
-      fact: server_names.0
-      scope: request
-  evidence: nginx-1.30.9-A-immediate-20261222T110916Z-f4ee/69#0
 - id: http-core.http09.0
   match:
     exact:
@@ -3780,7 +3886,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 34
+  priority: 33
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -3837,7 +3943,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 35
+  priority: 34
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -6214,7 +6320,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 0
+  priority: 1
   response:
     status: HTTP/1.1 405 Not Allowed
     headers:
@@ -6229,7 +6335,7 @@ routes:
     connection: close
     line_ending: crlf
     send_body: true
-  latency: options-static
+  latency: pool.options-close-robots-txt.options-static
   vars:
     v1:
       clock:
@@ -6364,7 +6470,7 @@ routes:
       length:
         min: 1
         max: 1024
-  priority: 0
+  priority: 1
   response:
     status: HTTP/1.1 405 Not Allowed
     headers:
@@ -6379,7 +6485,7 @@ routes:
     connection: close
     line_ending: crlf
     send_body: true
-  latency: post-static
+  latency: pool.post-close-robots-txt.post-static
   vars:
     v1:
       clock:
@@ -11060,425 +11166,6 @@ routes:
         offset_secs: 0
       scope: request
   evidence: nginx-1.30.9-A-immediate-20261222T112106Z-b41a/126#0
-- id: http-class.deep-10.0
-  match:
-    parametric:
-      method:
-        equals: GET
-      path: /{p0}/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}
-  when:
-    all:
-    - field:
-        from: param
-        name: p0
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p1
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p2
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p3
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p4
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p5
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p6
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p7
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p8
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - field:
-        from: param
-        name: p9
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - not:
-        anomaly: unparseable
-  forms:
-  - version: HTTP/1.1
-    connection: close
-    host: name
-    body: none
-  priority: 0
-  response:
-    status: HTTP/1.1 404 Not Found
-    headers:
-    - raw: 'Server: nginx/1.30.9'
-    - raw: 'Date: ${v1}'
-    - raw: 'Content-Type: text/html'
-    - raw: 'Content-Length: 153'
-    - raw: 'Connection: close'
-    body:
-      literal: "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
-    framing: content_length
-    connection: close
-    line_ending: crlf
-    send_body: true
-  latency: deep
-  vars:
-    v1:
-      clock:
-        format: http_date
-        offset_secs: 0
-      scope: request
-  evidence: nginx-1.30.9-A-immediate-20261222T112106Z-b41a/129#0
-- id: http-class.deep-50.0
-  match:
-    parametric:
-      method:
-        equals: GET
-      path: /{p0}/{p1}/{p2}/{p3}/{p4}/{p5}/{p6}/{p7}/{p8}/{p9}/{p10}/{p11}/{p12}/{p13}/{p14}/{p15}/{p16}/{p17}/{p18}/{p19}/{p20}/{p21}/{p22}/{p23}/{p24}/{p25}/{p26}/{p27}/{p28}/{p29}/{p30}/{p31}/{p32}/{p33}/{p34}/{p35}/{p36}/{p37}/{p38}/{p39}/{p40}/{p41}/{p42}/{p43}/{p44}/{p45}/{p46}/{p47}/{p48}/{p49}
-  when:
-    all:
-    - field:
-        from: param
-        name: p0
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p1
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p2
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p3
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p4
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p5
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p6
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p7
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p8
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p9
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p10
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p11
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p12
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p13
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p14
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p15
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p16
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p17
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p18
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p19
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p20
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p21
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p22
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p23
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p24
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p25
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p26
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p27
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p28
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p29
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p30
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p31
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p32
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p33
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p34
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p35
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p36
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p37
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p38
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p39
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p40
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p41
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p42
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p43
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p44
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p45
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p46
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p47
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p48
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - field:
-        from: param
-        name: p49
-        value:
-          regex: ^[A-Za-z0-9]{4}$
-    - not:
-        anomaly: unparseable
-  forms:
-  - version: HTTP/1.1
-    connection: close
-    host: name
-    body: none
-  priority: 0
-  response:
-    status: HTTP/1.1 404 Not Found
-    headers:
-    - raw: 'Server: nginx/1.30.9'
-    - raw: 'Date: ${v1}'
-    - raw: 'Content-Type: text/html'
-    - raw: 'Content-Length: 153'
-    - raw: 'Connection: close'
-    body:
-      literal: "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
-    framing: content_length
-    connection: close
-    line_ending: crlf
-    send_body: true
-  latency: deep
-  vars:
-    v1:
-      clock:
-        format: http_date
-        offset_secs: 0
-      scope: request
-  evidence: nginx-1.30.9-A-immediate-20261222T112106Z-b41a/130#0
-- id: http-class.deep-200.0
-  match:
-    parametric:
-      method:
-        equals: GET
-      path: /a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/a/{p0}
-  when:
-    all:
-    - field:
-        from: param
-        name: p0
-        value:
-          regex: ^[A-Za-z0-9]{10}$
-    - not:
-        anomaly: unparseable
-  forms:
-  - version: HTTP/1.1
-    connection: close
-    host: name
-    body: none
-  priority: 0
-  response:
-    status: HTTP/1.1 404 Not Found
-    headers:
-    - raw: 'Server: nginx/1.30.9'
-    - raw: 'Date: ${v1}'
-    - raw: 'Content-Type: text/html'
-    - raw: 'Content-Length: 153'
-    - raw: 'Connection: close'
-    body:
-      literal: "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
-    framing: content_length
-    connection: close
-    line_ending: crlf
-    send_body: true
-  latency: deep
-  vars:
-    v1:
-      clock:
-        format: http_date
-        offset_secs: 0
-      scope: request
-  evidence: nginx-1.30.9-A-immediate-20261222T112106Z-b41a/131#0
 - id: http-class.deep-existing.0
   match:
     parametric:
@@ -21566,6 +21253,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -21687,6 +21382,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -21733,6 +21432,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -21783,7 +21488,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 1
+  priority: 2
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -21891,6 +21596,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -21937,6 +21646,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -21980,6 +21695,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22077,6 +21800,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22123,6 +21850,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -22166,6 +21899,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22212,6 +21949,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -22255,6 +21998,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22303,6 +22054,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22349,6 +22104,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -22392,6 +22153,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22465,6 +22234,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22511,6 +22284,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -22554,6 +22333,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22608,6 +22395,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22654,6 +22445,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -22697,6 +22494,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22752,7 +22557,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 1
+  priority: 2
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -22791,11 +22596,17 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
     body: none
-  priority: 2
+  priority: 1
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -22841,7 +22652,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 1
+  priority: 2
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -22886,6 +22697,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -22932,6 +22747,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -22975,6 +22796,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23024,6 +22853,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23070,6 +22903,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -23113,6 +22952,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23166,6 +23013,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23212,6 +23063,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -23255,6 +23112,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23308,6 +23173,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23354,6 +23223,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -23397,6 +23272,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23488,6 +23371,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23534,6 +23421,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -23577,6 +23470,14 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23674,6 +23575,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23720,6 +23625,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -23765,6 +23676,10 @@ routes:
         anomaly: unparseable
     - tls: false
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23810,6 +23725,10 @@ routes:
         anomaly: unparseable
     - tls: false
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23853,11 +23772,14 @@ routes:
         anomaly: unparseable
     - tls: false
   forms:
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
     body: none
-  priority: 3
+  priority: 2
   response:
     status: HTTP/1.1 301 Moved Permanently
     headers:
@@ -23898,7 +23820,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 2
+  priority: 3
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -23953,6 +23875,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -23989,6 +23915,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -24029,7 +23961,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 1
+  priority: 2
   response:
     status: HTTP/1.1 200 OK
     headers:
@@ -24072,6 +24004,10 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
   - version: HTTP/1.1
     host: name
     body: none
@@ -24108,6 +24044,12 @@ routes:
     not:
       anomaly: unparseable
   forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
   - version: HTTP/1.1
     connection: close
     host: name
@@ -30131,7 +30073,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 2
+  priority: 3
   response:
     status: HTTP/1.1 301 Moved Permanently
     headers:
@@ -30173,7 +30115,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 4
+  priority: 6
   response:
     status: HTTP/1.1 301 Moved Permanently
     headers:
@@ -30218,7 +30160,7 @@ routes:
     connection: keep-alive
     host: name
     body: none
-  priority: 2
+  priority: 3
   response:
     status: HTTP/1.1 301 Moved Permanently
     headers:
@@ -30258,7 +30200,7 @@ routes:
     connection: close
     host: name
     body: none
-  priority: 4
+  priority: 5
   response:
     status: HTTP/1.1 301 Moved Permanently
     headers:
@@ -34142,6 +34084,2822 @@ routes:
         offset_secs: 0
       scope: request
   evidence: nginx-1.30.9-A-immediate-20261222T113432Z-1607/148#0
+- id: http-known.get-absent-10-nohost-downloads.0
+  match:
+    exact:
+      method: GET
+      target: /downloads
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  priority: 5
+  response:
+    status: HTTP/1.1 301 Moved Permanently
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 169'
+    - raw: 'Location: http://${v2}/downloads/'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: dir-redirect
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+    v2:
+      fact: addresses.server
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/111#0
+- id: http-known.get-ka-10-nohost-downloads.0
+  match:
+    exact:
+      method: GET
+      target: /downloads
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  priority: 4
+  response:
+    status: HTTP/1.1 301 Moved Permanently
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 169'
+    - raw: 'Location: http://${v2}/downloads/'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>301 Moved Permanently</title></head>\r\n<body>\r\n<center><h1>301 Moved Permanently</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: dir-redirect
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+    v2:
+      fact: addresses.server
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/112#0
+- id: http-known.head-absent-10-nohost-downloads.0
+  match:
+    exact:
+      method: HEAD
+      target: /downloads
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  priority: 4
+  response:
+    status: HTTP/1.1 301 Moved Permanently
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 169'
+    - raw: 'Location: http://${v2}/downloads/'
+    - raw: 'Connection: close'
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: false
+  latency: dir-redirect
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+    v2:
+      fact: addresses.server
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/113#0
+- id: http-known.get-absent-10-downloads-slash.0
+  match:
+    exact:
+      method: GET
+      target: /downloads/
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 200 OK
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Connection: close'
+    body:
+      blob: 1c94956eeb79b2446d1b3c622b55c8e0a41accf13cada0cca24206df7726d2f0
+      splices:
+      - at: 201
+        len: 0
+        value: ${v2}
+      - at: 308
+        len: 0
+        value: ${v3}
+      - at: 405
+        len: 0
+        value: ${v4}
+    framing: close_delimited
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: static
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+    v2:
+      fact: content_mtime.nginx_autoindex
+      scope: request
+    v3:
+      fact: content_mtime.nginx_autoindex
+      scope: request
+    v4:
+      fact: content_mtime.nginx_autoindex
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/114#0
+- id: http-known.get-absent-10-downloads-archive-slash.0
+  match:
+    exact:
+      method: GET
+      target: /downloads/archive/
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.0
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: close
+    host: name
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: absent
+    body: none
+  - version: HTTP/1.0
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 200 OK
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Connection: close'
+    body:
+      blob: 95441b3fe3b32bd256275db57c75820c460fda8f3e9d4942e7e53cca490ad736
+      splices:
+      - at: 228
+        len: 0
+        value: ${v2}
+    framing: close_delimited
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: static
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+    v2:
+      fact: content_mtime.nginx_autoindex
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/122#0
+- id: http-known.options-close-index-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /index.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-index-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/131#0
+- id: http-known.options-ka-index-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /index.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-index-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/132#0
+- id: http-known.post-absent-index-html.0
+  match:
+    exact:
+      method: POST
+      target: /index.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-index-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/133#0
+- id: http-known.post-close-index-html.0
+  match:
+    exact:
+      method: POST
+      target: /index.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-index-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/134#0
+- id: http-known.post-ka-index-html.0
+  match:
+    exact:
+      method: POST
+      target: /index.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-index-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/135#0
+- id: http-known.options-close-about-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /about.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-about-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/136#0
+- id: http-known.options-ka-about-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /about.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-about-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/137#0
+- id: http-known.post-close-about-html.0
+  match:
+    exact:
+      method: POST
+      target: /about.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-about-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/138#0
+- id: http-known.post-ka-about-html.0
+  match:
+    exact:
+      method: POST
+      target: /about.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-about-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/139#0
+- id: http-known.options-close-contact-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /contact.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-contact-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/141#0
+- id: http-known.options-ka-contact-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /contact.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-contact-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/142#0
+- id: http-known.post-absent-contact-html.0
+  match:
+    exact:
+      method: POST
+      target: /contact.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-contact-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/143#0
+- id: http-known.post-close-contact-html.0
+  match:
+    exact:
+      method: POST
+      target: /contact.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-contact-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/144#0
+- id: http-known.post-ka-contact-html.0
+  match:
+    exact:
+      method: POST
+      target: /contact.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-contact-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/145#0
+- id: http-known.options-ka-robots-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /robots.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-robots-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/148#0
+- id: http-known.post-absent-robots-txt.0
+  match:
+    exact:
+      method: POST
+      target: /robots.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-robots-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/149#0
+- id: http-known.post-ka-robots-txt.0
+  match:
+    exact:
+      method: POST
+      target: /robots.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-robots-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/151#0
+- id: http-known.options-close-favicon-ico.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /favicon.ico
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-favicon-ico
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/153#0
+- id: http-known.options-ka-favicon-ico.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /favicon.ico
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-favicon-ico
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/154#0
+- id: http-known.post-absent-favicon-ico.0
+  match:
+    exact:
+      method: POST
+      target: /favicon.ico
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-favicon-ico
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/155#0
+- id: http-known.post-close-favicon-ico.0
+  match:
+    exact:
+      method: POST
+      target: /favicon.ico
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-favicon-ico
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/156#0
+- id: http-known.post-ka-favicon-ico.0
+  match:
+    exact:
+      method: POST
+      target: /favicon.ico
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-favicon-ico
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/157#0
+- id: http-known.options-close-sitemap-xml.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /sitemap.xml
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-sitemap-xml
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/159#0
+- id: http-known.options-ka-sitemap-xml.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /sitemap.xml
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-sitemap-xml
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/160#0
+- id: http-known.post-absent-sitemap-xml.0
+  match:
+    exact:
+      method: POST
+      target: /sitemap.xml
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-sitemap-xml
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/161#0
+- id: http-known.post-close-sitemap-xml.0
+  match:
+    exact:
+      method: POST
+      target: /sitemap.xml
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-sitemap-xml
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/162#0
+- id: http-known.post-ka-sitemap-xml.0
+  match:
+    exact:
+      method: POST
+      target: /sitemap.xml
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-sitemap-xml
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/163#0
+- id: http-known.options-absent-well-known-security-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /.well-known/security.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-well-known-security-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/164#0
+- id: http-known.options-close-well-known-security-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /.well-known/security.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-well-known-security-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/165#0
+- id: http-known.options-ka-well-known-security-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /.well-known/security.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-well-known-security-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/166#0
+- id: http-known.post-absent-well-known-security-txt.0
+  match:
+    exact:
+      method: POST
+      target: /.well-known/security.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-well-known-security-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/167#0
+- id: http-known.post-close-well-known-security-txt.0
+  match:
+    exact:
+      method: POST
+      target: /.well-known/security.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-well-known-security-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/168#0
+- id: http-known.post-ka-well-known-security-txt.0
+  match:
+    exact:
+      method: POST
+      target: /.well-known/security.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-well-known-security-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/169#0
+- id: http-known.options-absent-assets-css-site-css.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/css/site.css
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-assets-css-site-css
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/170#0
+- id: http-known.options-close-assets-css-site-css.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/css/site.css
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-assets-css-site-css
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/171#0
+- id: http-known.options-ka-assets-css-site-css.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/css/site.css
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-assets-css-site-css
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/172#0
+- id: http-known.post-absent-assets-css-site-css.0
+  match:
+    exact:
+      method: POST
+      target: /assets/css/site.css
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-assets-css-site-css
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/173#0
+- id: http-known.post-close-assets-css-site-css.0
+  match:
+    exact:
+      method: POST
+      target: /assets/css/site.css
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-assets-css-site-css
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/174#0
+- id: http-known.post-ka-assets-css-site-css.0
+  match:
+    exact:
+      method: POST
+      target: /assets/css/site.css
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-assets-css-site-css
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/175#0
+- id: http-known.options-absent-assets-js-site-js.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/js/site.js
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-assets-js-site-js
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/176#0
+- id: http-known.options-close-assets-js-site-js.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/js/site.js
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-assets-js-site-js
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/177#0
+- id: http-known.options-ka-assets-js-site-js.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/js/site.js
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-assets-js-site-js
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/178#0
+- id: http-known.post-absent-assets-js-site-js.0
+  match:
+    exact:
+      method: POST
+      target: /assets/js/site.js
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-assets-js-site-js
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/179#0
+- id: http-known.post-close-assets-js-site-js.0
+  match:
+    exact:
+      method: POST
+      target: /assets/js/site.js
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-assets-js-site-js
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/180#0
+- id: http-known.post-ka-assets-js-site-js.0
+  match:
+    exact:
+      method: POST
+      target: /assets/js/site.js
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-assets-js-site-js
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/181#0
+- id: http-known.options-absent-assets-img-logo-svg.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/img/logo.svg
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-assets-img-logo-svg
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/182#0
+- id: http-known.options-close-assets-img-logo-svg.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/img/logo.svg
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-assets-img-logo-svg
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/183#0
+- id: http-known.options-ka-assets-img-logo-svg.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /assets/img/logo.svg
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-assets-img-logo-svg
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/184#0
+- id: http-known.post-absent-assets-img-logo-svg.0
+  match:
+    exact:
+      method: POST
+      target: /assets/img/logo.svg
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-assets-img-logo-svg
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/185#0
+- id: http-known.post-close-assets-img-logo-svg.0
+  match:
+    exact:
+      method: POST
+      target: /assets/img/logo.svg
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-assets-img-logo-svg
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/186#0
+- id: http-known.post-ka-assets-img-logo-svg.0
+  match:
+    exact:
+      method: POST
+      target: /assets/img/logo.svg
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-assets-img-logo-svg
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/187#0
+- id: http-known.options-absent-downloads-price-list-2026-csv.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /downloads/price-list-2026.csv
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-downloads-price-list-2026-csv
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/188#0
+- id: http-known.options-close-downloads-price-list-2026-csv.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /downloads/price-list-2026.csv
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-downloads-price-list-2026-csv
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/189#0
+- id: http-known.options-ka-downloads-price-list-2026-csv.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /downloads/price-list-2026.csv
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-downloads-price-list-2026-csv
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/190#0
+- id: http-known.post-absent-downloads-price-list-2026-csv.0
+  match:
+    exact:
+      method: POST
+      target: /downloads/price-list-2026.csv
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-downloads-price-list-2026-csv
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/191#0
+- id: http-known.post-close-downloads-price-list-2026-csv.0
+  match:
+    exact:
+      method: POST
+      target: /downloads/price-list-2026.csv
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-downloads-price-list-2026-csv
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/192#0
+- id: http-known.post-ka-downloads-price-list-2026-csv.0
+  match:
+    exact:
+      method: POST
+      target: /downloads/price-list-2026.csv
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-downloads-price-list-2026-csv
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/193#0
+- id: http-known.options-absent-downloads-terms-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /downloads/terms.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-downloads-terms-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/194#0
+- id: http-known.options-close-downloads-terms-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /downloads/terms.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-downloads-terms-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/195#0
+- id: http-known.options-ka-downloads-terms-txt.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /downloads/terms.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-downloads-terms-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/196#0
+- id: http-known.post-absent-downloads-terms-txt.0
+  match:
+    exact:
+      method: POST
+      target: /downloads/terms.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-downloads-terms-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/197#0
+- id: http-known.post-close-downloads-terms-txt.0
+  match:
+    exact:
+      method: POST
+      target: /downloads/terms.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-downloads-terms-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/198#0
+- id: http-known.post-ka-downloads-terms-txt.0
+  match:
+    exact:
+      method: POST
+      target: /downloads/terms.txt
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-downloads-terms-txt
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/199#0
+- id: http-known.options-absent-docs-getting-started-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /docs/getting-started.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-absent-docs-getting-started-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/200#0
+- id: http-known.options-close-docs-getting-started-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /docs/getting-started.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: options-close-docs-getting-started-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/201#0
+- id: http-known.options-ka-docs-getting-started-html.0
+  match:
+    exact:
+      method: OPTIONS
+      target: /docs/getting-started.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body: none
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: options-ka-docs-getting-started-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/202#0
+- id: http-known.post-absent-docs-getting-started-html.0
+  match:
+    exact:
+      method: POST
+      target: /docs/getting-started.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 3
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-absent-docs-getting-started-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/203#0
+- id: http-known.post-close-docs-getting-started-html.0
+  match:
+    exact:
+      method: POST
+      target: /docs/getting-started.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 2
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: post-close-docs-getting-started-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/204#0
+- id: http-known.post-ka-docs-getting-started-html.0
+  match:
+    exact:
+      method: POST
+      target: /docs/getting-started.html
+  when:
+    not:
+      anomaly: unparseable
+  forms:
+  - version: HTTP/1.1
+    connection: keep-alive
+    host: name
+    body:
+      length:
+        min: 1
+        max: 1024
+  priority: 1
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: post-ka-docs-getting-started-html
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: nginx-1.30.9-A-immediate-20261222T234931Z-6b42/205#0
 - id: class.http-forms.notfound-GET.plain
   match:
     class:
@@ -34891,6 +37649,151 @@ routes:
         offset_secs: 0
       scope: request
   evidence: class:notfound@GET
+- id: class.http-class.deep.most
+  match:
+    class:
+      validated: true
+      validation: rsh-lab hold-out validation through the runtime
+  when:
+    all:
+    - method:
+        equals: GET
+    - not:
+        path:
+          regex: (?-u)%(?:$|[^0-9A-Fa-f]|[0-9A-Fa-f](?:$|[^0-9A-Fa-f]))
+    - query_present: false
+    - version:
+        equals: HTTP/1.1
+    - not:
+        anomaly: unparseable
+    - not:
+        anomaly: bad-version
+    - not:
+        anomaly: missing-host
+    - not:
+        anomaly: absolute-form-target
+    - not:
+        anomaly: asterisk-form-target
+    - not:
+        anomaly: authority-form-target
+    - not:
+        anomaly: bad-chunk-size
+    - not:
+        anomaly: bare-cr
+    - not:
+        anomaly: bare-lf
+    - not:
+        anomaly: chunk-bare-lf
+    - not:
+        anomaly: chunk-extension
+    - not:
+        anomaly: chunk-missing-crlf
+    - not:
+        anomaly: chunk-size-overflow
+    - not:
+        anomaly: chunked-repeated
+    - not:
+        anomaly: conflicting-content-length
+    - not:
+        anomaly: content-length-with-transfer-encoding
+    - not:
+        anomaly: duplicate-content-length
+    - not:
+        anomaly: duplicate-host
+    - not:
+        anomaly: empty-header-name
+    - not:
+        anomaly: empty-method
+    - not:
+        anomaly: head-too-large
+    - not:
+        anomaly: header-line-too-long
+    - not:
+        anomaly: http09-simple-request
+    - not:
+        anomaly: http2-preface
+    - not:
+        anomaly: invalid-content-length
+    - not:
+        anomaly: invalid-header-name-byte
+    - not:
+        anomaly: invalid-header-value-byte
+    - not:
+        anomaly: invalid-method-byte
+    - not:
+        anomaly: invalid-target-byte
+    - not:
+        anomaly: leading-empty-lines
+    - not:
+        anomaly: limit
+    - not:
+        anomaly: missing-colon
+    - not:
+        anomaly: missing-target
+    - not:
+        anomaly: missing-version
+    - not:
+        anomaly: non-canonical-transfer-encoding
+    - not:
+        anomaly: non-canonical-version
+    - not:
+        anomaly: non-http
+    - not:
+        anomaly: obs-fold
+    - not:
+        anomaly: pipelined-data
+    - not:
+        anomaly: request-line-rejected
+    - not:
+        anomaly: request-line-too-long
+    - not:
+        anomaly: request-line-whitespace
+    - not:
+        anomaly: trailing-garbage
+    - not:
+        anomaly: transfer-encoding-in-http10
+    - not:
+        anomaly: transfer-encoding-not-chunked
+    - not:
+        anomaly: unknown-expectation
+    - not:
+        anomaly: unknown-transfer-coding
+    - not:
+        anomaly: unrecognised-target-form
+    - not:
+        anomaly: unusual-version
+    - not:
+        anomaly: whitespace-before-colon
+    - not:
+        anomaly: whitespace-in-target
+  forms:
+  - version: HTTP/1.1
+    connection: close
+    host: name
+    body: none
+  priority: 0
+  response:
+    status: HTTP/1.1 404 Not Found
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 153'
+    - raw: 'Connection: close'
+    body:
+      literal: "<html>\r\n<head><title>404 Not Found</title></head>\r\n<body>\r\n<center><h1>404 Not Found</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: close
+    line_ending: crlf
+    send_body: true
+  latency: class.http-class.deep.most
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: class:deep
 - id: class.http-forms.notfound-GET-HTTP_1.0.plain-host-absent
   match:
     class:
@@ -35441,10 +38344,6 @@ routes:
         anomaly: whitespace-before-colon
     - not:
         anomaly: whitespace-in-target
-    - not:
-        path:
-          one_of:
-          - /
   forms:
   - version: HTTP/1.0
     connection: keep-alive
@@ -37321,10 +40220,6 @@ routes:
         anomaly: whitespace-before-colon
     - not:
         anomaly: whitespace-in-target
-    - not:
-        path:
-          one_of:
-          - /
   forms:
   - version: HTTP/1.0
     host: absent
@@ -48604,6 +51499,42 @@ routes:
     line_ending: crlf
     send_body: true
   latency: param.http-forms-tls._-p-
+  vars:
+    v1:
+      clock:
+        format: http_date
+        offset_secs: 0
+      scope: request
+  evidence: parametric /{p}
+- id: param.http-known._-p-
+  match:
+    parametric:
+      method:
+        equals: OPTIONS
+      path: /{p}
+      query:
+        length:
+          max: 0
+  forms:
+  - version: HTTP/1.1
+    host: name
+    body: none
+  priority: 0
+  response:
+    status: HTTP/1.1 405 Not Allowed
+    headers:
+    - raw: 'Server: nginx/1.30.9'
+    - raw: 'Date: ${v1}'
+    - raw: 'Content-Type: text/html'
+    - raw: 'Content-Length: 157'
+    - raw: 'Connection: keep-alive'
+    body:
+      literal: "<html>\r\n<head><title>405 Not Allowed</title></head>\r\n<body>\r\n<center><h1>405 Not Allowed</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+    framing: content_length
+    connection: keep_alive
+    line_ending: crlf
+    send_body: true
+  latency: param.http-known._-p-
   vars:
     v1:
       clock:

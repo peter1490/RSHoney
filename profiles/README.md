@@ -29,7 +29,7 @@ From the checkout root, with `rsh-lab` built in release mode
 ```sh
 # 1. Reference up (pinned digests, loopback ports, internal networks), capture each set, down.
 lab/up.sh nginx-1.30.9
-for set in http-core http-class http-forms http-forms-tls http-state http-malformed http-holdout; do
+for set in http-core http-class http-forms http-forms-tls http-state http-malformed http-known http-holdout; do
   rsh-lab capture --corpus lab/corpus/$set --target lab/refs/nginx-1.30.9/a/target.yaml \
           --reps 5 --out lab/out/captures
 done
@@ -57,10 +57,10 @@ The commands must run from the checkout root: `sources.json` records paths relat
 
 | profile | compiled sets | held out | notes |
 |---|---|---|---|
-| nginx 1.30.9 | `http-core`, `http-class`, `http-forms`, `http-forms-tls`, `http-state`, `http-malformed` | `http-holdout` | strict |
-| nginx 1.28.3 | the same six | `http-holdout` | strict; `http-malformed` captured 3 times, not 5 |
-| Apache httpd 2.4.72 | the same six | `http-holdout` | `--partial`, 6 probes dropped; `http-malformed` captured 3 times; gate with 2 repetitions |
-| WordPress 7.2.0 | `wordpress`, `wordpress-forms`, `wordpress-forms-tls` | `wordpress-holdout` | `--partial`, 1 probe dropped; **built before the last review** (below) |
+| nginx 1.30.9 | `http-core`, `http-class`, `http-forms`, `http-forms-tls`, `http-state`, `http-malformed`, `http-known` | `http-holdout` | no probe dropped; gate with 2 repetitions |
+| nginx 1.28.3 | the first six | `http-holdout` | strict; `http-malformed` captured 3 times, not 5; gate with 2 repetitions |
+| Apache httpd 2.4.72 | the same seven as nginx 1.30.9 | `http-holdout` | `--partial`, 6 probes dropped; `http-malformed` captured 3 times; gate with 2 repetitions |
+| WordPress 7.2.0 | `wordpress`, `wordpress-forms`, `wordpress-forms-tls` | `wordpress-holdout` | `--partial`, 3 probes dropped; gate with 1 repetition |
 
 A profile holds only what its sets ask. `http-forms`, `http-state` and `http-malformed` are
 static-server sets, so WordPress has its own forms set. The forms sets are asked in clear and
@@ -68,8 +68,15 @@ over HTTPS (`http-forms-tls`, `wordpress-forms-tls`): an answer that names its o
 on the surface it was captured on. A held-out set is never compiled: `compile` refuses its
 captures, and `build` refuses a held-out capture of another product or version.
 
-No code differs between nginx 1.28.3 and 1.30.9, nor between their configurations beyond the
-identity: every difference between the two bundles comes from the captures.
+nginx 1.28.3 has no `http-known` captures. Its configuration differs from the 1.30.9 one in
+the identity only.
+
+### Which compiler made which bundle
+
+| bundle | compiler |
+|---|---|
+| nginx 1.30.9, nginx 1.28.3, Apache httpd 2.4.72 | `crates/rsh-lab` as in this tree: compiled and measured by one binary |
+| WordPress 7.2.0 | measured with the build before the last change of the compiler; compiled again with the one in this tree, its routes are the same |
 
 ## Recorded measurements
 
@@ -85,36 +92,39 @@ rsh-profile FORMAT.md §3), bound to the SHA-256 of the content. Every bundle he
 - `generalisation`: failed. Some held-out requests are answered differently.
 - `fingerprints`: failed where JARM differs (see the table).
 
-Lab variant A, 5 reference runs per probe (3 where noted above). Replica repetitions: 3 for
-nginx and WordPress, 2 for Apache (its rebuild had a deadline).
+Lab variant A, 5 reference runs per probe (3 where noted above). Replica repetitions: 2 for
+nginx and Apache, 1 for WordPress (the rebuilds had a deadline).
 
 | profile | image | routes | bytes | fingerprints | consistency | held out | verdict |
 |---|---|---|---|---|---|---|---|
-| [`nginx/1.30.9`](nginx/1.30.9/reports/build.md) | `nginx:1.30.9-alpine@sha256:83cc137b…` | 608 | 1590/1590 | failed: 3144/3146 (JARM) | 6/6 | 34/53 | failed |
-| [`nginx/1.28.3`](nginx/1.28.3/reports/build.md) | `nginx:1.28.3-alpine@sha256:a8b39bd9…` | 609 | 1590/1590 | failed: 3144/3146 (JARM) | 6/6 | 34/53 | failed |
-| [`apache-httpd/2.4.72`](apache-httpd/2.4.72/reports/build.md) | `httpd:2.4.72-alpine@sha256:d56f7c9e…` | 881 | 1585/1590 | failed: 3107/3113 (JARM, dropped probes) | 6/6 | 26/53 | failed |
-| [`wordpress/7.2.0`](wordpress/7.2.0/reports/build.md) | local build of `lab/refs/_shared/wordpress` (Apache 2.4.71, PHP 8.4.28), core archive sha256 `acacf7a3…` | 511 | 775/776 | failed: 2265/2267 (JARM) | 6/6 | 9/18 | failed |
+| [`nginx/1.30.9`](nginx/1.30.9/reports/build.md) | `nginx:1.30.9-alpine@sha256:83cc137b…` | 680 | 1796/1796 | failed: 3350/3352 (JARM) | 6/6 | 35/53 | failed |
+| [`nginx/1.28.3`](nginx/1.28.3/reports/build.md) | `nginx:1.28.3-alpine@sha256:a8b39bd9…` | 607 | 1590/1590 | failed: 3144/3146 (JARM) | 6/6 | 34/53 | failed |
+| [`apache-httpd/2.4.72`](apache-httpd/2.4.72/reports/build.md) | `httpd:2.4.72-alpine@sha256:d56f7c9e…` | 813 | 1791/1796 | failed: 3313/3319 (JARM, dropped probes) | 6/6 | 26/53 | failed |
+| [`wordpress/7.2.0`](wordpress/7.2.0/reports/build.md) | local build of `lab/refs/_shared/wordpress` (Apache 2.4.71, PHP 8.4.28), core archive sha256 `acacf7a3…` | 1823 | 3158/3160 | failed: 8224/8227 (JARM, dropped probes) | 6/6 | 7/18 | failed |
 
 Probes by set: nginx and Apache 176 (`http-core`), 233 (`http-class`), 505 (`http-forms`),
-505 (`http-forms-tls`), 22 (`http-state`), 149 (`http-malformed`), 53 held out; WordPress
-242 (`wordpress`), 267 (`wordpress-forms`), 267 (`wordpress-forms-tls`), 18 held out. TLS probes are replayed with the rest.
+505 (`http-forms-tls`), 22 (`http-state`), 149 (`http-malformed`), 206 (`http-known`: not
+nginx 1.28.3), 53 held out; WordPress
+242 (`wordpress`), 1459 (`wordpress-forms`), 1459 (`wordpress-forms-tls`), 18 held out. TLS probes are replayed with the rest.
 
 ### What fails, and why
 
 - **JARM.** One of JARM's ten hellos (TLS 1.3, middle-out order) offers a key share for a
   group it does not list. The references refuse or answer it in a way `rsh-tls` does not.
-- **Held-out requests, nginx** (19 of 53): HTTP/1.0 (4), another method on a known path (4),
-  a directory without its final slash (4), a path written another way (4), `Expect` on another
-  request (2), an IP `Host` (1). The replica answers all of them 404. The real server does not.
-- **Held-out requests, Apache** (27 of 53): the same 19 kinds, 2 paths with a malformed
+- **Held-out requests, nginx** (1.30.9: 18 of 53; 1.28.3: 19): HTTP/1.0 (4), another method
+  on a known path (3; 4 with `OPTIONS` on 1.28.3), a directory without its final slash (4), a
+  path written another way (4), `Expect` on another request (2), an IP `Host` (1). The replica
+  answers all of them 404. The real server does not.
+- **Held-out requests, Apache** (27 of 53): the kinds of nginx 1.28.3, 2 paths with a malformed
   percent escape, and 6 missing paths. On 4 of the 6 the replica closes the connection where
   Apache keeps it open; on 2, asked with an IP `Host`, the length differs by 3 bytes.
-- **Bytes, Apache**: 5 of 1590, among the dropped probes below and `tls-idle`.
-- **Held-out requests, WordPress** (9 of 18): resources or forms never captured
-  (`license.txt`, `/wp-content/`, `?author=2`, a directory without its slash, an IP `Host`,
-  `GET /xmlrpc.php` with keep-alive). The replica answers 404. Two of the 18 held-out probes
-  were near copies of compiled ones; the sets have since replaced them.
-- **Bytes, WordPress**: 1 of 776, the dropped probe.
+- **Bytes, Apache**: 5 of 1796, among the dropped probes below and `tls-idle`.
+- **Held-out requests, WordPress** (11 of 18): resources or forms never captured (a logo, a
+  directory without its slash, an IP `Host`, HTTP/1.0 `HEAD` of the readme, `GET /xmlrpc.php`
+  with keep-alive, a login with a return address, missing paths that WordPress redirects). The
+  replica answers 404 to 9 of them. On 2 it closes a connection that the reference keeps open.
+- **Bytes, WordPress**: 2 of 3160, both among the dropped probes.
+
 ### Probes dropped from a bundle
 
 | profile | probes | why |
@@ -122,29 +132,32 @@ Probes by set: nginx and Apache 176 (`http-core`), 233 (`http-class`), 505 (`htt
 | Apache | `partial-request-line`, `partial-headers`, `slowloris-25s` | Apache's header timeout depends on the data rate; no capture determines the rule |
 | Apache | `post-expect-100` | Apache sends no `100 Continue` when the body is already there; the engine always does |
 | Apache | `cl-long-wait`, `slow-body` | the answer (408) comes when Apache's 20 s body timer expires; the engine has no such answer |
+| WordPress | `login-fail-admin`, `login-fail-administrator` | the page repeats a user name that the probe writes as a fixed text: nothing tells the echo from the page's own words. Other names are covered by the drawn ones of `logins.yaml` |
 | WordPress | `xmlrpc-unknown` | the answer repeats a part of the request body (the method name); no expression for that |
 
-### WordPress: this bundle predates the last review
+### WordPress: why this bundle replaced the one before it
 
-The nginx and Apache bundles were rebuilt after it; this one was not replaced. It was compiled
-from the probe sets as they were then (`wordpress`, `wordpress-forms` and `wordpress-forms-tls`
-have grown since, so its reports do not match the sets in the tree), its measurement records no
-TLS persona, and `rsh-lab explain` of this version cannot read its provenance. It also:
+Rebuilt on 2026-12-23 from the sets in the tree. On the 18 held-out requests it is **one worse**
+than the bundle it replaced (7 against 8): it closes the connection after a `POST` without a
+`Connection` header to a missing `.php` path, where the reference keeps it open. It was published
+all the same, because the old one had faults that any visitor meets:
 
-- answers a login by the length of its body: with `Connection: close` it can name a user the
-  client never sent, or say "Unknown email address";
-- tells an existing user "not registered", where WordPress says the password is wrong;
-- answers 404 for `/about/`, `/?author=1`, `/license.txt` and other resources to a client that
-  keeps the connection or sends no `Connection` header, as browsers and `curl` do.
+- it answered 404 for `/about/`, `/?author=1`, `/license.txt`, `/wp-json/wp/v2/users` and other
+  resources to a client that keeps the connection or sends no `Connection` header, as browsers
+  and `curl` do (asked over HTTPS with `curl`'s headers, 7 of 14 known paths);
+- it answered a login by the length of its body: it could name a user the client never sent;
+- it told an existing user "not registered", where WordPress says the password is wrong.
 
-A rebuild from the new sets (bytes 3144/3160, fingerprints 8224/8227, held out 4/18) fixes
-these three and is **not published**: over plain HTTP it answers every unknown path with a
-redirect to the path plus `/`, again for that path, without end. A class rule learned from
-directory redirects has no path condition. The server bundles do not do this.
+What is still wrong in this one, beside the held-out requests: an empty password sent without
+`Connection: close` is answered as a wrong password; `/wp-content` without its final slash is a
+404; `/wp-admin`, followed to the end, is a 404; `/xmlrpc.php` asked with keep-alive is a 404.
+Unknown paths end in the captured 404 over HTTP and HTTPS (400 over HTTPS for HTTP/1.0 without
+`Host`, as captured).
+
 ### Tool parity (not part of the gate)
 
 **Measured on the bundles of the first pass and not run again.** The nginx bundle measured has
-been replaced since; the WordPress one is still the one here.
+been replaced since, and so has the WordPress one.
 
 The pinned wrappers in `lab/tools` were run against the reference and against the replica
 served by `rsh-lab serve-bundle` behind `lab/candidate.sh`, and compared with `lab/tools/compare.py`.
@@ -268,10 +281,17 @@ OpenSSH have no TLS observation.
 ## What a visitor notices
 
 - **A resource is answered only in the forms it was asked in.** Elsewhere the answer is 404:
-  HTTP/1.0, another method, an IP `Host`, a directory without its slash unless that was asked,
-  a path written another way. The forms sets ask their resources with `Connection: close`,
+  another method, an IP `Host`, a directory without its slash unless that was asked, a path
+  written another way. The forms sets ask their resources with `Connection: close`,
   keep-alive and no `Connection` header; resources asked by the other sets may have one form
   only. Nothing merges forms that differ only in that header.
+- **HTTP/1.0.** nginx 1.30.9 and Apache answer it, with and without `Host`, for the
+  resources of their site, and `OPTIONS` and `POST` for its files. nginx 1.28.3 and WordPress
+  answer it only where a set asked: on most known paths, 404. A few forms are held-out
+  requests and are not compiled (`/about.html` and `/assets/js/site.js` with HTTP/1.0
+  keep-alive, `POST /about.html` without `Connection`, among others): 404.
+- **nginx 1.30.9, `OPTIONS`**: an unknown path of one segment is answered 405 (a rule
+  learned from the files of the root), a deeper one 404. The reference was not asked either.
 - **WordPress**: `/?a=1` (a query nothing asked) is a 404; WordPress answers its front page.
 - **nginx over HTTPS: no HTTP/2.** The reference serves `h2` and the TLS persona offers it.
   No HTTP/2 persona has been captured. A farm refuses the HTTPS service until one is

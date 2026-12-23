@@ -1,18 +1,17 @@
 {
   "schema": "rsh-lab/build@1",
   "bundle": "profiles/nginx/1.30.9/bundle",
-  "bundle_digest": "3754c5cd951aed96574c882ca14618cc12a1dfcae445bc3dc12caa55146def5d",
-  "replica": "127.0.0.1:63392",
+  "bundle_digest": "3731b58f95157ab6c172a04da6c18a6b324f5842d9057fe20e0636eb1cabb037",
+  "replica": "127.0.0.1:60901",
   "floor_us": 0,
   "floor_mode": "",
   "sets": [
     {
       "set": "http-core",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T214730Z-e8e0",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T014945Z-ca5f",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T214730Z-e8e0",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T214907Z-ef5a",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215044Z-eb00"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T014945Z-ca5f",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015121Z-afdd"
       ],
       "probes": 176,
       "byte_parity": "176/176",
@@ -29,11 +28,10 @@
     },
     {
       "set": "http-class",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215221Z-245b",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015258Z-9e08",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215221Z-245b",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215221Z-c148",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215222Z-e619"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015258Z-9e08",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015259Z-5887"
       ],
       "probes": 233,
       "byte_parity": "233/233",
@@ -50,11 +48,10 @@
     },
     {
       "set": "http-forms",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215222Z-a5a5",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015259Z-880d",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215222Z-a5a5",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215506Z-14d6",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T215750Z-a31a"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015259Z-880d",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015543Z-de6b"
       ],
       "probes": 505,
       "byte_parity": "505/505",
@@ -71,11 +68,10 @@
     },
     {
       "set": "http-forms-tls",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220036Z-e6e6",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015827Z-63da",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220036Z-e6e6",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220321Z-5793",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220606Z-16b7"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T015827Z-63da",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T020112Z-0775"
       ],
       "probes": 505,
       "byte_parity": "505/505",
@@ -92,11 +88,10 @@
     },
     {
       "set": "http-state",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220853Z-4909",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T020359Z-097c",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220853Z-4909",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220921Z-542b",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T220949Z-68de"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T020359Z-097c",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T020427Z-e274"
       ],
       "probes": 22,
       "byte_parity": "22/22",
@@ -113,14 +108,33 @@
     },
     {
       "set": "http-malformed",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T221018Z-28fd",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T020455Z-20ec",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T221018Z-28fd",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T221546Z-fe62",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T222114Z-5e51"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T020455Z-20ec",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021023Z-3754"
       ],
       "probes": 149,
       "byte_parity": "149/149",
+      "timing": "not measured",
+      "verdict": "incomplete",
+      "components": [
+        "bytes: passed",
+        "tools: not measured (waived)",
+        "timing: not measured",
+        "fingerprints: passed",
+        "detectors: not measured (waived)",
+        "consistency: not measured (waived)"
+      ]
+    },
+    {
+      "set": "http-known",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021552Z-8c22",
+      "rep_captures": [
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021552Z-8c22",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021648Z-c007"
+      ],
+      "probes": 206,
+      "byte_parity": "206/206",
       "timing": "not measured",
       "verdict": "incomplete",
       "components": [
@@ -136,14 +150,13 @@
   "held_out": [
     {
       "set": "http-holdout",
-      "captures": "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T222643Z-5f92",
+      "captures": "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021745Z-9dbf",
       "rep_captures": [
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T222643Z-5f92",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T222701Z-75fe",
-        "lab/out/replica-nginx-1.30.9/nginx-1.30.9-replica-replica-20261222T222718Z-ab0d"
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021745Z-9dbf",
+        "lab/out/replica-check-check-nginx/nginx-1.30.9-replica-replica-20261223T021803Z-08d9"
       ],
       "probes": 53,
-      "byte_parity": "34/53",
+      "byte_parity": "35/53",
       "timing": "not measured",
       "verdict": "fail",
       "components": [
@@ -476,9 +489,8 @@
     {
       "set": "http-holdout",
       "probe": "options-about",
-      "tier": "failed",
-      "compiled": "held-out",
-      "first_difference": "m0/status : bytes differ at byte 0 (expected HTTP/1.1 405 Not Allowed\\r\\n, got HTTP/1.1 404 Not Found\\r\\n)"
+      "tier": "held-out",
+      "compiled": "held-out"
     },
     {
       "set": "http-holdout",
@@ -2329,20 +2341,20 @@
     {
       "set": "http-class",
       "probe": "deep-10",
-      "tier": "parametric",
-      "compiled": "parametric"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "http-class",
       "probe": "deep-50",
-      "tier": "parametric",
-      "compiled": "parametric"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "http-class",
       "probe": "deep-200",
-      "tier": "parametric",
-      "compiled": "parametric"
+      "tier": "class",
+      "compiled": "class"
     },
     {
       "set": "http-class",
@@ -10035,6 +10047,1242 @@
       "probe": "template-literal",
       "tier": "exact",
       "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-docs-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-close-10-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-ka-10-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-absent-10-nohost-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "get-ka-10-nohost-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "head-absent-10-nohost-downloads-archive-slash",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-index-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-index-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-about-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-contact-html",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-contact-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-robots-txt",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-robots-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-favicon-ico",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-favicon-ico",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-sitemap-xml",
+      "tier": "parametric",
+      "compiled": "parametric"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-sitemap-xml",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-well-known-security-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-assets-css-site-css",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-assets-js-site-js",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-assets-img-logo-svg",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-downloads-price-list-2026-csv",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-downloads-terms-txt",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-absent-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-close-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "options-ka-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-absent-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-close-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
+    },
+    {
+      "set": "http-known",
+      "probe": "post-ka-docs-getting-started-html",
+      "tier": "exact",
+      "compiled": "exact"
     }
   ],
   "skipped": [],
@@ -10043,7 +11291,7 @@
     "detectors: rsh-lab runs no honeypot detector",
     "timing: response times were not measured"
   ],
-  "answers": 5142,
+  "answers": 3840,
   "misses": 0,
   "verdict": "fail",
   "timing": false,
@@ -10056,12 +11304,12 @@
     [
       "bytes",
       "passed",
-      "1590/1590 probes byte-identical after normalisation; replica answers 5142, misses 0"
+      "1796/1796 probes byte-identical after normalisation; replica answers 3840, misses 0"
     ],
     [
       "fingerprints",
       "failed",
-      "3144/3146 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https"
+      "3350/3352 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https"
     ],
     [
       "detectors",
@@ -10081,15 +11329,15 @@
     [
       "generalisation",
       "failed",
-      "34/53 held-out probes, which the compiler never saw, byte-identical after normalisation"
+      "35/53 held-out probes, which the compiler never saw, byte-identical after normalisation"
     ]
   ],
   "release_gate": "failed",
   "release_reasons": [
     "tools: not measured (build runs no external tool)",
-    "fingerprints: failed (3144/3146 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https)",
+    "fingerprints: failed (3350/3352 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https)",
     "detectors: not measured (rsh-lab runs no honeypot detector)",
     "timing: not measured (response times were not measured)",
-    "generalisation: failed (34/53 held-out probes, which the compiler never saw, byte-identical after normalisation)"
+    "generalisation: failed (35/53 held-out probes, which the compiler never saw, byte-identical after normalisation)"
   ]
 }

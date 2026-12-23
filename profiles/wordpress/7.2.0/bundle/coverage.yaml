@@ -1,9 +1,9 @@
 coverage:
   connection_outcomes:
-    fin by server: 612
-    open by none: 164
-  distinct_paths: 199
-  exact_share: 0.7535483870967742
+    fin by server: 1450
+    open by none: 1710
+  distinct_paths: 452
+  exact_share: 0.7633829585049097
   families:
   - compiled: 0
     family: absolute-uri
@@ -71,7 +71,7 @@ coverage:
   - compiled: 0
     family: unknown-method-family
     probes: []
-  - compiled: 276
+  - compiled: 540
     family: unknown-path-family
     probes:
     - wordpress-forms-tls/get-absent-10-miss1
@@ -83,6 +83,7 @@ coverage:
     - wordpress-forms-tls/get-absent-11-miss1
     - wordpress-forms-tls/get-absent-11-miss2
     - wordpress-forms-tls/get-absent-11-miss3
+    - wordpress-forms-tls/get-absent-category-rand
     - wordpress-forms-tls/get-absent-expect-continue-miss1
     - wordpress-forms-tls/get-absent-expect-continue-miss2
     - wordpress-forms-tls/get-absent-expect-continue-miss3
@@ -95,12 +96,34 @@ coverage:
     - wordpress-forms-tls/get-absent-nohost-miss1
     - wordpress-forms-tls/get-absent-nohost-miss2
     - wordpress-forms-tls/get-absent-nohost-miss3
+    - wordpress-forms-tls/get-absent-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms-tls/get-absent-plugin-absent-duplicator
+    - wordpress-forms-tls/get-absent-plugin-absent-elementor
+    - wordpress-forms-tls/get-absent-plugin-absent-jetpack
+    - wordpress-forms-tls/get-absent-plugin-absent-litespeed-cache
+    - wordpress-forms-tls/get-absent-plugin-absent-really-simple-ssl
+    - wordpress-forms-tls/get-absent-plugin-absent-revslider
+    - wordpress-forms-tls/get-absent-plugin-absent-updraftplus
+    - wordpress-forms-tls/get-absent-plugin-absent-woocommerce
+    - wordpress-forms-tls/get-absent-plugin-absent-wp-file-manager
+    - wordpress-forms-tls/get-absent-plugin-absent-wp-super-cache
+    - wordpress-forms-tls/get-absent-plugin-absent-wpforms-lite
+    - wordpress-forms-tls/get-absent-plugin-rand-dir
+    - wordpress-forms-tls/get-absent-plugin-rand-php
+    - wordpress-forms-tls/get-absent-plugin-rand-readme
+    - wordpress-forms-tls/get-absent-rest-rand-endpoint
+    - wordpress-forms-tls/get-absent-rest-rand-route
+    - wordpress-forms-tls/get-absent-wp-404-dir
+    - wordpress-forms-tls/get-absent-wp-404-php
+    - wordpress-forms-tls/get-absent-wp-404-png
+    - wordpress-forms-tls/get-absent-wp-theme-rand
     - wordpress-forms-tls/get-close-10-miss1
     - wordpress-forms-tls/get-close-10-miss2
     - wordpress-forms-tls/get-close-10-miss3
     - wordpress-forms-tls/get-close-11-miss1
     - wordpress-forms-tls/get-close-11-miss2
     - wordpress-forms-tls/get-close-11-miss3
+    - wordpress-forms-tls/get-close-category-rand
     - wordpress-forms-tls/get-close-expect-continue-miss1
     - wordpress-forms-tls/get-close-expect-continue-miss2
     - wordpress-forms-tls/get-close-expect-continue-miss3
@@ -113,6 +136,27 @@ coverage:
     - wordpress-forms-tls/get-close-nohost-miss1
     - wordpress-forms-tls/get-close-nohost-miss2
     - wordpress-forms-tls/get-close-nohost-miss3
+    - wordpress-forms-tls/get-close-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms-tls/get-close-plugin-absent-duplicator
+    - wordpress-forms-tls/get-close-plugin-absent-elementor
+    - wordpress-forms-tls/get-close-plugin-absent-jetpack
+    - wordpress-forms-tls/get-close-plugin-absent-litespeed-cache
+    - wordpress-forms-tls/get-close-plugin-absent-really-simple-ssl
+    - wordpress-forms-tls/get-close-plugin-absent-revslider
+    - wordpress-forms-tls/get-close-plugin-absent-updraftplus
+    - wordpress-forms-tls/get-close-plugin-absent-woocommerce
+    - wordpress-forms-tls/get-close-plugin-absent-wp-file-manager
+    - wordpress-forms-tls/get-close-plugin-absent-wp-super-cache
+    - wordpress-forms-tls/get-close-plugin-absent-wpforms-lite
+    - wordpress-forms-tls/get-close-plugin-rand-dir
+    - wordpress-forms-tls/get-close-plugin-rand-php
+    - wordpress-forms-tls/get-close-plugin-rand-readme
+    - wordpress-forms-tls/get-close-rest-rand-endpoint
+    - wordpress-forms-tls/get-close-rest-rand-route
+    - wordpress-forms-tls/get-close-wp-404-dir
+    - wordpress-forms-tls/get-close-wp-404-php
+    - wordpress-forms-tls/get-close-wp-404-png
+    - wordpress-forms-tls/get-close-wp-theme-rand
     - wordpress-forms-tls/get-ka-10-miss1
     - wordpress-forms-tls/get-ka-10-miss2
     - wordpress-forms-tls/get-ka-10-miss3
@@ -122,6 +166,28 @@ coverage:
     - wordpress-forms-tls/get-ka-11-miss1
     - wordpress-forms-tls/get-ka-11-miss2
     - wordpress-forms-tls/get-ka-11-miss3
+    - wordpress-forms-tls/get-ka-category-rand
+    - wordpress-forms-tls/get-ka-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms-tls/get-ka-plugin-absent-duplicator
+    - wordpress-forms-tls/get-ka-plugin-absent-elementor
+    - wordpress-forms-tls/get-ka-plugin-absent-jetpack
+    - wordpress-forms-tls/get-ka-plugin-absent-litespeed-cache
+    - wordpress-forms-tls/get-ka-plugin-absent-really-simple-ssl
+    - wordpress-forms-tls/get-ka-plugin-absent-revslider
+    - wordpress-forms-tls/get-ka-plugin-absent-updraftplus
+    - wordpress-forms-tls/get-ka-plugin-absent-woocommerce
+    - wordpress-forms-tls/get-ka-plugin-absent-wp-file-manager
+    - wordpress-forms-tls/get-ka-plugin-absent-wp-super-cache
+    - wordpress-forms-tls/get-ka-plugin-absent-wpforms-lite
+    - wordpress-forms-tls/get-ka-plugin-rand-dir
+    - wordpress-forms-tls/get-ka-plugin-rand-php
+    - wordpress-forms-tls/get-ka-plugin-rand-readme
+    - wordpress-forms-tls/get-ka-rest-rand-endpoint
+    - wordpress-forms-tls/get-ka-rest-rand-route
+    - wordpress-forms-tls/get-ka-wp-404-dir
+    - wordpress-forms-tls/get-ka-wp-404-php
+    - wordpress-forms-tls/get-ka-wp-404-png
+    - wordpress-forms-tls/get-ka-wp-theme-rand
     - wordpress-forms-tls/head-absent-10-miss1
     - wordpress-forms-tls/head-absent-10-miss2
     - wordpress-forms-tls/head-absent-10-miss3
@@ -131,18 +197,62 @@ coverage:
     - wordpress-forms-tls/head-absent-11-miss1
     - wordpress-forms-tls/head-absent-11-miss2
     - wordpress-forms-tls/head-absent-11-miss3
+    - wordpress-forms-tls/head-absent-category-rand
     - wordpress-forms-tls/head-absent-iphost-miss1
     - wordpress-forms-tls/head-absent-iphost-miss2
     - wordpress-forms-tls/head-absent-iphost-miss3
     - wordpress-forms-tls/head-absent-nohost-miss1
     - wordpress-forms-tls/head-absent-nohost-miss2
     - wordpress-forms-tls/head-absent-nohost-miss3
+    - wordpress-forms-tls/head-absent-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms-tls/head-absent-plugin-absent-duplicator
+    - wordpress-forms-tls/head-absent-plugin-absent-elementor
+    - wordpress-forms-tls/head-absent-plugin-absent-jetpack
+    - wordpress-forms-tls/head-absent-plugin-absent-litespeed-cache
+    - wordpress-forms-tls/head-absent-plugin-absent-really-simple-ssl
+    - wordpress-forms-tls/head-absent-plugin-absent-revslider
+    - wordpress-forms-tls/head-absent-plugin-absent-updraftplus
+    - wordpress-forms-tls/head-absent-plugin-absent-woocommerce
+    - wordpress-forms-tls/head-absent-plugin-absent-wp-file-manager
+    - wordpress-forms-tls/head-absent-plugin-absent-wp-super-cache
+    - wordpress-forms-tls/head-absent-plugin-absent-wpforms-lite
+    - wordpress-forms-tls/head-absent-plugin-rand-dir
+    - wordpress-forms-tls/head-absent-plugin-rand-php
+    - wordpress-forms-tls/head-absent-plugin-rand-readme
+    - wordpress-forms-tls/head-absent-rest-rand-endpoint
+    - wordpress-forms-tls/head-absent-rest-rand-route
+    - wordpress-forms-tls/head-absent-wp-404-dir
+    - wordpress-forms-tls/head-absent-wp-404-php
+    - wordpress-forms-tls/head-absent-wp-404-png
+    - wordpress-forms-tls/head-absent-wp-theme-rand
     - wordpress-forms-tls/head-close-10-miss1
     - wordpress-forms-tls/head-close-10-miss2
     - wordpress-forms-tls/head-close-10-miss3
     - wordpress-forms-tls/head-close-11-miss1
     - wordpress-forms-tls/head-close-11-miss2
     - wordpress-forms-tls/head-close-11-miss3
+    - wordpress-forms-tls/head-close-category-rand
+    - wordpress-forms-tls/head-close-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms-tls/head-close-plugin-absent-duplicator
+    - wordpress-forms-tls/head-close-plugin-absent-elementor
+    - wordpress-forms-tls/head-close-plugin-absent-jetpack
+    - wordpress-forms-tls/head-close-plugin-absent-litespeed-cache
+    - wordpress-forms-tls/head-close-plugin-absent-really-simple-ssl
+    - wordpress-forms-tls/head-close-plugin-absent-revslider
+    - wordpress-forms-tls/head-close-plugin-absent-updraftplus
+    - wordpress-forms-tls/head-close-plugin-absent-woocommerce
+    - wordpress-forms-tls/head-close-plugin-absent-wp-file-manager
+    - wordpress-forms-tls/head-close-plugin-absent-wp-super-cache
+    - wordpress-forms-tls/head-close-plugin-absent-wpforms-lite
+    - wordpress-forms-tls/head-close-plugin-rand-dir
+    - wordpress-forms-tls/head-close-plugin-rand-php
+    - wordpress-forms-tls/head-close-plugin-rand-readme
+    - wordpress-forms-tls/head-close-rest-rand-endpoint
+    - wordpress-forms-tls/head-close-rest-rand-route
+    - wordpress-forms-tls/head-close-wp-404-dir
+    - wordpress-forms-tls/head-close-wp-404-php
+    - wordpress-forms-tls/head-close-wp-404-png
+    - wordpress-forms-tls/head-close-wp-theme-rand
     - wordpress-forms-tls/head-ka-10-miss1
     - wordpress-forms-tls/head-ka-10-miss2
     - wordpress-forms-tls/head-ka-10-miss3
@@ -152,6 +262,28 @@ coverage:
     - wordpress-forms-tls/head-ka-11-miss1
     - wordpress-forms-tls/head-ka-11-miss2
     - wordpress-forms-tls/head-ka-11-miss3
+    - wordpress-forms-tls/head-ka-category-rand
+    - wordpress-forms-tls/head-ka-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms-tls/head-ka-plugin-absent-duplicator
+    - wordpress-forms-tls/head-ka-plugin-absent-elementor
+    - wordpress-forms-tls/head-ka-plugin-absent-jetpack
+    - wordpress-forms-tls/head-ka-plugin-absent-litespeed-cache
+    - wordpress-forms-tls/head-ka-plugin-absent-really-simple-ssl
+    - wordpress-forms-tls/head-ka-plugin-absent-revslider
+    - wordpress-forms-tls/head-ka-plugin-absent-updraftplus
+    - wordpress-forms-tls/head-ka-plugin-absent-woocommerce
+    - wordpress-forms-tls/head-ka-plugin-absent-wp-file-manager
+    - wordpress-forms-tls/head-ka-plugin-absent-wp-super-cache
+    - wordpress-forms-tls/head-ka-plugin-absent-wpforms-lite
+    - wordpress-forms-tls/head-ka-plugin-rand-dir
+    - wordpress-forms-tls/head-ka-plugin-rand-php
+    - wordpress-forms-tls/head-ka-plugin-rand-readme
+    - wordpress-forms-tls/head-ka-rest-rand-endpoint
+    - wordpress-forms-tls/head-ka-rest-rand-route
+    - wordpress-forms-tls/head-ka-wp-404-dir
+    - wordpress-forms-tls/head-ka-wp-404-php
+    - wordpress-forms-tls/head-ka-wp-404-png
+    - wordpress-forms-tls/head-ka-wp-theme-rand
     - wordpress-forms-tls/post-absent-10-miss1
     - wordpress-forms-tls/post-absent-10-miss2
     - wordpress-forms-tls/post-absent-10-miss3
@@ -209,6 +341,7 @@ coverage:
     - wordpress-forms/get-absent-11-miss1
     - wordpress-forms/get-absent-11-miss2
     - wordpress-forms/get-absent-11-miss3
+    - wordpress-forms/get-absent-category-rand
     - wordpress-forms/get-absent-expect-continue-miss1
     - wordpress-forms/get-absent-expect-continue-miss2
     - wordpress-forms/get-absent-expect-continue-miss3
@@ -221,12 +354,34 @@ coverage:
     - wordpress-forms/get-absent-nohost-miss1
     - wordpress-forms/get-absent-nohost-miss2
     - wordpress-forms/get-absent-nohost-miss3
+    - wordpress-forms/get-absent-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms/get-absent-plugin-absent-duplicator
+    - wordpress-forms/get-absent-plugin-absent-elementor
+    - wordpress-forms/get-absent-plugin-absent-jetpack
+    - wordpress-forms/get-absent-plugin-absent-litespeed-cache
+    - wordpress-forms/get-absent-plugin-absent-really-simple-ssl
+    - wordpress-forms/get-absent-plugin-absent-revslider
+    - wordpress-forms/get-absent-plugin-absent-updraftplus
+    - wordpress-forms/get-absent-plugin-absent-woocommerce
+    - wordpress-forms/get-absent-plugin-absent-wp-file-manager
+    - wordpress-forms/get-absent-plugin-absent-wp-super-cache
+    - wordpress-forms/get-absent-plugin-absent-wpforms-lite
+    - wordpress-forms/get-absent-plugin-rand-dir
+    - wordpress-forms/get-absent-plugin-rand-php
+    - wordpress-forms/get-absent-plugin-rand-readme
+    - wordpress-forms/get-absent-rest-rand-endpoint
+    - wordpress-forms/get-absent-rest-rand-route
+    - wordpress-forms/get-absent-wp-404-dir
+    - wordpress-forms/get-absent-wp-404-php
+    - wordpress-forms/get-absent-wp-404-png
+    - wordpress-forms/get-absent-wp-theme-rand
     - wordpress-forms/get-close-10-miss1
     - wordpress-forms/get-close-10-miss2
     - wordpress-forms/get-close-10-miss3
     - wordpress-forms/get-close-11-miss1
     - wordpress-forms/get-close-11-miss2
     - wordpress-forms/get-close-11-miss3
+    - wordpress-forms/get-close-category-rand
     - wordpress-forms/get-close-expect-continue-miss1
     - wordpress-forms/get-close-expect-continue-miss2
     - wordpress-forms/get-close-expect-continue-miss3
@@ -239,6 +394,27 @@ coverage:
     - wordpress-forms/get-close-nohost-miss1
     - wordpress-forms/get-close-nohost-miss2
     - wordpress-forms/get-close-nohost-miss3
+    - wordpress-forms/get-close-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms/get-close-plugin-absent-duplicator
+    - wordpress-forms/get-close-plugin-absent-elementor
+    - wordpress-forms/get-close-plugin-absent-jetpack
+    - wordpress-forms/get-close-plugin-absent-litespeed-cache
+    - wordpress-forms/get-close-plugin-absent-really-simple-ssl
+    - wordpress-forms/get-close-plugin-absent-revslider
+    - wordpress-forms/get-close-plugin-absent-updraftplus
+    - wordpress-forms/get-close-plugin-absent-woocommerce
+    - wordpress-forms/get-close-plugin-absent-wp-file-manager
+    - wordpress-forms/get-close-plugin-absent-wp-super-cache
+    - wordpress-forms/get-close-plugin-absent-wpforms-lite
+    - wordpress-forms/get-close-plugin-rand-dir
+    - wordpress-forms/get-close-plugin-rand-php
+    - wordpress-forms/get-close-plugin-rand-readme
+    - wordpress-forms/get-close-rest-rand-endpoint
+    - wordpress-forms/get-close-rest-rand-route
+    - wordpress-forms/get-close-wp-404-dir
+    - wordpress-forms/get-close-wp-404-php
+    - wordpress-forms/get-close-wp-404-png
+    - wordpress-forms/get-close-wp-theme-rand
     - wordpress-forms/get-ka-10-miss1
     - wordpress-forms/get-ka-10-miss2
     - wordpress-forms/get-ka-10-miss3
@@ -248,6 +424,28 @@ coverage:
     - wordpress-forms/get-ka-11-miss1
     - wordpress-forms/get-ka-11-miss2
     - wordpress-forms/get-ka-11-miss3
+    - wordpress-forms/get-ka-category-rand
+    - wordpress-forms/get-ka-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms/get-ka-plugin-absent-duplicator
+    - wordpress-forms/get-ka-plugin-absent-elementor
+    - wordpress-forms/get-ka-plugin-absent-jetpack
+    - wordpress-forms/get-ka-plugin-absent-litespeed-cache
+    - wordpress-forms/get-ka-plugin-absent-really-simple-ssl
+    - wordpress-forms/get-ka-plugin-absent-revslider
+    - wordpress-forms/get-ka-plugin-absent-updraftplus
+    - wordpress-forms/get-ka-plugin-absent-woocommerce
+    - wordpress-forms/get-ka-plugin-absent-wp-file-manager
+    - wordpress-forms/get-ka-plugin-absent-wp-super-cache
+    - wordpress-forms/get-ka-plugin-absent-wpforms-lite
+    - wordpress-forms/get-ka-plugin-rand-dir
+    - wordpress-forms/get-ka-plugin-rand-php
+    - wordpress-forms/get-ka-plugin-rand-readme
+    - wordpress-forms/get-ka-rest-rand-endpoint
+    - wordpress-forms/get-ka-rest-rand-route
+    - wordpress-forms/get-ka-wp-404-dir
+    - wordpress-forms/get-ka-wp-404-php
+    - wordpress-forms/get-ka-wp-404-png
+    - wordpress-forms/get-ka-wp-theme-rand
     - wordpress-forms/head-absent-10-miss1
     - wordpress-forms/head-absent-10-miss2
     - wordpress-forms/head-absent-10-miss3
@@ -257,18 +455,62 @@ coverage:
     - wordpress-forms/head-absent-11-miss1
     - wordpress-forms/head-absent-11-miss2
     - wordpress-forms/head-absent-11-miss3
+    - wordpress-forms/head-absent-category-rand
     - wordpress-forms/head-absent-iphost-miss1
     - wordpress-forms/head-absent-iphost-miss2
     - wordpress-forms/head-absent-iphost-miss3
     - wordpress-forms/head-absent-nohost-miss1
     - wordpress-forms/head-absent-nohost-miss2
     - wordpress-forms/head-absent-nohost-miss3
+    - wordpress-forms/head-absent-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms/head-absent-plugin-absent-duplicator
+    - wordpress-forms/head-absent-plugin-absent-elementor
+    - wordpress-forms/head-absent-plugin-absent-jetpack
+    - wordpress-forms/head-absent-plugin-absent-litespeed-cache
+    - wordpress-forms/head-absent-plugin-absent-really-simple-ssl
+    - wordpress-forms/head-absent-plugin-absent-revslider
+    - wordpress-forms/head-absent-plugin-absent-updraftplus
+    - wordpress-forms/head-absent-plugin-absent-woocommerce
+    - wordpress-forms/head-absent-plugin-absent-wp-file-manager
+    - wordpress-forms/head-absent-plugin-absent-wp-super-cache
+    - wordpress-forms/head-absent-plugin-absent-wpforms-lite
+    - wordpress-forms/head-absent-plugin-rand-dir
+    - wordpress-forms/head-absent-plugin-rand-php
+    - wordpress-forms/head-absent-plugin-rand-readme
+    - wordpress-forms/head-absent-rest-rand-endpoint
+    - wordpress-forms/head-absent-rest-rand-route
+    - wordpress-forms/head-absent-wp-404-dir
+    - wordpress-forms/head-absent-wp-404-php
+    - wordpress-forms/head-absent-wp-404-png
+    - wordpress-forms/head-absent-wp-theme-rand
     - wordpress-forms/head-close-10-miss1
     - wordpress-forms/head-close-10-miss2
     - wordpress-forms/head-close-10-miss3
     - wordpress-forms/head-close-11-miss1
     - wordpress-forms/head-close-11-miss2
     - wordpress-forms/head-close-11-miss3
+    - wordpress-forms/head-close-category-rand
+    - wordpress-forms/head-close-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms/head-close-plugin-absent-duplicator
+    - wordpress-forms/head-close-plugin-absent-elementor
+    - wordpress-forms/head-close-plugin-absent-jetpack
+    - wordpress-forms/head-close-plugin-absent-litespeed-cache
+    - wordpress-forms/head-close-plugin-absent-really-simple-ssl
+    - wordpress-forms/head-close-plugin-absent-revslider
+    - wordpress-forms/head-close-plugin-absent-updraftplus
+    - wordpress-forms/head-close-plugin-absent-woocommerce
+    - wordpress-forms/head-close-plugin-absent-wp-file-manager
+    - wordpress-forms/head-close-plugin-absent-wp-super-cache
+    - wordpress-forms/head-close-plugin-absent-wpforms-lite
+    - wordpress-forms/head-close-plugin-rand-dir
+    - wordpress-forms/head-close-plugin-rand-php
+    - wordpress-forms/head-close-plugin-rand-readme
+    - wordpress-forms/head-close-rest-rand-endpoint
+    - wordpress-forms/head-close-rest-rand-route
+    - wordpress-forms/head-close-wp-404-dir
+    - wordpress-forms/head-close-wp-404-php
+    - wordpress-forms/head-close-wp-404-png
+    - wordpress-forms/head-close-wp-theme-rand
     - wordpress-forms/head-ka-10-miss1
     - wordpress-forms/head-ka-10-miss2
     - wordpress-forms/head-ka-10-miss3
@@ -278,6 +520,28 @@ coverage:
     - wordpress-forms/head-ka-11-miss1
     - wordpress-forms/head-ka-11-miss2
     - wordpress-forms/head-ka-11-miss3
+    - wordpress-forms/head-ka-category-rand
+    - wordpress-forms/head-ka-plugin-absent-all-in-one-wp-migration
+    - wordpress-forms/head-ka-plugin-absent-duplicator
+    - wordpress-forms/head-ka-plugin-absent-elementor
+    - wordpress-forms/head-ka-plugin-absent-jetpack
+    - wordpress-forms/head-ka-plugin-absent-litespeed-cache
+    - wordpress-forms/head-ka-plugin-absent-really-simple-ssl
+    - wordpress-forms/head-ka-plugin-absent-revslider
+    - wordpress-forms/head-ka-plugin-absent-updraftplus
+    - wordpress-forms/head-ka-plugin-absent-woocommerce
+    - wordpress-forms/head-ka-plugin-absent-wp-file-manager
+    - wordpress-forms/head-ka-plugin-absent-wp-super-cache
+    - wordpress-forms/head-ka-plugin-absent-wpforms-lite
+    - wordpress-forms/head-ka-plugin-rand-dir
+    - wordpress-forms/head-ka-plugin-rand-php
+    - wordpress-forms/head-ka-plugin-rand-readme
+    - wordpress-forms/head-ka-rest-rand-endpoint
+    - wordpress-forms/head-ka-rest-rand-route
+    - wordpress-forms/head-ka-wp-404-dir
+    - wordpress-forms/head-ka-wp-404-php
+    - wordpress-forms/head-ka-wp-404-png
+    - wordpress-forms/head-ka-wp-theme-rand
     - wordpress-forms/post-absent-10-miss1
     - wordpress-forms/post-absent-10-miss2
     - wordpress-forms/post-absent-10-miss3
@@ -350,12 +614,12 @@ coverage:
     - wordpress/wp-404-php
     - wordpress/wp-404-png
     - wordpress/wp-theme-rand
-  generalised_share: 0.24645161290322581
+  generalised_share: 0.23661704149509027
   methods:
-    GET: 442
-    HEAD: 128
+    GET: 1602
+    HEAD: 1278
     OPTIONS: 1
-    POST: 206
+    POST: 280
   missing:
   - absolute-uri
   - bad-framing
@@ -366,29 +630,29 @@ coverage:
   - slow-or-partial
   - unknown-header-family
   - unknown-method-family
-  probes: 776
+  probes: 3160
   request_anomalies:
     missing-host: 32
     unknown-expectation: 40
-  requests: 777
+  requests: 3161
   response_framing:
-    chunked: 242
+    chunked: 758
     closedelimited: 72
-    contentlength: 335
-    incomplete: 4
-    nobody: 140
+    contentlength: 1053
+    incomplete: 120
+    nobody: 1174
   stateful_flows: 15
   status_classes:
     1xx: 16
-    2xx: 228
-    3xx: 100
-    4xx: 448
-    5xx: 1
+    2xx: 1372
+    3xx: 500
+    4xx: 1276
+    5xx: 13
   tiers:
-    class: 168
-    exact: 584
-    failed: 1
-    parametric: 23
+    class: 590
+    exact: 2410
+    failed: 3
+    parametric: 157
 required_facts:
 - note: persona fact admin_login
   path: admin_login
@@ -418,129 +682,711 @@ required_facts:
   path: tls.l
 - note: persona fact users.display_names
   path: users.display_names
+- note: values a form field was captured with
+  path: users.emails
 - note: persona fact users.logins
   path: users.logins
 schema: rsh-lab/coverage@1
 tiers:
   wordpress-forms-tls/get-absent-10-dir: exact
-  wordpress-forms-tls/get-absent-10-err: exact
-  wordpress-forms-tls/get-absent-10-err2: exact
-  wordpress-forms-tls/get-absent-10-err3: exact
+  wordpress-forms-tls/get-absent-10-err: class
+  wordpress-forms-tls/get-absent-10-err2: class
+  wordpress-forms-tls/get-absent-10-err3: class
   wordpress-forms-tls/get-absent-10-hit: exact
-  wordpress-forms-tls/get-absent-10-miss1: exact
-  wordpress-forms-tls/get-absent-10-miss2: exact
-  wordpress-forms-tls/get-absent-10-miss3: exact
-  wordpress-forms-tls/get-absent-10-nohost-hit: parametric
-  wordpress-forms-tls/get-absent-10-nohost-miss1: exact
-  wordpress-forms-tls/get-absent-10-nohost-miss2: parametric
-  wordpress-forms-tls/get-absent-10-nohost-miss3: parametric
+  wordpress-forms-tls/get-absent-10-miss1: class
+  wordpress-forms-tls/get-absent-10-miss2: class
+  wordpress-forms-tls/get-absent-10-miss3: class
+  wordpress-forms-tls/get-absent-10-nohost-hit: exact
+  wordpress-forms-tls/get-absent-10-nohost-miss1: class
+  wordpress-forms-tls/get-absent-10-nohost-miss2: class
+  wordpress-forms-tls/get-absent-10-nohost-miss3: class
   wordpress-forms-tls/get-absent-11-dir: exact
-  wordpress-forms-tls/get-absent-11-err: exact
-  wordpress-forms-tls/get-absent-11-err2: exact
-  wordpress-forms-tls/get-absent-11-err3: exact
+  wordpress-forms-tls/get-absent-11-err: class
+  wordpress-forms-tls/get-absent-11-err2: class
+  wordpress-forms-tls/get-absent-11-err3: class
   wordpress-forms-tls/get-absent-11-hit: exact
-  wordpress-forms-tls/get-absent-11-miss1: exact
-  wordpress-forms-tls/get-absent-11-miss2: exact
-  wordpress-forms-tls/get-absent-11-miss3: exact
+  wordpress-forms-tls/get-absent-11-miss1: class
+  wordpress-forms-tls/get-absent-11-miss2: class
+  wordpress-forms-tls/get-absent-11-miss3: class
+  wordpress-forms-tls/get-absent-admin-authorize-app: exact
+  wordpress-forms-tls/get-absent-admin-options: exact
+  wordpress-forms-tls/get-absent-admin-plugins: exact
+  wordpress-forms-tls/get-absent-admin-post-unauth: exact
+  wordpress-forms-tls/get-absent-admin-profile: exact
+  wordpress-forms-tls/get-absent-admin-users: exact
+  wordpress-forms-tls/get-absent-ajax-get: exact
+  wordpress-forms-tls/get-absent-attachment-id-1: exact
+  wordpress-forms-tls/get-absent-author-1: exact
+  wordpress-forms-tls/get-absent-author-2: exact
+  wordpress-forms-tls/get-absent-author-3: exact
+  wordpress-forms-tls/get-absent-author-4: exact
+  wordpress-forms-tls/get-absent-author-5: exact
+  wordpress-forms-tls/get-absent-author-6: exact
+  wordpress-forms-tls/get-absent-author-7: exact
+  wordpress-forms-tls/get-absent-author-99: exact
+  wordpress-forms-tls/get-absent-author-non-numeric: exact
+  wordpress-forms-tls/get-absent-author-rand-slug: parametric
+  wordpress-forms-tls/get-absent-author-zero: exact
+  wordpress-forms-tls/get-absent-cat-1: exact
+  wordpress-forms-tls/get-absent-cat-999: exact
+  wordpress-forms-tls/get-absent-category-rand: class
+  wordpress-forms-tls/get-absent-comments-post-get: exact
+  wordpress-forms-tls/get-absent-day-archive: exact
   wordpress-forms-tls/get-absent-expect-continue-dir: exact
   wordpress-forms-tls/get-absent-expect-continue-hit: exact
-  wordpress-forms-tls/get-absent-expect-continue-miss1: exact
-  wordpress-forms-tls/get-absent-expect-continue-miss2: exact
-  wordpress-forms-tls/get-absent-expect-continue-miss3: exact
+  wordpress-forms-tls/get-absent-expect-continue-miss1: class
+  wordpress-forms-tls/get-absent-expect-continue-miss2: class
+  wordpress-forms-tls/get-absent-expect-continue-miss3: class
   wordpress-forms-tls/get-absent-expect-unknown-dir: exact
   wordpress-forms-tls/get-absent-expect-unknown-hit: exact
-  wordpress-forms-tls/get-absent-expect-unknown-miss1: exact
-  wordpress-forms-tls/get-absent-expect-unknown-miss2: exact
-  wordpress-forms-tls/get-absent-expect-unknown-miss3: exact
+  wordpress-forms-tls/get-absent-expect-unknown-miss1: class
+  wordpress-forms-tls/get-absent-expect-unknown-miss2: class
+  wordpress-forms-tls/get-absent-expect-unknown-miss3: class
   wordpress-forms-tls/get-absent-favicon-ico: exact
   wordpress-forms-tls/get-absent-feed-slash: exact
+  wordpress-forms-tls/get-absent-index-php-p: exact
+  wordpress-forms-tls/get-absent-index-php-path-info: exact
   wordpress-forms-tls/get-absent-iphost-dir: exact
   wordpress-forms-tls/get-absent-iphost-err: exact
   wordpress-forms-tls/get-absent-iphost-hit: exact
-  wordpress-forms-tls/get-absent-iphost-miss1: exact
-  wordpress-forms-tls/get-absent-iphost-miss2: exact
-  wordpress-forms-tls/get-absent-iphost-miss3: exact
-  wordpress-forms-tls/get-absent-nohost-dir: exact
-  wordpress-forms-tls/get-absent-nohost-err: exact
-  wordpress-forms-tls/get-absent-nohost-hit: exact
-  wordpress-forms-tls/get-absent-nohost-miss1: exact
-  wordpress-forms-tls/get-absent-nohost-miss2: exact
-  wordpress-forms-tls/get-absent-nohost-miss3: exact
+  wordpress-forms-tls/get-absent-iphost-miss1: class
+  wordpress-forms-tls/get-absent-iphost-miss2: class
+  wordpress-forms-tls/get-absent-iphost-miss3: class
+  wordpress-forms-tls/get-absent-license-txt-query-pair: parametric
+  wordpress-forms-tls/get-absent-login-checkemail: exact
+  wordpress-forms-tls/get-absent-login-interim: exact
+  wordpress-forms-tls/get-absent-login-logout: exact
+  wordpress-forms-tls/get-absent-login-lostpassword: exact
+  wordpress-forms-tls/get-absent-login-rand-action: parametric
+  wordpress-forms-tls/get-absent-login-redirect-external: exact
+  wordpress-forms-tls/get-absent-login-register: exact
+  wordpress-forms-tls/get-absent-login-rp-invalid: exact
+  wordpress-forms-tls/get-absent-month-2026-01: exact
+  wordpress-forms-tls/get-absent-nohost-dir: parametric
+  wordpress-forms-tls/get-absent-nohost-err: parametric
+  wordpress-forms-tls/get-absent-nohost-hit: parametric
+  wordpress-forms-tls/get-absent-nohost-miss1: class
+  wordpress-forms-tls/get-absent-nohost-miss2: class
+  wordpress-forms-tls/get-absent-nohost-miss3: class
+  wordpress-forms-tls/get-absent-oembed-author: exact
+  wordpress-forms-tls/get-absent-page-about: exact
+  wordpress-forms-tls/get-absent-page-about-embed: exact
+  wordpress-forms-tls/get-absent-page-about-feed: exact
+  wordpress-forms-tls/get-absent-page-about-no-slash: exact
+  wordpress-forms-tls/get-absent-page-contact: exact
+  wordpress-forms-tls/get-absent-page-id-2: exact
+  wordpress-forms-tls/get-absent-page-id-999: exact
+  wordpress-forms-tls/get-absent-paged-2: exact
+  wordpress-forms-tls/get-absent-paged-query: exact
+  wordpress-forms-tls/get-absent-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms-tls/get-absent-plugin-absent-duplicator: class
+  wordpress-forms-tls/get-absent-plugin-absent-elementor: class
+  wordpress-forms-tls/get-absent-plugin-absent-jetpack: class
+  wordpress-forms-tls/get-absent-plugin-absent-litespeed-cache: class
+  wordpress-forms-tls/get-absent-plugin-absent-really-simple-ssl: class
+  wordpress-forms-tls/get-absent-plugin-absent-revslider: class
+  wordpress-forms-tls/get-absent-plugin-absent-updraftplus: class
+  wordpress-forms-tls/get-absent-plugin-absent-woocommerce: class
+  wordpress-forms-tls/get-absent-plugin-absent-wp-file-manager: class
+  wordpress-forms-tls/get-absent-plugin-absent-wp-super-cache: class
+  wordpress-forms-tls/get-absent-plugin-absent-wpforms-lite: class
+  wordpress-forms-tls/get-absent-plugin-akismet-php: exact
+  wordpress-forms-tls/get-absent-plugin-akismet-readme: exact
+  wordpress-forms-tls/get-absent-plugin-cf7-css: exact
+  wordpress-forms-tls/get-absent-plugin-cf7-dir: exact
+  wordpress-forms-tls/get-absent-plugin-cf7-js: exact
+  wordpress-forms-tls/get-absent-plugin-cf7-license: exact
+  wordpress-forms-tls/get-absent-plugin-cf7-main: exact
+  wordpress-forms-tls/get-absent-plugin-cf7-readme: exact
+  wordpress-forms-tls/get-absent-plugin-classic-editor-readme: exact
+  wordpress-forms-tls/get-absent-plugin-hello-php: exact
+  wordpress-forms-tls/get-absent-plugin-rand-dir: class
+  wordpress-forms-tls/get-absent-plugin-rand-php: class
+  wordpress-forms-tls/get-absent-plugin-rand-readme: class
+  wordpress-forms-tls/get-absent-plugin-yoast-dir: exact
+  wordpress-forms-tls/get-absent-plugin-yoast-license: exact
+  wordpress-forms-tls/get-absent-plugin-yoast-readme: exact
+  wordpress-forms-tls/get-absent-plugins-no-slash: exact
+  wordpress-forms-tls/get-absent-post-id-1: exact
+  wordpress-forms-tls/get-absent-post-id-10: exact
+  wordpress-forms-tls/get-absent-post-id-12: exact
+  wordpress-forms-tls/get-absent-post-id-15: exact
+  wordpress-forms-tls/get-absent-post-id-2: exact
+  wordpress-forms-tls/get-absent-post-id-4: exact
+  wordpress-forms-tls/get-absent-post-id-5: exact
+  wordpress-forms-tls/get-absent-post-id-8: exact
+  wordpress-forms-tls/get-absent-post-id-999: exact
+  wordpress-forms-tls/get-absent-post-type-page: exact
+  wordpress-forms-tls/get-absent-post-type-rand: parametric
+  wordpress-forms-tls/get-absent-preview-1: exact
   wordpress-forms-tls/get-absent-readme-html: exact
+  wordpress-forms-tls/get-absent-readme-html-query-pair: parametric
+  wordpress-forms-tls/get-absent-replytocom: exact
+  wordpress-forms-tls/get-absent-rest-categories: exact
+  wordpress-forms-tls/get-absent-rest-cf7-forms: exact
+  wordpress-forms-tls/get-absent-rest-comments: exact
+  wordpress-forms-tls/get-absent-rest-envelope: exact
+  wordpress-forms-tls/get-absent-rest-index-no-slash: exact
+  wordpress-forms-tls/get-absent-rest-index-route: exact
+  wordpress-forms-tls/get-absent-rest-jsonp: exact
+  wordpress-forms-tls/get-absent-rest-media: exact
+  wordpress-forms-tls/get-absent-rest-oembed-xml: exact
+  wordpress-forms-tls/get-absent-rest-pages: exact
+  wordpress-forms-tls/get-absent-rest-plugins: exact
+  wordpress-forms-tls/get-absent-rest-posts: exact
+  wordpress-forms-tls/get-absent-rest-posts-1: exact
+  wordpress-forms-tls/get-absent-rest-posts-fields: exact
+  wordpress-forms-tls/get-absent-rest-rand-endpoint: parametric
+  wordpress-forms-tls/get-absent-rest-rand-route: parametric
+  wordpress-forms-tls/get-absent-rest-search: exact
+  wordpress-forms-tls/get-absent-rest-settings: exact
+  wordpress-forms-tls/get-absent-rest-statuses: exact
+  wordpress-forms-tls/get-absent-rest-tags: exact
+  wordpress-forms-tls/get-absent-rest-taxonomies: exact
+  wordpress-forms-tls/get-absent-rest-themes: exact
+  wordpress-forms-tls/get-absent-rest-types: exact
+  wordpress-forms-tls/get-absent-rest-users: exact
+  wordpress-forms-tls/get-absent-rest-users-1: exact
+  wordpress-forms-tls/get-absent-rest-users-999: exact
+  wordpress-forms-tls/get-absent-rest-users-context-edit: exact
+  wordpress-forms-tls/get-absent-rest-users-me: exact
+  wordpress-forms-tls/get-absent-rest-users-per-page: exact
+  wordpress-forms-tls/get-absent-rest-users-route-param: exact
+  wordpress-forms-tls/get-absent-rest-users-search: exact
+  wordpress-forms-tls/get-absent-rest-wp-v2: exact
+  wordpress-forms-tls/get-absent-rest-yoast-head: exact
   wordpress-forms-tls/get-absent-robots-txt: exact
+  wordpress-forms-tls/get-absent-tag-rand: parametric
+  wordpress-forms-tls/get-absent-themes-no-slash: exact
+  wordpress-forms-tls/get-absent-uploads-no-slash: exact
+  wordpress-forms-tls/get-absent-uploads-year: exact
+  wordpress-forms-tls/get-absent-wp-404-dir: class
+  wordpress-forms-tls/get-absent-wp-404-php: class
+  wordpress-forms-tls/get-absent-wp-404-png: class
+  wordpress-forms-tls/get-absent-wp-activate: exact
+  wordpress-forms-tls/get-absent-wp-admin-install: exact
+  wordpress-forms-tls/get-absent-wp-admin-load-scripts: exact
+  wordpress-forms-tls/get-absent-wp-admin-load-styles: exact
+  wordpress-forms-tls/get-absent-wp-admin-login-css: exact
+  wordpress-forms-tls/get-absent-wp-admin-setup-config: exact
   wordpress-forms-tls/get-absent-wp-admin-slash: exact
+  wordpress-forms-tls/get-absent-wp-admin-upgrade: exact
+  wordpress-forms-tls/get-absent-wp-author-sitemap: exact
+  wordpress-forms-tls/get-absent-wp-block-css: exact
+  wordpress-forms-tls/get-absent-wp-blog-header: exact
+  wordpress-forms-tls/get-absent-wp-category-sitemap: exact
+  wordpress-forms-tls/get-absent-wp-comments-feed: exact
+  wordpress-forms-tls/get-absent-wp-config: exact
+  wordpress-forms-tls/get-absent-wp-config-bak: exact
+  wordpress-forms-tls/get-absent-wp-config-swp: exact
+  wordpress-forms-tls/get-absent-wp-config-tilde: exact
+  wordpress-forms-tls/get-absent-wp-content-dir: exact
+  wordpress-forms-tls/get-absent-wp-content-themes-astra-style-css-query-pair: parametric
   wordpress-forms-tls/get-absent-wp-content-uploads: exact
+  wordpress-forms-tls/get-absent-wp-core-sitemap: exact
+  wordpress-forms-tls/get-absent-wp-cron: exact
   wordpress-forms-tls/get-absent-wp-cron-php: exact
+  wordpress-forms-tls/get-absent-wp-debug-log: exact
+  wordpress-forms-tls/get-absent-wp-favicon: exact
+  wordpress-forms-tls/get-absent-wp-feed-atom: exact
+  wordpress-forms-tls/get-absent-wp-feed-query: exact
+  wordpress-forms-tls/get-absent-wp-feed-rdf: exact
+  wordpress-forms-tls/get-absent-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms-tls/get-absent-wp-includes-dir: exact
+  wordpress-forms-tls/get-absent-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms-tls/get-absent-wp-jquery: exact
   wordpress-forms-tls/get-absent-wp-json-slash: exact
+  wordpress-forms-tls/get-absent-wp-languages-dir: exact
+  wordpress-forms-tls/get-absent-wp-license: exact
+  wordpress-forms-tls/get-absent-wp-links-opml: exact
+  wordpress-forms-tls/get-absent-wp-load: exact
   wordpress-forms-tls/get-absent-wp-login-php: exact
+  wordpress-forms-tls/get-absent-wp-mail: exact
+  wordpress-forms-tls/get-absent-wp-mu-plugins-dir: exact
+  wordpress-forms-tls/get-absent-wp-page-sitemap: exact
+  wordpress-forms-tls/get-absent-wp-plugins-dir: exact
+  wordpress-forms-tls/get-absent-wp-post-sitemap: exact
+  wordpress-forms-tls/get-absent-wp-robots: exact
+  wordpress-forms-tls/get-absent-wp-rsd: exact
+  wordpress-forms-tls/get-absent-wp-search: exact
+  wordpress-forms-tls/get-absent-wp-search-rand: parametric
+  wordpress-forms-tls/get-absent-wp-search-reflect: exact
+  wordpress-forms-tls/get-absent-wp-settings: exact
+  wordpress-forms-tls/get-absent-wp-signup: exact
+  wordpress-forms-tls/get-absent-wp-sitemap-index: exact
+  wordpress-forms-tls/get-absent-wp-sitemap-xml: exact
+  wordpress-forms-tls/get-absent-wp-sitemap-xsl: exact
+  wordpress-forms-tls/get-absent-wp-theme-bundled: exact
+  wordpress-forms-tls/get-absent-wp-theme-rand: class
+  wordpress-forms-tls/get-absent-wp-theme-readme: exact
+  wordpress-forms-tls/get-absent-wp-theme-style: exact
+  wordpress-forms-tls/get-absent-wp-themes-dir: exact
+  wordpress-forms-tls/get-absent-wp-trackback: exact
+  wordpress-forms-tls/get-absent-wp-upgrade-dir: exact
+  wordpress-forms-tls/get-absent-wp-uploads-dir: exact
+  wordpress-forms-tls/get-absent-wp-version-php: exact
+  wordpress-forms-tls/get-absent-wp-wlwmanifest: exact
   wordpress-forms-tls/get-absent-xmlrpc-php: exact
+  wordpress-forms-tls/get-absent-year-1999: exact
+  wordpress-forms-tls/get-absent-year-2024: exact
+  wordpress-forms-tls/get-absent-year-2026: exact
   wordpress-forms-tls/get-close-10-dir: exact
-  wordpress-forms-tls/get-close-10-err: exact
-  wordpress-forms-tls/get-close-10-err2: exact
-  wordpress-forms-tls/get-close-10-err3: exact
+  wordpress-forms-tls/get-close-10-err: class
+  wordpress-forms-tls/get-close-10-err2: class
+  wordpress-forms-tls/get-close-10-err3: class
   wordpress-forms-tls/get-close-10-hit: exact
-  wordpress-forms-tls/get-close-10-miss1: exact
-  wordpress-forms-tls/get-close-10-miss2: exact
-  wordpress-forms-tls/get-close-10-miss3: exact
+  wordpress-forms-tls/get-close-10-miss1: class
+  wordpress-forms-tls/get-close-10-miss2: class
+  wordpress-forms-tls/get-close-10-miss3: class
   wordpress-forms-tls/get-close-11-dir: exact
-  wordpress-forms-tls/get-close-11-err: exact
-  wordpress-forms-tls/get-close-11-err2: exact
-  wordpress-forms-tls/get-close-11-err3: exact
+  wordpress-forms-tls/get-close-11-err: class
+  wordpress-forms-tls/get-close-11-err2: class
+  wordpress-forms-tls/get-close-11-err3: class
   wordpress-forms-tls/get-close-11-hit: exact
   wordpress-forms-tls/get-close-11-miss1: exact
   wordpress-forms-tls/get-close-11-miss2: exact
   wordpress-forms-tls/get-close-11-miss3: exact
+  wordpress-forms-tls/get-close-admin-authorize-app: exact
+  wordpress-forms-tls/get-close-admin-options: exact
+  wordpress-forms-tls/get-close-admin-plugins: exact
+  wordpress-forms-tls/get-close-admin-post-unauth: exact
+  wordpress-forms-tls/get-close-admin-profile: exact
+  wordpress-forms-tls/get-close-admin-users: exact
+  wordpress-forms-tls/get-close-ajax-get: exact
+  wordpress-forms-tls/get-close-attachment-id-1: exact
+  wordpress-forms-tls/get-close-author-1: exact
+  wordpress-forms-tls/get-close-author-2: exact
+  wordpress-forms-tls/get-close-author-3: exact
+  wordpress-forms-tls/get-close-author-4: exact
+  wordpress-forms-tls/get-close-author-5: exact
+  wordpress-forms-tls/get-close-author-6: exact
+  wordpress-forms-tls/get-close-author-7: exact
+  wordpress-forms-tls/get-close-author-99: exact
+  wordpress-forms-tls/get-close-author-non-numeric: exact
+  wordpress-forms-tls/get-close-author-rand-slug: parametric
+  wordpress-forms-tls/get-close-author-zero: exact
+  wordpress-forms-tls/get-close-cat-1: exact
+  wordpress-forms-tls/get-close-cat-999: exact
+  wordpress-forms-tls/get-close-category-rand: parametric
+  wordpress-forms-tls/get-close-comments-post-get: exact
+  wordpress-forms-tls/get-close-day-archive: exact
   wordpress-forms-tls/get-close-expect-continue-dir: exact
   wordpress-forms-tls/get-close-expect-continue-hit: exact
-  wordpress-forms-tls/get-close-expect-continue-miss1: exact
-  wordpress-forms-tls/get-close-expect-continue-miss2: exact
-  wordpress-forms-tls/get-close-expect-continue-miss3: exact
+  wordpress-forms-tls/get-close-expect-continue-miss1: class
+  wordpress-forms-tls/get-close-expect-continue-miss2: class
+  wordpress-forms-tls/get-close-expect-continue-miss3: class
   wordpress-forms-tls/get-close-expect-unknown-dir: exact
   wordpress-forms-tls/get-close-expect-unknown-hit: exact
-  wordpress-forms-tls/get-close-expect-unknown-miss1: exact
-  wordpress-forms-tls/get-close-expect-unknown-miss2: exact
-  wordpress-forms-tls/get-close-expect-unknown-miss3: exact
+  wordpress-forms-tls/get-close-expect-unknown-miss1: class
+  wordpress-forms-tls/get-close-expect-unknown-miss2: class
+  wordpress-forms-tls/get-close-expect-unknown-miss3: class
+  wordpress-forms-tls/get-close-feed-slash: exact
+  wordpress-forms-tls/get-close-index-php-p: exact
+  wordpress-forms-tls/get-close-index-php-path-info: exact
   wordpress-forms-tls/get-close-iphost-dir: exact
   wordpress-forms-tls/get-close-iphost-err: exact
   wordpress-forms-tls/get-close-iphost-hit: exact
-  wordpress-forms-tls/get-close-iphost-miss1: exact
-  wordpress-forms-tls/get-close-iphost-miss2: exact
-  wordpress-forms-tls/get-close-iphost-miss3: exact
+  wordpress-forms-tls/get-close-iphost-miss1: class
+  wordpress-forms-tls/get-close-iphost-miss2: class
+  wordpress-forms-tls/get-close-iphost-miss3: class
+  wordpress-forms-tls/get-close-license-txt-query-pair: class
+  wordpress-forms-tls/get-close-license-txt-query-word: class
+  wordpress-forms-tls/get-close-login-checkemail: exact
+  wordpress-forms-tls/get-close-login-interim: exact
+  wordpress-forms-tls/get-close-login-logout: exact
+  wordpress-forms-tls/get-close-login-lostpassword: exact
+  wordpress-forms-tls/get-close-login-rand-action: parametric
+  wordpress-forms-tls/get-close-login-redirect-external: exact
+  wordpress-forms-tls/get-close-login-register: exact
+  wordpress-forms-tls/get-close-login-rp-invalid: exact
+  wordpress-forms-tls/get-close-month-2026-01: exact
   wordpress-forms-tls/get-close-nohost-dir: exact
   wordpress-forms-tls/get-close-nohost-err: exact
   wordpress-forms-tls/get-close-nohost-hit: exact
-  wordpress-forms-tls/get-close-nohost-miss1: exact
-  wordpress-forms-tls/get-close-nohost-miss2: exact
-  wordpress-forms-tls/get-close-nohost-miss3: exact
+  wordpress-forms-tls/get-close-nohost-miss1: class
+  wordpress-forms-tls/get-close-nohost-miss2: class
+  wordpress-forms-tls/get-close-nohost-miss3: class
+  wordpress-forms-tls/get-close-oembed-author: exact
+  wordpress-forms-tls/get-close-page-about: exact
+  wordpress-forms-tls/get-close-page-about-embed: exact
+  wordpress-forms-tls/get-close-page-about-feed: exact
+  wordpress-forms-tls/get-close-page-about-no-slash: exact
+  wordpress-forms-tls/get-close-page-contact: exact
+  wordpress-forms-tls/get-close-page-id-2: exact
+  wordpress-forms-tls/get-close-page-id-999: exact
+  wordpress-forms-tls/get-close-paged-2: exact
+  wordpress-forms-tls/get-close-paged-query: exact
+  wordpress-forms-tls/get-close-plugin-absent-all-in-one-wp-migration: exact
+  wordpress-forms-tls/get-close-plugin-absent-duplicator: exact
+  wordpress-forms-tls/get-close-plugin-absent-elementor: exact
+  wordpress-forms-tls/get-close-plugin-absent-jetpack: exact
+  wordpress-forms-tls/get-close-plugin-absent-litespeed-cache: exact
+  wordpress-forms-tls/get-close-plugin-absent-really-simple-ssl: exact
+  wordpress-forms-tls/get-close-plugin-absent-revslider: exact
+  wordpress-forms-tls/get-close-plugin-absent-updraftplus: exact
+  wordpress-forms-tls/get-close-plugin-absent-woocommerce: exact
+  wordpress-forms-tls/get-close-plugin-absent-wp-file-manager: exact
+  wordpress-forms-tls/get-close-plugin-absent-wp-super-cache: exact
+  wordpress-forms-tls/get-close-plugin-absent-wpforms-lite: exact
+  wordpress-forms-tls/get-close-plugin-akismet-php: exact
+  wordpress-forms-tls/get-close-plugin-akismet-readme: exact
+  wordpress-forms-tls/get-close-plugin-cf7-css: exact
+  wordpress-forms-tls/get-close-plugin-cf7-dir: exact
+  wordpress-forms-tls/get-close-plugin-cf7-js: exact
+  wordpress-forms-tls/get-close-plugin-cf7-license: exact
+  wordpress-forms-tls/get-close-plugin-cf7-main: exact
+  wordpress-forms-tls/get-close-plugin-cf7-readme: exact
+  wordpress-forms-tls/get-close-plugin-classic-editor-readme: exact
+  wordpress-forms-tls/get-close-plugin-hello-php: exact
+  wordpress-forms-tls/get-close-plugin-rand-dir: parametric
+  wordpress-forms-tls/get-close-plugin-rand-php: parametric
+  wordpress-forms-tls/get-close-plugin-rand-readme: parametric
+  wordpress-forms-tls/get-close-plugin-yoast-dir: exact
+  wordpress-forms-tls/get-close-plugin-yoast-license: exact
+  wordpress-forms-tls/get-close-plugin-yoast-readme: exact
+  wordpress-forms-tls/get-close-plugins-no-slash: exact
+  wordpress-forms-tls/get-close-post-id-1: exact
+  wordpress-forms-tls/get-close-post-id-10: exact
+  wordpress-forms-tls/get-close-post-id-12: exact
+  wordpress-forms-tls/get-close-post-id-15: exact
+  wordpress-forms-tls/get-close-post-id-2: exact
+  wordpress-forms-tls/get-close-post-id-4: exact
+  wordpress-forms-tls/get-close-post-id-5: exact
+  wordpress-forms-tls/get-close-post-id-8: exact
+  wordpress-forms-tls/get-close-post-id-999: exact
+  wordpress-forms-tls/get-close-post-type-page: exact
+  wordpress-forms-tls/get-close-post-type-rand: parametric
+  wordpress-forms-tls/get-close-preview-1: exact
+  wordpress-forms-tls/get-close-readme-html: class
+  wordpress-forms-tls/get-close-readme-html-query-pair: class
+  wordpress-forms-tls/get-close-readme-html-query-word: class
+  wordpress-forms-tls/get-close-replytocom: exact
+  wordpress-forms-tls/get-close-rest-categories: exact
+  wordpress-forms-tls/get-close-rest-cf7-forms: exact
+  wordpress-forms-tls/get-close-rest-comments: exact
+  wordpress-forms-tls/get-close-rest-envelope: exact
+  wordpress-forms-tls/get-close-rest-index-no-slash: exact
+  wordpress-forms-tls/get-close-rest-index-route: exact
+  wordpress-forms-tls/get-close-rest-jsonp: exact
+  wordpress-forms-tls/get-close-rest-media: exact
+  wordpress-forms-tls/get-close-rest-oembed-xml: exact
+  wordpress-forms-tls/get-close-rest-pages: exact
+  wordpress-forms-tls/get-close-rest-plugins: exact
+  wordpress-forms-tls/get-close-rest-posts: exact
+  wordpress-forms-tls/get-close-rest-posts-1: exact
+  wordpress-forms-tls/get-close-rest-posts-fields: exact
+  wordpress-forms-tls/get-close-rest-rand-endpoint: parametric
+  wordpress-forms-tls/get-close-rest-rand-route: parametric
+  wordpress-forms-tls/get-close-rest-search: exact
+  wordpress-forms-tls/get-close-rest-settings: exact
+  wordpress-forms-tls/get-close-rest-statuses: exact
+  wordpress-forms-tls/get-close-rest-tags: exact
+  wordpress-forms-tls/get-close-rest-taxonomies: exact
+  wordpress-forms-tls/get-close-rest-themes: exact
+  wordpress-forms-tls/get-close-rest-types: exact
+  wordpress-forms-tls/get-close-rest-users: exact
+  wordpress-forms-tls/get-close-rest-users-1: exact
+  wordpress-forms-tls/get-close-rest-users-999: exact
+  wordpress-forms-tls/get-close-rest-users-context-edit: exact
+  wordpress-forms-tls/get-close-rest-users-me: exact
+  wordpress-forms-tls/get-close-rest-users-per-page: exact
+  wordpress-forms-tls/get-close-rest-users-route-param: exact
+  wordpress-forms-tls/get-close-rest-users-search: exact
+  wordpress-forms-tls/get-close-rest-wp-v2: exact
+  wordpress-forms-tls/get-close-rest-yoast-head: exact
+  wordpress-forms-tls/get-close-tag-rand: parametric
+  wordpress-forms-tls/get-close-themes-no-slash: exact
+  wordpress-forms-tls/get-close-uploads-no-slash: exact
+  wordpress-forms-tls/get-close-uploads-year: exact
+  wordpress-forms-tls/get-close-wp-404-dir: parametric
+  wordpress-forms-tls/get-close-wp-404-php: parametric
+  wordpress-forms-tls/get-close-wp-404-png: parametric
+  wordpress-forms-tls/get-close-wp-activate: exact
+  wordpress-forms-tls/get-close-wp-admin-install: exact
+  wordpress-forms-tls/get-close-wp-admin-load-scripts: exact
+  wordpress-forms-tls/get-close-wp-admin-load-styles: exact
+  wordpress-forms-tls/get-close-wp-admin-login-css: exact
+  wordpress-forms-tls/get-close-wp-admin-setup-config: exact
+  wordpress-forms-tls/get-close-wp-admin-slash: exact
+  wordpress-forms-tls/get-close-wp-admin-upgrade: exact
+  wordpress-forms-tls/get-close-wp-author-sitemap: exact
+  wordpress-forms-tls/get-close-wp-block-css: class
+  wordpress-forms-tls/get-close-wp-blog-header: exact
+  wordpress-forms-tls/get-close-wp-category-sitemap: exact
+  wordpress-forms-tls/get-close-wp-comments-feed: exact
+  wordpress-forms-tls/get-close-wp-config: exact
+  wordpress-forms-tls/get-close-wp-config-bak: exact
+  wordpress-forms-tls/get-close-wp-config-swp: exact
+  wordpress-forms-tls/get-close-wp-config-tilde: exact
+  wordpress-forms-tls/get-close-wp-content-dir: exact
+  wordpress-forms-tls/get-close-wp-content-themes-astra-style-css-query-pair: class
+  wordpress-forms-tls/get-close-wp-content-themes-astra-style-css-query-word: class
+  wordpress-forms-tls/get-close-wp-core-sitemap: exact
+  wordpress-forms-tls/get-close-wp-cron: exact
+  wordpress-forms-tls/get-close-wp-debug-log: exact
+  wordpress-forms-tls/get-close-wp-favicon: exact
+  wordpress-forms-tls/get-close-wp-feed-atom: exact
+  wordpress-forms-tls/get-close-wp-feed-query: exact
+  wordpress-forms-tls/get-close-wp-feed-rdf: exact
+  wordpress-forms-tls/get-close-wp-includes-css-dist-block-library-style-min-css-query-pair: class
+  wordpress-forms-tls/get-close-wp-includes-css-dist-block-library-style-min-css-query-word: class
+  wordpress-forms-tls/get-close-wp-includes-dir: exact
+  wordpress-forms-tls/get-close-wp-includes-js-jquery-jquery-min-js-query-pair: class
+  wordpress-forms-tls/get-close-wp-includes-js-jquery-jquery-min-js-query-word: class
+  wordpress-forms-tls/get-close-wp-jquery: class
+  wordpress-forms-tls/get-close-wp-json-slash: exact
+  wordpress-forms-tls/get-close-wp-languages-dir: exact
+  wordpress-forms-tls/get-close-wp-license: class
+  wordpress-forms-tls/get-close-wp-links-opml: exact
+  wordpress-forms-tls/get-close-wp-load: exact
+  wordpress-forms-tls/get-close-wp-login-php: exact
+  wordpress-forms-tls/get-close-wp-mail: exact
+  wordpress-forms-tls/get-close-wp-mu-plugins-dir: exact
+  wordpress-forms-tls/get-close-wp-page-sitemap: exact
+  wordpress-forms-tls/get-close-wp-plugins-dir: exact
+  wordpress-forms-tls/get-close-wp-post-sitemap: exact
+  wordpress-forms-tls/get-close-wp-robots: exact
+  wordpress-forms-tls/get-close-wp-rsd: exact
+  wordpress-forms-tls/get-close-wp-search: exact
+  wordpress-forms-tls/get-close-wp-search-rand: parametric
+  wordpress-forms-tls/get-close-wp-search-reflect: exact
+  wordpress-forms-tls/get-close-wp-settings: exact
+  wordpress-forms-tls/get-close-wp-signup: exact
+  wordpress-forms-tls/get-close-wp-sitemap-index: exact
+  wordpress-forms-tls/get-close-wp-sitemap-xml: exact
+  wordpress-forms-tls/get-close-wp-sitemap-xsl: exact
+  wordpress-forms-tls/get-close-wp-theme-bundled: exact
+  wordpress-forms-tls/get-close-wp-theme-rand: parametric
+  wordpress-forms-tls/get-close-wp-theme-readme: exact
+  wordpress-forms-tls/get-close-wp-theme-style: class
+  wordpress-forms-tls/get-close-wp-themes-dir: exact
+  wordpress-forms-tls/get-close-wp-trackback: exact
+  wordpress-forms-tls/get-close-wp-upgrade-dir: exact
+  wordpress-forms-tls/get-close-wp-uploads-dir: exact
+  wordpress-forms-tls/get-close-wp-version-php: exact
+  wordpress-forms-tls/get-close-wp-wlwmanifest: exact
+  wordpress-forms-tls/get-close-year-1999: exact
+  wordpress-forms-tls/get-close-year-2024: exact
+  wordpress-forms-tls/get-close-year-2026: exact
   wordpress-forms-tls/get-ka-10-dir: exact
-  wordpress-forms-tls/get-ka-10-err: exact
-  wordpress-forms-tls/get-ka-10-err2: exact
-  wordpress-forms-tls/get-ka-10-err3: exact
+  wordpress-forms-tls/get-ka-10-err: class
+  wordpress-forms-tls/get-ka-10-err2: class
+  wordpress-forms-tls/get-ka-10-err3: class
   wordpress-forms-tls/get-ka-10-hit: exact
-  wordpress-forms-tls/get-ka-10-miss1: exact
-  wordpress-forms-tls/get-ka-10-miss2: exact
-  wordpress-forms-tls/get-ka-10-miss3: exact
+  wordpress-forms-tls/get-ka-10-miss1: class
+  wordpress-forms-tls/get-ka-10-miss2: class
+  wordpress-forms-tls/get-ka-10-miss3: class
   wordpress-forms-tls/get-ka-10-nohost-hit: exact
-  wordpress-forms-tls/get-ka-10-nohost-miss1: exact
-  wordpress-forms-tls/get-ka-10-nohost-miss2: exact
-  wordpress-forms-tls/get-ka-10-nohost-miss3: exact
+  wordpress-forms-tls/get-ka-10-nohost-miss1: class
+  wordpress-forms-tls/get-ka-10-nohost-miss2: class
+  wordpress-forms-tls/get-ka-10-nohost-miss3: class
   wordpress-forms-tls/get-ka-11-dir: exact
-  wordpress-forms-tls/get-ka-11-err: exact
-  wordpress-forms-tls/get-ka-11-err2: exact
-  wordpress-forms-tls/get-ka-11-err3: exact
+  wordpress-forms-tls/get-ka-11-err: class
+  wordpress-forms-tls/get-ka-11-err2: class
+  wordpress-forms-tls/get-ka-11-err3: class
   wordpress-forms-tls/get-ka-11-hit: exact
-  wordpress-forms-tls/get-ka-11-miss1: exact
-  wordpress-forms-tls/get-ka-11-miss2: exact
-  wordpress-forms-tls/get-ka-11-miss3: exact
+  wordpress-forms-tls/get-ka-11-miss1: class
+  wordpress-forms-tls/get-ka-11-miss2: class
+  wordpress-forms-tls/get-ka-11-miss3: class
+  wordpress-forms-tls/get-ka-admin-authorize-app: exact
+  wordpress-forms-tls/get-ka-admin-options: exact
+  wordpress-forms-tls/get-ka-admin-plugins: exact
+  wordpress-forms-tls/get-ka-admin-post-unauth: exact
+  wordpress-forms-tls/get-ka-admin-profile: exact
+  wordpress-forms-tls/get-ka-admin-users: exact
+  wordpress-forms-tls/get-ka-ajax-get: exact
+  wordpress-forms-tls/get-ka-attachment-id-1: exact
+  wordpress-forms-tls/get-ka-author-1: exact
+  wordpress-forms-tls/get-ka-author-2: exact
+  wordpress-forms-tls/get-ka-author-3: exact
+  wordpress-forms-tls/get-ka-author-4: exact
+  wordpress-forms-tls/get-ka-author-5: exact
+  wordpress-forms-tls/get-ka-author-6: exact
+  wordpress-forms-tls/get-ka-author-7: exact
+  wordpress-forms-tls/get-ka-author-99: exact
+  wordpress-forms-tls/get-ka-author-non-numeric: exact
+  wordpress-forms-tls/get-ka-author-rand-slug: parametric
+  wordpress-forms-tls/get-ka-author-zero: exact
+  wordpress-forms-tls/get-ka-cat-1: exact
+  wordpress-forms-tls/get-ka-cat-999: exact
+  wordpress-forms-tls/get-ka-category-rand: class
+  wordpress-forms-tls/get-ka-comments-post-get: exact
+  wordpress-forms-tls/get-ka-day-archive: exact
   wordpress-forms-tls/get-ka-favicon-ico: exact
   wordpress-forms-tls/get-ka-feed-slash: exact
+  wordpress-forms-tls/get-ka-index-php-p: exact
+  wordpress-forms-tls/get-ka-index-php-path-info: exact
+  wordpress-forms-tls/get-ka-license-txt-query-pair: parametric
+  wordpress-forms-tls/get-ka-login-checkemail: exact
+  wordpress-forms-tls/get-ka-login-interim: exact
+  wordpress-forms-tls/get-ka-login-logout: exact
+  wordpress-forms-tls/get-ka-login-lostpassword: exact
+  wordpress-forms-tls/get-ka-login-rand-action: parametric
+  wordpress-forms-tls/get-ka-login-redirect-external: exact
+  wordpress-forms-tls/get-ka-login-register: exact
+  wordpress-forms-tls/get-ka-login-rp-invalid: exact
+  wordpress-forms-tls/get-ka-month-2026-01: exact
+  wordpress-forms-tls/get-ka-oembed-author: exact
+  wordpress-forms-tls/get-ka-page-about: exact
+  wordpress-forms-tls/get-ka-page-about-embed: exact
+  wordpress-forms-tls/get-ka-page-about-feed: exact
+  wordpress-forms-tls/get-ka-page-about-no-slash: exact
+  wordpress-forms-tls/get-ka-page-contact: exact
+  wordpress-forms-tls/get-ka-page-id-2: exact
+  wordpress-forms-tls/get-ka-page-id-999: exact
+  wordpress-forms-tls/get-ka-paged-2: exact
+  wordpress-forms-tls/get-ka-paged-query: exact
+  wordpress-forms-tls/get-ka-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms-tls/get-ka-plugin-absent-duplicator: class
+  wordpress-forms-tls/get-ka-plugin-absent-elementor: class
+  wordpress-forms-tls/get-ka-plugin-absent-jetpack: class
+  wordpress-forms-tls/get-ka-plugin-absent-litespeed-cache: class
+  wordpress-forms-tls/get-ka-plugin-absent-really-simple-ssl: class
+  wordpress-forms-tls/get-ka-plugin-absent-revslider: class
+  wordpress-forms-tls/get-ka-plugin-absent-updraftplus: class
+  wordpress-forms-tls/get-ka-plugin-absent-woocommerce: class
+  wordpress-forms-tls/get-ka-plugin-absent-wp-file-manager: class
+  wordpress-forms-tls/get-ka-plugin-absent-wp-super-cache: class
+  wordpress-forms-tls/get-ka-plugin-absent-wpforms-lite: class
+  wordpress-forms-tls/get-ka-plugin-akismet-php: exact
+  wordpress-forms-tls/get-ka-plugin-akismet-readme: exact
+  wordpress-forms-tls/get-ka-plugin-cf7-css: exact
+  wordpress-forms-tls/get-ka-plugin-cf7-dir: exact
+  wordpress-forms-tls/get-ka-plugin-cf7-js: exact
+  wordpress-forms-tls/get-ka-plugin-cf7-license: exact
+  wordpress-forms-tls/get-ka-plugin-cf7-main: exact
+  wordpress-forms-tls/get-ka-plugin-cf7-readme: exact
+  wordpress-forms-tls/get-ka-plugin-classic-editor-readme: exact
+  wordpress-forms-tls/get-ka-plugin-hello-php: exact
+  wordpress-forms-tls/get-ka-plugin-rand-dir: class
+  wordpress-forms-tls/get-ka-plugin-rand-php: class
+  wordpress-forms-tls/get-ka-plugin-rand-readme: class
+  wordpress-forms-tls/get-ka-plugin-yoast-dir: exact
+  wordpress-forms-tls/get-ka-plugin-yoast-license: exact
+  wordpress-forms-tls/get-ka-plugin-yoast-readme: exact
+  wordpress-forms-tls/get-ka-plugins-no-slash: exact
+  wordpress-forms-tls/get-ka-post-id-1: exact
+  wordpress-forms-tls/get-ka-post-id-10: exact
+  wordpress-forms-tls/get-ka-post-id-12: exact
+  wordpress-forms-tls/get-ka-post-id-15: exact
+  wordpress-forms-tls/get-ka-post-id-2: exact
+  wordpress-forms-tls/get-ka-post-id-4: exact
+  wordpress-forms-tls/get-ka-post-id-5: exact
+  wordpress-forms-tls/get-ka-post-id-8: exact
+  wordpress-forms-tls/get-ka-post-id-999: exact
+  wordpress-forms-tls/get-ka-post-type-page: exact
+  wordpress-forms-tls/get-ka-post-type-rand: parametric
+  wordpress-forms-tls/get-ka-preview-1: exact
   wordpress-forms-tls/get-ka-readme-html: exact
+  wordpress-forms-tls/get-ka-readme-html-query-pair: parametric
+  wordpress-forms-tls/get-ka-replytocom: exact
+  wordpress-forms-tls/get-ka-rest-categories: exact
+  wordpress-forms-tls/get-ka-rest-cf7-forms: exact
+  wordpress-forms-tls/get-ka-rest-comments: exact
+  wordpress-forms-tls/get-ka-rest-envelope: exact
+  wordpress-forms-tls/get-ka-rest-index-no-slash: exact
+  wordpress-forms-tls/get-ka-rest-index-route: exact
+  wordpress-forms-tls/get-ka-rest-jsonp: exact
+  wordpress-forms-tls/get-ka-rest-media: exact
+  wordpress-forms-tls/get-ka-rest-oembed-xml: exact
+  wordpress-forms-tls/get-ka-rest-pages: exact
+  wordpress-forms-tls/get-ka-rest-plugins: exact
+  wordpress-forms-tls/get-ka-rest-posts: exact
+  wordpress-forms-tls/get-ka-rest-posts-1: exact
+  wordpress-forms-tls/get-ka-rest-posts-fields: exact
+  wordpress-forms-tls/get-ka-rest-rand-endpoint: parametric
+  wordpress-forms-tls/get-ka-rest-rand-route: parametric
+  wordpress-forms-tls/get-ka-rest-search: exact
+  wordpress-forms-tls/get-ka-rest-settings: exact
+  wordpress-forms-tls/get-ka-rest-statuses: exact
+  wordpress-forms-tls/get-ka-rest-tags: exact
+  wordpress-forms-tls/get-ka-rest-taxonomies: exact
+  wordpress-forms-tls/get-ka-rest-themes: exact
+  wordpress-forms-tls/get-ka-rest-types: exact
+  wordpress-forms-tls/get-ka-rest-users: exact
+  wordpress-forms-tls/get-ka-rest-users-1: exact
+  wordpress-forms-tls/get-ka-rest-users-999: exact
+  wordpress-forms-tls/get-ka-rest-users-context-edit: exact
+  wordpress-forms-tls/get-ka-rest-users-me: exact
+  wordpress-forms-tls/get-ka-rest-users-per-page: exact
+  wordpress-forms-tls/get-ka-rest-users-route-param: exact
+  wordpress-forms-tls/get-ka-rest-users-search: exact
+  wordpress-forms-tls/get-ka-rest-wp-v2: exact
+  wordpress-forms-tls/get-ka-rest-yoast-head: exact
   wordpress-forms-tls/get-ka-robots-txt: exact
+  wordpress-forms-tls/get-ka-tag-rand: parametric
+  wordpress-forms-tls/get-ka-themes-no-slash: exact
+  wordpress-forms-tls/get-ka-uploads-no-slash: exact
+  wordpress-forms-tls/get-ka-uploads-year: exact
+  wordpress-forms-tls/get-ka-wp-404-dir: class
+  wordpress-forms-tls/get-ka-wp-404-php: class
+  wordpress-forms-tls/get-ka-wp-404-png: class
+  wordpress-forms-tls/get-ka-wp-activate: exact
+  wordpress-forms-tls/get-ka-wp-admin-install: exact
+  wordpress-forms-tls/get-ka-wp-admin-load-scripts: exact
+  wordpress-forms-tls/get-ka-wp-admin-load-styles: exact
+  wordpress-forms-tls/get-ka-wp-admin-login-css: exact
+  wordpress-forms-tls/get-ka-wp-admin-setup-config: exact
   wordpress-forms-tls/get-ka-wp-admin-slash: exact
+  wordpress-forms-tls/get-ka-wp-admin-upgrade: exact
+  wordpress-forms-tls/get-ka-wp-author-sitemap: exact
+  wordpress-forms-tls/get-ka-wp-block-css: exact
+  wordpress-forms-tls/get-ka-wp-blog-header: exact
+  wordpress-forms-tls/get-ka-wp-category-sitemap: exact
+  wordpress-forms-tls/get-ka-wp-comments-feed: exact
+  wordpress-forms-tls/get-ka-wp-config: exact
+  wordpress-forms-tls/get-ka-wp-config-bak: exact
+  wordpress-forms-tls/get-ka-wp-config-swp: exact
+  wordpress-forms-tls/get-ka-wp-config-tilde: exact
+  wordpress-forms-tls/get-ka-wp-content-dir: exact
+  wordpress-forms-tls/get-ka-wp-content-themes-astra-style-css-query-pair: parametric
   wordpress-forms-tls/get-ka-wp-content-uploads: exact
+  wordpress-forms-tls/get-ka-wp-core-sitemap: exact
+  wordpress-forms-tls/get-ka-wp-cron: exact
   wordpress-forms-tls/get-ka-wp-cron-php: exact
+  wordpress-forms-tls/get-ka-wp-debug-log: exact
+  wordpress-forms-tls/get-ka-wp-favicon: exact
+  wordpress-forms-tls/get-ka-wp-feed-atom: exact
+  wordpress-forms-tls/get-ka-wp-feed-query: exact
+  wordpress-forms-tls/get-ka-wp-feed-rdf: exact
+  wordpress-forms-tls/get-ka-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms-tls/get-ka-wp-includes-dir: exact
+  wordpress-forms-tls/get-ka-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms-tls/get-ka-wp-jquery: exact
   wordpress-forms-tls/get-ka-wp-json-slash: exact
+  wordpress-forms-tls/get-ka-wp-languages-dir: exact
+  wordpress-forms-tls/get-ka-wp-license: exact
+  wordpress-forms-tls/get-ka-wp-links-opml: exact
+  wordpress-forms-tls/get-ka-wp-load: exact
   wordpress-forms-tls/get-ka-wp-login-php: exact
+  wordpress-forms-tls/get-ka-wp-mail: exact
+  wordpress-forms-tls/get-ka-wp-mu-plugins-dir: exact
+  wordpress-forms-tls/get-ka-wp-page-sitemap: exact
+  wordpress-forms-tls/get-ka-wp-plugins-dir: exact
+  wordpress-forms-tls/get-ka-wp-post-sitemap: exact
+  wordpress-forms-tls/get-ka-wp-robots: exact
+  wordpress-forms-tls/get-ka-wp-rsd: exact
+  wordpress-forms-tls/get-ka-wp-search: exact
+  wordpress-forms-tls/get-ka-wp-search-rand: parametric
+  wordpress-forms-tls/get-ka-wp-search-reflect: exact
+  wordpress-forms-tls/get-ka-wp-settings: exact
+  wordpress-forms-tls/get-ka-wp-signup: exact
+  wordpress-forms-tls/get-ka-wp-sitemap-index: exact
+  wordpress-forms-tls/get-ka-wp-sitemap-xml: exact
+  wordpress-forms-tls/get-ka-wp-sitemap-xsl: exact
+  wordpress-forms-tls/get-ka-wp-theme-bundled: exact
+  wordpress-forms-tls/get-ka-wp-theme-rand: class
+  wordpress-forms-tls/get-ka-wp-theme-readme: exact
+  wordpress-forms-tls/get-ka-wp-theme-style: exact
+  wordpress-forms-tls/get-ka-wp-themes-dir: exact
+  wordpress-forms-tls/get-ka-wp-trackback: exact
+  wordpress-forms-tls/get-ka-wp-upgrade-dir: exact
+  wordpress-forms-tls/get-ka-wp-uploads-dir: exact
+  wordpress-forms-tls/get-ka-wp-version-php: exact
+  wordpress-forms-tls/get-ka-wp-wlwmanifest: exact
+  wordpress-forms-tls/get-ka-year-1999: exact
+  wordpress-forms-tls/get-ka-year-2024: exact
+  wordpress-forms-tls/get-ka-year-2026: exact
   wordpress-forms-tls/head-absent-10-dir: exact
   wordpress-forms-tls/head-absent-10-err: exact
   wordpress-forms-tls/head-absent-10-hit: exact
@@ -548,28 +1394,218 @@ tiers:
   wordpress-forms-tls/head-absent-10-miss2: class
   wordpress-forms-tls/head-absent-10-miss3: class
   wordpress-forms-tls/head-absent-10-nohost-hit: exact
-  wordpress-forms-tls/head-absent-10-nohost-miss1: exact
-  wordpress-forms-tls/head-absent-10-nohost-miss2: exact
-  wordpress-forms-tls/head-absent-10-nohost-miss3: exact
+  wordpress-forms-tls/head-absent-10-nohost-miss1: class
+  wordpress-forms-tls/head-absent-10-nohost-miss2: class
+  wordpress-forms-tls/head-absent-10-nohost-miss3: class
   wordpress-forms-tls/head-absent-11-dir: exact
   wordpress-forms-tls/head-absent-11-err: exact
   wordpress-forms-tls/head-absent-11-hit: exact
   wordpress-forms-tls/head-absent-11-miss1: class
   wordpress-forms-tls/head-absent-11-miss2: class
   wordpress-forms-tls/head-absent-11-miss3: class
+  wordpress-forms-tls/head-absent-admin-authorize-app: exact
+  wordpress-forms-tls/head-absent-admin-options: exact
+  wordpress-forms-tls/head-absent-admin-plugins: exact
+  wordpress-forms-tls/head-absent-admin-post-unauth: exact
+  wordpress-forms-tls/head-absent-admin-profile: exact
+  wordpress-forms-tls/head-absent-admin-users: exact
+  wordpress-forms-tls/head-absent-ajax-get: exact
+  wordpress-forms-tls/head-absent-attachment-id-1: exact
+  wordpress-forms-tls/head-absent-author-1: exact
+  wordpress-forms-tls/head-absent-author-2: exact
+  wordpress-forms-tls/head-absent-author-3: exact
+  wordpress-forms-tls/head-absent-author-4: exact
+  wordpress-forms-tls/head-absent-author-5: exact
+  wordpress-forms-tls/head-absent-author-6: exact
+  wordpress-forms-tls/head-absent-author-7: exact
+  wordpress-forms-tls/head-absent-author-99: exact
+  wordpress-forms-tls/head-absent-author-non-numeric: exact
+  wordpress-forms-tls/head-absent-author-rand-slug: parametric
+  wordpress-forms-tls/head-absent-author-zero: exact
+  wordpress-forms-tls/head-absent-cat-1: exact
+  wordpress-forms-tls/head-absent-cat-999: exact
+  wordpress-forms-tls/head-absent-category-rand: class
+  wordpress-forms-tls/head-absent-comments-post-get: exact
+  wordpress-forms-tls/head-absent-day-archive: exact
   wordpress-forms-tls/head-absent-feed-slash: exact
+  wordpress-forms-tls/head-absent-index-php-p: exact
+  wordpress-forms-tls/head-absent-index-php-path-info: exact
   wordpress-forms-tls/head-absent-iphost-hit: exact
   wordpress-forms-tls/head-absent-iphost-miss1: class
   wordpress-forms-tls/head-absent-iphost-miss2: class
   wordpress-forms-tls/head-absent-iphost-miss3: class
+  wordpress-forms-tls/head-absent-license-txt-query-pair: parametric
+  wordpress-forms-tls/head-absent-login-checkemail: exact
+  wordpress-forms-tls/head-absent-login-interim: exact
+  wordpress-forms-tls/head-absent-login-logout: exact
+  wordpress-forms-tls/head-absent-login-lostpassword: exact
+  wordpress-forms-tls/head-absent-login-rand-action: parametric
+  wordpress-forms-tls/head-absent-login-redirect-external: exact
+  wordpress-forms-tls/head-absent-login-register: exact
+  wordpress-forms-tls/head-absent-login-rp-invalid: exact
+  wordpress-forms-tls/head-absent-month-2026-01: exact
   wordpress-forms-tls/head-absent-nohost-hit: exact
   wordpress-forms-tls/head-absent-nohost-miss1: class
   wordpress-forms-tls/head-absent-nohost-miss2: class
   wordpress-forms-tls/head-absent-nohost-miss3: class
+  wordpress-forms-tls/head-absent-oembed-author: exact
+  wordpress-forms-tls/head-absent-page-about: exact
+  wordpress-forms-tls/head-absent-page-about-embed: exact
+  wordpress-forms-tls/head-absent-page-about-feed: exact
+  wordpress-forms-tls/head-absent-page-about-no-slash: exact
+  wordpress-forms-tls/head-absent-page-contact: exact
+  wordpress-forms-tls/head-absent-page-id-2: exact
+  wordpress-forms-tls/head-absent-page-id-999: exact
+  wordpress-forms-tls/head-absent-paged-2: exact
+  wordpress-forms-tls/head-absent-paged-query: exact
+  wordpress-forms-tls/head-absent-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms-tls/head-absent-plugin-absent-duplicator: class
+  wordpress-forms-tls/head-absent-plugin-absent-elementor: class
+  wordpress-forms-tls/head-absent-plugin-absent-jetpack: class
+  wordpress-forms-tls/head-absent-plugin-absent-litespeed-cache: class
+  wordpress-forms-tls/head-absent-plugin-absent-really-simple-ssl: class
+  wordpress-forms-tls/head-absent-plugin-absent-revslider: class
+  wordpress-forms-tls/head-absent-plugin-absent-updraftplus: class
+  wordpress-forms-tls/head-absent-plugin-absent-woocommerce: class
+  wordpress-forms-tls/head-absent-plugin-absent-wp-file-manager: class
+  wordpress-forms-tls/head-absent-plugin-absent-wp-super-cache: class
+  wordpress-forms-tls/head-absent-plugin-absent-wpforms-lite: class
+  wordpress-forms-tls/head-absent-plugin-akismet-php: exact
+  wordpress-forms-tls/head-absent-plugin-akismet-readme: exact
+  wordpress-forms-tls/head-absent-plugin-cf7-css: exact
+  wordpress-forms-tls/head-absent-plugin-cf7-dir: exact
+  wordpress-forms-tls/head-absent-plugin-cf7-js: exact
+  wordpress-forms-tls/head-absent-plugin-cf7-license: exact
+  wordpress-forms-tls/head-absent-plugin-cf7-main: exact
+  wordpress-forms-tls/head-absent-plugin-cf7-readme: exact
+  wordpress-forms-tls/head-absent-plugin-classic-editor-readme: exact
+  wordpress-forms-tls/head-absent-plugin-hello-php: exact
+  wordpress-forms-tls/head-absent-plugin-rand-dir: class
+  wordpress-forms-tls/head-absent-plugin-rand-php: class
+  wordpress-forms-tls/head-absent-plugin-rand-readme: class
+  wordpress-forms-tls/head-absent-plugin-yoast-dir: exact
+  wordpress-forms-tls/head-absent-plugin-yoast-license: exact
+  wordpress-forms-tls/head-absent-plugin-yoast-readme: exact
+  wordpress-forms-tls/head-absent-plugins-no-slash: exact
+  wordpress-forms-tls/head-absent-post-id-1: exact
+  wordpress-forms-tls/head-absent-post-id-10: exact
+  wordpress-forms-tls/head-absent-post-id-12: exact
+  wordpress-forms-tls/head-absent-post-id-15: exact
+  wordpress-forms-tls/head-absent-post-id-2: exact
+  wordpress-forms-tls/head-absent-post-id-4: exact
+  wordpress-forms-tls/head-absent-post-id-5: exact
+  wordpress-forms-tls/head-absent-post-id-8: exact
+  wordpress-forms-tls/head-absent-post-id-999: exact
+  wordpress-forms-tls/head-absent-post-type-page: exact
+  wordpress-forms-tls/head-absent-post-type-rand: parametric
+  wordpress-forms-tls/head-absent-preview-1: exact
   wordpress-forms-tls/head-absent-readme-html: exact
+  wordpress-forms-tls/head-absent-readme-html-query-pair: parametric
+  wordpress-forms-tls/head-absent-replytocom: exact
+  wordpress-forms-tls/head-absent-rest-categories: exact
+  wordpress-forms-tls/head-absent-rest-cf7-forms: exact
+  wordpress-forms-tls/head-absent-rest-comments: exact
+  wordpress-forms-tls/head-absent-rest-envelope: exact
+  wordpress-forms-tls/head-absent-rest-index-no-slash: exact
+  wordpress-forms-tls/head-absent-rest-index-route: exact
+  wordpress-forms-tls/head-absent-rest-jsonp: exact
+  wordpress-forms-tls/head-absent-rest-media: exact
+  wordpress-forms-tls/head-absent-rest-oembed-xml: exact
+  wordpress-forms-tls/head-absent-rest-pages: exact
+  wordpress-forms-tls/head-absent-rest-plugins: exact
+  wordpress-forms-tls/head-absent-rest-posts: exact
+  wordpress-forms-tls/head-absent-rest-posts-1: exact
+  wordpress-forms-tls/head-absent-rest-posts-fields: exact
+  wordpress-forms-tls/head-absent-rest-rand-endpoint: parametric
+  wordpress-forms-tls/head-absent-rest-rand-route: parametric
+  wordpress-forms-tls/head-absent-rest-search: exact
+  wordpress-forms-tls/head-absent-rest-settings: exact
+  wordpress-forms-tls/head-absent-rest-statuses: exact
+  wordpress-forms-tls/head-absent-rest-tags: exact
+  wordpress-forms-tls/head-absent-rest-taxonomies: exact
+  wordpress-forms-tls/head-absent-rest-themes: exact
+  wordpress-forms-tls/head-absent-rest-types: exact
+  wordpress-forms-tls/head-absent-rest-users: exact
+  wordpress-forms-tls/head-absent-rest-users-1: exact
+  wordpress-forms-tls/head-absent-rest-users-999: exact
+  wordpress-forms-tls/head-absent-rest-users-context-edit: exact
+  wordpress-forms-tls/head-absent-rest-users-me: exact
+  wordpress-forms-tls/head-absent-rest-users-per-page: exact
+  wordpress-forms-tls/head-absent-rest-users-route-param: exact
+  wordpress-forms-tls/head-absent-rest-users-search: exact
+  wordpress-forms-tls/head-absent-rest-wp-v2: exact
+  wordpress-forms-tls/head-absent-rest-yoast-head: exact
+  wordpress-forms-tls/head-absent-tag-rand: parametric
+  wordpress-forms-tls/head-absent-themes-no-slash: exact
+  wordpress-forms-tls/head-absent-uploads-no-slash: exact
+  wordpress-forms-tls/head-absent-uploads-year: exact
+  wordpress-forms-tls/head-absent-wp-404-dir: class
+  wordpress-forms-tls/head-absent-wp-404-php: class
+  wordpress-forms-tls/head-absent-wp-404-png: class
+  wordpress-forms-tls/head-absent-wp-activate: exact
+  wordpress-forms-tls/head-absent-wp-admin-install: exact
+  wordpress-forms-tls/head-absent-wp-admin-load-scripts: exact
+  wordpress-forms-tls/head-absent-wp-admin-load-styles: exact
+  wordpress-forms-tls/head-absent-wp-admin-login-css: exact
+  wordpress-forms-tls/head-absent-wp-admin-setup-config: exact
   wordpress-forms-tls/head-absent-wp-admin-slash: exact
+  wordpress-forms-tls/head-absent-wp-admin-upgrade: exact
+  wordpress-forms-tls/head-absent-wp-author-sitemap: exact
+  wordpress-forms-tls/head-absent-wp-block-css: exact
+  wordpress-forms-tls/head-absent-wp-blog-header: exact
+  wordpress-forms-tls/head-absent-wp-category-sitemap: exact
+  wordpress-forms-tls/head-absent-wp-comments-feed: exact
+  wordpress-forms-tls/head-absent-wp-config: exact
+  wordpress-forms-tls/head-absent-wp-config-bak: exact
+  wordpress-forms-tls/head-absent-wp-config-swp: exact
+  wordpress-forms-tls/head-absent-wp-config-tilde: exact
+  wordpress-forms-tls/head-absent-wp-content-dir: exact
+  wordpress-forms-tls/head-absent-wp-content-themes-astra-style-css-query-pair: parametric
+  wordpress-forms-tls/head-absent-wp-core-sitemap: exact
+  wordpress-forms-tls/head-absent-wp-cron: exact
+  wordpress-forms-tls/head-absent-wp-debug-log: exact
+  wordpress-forms-tls/head-absent-wp-favicon: exact
+  wordpress-forms-tls/head-absent-wp-feed-atom: exact
+  wordpress-forms-tls/head-absent-wp-feed-query: exact
+  wordpress-forms-tls/head-absent-wp-feed-rdf: exact
+  wordpress-forms-tls/head-absent-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms-tls/head-absent-wp-includes-dir: exact
+  wordpress-forms-tls/head-absent-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms-tls/head-absent-wp-jquery: exact
   wordpress-forms-tls/head-absent-wp-json-slash: exact
+  wordpress-forms-tls/head-absent-wp-languages-dir: exact
+  wordpress-forms-tls/head-absent-wp-license: exact
+  wordpress-forms-tls/head-absent-wp-links-opml: exact
+  wordpress-forms-tls/head-absent-wp-load: exact
   wordpress-forms-tls/head-absent-wp-login-php: exact
+  wordpress-forms-tls/head-absent-wp-mail: exact
+  wordpress-forms-tls/head-absent-wp-mu-plugins-dir: exact
+  wordpress-forms-tls/head-absent-wp-page-sitemap: exact
+  wordpress-forms-tls/head-absent-wp-plugins-dir: exact
+  wordpress-forms-tls/head-absent-wp-post-sitemap: exact
+  wordpress-forms-tls/head-absent-wp-robots: exact
+  wordpress-forms-tls/head-absent-wp-rsd: exact
+  wordpress-forms-tls/head-absent-wp-search: class
+  wordpress-forms-tls/head-absent-wp-search-rand: class
+  wordpress-forms-tls/head-absent-wp-search-reflect: class
+  wordpress-forms-tls/head-absent-wp-settings: exact
+  wordpress-forms-tls/head-absent-wp-signup: exact
+  wordpress-forms-tls/head-absent-wp-sitemap-index: exact
+  wordpress-forms-tls/head-absent-wp-sitemap-xml: exact
+  wordpress-forms-tls/head-absent-wp-sitemap-xsl: exact
+  wordpress-forms-tls/head-absent-wp-theme-bundled: exact
+  wordpress-forms-tls/head-absent-wp-theme-rand: class
+  wordpress-forms-tls/head-absent-wp-theme-readme: exact
+  wordpress-forms-tls/head-absent-wp-theme-style: exact
+  wordpress-forms-tls/head-absent-wp-themes-dir: exact
+  wordpress-forms-tls/head-absent-wp-trackback: exact
+  wordpress-forms-tls/head-absent-wp-upgrade-dir: exact
+  wordpress-forms-tls/head-absent-wp-uploads-dir: exact
+  wordpress-forms-tls/head-absent-wp-version-php: exact
+  wordpress-forms-tls/head-absent-wp-wlwmanifest: exact
+  wordpress-forms-tls/head-absent-year-1999: exact
+  wordpress-forms-tls/head-absent-year-2024: exact
+  wordpress-forms-tls/head-absent-year-2026: exact
   wordpress-forms-tls/head-close-10-dir: exact
   wordpress-forms-tls/head-close-10-err: exact
   wordpress-forms-tls/head-close-10-hit: exact
@@ -582,11 +1618,201 @@ tiers:
   wordpress-forms-tls/head-close-11-miss1: class
   wordpress-forms-tls/head-close-11-miss2: class
   wordpress-forms-tls/head-close-11-miss3: class
+  wordpress-forms-tls/head-close-admin-authorize-app: exact
+  wordpress-forms-tls/head-close-admin-options: exact
+  wordpress-forms-tls/head-close-admin-plugins: exact
+  wordpress-forms-tls/head-close-admin-post-unauth: exact
+  wordpress-forms-tls/head-close-admin-profile: exact
+  wordpress-forms-tls/head-close-admin-users: exact
+  wordpress-forms-tls/head-close-ajax-get: exact
+  wordpress-forms-tls/head-close-attachment-id-1: exact
+  wordpress-forms-tls/head-close-author-1: exact
+  wordpress-forms-tls/head-close-author-2: exact
+  wordpress-forms-tls/head-close-author-3: exact
+  wordpress-forms-tls/head-close-author-4: exact
+  wordpress-forms-tls/head-close-author-5: exact
+  wordpress-forms-tls/head-close-author-6: exact
+  wordpress-forms-tls/head-close-author-7: exact
+  wordpress-forms-tls/head-close-author-99: exact
+  wordpress-forms-tls/head-close-author-non-numeric: exact
+  wordpress-forms-tls/head-close-author-rand-slug: parametric
+  wordpress-forms-tls/head-close-author-zero: exact
+  wordpress-forms-tls/head-close-cat-1: exact
+  wordpress-forms-tls/head-close-cat-999: exact
+  wordpress-forms-tls/head-close-category-rand: class
+  wordpress-forms-tls/head-close-comments-post-get: exact
+  wordpress-forms-tls/head-close-day-archive: exact
   wordpress-forms-tls/head-close-feed-slash: exact
+  wordpress-forms-tls/head-close-index-php-p: exact
+  wordpress-forms-tls/head-close-index-php-path-info: exact
+  wordpress-forms-tls/head-close-license-txt-query-word: parametric
+  wordpress-forms-tls/head-close-login-checkemail: exact
+  wordpress-forms-tls/head-close-login-interim: exact
+  wordpress-forms-tls/head-close-login-logout: exact
+  wordpress-forms-tls/head-close-login-lostpassword: exact
+  wordpress-forms-tls/head-close-login-rand-action: parametric
+  wordpress-forms-tls/head-close-login-redirect-external: exact
+  wordpress-forms-tls/head-close-login-register: exact
+  wordpress-forms-tls/head-close-login-rp-invalid: exact
+  wordpress-forms-tls/head-close-month-2026-01: exact
+  wordpress-forms-tls/head-close-oembed-author: exact
+  wordpress-forms-tls/head-close-page-about: exact
+  wordpress-forms-tls/head-close-page-about-embed: exact
+  wordpress-forms-tls/head-close-page-about-feed: exact
+  wordpress-forms-tls/head-close-page-about-no-slash: exact
+  wordpress-forms-tls/head-close-page-contact: exact
+  wordpress-forms-tls/head-close-page-id-2: exact
+  wordpress-forms-tls/head-close-page-id-999: exact
+  wordpress-forms-tls/head-close-paged-2: exact
+  wordpress-forms-tls/head-close-paged-query: exact
+  wordpress-forms-tls/head-close-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms-tls/head-close-plugin-absent-duplicator: class
+  wordpress-forms-tls/head-close-plugin-absent-elementor: class
+  wordpress-forms-tls/head-close-plugin-absent-jetpack: class
+  wordpress-forms-tls/head-close-plugin-absent-litespeed-cache: class
+  wordpress-forms-tls/head-close-plugin-absent-really-simple-ssl: class
+  wordpress-forms-tls/head-close-plugin-absent-revslider: class
+  wordpress-forms-tls/head-close-plugin-absent-updraftplus: class
+  wordpress-forms-tls/head-close-plugin-absent-woocommerce: class
+  wordpress-forms-tls/head-close-plugin-absent-wp-file-manager: class
+  wordpress-forms-tls/head-close-plugin-absent-wp-super-cache: class
+  wordpress-forms-tls/head-close-plugin-absent-wpforms-lite: class
+  wordpress-forms-tls/head-close-plugin-akismet-php: exact
+  wordpress-forms-tls/head-close-plugin-akismet-readme: exact
+  wordpress-forms-tls/head-close-plugin-cf7-css: exact
+  wordpress-forms-tls/head-close-plugin-cf7-dir: exact
+  wordpress-forms-tls/head-close-plugin-cf7-js: exact
+  wordpress-forms-tls/head-close-plugin-cf7-license: exact
+  wordpress-forms-tls/head-close-plugin-cf7-main: exact
+  wordpress-forms-tls/head-close-plugin-cf7-readme: exact
+  wordpress-forms-tls/head-close-plugin-classic-editor-readme: exact
+  wordpress-forms-tls/head-close-plugin-hello-php: exact
+  wordpress-forms-tls/head-close-plugin-rand-dir: class
+  wordpress-forms-tls/head-close-plugin-rand-php: class
+  wordpress-forms-tls/head-close-plugin-rand-readme: class
+  wordpress-forms-tls/head-close-plugin-yoast-dir: exact
+  wordpress-forms-tls/head-close-plugin-yoast-license: exact
+  wordpress-forms-tls/head-close-plugin-yoast-readme: exact
+  wordpress-forms-tls/head-close-plugins-no-slash: exact
+  wordpress-forms-tls/head-close-post-id-1: exact
+  wordpress-forms-tls/head-close-post-id-10: exact
+  wordpress-forms-tls/head-close-post-id-12: exact
+  wordpress-forms-tls/head-close-post-id-15: exact
+  wordpress-forms-tls/head-close-post-id-2: exact
+  wordpress-forms-tls/head-close-post-id-4: exact
+  wordpress-forms-tls/head-close-post-id-5: exact
+  wordpress-forms-tls/head-close-post-id-8: exact
+  wordpress-forms-tls/head-close-post-id-999: exact
+  wordpress-forms-tls/head-close-post-type-page: exact
+  wordpress-forms-tls/head-close-post-type-rand: parametric
+  wordpress-forms-tls/head-close-preview-1: exact
   wordpress-forms-tls/head-close-readme-html: exact
+  wordpress-forms-tls/head-close-readme-html-query-word: parametric
+  wordpress-forms-tls/head-close-replytocom: exact
+  wordpress-forms-tls/head-close-rest-categories: exact
+  wordpress-forms-tls/head-close-rest-cf7-forms: exact
+  wordpress-forms-tls/head-close-rest-comments: exact
+  wordpress-forms-tls/head-close-rest-envelope: exact
+  wordpress-forms-tls/head-close-rest-index-no-slash: exact
+  wordpress-forms-tls/head-close-rest-index-route: exact
+  wordpress-forms-tls/head-close-rest-jsonp: exact
+  wordpress-forms-tls/head-close-rest-media: exact
+  wordpress-forms-tls/head-close-rest-oembed-xml: exact
+  wordpress-forms-tls/head-close-rest-pages: exact
+  wordpress-forms-tls/head-close-rest-plugins: exact
+  wordpress-forms-tls/head-close-rest-posts: exact
+  wordpress-forms-tls/head-close-rest-posts-1: exact
+  wordpress-forms-tls/head-close-rest-posts-fields: exact
+  wordpress-forms-tls/head-close-rest-rand-endpoint: class
+  wordpress-forms-tls/head-close-rest-rand-route: class
+  wordpress-forms-tls/head-close-rest-search: exact
+  wordpress-forms-tls/head-close-rest-settings: exact
+  wordpress-forms-tls/head-close-rest-statuses: exact
+  wordpress-forms-tls/head-close-rest-tags: exact
+  wordpress-forms-tls/head-close-rest-taxonomies: exact
+  wordpress-forms-tls/head-close-rest-themes: exact
+  wordpress-forms-tls/head-close-rest-types: exact
+  wordpress-forms-tls/head-close-rest-users: exact
+  wordpress-forms-tls/head-close-rest-users-1: exact
+  wordpress-forms-tls/head-close-rest-users-999: exact
+  wordpress-forms-tls/head-close-rest-users-context-edit: exact
+  wordpress-forms-tls/head-close-rest-users-me: exact
+  wordpress-forms-tls/head-close-rest-users-per-page: exact
+  wordpress-forms-tls/head-close-rest-users-route-param: exact
+  wordpress-forms-tls/head-close-rest-users-search: exact
+  wordpress-forms-tls/head-close-rest-wp-v2: exact
+  wordpress-forms-tls/head-close-rest-yoast-head: exact
+  wordpress-forms-tls/head-close-tag-rand: parametric
+  wordpress-forms-tls/head-close-themes-no-slash: exact
+  wordpress-forms-tls/head-close-uploads-no-slash: exact
+  wordpress-forms-tls/head-close-uploads-year: exact
+  wordpress-forms-tls/head-close-wp-404-dir: class
+  wordpress-forms-tls/head-close-wp-404-php: class
+  wordpress-forms-tls/head-close-wp-404-png: class
+  wordpress-forms-tls/head-close-wp-activate: exact
+  wordpress-forms-tls/head-close-wp-admin-install: exact
+  wordpress-forms-tls/head-close-wp-admin-load-scripts: exact
+  wordpress-forms-tls/head-close-wp-admin-load-styles: exact
+  wordpress-forms-tls/head-close-wp-admin-login-css: exact
+  wordpress-forms-tls/head-close-wp-admin-setup-config: exact
   wordpress-forms-tls/head-close-wp-admin-slash: exact
+  wordpress-forms-tls/head-close-wp-admin-upgrade: exact
+  wordpress-forms-tls/head-close-wp-author-sitemap: exact
+  wordpress-forms-tls/head-close-wp-block-css: exact
+  wordpress-forms-tls/head-close-wp-blog-header: exact
+  wordpress-forms-tls/head-close-wp-category-sitemap: exact
+  wordpress-forms-tls/head-close-wp-comments-feed: exact
+  wordpress-forms-tls/head-close-wp-config: exact
+  wordpress-forms-tls/head-close-wp-config-bak: exact
+  wordpress-forms-tls/head-close-wp-config-swp: exact
+  wordpress-forms-tls/head-close-wp-config-tilde: exact
+  wordpress-forms-tls/head-close-wp-content-dir: exact
+  wordpress-forms-tls/head-close-wp-content-themes-astra-style-css-query-word: parametric
+  wordpress-forms-tls/head-close-wp-core-sitemap: exact
+  wordpress-forms-tls/head-close-wp-cron: exact
+  wordpress-forms-tls/head-close-wp-debug-log: exact
+  wordpress-forms-tls/head-close-wp-favicon: exact
+  wordpress-forms-tls/head-close-wp-feed-atom: exact
+  wordpress-forms-tls/head-close-wp-feed-query: exact
+  wordpress-forms-tls/head-close-wp-feed-rdf: exact
+  wordpress-forms-tls/head-close-wp-includes-css-dist-block-library-style-min-css-query-word: parametric
+  wordpress-forms-tls/head-close-wp-includes-dir: exact
+  wordpress-forms-tls/head-close-wp-includes-js-jquery-jquery-min-js-query-word: parametric
+  wordpress-forms-tls/head-close-wp-jquery: exact
   wordpress-forms-tls/head-close-wp-json-slash: exact
+  wordpress-forms-tls/head-close-wp-languages-dir: exact
+  wordpress-forms-tls/head-close-wp-license: exact
+  wordpress-forms-tls/head-close-wp-links-opml: exact
+  wordpress-forms-tls/head-close-wp-load: exact
   wordpress-forms-tls/head-close-wp-login-php: exact
+  wordpress-forms-tls/head-close-wp-mail: exact
+  wordpress-forms-tls/head-close-wp-mu-plugins-dir: exact
+  wordpress-forms-tls/head-close-wp-page-sitemap: exact
+  wordpress-forms-tls/head-close-wp-plugins-dir: exact
+  wordpress-forms-tls/head-close-wp-post-sitemap: exact
+  wordpress-forms-tls/head-close-wp-robots: exact
+  wordpress-forms-tls/head-close-wp-rsd: exact
+  wordpress-forms-tls/head-close-wp-search: class
+  wordpress-forms-tls/head-close-wp-search-rand: class
+  wordpress-forms-tls/head-close-wp-search-reflect: class
+  wordpress-forms-tls/head-close-wp-settings: exact
+  wordpress-forms-tls/head-close-wp-signup: exact
+  wordpress-forms-tls/head-close-wp-sitemap-index: exact
+  wordpress-forms-tls/head-close-wp-sitemap-xml: exact
+  wordpress-forms-tls/head-close-wp-sitemap-xsl: exact
+  wordpress-forms-tls/head-close-wp-theme-bundled: exact
+  wordpress-forms-tls/head-close-wp-theme-rand: class
+  wordpress-forms-tls/head-close-wp-theme-readme: exact
+  wordpress-forms-tls/head-close-wp-theme-style: exact
+  wordpress-forms-tls/head-close-wp-themes-dir: exact
+  wordpress-forms-tls/head-close-wp-trackback: exact
+  wordpress-forms-tls/head-close-wp-upgrade-dir: exact
+  wordpress-forms-tls/head-close-wp-uploads-dir: exact
+  wordpress-forms-tls/head-close-wp-version-php: exact
+  wordpress-forms-tls/head-close-wp-wlwmanifest: exact
+  wordpress-forms-tls/head-close-year-1999: exact
+  wordpress-forms-tls/head-close-year-2024: exact
+  wordpress-forms-tls/head-close-year-2026: exact
   wordpress-forms-tls/head-ka-10-dir: exact
   wordpress-forms-tls/head-ka-10-err: exact
   wordpress-forms-tls/head-ka-10-hit: exact
@@ -594,100 +1820,332 @@ tiers:
   wordpress-forms-tls/head-ka-10-miss2: class
   wordpress-forms-tls/head-ka-10-miss3: class
   wordpress-forms-tls/head-ka-10-nohost-hit: exact
-  wordpress-forms-tls/head-ka-10-nohost-miss1: exact
-  wordpress-forms-tls/head-ka-10-nohost-miss2: exact
-  wordpress-forms-tls/head-ka-10-nohost-miss3: exact
+  wordpress-forms-tls/head-ka-10-nohost-miss1: class
+  wordpress-forms-tls/head-ka-10-nohost-miss2: class
+  wordpress-forms-tls/head-ka-10-nohost-miss3: class
   wordpress-forms-tls/head-ka-11-dir: exact
   wordpress-forms-tls/head-ka-11-err: exact
   wordpress-forms-tls/head-ka-11-hit: exact
   wordpress-forms-tls/head-ka-11-miss1: class
   wordpress-forms-tls/head-ka-11-miss2: class
   wordpress-forms-tls/head-ka-11-miss3: class
+  wordpress-forms-tls/head-ka-admin-authorize-app: exact
+  wordpress-forms-tls/head-ka-admin-options: exact
+  wordpress-forms-tls/head-ka-admin-plugins: exact
+  wordpress-forms-tls/head-ka-admin-post-unauth: exact
+  wordpress-forms-tls/head-ka-admin-profile: exact
+  wordpress-forms-tls/head-ka-admin-users: exact
+  wordpress-forms-tls/head-ka-ajax-get: exact
+  wordpress-forms-tls/head-ka-attachment-id-1: exact
+  wordpress-forms-tls/head-ka-author-1: exact
+  wordpress-forms-tls/head-ka-author-2: exact
+  wordpress-forms-tls/head-ka-author-3: exact
+  wordpress-forms-tls/head-ka-author-4: exact
+  wordpress-forms-tls/head-ka-author-5: exact
+  wordpress-forms-tls/head-ka-author-6: exact
+  wordpress-forms-tls/head-ka-author-7: exact
+  wordpress-forms-tls/head-ka-author-99: exact
+  wordpress-forms-tls/head-ka-author-non-numeric: exact
+  wordpress-forms-tls/head-ka-author-rand-slug: parametric
+  wordpress-forms-tls/head-ka-author-zero: exact
+  wordpress-forms-tls/head-ka-cat-1: exact
+  wordpress-forms-tls/head-ka-cat-999: exact
+  wordpress-forms-tls/head-ka-category-rand: class
+  wordpress-forms-tls/head-ka-comments-post-get: exact
+  wordpress-forms-tls/head-ka-day-archive: exact
+  wordpress-forms-tls/head-ka-feed-slash: exact
+  wordpress-forms-tls/head-ka-index-php-p: exact
+  wordpress-forms-tls/head-ka-index-php-path-info: exact
+  wordpress-forms-tls/head-ka-license-txt-query-pair: parametric
+  wordpress-forms-tls/head-ka-login-checkemail: exact
+  wordpress-forms-tls/head-ka-login-interim: exact
+  wordpress-forms-tls/head-ka-login-logout: exact
+  wordpress-forms-tls/head-ka-login-lostpassword: exact
+  wordpress-forms-tls/head-ka-login-rand-action: parametric
+  wordpress-forms-tls/head-ka-login-redirect-external: exact
+  wordpress-forms-tls/head-ka-login-register: exact
+  wordpress-forms-tls/head-ka-login-rp-invalid: exact
+  wordpress-forms-tls/head-ka-month-2026-01: exact
+  wordpress-forms-tls/head-ka-oembed-author: exact
+  wordpress-forms-tls/head-ka-page-about: exact
+  wordpress-forms-tls/head-ka-page-about-embed: exact
+  wordpress-forms-tls/head-ka-page-about-feed: exact
+  wordpress-forms-tls/head-ka-page-about-no-slash: exact
+  wordpress-forms-tls/head-ka-page-contact: exact
+  wordpress-forms-tls/head-ka-page-id-2: exact
+  wordpress-forms-tls/head-ka-page-id-999: exact
+  wordpress-forms-tls/head-ka-paged-2: exact
+  wordpress-forms-tls/head-ka-paged-query: exact
+  wordpress-forms-tls/head-ka-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms-tls/head-ka-plugin-absent-duplicator: class
+  wordpress-forms-tls/head-ka-plugin-absent-elementor: class
+  wordpress-forms-tls/head-ka-plugin-absent-jetpack: class
+  wordpress-forms-tls/head-ka-plugin-absent-litespeed-cache: class
+  wordpress-forms-tls/head-ka-plugin-absent-really-simple-ssl: class
+  wordpress-forms-tls/head-ka-plugin-absent-revslider: class
+  wordpress-forms-tls/head-ka-plugin-absent-updraftplus: class
+  wordpress-forms-tls/head-ka-plugin-absent-woocommerce: class
+  wordpress-forms-tls/head-ka-plugin-absent-wp-file-manager: class
+  wordpress-forms-tls/head-ka-plugin-absent-wp-super-cache: class
+  wordpress-forms-tls/head-ka-plugin-absent-wpforms-lite: class
+  wordpress-forms-tls/head-ka-plugin-akismet-php: exact
+  wordpress-forms-tls/head-ka-plugin-akismet-readme: exact
+  wordpress-forms-tls/head-ka-plugin-cf7-css: exact
+  wordpress-forms-tls/head-ka-plugin-cf7-dir: exact
+  wordpress-forms-tls/head-ka-plugin-cf7-js: exact
+  wordpress-forms-tls/head-ka-plugin-cf7-license: exact
+  wordpress-forms-tls/head-ka-plugin-cf7-main: exact
+  wordpress-forms-tls/head-ka-plugin-cf7-readme: exact
+  wordpress-forms-tls/head-ka-plugin-classic-editor-readme: exact
+  wordpress-forms-tls/head-ka-plugin-hello-php: exact
+  wordpress-forms-tls/head-ka-plugin-rand-dir: class
+  wordpress-forms-tls/head-ka-plugin-rand-php: class
+  wordpress-forms-tls/head-ka-plugin-rand-readme: class
+  wordpress-forms-tls/head-ka-plugin-yoast-dir: exact
+  wordpress-forms-tls/head-ka-plugin-yoast-license: exact
+  wordpress-forms-tls/head-ka-plugin-yoast-readme: exact
+  wordpress-forms-tls/head-ka-plugins-no-slash: exact
+  wordpress-forms-tls/head-ka-post-id-1: exact
+  wordpress-forms-tls/head-ka-post-id-10: exact
+  wordpress-forms-tls/head-ka-post-id-12: exact
+  wordpress-forms-tls/head-ka-post-id-15: exact
+  wordpress-forms-tls/head-ka-post-id-2: exact
+  wordpress-forms-tls/head-ka-post-id-4: exact
+  wordpress-forms-tls/head-ka-post-id-5: exact
+  wordpress-forms-tls/head-ka-post-id-8: exact
+  wordpress-forms-tls/head-ka-post-id-999: exact
+  wordpress-forms-tls/head-ka-post-type-page: exact
+  wordpress-forms-tls/head-ka-post-type-rand: parametric
+  wordpress-forms-tls/head-ka-preview-1: exact
+  wordpress-forms-tls/head-ka-readme-html: exact
+  wordpress-forms-tls/head-ka-readme-html-query-pair: parametric
+  wordpress-forms-tls/head-ka-replytocom: exact
+  wordpress-forms-tls/head-ka-rest-categories: exact
+  wordpress-forms-tls/head-ka-rest-cf7-forms: exact
+  wordpress-forms-tls/head-ka-rest-comments: exact
+  wordpress-forms-tls/head-ka-rest-envelope: exact
+  wordpress-forms-tls/head-ka-rest-index-no-slash: exact
+  wordpress-forms-tls/head-ka-rest-index-route: exact
+  wordpress-forms-tls/head-ka-rest-jsonp: exact
+  wordpress-forms-tls/head-ka-rest-media: exact
+  wordpress-forms-tls/head-ka-rest-oembed-xml: exact
+  wordpress-forms-tls/head-ka-rest-pages: exact
+  wordpress-forms-tls/head-ka-rest-plugins: exact
+  wordpress-forms-tls/head-ka-rest-posts: exact
+  wordpress-forms-tls/head-ka-rest-posts-1: exact
+  wordpress-forms-tls/head-ka-rest-posts-fields: exact
+  wordpress-forms-tls/head-ka-rest-rand-endpoint: parametric
+  wordpress-forms-tls/head-ka-rest-rand-route: parametric
+  wordpress-forms-tls/head-ka-rest-search: exact
+  wordpress-forms-tls/head-ka-rest-settings: exact
+  wordpress-forms-tls/head-ka-rest-statuses: exact
+  wordpress-forms-tls/head-ka-rest-tags: exact
+  wordpress-forms-tls/head-ka-rest-taxonomies: exact
+  wordpress-forms-tls/head-ka-rest-themes: exact
+  wordpress-forms-tls/head-ka-rest-types: exact
+  wordpress-forms-tls/head-ka-rest-users: exact
+  wordpress-forms-tls/head-ka-rest-users-1: exact
+  wordpress-forms-tls/head-ka-rest-users-999: exact
+  wordpress-forms-tls/head-ka-rest-users-context-edit: exact
+  wordpress-forms-tls/head-ka-rest-users-me: exact
+  wordpress-forms-tls/head-ka-rest-users-per-page: exact
+  wordpress-forms-tls/head-ka-rest-users-route-param: exact
+  wordpress-forms-tls/head-ka-rest-users-search: exact
+  wordpress-forms-tls/head-ka-rest-wp-v2: exact
+  wordpress-forms-tls/head-ka-rest-yoast-head: exact
+  wordpress-forms-tls/head-ka-tag-rand: parametric
+  wordpress-forms-tls/head-ka-themes-no-slash: exact
+  wordpress-forms-tls/head-ka-uploads-no-slash: exact
+  wordpress-forms-tls/head-ka-uploads-year: exact
+  wordpress-forms-tls/head-ka-wp-404-dir: class
+  wordpress-forms-tls/head-ka-wp-404-php: class
+  wordpress-forms-tls/head-ka-wp-404-png: class
+  wordpress-forms-tls/head-ka-wp-activate: exact
+  wordpress-forms-tls/head-ka-wp-admin-install: exact
+  wordpress-forms-tls/head-ka-wp-admin-load-scripts: exact
+  wordpress-forms-tls/head-ka-wp-admin-load-styles: exact
+  wordpress-forms-tls/head-ka-wp-admin-login-css: exact
+  wordpress-forms-tls/head-ka-wp-admin-setup-config: exact
+  wordpress-forms-tls/head-ka-wp-admin-slash: exact
+  wordpress-forms-tls/head-ka-wp-admin-upgrade: exact
+  wordpress-forms-tls/head-ka-wp-author-sitemap: exact
+  wordpress-forms-tls/head-ka-wp-block-css: exact
+  wordpress-forms-tls/head-ka-wp-blog-header: exact
+  wordpress-forms-tls/head-ka-wp-category-sitemap: exact
+  wordpress-forms-tls/head-ka-wp-comments-feed: exact
+  wordpress-forms-tls/head-ka-wp-config: exact
+  wordpress-forms-tls/head-ka-wp-config-bak: exact
+  wordpress-forms-tls/head-ka-wp-config-swp: exact
+  wordpress-forms-tls/head-ka-wp-config-tilde: exact
+  wordpress-forms-tls/head-ka-wp-content-dir: exact
+  wordpress-forms-tls/head-ka-wp-content-themes-astra-style-css-query-pair: parametric
+  wordpress-forms-tls/head-ka-wp-core-sitemap: exact
+  wordpress-forms-tls/head-ka-wp-cron: exact
+  wordpress-forms-tls/head-ka-wp-debug-log: exact
+  wordpress-forms-tls/head-ka-wp-favicon: exact
+  wordpress-forms-tls/head-ka-wp-feed-atom: exact
+  wordpress-forms-tls/head-ka-wp-feed-query: exact
+  wordpress-forms-tls/head-ka-wp-feed-rdf: exact
+  wordpress-forms-tls/head-ka-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms-tls/head-ka-wp-includes-dir: exact
+  wordpress-forms-tls/head-ka-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms-tls/head-ka-wp-jquery: exact
+  wordpress-forms-tls/head-ka-wp-json-slash: exact
+  wordpress-forms-tls/head-ka-wp-languages-dir: exact
+  wordpress-forms-tls/head-ka-wp-license: exact
+  wordpress-forms-tls/head-ka-wp-links-opml: exact
+  wordpress-forms-tls/head-ka-wp-load: exact
+  wordpress-forms-tls/head-ka-wp-login-php: exact
+  wordpress-forms-tls/head-ka-wp-mail: exact
+  wordpress-forms-tls/head-ka-wp-mu-plugins-dir: exact
+  wordpress-forms-tls/head-ka-wp-page-sitemap: exact
+  wordpress-forms-tls/head-ka-wp-plugins-dir: exact
+  wordpress-forms-tls/head-ka-wp-post-sitemap: exact
+  wordpress-forms-tls/head-ka-wp-robots: exact
+  wordpress-forms-tls/head-ka-wp-rsd: exact
+  wordpress-forms-tls/head-ka-wp-search: class
+  wordpress-forms-tls/head-ka-wp-search-rand: class
+  wordpress-forms-tls/head-ka-wp-search-reflect: class
+  wordpress-forms-tls/head-ka-wp-settings: exact
+  wordpress-forms-tls/head-ka-wp-signup: exact
+  wordpress-forms-tls/head-ka-wp-sitemap-index: exact
+  wordpress-forms-tls/head-ka-wp-sitemap-xml: exact
+  wordpress-forms-tls/head-ka-wp-sitemap-xsl: exact
+  wordpress-forms-tls/head-ka-wp-theme-bundled: exact
+  wordpress-forms-tls/head-ka-wp-theme-rand: class
+  wordpress-forms-tls/head-ka-wp-theme-readme: exact
+  wordpress-forms-tls/head-ka-wp-theme-style: exact
+  wordpress-forms-tls/head-ka-wp-themes-dir: exact
+  wordpress-forms-tls/head-ka-wp-trackback: exact
+  wordpress-forms-tls/head-ka-wp-upgrade-dir: exact
+  wordpress-forms-tls/head-ka-wp-uploads-dir: exact
+  wordpress-forms-tls/head-ka-wp-version-php: exact
+  wordpress-forms-tls/head-ka-wp-wlwmanifest: exact
+  wordpress-forms-tls/head-ka-year-1999: exact
+  wordpress-forms-tls/head-ka-year-2024: exact
+  wordpress-forms-tls/head-ka-year-2026: exact
   wordpress-forms-tls/post-absent-10-dir: exact
   wordpress-forms-tls/post-absent-10-err: exact
   wordpress-forms-tls/post-absent-10-hit: exact
-  wordpress-forms-tls/post-absent-10-miss1: exact
-  wordpress-forms-tls/post-absent-10-miss2: exact
-  wordpress-forms-tls/post-absent-10-miss3: exact
+  wordpress-forms-tls/post-absent-10-miss1: class
+  wordpress-forms-tls/post-absent-10-miss2: class
+  wordpress-forms-tls/post-absent-10-miss3: class
   wordpress-forms-tls/post-absent-11-dir: exact
   wordpress-forms-tls/post-absent-11-err: exact
   wordpress-forms-tls/post-absent-11-hit: exact
-  wordpress-forms-tls/post-absent-11-miss1: exact
-  wordpress-forms-tls/post-absent-11-miss2: exact
-  wordpress-forms-tls/post-absent-11-miss3: exact
+  wordpress-forms-tls/post-absent-11-miss1: class
+  wordpress-forms-tls/post-absent-11-miss2: class
+  wordpress-forms-tls/post-absent-11-miss3: class
   wordpress-forms-tls/post-absent-chunked-hit: exact
-  wordpress-forms-tls/post-absent-chunked-miss1: exact
-  wordpress-forms-tls/post-absent-chunked-miss2: exact
-  wordpress-forms-tls/post-absent-chunked-miss3: exact
+  wordpress-forms-tls/post-absent-chunked-miss1: class
+  wordpress-forms-tls/post-absent-chunked-miss2: class
+  wordpress-forms-tls/post-absent-chunked-miss3: class
   wordpress-forms-tls/post-absent-cl0-hit: exact
-  wordpress-forms-tls/post-absent-cl0-miss1: exact
-  wordpress-forms-tls/post-absent-cl0-miss2: exact
-  wordpress-forms-tls/post-absent-cl0-miss3: exact
+  wordpress-forms-tls/post-absent-cl0-miss1: class
+  wordpress-forms-tls/post-absent-cl0-miss2: class
+  wordpress-forms-tls/post-absent-cl0-miss3: class
   wordpress-forms-tls/post-absent-expect-continue-dir: exact
   wordpress-forms-tls/post-absent-expect-continue-hit: exact
-  wordpress-forms-tls/post-absent-expect-continue-miss1: exact
-  wordpress-forms-tls/post-absent-expect-continue-miss2: exact
-  wordpress-forms-tls/post-absent-expect-continue-miss3: exact
+  wordpress-forms-tls/post-absent-expect-continue-miss1: class
+  wordpress-forms-tls/post-absent-expect-continue-miss2: class
+  wordpress-forms-tls/post-absent-expect-continue-miss3: class
   wordpress-forms-tls/post-absent-expect-unknown-dir: exact
   wordpress-forms-tls/post-absent-expect-unknown-hit: exact
-  wordpress-forms-tls/post-absent-expect-unknown-miss1: exact
-  wordpress-forms-tls/post-absent-expect-unknown-miss2: exact
-  wordpress-forms-tls/post-absent-expect-unknown-miss3: exact
+  wordpress-forms-tls/post-absent-expect-unknown-miss1: class
+  wordpress-forms-tls/post-absent-expect-unknown-miss2: class
+  wordpress-forms-tls/post-absent-expect-unknown-miss3: class
   wordpress-forms-tls/post-absent-huge-hit: exact
-  wordpress-forms-tls/post-absent-huge-miss1: exact
-  wordpress-forms-tls/post-absent-huge-miss2: exact
-  wordpress-forms-tls/post-absent-huge-miss3: exact
+  wordpress-forms-tls/post-absent-huge-miss1: class
+  wordpress-forms-tls/post-absent-huge-miss2: class
+  wordpress-forms-tls/post-absent-huge-miss3: class
   wordpress-forms-tls/post-absent-login: exact
+  wordpress-forms-tls/post-absent-login-admin: exact
+  wordpress-forms-tls/post-absent-login-email: exact
+  wordpress-forms-tls/post-absent-login-empty: exact
   wordpress-forms-tls/post-absent-login-nocookie: exact
+  wordpress-forms-tls/post-absent-login-unknown: exact
+  wordpress-forms-tls/post-absent-login-unknown-email: exact
+  wordpress-forms-tls/post-absent-login-user-1: exact
+  wordpress-forms-tls/post-absent-login-user-2: exact
+  wordpress-forms-tls/post-absent-login-user-3: exact
+  wordpress-forms-tls/post-absent-xmlrpc-list-methods: exact
   wordpress-forms-tls/post-absent-xmlrpc-login: exact
   wordpress-forms-tls/post-close-10-dir: exact
   wordpress-forms-tls/post-close-10-err: exact
   wordpress-forms-tls/post-close-10-hit: exact
-  wordpress-forms-tls/post-close-10-miss1: exact
-  wordpress-forms-tls/post-close-10-miss2: exact
-  wordpress-forms-tls/post-close-10-miss3: exact
+  wordpress-forms-tls/post-close-10-miss1: class
+  wordpress-forms-tls/post-close-10-miss2: class
+  wordpress-forms-tls/post-close-10-miss3: class
   wordpress-forms-tls/post-close-11-dir: exact
   wordpress-forms-tls/post-close-11-err: exact
   wordpress-forms-tls/post-close-11-hit: exact
-  wordpress-forms-tls/post-close-11-miss1: exact
-  wordpress-forms-tls/post-close-11-miss2: exact
-  wordpress-forms-tls/post-close-11-miss3: exact
+  wordpress-forms-tls/post-close-11-miss1: class
+  wordpress-forms-tls/post-close-11-miss2: class
+  wordpress-forms-tls/post-close-11-miss3: class
   wordpress-forms-tls/post-close-chunked-hit: exact
-  wordpress-forms-tls/post-close-chunked-miss1: exact
-  wordpress-forms-tls/post-close-chunked-miss2: exact
-  wordpress-forms-tls/post-close-chunked-miss3: exact
+  wordpress-forms-tls/post-close-chunked-miss1: class
+  wordpress-forms-tls/post-close-chunked-miss2: class
+  wordpress-forms-tls/post-close-chunked-miss3: class
   wordpress-forms-tls/post-close-cl0-hit: exact
-  wordpress-forms-tls/post-close-cl0-miss1: exact
-  wordpress-forms-tls/post-close-cl0-miss2: exact
-  wordpress-forms-tls/post-close-cl0-miss3: exact
+  wordpress-forms-tls/post-close-cl0-miss1: class
+  wordpress-forms-tls/post-close-cl0-miss2: class
+  wordpress-forms-tls/post-close-cl0-miss3: class
   wordpress-forms-tls/post-close-expect-continue-dir: exact
   wordpress-forms-tls/post-close-expect-continue-hit: exact
-  wordpress-forms-tls/post-close-expect-continue-miss1: exact
-  wordpress-forms-tls/post-close-expect-continue-miss2: exact
-  wordpress-forms-tls/post-close-expect-continue-miss3: exact
+  wordpress-forms-tls/post-close-expect-continue-miss1: class
+  wordpress-forms-tls/post-close-expect-continue-miss2: class
+  wordpress-forms-tls/post-close-expect-continue-miss3: class
   wordpress-forms-tls/post-close-expect-unknown-dir: exact
   wordpress-forms-tls/post-close-expect-unknown-hit: exact
-  wordpress-forms-tls/post-close-expect-unknown-miss1: exact
-  wordpress-forms-tls/post-close-expect-unknown-miss2: exact
-  wordpress-forms-tls/post-close-expect-unknown-miss3: exact
+  wordpress-forms-tls/post-close-expect-unknown-miss1: class
+  wordpress-forms-tls/post-close-expect-unknown-miss2: class
+  wordpress-forms-tls/post-close-expect-unknown-miss3: class
   wordpress-forms-tls/post-close-huge-hit: exact
-  wordpress-forms-tls/post-close-huge-miss1: exact
-  wordpress-forms-tls/post-close-huge-miss2: exact
-  wordpress-forms-tls/post-close-huge-miss3: exact
+  wordpress-forms-tls/post-close-huge-miss1: class
+  wordpress-forms-tls/post-close-huge-miss2: class
+  wordpress-forms-tls/post-close-huge-miss3: class
+  wordpress-forms-tls/post-close-login-admin: exact
+  wordpress-forms-tls/post-close-login-admin-no-password: exact
+  wordpress-forms-tls/post-close-login-admin-redirect: exact
+  wordpress-forms-tls/post-close-login-email: exact
+  wordpress-forms-tls/post-close-login-email-redirect: exact
+  wordpress-forms-tls/post-close-login-empty: exact
+  wordpress-forms-tls/post-close-login-empty-redirect: exact
+  wordpress-forms-tls/post-close-login-unknown: exact
+  wordpress-forms-tls/post-close-login-unknown-email: exact
+  wordpress-forms-tls/post-close-login-unknown-email-redirect: exact
+  wordpress-forms-tls/post-close-login-unknown-no-password: exact
+  wordpress-forms-tls/post-close-login-unknown-redirect: exact
+  wordpress-forms-tls/post-close-login-user-1: exact
+  wordpress-forms-tls/post-close-login-user-1-redirect: exact
+  wordpress-forms-tls/post-close-login-user-2: exact
+  wordpress-forms-tls/post-close-login-user-2-redirect: exact
+  wordpress-forms-tls/post-close-login-user-3: exact
+  wordpress-forms-tls/post-close-login-user-3-redirect: exact
+  wordpress-forms-tls/post-close-xmlrpc-list-methods: exact
   wordpress-forms-tls/post-ka-10-dir: exact
   wordpress-forms-tls/post-ka-10-err: exact
   wordpress-forms-tls/post-ka-10-hit: exact
-  wordpress-forms-tls/post-ka-10-miss1: exact
-  wordpress-forms-tls/post-ka-10-miss2: exact
-  wordpress-forms-tls/post-ka-10-miss3: exact
+  wordpress-forms-tls/post-ka-10-miss1: class
+  wordpress-forms-tls/post-ka-10-miss2: class
+  wordpress-forms-tls/post-ka-10-miss3: class
   wordpress-forms-tls/post-ka-11-dir: exact
   wordpress-forms-tls/post-ka-11-err: exact
   wordpress-forms-tls/post-ka-11-hit: exact
-  wordpress-forms-tls/post-ka-11-miss1: exact
-  wordpress-forms-tls/post-ka-11-miss2: exact
-  wordpress-forms-tls/post-ka-11-miss3: exact
+  wordpress-forms-tls/post-ka-11-miss1: class
+  wordpress-forms-tls/post-ka-11-miss2: class
+  wordpress-forms-tls/post-ka-11-miss3: class
   wordpress-forms-tls/post-ka-login: exact
+  wordpress-forms-tls/post-ka-login-admin: exact
+  wordpress-forms-tls/post-ka-login-email: exact
+  wordpress-forms-tls/post-ka-login-empty: exact
   wordpress-forms-tls/post-ka-login-nocookie: exact
+  wordpress-forms-tls/post-ka-login-unknown: exact
+  wordpress-forms-tls/post-ka-login-unknown-email: exact
+  wordpress-forms-tls/post-ka-login-user-1: exact
+  wordpress-forms-tls/post-ka-login-user-2: exact
+  wordpress-forms-tls/post-ka-login-user-3: exact
+  wordpress-forms-tls/post-ka-xmlrpc-list-methods: exact
   wordpress-forms-tls/post-ka-xmlrpc-login: exact
   wordpress-forms/get-absent-10-dir: exact
   wordpress-forms/get-absent-10-err: class
@@ -709,6 +2167,30 @@ tiers:
   wordpress-forms/get-absent-11-miss1: class
   wordpress-forms/get-absent-11-miss2: class
   wordpress-forms/get-absent-11-miss3: class
+  wordpress-forms/get-absent-admin-authorize-app: exact
+  wordpress-forms/get-absent-admin-options: exact
+  wordpress-forms/get-absent-admin-plugins: exact
+  wordpress-forms/get-absent-admin-post-unauth: exact
+  wordpress-forms/get-absent-admin-profile: exact
+  wordpress-forms/get-absent-admin-users: exact
+  wordpress-forms/get-absent-ajax-get: exact
+  wordpress-forms/get-absent-attachment-id-1: exact
+  wordpress-forms/get-absent-author-1: exact
+  wordpress-forms/get-absent-author-2: exact
+  wordpress-forms/get-absent-author-3: exact
+  wordpress-forms/get-absent-author-4: exact
+  wordpress-forms/get-absent-author-5: exact
+  wordpress-forms/get-absent-author-6: exact
+  wordpress-forms/get-absent-author-7: exact
+  wordpress-forms/get-absent-author-99: exact
+  wordpress-forms/get-absent-author-non-numeric: exact
+  wordpress-forms/get-absent-author-rand-slug: parametric
+  wordpress-forms/get-absent-author-zero: exact
+  wordpress-forms/get-absent-cat-1: exact
+  wordpress-forms/get-absent-cat-999: exact
+  wordpress-forms/get-absent-category-rand: class
+  wordpress-forms/get-absent-comments-post-get: exact
+  wordpress-forms/get-absent-day-archive: exact
   wordpress-forms/get-absent-expect-continue-dir: exact
   wordpress-forms/get-absent-expect-continue-hit: exact
   wordpress-forms/get-absent-expect-continue-miss1: class
@@ -721,26 +2203,192 @@ tiers:
   wordpress-forms/get-absent-expect-unknown-miss3: class
   wordpress-forms/get-absent-favicon-ico: exact
   wordpress-forms/get-absent-feed-slash: exact
+  wordpress-forms/get-absent-index-php-p: exact
+  wordpress-forms/get-absent-index-php-path-info: exact
   wordpress-forms/get-absent-iphost-dir: exact
   wordpress-forms/get-absent-iphost-err: exact
   wordpress-forms/get-absent-iphost-hit: exact
   wordpress-forms/get-absent-iphost-miss1: class
   wordpress-forms/get-absent-iphost-miss2: class
   wordpress-forms/get-absent-iphost-miss3: class
+  wordpress-forms/get-absent-license-txt-query-pair: parametric
+  wordpress-forms/get-absent-login-checkemail: exact
+  wordpress-forms/get-absent-login-interim: exact
+  wordpress-forms/get-absent-login-logout: exact
+  wordpress-forms/get-absent-login-lostpassword: exact
+  wordpress-forms/get-absent-login-rand-action: parametric
+  wordpress-forms/get-absent-login-redirect-external: exact
+  wordpress-forms/get-absent-login-register: exact
+  wordpress-forms/get-absent-login-rp-invalid: exact
+  wordpress-forms/get-absent-month-2026-01: exact
   wordpress-forms/get-absent-nohost-dir: parametric
   wordpress-forms/get-absent-nohost-err: parametric
   wordpress-forms/get-absent-nohost-hit: parametric
   wordpress-forms/get-absent-nohost-miss1: class
   wordpress-forms/get-absent-nohost-miss2: class
   wordpress-forms/get-absent-nohost-miss3: class
+  wordpress-forms/get-absent-oembed-author: exact
+  wordpress-forms/get-absent-page-about: exact
+  wordpress-forms/get-absent-page-about-embed: exact
+  wordpress-forms/get-absent-page-about-feed: exact
+  wordpress-forms/get-absent-page-about-no-slash: exact
+  wordpress-forms/get-absent-page-contact: exact
+  wordpress-forms/get-absent-page-id-2: exact
+  wordpress-forms/get-absent-page-id-999: exact
+  wordpress-forms/get-absent-paged-2: exact
+  wordpress-forms/get-absent-paged-query: exact
+  wordpress-forms/get-absent-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms/get-absent-plugin-absent-duplicator: class
+  wordpress-forms/get-absent-plugin-absent-elementor: class
+  wordpress-forms/get-absent-plugin-absent-jetpack: class
+  wordpress-forms/get-absent-plugin-absent-litespeed-cache: class
+  wordpress-forms/get-absent-plugin-absent-really-simple-ssl: class
+  wordpress-forms/get-absent-plugin-absent-revslider: class
+  wordpress-forms/get-absent-plugin-absent-updraftplus: class
+  wordpress-forms/get-absent-plugin-absent-woocommerce: class
+  wordpress-forms/get-absent-plugin-absent-wp-file-manager: class
+  wordpress-forms/get-absent-plugin-absent-wp-super-cache: class
+  wordpress-forms/get-absent-plugin-absent-wpforms-lite: class
+  wordpress-forms/get-absent-plugin-akismet-php: exact
+  wordpress-forms/get-absent-plugin-akismet-readme: exact
+  wordpress-forms/get-absent-plugin-cf7-css: exact
+  wordpress-forms/get-absent-plugin-cf7-dir: exact
+  wordpress-forms/get-absent-plugin-cf7-js: exact
+  wordpress-forms/get-absent-plugin-cf7-license: exact
+  wordpress-forms/get-absent-plugin-cf7-main: exact
+  wordpress-forms/get-absent-plugin-cf7-readme: exact
+  wordpress-forms/get-absent-plugin-classic-editor-readme: exact
+  wordpress-forms/get-absent-plugin-hello-php: exact
+  wordpress-forms/get-absent-plugin-rand-dir: class
+  wordpress-forms/get-absent-plugin-rand-php: class
+  wordpress-forms/get-absent-plugin-rand-readme: class
+  wordpress-forms/get-absent-plugin-yoast-dir: exact
+  wordpress-forms/get-absent-plugin-yoast-license: exact
+  wordpress-forms/get-absent-plugin-yoast-readme: exact
+  wordpress-forms/get-absent-plugins-no-slash: exact
+  wordpress-forms/get-absent-post-id-1: exact
+  wordpress-forms/get-absent-post-id-10: exact
+  wordpress-forms/get-absent-post-id-12: exact
+  wordpress-forms/get-absent-post-id-15: exact
+  wordpress-forms/get-absent-post-id-2: exact
+  wordpress-forms/get-absent-post-id-4: exact
+  wordpress-forms/get-absent-post-id-5: exact
+  wordpress-forms/get-absent-post-id-8: exact
+  wordpress-forms/get-absent-post-id-999: exact
+  wordpress-forms/get-absent-post-type-page: exact
+  wordpress-forms/get-absent-post-type-rand: parametric
+  wordpress-forms/get-absent-preview-1: exact
   wordpress-forms/get-absent-readme-html: exact
+  wordpress-forms/get-absent-readme-html-query-pair: parametric
+  wordpress-forms/get-absent-replytocom: exact
+  wordpress-forms/get-absent-rest-categories: exact
+  wordpress-forms/get-absent-rest-cf7-forms: exact
+  wordpress-forms/get-absent-rest-comments: exact
+  wordpress-forms/get-absent-rest-envelope: exact
+  wordpress-forms/get-absent-rest-index-no-slash: exact
+  wordpress-forms/get-absent-rest-index-route: exact
+  wordpress-forms/get-absent-rest-jsonp: exact
+  wordpress-forms/get-absent-rest-media: exact
+  wordpress-forms/get-absent-rest-oembed-xml: exact
+  wordpress-forms/get-absent-rest-pages: exact
+  wordpress-forms/get-absent-rest-plugins: exact
+  wordpress-forms/get-absent-rest-posts: exact
+  wordpress-forms/get-absent-rest-posts-1: exact
+  wordpress-forms/get-absent-rest-posts-fields: exact
+  wordpress-forms/get-absent-rest-rand-endpoint: parametric
+  wordpress-forms/get-absent-rest-rand-route: parametric
+  wordpress-forms/get-absent-rest-search: exact
+  wordpress-forms/get-absent-rest-settings: exact
+  wordpress-forms/get-absent-rest-statuses: exact
+  wordpress-forms/get-absent-rest-tags: exact
+  wordpress-forms/get-absent-rest-taxonomies: exact
+  wordpress-forms/get-absent-rest-themes: exact
+  wordpress-forms/get-absent-rest-types: exact
+  wordpress-forms/get-absent-rest-users: exact
+  wordpress-forms/get-absent-rest-users-1: exact
+  wordpress-forms/get-absent-rest-users-999: exact
+  wordpress-forms/get-absent-rest-users-context-edit: exact
+  wordpress-forms/get-absent-rest-users-me: exact
+  wordpress-forms/get-absent-rest-users-per-page: exact
+  wordpress-forms/get-absent-rest-users-route-param: exact
+  wordpress-forms/get-absent-rest-users-search: exact
+  wordpress-forms/get-absent-rest-wp-v2: exact
+  wordpress-forms/get-absent-rest-yoast-head: exact
   wordpress-forms/get-absent-robots-txt: exact
+  wordpress-forms/get-absent-tag-rand: parametric
+  wordpress-forms/get-absent-themes-no-slash: exact
+  wordpress-forms/get-absent-uploads-no-slash: exact
+  wordpress-forms/get-absent-uploads-year: exact
+  wordpress-forms/get-absent-wp-404-dir: class
+  wordpress-forms/get-absent-wp-404-php: class
+  wordpress-forms/get-absent-wp-404-png: class
+  wordpress-forms/get-absent-wp-activate: exact
+  wordpress-forms/get-absent-wp-admin-install: exact
+  wordpress-forms/get-absent-wp-admin-load-scripts: exact
+  wordpress-forms/get-absent-wp-admin-load-styles: exact
+  wordpress-forms/get-absent-wp-admin-login-css: exact
+  wordpress-forms/get-absent-wp-admin-setup-config: exact
   wordpress-forms/get-absent-wp-admin-slash: exact
+  wordpress-forms/get-absent-wp-admin-upgrade: exact
+  wordpress-forms/get-absent-wp-author-sitemap: exact
+  wordpress-forms/get-absent-wp-block-css: exact
+  wordpress-forms/get-absent-wp-blog-header: exact
+  wordpress-forms/get-absent-wp-category-sitemap: exact
+  wordpress-forms/get-absent-wp-comments-feed: exact
+  wordpress-forms/get-absent-wp-config: exact
+  wordpress-forms/get-absent-wp-config-bak: exact
+  wordpress-forms/get-absent-wp-config-swp: exact
+  wordpress-forms/get-absent-wp-config-tilde: exact
+  wordpress-forms/get-absent-wp-content-dir: exact
+  wordpress-forms/get-absent-wp-content-themes-astra-style-css-query-pair: parametric
   wordpress-forms/get-absent-wp-content-uploads: exact
+  wordpress-forms/get-absent-wp-core-sitemap: exact
+  wordpress-forms/get-absent-wp-cron: exact
   wordpress-forms/get-absent-wp-cron-php: exact
+  wordpress-forms/get-absent-wp-debug-log: exact
+  wordpress-forms/get-absent-wp-favicon: exact
+  wordpress-forms/get-absent-wp-feed-atom: exact
+  wordpress-forms/get-absent-wp-feed-query: exact
+  wordpress-forms/get-absent-wp-feed-rdf: exact
+  wordpress-forms/get-absent-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms/get-absent-wp-includes-dir: exact
+  wordpress-forms/get-absent-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms/get-absent-wp-jquery: exact
   wordpress-forms/get-absent-wp-json-slash: exact
+  wordpress-forms/get-absent-wp-languages-dir: exact
+  wordpress-forms/get-absent-wp-license: exact
+  wordpress-forms/get-absent-wp-links-opml: exact
+  wordpress-forms/get-absent-wp-load: exact
   wordpress-forms/get-absent-wp-login-php: exact
+  wordpress-forms/get-absent-wp-mail: exact
+  wordpress-forms/get-absent-wp-mu-plugins-dir: exact
+  wordpress-forms/get-absent-wp-page-sitemap: exact
+  wordpress-forms/get-absent-wp-plugins-dir: exact
+  wordpress-forms/get-absent-wp-post-sitemap: exact
+  wordpress-forms/get-absent-wp-robots: exact
+  wordpress-forms/get-absent-wp-rsd: exact
+  wordpress-forms/get-absent-wp-search: exact
+  wordpress-forms/get-absent-wp-search-rand: parametric
+  wordpress-forms/get-absent-wp-search-reflect: exact
+  wordpress-forms/get-absent-wp-settings: exact
+  wordpress-forms/get-absent-wp-signup: exact
+  wordpress-forms/get-absent-wp-sitemap-index: exact
+  wordpress-forms/get-absent-wp-sitemap-xml: exact
+  wordpress-forms/get-absent-wp-sitemap-xsl: exact
+  wordpress-forms/get-absent-wp-theme-bundled: exact
+  wordpress-forms/get-absent-wp-theme-rand: class
+  wordpress-forms/get-absent-wp-theme-readme: exact
+  wordpress-forms/get-absent-wp-theme-style: exact
+  wordpress-forms/get-absent-wp-themes-dir: exact
+  wordpress-forms/get-absent-wp-trackback: exact
+  wordpress-forms/get-absent-wp-upgrade-dir: exact
+  wordpress-forms/get-absent-wp-uploads-dir: exact
+  wordpress-forms/get-absent-wp-version-php: exact
+  wordpress-forms/get-absent-wp-wlwmanifest: exact
   wordpress-forms/get-absent-xmlrpc-php: exact
+  wordpress-forms/get-absent-year-1999: exact
+  wordpress-forms/get-absent-year-2024: exact
+  wordpress-forms/get-absent-year-2026: exact
   wordpress-forms/get-close-10-dir: exact
   wordpress-forms/get-close-10-err: class
   wordpress-forms/get-close-10-err2: class
@@ -754,9 +2402,33 @@ tiers:
   wordpress-forms/get-close-11-err2: class
   wordpress-forms/get-close-11-err3: class
   wordpress-forms/get-close-11-hit: exact
-  wordpress-forms/get-close-11-miss1: class
-  wordpress-forms/get-close-11-miss2: class
-  wordpress-forms/get-close-11-miss3: class
+  wordpress-forms/get-close-11-miss1: exact
+  wordpress-forms/get-close-11-miss2: exact
+  wordpress-forms/get-close-11-miss3: exact
+  wordpress-forms/get-close-admin-authorize-app: exact
+  wordpress-forms/get-close-admin-options: exact
+  wordpress-forms/get-close-admin-plugins: exact
+  wordpress-forms/get-close-admin-post-unauth: exact
+  wordpress-forms/get-close-admin-profile: exact
+  wordpress-forms/get-close-admin-users: exact
+  wordpress-forms/get-close-ajax-get: exact
+  wordpress-forms/get-close-attachment-id-1: exact
+  wordpress-forms/get-close-author-1: exact
+  wordpress-forms/get-close-author-2: exact
+  wordpress-forms/get-close-author-3: exact
+  wordpress-forms/get-close-author-4: exact
+  wordpress-forms/get-close-author-5: exact
+  wordpress-forms/get-close-author-6: exact
+  wordpress-forms/get-close-author-7: exact
+  wordpress-forms/get-close-author-99: exact
+  wordpress-forms/get-close-author-non-numeric: exact
+  wordpress-forms/get-close-author-rand-slug: parametric
+  wordpress-forms/get-close-author-zero: exact
+  wordpress-forms/get-close-cat-1: exact
+  wordpress-forms/get-close-cat-999: exact
+  wordpress-forms/get-close-category-rand: parametric
+  wordpress-forms/get-close-comments-post-get: exact
+  wordpress-forms/get-close-day-archive: exact
   wordpress-forms/get-close-expect-continue-dir: exact
   wordpress-forms/get-close-expect-continue-hit: exact
   wordpress-forms/get-close-expect-continue-miss1: class
@@ -767,18 +2439,194 @@ tiers:
   wordpress-forms/get-close-expect-unknown-miss1: class
   wordpress-forms/get-close-expect-unknown-miss2: class
   wordpress-forms/get-close-expect-unknown-miss3: class
+  wordpress-forms/get-close-feed-slash: exact
+  wordpress-forms/get-close-index-php-p: exact
+  wordpress-forms/get-close-index-php-path-info: exact
   wordpress-forms/get-close-iphost-dir: exact
   wordpress-forms/get-close-iphost-err: exact
   wordpress-forms/get-close-iphost-hit: exact
   wordpress-forms/get-close-iphost-miss1: class
   wordpress-forms/get-close-iphost-miss2: class
   wordpress-forms/get-close-iphost-miss3: class
+  wordpress-forms/get-close-license-txt-query-pair: class
+  wordpress-forms/get-close-license-txt-query-word: class
+  wordpress-forms/get-close-login-checkemail: exact
+  wordpress-forms/get-close-login-interim: exact
+  wordpress-forms/get-close-login-logout: exact
+  wordpress-forms/get-close-login-lostpassword: exact
+  wordpress-forms/get-close-login-rand-action: parametric
+  wordpress-forms/get-close-login-redirect-external: exact
+  wordpress-forms/get-close-login-register: exact
+  wordpress-forms/get-close-login-rp-invalid: exact
+  wordpress-forms/get-close-month-2026-01: exact
   wordpress-forms/get-close-nohost-dir: exact
   wordpress-forms/get-close-nohost-err: exact
   wordpress-forms/get-close-nohost-hit: exact
   wordpress-forms/get-close-nohost-miss1: class
   wordpress-forms/get-close-nohost-miss2: class
   wordpress-forms/get-close-nohost-miss3: class
+  wordpress-forms/get-close-oembed-author: exact
+  wordpress-forms/get-close-page-about: exact
+  wordpress-forms/get-close-page-about-embed: exact
+  wordpress-forms/get-close-page-about-feed: exact
+  wordpress-forms/get-close-page-about-no-slash: exact
+  wordpress-forms/get-close-page-contact: exact
+  wordpress-forms/get-close-page-id-2: exact
+  wordpress-forms/get-close-page-id-999: exact
+  wordpress-forms/get-close-paged-2: exact
+  wordpress-forms/get-close-paged-query: exact
+  wordpress-forms/get-close-plugin-absent-all-in-one-wp-migration: exact
+  wordpress-forms/get-close-plugin-absent-duplicator: exact
+  wordpress-forms/get-close-plugin-absent-elementor: exact
+  wordpress-forms/get-close-plugin-absent-jetpack: exact
+  wordpress-forms/get-close-plugin-absent-litespeed-cache: exact
+  wordpress-forms/get-close-plugin-absent-really-simple-ssl: exact
+  wordpress-forms/get-close-plugin-absent-revslider: exact
+  wordpress-forms/get-close-plugin-absent-updraftplus: exact
+  wordpress-forms/get-close-plugin-absent-woocommerce: exact
+  wordpress-forms/get-close-plugin-absent-wp-file-manager: exact
+  wordpress-forms/get-close-plugin-absent-wp-super-cache: exact
+  wordpress-forms/get-close-plugin-absent-wpforms-lite: exact
+  wordpress-forms/get-close-plugin-akismet-php: exact
+  wordpress-forms/get-close-plugin-akismet-readme: exact
+  wordpress-forms/get-close-plugin-cf7-css: exact
+  wordpress-forms/get-close-plugin-cf7-dir: exact
+  wordpress-forms/get-close-plugin-cf7-js: exact
+  wordpress-forms/get-close-plugin-cf7-license: exact
+  wordpress-forms/get-close-plugin-cf7-main: exact
+  wordpress-forms/get-close-plugin-cf7-readme: exact
+  wordpress-forms/get-close-plugin-classic-editor-readme: exact
+  wordpress-forms/get-close-plugin-hello-php: exact
+  wordpress-forms/get-close-plugin-rand-dir: parametric
+  wordpress-forms/get-close-plugin-rand-php: parametric
+  wordpress-forms/get-close-plugin-rand-readme: parametric
+  wordpress-forms/get-close-plugin-yoast-dir: exact
+  wordpress-forms/get-close-plugin-yoast-license: exact
+  wordpress-forms/get-close-plugin-yoast-readme: exact
+  wordpress-forms/get-close-plugins-no-slash: exact
+  wordpress-forms/get-close-post-id-1: exact
+  wordpress-forms/get-close-post-id-10: exact
+  wordpress-forms/get-close-post-id-12: exact
+  wordpress-forms/get-close-post-id-15: exact
+  wordpress-forms/get-close-post-id-2: exact
+  wordpress-forms/get-close-post-id-4: exact
+  wordpress-forms/get-close-post-id-5: exact
+  wordpress-forms/get-close-post-id-8: exact
+  wordpress-forms/get-close-post-id-999: exact
+  wordpress-forms/get-close-post-type-page: exact
+  wordpress-forms/get-close-post-type-rand: parametric
+  wordpress-forms/get-close-preview-1: exact
+  wordpress-forms/get-close-readme-html: class
+  wordpress-forms/get-close-readme-html-query-pair: class
+  wordpress-forms/get-close-readme-html-query-word: class
+  wordpress-forms/get-close-replytocom: exact
+  wordpress-forms/get-close-rest-categories: exact
+  wordpress-forms/get-close-rest-cf7-forms: exact
+  wordpress-forms/get-close-rest-comments: exact
+  wordpress-forms/get-close-rest-envelope: exact
+  wordpress-forms/get-close-rest-index-no-slash: exact
+  wordpress-forms/get-close-rest-index-route: exact
+  wordpress-forms/get-close-rest-jsonp: exact
+  wordpress-forms/get-close-rest-media: exact
+  wordpress-forms/get-close-rest-oembed-xml: exact
+  wordpress-forms/get-close-rest-pages: exact
+  wordpress-forms/get-close-rest-plugins: exact
+  wordpress-forms/get-close-rest-posts: exact
+  wordpress-forms/get-close-rest-posts-1: exact
+  wordpress-forms/get-close-rest-posts-fields: exact
+  wordpress-forms/get-close-rest-rand-endpoint: parametric
+  wordpress-forms/get-close-rest-rand-route: parametric
+  wordpress-forms/get-close-rest-search: exact
+  wordpress-forms/get-close-rest-settings: exact
+  wordpress-forms/get-close-rest-statuses: exact
+  wordpress-forms/get-close-rest-tags: exact
+  wordpress-forms/get-close-rest-taxonomies: exact
+  wordpress-forms/get-close-rest-themes: exact
+  wordpress-forms/get-close-rest-types: exact
+  wordpress-forms/get-close-rest-users: exact
+  wordpress-forms/get-close-rest-users-1: exact
+  wordpress-forms/get-close-rest-users-999: exact
+  wordpress-forms/get-close-rest-users-context-edit: exact
+  wordpress-forms/get-close-rest-users-me: exact
+  wordpress-forms/get-close-rest-users-per-page: exact
+  wordpress-forms/get-close-rest-users-route-param: exact
+  wordpress-forms/get-close-rest-users-search: exact
+  wordpress-forms/get-close-rest-wp-v2: exact
+  wordpress-forms/get-close-rest-yoast-head: exact
+  wordpress-forms/get-close-tag-rand: parametric
+  wordpress-forms/get-close-themes-no-slash: exact
+  wordpress-forms/get-close-uploads-no-slash: exact
+  wordpress-forms/get-close-uploads-year: exact
+  wordpress-forms/get-close-wp-404-dir: parametric
+  wordpress-forms/get-close-wp-404-php: parametric
+  wordpress-forms/get-close-wp-404-png: parametric
+  wordpress-forms/get-close-wp-activate: exact
+  wordpress-forms/get-close-wp-admin-install: exact
+  wordpress-forms/get-close-wp-admin-load-scripts: exact
+  wordpress-forms/get-close-wp-admin-load-styles: exact
+  wordpress-forms/get-close-wp-admin-login-css: exact
+  wordpress-forms/get-close-wp-admin-setup-config: exact
+  wordpress-forms/get-close-wp-admin-slash: exact
+  wordpress-forms/get-close-wp-admin-upgrade: exact
+  wordpress-forms/get-close-wp-author-sitemap: exact
+  wordpress-forms/get-close-wp-block-css: class
+  wordpress-forms/get-close-wp-blog-header: exact
+  wordpress-forms/get-close-wp-category-sitemap: exact
+  wordpress-forms/get-close-wp-comments-feed: exact
+  wordpress-forms/get-close-wp-config: exact
+  wordpress-forms/get-close-wp-config-bak: exact
+  wordpress-forms/get-close-wp-config-swp: exact
+  wordpress-forms/get-close-wp-config-tilde: exact
+  wordpress-forms/get-close-wp-content-dir: exact
+  wordpress-forms/get-close-wp-content-themes-astra-style-css-query-pair: class
+  wordpress-forms/get-close-wp-content-themes-astra-style-css-query-word: class
+  wordpress-forms/get-close-wp-core-sitemap: exact
+  wordpress-forms/get-close-wp-cron: exact
+  wordpress-forms/get-close-wp-debug-log: exact
+  wordpress-forms/get-close-wp-favicon: exact
+  wordpress-forms/get-close-wp-feed-atom: exact
+  wordpress-forms/get-close-wp-feed-query: exact
+  wordpress-forms/get-close-wp-feed-rdf: exact
+  wordpress-forms/get-close-wp-includes-css-dist-block-library-style-min-css-query-pair: class
+  wordpress-forms/get-close-wp-includes-css-dist-block-library-style-min-css-query-word: class
+  wordpress-forms/get-close-wp-includes-dir: exact
+  wordpress-forms/get-close-wp-includes-js-jquery-jquery-min-js-query-pair: class
+  wordpress-forms/get-close-wp-includes-js-jquery-jquery-min-js-query-word: class
+  wordpress-forms/get-close-wp-jquery: class
+  wordpress-forms/get-close-wp-json-slash: exact
+  wordpress-forms/get-close-wp-languages-dir: exact
+  wordpress-forms/get-close-wp-license: class
+  wordpress-forms/get-close-wp-links-opml: exact
+  wordpress-forms/get-close-wp-load: exact
+  wordpress-forms/get-close-wp-login-php: exact
+  wordpress-forms/get-close-wp-mail: exact
+  wordpress-forms/get-close-wp-mu-plugins-dir: exact
+  wordpress-forms/get-close-wp-page-sitemap: exact
+  wordpress-forms/get-close-wp-plugins-dir: exact
+  wordpress-forms/get-close-wp-post-sitemap: exact
+  wordpress-forms/get-close-wp-robots: exact
+  wordpress-forms/get-close-wp-rsd: exact
+  wordpress-forms/get-close-wp-search: exact
+  wordpress-forms/get-close-wp-search-rand: parametric
+  wordpress-forms/get-close-wp-search-reflect: exact
+  wordpress-forms/get-close-wp-settings: exact
+  wordpress-forms/get-close-wp-signup: exact
+  wordpress-forms/get-close-wp-sitemap-index: exact
+  wordpress-forms/get-close-wp-sitemap-xml: exact
+  wordpress-forms/get-close-wp-sitemap-xsl: exact
+  wordpress-forms/get-close-wp-theme-bundled: exact
+  wordpress-forms/get-close-wp-theme-rand: parametric
+  wordpress-forms/get-close-wp-theme-readme: exact
+  wordpress-forms/get-close-wp-theme-style: class
+  wordpress-forms/get-close-wp-themes-dir: exact
+  wordpress-forms/get-close-wp-trackback: exact
+  wordpress-forms/get-close-wp-upgrade-dir: exact
+  wordpress-forms/get-close-wp-uploads-dir: exact
+  wordpress-forms/get-close-wp-version-php: exact
+  wordpress-forms/get-close-wp-wlwmanifest: exact
+  wordpress-forms/get-close-year-1999: exact
+  wordpress-forms/get-close-year-2024: exact
+  wordpress-forms/get-close-year-2026: exact
   wordpress-forms/get-ka-10-dir: exact
   wordpress-forms/get-ka-10-err: class
   wordpress-forms/get-ka-10-err2: class
@@ -799,15 +2647,205 @@ tiers:
   wordpress-forms/get-ka-11-miss1: class
   wordpress-forms/get-ka-11-miss2: class
   wordpress-forms/get-ka-11-miss3: class
+  wordpress-forms/get-ka-admin-authorize-app: exact
+  wordpress-forms/get-ka-admin-options: exact
+  wordpress-forms/get-ka-admin-plugins: exact
+  wordpress-forms/get-ka-admin-post-unauth: exact
+  wordpress-forms/get-ka-admin-profile: exact
+  wordpress-forms/get-ka-admin-users: exact
+  wordpress-forms/get-ka-ajax-get: exact
+  wordpress-forms/get-ka-attachment-id-1: exact
+  wordpress-forms/get-ka-author-1: exact
+  wordpress-forms/get-ka-author-2: exact
+  wordpress-forms/get-ka-author-3: exact
+  wordpress-forms/get-ka-author-4: exact
+  wordpress-forms/get-ka-author-5: exact
+  wordpress-forms/get-ka-author-6: exact
+  wordpress-forms/get-ka-author-7: exact
+  wordpress-forms/get-ka-author-99: exact
+  wordpress-forms/get-ka-author-non-numeric: exact
+  wordpress-forms/get-ka-author-rand-slug: parametric
+  wordpress-forms/get-ka-author-zero: exact
+  wordpress-forms/get-ka-cat-1: exact
+  wordpress-forms/get-ka-cat-999: exact
+  wordpress-forms/get-ka-category-rand: class
+  wordpress-forms/get-ka-comments-post-get: exact
+  wordpress-forms/get-ka-day-archive: exact
   wordpress-forms/get-ka-favicon-ico: exact
   wordpress-forms/get-ka-feed-slash: exact
+  wordpress-forms/get-ka-index-php-p: exact
+  wordpress-forms/get-ka-index-php-path-info: exact
+  wordpress-forms/get-ka-license-txt-query-pair: parametric
+  wordpress-forms/get-ka-login-checkemail: exact
+  wordpress-forms/get-ka-login-interim: exact
+  wordpress-forms/get-ka-login-logout: exact
+  wordpress-forms/get-ka-login-lostpassword: exact
+  wordpress-forms/get-ka-login-rand-action: parametric
+  wordpress-forms/get-ka-login-redirect-external: exact
+  wordpress-forms/get-ka-login-register: exact
+  wordpress-forms/get-ka-login-rp-invalid: exact
+  wordpress-forms/get-ka-month-2026-01: exact
+  wordpress-forms/get-ka-oembed-author: exact
+  wordpress-forms/get-ka-page-about: exact
+  wordpress-forms/get-ka-page-about-embed: exact
+  wordpress-forms/get-ka-page-about-feed: exact
+  wordpress-forms/get-ka-page-about-no-slash: exact
+  wordpress-forms/get-ka-page-contact: exact
+  wordpress-forms/get-ka-page-id-2: exact
+  wordpress-forms/get-ka-page-id-999: exact
+  wordpress-forms/get-ka-paged-2: exact
+  wordpress-forms/get-ka-paged-query: exact
+  wordpress-forms/get-ka-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms/get-ka-plugin-absent-duplicator: class
+  wordpress-forms/get-ka-plugin-absent-elementor: class
+  wordpress-forms/get-ka-plugin-absent-jetpack: class
+  wordpress-forms/get-ka-plugin-absent-litespeed-cache: class
+  wordpress-forms/get-ka-plugin-absent-really-simple-ssl: class
+  wordpress-forms/get-ka-plugin-absent-revslider: class
+  wordpress-forms/get-ka-plugin-absent-updraftplus: class
+  wordpress-forms/get-ka-plugin-absent-woocommerce: class
+  wordpress-forms/get-ka-plugin-absent-wp-file-manager: class
+  wordpress-forms/get-ka-plugin-absent-wp-super-cache: class
+  wordpress-forms/get-ka-plugin-absent-wpforms-lite: class
+  wordpress-forms/get-ka-plugin-akismet-php: exact
+  wordpress-forms/get-ka-plugin-akismet-readme: exact
+  wordpress-forms/get-ka-plugin-cf7-css: exact
+  wordpress-forms/get-ka-plugin-cf7-dir: exact
+  wordpress-forms/get-ka-plugin-cf7-js: exact
+  wordpress-forms/get-ka-plugin-cf7-license: exact
+  wordpress-forms/get-ka-plugin-cf7-main: exact
+  wordpress-forms/get-ka-plugin-cf7-readme: exact
+  wordpress-forms/get-ka-plugin-classic-editor-readme: exact
+  wordpress-forms/get-ka-plugin-hello-php: exact
+  wordpress-forms/get-ka-plugin-rand-dir: class
+  wordpress-forms/get-ka-plugin-rand-php: class
+  wordpress-forms/get-ka-plugin-rand-readme: class
+  wordpress-forms/get-ka-plugin-yoast-dir: exact
+  wordpress-forms/get-ka-plugin-yoast-license: exact
+  wordpress-forms/get-ka-plugin-yoast-readme: exact
+  wordpress-forms/get-ka-plugins-no-slash: exact
+  wordpress-forms/get-ka-post-id-1: exact
+  wordpress-forms/get-ka-post-id-10: exact
+  wordpress-forms/get-ka-post-id-12: exact
+  wordpress-forms/get-ka-post-id-15: exact
+  wordpress-forms/get-ka-post-id-2: exact
+  wordpress-forms/get-ka-post-id-4: exact
+  wordpress-forms/get-ka-post-id-5: exact
+  wordpress-forms/get-ka-post-id-8: exact
+  wordpress-forms/get-ka-post-id-999: exact
+  wordpress-forms/get-ka-post-type-page: exact
+  wordpress-forms/get-ka-post-type-rand: parametric
+  wordpress-forms/get-ka-preview-1: exact
   wordpress-forms/get-ka-readme-html: exact
+  wordpress-forms/get-ka-readme-html-query-pair: parametric
+  wordpress-forms/get-ka-replytocom: exact
+  wordpress-forms/get-ka-rest-categories: exact
+  wordpress-forms/get-ka-rest-cf7-forms: exact
+  wordpress-forms/get-ka-rest-comments: exact
+  wordpress-forms/get-ka-rest-envelope: exact
+  wordpress-forms/get-ka-rest-index-no-slash: exact
+  wordpress-forms/get-ka-rest-index-route: exact
+  wordpress-forms/get-ka-rest-jsonp: exact
+  wordpress-forms/get-ka-rest-media: exact
+  wordpress-forms/get-ka-rest-oembed-xml: exact
+  wordpress-forms/get-ka-rest-pages: exact
+  wordpress-forms/get-ka-rest-plugins: exact
+  wordpress-forms/get-ka-rest-posts: exact
+  wordpress-forms/get-ka-rest-posts-1: exact
+  wordpress-forms/get-ka-rest-posts-fields: exact
+  wordpress-forms/get-ka-rest-rand-endpoint: parametric
+  wordpress-forms/get-ka-rest-rand-route: parametric
+  wordpress-forms/get-ka-rest-search: exact
+  wordpress-forms/get-ka-rest-settings: exact
+  wordpress-forms/get-ka-rest-statuses: exact
+  wordpress-forms/get-ka-rest-tags: exact
+  wordpress-forms/get-ka-rest-taxonomies: exact
+  wordpress-forms/get-ka-rest-themes: exact
+  wordpress-forms/get-ka-rest-types: exact
+  wordpress-forms/get-ka-rest-users: exact
+  wordpress-forms/get-ka-rest-users-1: exact
+  wordpress-forms/get-ka-rest-users-999: exact
+  wordpress-forms/get-ka-rest-users-context-edit: exact
+  wordpress-forms/get-ka-rest-users-me: exact
+  wordpress-forms/get-ka-rest-users-per-page: exact
+  wordpress-forms/get-ka-rest-users-route-param: exact
+  wordpress-forms/get-ka-rest-users-search: exact
+  wordpress-forms/get-ka-rest-wp-v2: exact
+  wordpress-forms/get-ka-rest-yoast-head: exact
   wordpress-forms/get-ka-robots-txt: exact
+  wordpress-forms/get-ka-tag-rand: parametric
+  wordpress-forms/get-ka-themes-no-slash: exact
+  wordpress-forms/get-ka-uploads-no-slash: exact
+  wordpress-forms/get-ka-uploads-year: exact
+  wordpress-forms/get-ka-wp-404-dir: class
+  wordpress-forms/get-ka-wp-404-php: class
+  wordpress-forms/get-ka-wp-404-png: class
+  wordpress-forms/get-ka-wp-activate: exact
+  wordpress-forms/get-ka-wp-admin-install: exact
+  wordpress-forms/get-ka-wp-admin-load-scripts: exact
+  wordpress-forms/get-ka-wp-admin-load-styles: exact
+  wordpress-forms/get-ka-wp-admin-login-css: exact
+  wordpress-forms/get-ka-wp-admin-setup-config: exact
   wordpress-forms/get-ka-wp-admin-slash: exact
+  wordpress-forms/get-ka-wp-admin-upgrade: exact
+  wordpress-forms/get-ka-wp-author-sitemap: exact
+  wordpress-forms/get-ka-wp-block-css: exact
+  wordpress-forms/get-ka-wp-blog-header: exact
+  wordpress-forms/get-ka-wp-category-sitemap: exact
+  wordpress-forms/get-ka-wp-comments-feed: exact
+  wordpress-forms/get-ka-wp-config: exact
+  wordpress-forms/get-ka-wp-config-bak: exact
+  wordpress-forms/get-ka-wp-config-swp: exact
+  wordpress-forms/get-ka-wp-config-tilde: exact
+  wordpress-forms/get-ka-wp-content-dir: exact
+  wordpress-forms/get-ka-wp-content-themes-astra-style-css-query-pair: parametric
   wordpress-forms/get-ka-wp-content-uploads: exact
+  wordpress-forms/get-ka-wp-core-sitemap: exact
+  wordpress-forms/get-ka-wp-cron: exact
   wordpress-forms/get-ka-wp-cron-php: exact
+  wordpress-forms/get-ka-wp-debug-log: exact
+  wordpress-forms/get-ka-wp-favicon: exact
+  wordpress-forms/get-ka-wp-feed-atom: exact
+  wordpress-forms/get-ka-wp-feed-query: exact
+  wordpress-forms/get-ka-wp-feed-rdf: exact
+  wordpress-forms/get-ka-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms/get-ka-wp-includes-dir: exact
+  wordpress-forms/get-ka-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms/get-ka-wp-jquery: exact
   wordpress-forms/get-ka-wp-json-slash: exact
+  wordpress-forms/get-ka-wp-languages-dir: exact
+  wordpress-forms/get-ka-wp-license: exact
+  wordpress-forms/get-ka-wp-links-opml: exact
+  wordpress-forms/get-ka-wp-load: exact
   wordpress-forms/get-ka-wp-login-php: exact
+  wordpress-forms/get-ka-wp-mail: exact
+  wordpress-forms/get-ka-wp-mu-plugins-dir: exact
+  wordpress-forms/get-ka-wp-page-sitemap: exact
+  wordpress-forms/get-ka-wp-plugins-dir: exact
+  wordpress-forms/get-ka-wp-post-sitemap: exact
+  wordpress-forms/get-ka-wp-robots: exact
+  wordpress-forms/get-ka-wp-rsd: exact
+  wordpress-forms/get-ka-wp-search: exact
+  wordpress-forms/get-ka-wp-search-rand: parametric
+  wordpress-forms/get-ka-wp-search-reflect: exact
+  wordpress-forms/get-ka-wp-settings: exact
+  wordpress-forms/get-ka-wp-signup: exact
+  wordpress-forms/get-ka-wp-sitemap-index: exact
+  wordpress-forms/get-ka-wp-sitemap-xml: exact
+  wordpress-forms/get-ka-wp-sitemap-xsl: exact
+  wordpress-forms/get-ka-wp-theme-bundled: exact
+  wordpress-forms/get-ka-wp-theme-rand: class
+  wordpress-forms/get-ka-wp-theme-readme: exact
+  wordpress-forms/get-ka-wp-theme-style: exact
+  wordpress-forms/get-ka-wp-themes-dir: exact
+  wordpress-forms/get-ka-wp-trackback: exact
+  wordpress-forms/get-ka-wp-upgrade-dir: exact
+  wordpress-forms/get-ka-wp-uploads-dir: exact
+  wordpress-forms/get-ka-wp-version-php: exact
+  wordpress-forms/get-ka-wp-wlwmanifest: exact
+  wordpress-forms/get-ka-year-1999: exact
+  wordpress-forms/get-ka-year-2024: exact
+  wordpress-forms/get-ka-year-2026: exact
   wordpress-forms/head-absent-10-dir: exact
   wordpress-forms/head-absent-10-err: exact
   wordpress-forms/head-absent-10-hit: exact
@@ -824,19 +2862,209 @@ tiers:
   wordpress-forms/head-absent-11-miss1: class
   wordpress-forms/head-absent-11-miss2: class
   wordpress-forms/head-absent-11-miss3: class
+  wordpress-forms/head-absent-admin-authorize-app: exact
+  wordpress-forms/head-absent-admin-options: exact
+  wordpress-forms/head-absent-admin-plugins: exact
+  wordpress-forms/head-absent-admin-post-unauth: exact
+  wordpress-forms/head-absent-admin-profile: exact
+  wordpress-forms/head-absent-admin-users: exact
+  wordpress-forms/head-absent-ajax-get: exact
+  wordpress-forms/head-absent-attachment-id-1: exact
+  wordpress-forms/head-absent-author-1: exact
+  wordpress-forms/head-absent-author-2: exact
+  wordpress-forms/head-absent-author-3: exact
+  wordpress-forms/head-absent-author-4: exact
+  wordpress-forms/head-absent-author-5: exact
+  wordpress-forms/head-absent-author-6: exact
+  wordpress-forms/head-absent-author-7: exact
+  wordpress-forms/head-absent-author-99: exact
+  wordpress-forms/head-absent-author-non-numeric: exact
+  wordpress-forms/head-absent-author-rand-slug: parametric
+  wordpress-forms/head-absent-author-zero: exact
+  wordpress-forms/head-absent-cat-1: exact
+  wordpress-forms/head-absent-cat-999: exact
+  wordpress-forms/head-absent-category-rand: class
+  wordpress-forms/head-absent-comments-post-get: exact
+  wordpress-forms/head-absent-day-archive: exact
   wordpress-forms/head-absent-feed-slash: exact
+  wordpress-forms/head-absent-index-php-p: exact
+  wordpress-forms/head-absent-index-php-path-info: exact
   wordpress-forms/head-absent-iphost-hit: exact
   wordpress-forms/head-absent-iphost-miss1: class
   wordpress-forms/head-absent-iphost-miss2: class
   wordpress-forms/head-absent-iphost-miss3: class
+  wordpress-forms/head-absent-license-txt-query-pair: parametric
+  wordpress-forms/head-absent-login-checkemail: exact
+  wordpress-forms/head-absent-login-interim: exact
+  wordpress-forms/head-absent-login-logout: exact
+  wordpress-forms/head-absent-login-lostpassword: exact
+  wordpress-forms/head-absent-login-rand-action: parametric
+  wordpress-forms/head-absent-login-redirect-external: exact
+  wordpress-forms/head-absent-login-register: exact
+  wordpress-forms/head-absent-login-rp-invalid: exact
+  wordpress-forms/head-absent-month-2026-01: exact
   wordpress-forms/head-absent-nohost-hit: exact
   wordpress-forms/head-absent-nohost-miss1: class
   wordpress-forms/head-absent-nohost-miss2: class
   wordpress-forms/head-absent-nohost-miss3: class
+  wordpress-forms/head-absent-oembed-author: exact
+  wordpress-forms/head-absent-page-about: exact
+  wordpress-forms/head-absent-page-about-embed: exact
+  wordpress-forms/head-absent-page-about-feed: exact
+  wordpress-forms/head-absent-page-about-no-slash: exact
+  wordpress-forms/head-absent-page-contact: exact
+  wordpress-forms/head-absent-page-id-2: exact
+  wordpress-forms/head-absent-page-id-999: exact
+  wordpress-forms/head-absent-paged-2: exact
+  wordpress-forms/head-absent-paged-query: exact
+  wordpress-forms/head-absent-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms/head-absent-plugin-absent-duplicator: class
+  wordpress-forms/head-absent-plugin-absent-elementor: class
+  wordpress-forms/head-absent-plugin-absent-jetpack: class
+  wordpress-forms/head-absent-plugin-absent-litespeed-cache: class
+  wordpress-forms/head-absent-plugin-absent-really-simple-ssl: class
+  wordpress-forms/head-absent-plugin-absent-revslider: class
+  wordpress-forms/head-absent-plugin-absent-updraftplus: class
+  wordpress-forms/head-absent-plugin-absent-woocommerce: class
+  wordpress-forms/head-absent-plugin-absent-wp-file-manager: class
+  wordpress-forms/head-absent-plugin-absent-wp-super-cache: class
+  wordpress-forms/head-absent-plugin-absent-wpforms-lite: class
+  wordpress-forms/head-absent-plugin-akismet-php: exact
+  wordpress-forms/head-absent-plugin-akismet-readme: exact
+  wordpress-forms/head-absent-plugin-cf7-css: exact
+  wordpress-forms/head-absent-plugin-cf7-dir: exact
+  wordpress-forms/head-absent-plugin-cf7-js: exact
+  wordpress-forms/head-absent-plugin-cf7-license: exact
+  wordpress-forms/head-absent-plugin-cf7-main: exact
+  wordpress-forms/head-absent-plugin-cf7-readme: exact
+  wordpress-forms/head-absent-plugin-classic-editor-readme: exact
+  wordpress-forms/head-absent-plugin-hello-php: exact
+  wordpress-forms/head-absent-plugin-rand-dir: class
+  wordpress-forms/head-absent-plugin-rand-php: class
+  wordpress-forms/head-absent-plugin-rand-readme: class
+  wordpress-forms/head-absent-plugin-yoast-dir: exact
+  wordpress-forms/head-absent-plugin-yoast-license: exact
+  wordpress-forms/head-absent-plugin-yoast-readme: exact
+  wordpress-forms/head-absent-plugins-no-slash: exact
+  wordpress-forms/head-absent-post-id-1: exact
+  wordpress-forms/head-absent-post-id-10: exact
+  wordpress-forms/head-absent-post-id-12: exact
+  wordpress-forms/head-absent-post-id-15: exact
+  wordpress-forms/head-absent-post-id-2: exact
+  wordpress-forms/head-absent-post-id-4: exact
+  wordpress-forms/head-absent-post-id-5: exact
+  wordpress-forms/head-absent-post-id-8: exact
+  wordpress-forms/head-absent-post-id-999: exact
+  wordpress-forms/head-absent-post-type-page: exact
+  wordpress-forms/head-absent-post-type-rand: parametric
+  wordpress-forms/head-absent-preview-1: exact
   wordpress-forms/head-absent-readme-html: exact
+  wordpress-forms/head-absent-readme-html-query-pair: parametric
+  wordpress-forms/head-absent-replytocom: exact
+  wordpress-forms/head-absent-rest-categories: exact
+  wordpress-forms/head-absent-rest-cf7-forms: exact
+  wordpress-forms/head-absent-rest-comments: exact
+  wordpress-forms/head-absent-rest-envelope: exact
+  wordpress-forms/head-absent-rest-index-no-slash: exact
+  wordpress-forms/head-absent-rest-index-route: exact
+  wordpress-forms/head-absent-rest-jsonp: exact
+  wordpress-forms/head-absent-rest-media: exact
+  wordpress-forms/head-absent-rest-oembed-xml: exact
+  wordpress-forms/head-absent-rest-pages: exact
+  wordpress-forms/head-absent-rest-plugins: exact
+  wordpress-forms/head-absent-rest-posts: exact
+  wordpress-forms/head-absent-rest-posts-1: exact
+  wordpress-forms/head-absent-rest-posts-fields: exact
+  wordpress-forms/head-absent-rest-rand-endpoint: parametric
+  wordpress-forms/head-absent-rest-rand-route: parametric
+  wordpress-forms/head-absent-rest-search: exact
+  wordpress-forms/head-absent-rest-settings: exact
+  wordpress-forms/head-absent-rest-statuses: exact
+  wordpress-forms/head-absent-rest-tags: exact
+  wordpress-forms/head-absent-rest-taxonomies: exact
+  wordpress-forms/head-absent-rest-themes: exact
+  wordpress-forms/head-absent-rest-types: exact
+  wordpress-forms/head-absent-rest-users: exact
+  wordpress-forms/head-absent-rest-users-1: exact
+  wordpress-forms/head-absent-rest-users-999: exact
+  wordpress-forms/head-absent-rest-users-context-edit: exact
+  wordpress-forms/head-absent-rest-users-me: exact
+  wordpress-forms/head-absent-rest-users-per-page: exact
+  wordpress-forms/head-absent-rest-users-route-param: exact
+  wordpress-forms/head-absent-rest-users-search: exact
+  wordpress-forms/head-absent-rest-wp-v2: exact
+  wordpress-forms/head-absent-rest-yoast-head: exact
+  wordpress-forms/head-absent-tag-rand: parametric
+  wordpress-forms/head-absent-themes-no-slash: exact
+  wordpress-forms/head-absent-uploads-no-slash: exact
+  wordpress-forms/head-absent-uploads-year: exact
+  wordpress-forms/head-absent-wp-404-dir: class
+  wordpress-forms/head-absent-wp-404-php: class
+  wordpress-forms/head-absent-wp-404-png: class
+  wordpress-forms/head-absent-wp-activate: exact
+  wordpress-forms/head-absent-wp-admin-install: exact
+  wordpress-forms/head-absent-wp-admin-load-scripts: exact
+  wordpress-forms/head-absent-wp-admin-load-styles: exact
+  wordpress-forms/head-absent-wp-admin-login-css: exact
+  wordpress-forms/head-absent-wp-admin-setup-config: exact
   wordpress-forms/head-absent-wp-admin-slash: exact
+  wordpress-forms/head-absent-wp-admin-upgrade: exact
+  wordpress-forms/head-absent-wp-author-sitemap: exact
+  wordpress-forms/head-absent-wp-block-css: exact
+  wordpress-forms/head-absent-wp-blog-header: exact
+  wordpress-forms/head-absent-wp-category-sitemap: exact
+  wordpress-forms/head-absent-wp-comments-feed: exact
+  wordpress-forms/head-absent-wp-config: exact
+  wordpress-forms/head-absent-wp-config-bak: exact
+  wordpress-forms/head-absent-wp-config-swp: exact
+  wordpress-forms/head-absent-wp-config-tilde: exact
+  wordpress-forms/head-absent-wp-content-dir: exact
+  wordpress-forms/head-absent-wp-content-themes-astra-style-css-query-pair: parametric
+  wordpress-forms/head-absent-wp-core-sitemap: exact
+  wordpress-forms/head-absent-wp-cron: exact
+  wordpress-forms/head-absent-wp-debug-log: exact
+  wordpress-forms/head-absent-wp-favicon: exact
+  wordpress-forms/head-absent-wp-feed-atom: exact
+  wordpress-forms/head-absent-wp-feed-query: exact
+  wordpress-forms/head-absent-wp-feed-rdf: exact
+  wordpress-forms/head-absent-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms/head-absent-wp-includes-dir: exact
+  wordpress-forms/head-absent-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms/head-absent-wp-jquery: exact
   wordpress-forms/head-absent-wp-json-slash: exact
+  wordpress-forms/head-absent-wp-languages-dir: exact
+  wordpress-forms/head-absent-wp-license: exact
+  wordpress-forms/head-absent-wp-links-opml: exact
+  wordpress-forms/head-absent-wp-load: exact
   wordpress-forms/head-absent-wp-login-php: exact
+  wordpress-forms/head-absent-wp-mail: exact
+  wordpress-forms/head-absent-wp-mu-plugins-dir: exact
+  wordpress-forms/head-absent-wp-page-sitemap: exact
+  wordpress-forms/head-absent-wp-plugins-dir: exact
+  wordpress-forms/head-absent-wp-post-sitemap: exact
+  wordpress-forms/head-absent-wp-robots: exact
+  wordpress-forms/head-absent-wp-rsd: exact
+  wordpress-forms/head-absent-wp-search: class
+  wordpress-forms/head-absent-wp-search-rand: class
+  wordpress-forms/head-absent-wp-search-reflect: class
+  wordpress-forms/head-absent-wp-settings: exact
+  wordpress-forms/head-absent-wp-signup: exact
+  wordpress-forms/head-absent-wp-sitemap-index: exact
+  wordpress-forms/head-absent-wp-sitemap-xml: exact
+  wordpress-forms/head-absent-wp-sitemap-xsl: exact
+  wordpress-forms/head-absent-wp-theme-bundled: exact
+  wordpress-forms/head-absent-wp-theme-rand: class
+  wordpress-forms/head-absent-wp-theme-readme: exact
+  wordpress-forms/head-absent-wp-theme-style: exact
+  wordpress-forms/head-absent-wp-themes-dir: exact
+  wordpress-forms/head-absent-wp-trackback: exact
+  wordpress-forms/head-absent-wp-upgrade-dir: exact
+  wordpress-forms/head-absent-wp-uploads-dir: exact
+  wordpress-forms/head-absent-wp-version-php: exact
+  wordpress-forms/head-absent-wp-wlwmanifest: exact
+  wordpress-forms/head-absent-year-1999: exact
+  wordpress-forms/head-absent-year-2024: exact
+  wordpress-forms/head-absent-year-2026: exact
   wordpress-forms/head-close-10-dir: exact
   wordpress-forms/head-close-10-err: exact
   wordpress-forms/head-close-10-hit: exact
@@ -849,11 +3077,201 @@ tiers:
   wordpress-forms/head-close-11-miss1: class
   wordpress-forms/head-close-11-miss2: class
   wordpress-forms/head-close-11-miss3: class
+  wordpress-forms/head-close-admin-authorize-app: exact
+  wordpress-forms/head-close-admin-options: exact
+  wordpress-forms/head-close-admin-plugins: exact
+  wordpress-forms/head-close-admin-post-unauth: exact
+  wordpress-forms/head-close-admin-profile: exact
+  wordpress-forms/head-close-admin-users: exact
+  wordpress-forms/head-close-ajax-get: exact
+  wordpress-forms/head-close-attachment-id-1: exact
+  wordpress-forms/head-close-author-1: exact
+  wordpress-forms/head-close-author-2: exact
+  wordpress-forms/head-close-author-3: exact
+  wordpress-forms/head-close-author-4: exact
+  wordpress-forms/head-close-author-5: exact
+  wordpress-forms/head-close-author-6: exact
+  wordpress-forms/head-close-author-7: exact
+  wordpress-forms/head-close-author-99: exact
+  wordpress-forms/head-close-author-non-numeric: exact
+  wordpress-forms/head-close-author-rand-slug: parametric
+  wordpress-forms/head-close-author-zero: exact
+  wordpress-forms/head-close-cat-1: exact
+  wordpress-forms/head-close-cat-999: exact
+  wordpress-forms/head-close-category-rand: class
+  wordpress-forms/head-close-comments-post-get: exact
+  wordpress-forms/head-close-day-archive: exact
   wordpress-forms/head-close-feed-slash: exact
+  wordpress-forms/head-close-index-php-p: exact
+  wordpress-forms/head-close-index-php-path-info: exact
+  wordpress-forms/head-close-license-txt-query-word: parametric
+  wordpress-forms/head-close-login-checkemail: exact
+  wordpress-forms/head-close-login-interim: exact
+  wordpress-forms/head-close-login-logout: exact
+  wordpress-forms/head-close-login-lostpassword: exact
+  wordpress-forms/head-close-login-rand-action: parametric
+  wordpress-forms/head-close-login-redirect-external: exact
+  wordpress-forms/head-close-login-register: exact
+  wordpress-forms/head-close-login-rp-invalid: exact
+  wordpress-forms/head-close-month-2026-01: exact
+  wordpress-forms/head-close-oembed-author: exact
+  wordpress-forms/head-close-page-about: exact
+  wordpress-forms/head-close-page-about-embed: exact
+  wordpress-forms/head-close-page-about-feed: exact
+  wordpress-forms/head-close-page-about-no-slash: exact
+  wordpress-forms/head-close-page-contact: exact
+  wordpress-forms/head-close-page-id-2: exact
+  wordpress-forms/head-close-page-id-999: exact
+  wordpress-forms/head-close-paged-2: exact
+  wordpress-forms/head-close-paged-query: exact
+  wordpress-forms/head-close-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms/head-close-plugin-absent-duplicator: class
+  wordpress-forms/head-close-plugin-absent-elementor: class
+  wordpress-forms/head-close-plugin-absent-jetpack: class
+  wordpress-forms/head-close-plugin-absent-litespeed-cache: class
+  wordpress-forms/head-close-plugin-absent-really-simple-ssl: class
+  wordpress-forms/head-close-plugin-absent-revslider: class
+  wordpress-forms/head-close-plugin-absent-updraftplus: class
+  wordpress-forms/head-close-plugin-absent-woocommerce: class
+  wordpress-forms/head-close-plugin-absent-wp-file-manager: class
+  wordpress-forms/head-close-plugin-absent-wp-super-cache: class
+  wordpress-forms/head-close-plugin-absent-wpforms-lite: class
+  wordpress-forms/head-close-plugin-akismet-php: exact
+  wordpress-forms/head-close-plugin-akismet-readme: exact
+  wordpress-forms/head-close-plugin-cf7-css: exact
+  wordpress-forms/head-close-plugin-cf7-dir: exact
+  wordpress-forms/head-close-plugin-cf7-js: exact
+  wordpress-forms/head-close-plugin-cf7-license: exact
+  wordpress-forms/head-close-plugin-cf7-main: exact
+  wordpress-forms/head-close-plugin-cf7-readme: exact
+  wordpress-forms/head-close-plugin-classic-editor-readme: exact
+  wordpress-forms/head-close-plugin-hello-php: exact
+  wordpress-forms/head-close-plugin-rand-dir: class
+  wordpress-forms/head-close-plugin-rand-php: class
+  wordpress-forms/head-close-plugin-rand-readme: class
+  wordpress-forms/head-close-plugin-yoast-dir: exact
+  wordpress-forms/head-close-plugin-yoast-license: exact
+  wordpress-forms/head-close-plugin-yoast-readme: exact
+  wordpress-forms/head-close-plugins-no-slash: exact
+  wordpress-forms/head-close-post-id-1: exact
+  wordpress-forms/head-close-post-id-10: exact
+  wordpress-forms/head-close-post-id-12: exact
+  wordpress-forms/head-close-post-id-15: exact
+  wordpress-forms/head-close-post-id-2: exact
+  wordpress-forms/head-close-post-id-4: exact
+  wordpress-forms/head-close-post-id-5: exact
+  wordpress-forms/head-close-post-id-8: exact
+  wordpress-forms/head-close-post-id-999: exact
+  wordpress-forms/head-close-post-type-page: exact
+  wordpress-forms/head-close-post-type-rand: parametric
+  wordpress-forms/head-close-preview-1: exact
   wordpress-forms/head-close-readme-html: exact
+  wordpress-forms/head-close-readme-html-query-word: parametric
+  wordpress-forms/head-close-replytocom: exact
+  wordpress-forms/head-close-rest-categories: exact
+  wordpress-forms/head-close-rest-cf7-forms: exact
+  wordpress-forms/head-close-rest-comments: exact
+  wordpress-forms/head-close-rest-envelope: exact
+  wordpress-forms/head-close-rest-index-no-slash: exact
+  wordpress-forms/head-close-rest-index-route: exact
+  wordpress-forms/head-close-rest-jsonp: exact
+  wordpress-forms/head-close-rest-media: exact
+  wordpress-forms/head-close-rest-oembed-xml: exact
+  wordpress-forms/head-close-rest-pages: exact
+  wordpress-forms/head-close-rest-plugins: exact
+  wordpress-forms/head-close-rest-posts: exact
+  wordpress-forms/head-close-rest-posts-1: exact
+  wordpress-forms/head-close-rest-posts-fields: exact
+  wordpress-forms/head-close-rest-rand-endpoint: parametric
+  wordpress-forms/head-close-rest-rand-route: parametric
+  wordpress-forms/head-close-rest-search: exact
+  wordpress-forms/head-close-rest-settings: exact
+  wordpress-forms/head-close-rest-statuses: exact
+  wordpress-forms/head-close-rest-tags: exact
+  wordpress-forms/head-close-rest-taxonomies: exact
+  wordpress-forms/head-close-rest-themes: exact
+  wordpress-forms/head-close-rest-types: exact
+  wordpress-forms/head-close-rest-users: exact
+  wordpress-forms/head-close-rest-users-1: exact
+  wordpress-forms/head-close-rest-users-999: exact
+  wordpress-forms/head-close-rest-users-context-edit: exact
+  wordpress-forms/head-close-rest-users-me: exact
+  wordpress-forms/head-close-rest-users-per-page: exact
+  wordpress-forms/head-close-rest-users-route-param: exact
+  wordpress-forms/head-close-rest-users-search: exact
+  wordpress-forms/head-close-rest-wp-v2: exact
+  wordpress-forms/head-close-rest-yoast-head: exact
+  wordpress-forms/head-close-tag-rand: parametric
+  wordpress-forms/head-close-themes-no-slash: exact
+  wordpress-forms/head-close-uploads-no-slash: exact
+  wordpress-forms/head-close-uploads-year: exact
+  wordpress-forms/head-close-wp-404-dir: class
+  wordpress-forms/head-close-wp-404-php: class
+  wordpress-forms/head-close-wp-404-png: class
+  wordpress-forms/head-close-wp-activate: exact
+  wordpress-forms/head-close-wp-admin-install: exact
+  wordpress-forms/head-close-wp-admin-load-scripts: exact
+  wordpress-forms/head-close-wp-admin-load-styles: exact
+  wordpress-forms/head-close-wp-admin-login-css: exact
+  wordpress-forms/head-close-wp-admin-setup-config: exact
   wordpress-forms/head-close-wp-admin-slash: exact
+  wordpress-forms/head-close-wp-admin-upgrade: exact
+  wordpress-forms/head-close-wp-author-sitemap: exact
+  wordpress-forms/head-close-wp-block-css: exact
+  wordpress-forms/head-close-wp-blog-header: exact
+  wordpress-forms/head-close-wp-category-sitemap: exact
+  wordpress-forms/head-close-wp-comments-feed: exact
+  wordpress-forms/head-close-wp-config: exact
+  wordpress-forms/head-close-wp-config-bak: exact
+  wordpress-forms/head-close-wp-config-swp: exact
+  wordpress-forms/head-close-wp-config-tilde: exact
+  wordpress-forms/head-close-wp-content-dir: exact
+  wordpress-forms/head-close-wp-content-themes-astra-style-css-query-word: parametric
+  wordpress-forms/head-close-wp-core-sitemap: exact
+  wordpress-forms/head-close-wp-cron: exact
+  wordpress-forms/head-close-wp-debug-log: exact
+  wordpress-forms/head-close-wp-favicon: exact
+  wordpress-forms/head-close-wp-feed-atom: exact
+  wordpress-forms/head-close-wp-feed-query: exact
+  wordpress-forms/head-close-wp-feed-rdf: exact
+  wordpress-forms/head-close-wp-includes-css-dist-block-library-style-min-css-query-word: parametric
+  wordpress-forms/head-close-wp-includes-dir: exact
+  wordpress-forms/head-close-wp-includes-js-jquery-jquery-min-js-query-word: parametric
+  wordpress-forms/head-close-wp-jquery: exact
   wordpress-forms/head-close-wp-json-slash: exact
+  wordpress-forms/head-close-wp-languages-dir: exact
+  wordpress-forms/head-close-wp-license: exact
+  wordpress-forms/head-close-wp-links-opml: exact
+  wordpress-forms/head-close-wp-load: exact
   wordpress-forms/head-close-wp-login-php: exact
+  wordpress-forms/head-close-wp-mail: exact
+  wordpress-forms/head-close-wp-mu-plugins-dir: exact
+  wordpress-forms/head-close-wp-page-sitemap: exact
+  wordpress-forms/head-close-wp-plugins-dir: exact
+  wordpress-forms/head-close-wp-post-sitemap: exact
+  wordpress-forms/head-close-wp-robots: exact
+  wordpress-forms/head-close-wp-rsd: exact
+  wordpress-forms/head-close-wp-search: class
+  wordpress-forms/head-close-wp-search-rand: class
+  wordpress-forms/head-close-wp-search-reflect: class
+  wordpress-forms/head-close-wp-settings: exact
+  wordpress-forms/head-close-wp-signup: exact
+  wordpress-forms/head-close-wp-sitemap-index: exact
+  wordpress-forms/head-close-wp-sitemap-xml: exact
+  wordpress-forms/head-close-wp-sitemap-xsl: exact
+  wordpress-forms/head-close-wp-theme-bundled: exact
+  wordpress-forms/head-close-wp-theme-rand: class
+  wordpress-forms/head-close-wp-theme-readme: exact
+  wordpress-forms/head-close-wp-theme-style: exact
+  wordpress-forms/head-close-wp-themes-dir: exact
+  wordpress-forms/head-close-wp-trackback: exact
+  wordpress-forms/head-close-wp-upgrade-dir: exact
+  wordpress-forms/head-close-wp-uploads-dir: exact
+  wordpress-forms/head-close-wp-version-php: exact
+  wordpress-forms/head-close-wp-wlwmanifest: exact
+  wordpress-forms/head-close-year-1999: exact
+  wordpress-forms/head-close-year-2024: exact
+  wordpress-forms/head-close-year-2026: exact
   wordpress-forms/head-ka-10-dir: exact
   wordpress-forms/head-ka-10-err: exact
   wordpress-forms/head-ka-10-hit: exact
@@ -870,6 +3288,201 @@ tiers:
   wordpress-forms/head-ka-11-miss1: class
   wordpress-forms/head-ka-11-miss2: class
   wordpress-forms/head-ka-11-miss3: class
+  wordpress-forms/head-ka-admin-authorize-app: exact
+  wordpress-forms/head-ka-admin-options: exact
+  wordpress-forms/head-ka-admin-plugins: exact
+  wordpress-forms/head-ka-admin-post-unauth: exact
+  wordpress-forms/head-ka-admin-profile: exact
+  wordpress-forms/head-ka-admin-users: exact
+  wordpress-forms/head-ka-ajax-get: exact
+  wordpress-forms/head-ka-attachment-id-1: exact
+  wordpress-forms/head-ka-author-1: exact
+  wordpress-forms/head-ka-author-2: exact
+  wordpress-forms/head-ka-author-3: exact
+  wordpress-forms/head-ka-author-4: exact
+  wordpress-forms/head-ka-author-5: exact
+  wordpress-forms/head-ka-author-6: exact
+  wordpress-forms/head-ka-author-7: exact
+  wordpress-forms/head-ka-author-99: exact
+  wordpress-forms/head-ka-author-non-numeric: exact
+  wordpress-forms/head-ka-author-rand-slug: parametric
+  wordpress-forms/head-ka-author-zero: exact
+  wordpress-forms/head-ka-cat-1: exact
+  wordpress-forms/head-ka-cat-999: exact
+  wordpress-forms/head-ka-category-rand: class
+  wordpress-forms/head-ka-comments-post-get: exact
+  wordpress-forms/head-ka-day-archive: exact
+  wordpress-forms/head-ka-feed-slash: exact
+  wordpress-forms/head-ka-index-php-p: exact
+  wordpress-forms/head-ka-index-php-path-info: exact
+  wordpress-forms/head-ka-license-txt-query-pair: parametric
+  wordpress-forms/head-ka-login-checkemail: exact
+  wordpress-forms/head-ka-login-interim: exact
+  wordpress-forms/head-ka-login-logout: exact
+  wordpress-forms/head-ka-login-lostpassword: exact
+  wordpress-forms/head-ka-login-rand-action: parametric
+  wordpress-forms/head-ka-login-redirect-external: exact
+  wordpress-forms/head-ka-login-register: exact
+  wordpress-forms/head-ka-login-rp-invalid: exact
+  wordpress-forms/head-ka-month-2026-01: exact
+  wordpress-forms/head-ka-oembed-author: exact
+  wordpress-forms/head-ka-page-about: exact
+  wordpress-forms/head-ka-page-about-embed: exact
+  wordpress-forms/head-ka-page-about-feed: exact
+  wordpress-forms/head-ka-page-about-no-slash: exact
+  wordpress-forms/head-ka-page-contact: exact
+  wordpress-forms/head-ka-page-id-2: exact
+  wordpress-forms/head-ka-page-id-999: exact
+  wordpress-forms/head-ka-paged-2: exact
+  wordpress-forms/head-ka-paged-query: exact
+  wordpress-forms/head-ka-plugin-absent-all-in-one-wp-migration: class
+  wordpress-forms/head-ka-plugin-absent-duplicator: class
+  wordpress-forms/head-ka-plugin-absent-elementor: class
+  wordpress-forms/head-ka-plugin-absent-jetpack: class
+  wordpress-forms/head-ka-plugin-absent-litespeed-cache: class
+  wordpress-forms/head-ka-plugin-absent-really-simple-ssl: class
+  wordpress-forms/head-ka-plugin-absent-revslider: class
+  wordpress-forms/head-ka-plugin-absent-updraftplus: class
+  wordpress-forms/head-ka-plugin-absent-woocommerce: class
+  wordpress-forms/head-ka-plugin-absent-wp-file-manager: class
+  wordpress-forms/head-ka-plugin-absent-wp-super-cache: class
+  wordpress-forms/head-ka-plugin-absent-wpforms-lite: class
+  wordpress-forms/head-ka-plugin-akismet-php: exact
+  wordpress-forms/head-ka-plugin-akismet-readme: exact
+  wordpress-forms/head-ka-plugin-cf7-css: exact
+  wordpress-forms/head-ka-plugin-cf7-dir: exact
+  wordpress-forms/head-ka-plugin-cf7-js: exact
+  wordpress-forms/head-ka-plugin-cf7-license: exact
+  wordpress-forms/head-ka-plugin-cf7-main: exact
+  wordpress-forms/head-ka-plugin-cf7-readme: exact
+  wordpress-forms/head-ka-plugin-classic-editor-readme: exact
+  wordpress-forms/head-ka-plugin-hello-php: exact
+  wordpress-forms/head-ka-plugin-rand-dir: class
+  wordpress-forms/head-ka-plugin-rand-php: class
+  wordpress-forms/head-ka-plugin-rand-readme: class
+  wordpress-forms/head-ka-plugin-yoast-dir: exact
+  wordpress-forms/head-ka-plugin-yoast-license: exact
+  wordpress-forms/head-ka-plugin-yoast-readme: exact
+  wordpress-forms/head-ka-plugins-no-slash: exact
+  wordpress-forms/head-ka-post-id-1: exact
+  wordpress-forms/head-ka-post-id-10: exact
+  wordpress-forms/head-ka-post-id-12: exact
+  wordpress-forms/head-ka-post-id-15: exact
+  wordpress-forms/head-ka-post-id-2: exact
+  wordpress-forms/head-ka-post-id-4: exact
+  wordpress-forms/head-ka-post-id-5: exact
+  wordpress-forms/head-ka-post-id-8: exact
+  wordpress-forms/head-ka-post-id-999: exact
+  wordpress-forms/head-ka-post-type-page: exact
+  wordpress-forms/head-ka-post-type-rand: parametric
+  wordpress-forms/head-ka-preview-1: exact
+  wordpress-forms/head-ka-readme-html: exact
+  wordpress-forms/head-ka-readme-html-query-pair: parametric
+  wordpress-forms/head-ka-replytocom: exact
+  wordpress-forms/head-ka-rest-categories: exact
+  wordpress-forms/head-ka-rest-cf7-forms: exact
+  wordpress-forms/head-ka-rest-comments: exact
+  wordpress-forms/head-ka-rest-envelope: exact
+  wordpress-forms/head-ka-rest-index-no-slash: exact
+  wordpress-forms/head-ka-rest-index-route: exact
+  wordpress-forms/head-ka-rest-jsonp: exact
+  wordpress-forms/head-ka-rest-media: exact
+  wordpress-forms/head-ka-rest-oembed-xml: exact
+  wordpress-forms/head-ka-rest-pages: exact
+  wordpress-forms/head-ka-rest-plugins: exact
+  wordpress-forms/head-ka-rest-posts: exact
+  wordpress-forms/head-ka-rest-posts-1: exact
+  wordpress-forms/head-ka-rest-posts-fields: exact
+  wordpress-forms/head-ka-rest-rand-endpoint: parametric
+  wordpress-forms/head-ka-rest-rand-route: parametric
+  wordpress-forms/head-ka-rest-search: exact
+  wordpress-forms/head-ka-rest-settings: exact
+  wordpress-forms/head-ka-rest-statuses: exact
+  wordpress-forms/head-ka-rest-tags: exact
+  wordpress-forms/head-ka-rest-taxonomies: exact
+  wordpress-forms/head-ka-rest-themes: exact
+  wordpress-forms/head-ka-rest-types: exact
+  wordpress-forms/head-ka-rest-users: exact
+  wordpress-forms/head-ka-rest-users-1: exact
+  wordpress-forms/head-ka-rest-users-999: exact
+  wordpress-forms/head-ka-rest-users-context-edit: exact
+  wordpress-forms/head-ka-rest-users-me: exact
+  wordpress-forms/head-ka-rest-users-per-page: exact
+  wordpress-forms/head-ka-rest-users-route-param: exact
+  wordpress-forms/head-ka-rest-users-search: exact
+  wordpress-forms/head-ka-rest-wp-v2: exact
+  wordpress-forms/head-ka-rest-yoast-head: exact
+  wordpress-forms/head-ka-tag-rand: parametric
+  wordpress-forms/head-ka-themes-no-slash: exact
+  wordpress-forms/head-ka-uploads-no-slash: exact
+  wordpress-forms/head-ka-uploads-year: exact
+  wordpress-forms/head-ka-wp-404-dir: class
+  wordpress-forms/head-ka-wp-404-php: class
+  wordpress-forms/head-ka-wp-404-png: class
+  wordpress-forms/head-ka-wp-activate: exact
+  wordpress-forms/head-ka-wp-admin-install: exact
+  wordpress-forms/head-ka-wp-admin-load-scripts: exact
+  wordpress-forms/head-ka-wp-admin-load-styles: exact
+  wordpress-forms/head-ka-wp-admin-login-css: exact
+  wordpress-forms/head-ka-wp-admin-setup-config: exact
+  wordpress-forms/head-ka-wp-admin-slash: exact
+  wordpress-forms/head-ka-wp-admin-upgrade: exact
+  wordpress-forms/head-ka-wp-author-sitemap: exact
+  wordpress-forms/head-ka-wp-block-css: exact
+  wordpress-forms/head-ka-wp-blog-header: exact
+  wordpress-forms/head-ka-wp-category-sitemap: exact
+  wordpress-forms/head-ka-wp-comments-feed: exact
+  wordpress-forms/head-ka-wp-config: exact
+  wordpress-forms/head-ka-wp-config-bak: exact
+  wordpress-forms/head-ka-wp-config-swp: exact
+  wordpress-forms/head-ka-wp-config-tilde: exact
+  wordpress-forms/head-ka-wp-content-dir: exact
+  wordpress-forms/head-ka-wp-content-themes-astra-style-css-query-pair: parametric
+  wordpress-forms/head-ka-wp-core-sitemap: exact
+  wordpress-forms/head-ka-wp-cron: exact
+  wordpress-forms/head-ka-wp-debug-log: exact
+  wordpress-forms/head-ka-wp-favicon: exact
+  wordpress-forms/head-ka-wp-feed-atom: exact
+  wordpress-forms/head-ka-wp-feed-query: exact
+  wordpress-forms/head-ka-wp-feed-rdf: exact
+  wordpress-forms/head-ka-wp-includes-css-dist-block-library-style-min-css-query-pair: parametric
+  wordpress-forms/head-ka-wp-includes-dir: exact
+  wordpress-forms/head-ka-wp-includes-js-jquery-jquery-min-js-query-pair: parametric
+  wordpress-forms/head-ka-wp-jquery: exact
+  wordpress-forms/head-ka-wp-json-slash: exact
+  wordpress-forms/head-ka-wp-languages-dir: exact
+  wordpress-forms/head-ka-wp-license: exact
+  wordpress-forms/head-ka-wp-links-opml: exact
+  wordpress-forms/head-ka-wp-load: exact
+  wordpress-forms/head-ka-wp-login-php: exact
+  wordpress-forms/head-ka-wp-mail: exact
+  wordpress-forms/head-ka-wp-mu-plugins-dir: exact
+  wordpress-forms/head-ka-wp-page-sitemap: exact
+  wordpress-forms/head-ka-wp-plugins-dir: exact
+  wordpress-forms/head-ka-wp-post-sitemap: exact
+  wordpress-forms/head-ka-wp-robots: exact
+  wordpress-forms/head-ka-wp-rsd: exact
+  wordpress-forms/head-ka-wp-search: class
+  wordpress-forms/head-ka-wp-search-rand: class
+  wordpress-forms/head-ka-wp-search-reflect: class
+  wordpress-forms/head-ka-wp-settings: exact
+  wordpress-forms/head-ka-wp-signup: exact
+  wordpress-forms/head-ka-wp-sitemap-index: exact
+  wordpress-forms/head-ka-wp-sitemap-xml: exact
+  wordpress-forms/head-ka-wp-sitemap-xsl: exact
+  wordpress-forms/head-ka-wp-theme-bundled: exact
+  wordpress-forms/head-ka-wp-theme-rand: class
+  wordpress-forms/head-ka-wp-theme-readme: exact
+  wordpress-forms/head-ka-wp-theme-style: exact
+  wordpress-forms/head-ka-wp-themes-dir: exact
+  wordpress-forms/head-ka-wp-trackback: exact
+  wordpress-forms/head-ka-wp-upgrade-dir: exact
+  wordpress-forms/head-ka-wp-uploads-dir: exact
+  wordpress-forms/head-ka-wp-version-php: exact
+  wordpress-forms/head-ka-wp-wlwmanifest: exact
+  wordpress-forms/head-ka-year-1999: exact
+  wordpress-forms/head-ka-year-2024: exact
+  wordpress-forms/head-ka-year-2026: exact
   wordpress-forms/post-absent-10-dir: exact
   wordpress-forms/post-absent-10-err: exact
   wordpress-forms/post-absent-10-hit: exact
@@ -904,8 +3517,17 @@ tiers:
   wordpress-forms/post-absent-huge-miss1: class
   wordpress-forms/post-absent-huge-miss2: class
   wordpress-forms/post-absent-huge-miss3: class
-  wordpress-forms/post-absent-login: exact
-  wordpress-forms/post-absent-login-nocookie: exact
+  wordpress-forms/post-absent-login: class
+  wordpress-forms/post-absent-login-admin: class
+  wordpress-forms/post-absent-login-email: class
+  wordpress-forms/post-absent-login-empty: class
+  wordpress-forms/post-absent-login-nocookie: class
+  wordpress-forms/post-absent-login-unknown: class
+  wordpress-forms/post-absent-login-unknown-email: class
+  wordpress-forms/post-absent-login-user-1: class
+  wordpress-forms/post-absent-login-user-2: class
+  wordpress-forms/post-absent-login-user-3: class
+  wordpress-forms/post-absent-xmlrpc-list-methods: exact
   wordpress-forms/post-absent-xmlrpc-login: exact
   wordpress-forms/post-close-10-dir: exact
   wordpress-forms/post-close-10-err: exact
@@ -941,6 +3563,25 @@ tiers:
   wordpress-forms/post-close-huge-miss1: class
   wordpress-forms/post-close-huge-miss2: class
   wordpress-forms/post-close-huge-miss3: class
+  wordpress-forms/post-close-login-admin: class
+  wordpress-forms/post-close-login-admin-no-password: class
+  wordpress-forms/post-close-login-admin-redirect: class
+  wordpress-forms/post-close-login-email: class
+  wordpress-forms/post-close-login-email-redirect: class
+  wordpress-forms/post-close-login-empty: class
+  wordpress-forms/post-close-login-empty-redirect: class
+  wordpress-forms/post-close-login-unknown: class
+  wordpress-forms/post-close-login-unknown-email: class
+  wordpress-forms/post-close-login-unknown-email-redirect: class
+  wordpress-forms/post-close-login-unknown-no-password: class
+  wordpress-forms/post-close-login-unknown-redirect: class
+  wordpress-forms/post-close-login-user-1: class
+  wordpress-forms/post-close-login-user-1-redirect: class
+  wordpress-forms/post-close-login-user-2: class
+  wordpress-forms/post-close-login-user-2-redirect: class
+  wordpress-forms/post-close-login-user-3: class
+  wordpress-forms/post-close-login-user-3-redirect: class
+  wordpress-forms/post-close-xmlrpc-list-methods: exact
   wordpress-forms/post-ka-10-dir: exact
   wordpress-forms/post-ka-10-err: exact
   wordpress-forms/post-ka-10-hit: exact
@@ -953,8 +3594,17 @@ tiers:
   wordpress-forms/post-ka-11-miss1: class
   wordpress-forms/post-ka-11-miss2: class
   wordpress-forms/post-ka-11-miss3: class
-  wordpress-forms/post-ka-login: exact
-  wordpress-forms/post-ka-login-nocookie: exact
+  wordpress-forms/post-ka-login: class
+  wordpress-forms/post-ka-login-admin: class
+  wordpress-forms/post-ka-login-email: class
+  wordpress-forms/post-ka-login-empty: class
+  wordpress-forms/post-ka-login-nocookie: class
+  wordpress-forms/post-ka-login-unknown: class
+  wordpress-forms/post-ka-login-unknown-email: class
+  wordpress-forms/post-ka-login-user-1: class
+  wordpress-forms/post-ka-login-user-2: class
+  wordpress-forms/post-ka-login-user-3: class
+  wordpress-forms/post-ka-xmlrpc-list-methods: exact
   wordpress-forms/post-ka-xmlrpc-login: exact
   wordpress/admin-authorize-app: exact
   wordpress/admin-options: exact
@@ -979,7 +3629,7 @@ tiers:
   wordpress/author-zero: exact
   wordpress/cat-1: exact
   wordpress/cat-999: exact
-  wordpress/category-rand: parametric
+  wordpress/category-rand: class
   wordpress/comments-post-empty: exact
   wordpress/comments-post-get: exact
   wordpress/day-archive: exact
@@ -1000,8 +3650,8 @@ tiers:
   wordpress/index-php-path-info: exact
   wordpress/login-checkemail: exact
   wordpress/login-empty: exact
-  wordpress/login-fail-admin: exact
-  wordpress/login-fail-administrator: exact
+  wordpress/login-fail-admin: failed
+  wordpress/login-fail-administrator: failed
   wordpress/login-fail-email: exact
   wordpress/login-fail-rand: exact
   wordpress/login-get: exact
@@ -1026,18 +3676,18 @@ tiers:
   wordpress/page-id-999: exact
   wordpress/paged-2: exact
   wordpress/paged-query: exact
-  wordpress/plugin-absent-all-in-one-wp-migration: exact
-  wordpress/plugin-absent-duplicator: exact
-  wordpress/plugin-absent-elementor: exact
-  wordpress/plugin-absent-jetpack: exact
-  wordpress/plugin-absent-litespeed-cache: exact
-  wordpress/plugin-absent-really-simple-ssl: exact
-  wordpress/plugin-absent-revslider: exact
-  wordpress/plugin-absent-updraftplus: exact
-  wordpress/plugin-absent-woocommerce: exact
-  wordpress/plugin-absent-wp-file-manager: exact
-  wordpress/plugin-absent-wp-super-cache: exact
-  wordpress/plugin-absent-wpforms-lite: exact
+  wordpress/plugin-absent-all-in-one-wp-migration: class
+  wordpress/plugin-absent-duplicator: class
+  wordpress/plugin-absent-elementor: class
+  wordpress/plugin-absent-jetpack: class
+  wordpress/plugin-absent-litespeed-cache: class
+  wordpress/plugin-absent-really-simple-ssl: class
+  wordpress/plugin-absent-revslider: class
+  wordpress/plugin-absent-updraftplus: class
+  wordpress/plugin-absent-woocommerce: class
+  wordpress/plugin-absent-wp-file-manager: class
+  wordpress/plugin-absent-wp-super-cache: class
+  wordpress/plugin-absent-wpforms-lite: class
   wordpress/plugin-akismet-php: exact
   wordpress/plugin-akismet-readme: exact
   wordpress/plugin-cf7-css: exact
@@ -1048,9 +3698,9 @@ tiers:
   wordpress/plugin-cf7-readme: exact
   wordpress/plugin-classic-editor-readme: exact
   wordpress/plugin-hello-php: exact
-  wordpress/plugin-rand-dir: parametric
-  wordpress/plugin-rand-php: parametric
-  wordpress/plugin-rand-readme: parametric
+  wordpress/plugin-rand-dir: class
+  wordpress/plugin-rand-php: class
+  wordpress/plugin-rand-readme: class
   wordpress/plugin-yoast-dir: exact
   wordpress/plugin-yoast-license: exact
   wordpress/plugin-yoast-readme: exact
@@ -1108,10 +3758,10 @@ tiers:
   wordpress/rest-yoast-head: exact
   wordpress/tag-rand: parametric
   wordpress/uploads-year: exact
-  wordpress/wp-404-dir: parametric
+  wordpress/wp-404-dir: class
   wordpress/wp-404-head: parametric
-  wordpress/wp-404-php: parametric
-  wordpress/wp-404-png: parametric
+  wordpress/wp-404-php: class
+  wordpress/wp-404-png: class
   wordpress/wp-activate: exact
   wordpress/wp-admin: exact
   wordpress/wp-admin-install: exact
@@ -1165,7 +3815,7 @@ tiers:
   wordpress/wp-sitemap-xml: exact
   wordpress/wp-sitemap-xsl: exact
   wordpress/wp-theme-bundled: exact
-  wordpress/wp-theme-rand: parametric
+  wordpress/wp-theme-rand: class
   wordpress/wp-theme-readme: exact
   wordpress/wp-theme-style: exact
   wordpress/wp-themes-dir: exact

@@ -1,13 +1,13 @@
 # Build
 
-Bundle `profiles/nginx/1.28.3/bundle` (manifest cda9e643331b), replica 127.0.0.1:51668: **Fail**. Runtime answers 5142, misses 0.
+Bundle `profiles/nginx/1.28.3/bundle` (manifest 737673423817), replica 127.0.0.1:52776: **Fail**. Runtime answers 3428, misses 0.
 
 Timing: not measured (response times were not compared; run with `--timing`).
 
 | check | recorded in the bundle | detail |
 |---|---|---|
 | tools | not measured | build runs no external tool |
-| bytes | passed | 1590/1590 probes byte-identical after normalisation; replica answers 5142, misses 0 |
+| bytes | passed | 1590/1590 probes byte-identical after normalisation; replica answers 3428, misses 0 |
 | fingerprints | failed | 3144/3146 probe fingerprints equal (http_server_headers, ja3s, jarm:https, tls_session, x509_shape; JA4S not computed; TCP/IP not compared); first difference: http-core/(jarm) jarm:https |
 | detectors | not measured | rsh-lab runs no honeypot detector |
 | consistency | passed | 6/6 relations between 2 services kept |
@@ -23,7 +23,7 @@ Release gate: **failed**.
 - http-state: byte parity 22/22, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 - http-malformed: byte parity 149/149, timing not measured, gate Incomplete (bytes: passed; tools: not measured (waived); timing: not measured; fingerprints: passed; detectors: not measured (waived); consistency: not measured (waived))
 
-Probes: class 627, exact 770, parametric 177, policy 11, tls 5.
+Probes: class 630, exact 770, parametric 174, policy 11, tls 5.
 
 ## Held-out probes
 

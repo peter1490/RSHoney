@@ -1,8 +1,8 @@
 {
   "schema": "rsh-lab/compile@1",
   "profile": "nginx-1.28.3",
-  "digest": "bfa6bdca8461a45d5702272438ed6ac97d62742835a7683076e3e13a256f682f",
-  "routes": 609,
+  "digest": "d2f290198714a072a5971e5afce14310912d5a5650a2075931235409d46993d4",
+  "routes": 607,
   "probes": [
     {
       "set": "http-core",
@@ -2562,25 +2562,25 @@
     {
       "set": "http-class",
       "probe": "deep-10",
-      "tier": "parametric",
+      "tier": "class",
       "routes": [
-        "http-class.deep-10.0"
+        "class.http-class.deep.most"
       ]
     },
     {
       "set": "http-class",
       "probe": "deep-50",
-      "tier": "parametric",
+      "tier": "class",
       "routes": [
-        "http-class.deep-50.0"
+        "class.http-class.deep.most"
       ]
     },
     {
       "set": "http-class",
       "probe": "deep-200",
-      "tier": "parametric",
+      "tier": "class",
       "routes": [
-        "http-class.deep-200.0"
+        "class.http-class.deep.most"
       ]
     },
     {
@@ -16174,6 +16174,25 @@
     },
     {
       "kind": "class",
+      "family": "deep answered mostly",
+      "route": "class.http-class.deep.most",
+      "members": [
+        "http-class/deep-10#0",
+        "http-class/deep-50#0",
+        "http-class/deep-200#0"
+      ],
+      "trained": [
+        "http-class/deep-200#0",
+        "http-class/deep-50#0"
+      ],
+      "held_out": [
+        "http-class/deep-10#0"
+      ],
+      "accepted": true,
+      "reason": "trained on 2 member(s); 1 held-out member(s) predicted through the runtime and every member reproduced (differ passed)"
+    },
+    {
+      "kind": "class",
       "family": "bad-uri@GET.plain",
       "route": "class.http-forms.bad-uri-GET.plain",
       "members": [
@@ -17694,7 +17713,7 @@
         "http-forms-tls/get-absent-otherhost-dir#0"
       ],
       "accepted": false,
-      "reason": "class.http-forms.notfound-GET.plain has the same conditions and answers differently: the request features do not tell the two families apart"
+      "reason": "class.http-forms-tls.notfound-GET.plain has the same conditions and answers differently: the request features do not tell the two families apart"
     },
     {
       "kind": "class",
@@ -18966,7 +18985,7 @@
         "http-forms/get-absent-emptyhost-err#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[606].id: duplicate route id `param.http-forms._-p-`"
     },
     {
       "kind": "parametric",
@@ -19030,7 +19049,7 @@
         "http-forms/get-close-nohost-dir#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[606].id: duplicate route id `param.http-forms._-p-`"
     },
     {
       "kind": "parametric",
@@ -19068,7 +19087,7 @@
         "http-forms/get-close-emptyhost-dir#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[608].id: duplicate route id `param.http-forms._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[606].id: duplicate route id `param.http-forms._-p-`"
     },
     {
       "kind": "parametric",
@@ -19459,7 +19478,7 @@
         "http-forms-tls/get-absent-emptyhost-dir#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[609].id: duplicate route id `param.http-forms-tls._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms-tls._-p-`"
     },
     {
       "kind": "parametric",
@@ -19523,7 +19542,7 @@
         "http-forms-tls/get-close-nohost-hit#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[609].id: duplicate route id `param.http-forms-tls._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms-tls._-p-`"
     },
     {
       "kind": "parametric",
@@ -19561,7 +19580,7 @@
         "http-forms-tls/get-close-emptyhost-hit#0"
       ],
       "accepted": false,
-      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[609].id: duplicate route id `param.http-forms-tls._-p-`"
+      "reason": "trial bundle refused: the runtime refuses the compiled bundle:\nprofile bundle refused (1 error(s))\n  error: routes/compiled.yaml: routes[607].id: duplicate route id `param.http-forms-tls._-p-`"
     },
     {
       "kind": "parametric",

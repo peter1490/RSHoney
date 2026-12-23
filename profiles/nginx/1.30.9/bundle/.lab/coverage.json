@@ -1,6 +1,6 @@
 {
-  "probes": 1590,
-  "requests": 1718,
+  "probes": 1796,
+  "requests": 1924,
   "methods": {
     "": 1,
     ")r\\xbb\\x04M\\x96\\xdf(q\\xba\\x03L\\x95\\xde'p\\xb9\\x02K\\x94\\xdd&o\\xb8\\x01J\\x93\\xdc%n\\xb7\\x00": 1,
@@ -16,17 +16,17 @@
     "FOO": 1,
     "G3T": 1,
     "GE/T": 1,
-    "GET": 1118,
+    "GET": 1198,
     "G\\x00ET": 1,
     "GeT": 1,
-    "HEAD": 304,
+    "HEAD": 354,
     "Host:": 1,
     "LOCK": 1,
     "MKCOL": 1,
     "MOVE": 1,
-    "OPTIONS": 10,
+    "OPTIONS": 48,
     "PATCH": 1,
-    "POST": 222,
+    "POST": 260,
     "PRI": 1,
     "PROPFIND": 2,
     "PROXY": 1,
@@ -68,9 +68,9 @@
   "distinct_paths": 509,
   "status_classes": {
     "1xx": 4,
-    "2xx": 833,
-    "3xx": 88,
-    "4xx": 788,
+    "2xx": 955,
+    "3xx": 96,
+    "4xx": 864,
     "5xx": 7
   },
   "request_anomalies": {
@@ -126,14 +126,15 @@
   },
   "response_framing": {
     "chunked": 24,
-    "contentlength": 1385,
-    "incomplete": 292,
-    "nobody": 23,
+    "closedelimited": 10,
+    "contentlength": 1531,
+    "incomplete": 336,
+    "nobody": 29,
     "none": 1
   },
   "connection_outcomes": {
-    "fin by server": 1040,
-    "open by none": 545,
+    "fin by server": 1154,
+    "open by none": 637,
     "rst by client": 1,
     "timeout by none": 4
   },
@@ -925,13 +926,13 @@
     }
   ],
   "tiers": {
-    "class": 627,
-    "exact": 770,
-    "parametric": 177,
+    "class": 630,
+    "exact": 971,
+    "parametric": 179,
     "policy": 11,
     "skipped": 5
   },
-  "exact_share": 0.48580441640378547,
-  "generalised_share": 0.5072555205047319,
+  "exact_share": 0.5421552205471803,
+  "generalised_share": 0.4517029592406477,
   "missing": []
 }

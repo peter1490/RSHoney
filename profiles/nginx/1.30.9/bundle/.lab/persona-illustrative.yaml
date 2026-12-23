@@ -1,5 +1,7 @@
 # ILLUSTRATIVE — the persona values of reference nginx-1.30.9, extracted from its target
 # definition. For lab replays only: a deployed decoy must use its own persona.
+addresses:
+  server: 10.231.1.10
 admin_email: webmaster@northwind-trading.example
 canonical_host: www.northwind-trading.example
 city: London

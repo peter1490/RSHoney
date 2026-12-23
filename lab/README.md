@@ -143,6 +143,7 @@ its probes.
 | `wordpress` | 242 | discovery, user enumeration, REST, login/auth, XML-RPC, content, plugins/themes, plain HTTP |
 | `http-forms` | 505 | request forms: method, version, Connection, Host, Expect and body framing for an existing resource, missing paths, a directory and a malformed target; further resources in the three `Connection` forms, a query nobody knows, other spellings of a resource |
 | `http-forms-tls` | 505 | the same probes over HTTPS (a redirect names `http://` or `https://`) |
+| `http-known` | 206 | the resources of the site with `HTTP/1.0`, with and without `Host`; `OPTIONS` and `POST` for its files (nginx 1.30.9 and Apache) |
 | `wordpress-forms` | 1459 | the same forms on the WordPress site; every `GET` resource of the `wordpress` set in the three `Connection` forms; discovery paths, a query nobody knows; failed logins with drawn passwords for an unknown name and for accounts of the persona |
 | `wordpress-forms-tls` | 1459 | the same probes over HTTPS (WordPress answers some of them differently there) |
 | `http-holdout` | 53 | **held out** (FORMAT.md §2.2): requests no compiled set sends, replayed by the gate only |
@@ -154,7 +155,7 @@ its probes.
 | `postgres` | 60 | startup variants and protocol versions, SSL/GSS requests, direct TLS, cancel, SCRAM first message, malformed lengths, nmap |
 | `redis` | 85 | RESP and inline commands, HELLO/AUTH, introspection (INFO, CONFIG, CLIENT, ACL, COMMAND), errors, protocol limits, nmap |
 | `ldap` | 72 | rootDSE and searches, anonymous/simple/SASL binds, extended operations, StartTLS and LDAPS, writes refused, malformed BER, nmap |
-| **total** | **5312** | 4821 HTTP probes |
+| **total** | **5518** | 5027 HTTP probes |
 
 The `nmap.yaml` files are generated from the nmap 7.98 `nmap-service-probes` of the pinned image
 (TCP probes with rarity ≤ 7) and are tagged `tool:nmap`.
@@ -167,7 +168,7 @@ lab/tools/validate-corpus.sh --self-test
 target/agents/rsh-lab/debug/rsh-lab corpus lint lab/corpus   # the loader's own linter
 ```
 
-Status (2026-12-22):
+Status (2026-12-23):
 - validator: 0 errors, 0 warnings;
 - `rsh-lab corpus lint`: 0 errors;
 - validator self-test: 18 passed.

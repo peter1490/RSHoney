@@ -1,11 +1,11 @@
 coverage:
   connection_outcomes:
-    fin by server: 1075
-    open by none: 474
+    fin by server: 1185
+    open by none: 570
     rst by client: 1
     timeout by none: 40
   distinct_paths: 509
-  exact_share: 0.6244458518049398
+  exact_share: 0.5529411764705883
   families:
   - compiled: 16
     family: absolute-uri
@@ -755,7 +755,7 @@ coverage:
     - http-forms/post-ka-11-miss1
     - http-forms/post-ka-11-miss2
     - http-forms/post-ka-11-miss3
-  generalised_share: 0.3489550348321723
+  generalised_share: 0.4235294117647059
   methods:
     '': 1
     )r\xbb\x04M\x96\xdf(q\xba\x03L\x95\xde'p\xb9\x02K\x94\xdd&o\xb8\x01J\x93\xdc%n\xb7\x00: 1
@@ -771,17 +771,17 @@ coverage:
     FOO: 1
     G3T: 1
     GE/T: 1
-    GET: 1118
+    GET: 1198
     G\x00ET: 1
     GeT: 1
-    HEAD: 304
+    HEAD: 354
     'Host:': 1
     LOCK: 1
     MKCOL: 1
     MOVE: 1
-    OPTIONS: 10
+    OPTIONS: 48
     PATCH: 1
-    POST: 222
+    POST: 260
     PRI: 1
     PROPFIND: 2
     PROXY: 1
@@ -820,7 +820,7 @@ coverage:
     get: 1
     '{"jsonrpc":"2.0","method":"ping"': 1
   missing: []
-  probes: 1590
+  probes: 1796
   request_anomalies:
     absolute-form-target: 16
     asterisk-form-target: 3
@@ -871,26 +871,26 @@ coverage:
     unusual-version: 5
     whitespace-before-colon: 2
     whitespace-in-target: 5
-  requests: 1718
+  requests: 1924
   response_framing:
     chunked: 2
     closedelimited: 22
-    contentlength: 1331
-    incomplete: 196
-    nobody: 132
+    contentlength: 1487
+    incomplete: 237
+    nobody: 141
     none: 1
-  stateful_flows: 25
+  stateful_flows: 23
   status_classes:
     1xx: 17
-    2xx: 844
-    3xx: 80
+    2xx: 1042
+    3xx: 88
     4xx: 731
     5xx: 7
   tiers:
-    class: 297
-    exact: 986
+    class: 582
+    exact: 987
     failed: 6
-    parametric: 254
+    parametric: 174
     policy: 42
     skipped: 5
 required_facts:
@@ -927,116 +927,116 @@ tiers:
   http-class/case-mixed: exact
   http-class/case-upper: exact
   http-class/cors-preflight: exact
-  http-class/deep-10: parametric
-  http-class/deep-200: parametric
-  http-class/deep-50: parametric
+  http-class/deep-10: class
+  http-class/deep-200: class
+  http-class/deep-50: class
   http-class/deep-existing: parametric
-  http-class/dir-semicolon: exact
+  http-class/dir-semicolon: class
   http-class/dot-dot-above-root: exact
   http-class/dot-dot-inside: exact
   http-class/dot-segment: exact
   http-class/double-slash-mid: exact
   http-class/double-slash-root: exact
-  http-class/enc-backslash-dotdot: exact
+  http-class/enc-backslash-dotdot: class
   http-class/enc-pct-above-root: exact
-  http-class/enc-pct-all-encoded: exact
-  http-class/enc-pct-crlf-inject: exact
+  http-class/enc-pct-all-encoded: class
+  http-class/enc-pct-crlf-inject: class
   http-class/enc-pct-dot: exact
   http-class/enc-pct-dotdot: exact
-  http-class/enc-pct-dotdot-backslash: exact
+  http-class/enc-pct-dotdot-backslash: class
   http-class/enc-pct-dotdot-mixed: exact
-  http-class/enc-pct-dotdot-slash: exact
+  http-class/enc-pct-dotdot-slash: class
   http-class/enc-pct-dotdot-upper: exact
-  http-class/enc-pct-double: exact
-  http-class/enc-pct-hash: exact
-  http-class/enc-pct-high: exact
+  http-class/enc-pct-double: class
+  http-class/enc-pct-hash: class
+  http-class/enc-pct-high: class
   http-class/enc-pct-invalid: exact
   http-class/enc-pct-letter: exact
-  http-class/enc-pct-lf: exact
-  http-class/enc-pct-lower-hex: exact
-  http-class/enc-pct-nul: exact
-  http-class/enc-pct-overlong: exact
-  http-class/enc-pct-plus: exact
-  http-class/enc-pct-question: exact
-  http-class/enc-pct-rtl: exact
-  http-class/enc-pct-slash: exact
-  http-class/enc-pct-space: exact
-  http-class/enc-pct-tilde: exact
+  http-class/enc-pct-lf: class
+  http-class/enc-pct-lower-hex: class
+  http-class/enc-pct-nul: class
+  http-class/enc-pct-overlong: class
+  http-class/enc-pct-plus: class
+  http-class/enc-pct-question: class
+  http-class/enc-pct-rtl: class
+  http-class/enc-pct-slash: class
+  http-class/enc-pct-space: class
+  http-class/enc-pct-tilde: class
   http-class/enc-pct-truncated: exact
   http-class/enc-pct-truncated-1: exact
   http-class/enc-pct-u-encoding: exact
-  http-class/enc-pct-utf8: exact
-  http-class/enc-pct-utf8-invalid: exact
-  http-class/ext-7z: parametric
-  http-class/ext-action: parametric
-  http-class/ext-asp: parametric
-  http-class/ext-aspx: parametric
-  http-class/ext-bak: parametric
-  http-class/ext-bin: parametric
-  http-class/ext-cfg: parametric
-  http-class/ext-cgi: parametric
-  http-class/ext-conf: parametric
-  http-class/ext-config: parametric
-  http-class/ext-crt: parametric
-  http-class/ext-css: parametric
-  http-class/ext-csv: parametric
-  http-class/ext-db: parametric
-  http-class/ext-dll: parametric
-  http-class/ext-do: parametric
-  http-class/ext-doc: parametric
-  http-class/ext-env: parametric
-  http-class/ext-exe: parametric
-  http-class/ext-gif: parametric
-  http-class/ext-gz: parametric
-  http-class/ext-htm: parametric
-  http-class/ext-html: parametric
-  http-class/ext-ico: parametric
-  http-class/ext-ini: parametric
-  http-class/ext-jar: parametric
-  http-class/ext-jpg: parametric
-  http-class/ext-js: parametric
-  http-class/ext-json: parametric
-  http-class/ext-jsp: parametric
-  http-class/ext-key: parametric
-  http-class/ext-log: parametric
-  http-class/ext-map: parametric
-  http-class/ext-md: parametric
-  http-class/ext-old: parametric
-  http-class/ext-orig: parametric
-  http-class/ext-p12: parametric
-  http-class/ext-pdf: parametric
-  http-class/ext-pem: parametric
-  http-class/ext-php: parametric
-  http-class/ext-php5: parametric
-  http-class/ext-phtml: parametric
-  http-class/ext-pl: parametric
-  http-class/ext-png: parametric
-  http-class/ext-py: parametric
-  http-class/ext-rar: parametric
-  http-class/ext-rb: parametric
-  http-class/ext-save: parametric
-  http-class/ext-sh: parametric
-  http-class/ext-sql: parametric
-  http-class/ext-sqlite: parametric
-  http-class/ext-svg: parametric
-  http-class/ext-swp: parametric
-  http-class/ext-tar: parametric
-  http-class/ext-tar-gz: parametric
-  http-class/ext-tgz: parametric
-  http-class/ext-tmp: parametric
-  http-class/ext-txt: parametric
-  http-class/ext-war: parametric
-  http-class/ext-webp: parametric
-  http-class/ext-xls: parametric
-  http-class/ext-xml: parametric
-  http-class/ext-yaml: parametric
-  http-class/ext-yml: parametric
-  http-class/ext-zip: parametric
-  http-class/index-php: exact
+  http-class/enc-pct-utf8: class
+  http-class/enc-pct-utf8-invalid: class
+  http-class/ext-7z: class
+  http-class/ext-action: class
+  http-class/ext-asp: class
+  http-class/ext-aspx: class
+  http-class/ext-bak: class
+  http-class/ext-bin: class
+  http-class/ext-cfg: class
+  http-class/ext-cgi: class
+  http-class/ext-conf: class
+  http-class/ext-config: class
+  http-class/ext-crt: class
+  http-class/ext-css: class
+  http-class/ext-csv: class
+  http-class/ext-db: class
+  http-class/ext-dll: class
+  http-class/ext-do: class
+  http-class/ext-doc: class
+  http-class/ext-env: class
+  http-class/ext-exe: class
+  http-class/ext-gif: class
+  http-class/ext-gz: class
+  http-class/ext-htm: class
+  http-class/ext-html: class
+  http-class/ext-ico: class
+  http-class/ext-ini: class
+  http-class/ext-jar: class
+  http-class/ext-jpg: class
+  http-class/ext-js: class
+  http-class/ext-json: class
+  http-class/ext-jsp: class
+  http-class/ext-key: class
+  http-class/ext-log: class
+  http-class/ext-map: class
+  http-class/ext-md: class
+  http-class/ext-old: class
+  http-class/ext-orig: class
+  http-class/ext-p12: class
+  http-class/ext-pdf: class
+  http-class/ext-pem: class
+  http-class/ext-php: class
+  http-class/ext-php5: class
+  http-class/ext-phtml: class
+  http-class/ext-pl: class
+  http-class/ext-png: class
+  http-class/ext-py: class
+  http-class/ext-rar: class
+  http-class/ext-rb: class
+  http-class/ext-save: class
+  http-class/ext-sh: class
+  http-class/ext-sql: class
+  http-class/ext-sqlite: class
+  http-class/ext-svg: class
+  http-class/ext-swp: class
+  http-class/ext-tar: class
+  http-class/ext-tar-gz: class
+  http-class/ext-tgz: class
+  http-class/ext-tmp: class
+  http-class/ext-txt: class
+  http-class/ext-war: class
+  http-class/ext-webp: class
+  http-class/ext-xls: class
+  http-class/ext-xml: class
+  http-class/ext-yaml: class
+  http-class/ext-yml: class
+  http-class/ext-zip: class
+  http-class/index-php: class
   http-class/origin-cors: class
   http-class/path-4k: parametric
-  http-class/path-info: exact
-  http-class/path-info-html: parametric
+  http-class/path-info: class
+  http-class/path-info-html: class
   http-class/q-16k: exact
   http-class/q-1k: class
   http-class/q-4k: class
@@ -1057,90 +1057,90 @@ tiers:
   http-class/rand-auth-bearer: class
   http-class/rand-content-type: class
   http-class/rand-cookie: class
-  http-class/rand-dir: parametric
-  http-class/rand-dir-file: parametric
+  http-class/rand-dir: class
+  http-class/rand-dir-file: class
   http-class/rand-dotdir: parametric
   http-class/rand-dotfile: parametric
   http-class/rand-head: parametric
   http-class/rand-header: class
   http-class/rand-headers-10: class
-  http-class/rand-in-assets: parametric
-  http-class/rand-in-docs: parametric
-  http-class/rand-in-downloads: parametric
+  http-class/rand-in-assets: class
+  http-class/rand-in-docs: class
+  http-class/rand-in-downloads: class
   http-class/rand-options: parametric
-  http-class/rand-path: parametric
-  http-class/rand-path-12: parametric
-  http-class/rand-path-digits: parametric
-  http-class/rand-path-hex: parametric
+  http-class/rand-path: class
+  http-class/rand-path-12: class
+  http-class/rand-path-digits: class
+  http-class/rand-path-hex: class
   http-class/rand-post: parametric
-  http-class/rand-tilde: parametric
-  http-class/rand-upper: parametric
-  http-class/scan-actuator: exact
-  http-class/scan-admin: exact
-  http-class/scan-administrator: exact
-  http-class/scan-ads-txt: exact
-  http-class/scan-api: exact
-  http-class/scan-api-v1: exact
-  http-class/scan-apple-touch: exact
-  http-class/scan-autodiscover: exact
-  http-class/scan-aws-credentials: exact
-  http-class/scan-backup-zip: exact
-  http-class/scan-boaform: exact
-  http-class/scan-cgi-bin: exact
+  http-class/rand-tilde: class
+  http-class/rand-upper: class
+  http-class/scan-actuator: class
+  http-class/scan-admin: class
+  http-class/scan-administrator: class
+  http-class/scan-ads-txt: class
+  http-class/scan-api: class
+  http-class/scan-api-v1: class
+  http-class/scan-apple-touch: class
+  http-class/scan-autodiscover: class
+  http-class/scan-aws-credentials: class
+  http-class/scan-backup-zip: class
+  http-class/scan-boaform: class
+  http-class/scan-cgi-bin: class
   http-class/scan-cgi-bin-printenv: exact
   http-class/scan-cgi-bin-test: exact
-  http-class/scan-cmd-asp: exact
-  http-class/scan-config-php: exact
-  http-class/scan-console: exact
-  http-class/scan-crossdomain: exact
-  http-class/scan-debug-default: exact
-  http-class/scan-druid: exact
-  http-class/scan-ds-store: exact
-  http-class/scan-dump-sql: exact
-  http-class/scan-ecp: exact
-  http-class/scan-env: exact
-  http-class/scan-env-prod: exact
-  http-class/scan-git-config: exact
-  http-class/scan-git-head: exact
-  http-class/scan-global-protect: exact
-  http-class/scan-graphql: exact
-  http-class/scan-hg: exact
-  http-class/scan-hnap: exact
+  http-class/scan-cmd-asp: class
+  http-class/scan-config-php: class
+  http-class/scan-console: class
+  http-class/scan-crossdomain: class
+  http-class/scan-debug-default: class
+  http-class/scan-druid: class
+  http-class/scan-ds-store: class
+  http-class/scan-dump-sql: class
+  http-class/scan-ecp: class
+  http-class/scan-env: class
+  http-class/scan-env-prod: class
+  http-class/scan-git-config: class
+  http-class/scan-git-head: class
+  http-class/scan-global-protect: class
+  http-class/scan-graphql: class
+  http-class/scan-hg: class
+  http-class/scan-hnap: class
   http-class/scan-htaccess: exact
   http-class/scan-htpasswd: exact
-  http-class/scan-humans-txt: exact
-  http-class/scan-icons: exact
-  http-class/scan-icons-apache: exact
-  http-class/scan-icons-readme: exact
-  http-class/scan-info-php: exact
-  http-class/scan-jenkins: exact
-  http-class/scan-login: exact
-  http-class/scan-manager-html: exact
-  http-class/scan-manual: exact
-  http-class/scan-nginx-status: exact
-  http-class/scan-owa: exact
-  http-class/scan-phpinfo: exact
-  http-class/scan-phpmyadmin: exact
-  http-class/scan-phpunit: exact
-  http-class/scan-pma: exact
-  http-class/scan-remote-login: exact
-  http-class/scan-server-info: exact
-  http-class/scan-server-status: exact
-  http-class/scan-server-status-auto: exact
-  http-class/scan-shell-php: exact
-  http-class/scan-sitemap-gz: exact
-  http-class/scan-solr: exact
-  http-class/scan-status: exact
-  http-class/scan-svn-entries: exact
-  http-class/scan-swagger: exact
-  http-class/scan-telescope: exact
-  http-class/scan-vpn-tmui: exact
-  http-class/scan-well-known-openid: exact
-  http-class/scan-wp-login: exact
-  http-class/scan-xmlrpc: exact
-  http-class/semicolon: exact
-  http-class/trailing-dot: exact
-  http-class/trailing-slash-file: exact
+  http-class/scan-humans-txt: class
+  http-class/scan-icons: class
+  http-class/scan-icons-apache: class
+  http-class/scan-icons-readme: class
+  http-class/scan-info-php: class
+  http-class/scan-jenkins: class
+  http-class/scan-login: class
+  http-class/scan-manager-html: class
+  http-class/scan-manual: class
+  http-class/scan-nginx-status: class
+  http-class/scan-owa: class
+  http-class/scan-phpinfo: class
+  http-class/scan-phpmyadmin: class
+  http-class/scan-phpunit: class
+  http-class/scan-pma: class
+  http-class/scan-remote-login: class
+  http-class/scan-server-info: class
+  http-class/scan-server-status: class
+  http-class/scan-server-status-auto: class
+  http-class/scan-shell-php: class
+  http-class/scan-sitemap-gz: class
+  http-class/scan-solr: class
+  http-class/scan-status: class
+  http-class/scan-svn-entries: class
+  http-class/scan-swagger: class
+  http-class/scan-telescope: class
+  http-class/scan-vpn-tmui: class
+  http-class/scan-well-known-openid: class
+  http-class/scan-wp-login: class
+  http-class/scan-xmlrpc: class
+  http-class/semicolon: class
+  http-class/trailing-dot: class
+  http-class/trailing-slash-file: class
   http-class/ua-empty: class
   http-class/ua-go: class
   http-class/ua-long: class
@@ -1328,17 +1328,17 @@ tiers:
   http-core/upgrade-tls: exact
   http-core/upgrade-websocket: exact
   http-forms-tls/get-absent-10-dir: exact
-  http-forms-tls/get-absent-10-err: exact
-  http-forms-tls/get-absent-10-err2: exact
-  http-forms-tls/get-absent-10-err3: exact
+  http-forms-tls/get-absent-10-err: class
+  http-forms-tls/get-absent-10-err2: class
+  http-forms-tls/get-absent-10-err3: class
   http-forms-tls/get-absent-10-hit: exact
-  http-forms-tls/get-absent-10-miss1: exact
-  http-forms-tls/get-absent-10-miss2: exact
-  http-forms-tls/get-absent-10-miss3: exact
-  http-forms-tls/get-absent-10-nohost-hit: parametric
-  http-forms-tls/get-absent-10-nohost-miss1: parametric
-  http-forms-tls/get-absent-10-nohost-miss2: parametric
-  http-forms-tls/get-absent-10-nohost-miss3: exact
+  http-forms-tls/get-absent-10-miss1: class
+  http-forms-tls/get-absent-10-miss2: class
+  http-forms-tls/get-absent-10-miss3: class
+  http-forms-tls/get-absent-10-nohost-hit: exact
+  http-forms-tls/get-absent-10-nohost-miss1: class
+  http-forms-tls/get-absent-10-nohost-miss2: class
+  http-forms-tls/get-absent-10-nohost-miss3: class
   http-forms-tls/get-absent-11-dir: exact
   http-forms-tls/get-absent-11-err: class
   http-forms-tls/get-absent-11-err2: class
@@ -1371,19 +1371,19 @@ tiers:
   http-forms-tls/get-absent-emptyhost-dir: exact
   http-forms-tls/get-absent-emptyhost-err: exact
   http-forms-tls/get-absent-emptyhost-hit: exact
-  http-forms-tls/get-absent-emptyhost-miss1: exact
-  http-forms-tls/get-absent-emptyhost-miss2: exact
-  http-forms-tls/get-absent-emptyhost-miss3: exact
+  http-forms-tls/get-absent-emptyhost-miss1: class
+  http-forms-tls/get-absent-emptyhost-miss2: class
+  http-forms-tls/get-absent-emptyhost-miss3: class
   http-forms-tls/get-absent-expect-continue-dir: exact
   http-forms-tls/get-absent-expect-continue-hit: exact
-  http-forms-tls/get-absent-expect-continue-miss1: exact
-  http-forms-tls/get-absent-expect-continue-miss2: exact
-  http-forms-tls/get-absent-expect-continue-miss3: exact
+  http-forms-tls/get-absent-expect-continue-miss1: class
+  http-forms-tls/get-absent-expect-continue-miss2: class
+  http-forms-tls/get-absent-expect-continue-miss3: class
   http-forms-tls/get-absent-expect-unknown-dir: exact
   http-forms-tls/get-absent-expect-unknown-hit: exact
-  http-forms-tls/get-absent-expect-unknown-miss1: exact
-  http-forms-tls/get-absent-expect-unknown-miss2: exact
-  http-forms-tls/get-absent-expect-unknown-miss3: exact
+  http-forms-tls/get-absent-expect-unknown-miss1: class
+  http-forms-tls/get-absent-expect-unknown-miss2: class
+  http-forms-tls/get-absent-expect-unknown-miss3: class
   http-forms-tls/get-absent-favicon-ico: exact
   http-forms-tls/get-absent-favicon-ico-query-pair: parametric
   http-forms-tls/get-absent-index-html: exact
@@ -1391,15 +1391,15 @@ tiers:
   http-forms-tls/get-absent-iphost-dir: exact
   http-forms-tls/get-absent-iphost-err: exact
   http-forms-tls/get-absent-iphost-hit: exact
-  http-forms-tls/get-absent-iphost-miss1: exact
-  http-forms-tls/get-absent-iphost-miss2: exact
-  http-forms-tls/get-absent-iphost-miss3: exact
-  http-forms-tls/get-absent-nohost-dir: exact
-  http-forms-tls/get-absent-nohost-err: exact
-  http-forms-tls/get-absent-nohost-hit: exact
-  http-forms-tls/get-absent-nohost-miss1: exact
-  http-forms-tls/get-absent-nohost-miss2: exact
-  http-forms-tls/get-absent-nohost-miss3: exact
+  http-forms-tls/get-absent-iphost-miss1: class
+  http-forms-tls/get-absent-iphost-miss2: class
+  http-forms-tls/get-absent-iphost-miss3: class
+  http-forms-tls/get-absent-nohost-dir: parametric
+  http-forms-tls/get-absent-nohost-err: parametric
+  http-forms-tls/get-absent-nohost-hit: parametric
+  http-forms-tls/get-absent-nohost-miss1: class
+  http-forms-tls/get-absent-nohost-miss2: class
+  http-forms-tls/get-absent-nohost-miss3: class
   http-forms-tls/get-absent-otherhost-dir: exact
   http-forms-tls/get-absent-otherhost-err: class
   http-forms-tls/get-absent-otherhost-hit: exact
@@ -1427,13 +1427,13 @@ tiers:
   http-forms-tls/get-absent-well-known-security-txt: exact
   http-forms-tls/get-absent-well-known-security-txt-query-pair: parametric
   http-forms-tls/get-close-10-dir: exact
-  http-forms-tls/get-close-10-err: exact
-  http-forms-tls/get-close-10-err2: exact
-  http-forms-tls/get-close-10-err3: exact
+  http-forms-tls/get-close-10-err: class
+  http-forms-tls/get-close-10-err2: class
+  http-forms-tls/get-close-10-err3: class
   http-forms-tls/get-close-10-hit: exact
-  http-forms-tls/get-close-10-miss1: exact
-  http-forms-tls/get-close-10-miss2: exact
-  http-forms-tls/get-close-10-miss3: exact
+  http-forms-tls/get-close-10-miss1: class
+  http-forms-tls/get-close-10-miss2: class
+  http-forms-tls/get-close-10-miss3: class
   http-forms-tls/get-close-11-dir: exact
   http-forms-tls/get-close-11-err: exact
   http-forms-tls/get-close-11-err2: exact
@@ -1475,19 +1475,19 @@ tiers:
   http-forms-tls/get-close-emptyhost-dir: exact
   http-forms-tls/get-close-emptyhost-err: exact
   http-forms-tls/get-close-emptyhost-hit: exact
-  http-forms-tls/get-close-emptyhost-miss1: exact
-  http-forms-tls/get-close-emptyhost-miss2: exact
-  http-forms-tls/get-close-emptyhost-miss3: exact
+  http-forms-tls/get-close-emptyhost-miss1: class
+  http-forms-tls/get-close-emptyhost-miss2: class
+  http-forms-tls/get-close-emptyhost-miss3: class
   http-forms-tls/get-close-expect-continue-dir: exact
   http-forms-tls/get-close-expect-continue-hit: exact
-  http-forms-tls/get-close-expect-continue-miss1: exact
-  http-forms-tls/get-close-expect-continue-miss2: exact
-  http-forms-tls/get-close-expect-continue-miss3: exact
+  http-forms-tls/get-close-expect-continue-miss1: class
+  http-forms-tls/get-close-expect-continue-miss2: class
+  http-forms-tls/get-close-expect-continue-miss3: class
   http-forms-tls/get-close-expect-unknown-dir: exact
   http-forms-tls/get-close-expect-unknown-hit: exact
-  http-forms-tls/get-close-expect-unknown-miss1: exact
-  http-forms-tls/get-close-expect-unknown-miss2: exact
-  http-forms-tls/get-close-expect-unknown-miss3: exact
+  http-forms-tls/get-close-expect-unknown-miss1: class
+  http-forms-tls/get-close-expect-unknown-miss2: class
+  http-forms-tls/get-close-expect-unknown-miss3: class
   http-forms-tls/get-close-favicon-ico: class
   http-forms-tls/get-close-favicon-ico-query-pair: class
   http-forms-tls/get-close-favicon-ico-query-word: class
@@ -1497,15 +1497,15 @@ tiers:
   http-forms-tls/get-close-iphost-dir: exact
   http-forms-tls/get-close-iphost-err: exact
   http-forms-tls/get-close-iphost-hit: exact
-  http-forms-tls/get-close-iphost-miss1: exact
-  http-forms-tls/get-close-iphost-miss2: exact
-  http-forms-tls/get-close-iphost-miss3: exact
+  http-forms-tls/get-close-iphost-miss1: class
+  http-forms-tls/get-close-iphost-miss2: class
+  http-forms-tls/get-close-iphost-miss3: class
   http-forms-tls/get-close-nohost-dir: exact
   http-forms-tls/get-close-nohost-err: exact
   http-forms-tls/get-close-nohost-hit: exact
-  http-forms-tls/get-close-nohost-miss1: exact
-  http-forms-tls/get-close-nohost-miss2: exact
-  http-forms-tls/get-close-nohost-miss3: exact
+  http-forms-tls/get-close-nohost-miss1: class
+  http-forms-tls/get-close-nohost-miss2: class
+  http-forms-tls/get-close-nohost-miss3: class
   http-forms-tls/get-close-otherhost-dir: exact
   http-forms-tls/get-close-otherhost-err: exact
   http-forms-tls/get-close-otherhost-hit: exact
@@ -1524,25 +1524,25 @@ tiers:
   http-forms-tls/get-close-well-known-security-txt-query-pair: class
   http-forms-tls/get-close-well-known-security-txt-query-word: class
   http-forms-tls/get-ka-10-dir: exact
-  http-forms-tls/get-ka-10-err: exact
-  http-forms-tls/get-ka-10-err2: exact
-  http-forms-tls/get-ka-10-err3: exact
+  http-forms-tls/get-ka-10-err: class
+  http-forms-tls/get-ka-10-err2: class
+  http-forms-tls/get-ka-10-err3: class
   http-forms-tls/get-ka-10-hit: exact
-  http-forms-tls/get-ka-10-miss1: exact
-  http-forms-tls/get-ka-10-miss2: exact
-  http-forms-tls/get-ka-10-miss3: exact
+  http-forms-tls/get-ka-10-miss1: class
+  http-forms-tls/get-ka-10-miss2: class
+  http-forms-tls/get-ka-10-miss3: class
   http-forms-tls/get-ka-10-nohost-hit: exact
-  http-forms-tls/get-ka-10-nohost-miss1: exact
-  http-forms-tls/get-ka-10-nohost-miss2: exact
-  http-forms-tls/get-ka-10-nohost-miss3: exact
+  http-forms-tls/get-ka-10-nohost-miss1: class
+  http-forms-tls/get-ka-10-nohost-miss2: class
+  http-forms-tls/get-ka-10-nohost-miss3: class
   http-forms-tls/get-ka-11-dir: exact
-  http-forms-tls/get-ka-11-err: exact
-  http-forms-tls/get-ka-11-err2: exact
-  http-forms-tls/get-ka-11-err3: exact
+  http-forms-tls/get-ka-11-err: class
+  http-forms-tls/get-ka-11-err2: class
+  http-forms-tls/get-ka-11-err3: class
   http-forms-tls/get-ka-11-hit: exact
-  http-forms-tls/get-ka-11-miss1: exact
-  http-forms-tls/get-ka-11-miss2: exact
-  http-forms-tls/get-ka-11-miss3: exact
+  http-forms-tls/get-ka-11-miss1: class
+  http-forms-tls/get-ka-11-miss2: class
+  http-forms-tls/get-ka-11-miss3: class
   http-forms-tls/get-ka-about-html: exact
   http-forms-tls/get-ka-about-html-query-pair: parametric
   http-forms-tls/get-ka-assets-css-site-css: exact
@@ -1595,9 +1595,9 @@ tiers:
   http-forms-tls/head-absent-10-miss2: class
   http-forms-tls/head-absent-10-miss3: class
   http-forms-tls/head-absent-10-nohost-hit: exact
-  http-forms-tls/head-absent-10-nohost-miss1: exact
-  http-forms-tls/head-absent-10-nohost-miss2: exact
-  http-forms-tls/head-absent-10-nohost-miss3: exact
+  http-forms-tls/head-absent-10-nohost-miss1: class
+  http-forms-tls/head-absent-10-nohost-miss2: class
+  http-forms-tls/head-absent-10-nohost-miss3: class
   http-forms-tls/head-absent-11-dir: exact
   http-forms-tls/head-absent-11-err: exact
   http-forms-tls/head-absent-11-hit: exact
@@ -1695,9 +1695,9 @@ tiers:
   http-forms-tls/head-ka-10-miss2: class
   http-forms-tls/head-ka-10-miss3: class
   http-forms-tls/head-ka-10-nohost-hit: exact
-  http-forms-tls/head-ka-10-nohost-miss1: exact
-  http-forms-tls/head-ka-10-nohost-miss2: exact
-  http-forms-tls/head-ka-10-nohost-miss3: exact
+  http-forms-tls/head-ka-10-nohost-miss1: class
+  http-forms-tls/head-ka-10-nohost-miss2: class
+  http-forms-tls/head-ka-10-nohost-miss3: class
   http-forms-tls/head-ka-11-dir: exact
   http-forms-tls/head-ka-11-err: exact
   http-forms-tls/head-ka-11-hit: exact
@@ -1739,99 +1739,99 @@ tiers:
   http-forms-tls/post-absent-10-dir: exact
   http-forms-tls/post-absent-10-err: exact
   http-forms-tls/post-absent-10-hit: exact
-  http-forms-tls/post-absent-10-miss1: exact
-  http-forms-tls/post-absent-10-miss2: exact
-  http-forms-tls/post-absent-10-miss3: exact
+  http-forms-tls/post-absent-10-miss1: class
+  http-forms-tls/post-absent-10-miss2: class
+  http-forms-tls/post-absent-10-miss3: class
   http-forms-tls/post-absent-11-dir: exact
   http-forms-tls/post-absent-11-err: exact
   http-forms-tls/post-absent-11-hit: exact
-  http-forms-tls/post-absent-11-miss1: exact
-  http-forms-tls/post-absent-11-miss2: exact
-  http-forms-tls/post-absent-11-miss3: exact
+  http-forms-tls/post-absent-11-miss1: class
+  http-forms-tls/post-absent-11-miss2: class
+  http-forms-tls/post-absent-11-miss3: class
   http-forms-tls/post-absent-chunked-hit: exact
-  http-forms-tls/post-absent-chunked-miss1: exact
-  http-forms-tls/post-absent-chunked-miss2: exact
-  http-forms-tls/post-absent-chunked-miss3: exact
+  http-forms-tls/post-absent-chunked-miss1: class
+  http-forms-tls/post-absent-chunked-miss2: class
+  http-forms-tls/post-absent-chunked-miss3: class
   http-forms-tls/post-absent-cl0-hit: exact
-  http-forms-tls/post-absent-cl0-miss1: exact
-  http-forms-tls/post-absent-cl0-miss2: exact
-  http-forms-tls/post-absent-cl0-miss3: exact
+  http-forms-tls/post-absent-cl0-miss1: class
+  http-forms-tls/post-absent-cl0-miss2: class
+  http-forms-tls/post-absent-cl0-miss3: class
   http-forms-tls/post-absent-expect-continue-dir: exact
   http-forms-tls/post-absent-expect-continue-hit: exact
-  http-forms-tls/post-absent-expect-continue-miss1: exact
-  http-forms-tls/post-absent-expect-continue-miss2: exact
-  http-forms-tls/post-absent-expect-continue-miss3: exact
+  http-forms-tls/post-absent-expect-continue-miss1: class
+  http-forms-tls/post-absent-expect-continue-miss2: class
+  http-forms-tls/post-absent-expect-continue-miss3: class
   http-forms-tls/post-absent-expect-unknown-dir: exact
   http-forms-tls/post-absent-expect-unknown-hit: exact
-  http-forms-tls/post-absent-expect-unknown-miss1: exact
-  http-forms-tls/post-absent-expect-unknown-miss2: exact
-  http-forms-tls/post-absent-expect-unknown-miss3: exact
+  http-forms-tls/post-absent-expect-unknown-miss1: class
+  http-forms-tls/post-absent-expect-unknown-miss2: class
+  http-forms-tls/post-absent-expect-unknown-miss3: class
   http-forms-tls/post-absent-huge-hit: exact
-  http-forms-tls/post-absent-huge-miss1: exact
-  http-forms-tls/post-absent-huge-miss2: exact
-  http-forms-tls/post-absent-huge-miss3: exact
+  http-forms-tls/post-absent-huge-miss1: class
+  http-forms-tls/post-absent-huge-miss2: class
+  http-forms-tls/post-absent-huge-miss3: class
   http-forms-tls/post-absent-large-hit: policy
   http-forms-tls/post-absent-large-miss1: policy
   http-forms-tls/post-absent-large-miss2: policy
   http-forms-tls/post-absent-large-miss3: policy
   http-forms-tls/post-absent-nolength-hit: exact
-  http-forms-tls/post-absent-nolength-miss1: exact
-  http-forms-tls/post-absent-nolength-miss2: exact
-  http-forms-tls/post-absent-nolength-miss3: exact
+  http-forms-tls/post-absent-nolength-miss1: class
+  http-forms-tls/post-absent-nolength-miss2: class
+  http-forms-tls/post-absent-nolength-miss3: class
   http-forms-tls/post-close-10-dir: exact
   http-forms-tls/post-close-10-err: exact
   http-forms-tls/post-close-10-hit: exact
-  http-forms-tls/post-close-10-miss1: exact
-  http-forms-tls/post-close-10-miss2: exact
-  http-forms-tls/post-close-10-miss3: exact
+  http-forms-tls/post-close-10-miss1: class
+  http-forms-tls/post-close-10-miss2: class
+  http-forms-tls/post-close-10-miss3: class
   http-forms-tls/post-close-11-dir: exact
   http-forms-tls/post-close-11-err: exact
   http-forms-tls/post-close-11-hit: exact
-  http-forms-tls/post-close-11-miss1: exact
-  http-forms-tls/post-close-11-miss2: exact
-  http-forms-tls/post-close-11-miss3: exact
+  http-forms-tls/post-close-11-miss1: class
+  http-forms-tls/post-close-11-miss2: class
+  http-forms-tls/post-close-11-miss3: class
   http-forms-tls/post-close-chunked-hit: exact
-  http-forms-tls/post-close-chunked-miss1: exact
-  http-forms-tls/post-close-chunked-miss2: exact
-  http-forms-tls/post-close-chunked-miss3: exact
+  http-forms-tls/post-close-chunked-miss1: class
+  http-forms-tls/post-close-chunked-miss2: class
+  http-forms-tls/post-close-chunked-miss3: class
   http-forms-tls/post-close-cl0-hit: exact
-  http-forms-tls/post-close-cl0-miss1: exact
-  http-forms-tls/post-close-cl0-miss2: exact
-  http-forms-tls/post-close-cl0-miss3: exact
+  http-forms-tls/post-close-cl0-miss1: class
+  http-forms-tls/post-close-cl0-miss2: class
+  http-forms-tls/post-close-cl0-miss3: class
   http-forms-tls/post-close-expect-continue-dir: exact
   http-forms-tls/post-close-expect-continue-hit: exact
-  http-forms-tls/post-close-expect-continue-miss1: exact
-  http-forms-tls/post-close-expect-continue-miss2: exact
-  http-forms-tls/post-close-expect-continue-miss3: exact
+  http-forms-tls/post-close-expect-continue-miss1: class
+  http-forms-tls/post-close-expect-continue-miss2: class
+  http-forms-tls/post-close-expect-continue-miss3: class
   http-forms-tls/post-close-expect-unknown-dir: exact
   http-forms-tls/post-close-expect-unknown-hit: exact
-  http-forms-tls/post-close-expect-unknown-miss1: exact
-  http-forms-tls/post-close-expect-unknown-miss2: exact
-  http-forms-tls/post-close-expect-unknown-miss3: exact
+  http-forms-tls/post-close-expect-unknown-miss1: class
+  http-forms-tls/post-close-expect-unknown-miss2: class
+  http-forms-tls/post-close-expect-unknown-miss3: class
   http-forms-tls/post-close-huge-hit: exact
-  http-forms-tls/post-close-huge-miss1: exact
-  http-forms-tls/post-close-huge-miss2: exact
-  http-forms-tls/post-close-huge-miss3: exact
+  http-forms-tls/post-close-huge-miss1: class
+  http-forms-tls/post-close-huge-miss2: class
+  http-forms-tls/post-close-huge-miss3: class
   http-forms-tls/post-close-large-hit: policy
   http-forms-tls/post-close-large-miss1: policy
   http-forms-tls/post-close-large-miss2: policy
   http-forms-tls/post-close-large-miss3: policy
   http-forms-tls/post-close-nolength-hit: exact
-  http-forms-tls/post-close-nolength-miss1: exact
-  http-forms-tls/post-close-nolength-miss2: exact
-  http-forms-tls/post-close-nolength-miss3: exact
+  http-forms-tls/post-close-nolength-miss1: class
+  http-forms-tls/post-close-nolength-miss2: class
+  http-forms-tls/post-close-nolength-miss3: class
   http-forms-tls/post-ka-10-dir: exact
   http-forms-tls/post-ka-10-err: exact
   http-forms-tls/post-ka-10-hit: exact
-  http-forms-tls/post-ka-10-miss1: exact
-  http-forms-tls/post-ka-10-miss2: exact
-  http-forms-tls/post-ka-10-miss3: exact
+  http-forms-tls/post-ka-10-miss1: class
+  http-forms-tls/post-ka-10-miss2: class
+  http-forms-tls/post-ka-10-miss3: class
   http-forms-tls/post-ka-11-dir: exact
   http-forms-tls/post-ka-11-err: exact
   http-forms-tls/post-ka-11-hit: exact
-  http-forms-tls/post-ka-11-miss1: exact
-  http-forms-tls/post-ka-11-miss2: exact
-  http-forms-tls/post-ka-11-miss3: exact
+  http-forms-tls/post-ka-11-miss1: class
+  http-forms-tls/post-ka-11-miss2: class
+  http-forms-tls/post-ka-11-miss3: class
   http-forms/get-absent-10-dir: exact
   http-forms/get-absent-10-err: class
   http-forms/get-absent-10-err2: class
@@ -2337,6 +2337,212 @@ tiers:
   http-forms/post-ka-11-miss1: class
   http-forms/post-ka-11-miss2: class
   http-forms/post-ka-11-miss3: class
+  http-known/get-absent-10-about-html: exact
+  http-known/get-absent-10-assets-css-site-css: exact
+  http-known/get-absent-10-assets-img-logo-svg: exact
+  http-known/get-absent-10-assets-js-site-js: exact
+  http-known/get-absent-10-contact-html: exact
+  http-known/get-absent-10-docs-getting-started-html: exact
+  http-known/get-absent-10-docs-slash: exact
+  http-known/get-absent-10-downloads: exact
+  http-known/get-absent-10-downloads-archive-slash: exact
+  http-known/get-absent-10-downloads-price-list-2026-csv: exact
+  http-known/get-absent-10-downloads-slash: exact
+  http-known/get-absent-10-downloads-terms-txt: exact
+  http-known/get-absent-10-favicon-ico: exact
+  http-known/get-absent-10-index-html: exact
+  http-known/get-absent-10-nohost-about-html: exact
+  http-known/get-absent-10-nohost-assets-css-site-css: exact
+  http-known/get-absent-10-nohost-assets-img-logo-svg: exact
+  http-known/get-absent-10-nohost-assets-js-site-js: exact
+  http-known/get-absent-10-nohost-contact-html: exact
+  http-known/get-absent-10-nohost-docs-getting-started-html: exact
+  http-known/get-absent-10-nohost-docs-slash: exact
+  http-known/get-absent-10-nohost-downloads: exact
+  http-known/get-absent-10-nohost-downloads-archive-slash: exact
+  http-known/get-absent-10-nohost-downloads-price-list-2026-csv: exact
+  http-known/get-absent-10-nohost-downloads-slash: exact
+  http-known/get-absent-10-nohost-downloads-terms-txt: exact
+  http-known/get-absent-10-nohost-favicon-ico: exact
+  http-known/get-absent-10-nohost-index-html: exact
+  http-known/get-absent-10-nohost-robots-txt: exact
+  http-known/get-absent-10-nohost-sitemap-xml: exact
+  http-known/get-absent-10-nohost-well-known-security-txt: exact
+  http-known/get-absent-10-robots-txt: exact
+  http-known/get-absent-10-sitemap-xml: exact
+  http-known/get-absent-10-well-known-security-txt: exact
+  http-known/get-close-10-about-html: exact
+  http-known/get-close-10-assets-css-site-css: exact
+  http-known/get-close-10-assets-img-logo-svg: exact
+  http-known/get-close-10-assets-js-site-js: exact
+  http-known/get-close-10-contact-html: exact
+  http-known/get-close-10-docs-getting-started-html: exact
+  http-known/get-close-10-docs-slash: exact
+  http-known/get-close-10-downloads: exact
+  http-known/get-close-10-downloads-archive-slash: exact
+  http-known/get-close-10-downloads-price-list-2026-csv: exact
+  http-known/get-close-10-downloads-slash: exact
+  http-known/get-close-10-downloads-terms-txt: exact
+  http-known/get-close-10-favicon-ico: exact
+  http-known/get-close-10-index-html: exact
+  http-known/get-close-10-robots-txt: exact
+  http-known/get-close-10-well-known-security-txt: exact
+  http-known/get-ka-10-assets-css-site-css: exact
+  http-known/get-ka-10-assets-img-logo-svg: exact
+  http-known/get-ka-10-contact-html: exact
+  http-known/get-ka-10-docs-getting-started-html: exact
+  http-known/get-ka-10-docs-slash: exact
+  http-known/get-ka-10-downloads: exact
+  http-known/get-ka-10-downloads-archive-slash: exact
+  http-known/get-ka-10-downloads-price-list-2026-csv: exact
+  http-known/get-ka-10-downloads-slash: exact
+  http-known/get-ka-10-downloads-terms-txt: exact
+  http-known/get-ka-10-favicon-ico: exact
+  http-known/get-ka-10-index-html: exact
+  http-known/get-ka-10-nohost-assets-css-site-css: exact
+  http-known/get-ka-10-nohost-assets-img-logo-svg: exact
+  http-known/get-ka-10-nohost-contact-html: exact
+  http-known/get-ka-10-nohost-docs-getting-started-html: exact
+  http-known/get-ka-10-nohost-docs-slash: exact
+  http-known/get-ka-10-nohost-downloads: exact
+  http-known/get-ka-10-nohost-downloads-archive-slash: exact
+  http-known/get-ka-10-nohost-downloads-price-list-2026-csv: exact
+  http-known/get-ka-10-nohost-downloads-slash: exact
+  http-known/get-ka-10-nohost-downloads-terms-txt: exact
+  http-known/get-ka-10-nohost-favicon-ico: exact
+  http-known/get-ka-10-nohost-index-html: exact
+  http-known/get-ka-10-nohost-robots-txt: exact
+  http-known/get-ka-10-nohost-sitemap-xml: exact
+  http-known/get-ka-10-nohost-well-known-security-txt: exact
+  http-known/get-ka-10-robots-txt: exact
+  http-known/get-ka-10-sitemap-xml: exact
+  http-known/get-ka-10-well-known-security-txt: exact
+  http-known/head-absent-10-about-html: exact
+  http-known/head-absent-10-assets-css-site-css: exact
+  http-known/head-absent-10-assets-img-logo-svg: exact
+  http-known/head-absent-10-assets-js-site-js: exact
+  http-known/head-absent-10-contact-html: exact
+  http-known/head-absent-10-docs-getting-started-html: exact
+  http-known/head-absent-10-docs-slash: exact
+  http-known/head-absent-10-downloads: exact
+  http-known/head-absent-10-downloads-archive-slash: exact
+  http-known/head-absent-10-downloads-price-list-2026-csv: exact
+  http-known/head-absent-10-downloads-slash: exact
+  http-known/head-absent-10-downloads-terms-txt: exact
+  http-known/head-absent-10-favicon-ico: exact
+  http-known/head-absent-10-index-html: exact
+  http-known/head-absent-10-nohost-about-html: exact
+  http-known/head-absent-10-nohost-assets-css-site-css: exact
+  http-known/head-absent-10-nohost-assets-img-logo-svg: exact
+  http-known/head-absent-10-nohost-assets-js-site-js: exact
+  http-known/head-absent-10-nohost-contact-html: exact
+  http-known/head-absent-10-nohost-docs-getting-started-html: exact
+  http-known/head-absent-10-nohost-docs-slash: exact
+  http-known/head-absent-10-nohost-downloads: exact
+  http-known/head-absent-10-nohost-downloads-archive-slash: exact
+  http-known/head-absent-10-nohost-downloads-price-list-2026-csv: exact
+  http-known/head-absent-10-nohost-downloads-slash: exact
+  http-known/head-absent-10-nohost-downloads-terms-txt: exact
+  http-known/head-absent-10-nohost-favicon-ico: exact
+  http-known/head-absent-10-nohost-index-html: exact
+  http-known/head-absent-10-nohost-robots-txt: exact
+  http-known/head-absent-10-nohost-sitemap-xml: exact
+  http-known/head-absent-10-nohost-well-known-security-txt: exact
+  http-known/head-absent-10-robots-txt: exact
+  http-known/head-absent-10-sitemap-xml: exact
+  http-known/head-absent-10-well-known-security-txt: exact
+  http-known/head-ka-10-about-html: exact
+  http-known/head-ka-10-assets-img-logo-svg: exact
+  http-known/head-ka-10-assets-js-site-js: exact
+  http-known/head-ka-10-contact-html: exact
+  http-known/head-ka-10-docs-getting-started-html: exact
+  http-known/head-ka-10-docs-slash: exact
+  http-known/head-ka-10-downloads: exact
+  http-known/head-ka-10-downloads-archive-slash: exact
+  http-known/head-ka-10-downloads-price-list-2026-csv: exact
+  http-known/head-ka-10-downloads-slash: exact
+  http-known/head-ka-10-downloads-terms-txt: exact
+  http-known/head-ka-10-favicon-ico: exact
+  http-known/head-ka-10-index-html: exact
+  http-known/head-ka-10-robots-txt: exact
+  http-known/head-ka-10-sitemap-xml: exact
+  http-known/head-ka-10-well-known-security-txt: exact
+  http-known/options-absent-assets-css-site-css: exact
+  http-known/options-absent-assets-img-logo-svg: exact
+  http-known/options-absent-assets-js-site-js: exact
+  http-known/options-absent-contact-html: exact
+  http-known/options-absent-docs-getting-started-html: exact
+  http-known/options-absent-downloads-price-list-2026-csv: exact
+  http-known/options-absent-downloads-terms-txt: exact
+  http-known/options-absent-favicon-ico: exact
+  http-known/options-absent-index-html: exact
+  http-known/options-absent-robots-txt: exact
+  http-known/options-absent-sitemap-xml: exact
+  http-known/options-absent-well-known-security-txt: exact
+  http-known/options-close-about-html: exact
+  http-known/options-close-assets-css-site-css: exact
+  http-known/options-close-assets-img-logo-svg: exact
+  http-known/options-close-assets-js-site-js: exact
+  http-known/options-close-contact-html: exact
+  http-known/options-close-docs-getting-started-html: exact
+  http-known/options-close-downloads-price-list-2026-csv: exact
+  http-known/options-close-downloads-terms-txt: exact
+  http-known/options-close-favicon-ico: exact
+  http-known/options-close-index-html: exact
+  http-known/options-close-robots-txt: exact
+  http-known/options-close-sitemap-xml: exact
+  http-known/options-close-well-known-security-txt: exact
+  http-known/options-ka-about-html: exact
+  http-known/options-ka-assets-css-site-css: exact
+  http-known/options-ka-assets-img-logo-svg: exact
+  http-known/options-ka-assets-js-site-js: exact
+  http-known/options-ka-contact-html: exact
+  http-known/options-ka-docs-getting-started-html: exact
+  http-known/options-ka-downloads-price-list-2026-csv: exact
+  http-known/options-ka-downloads-terms-txt: exact
+  http-known/options-ka-favicon-ico: exact
+  http-known/options-ka-index-html: exact
+  http-known/options-ka-robots-txt: exact
+  http-known/options-ka-sitemap-xml: exact
+  http-known/options-ka-well-known-security-txt: exact
+  http-known/post-absent-assets-css-site-css: exact
+  http-known/post-absent-assets-img-logo-svg: exact
+  http-known/post-absent-assets-js-site-js: exact
+  http-known/post-absent-contact-html: exact
+  http-known/post-absent-docs-getting-started-html: exact
+  http-known/post-absent-downloads-price-list-2026-csv: exact
+  http-known/post-absent-downloads-terms-txt: exact
+  http-known/post-absent-favicon-ico: exact
+  http-known/post-absent-index-html: exact
+  http-known/post-absent-robots-txt: exact
+  http-known/post-absent-sitemap-xml: exact
+  http-known/post-absent-well-known-security-txt: exact
+  http-known/post-close-about-html: exact
+  http-known/post-close-assets-css-site-css: exact
+  http-known/post-close-assets-img-logo-svg: exact
+  http-known/post-close-assets-js-site-js: exact
+  http-known/post-close-contact-html: exact
+  http-known/post-close-docs-getting-started-html: exact
+  http-known/post-close-downloads-price-list-2026-csv: exact
+  http-known/post-close-downloads-terms-txt: exact
+  http-known/post-close-favicon-ico: exact
+  http-known/post-close-index-html: exact
+  http-known/post-close-robots-txt: exact
+  http-known/post-close-sitemap-xml: exact
+  http-known/post-close-well-known-security-txt: exact
+  http-known/post-ka-about-html: exact
+  http-known/post-ka-assets-css-site-css: exact
+  http-known/post-ka-assets-img-logo-svg: exact
+  http-known/post-ka-assets-js-site-js: exact
+  http-known/post-ka-contact-html: exact
+  http-known/post-ka-docs-getting-started-html: exact
+  http-known/post-ka-downloads-price-list-2026-csv: exact
+  http-known/post-ka-downloads-terms-txt: exact
+  http-known/post-ka-favicon-ico: exact
+  http-known/post-ka-index-html: exact
+  http-known/post-ka-robots-txt: exact
+  http-known/post-ka-sitemap-xml: exact
+  http-known/post-ka-well-known-security-txt: exact
   http-malformed/bare-cr: policy
   http-malformed/bare-lf: exact
   http-malformed/binary-garbage: exact

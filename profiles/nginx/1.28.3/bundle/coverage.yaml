@@ -886,9 +886,9 @@ coverage:
     4xx: 785
     5xx: 7
   tiers:
-    class: 627
+    class: 630
     exact: 770
-    parametric: 177
+    parametric: 174
     policy: 11
     skipped: 5
 required_facts:
@@ -927,9 +927,9 @@ tiers:
   http-class/case-mixed: exact
   http-class/case-upper: exact
   http-class/cors-preflight: exact
-  http-class/deep-10: parametric
-  http-class/deep-200: parametric
-  http-class/deep-50: parametric
+  http-class/deep-10: class
+  http-class/deep-200: class
+  http-class/deep-50: class
   http-class/deep-existing: parametric
   http-class/dir-semicolon: exact
   http-class/dot-dot-above-root: exact

@@ -359,6 +359,43 @@ def logins(tags: list):
     return P
 
 
+#: (method, target, Connection, version) a held-out request of the site asks: left out here.
+HELD = {
+    ("GET", "/about.html", "keep-alive", "HTTP/1.0"), ("GET", "/assets/js/site.js", "keep-alive", "HTTP/1.0"),
+    ("HEAD", "/assets/css/site.css", "keep-alive", "HTTP/1.0"), ("GET", "/sitemap.xml", "close", "HTTP/1.0"),
+    ("OPTIONS", "/about.html", None, "HTTP/1.1"), ("POST", "/about.html", None, "HTTP/1.1"),
+}
+
+
+def scanned(paths: list, files: list, prefix: str, tags: list):
+    """What scanners ask of a resource they know: HTTP/1.0, with and without `Host`, of every
+    resource, and the two methods a file has no use for (`existing` asks GET and HEAD in
+    HTTP/1.1). No class tag on those two: what a file answers says nothing about a path nobody
+    has."""
+    P = []
+    old = [("GET", cname, conn, HOST) for cname, conn in CONNS]
+    old += [("HEAD", cname, conn, HOST) for cname, conn in (CONNS[0], CONNS[2])]
+    old += [("GET", cname, conn, None) for cname, conn in (CONNS[0], CONNS[2])]
+    old += [("HEAD", CONNS[0][0], CONNS[0][1], None)]
+    for path in paths:
+        name = slug(path) + ("-slash" if path.endswith("/") else "")
+        cls = "class:dir-redirect" if path == "/downloads" else "class:static"
+        for method, cname, conn, host in old:
+            if (method, path, conn, "HTTP/1.0") in HELD:
+                continue
+            without = "" if host else "-nohost"
+            P.append(one(f"{prefix}{method.lower()}-{cname}-10{without}-{name}",
+                         f"{method} {path}, HTTP/1.0{' without Host' if not host else ''}, Connection {cname}",
+                         tags + [cls], **request(method, path, conn, "HTTP/1.0", host=host)))
+    for path in files:
+        for method, (cname, conn) in ((m, c) for m in ("OPTIONS", "POST") for c in CONNS):
+            if (method, path, conn, "HTTP/1.1") in HELD:
+                continue
+            P.append(one(f"{prefix}{method.lower()}-{cname}-{slug(path)}", f"{method} {path}, Connection {cname}",
+                         tags, **request(method, path, conn)))
+    return P
+
+
 # ---------------------------------------------------------------- held out
 
 def H(pid, desc, method, path, conn="close", **kw):
@@ -511,6 +548,8 @@ def sets():
         "logins.yaml": "Wrong passwords for existing accounts, unknown names and empty fields",
     }
     return {
+        "http-known": {"scanned.yaml": ("HTTP/1.0 of every resource, OPTIONS and POST of every file", d,
+                                        scanned(SITE.existing, SITE_FILES, "", ["form"]))},
         "http-forms": {n: (about[n], d, p) for n, p in site},
         # The same probes over HTTPS: what a server answers there holds its own scheme (a
         # redirect to a directory with its slash names `https://`), and no request asked only
