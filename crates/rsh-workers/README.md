@@ -581,6 +581,11 @@ and one stack runs at a time (`support::docker::stack_lock`). Images are never p
 
 ## Verified and assumed
 
+Miss records (2026-12-23, macOS arm64): made from events an `rsh-farm` test farm published
+with the illustrative profile (HTTP/1.x, HTTP/2, a twin hand-off), on the in-memory double.
+Not tried with real traffic: the shape rules and the three limits are choices, not
+measurements.
+
 Verified by tests in this crate (last full run 2026-12-21, Linux x86_64):
 
 - the guarantees above, against the in-memory bus and against a real JetStream 2.12 server

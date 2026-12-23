@@ -736,6 +736,9 @@ Ran on real servers on 2026-12-16: the end-to-end proof on NATS 2.12 JetStream (
 `nats:2.12-alpine`; the dev pin 2.15.3 is not present), ClickHouse 26.8, PostgreSQL 18.7 and
 RustFS 1.0.7 (images by digest), and the opt-in ClickHouse session search (24 sessions, every
 query of the list language, two sorts: same ids as the in-memory evaluator).
+The miss queue (`tests/it/miss_queue.rs`, 2026-12-23): farm events through the workers to
+`listMisses`, `replayMiss` and `closeMiss`, on the double and on PostgreSQL 18.7. No lab worker
+ran the queued replay.
 
 Assumed: Dex's token shape (`deploy/dev/dex/config.yaml`); the console's paths; example values;
 the confidence (90) of an analyst-blocked address; the workers' illustrative alert rules and
