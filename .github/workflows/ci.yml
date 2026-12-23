@@ -334,9 +334,20 @@ jobs:
           # A renamed module would leave the filter with nothing to run.
           grep -q '^test store::docker::.* ok$' target/store-api.log
           grep -q '^test pipeline::farm_to_api_on_real_backends ' target/store-api.log
+      # The bus and the workers on a real JetStream server, with the NATS image pulled above.
+      - name: cargo test of the bus and the workers on JetStream
+        shell: bash
+        run: |
+          nats=$(python3 .github/ci/test-images.py crates/rsh-api/tests/it/pipeline.rs | grep '^nats@' | head -1)
+          export RSH_BUS_NATS_IMAGE="$nats" RSH_WORKERS_NATS_IMAGE="$nats"
+          cargo test -p rsh-bus --locked --no-fail-fast --test jetstream_suite -- --show-output 2>&1 | tee target/store-bus.log
+          cargo test -p rsh-workers --locked --no-fail-fast --test it -- --show-output jetstream:: 2>&1 | tee target/store-workers.log
+          grep -q '^test jetstream::.* ok$' target/store-workers.log
       - name: Skipped tests
         if: ${{ !cancelled() }}
-        run: python3 .github/ci/skips.py store target/store.log target/store-api.log
+        run: >-
+          python3 .github/ci/skips.py store target/store.log target/store-api.log
+          target/store-bus.log target/store-workers.log
 
   netns:
     name: network namespace tests

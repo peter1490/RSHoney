@@ -32,8 +32,7 @@ fn config(url: &str, user: &str, password: &str) -> NatsConfig {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jetstream_suite_and_write_only_publisher() {
     let Some(nats) = NatsContainer::start().await else {
-        eprintln!("rsh-bus: Docker unavailable; JetStream tests skipped");
-        return;
+        return; // `start` said why
     };
     let url = nats.url();
     let telemetry = Telemetry::default();
@@ -66,8 +65,7 @@ async fn jetstream_suite_and_write_only_publisher() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pull_the_server_does_not_answer_fails() {
     let Some(nats) = NatsContainer::start().await else {
-        eprintln!("rsh-bus: Docker unavailable; JetStream tests skipped");
-        return;
+        return; // `start` said why
     };
     let config = config(&nats.url(), "admin", "adminpw");
     let bus = JetStreamBus::connect(&config, Telemetry::default())
@@ -118,8 +116,7 @@ mappings: {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jetstream_domain_and_api_prefix() {
     let Some(nats) = NatsContainer::start_with(DOMAIN_CONF).await else {
-        eprintln!("rsh-bus: Docker unavailable; JetStream tests skipped");
-        return;
+        return; // `start` said why
     };
     let url = nats.url();
     let with = |domain: Option<&str>, prefix: Option<&str>| {

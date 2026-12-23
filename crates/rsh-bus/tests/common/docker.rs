@@ -66,11 +66,22 @@ impl NatsContainer {
 
     /// Starts a server with `conf`, which must accept `admin`/`adminpw`.
     pub async fn start_with(conf: &str) -> Option<Self> {
-        docker(&["info", "--format", "{{.ServerVersion}}"])?;
+        if docker(&["info", "--format", "{{.ServerVersion}}"]).is_none() {
+            eprintln!("rsh-bus: Docker unavailable; skipping JetStream tests");
+            return None;
+        }
         let Some(img) = image() else {
             eprintln!("rsh-bus: no local NATS image (nats:2.12-alpine); skipping JetStream tests");
             return None;
         };
+        let started = Self::run(conf, &img).await;
+        if started.is_none() {
+            eprintln!("rsh-bus: the NATS container did not start; skipping JetStream tests");
+        }
+        started
+    }
+
+    async fn run(conf: &str, img: &str) -> Option<Self> {
         let name = format!(
             "rsh-bus-test-{}-{}",
             std::process::id(),
@@ -91,7 +102,7 @@ impl NatsContainer {
             &env,
             "--entrypoint",
             "sh",
-            &img,
+            img,
             "-c",
             "printf '%s' \"$NATS_CONF\" > /tmp/nats.conf && exec nats-server -c /tmp/nats.conf",
         ])?;
@@ -120,7 +131,6 @@ impl NatsContainer {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        eprintln!("rsh-bus: NATS container did not become ready");
         None
     }
 
