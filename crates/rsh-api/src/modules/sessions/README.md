@@ -32,20 +32,27 @@ farm kept whole requests have none. The replay view shows the whole request wher
 ### `downloadObject` (`GET /api/v1/objects/{sha256}`, `evidence.download`, audited read)
 
 Rule: **only the platform's own recordings and packages leave as raw bytes; captured content
-never does.** Every response is `application/octet-stream`, `Content-Disposition: attachment;
+never does, and an object is served only when it is positively identified.** Every response is `application/octet-stream`, `Content-Disposition: attachment;
 filename="<sha256>.bin"`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`,
 `Cross-Origin-Resource-Policy: same-origin`, `Digest: sha-256=…`, and a CSP starting with
 `default-src 'none'` (the handler sets `default-src 'none'; sandbox; frame-ancestors 'none'`; the
 edge layer currently replaces it with its own `default-src 'none'; frame-ancestors 'none'`).
 Bytes are checked against the digest and the read is audited before anything is served.
 
-| Object | Answer |
+| Object (first match wins) | Answer |
 |---|---|
-| Known as captured content by `ObjectCatalog` (a transaction's request or response body, an uploaded file) | `policy_violation`, pointing to the session replay (bytes as base64 data) and the artifacts module's encrypted archive |
-| A sample the artifacts module's `ArtifactCatalog` knows | `policy_violation` (same) |
-| Known as a recording (a session's capture) or a package | served |
-| Unknown origin, first bytes look runnable or renderable (PE, ELF, Mach-O, Java class, `#!`, PDF, WebAssembly, HTML, SVG, XML, `<script`/`javascript:` in the first 512 bytes) | `policy_violation` |
-| Unknown origin otherwise (pcap, the artifacts module's encrypted ZIP archives) | served |
+| Known as captured content by `ObjectCatalog` (a transaction's request or response body, an uploaded file), or a sample of the artifacts module's `ArtifactCatalog`, also when the captures bucket holds it | `policy_violation`, pointing to the session replay (bytes as base64 data) and the artifacts module's encrypted archive |
+| Built from a marked sample (its archive) | `credentials.cleartext`, recorded as a reveal |
+| A body listed by the manifest of a session the server has read | `policy_violation` |
+| A file the platform built (registered as built: archive, report, disclosure package, evidence export), or a profile bundle | served |
+| A session's sealed manifest (the bytes name the session, and that session records their digest) | served |
+| A capture (pcap, key log, notes) listed by the manifest of a session the server has read | served when that session holds nothing marked; else `credentials.cleartext`, recorded as a reveal |
+| Anything else that looks runnable or renderable (PE, ELF, Mach-O, Java class, `#!`, PDF, WebAssembly, HTML, SVG, XML, `<script`/`javascript:` in the first 512 bytes) | `policy_violation` |
+| Anything else: what it is cannot be established (`owner_unknown`) | `credentials.cleartext`, recorded as a reveal |
+
+No download searches the events. A session is "read" when its custody record, detail or replay
+was asked, or its manifest downloaded: what its manifest lists is then remembered
+(`recording_object`). The console reads the custody record before it offers a capture.
 
 Session detail links point the capture to `downloadObject` and the bodies to the replay. Refusals
 are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser_something_to_run`,
@@ -62,12 +69,17 @@ the bytes. The server decides from what it reads itself:
 - **Marked**: a manifest artifact whose label ends in `;access=credential`; an event that says
   `access: credential` or `request_access: credential`, or that still holds passwords
   (`passwords_not_reported`, `passwords_uncounted`), and the objects it names.
-- **Captures** (pcap, TLS key log, notes) and recorded frames of a session with a credential
-  event follow the same rule (`credential_session`).
+- **Captures** (pcap, TLS key log, notes) and recorded frames of a session that holds anything
+  marked, a credential event or only a marked request field, follow the same rule
+  (`credential_session`).
 - **Unreadable** manifest (missing, wrong digest, not one, another session's) or a session whose
   events are cut: everything of that session counts as marked (`recording_unreadable`).
-- A recording shaped like a capture that no session can be found for is refused
-  (`owner_unknown`).
+- **A captured file** (archive, share): what the server remembers and the sessions the catalogue
+  names are read; then one question to the events store, "is there one event that names this
+  digest and carries a mark", between the file's first and last sighting, limit 1. When it
+  cannot be answered the file is withheld (`mark_unknown`). A holder of the permission is not
+  asked it: the reveal is then recorded as `mark_unknown` and the archive is as closed as a
+  marked one.
 
 Ways bytes of a recording leave the API:
 
@@ -81,13 +93,16 @@ Ways bytes of a recording leave the API:
 | `getNoveltyCandidate`, `triageNoveltyCandidate` | the example request is left out, `example.withheld` |
 | `createArtifactArchive`, `shareArtifact` with `include_sample` (also when approved) | need the grant; the archive is marked in turn |
 | Lab worker's job input | unchanged: the worker replays the request against an isolated reference |
-| Case evidence bundle, session and list exports, search results, live view, reports, assistant, feeds | carry no recording bytes (summaries and indicators only) |
+| Session search (`searchSessions`, global search, assistant) | without the permission, a filter over event text (`event.*`, free text) skips the events that say `access: credential` or still hold passwords |
+| Test and backtest of a rule draft | such text is removed before the rule sees the event, for every caller (a test run has none to ask) |
+| Case evidence bundle, session and list exports, reports, live view, feeds | carry no recording bytes (summaries and indicators only) |
 
-Limits: the mark is a lower bound (a secret nothing recognised stays unmarked). A marked
-object's owners are found by the events that name it and by what the server remembered of
-manifests it read; at most 16 sessions are asked. Searching on `event.*` fields can still
-confirm a guessed value without showing it. A disclosure package carries the request the
-caller pastes, not one read from the server.
+Limits: the mark is a lower bound (a secret nothing recognised stays unmarked). The replay view
+of session B shows a body that is marked in session A and unmarked in B: the farm's contract
+marks per session. A marked lab answer is remembered only once its session was read. A
+disclosure package carries the request the caller pastes, not one read from the server. The one
+question about a captured file fails (and the file is withheld) when its sightings span more
+than the events store searches at once.
 
 ## Safety rules (tests in `tests/mod_sessions.rs`)
 
@@ -99,8 +114,8 @@ caller pastes, not one read from the server.
   below `trigger` → `insufficient_evidence`. Entries are one address, need a reason, always
   expire (default 7 days, 60 s–90 days). Nothing reaches the feed or the audit log on refusal.
 - **Replay as data**: attacker markup never appears in the response text; every read audited.
-- **Download**: captured content refused, runnable or renderable unknown objects refused,
-  recordings served as opaque attachments; viewer and auditor refused; audit present.
+- **Download**: captured content refused, only identified objects served, always as opaque
+  attachments; viewer and auditor refused; audit present.
 
 ## Ports (in-memory default → crate that should implement it)
 
@@ -133,6 +148,8 @@ manual block (honey-credential evidence is not visible in session summaries).
   also after a lapsed lease; it can be cancelled (`cancelLabJob`) and is given up after 7 days.
 - Screen (RDP) replay is not modelled.
 - The default `ObjectCatalog` scans the session store; production needs the object kind stored
-  with the object. The magic-byte sniff only covers unknown objects and is a backstop, not a
-  classifier (a polyglot that starts like a pcap is served, as an opaque attachment).
+  with the object. The magic-byte sniff only covers unidentified objects and is a backstop,
+  not a classifier.
+- Files stored before built files were registered (reports, disclosures, archives) are not
+  identified: they need `credentials.cleartext`.
 - The edge layer overwrites the handler's `sandbox` CSP (framework request in the report).

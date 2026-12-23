@@ -14,6 +14,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::modules::sessions::marks;
 use crate::app::{ApiPath, Ctx};
 use crate::error::ApiError;
 use crate::ids::{DetectionJobId, RuleDraftId};
@@ -317,12 +318,17 @@ impl MemoryRuleTester {
         let truncated = page.next.is_some();
         let mut out = Vec::with_capacity(page.items.len());
         for s in page.items {
-            if let Some((r, _)) = self
+            if let Some((mut r, _)) = self
                 .sessions
                 .get(s.id, self.max_transactions)
                 .await
                 .map_err(|e| e.to_string())?
             {
+                // A rule under test is not a way to read a statement that holds a
+                // credential.
+                for t in &mut r.transactions {
+                    marks::without_marked_text(&mut t.event);
+                }
                 out.push(r);
             }
         }

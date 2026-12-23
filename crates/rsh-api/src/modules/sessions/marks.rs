@@ -814,6 +814,17 @@ pub fn scrub_event(event: &mut rsh_core::Event) {
         p.command_line = None;
         p.args = None;
     }
+    if let Some(x) = event.rshoney.ssh.as_mut().and_then(|s| s.exec.as_mut()) {
+        x.command = None;
+    }
+}
+
+/// Removes the text of an event that holds a credential before something without a caller to
+/// ask (the test of a rule draft) reads it.
+pub fn without_marked_text(event: &mut rsh_core::Event) {
+    if hides_text(event) {
+        scrub_event(event);
+    }
 }
 
 #[cfg(test)]
@@ -841,6 +852,26 @@ mod tests {
         assert!(mark(json!({"command": {"passwords_not_reported": 2}})));
         assert!(!mark(json!({"capture": {"request_sha256": "00"}})));
         assert!(!mark(json!({"smb": {"access": "read"}})));
+    }
+
+    #[test]
+    fn a_rule_under_test_does_not_see_a_marked_statement() {
+        let statement = |access: bool| {
+            let mut v = serde_json::to_value(rsh_core::Event::new(
+                rsh_core::Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+                rsh_core::event::Dataset::Http,
+            ))
+            .unwrap();
+            v["rshoney"]["db"] = json!({"statement": "SELECT 'x'"});
+            if access {
+                v["rshoney"]["db"]["access"] = json!("credential");
+            }
+            let mut e: rsh_core::Event = serde_json::from_value(v).unwrap();
+            without_marked_text(&mut e);
+            e.rshoney.db.and_then(|d| d.statement)
+        };
+        assert_eq!(statement(true), None);
+        assert!(statement(false).is_some());
     }
 
     #[test]
