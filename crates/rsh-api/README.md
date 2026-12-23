@@ -280,6 +280,9 @@ because it deletes data; turn it on in one deployment only.
   That fits the grace period of compose (10 s by default) and of Kubernetes (30 s): **do not
   set a shorter one**. A delete that cannot be confirmed stopped in half of that time is said
   so among the problems.
+- **A pass cut short** (the server stops, another process takes over, the settings change, an
+  error) after it deleted something says so and why in the audit log (`retention.cut_short`),
+  next to the entries that count what went.
 - **A process that dies in a pass** (crash, `SIGKILL`, a grace period that is too short) leaves
   no count. Before each delete the pass writes where it is; the next pass that finds this says
   in its record and in the audit log (`retention.unfinished`) when the pass began, which class

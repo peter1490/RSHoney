@@ -2894,16 +2894,21 @@ impl World {
     }
 
     async fn unfinished_audits(&self) -> Vec<String> {
+        self.audits_saying("retention.unfinished", "what").await
+    }
+
+    /// The member `key` of every audit entry of `action`.
+    async fn audits_saying(&self, action: &str, key: &str) -> Vec<String> {
         let state = self.backend.shared().state().clone();
         state
             .audit_records(0, 1000)
             .await
             .unwrap()
             .iter()
-            .filter(|a| a.action == "retention.unfinished")
+            .filter(|a| a.action == action)
             .map(|a| {
                 let details: Value = serde_json::from_str(&a.details).unwrap();
-                details["what"].as_str().unwrap_or_default().to_owned()
+                details[key].as_str().unwrap_or_default().to_owned()
             })
             .collect()
     }
@@ -2945,6 +2950,10 @@ async fn a_server_that_stops_during_a_pass_records_and_audits_what_went() {
         "{record:?}"
     );
     assert_eq!(w.audited_events().await, [1]);
+    assert_eq!(
+        w.audits_saying("retention.cut_short", "why").await,
+        ["the server is shutting down"]
+    );
     // Its end is recorded, so the next pass has nothing to say of it.
     let passes = w.h.app.port::<dyn Repository<PassRecord>>().unwrap();
     assert!(passes.get("under_way").await.unwrap().is_none());

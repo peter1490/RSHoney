@@ -1227,6 +1227,27 @@ impl StoreRetention {
         for e in written.into_iter().filter_map(Result::err) {
             problems.push(format!("not written to the audit log: {e}"));
         }
+        // The entries above say what was deleted, not that the pass had more to do.
+        let cut_short = match &end {
+            Ok(PassEnd::Done | PassEnd::Unanswered) => None,
+            Ok(PassEnd::Changed) => Some("the retention settings changed"),
+            Ok(PassEnd::Lost) => Some("another process took the pass over"),
+            Ok(PassEnd::Stopped) => Some("the server is shutting down"),
+            Err(e) => Some(e.as_str()),
+        };
+        if let Some(why) = cut_short
+            && record.deleted() > 0
+            && let Err(e) = self
+                .state
+                .append_audit(
+                    ACTOR,
+                    AuditInput::new("retention.cut_short", "EventStore", "events")
+                        .with_details(serde_json::json!({ "why": reason(why.to_owned()) })),
+                )
+                .await
+        {
+            problems.push(format!("not written to the audit log: {e}"));
+        }
         end
     }
 
