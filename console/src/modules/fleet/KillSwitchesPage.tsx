@@ -18,7 +18,6 @@ import { isOver, problems } from '@/domain/killStanding';
 import { isOneOf } from '@/domain/vocab';
 import {
   StaleWarning,
-  useNowTicking,
   useOutOfDate,
   Verdict,
   type Age,
@@ -39,6 +38,7 @@ import { FleetListView, useFleetListState } from './FleetList';
 import { FleetNav, styles } from './ui';
 import { KILL_SWITCH_SCOPES, SCOPE_LABEL } from './vocab';
 import { paths } from '@/app/paths';
+import { useNowTicking } from '@/app/time';
 
 const DEFAULT_SORT: SortState = { id: 'engaged_at', desc: true };
 const STATES = ['engaged', 'released'] as const satisfies readonly KillSwitchState[];

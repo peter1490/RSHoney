@@ -703,6 +703,65 @@ async fn promotion_needs_a_passed_gate_and_a_verified_signature_or_a_two_person_
         r.text()
     );
 
+    // The override stays on the version, wherever the version is shown.
+    let r = h.get("/api/v1/profiles", &dee).await;
+    let shown = r.json["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|i| i["versions"].as_array().unwrap().clone())
+        .find(|v| v["profile"] == p)
+        .unwrap_or_else(|| panic!("{}", r.text()));
+    assert_eq!(shown["gate_override"]["status"], "executed", "{shown}");
+    let r = h
+        .get(
+            "/api/v1/profiles/example-portal/scorecard?version=1.1.0",
+            &dee,
+        )
+        .await;
+    assert_eq!(
+        r.json["versions"][0]["gate_override"]["status"],
+        "executed",
+        "{}",
+        r.text()
+    );
+
+    // A bundle the registry does not know was measured by nobody: never `passed`, neither on
+    // its scorecard nor after an override released it.
+    let unknown = "example-portal@9.0.0";
+    let r = h
+        .get(
+            "/api/v1/profiles/example-portal/scorecard?version=9.0.0",
+            &dee,
+        )
+        .await;
+    assert_eq!(
+        r.json["versions"][0]["gate"]["status"],
+        "not_measured",
+        "{}",
+        r.text()
+    );
+    let r = post_if(
+        &h,
+        &path(unknown),
+        &dee,
+        &vtag(&h, &dee, unknown).await,
+        json!({"channel": "canary", "override": {"reason": "lab build"}}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let released = r.json["gate_override"]["id"].clone();
+    let r = post_if(
+        &h,
+        &path(unknown),
+        &dan,
+        &vtag(&h, &dee, unknown).await,
+        json!({"channel": "canary", "override": {"request": released}}),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.json["gate"], "not_measured", "{}", r.text());
+
     // Expired.
     let p = "example-gateway@2.0.0";
     let r = post_if(

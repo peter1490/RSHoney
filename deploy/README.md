@@ -16,7 +16,7 @@ address and name is a documentation placeholder (RFC 5737, RFC 3849,
 | [`k8s/`](k8s/README.md) | Kustomize base and `dev`/`prod` overlays for Z3 (API, console, SSO, workers, intake, data-store connection points), vendored schemas | this directory |
 | [`policy/`](policy/README.md) | conftest (Rego) project rules over Kubernetes, OpenTofu, Ansible and generated firewall rules, with unit tests | this directory |
 | [`runbooks/`](runbooks/) | Bootstrap, sensors, keys, kill switches, backup/restore, DR, upgrades, pre-exposure checklist, and one per incident of docs/07 §7 | this directory |
-| [`compose/`](compose/README.md) | The whole platform on one host; `--profile monitoring` adds a Prometheus with the alert rules | this directory |
+| [`compose/`](compose/README.md) | The whole platform on one host, with signed profiles; `check.py` proves a running stack through the API; `--profile monitoring` adds a Prometheus with the alert rules | this directory |
 | [`k8s/base/monitoring/`](k8s/base/monitoring/rsh-alerts.rules.yaml) | Alert rules on containment, evidence, sensors, pipeline and platform health | this directory |
 | [`tests/`](tests/) | Checks that run the real programs: configurations, systemd units, fetch proxy, alert rules, runbooks | this directory |
 | [`tools/`](tools/) | Tool images: `nettest.Dockerfile` (30 MB, nft checks and the twin test), `ansible-tools.Dockerfile` (~1 GB, ansible-lint and role tests) with hash-locked Python requirements | this directory |
@@ -59,10 +59,15 @@ dev demo and the k8s ConfigMaps) and has the binary that reads it parse it; it
 also checks every command line and `RSH_*` variable against the binaries.
 `config-render` and `runbooks` run the platform's own binaries. Set
 `RSH_BIN_DIR` to a cargo `target/debug` directory that has them; without it they
-are built (`tests/bins.sh`). `twin-egress` and `role-convergence` start
+are built (`tests/bins.sh`). `config-render` runs them in a Linux container:
+elsewhere, set `RSH_BIN_DIR` to Linux builds and `RSH_HOST_BIN_DIR` to local
+ones (`runbooks` runs those; `config-render` needs `rsh-edge` and `rsh-api` of
+them). `twin-egress` and `role-convergence` start
 privileged containers, and `role-convergence` mounts the Docker socket:
 `RSH_DEPLOY_NO_PRIVILEGED=1` skips both on a machine where that is not
-acceptable. CI runs them.
+acceptable. CI runs `twin-egress`. `role-convergence` needs two local images
+(`tools/ansible-tools.Dockerfile`, `ansible/tests/target.Dockerfile`); CI does
+not build the second, and a `--strict` run leaves the check out.
 
 Change a flow: edit `zones/zones.yaml` (and the addresses in
 `zones/environments/<env>.yaml`), run `generate`, commit the model and the
@@ -98,9 +103,27 @@ Nothing in this directory runs `apply` by itself.
 
 ## Tests and evidence
 
+On 23 December 2026, macOS arm64 with Docker Desktop, one run of all checks:
+**27 PASS, 0 FAIL, 1 SKIP** (`docker-daemon`: no `dockerd`), `twin-egress` and
+`role-convergence` included. `config-render` ran with Linux binaries of this
+checkout, `runbooks` with this machine's (20 runbooks, 141 commands, routes and
+alerts). The single-host deployment was started from nothing and checked through
+its API ([compose/README](compose/README.md#verified)), and `dev/demo/demo.sh
+e2e` passed ([dev/README](dev/README.md)).
+
+`role-convergence` converges each of the six roles twice in a privileged
+container that stands in for a host, on the Docker host's kernel. Its first runs
+dropped Docker Desktop's amd64 emulation for every container on the machine
+(`systemd-binfmt` in the test image). The image now masks the units that act on
+that kernel; runs since left the registered emulators and the sampled kernel
+settings as they were. Rebuild the image after changing it, and think twice
+where others share the Docker host.
+
+The table below is the run of 22 December on x86_64.
+
 `deploy/validate.sh` on an x86_64 machine (22 December 2026, binaries built from
 this checkout, `RSH_DEPLOY_NO_PRIVILEGED=1`): **24 PASS, 0 FAIL, 2 SKIP**. The
-skips are the two checks that start privileged containers; CI runs them.
+skips are the two checks that start privileged containers.
 
 | Check | Result |
 |---|---|
@@ -130,14 +153,14 @@ acknowledgement; other buckets, stream management and other subjects refused).
 
 ## Verified and assumed
 
-Verified here: everything in the table above and the NATS permissions, in
-containers. Not verified against any real system: every provider behaviour
-(firewall semantics, private load balancer annotation, CSI encryption
-parameters, VPC connector across projects, Kapsule OIDC); Ansible on a real
-host; the compose stack and the k8s manifests running (compose installs a host
-firewall rule, so it was not started on the development machine); a sensor, a
-farm node and the control plane talking to each other as deployed here; a kill
-switch end to end; alert delivery.
+Verified here: everything in the table above, the NATS permissions and the
+Ansible roles on stand-in containers, and on one machine the compose stack: capture, a kill switch end to
+end, signed profiles and the farm's egress block. Not verified against any real
+system: every provider behaviour (firewall semantics, private load balancer
+annotation, CSI encryption parameters, VPC connector across projects, Kapsule
+OIDC); Ansible on a real host; the compose stack on a Linux host; the k8s
+manifests running; a sensor talking to a farm and control plane deployed here;
+alert delivery.
 
 ## Assumptions
 
@@ -181,9 +204,6 @@ switch end to end; alert delivery.
 - **No alert** for a kill switch that was not acknowledged, a sensor that went
   dark, or a signing key or sensor certificate nearing expiry: nothing exports
   them. Certificate expiry needs a blackbox exporter.
-- `RshFarmKillListStale` watches the farm's failed desired-state pulls. The
-  kill-switch changes export the kill list's age
-  (`rsh_farm_kill_list_age_seconds`): use that once they are merged.
 - No role installs rsh-api or rsh-workers on hosts (they run in compose or k8s).
 - Twin hosts run no agent yet, so no twin is placed on them; the gateway image
   (`crates/rsh-twin/gateway/build.sh`) is built by hand on a host that runs
@@ -204,11 +224,9 @@ switch end to end; alert delivery.
 
 ## Requests to other owners
 
-- **rsh-farm**: gauges are exported as `rsh_farm_rsh_farm_*` (prefixed twice);
-  open the `bus_kv` state bucket lazily, so that a farm restart during a bus
+- **rsh-farm**: open the `bus_kv` state bucket lazily, so that a farm restart during a bus
   outage still starts its decoys (docs/01: decoys keep running); a drain
-  command with its own deadline (node state `draining` cuts sessions at once);
-  metrics for kill switches applied.
+  command with its own deadline (node state `draining` cuts sessions at once).
 - **rsh-api**: a metrics listener or permission that is not `admin.manage`;
   check the token's `amr`/`acr` for MFA besides the identity provider's policy.
 - **rsh-edge / rsh-api**: export the sensor's dark state and kill list age.

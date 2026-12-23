@@ -1,7 +1,7 @@
 import { Link } from 'react-router';
 import { ROLE_TITLES } from '@/api/generated/meta';
 import { Card, ErrorState, KeyValues, Page, PageHeader, SkeletonText, When } from '@/components';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { useSsoSettings } from './data';
 import { AdminNav, Mono, styles } from './ui';
 import { paths } from '@/app/paths';
@@ -29,7 +29,7 @@ export function SsoPage() {
 }
 
 function SsoBody() {
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const q = useSsoSettings();
   if (q.isError) return <ErrorState error={q.error} onRetry={() => void q.refetch()} />;
   const v = q.data;

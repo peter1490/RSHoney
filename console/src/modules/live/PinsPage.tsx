@@ -4,7 +4,7 @@ import { useLocation } from 'react-router';
 import { isApiError, outcomeUnknown, useNotConfigured, type ApiError } from '@/api';
 import type { Pin, PinTargetKind, PinView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import {
   Button,
   Dialog,
@@ -57,14 +57,13 @@ function changeError(error: ApiError | unknown): string {
 function CreatePinDialog({
   initialTarget,
   initialId,
-  now,
   onClose,
 }: {
   initialTarget: PinTargetKind;
   initialId: string;
-  now: number;
   onClose: () => void;
 }) {
+  const clock = useClock();
   const create = useCreatePin();
   const toast = useToast();
   const [target, setTarget] = useState<PinTargetKind>(initialTarget);
@@ -80,7 +79,7 @@ function CreatePinDialog({
       target_id: targetId.trim(),
       note: note.trim() === '' ? null : note,
       // The API's default lifetime is 30 days; another choice is sent explicitly.
-      expires_at: valid === DEFAULT_DAYS ? null : new Date(now + valid * DAY).toISOString(),
+      expires_at: valid === DEFAULT_DAYS ? null : new Date(clock() + valid * DAY).toISOString(),
     };
     try {
       await create.create(pin);
@@ -181,7 +180,8 @@ function CreatePinDialog({
   );
 }
 
-function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose: () => void }) {
+function EditPinDialog({ id, onClose }: { id: string; onClose: () => void }) {
+  const clock = useClock();
   const pin = usePin(id);
   const replace = useReplacePin();
   const refused = useNotConfigured('replacePin');
@@ -199,7 +199,9 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
   const save = async () => {
     if (!view || !etag) return;
     const expires =
-      valid !== null ? new Date(now + valid * DAY).toISOString() : (view.spec.expires_at ?? null);
+      valid !== null
+        ? new Date(clock() + valid * DAY).toISOString()
+        : (view.spec.expires_at ?? null);
     try {
       await replace.replace(
         view.id,
@@ -346,7 +348,7 @@ function EditPinDialog({ id, now, onClose }: { id: string; now: number; onClose:
  */
 export function PinsPage() {
   const location = useLocation();
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const toast = useToast();
   const [query, setQuery] = useSearchParamState('q', '', { replace: false });
   const [editing] = useSearchParamState('pin', '');
@@ -477,17 +479,11 @@ export function PinsPage() {
         <CreatePinDialog
           initialTarget={creating}
           initialId={prefill}
-          now={now}
           onClose={() => setParams({ new: null, target: null })}
         />
       )}
       {editing && (
-        <EditPinDialog
-          key={editing}
-          id={editing}
-          now={now}
-          onClose={() => setParams({ pin: null })}
-        />
+        <EditPinDialog key={editing} id={editing} onClose={() => setParams({ pin: null })} />
       )}
       {confirmMany && (
         <Dialog

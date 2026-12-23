@@ -40,16 +40,31 @@ ssh -L 8080:127.0.0.1:8080 honeypot-host
 By default the decoys listen on the host's `127.0.0.1` only. To expose them, see
 [Exposing the decoys](#exposing-the-decoys).
 
+## Checking a stack
+
+```sh
+deploy/compose/check.py            # needs python3, curl, ssh on the host
+```
+
+It works through the API and Docker: service health, sign-in of both accounts,
+each decoy answering as its captured product, one SSH and one HTTP attack read
+back through the API, a kill switch engaged, acknowledged by the farm and
+released by two people, refusal of unsigned profile bundles, the farm's egress
+block and its fail-closed start. It stops
+the farm for about a minute and raises alerts: run it before exposing decoys.
+`check.py --list` names the steps; give some to run only those. With another
+compose project name, set `COMPOSE_PROJECT_NAME`.
+
 ## What runs
 
 | Service | Image | Role | Reachable from |
 |---|---|---|---|
-| `init` | `rshoney/rsh-tools` | One-shot job: fleet signing key, honeytoken keyring, credential keys, local CA and node-gateway certificate, the farm's object-store key and configuration ([bootstrap/init.sh](bootstrap/init.sh)) | No network |
+| `init` | `rshoney/rsh-tools` | One-shot job: fleet signing key, honeytoken keyring, credential keys, local CA and node-gateway certificate, the farm's object-store key and configuration, the profile bundle signing key and the signed bundles ([bootstrap/init.sh](bootstrap/init.sh)) | No network |
 | `storage` | `rustfs/rustfs:1.0.7` | One-shot job: the farm's own object-store user, allowed to write recordings only ([bootstrap/storage.sh](bootstrap/storage.sh)) | – |
 | `migrate` | `rshoney/rsh-tools` | One-shot job: `rsh-api --migrate` (store schemas, buckets), retried while the stores start | – |
-| `seed` | `rshoney/rsh-tools` | One-shot job: registers the profile version, applies the fleet with the exposure `RSH_DECOY_EXPOSURE` and holds back decoys whose exposure waits for approval, publishes the desired state, issues the farm node's credential ([bootstrap/seed.sh](bootstrap/seed.sh)) | – |
+| `seed` | `rshoney/rsh-tools` | One-shot job: registers the profile versions, applies the fleet with the exposure `RSH_DECOY_EXPOSURE` and holds back decoys whose exposure waits for approval, publishes the desired state, issues the farm node's credential ([bootstrap/seed.sh](bootstrap/seed.sh)) | – |
 | `nats` | `nats:2.15.3-alpine` | Event bus (JetStream). Two users: platform, and one for the farm that may only publish under `rsh.farm.>` | platform, farm networks |
-| `clickhouse` | `clickhouse-server:26.8` | Events store | platform network |
+| `clickhouse` | `clickhouse-server:26.8` | Events store. The platform's account holds the grants of [rsh-api](../../crates/rsh-api/README.md) only ([config/clickhouse-users.xml](config/clickhouse-users.xml)) | platform network |
 | `postgres` | `postgres:18.7-alpine` | State store | platform network |
 | `s3` | `rustfs/rustfs:1.0.7` | Object store (recordings, artifacts). The farm has its own user | platform, farm networks |
 | `oidc` | `dexidp/dex:v2.46.1` | Sign-in: two local admin accounts ([config/dex.yaml](config/dex.yaml)) | via the gateway, `/dex` |
@@ -58,9 +73,10 @@ By default the decoys listen on the host's `127.0.0.1` only. To expose them, see
 | `api` | `rshoney/rsh` | `rsh-api` ([config/api.toml](config/api.toml)), in the gateway's network namespace | through the gateway only |
 | `console` | `rshoney/console` | Admin console (static build, [deploy/docker/console.Dockerfile](../docker/console.Dockerfile)) | through the gateway only |
 | `workers` | `rshoney/rsh` | `rsh-workers`: the pipeline from the bus to the stores, and the alert rules ([config/workers.yaml](config/workers.yaml), [Alerts](#alerts)) | platform network |
-| `farm-guard` | `rshoney/rsh-guard` | Host firewall rule: drops every new connection from the farm network to anything outside it ([bootstrap/guard.sh](bootstrap/guard.sh)) | host network namespace (`NET_ADMIN` only) |
+| `farm-guard` | `rshoney/rsh-guard` | Host firewall rule: drops every new connection from the farm network to anything outside it; then hands the farm its configuration ([bootstrap/guard.sh](bootstrap/guard.sh)) | host network namespace (`NET_ADMIN` only) |
 | `farm` | `rshoney/rsh` | `rsh-farm` with every service group: the decoys ([config/farm.yaml.tmpl](config/farm.yaml.tmpl)) | farm network; decoy ports on `RSH_DECOY_BIND` |
 | `cli` | `rshoney/rsh` | Profile `tools`: the `rsh` command line | – |
+| `sign` | `rshoney/rsh-tools` | Profile `tools`: signs a profile release ([Signed profiles](#signed-profiles)) | No network |
 
 Start-up order is driven by `depends_on`: `init`, then the stores, then
 `storage` and `migrate`, then the API and the workers, then `seed` (once the
@@ -101,6 +117,12 @@ compilation.
   network has masquerading off, and the farm's DNS forwarder is an address
   nothing answers on (192.0.2.1): only the farm network's own names resolve,
   so lookups cannot carry data out either.
+- The farm starts only behind that rule. Its configuration is in a volume in
+  memory (`farm-run`) that `farm-guard` alone fills, once the table is in
+  place. After a reboot, Docker starts containers without compose's ordering
+  and the table is gone: a farm started first finds no configuration and
+  restarts until the guard has done its work; with a guard that cannot install
+  the table, it does not start at all.
 - The gateway owns the network namespace the API and the `seed`/`cli` jobs
   share. This is why the OIDC issuer, `http://127.0.0.1:8080/dex`, works both
   for the browser (through the published port) and for the API (on its own
@@ -117,42 +139,80 @@ compilation.
 | `postgres-data`, `clickhouse-data`, `s3-data`, `nats-data` | State, events, recordings and artifacts, events not yet processed | Data loss |
 | `control-keys` | Fleet signing key, honeytoken keyring, credential encryption keys and pepper | Sealed credentials can no longer be revealed; honeytokens no longer recognised; the farm must be re-pinned (re-run `init`) |
 | `gateway-tls` | Local CA and node-gateway certificate | Re-created by `init` |
-| `farm-config`, `farm-state` | The farm's configuration, object-store key and node token; its last applied desired state, upload spool and kill-switch markers | Re-created by `init`, `storage` and `seed` (the earlier object-store user is removed) |
+| `farm-config`, `farm-state` | The farm's object-store key and node token; its last applied desired state, upload spool and kill-switch markers | Re-created by `init`, `storage` and `seed` (the earlier object-store user is removed) |
+| `farm-conf`, `farm-run` | The farm's configuration as rendered, and the copy `farm-guard` hands over (in memory) | Re-created by `init` and `farm-guard` |
+| `bundle-key` | The profile bundle signing key | A new one is created: releases signed with the old key must be signed again |
+| `signed-bundles` | The shipped bundles, signed | Re-created by `init` |
 | `bootstrap-key` | The API's short-lived bootstrap API key (1 day, admin) | Minted again at each API start |
 
 Back up `control-keys` together with the stores. Volume names carry the
 compose project prefix (`rshoney_`).
 
+## Signed profiles
+
+A profile bundle can carry WebAssembly handlers, which run on the farm. The farm
+accepts signed bundles only (`require_bundle_signature`), and only signatures of
+this deployment's key. `init` creates that key in the `bundle-key` volume, which
+the API, the workers and the farm do not mount, and signs a copy of each bundle
+the stack ships. So an account with `deception.manage` can upload a release, but
+cannot make the farm run it: someone with access to Docker on this host has to
+sign it first.
+
+To sign a release before uploading it (read it first: its handlers will run):
+
+```sh
+docker compose -f deploy/compose/compose.yaml run --rm -T sign <bundle/manifest.yaml >signature.yaml
+mv signature.yaml bundle/signature.yaml
+```
+
+The signature covers `manifest.yaml`, which holds the digest of every other
+file.
+
 ## The decoys
 
 The fleet ([config/fleet.yaml.tmpl](config/fleet.yaml.tmpl)) is the local
-demo's: five decoys on seven protocols, with personas and descriptors from
-`deploy/dev/demo/catalog` and the engines' `tests/fixtures`. The FTP decoy has
-the address `RSH_DECOY_ADDRESS`, the host's address as clients see it, because
-FTP passive mode announces it for data connections. The platform gives every
-decoy an address of its own, so the others keep documentation addresses
-(198.51.100.0/24) that no client connects to.
+demo's: five decoys on seven protocols. Each service answers with what was
+captured from the real product:
 
-**All of it is illustrative (written from memory, marked `UNVERIFIED — not
-captured from a reference system`).** It shows that the platform works end to
-end. It says nothing about whether a decoy is indistinguishable from a real
-product. Real decoys need profiles captured from reference systems with
-`rsh-lab` (docs/03).
+| Decoy | Protocol | Answers as | Container port | Host port (`.env`) |
+|---|---|---|---|---|
+| web-01 | HTTP, HTTPS | Apache httpd 2.4.72 (compiled bundle and TLS behaviour, `profiles/`) | 28080, 28443 | `RSH_DECOY_HTTP_PORT`, `RSH_DECOY_HTTPS_PORT` |
+| jump-01 | SSH | OpenSSH 10.0, Debian 13 package (transport) | 22222 | `RSH_DECOY_SSH_PORT` |
+| files-01 | FTP (+ passive data 28100–28199) | vsftpd 3.0.5, uploads enabled, with its TLS behaviour | 22121 | `RSH_DECOY_FTP_PORT` (`RSH_FTP_DATA_MIN`/`MAX`, same on both sides) |
+| mail-01 | SMTP | Postfix 3.10.13, with its TLS behaviour | 22525 | `RSH_DECOY_SMTP_PORT` |
+| db-01 | Redis, PostgreSQL, MySQL | Redis 8.12.2, PostgreSQL 18.7, MySQL 8.4.13 | 26379, 25432, 23306 | `RSH_DECOY_REDIS_PORT`, `RSH_DECOY_POSTGRES_PORT`, `RSH_DECOY_MYSQL_PORT` |
 
-| Decoy | Protocol | Container port | Host port (`.env`) |
-|---|---|---|---|
-| web-01 | HTTP | 28080 | `RSH_DECOY_HTTP_PORT` |
-| jump-01 | SSH | 22222 | `RSH_DECOY_SSH_PORT` |
-| files-01 | FTP (+ passive data 28100–28199) | 22121 | `RSH_DECOY_FTP_PORT` (`RSH_FTP_DATA_MIN`/`MAX`, same on both sides) |
-| mail-01 | SMTP | 22525 | `RSH_DECOY_SMTP_PORT` |
-| db-01 | Redis, PostgreSQL, MySQL | 26379, 25432, 23306 | `RSH_DECOY_REDIS_PORT`, `RSH_DECOY_POSTGRES_PORT`, `RSH_DECOY_MYSQL_PORT` |
+The descriptors that wire them are in [catalog/services/](catalog/services/),
+the decoys' world personas (names, accounts, site values) in
+[catalog/personas/](catalog/personas/). The captured files are read in place
+from `profiles/` and the engines' `tests/fixtures`.
+
+web-01 is Apache and not nginx for HTTPS: the captured nginx TLS behaviour offers
+HTTP/2, no HTTP/2 persona has been captured, and the farm refuses that pairing.
+
+**Not captured, so still written from memory** (`UNVERIFIED`): the shell behind
+an SSH login and its facts, which do not match the OpenSSH banner; MySQL's TLS
+behaviour; the certificates; every account, host name and site value; the
+farm's bounds on each service.
+
+**No release gate passes**: none of the bundles has been shown to be
+indistinguishable from its reference ([profiles/README](../../profiles/README.md)),
+so `require_gate_pass` stays `false` and the profile versions are registered on
+the `development` channel. What each engine does not reproduce is listed in its
+crate's README. Do not count on a decoy to fool a careful attacker.
+
+The FTP decoy has the address `RSH_DECOY_ADDRESS`, the host's address as
+clients see it, because FTP passive mode announces it for data connections. The
+platform gives every decoy an address of its own, so the others keep
+documentation addresses (198.51.100.0/24) that no client connects to.
 
 To run your own fleet, write a fleet definition in the same format (see
 `rsh fleet` in [crates/rsh-cli](../../crates/rsh-cli/README.md)) and a catalogue
 for it. Then point the `seed` service's `RSH_FLEET_TEMPLATE` and the farm's
-catalogue mounts at them. The decoys' addresses must be keys of the farm's
-`frontend.bind_map` (`config/farm.yaml.tmpl`); give `${RSH_DECOY_ADDRESS}` to
-the decoy whose protocol announces its address (FTP).
+catalogue mounts at them, and list its profile versions in `RSH_PROFILES`. The
+decoys' addresses must be keys of the farm's `frontend.bind_map`
+(`config/farm.yaml.tmpl`); give `${RSH_DECOY_ADDRESS}` to the decoy whose
+protocol announces its address (FTP).
 
 ### Exposing the decoys
 
@@ -283,7 +343,9 @@ $c down -v                     # stop and DELETE every volume (data, keys)
 ```
 
 - **Upgrading this deployment** (new compose file or configuration): `$c down`,
-  then `$c up -d --build --wait`. A plain `up -d` leaves running the services
+  then `$c up -d --build --wait`. `down` first also stops the old API before the
+  migration runs; an API of the old version still running would put its delete
+  rules back. A plain `up -d` leaves running the services
   whose configuration file changed (NATS, Caddy). And when the farm network's
   options change, Compose 5.8 recreates the network but reattaches the
   services it does not recreate without their names: the farm then cannot
@@ -313,8 +375,40 @@ $c down -v                     # stop and DELETE every volume (data, keys)
 
 ## Verified
 
-On 2026-12-18, on macOS arm64 with Docker Desktop (Engine 29.10.2, Compose
-v5.8.1, 14 CPUs, 8 GB VM), from a clean state:
+On 2026-12-23, on macOS arm64 with Docker Desktop (Engine 29.10.2, 8 GB VM),
+images built from the tree of that day:
+
+- `setup.sh`, then `up -d --wait` from empty volumes: healthy in under 30 s
+  with the images built. `init`, `migrate`, `storage` and `seed` exit 0; 5
+  decoys run. With the volumes kept: 13 s. `down` takes 4 to 6 s and every
+  container exits 0, except Dex, which exits 2 on its stop signal.
+- `check.py` passes all its steps on that stack. Each decoy answers as its
+  captured product: `Server: Apache/2.4.72` over HTTP and HTTPS, the OpenSSH,
+  vsftpd and Postfix greetings, Redis `redis_version:8.12.2`, MySQL 8.4.13 in the
+  greeting, and `select version()` after a PostgreSQL login. An HTTP request and
+  a refused SSH login appear in the API as sessions, credential attempts and alerts. A
+  kill switch on the web decoy is acknowledged by the farm in 3 s, the decoy
+  stops answering while jump-01 still answers, self-approval of the release gets
+  403, and the decoy is back about 5 s after the release.
+- The farm refuses an unsigned bundle and one signed with another key, at
+  `--check` and at start. With the signature removed from the volume, the
+  restarted farm serves nothing.
+- Fail-closed: started alone, without `farm-guard`, the farm has no
+  configuration and serves nothing. With a guard that cannot install its rules
+  (no `NET_ADMIN`), `up` fails and the farm does not run.
+- ClickHouse: the account `rsh` holds the grants of
+  `config/clickhouse-users.xml` and no other; reading `system.users` and
+  creating a user are denied. The API and the workers log no refusal.
+- Retention stopped in mid-pass (`[retention] apply = true`, `interval_secs =
+  60`, one event copied into 300 expired days): the first pass only counted.
+  `docker stop` on the API while the second was deleting: stopped in under 2 s,
+  exit 0; the pass record says `stopped: the server is shutting down`; the audit
+  record says 3 events expired, which is what had gone from the table. After
+  the restart the next pass carried on, and no `retention.unfinished` was
+  written. The audit record itself does not say the pass was cut short.
+
+On 2026-12-18, on the same machine (Compose v5.8.1, 14 CPUs), from a clean
+state:
 
 - `setup.sh` writes `.env` (mode 600, ignored by git) and refuses to overwrite
   it. `docker compose config` resolves the bcrypt hashes intact.
@@ -433,11 +527,17 @@ Not verified:
 - **The farm's egress block depends on the host.** Docker cannot publish
   ports from an internal network, so the farm network is a normal bridge and
   `farm-guard` blocks it with nftables in the host kernel. The farm does not
-  start until the guard is healthy; if the guard stops later, its table stays.
-  Check it on the host with `nft list table inet rshoney_guard_rsh_farm`.
+  start before the guard has installed the table, also after a reboot; if the
+  guard stops later, its table stays. A table removed by hand, or by a tool that
+  flushes the host's ruleset, is put back within 30 s, not at once. Check it on
+  the host with `nft list table inet rshoney_guard_rsh_farm`.
 - **The farm's object-store key can read recordings by hash.** The recorder
   checks whether an object exists before uploading it, which needs read
   access under `sha256/`. It cannot list them.
+- **Retention is slow on a backlog.** ClickHouse runs with the development
+  stack's `background_pool_size` of 2, and each delete rewrites every part of
+  the table: with 300 day partitions, deleting one day took about 95 s.
+  Turned on late, retention needs many passes to catch up.
 - **Recordings never expire** here (events do, after 90 days). Watch the
   `s3-data` volume.
 - **The farm's object-store secret is briefly on a command line:** the
@@ -459,9 +559,10 @@ Not verified:
   alerts and tells nobody ([Monitoring](#monitoring)); Grafana from `deploy/dev`
   is not included. The farm's and the workers' ops endpoints (metrics, health)
   answer on their compose networks, and are not published.
-- **Illustrative content:** fleet, personas, descriptors, detection rules,
-  honeytoken kinds and the profile bundle come from `deploy/dev/demo` and
-  test fixtures. See [The decoys](#the-decoys).
+- **Partly illustrative content:** the services are captured ([The
+  decoys](#the-decoys) lists what is not); the fleet, the decoys' world,
+  detection rules and honeytoken kinds come from `deploy/dev/demo` or are
+  written here. No profile has passed a release gate.
 - **One reachable address.** A single host has one address that attackers
   see, and the platform gives each decoy its own. Only files-01 has the host's
   address. The others answer on the host's address too (by port) but hold

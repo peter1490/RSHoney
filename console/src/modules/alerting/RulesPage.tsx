@@ -4,7 +4,7 @@ import { Link, useLocation, useNavigate, useParams } from 'react-router';
 import { isApiError } from '@/api';
 import type { AlertRule, JobView, Severity, AlertRuleView } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { useTimeRange } from '@/app/time';
+import { useClock } from '@/app/time';
 import {
   Badge,
   Banner,
@@ -38,15 +38,25 @@ import { formatSortParam } from '@/investigation/DataTable/useTableUrlState';
 import { formatInt, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import styles from './alerting.module.css';
-import { useAlertRule, useAlertRules, useListFields, useRuleMutations } from './data';
+import {
+  useAlertRule,
+  useAlertRules,
+  useConfigRefusal,
+  useListFields,
+  useRuleMutations,
+} from './data';
 import {
   AlertingNav,
   JobStatus,
   ListQuery,
+  RefusedBanner,
+  StateBadge,
   fieldError,
   fromLocalInput,
   listFailed,
   otherErrors,
+  refusedIn,
+  writeToast,
   splitList,
   toLocalInput,
 } from './ui';
@@ -140,13 +150,10 @@ function ruleColumns(): ColumnDef<AlertRuleView>[] {
       id: 'enabled',
       header: 'State',
       value: (r) => (r.spec.enabled === false ? 'disabled' : 'enabled'),
-      cell: (r) =>
-        r.spec.enabled === false ? (
-          <Badge tone="neutral">Disabled</Badge>
-        ) : (
-          <Badge tone="success">Enabled</Badge>
-        ),
-      width: 100,
+      cell: (r) => (
+        <StateBadge enabled={r.spec.enabled !== false} running={r.enforced} refused={!!r.refused} />
+      ),
+      width: 170,
       sortable: false,
     },
     {
@@ -217,6 +224,7 @@ function RuleDialog({
 }) {
   const m = useRuleMutations();
   const toast = useToast();
+  const refused = useConfigRefusal();
   const spec = current?.view.spec ?? null;
   const [id, setId] = useState(spec?.id ?? '');
   const [version, setVersion] = useState(String(spec?.version ?? 1));
@@ -256,7 +264,7 @@ function RuleDialog({
       const res = current
         ? await m.replaceRule(current.view.id, rule, current.etag)
         : await m.createRule(rule);
-      toast.show({ title: current ? 'Rule saved' : 'Rule created', tone: 'success' });
+      toast.show(writeToast(current ? 'Rule saved' : 'Rule created', res.body.refused ?? refused));
       onSaved(res.body.id);
     } catch {
       // Shown in the dialog.
@@ -372,6 +380,7 @@ function RuleDialog({
 
 /** The alert rules (docs/05 §2.12): versioned, back-testable, with search and sort in the URL. */
 export function RulesPage() {
+  const config = useConfigRefusal();
   const location = useLocation();
   const navigate = useNavigate();
   const [query, setQuery] = useSearchParamState('q', '', { replace: false });
@@ -400,6 +409,7 @@ export function RulesPage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
+        <RefusedBanner refused={refusedIn(list.rows) ?? config} />
         <ListQuery
           label="Rule query"
           value={query}
@@ -456,10 +466,10 @@ export function RulesPage() {
 
 /** Back-test over a window of at most 31 days; the job is followed until it ends. */
 function BacktestCard({ rule }: { rule: AlertRuleView }) {
-  const { now } = useTimeRange();
+  const clock = useClock();
   const m = useRuleMutations();
-  const [from, setFrom] = useState(() => toLocalInput(new Date(now - 7 * DAY).toISOString()));
-  const [to, setTo] = useState(() => toLocalInput(new Date(now).toISOString()));
+  const [from, setFrom] = useState(() => toLocalInput(new Date(clock() - 7 * DAY).toISOString()));
+  const [to, setTo] = useState(() => toLocalInput(new Date(clock()).toISOString()));
   const [job, setJob] = useState<JobView | null>(null);
   const run = async () => {
     try {
@@ -518,6 +528,7 @@ export function RulePage() {
   const toast = useToast();
   const res = useAlertRule(id);
   const m = useRuleMutations();
+  const config = useConfigRefusal();
   const [editing, setEditing] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const back = withGlobalParams(paths.alertRules, location.search);
@@ -543,7 +554,7 @@ export function RulePage() {
   const doDelete = async () => {
     try {
       await m.deleteRule(view.id, etag);
-      toast.show({ title: 'Rule deleted', tone: 'success' });
+      toast.show(writeToast('Rule deleted', view.refused ?? config));
       void navigate(back);
     } catch (err) {
       if (isApiError(err) && err.isPreconditionFailed) void res.refetch();
@@ -560,11 +571,11 @@ export function RulePage() {
             <span className="mono">{r.id}</span>
             <Badge tone="neutral">v{formatInt(r.version)}</Badge>
             <SeverityBadge severity={r.severity} />
-            {r.enabled === false ? (
-              <Badge tone="neutral">Disabled</Badge>
-            ) : (
-              <Badge tone="success">Enabled</Badge>
-            )}
+            <StateBadge
+              enabled={r.enabled !== false}
+              running={view.enforced}
+              refused={!!view.refused}
+            />
             <EnforcedBadge enforced={view.enforced} />
           </span>
         }
@@ -590,6 +601,7 @@ export function RulePage() {
       />
       <AlertingNav />
       <div className={styles.stack}>
+        <RefusedBanner refused={view.refused} />
         {!view.enforced && (
           <Banner tone="warning" label="Revision not running">
             <span>

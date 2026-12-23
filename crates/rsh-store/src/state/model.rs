@@ -1107,11 +1107,13 @@ pub fn tables() -> Vec<&'static super::table::TableSpec> {
 
 /// Every table: the entity tables of migration 0002 ([`tables`]) followed by those added
 /// later (the pipeline tables of migration 0003, [`super::pipeline::tables`], and the intake
-/// tables of migration 0004, [`super::pipeline::intake_tables`]).
+/// tables of migration 0004, [`super::pipeline::intake_tables`]) and the recording tables of
+/// migration 0007 ([`super::recording::tables`]).
 pub fn all_tables() -> Vec<&'static super::table::TableSpec> {
     let mut all = tables();
     all.extend(super::pipeline::tables());
     all.extend(super::pipeline::intake_tables());
+    all.extend(super::recording::tables());
     all
 }
 

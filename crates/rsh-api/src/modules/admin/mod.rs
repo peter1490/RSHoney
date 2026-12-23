@@ -175,7 +175,7 @@ fn integration_routes(r: &mut Registrar) {
             }))
             .ok::<i::IntegrationView>(201, "The integration (without secrets).")
             .etag()
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         i::create,
     );
     r.add(
@@ -208,6 +208,29 @@ fn integration_routes(r: &mut Registrar) {
         i::replace,
     );
     r.add(
+        Op::post(
+            "/api/v1/admin/integrations/{id}/audit-forwarding/reset",
+            "resetAuditForwarding",
+            MANAGE,
+        )
+        .summary("Send the audit log to a destination again, from its first record")
+        .describe(
+            "A destination is stopped when the log no longer continues what was sent to it (a \
+             restore, a cut, a rewrite): see `audit_forwarding` on the integration. A reset \
+             sends every record of the log as it is stored now, so the receiver sees what \
+             changed. Where the stored log itself does not continue (`broken_at`), \
+             `accept_break_at` sends that record and what follows, marked `chain_break`.",
+        )
+        .path_param::<IntegrationId>("id", iid)
+        .body::<i::AuditForwardingReset>()
+        .body_example(json!({"reason": "restored from last night's backup"}))
+        .ok::<i::IntegrationView>(200, "The integration.")
+        .etag()
+        .error(ErrorCode::Conflict)
+        .error(crate::error::ErrorCode::NotConfigured),
+        i::reset_forwarding,
+    );
+    r.add(
         Op::delete(
             "/api/v1/admin/integrations/{id}",
             "deleteIntegration",
@@ -228,8 +251,15 @@ fn integration_routes(r: &mut Registrar) {
 fn settings_routes(r: &mut Registrar) {
     use settings as s;
     r.repository::<s::RetentionRecord>("retention_record", 1);
+    r.repository::<crate::backend::retention::PassRecord>(crate::backend::retention::PASSES, 4);
+    r.repository::<crate::backend::lease::LeaseRecord>(crate::backend::lease::LEASES, 64);
+    r.repository::<crate::backend::audit_forward::AuditCursor>(
+        crate::backend::audit_forward::CURSORS,
+        1_000,
+    );
     r.repository::<s::SsoRecord>("sso_record", 1);
     r.port(|| Arc::new(s::MemoryRetentionApplier::default()) as Arc<dyn s::RetentionApplier>);
+    r.port(|| Arc::new(s::MemoryRetentionGuard) as Arc<dyn s::RetentionGuard>);
     r.port(|| Arc::new(s::MemorySsoApplier::default()) as Arc<dyn s::SsoApplier>);
     r.add(
         Op::get("/api/v1/admin/retention", "getRetention", MANAGE)
@@ -252,8 +282,25 @@ fn settings_routes(r: &mut Registrar) {
             .ok::<s::RetentionView>(200, "The settings.")
             .etag()
             .error(ErrorCode::ApprovalRequired)
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         s::replace_retention,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/admin/retention/preview",
+            "previewRetention",
+            MANAGE,
+        )
+        .summary("Count what retention settings would delete now")
+        .describe(
+            "Nothing is changed or deleted. Periods left out are those in force. To be read \
+             before a period is shortened: the next expiry pass after the change deletes that \
+             much.",
+        )
+        .query::<s::RetentionPreviewParams>()
+        .ok::<s::RetentionPreview>(200, "The counts.")
+        .error(ErrorCode::NotConfigured),
+        s::preview_retention,
     );
     r.add(
         Op::get("/api/v1/admin/sso", "getSsoSettings", MANAGE)
@@ -409,7 +456,7 @@ fn backup_routes(r: &mut Registrar) {
             .ok::<b::BackupView>(202, "Started.")
             .etag()
             .error(ErrorCode::Conflict)
-        .error(crate::error::ErrorCode::NotConfigured),
+            .error(crate::error::ErrorCode::NotConfigured),
         b::start,
     );
     r.add(

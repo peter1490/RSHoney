@@ -59,8 +59,8 @@ export function NodeTable({
         </tr>
       </thead>
       <tbody>
-        {rows.map((r) => (
-          <tr key={r.node}>
+        {rows.map((r, i) => (
+          <tr key={`${r.node}:${i}`}>
             <td>
               <Badge tone={outOfDate ? 'neutral' : r.tone} title={r.meaning}>
                 {r.label}
@@ -69,6 +69,14 @@ export function NodeTable({
             </td>
             <th scope="row">
               <NodeLink node={r.node} />
+              {r.leaving && (
+                <>
+                  {' '}
+                  <Badge tone="danger" title="Deleted or retired: its machine may still run">
+                    Leaving
+                  </Badge>
+                </>
+              )}
             </th>
             <td>{listWordLabel(r.listStatus)}</td>
             <td>

@@ -67,6 +67,10 @@ pub struct HttpSummary {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum HttpEvent {
+    /// The client could no longer be answered when the exchange `index` was read: the
+    /// `request_received` or `unparseable` event that follows is recorded, and nothing is
+    /// asked of the handler for it.
+    Unanswered { index: u64, cause: EndReason },
     /// A request was read (head, body as far as it was read, anomalies).
     RequestReceived { index: u64, request: Box<Request> },
     /// Bytes that do not form a request.

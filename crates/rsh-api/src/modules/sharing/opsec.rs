@@ -616,7 +616,10 @@ mod tests {
             same(format!("{a}&#46;{b}&#x2E;{c}&period;{d}")),
             same(format!("{a}.\u{200b}{b}.{c}\u{2060}.{d}")),
             in_a(wide, &wide_part),
-            in_a(format!("PORT {a},{b},{c},{d},4,1"), &format!("{a},{b},{c},{d}")),
+            in_a(
+                format!("PORT {a},{b},{c},{d},4,1"),
+                &format!("{a},{b},{c},{d}"),
+            ),
             same(format!("{a}.{b}.{c}.0/24")),
             same(format!("{a}[.]{b}.{c}.{d}")),
             same(defanged.clone()),
@@ -626,11 +629,17 @@ mod tests {
             in_a(format!("hxxp://{defanged}/x"), &defanged),
             in_a(format!("{dashed}.rev.example.net"), &dashed),
             in_a(format!("host-{dashed}"), &dashed),
-            in_a(format!("ec2-{a}_{b}_{c}_{d}.example.net"), &format!("{a}_{b}_{c}_{d}")),
+            in_a(
+                format!("ec2-{a}_{b}_{c}_{d}.example.net"),
+                &format!("{a}_{b}_{c}_{d}"),
+            ),
             same(format!("{d}.{c}.{b}.{a}.in-addr.arpa")),
             same(format!("{d}.{c}.{b}.{a}.IN-ADDR.ARPA")),
             same(format!("{c}.{b}.{a}.in-addr.arpa")),
-            in_a(format!("{d}.{c}.{b}.{a}.zen.example.net"), &format!("{d}.{c}.{b}.{a}")),
+            in_a(
+                format!("{d}.{c}.{b}.{a}.zen.example.net"),
+                &format!("{d}.{c}.{b}.{a}"),
+            ),
             same(format!("0{a:o}.0{b:o}.0{c:o}.0{d:o}")),
             same(format!("0x{a:02x}.0x{b:02x}.0x{c:02x}.0x{d:02x}")),
             same(format!("0X{a:02X}.0X{b:02X}.0X{c:02X}.0X{d:02X}")),
@@ -655,7 +664,9 @@ mod tests {
             in_a(format!("http%3A%2F%2F{dotted}%2Fx"), &dotted),
             in_a(format!("tcp:{dotted}"), &dotted),
         ];
-        out.push(same(format!("http%253A%252F%252F{a}%255B%252E%255D{b}.{c}.{d}")));
+        out.push(same(format!(
+            "http%253A%252F%252F{a}%255B%252E%255D{b}.{c}.{d}"
+        )));
         out
     }
 
@@ -695,7 +706,9 @@ mod tests {
         ]
     }
 
-    const BEFORE: &[&str] = &["", "seen ", "u=", "(", "\"", "GET /?h=", "addr:", "x\n", "é "];
+    const BEFORE: &[&str] = &[
+        "", "seen ", "u=", "(", "\"", "GET /?h=", "addr:", "x\n", "é ",
+    ];
     const AFTER: &[&str] = &["", " ok", ")", "/path", "\"", "\n", ",", "."];
 
     /// A filter protecting exactly `address` (and, through it, nothing else).

@@ -8,7 +8,7 @@
  * called by nodes, never by the console.
  */
 
-import { useContext, useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import {
   useApiInfiniteList,
   useApiMutation,
@@ -18,7 +18,7 @@ import {
 } from '@/api';
 import type { CallArgs } from '@/api/contract';
 import type { FieldCatalog, KillSwitch } from '@/api/schemas';
-import { ClockContext } from '@/app/time';
+import { useClock } from '@/app/time';
 import { refreshInterval } from '@/domain/killStanding';
 import type { FieldDescriptor } from '@/lib/query';
 import { quoteValue } from '@/lib/query';
@@ -173,7 +173,7 @@ export function isCut(list: {
 }
 
 function useSwitchList(q: string) {
-  const clock = useContext(ClockContext);
+  const clock = useClock();
   return useApiQuery(
     'listKillSwitches',
     { query: { q, sort: '-engaged_at', limit: LOOKUP_LIMIT } },
@@ -201,7 +201,7 @@ export function useSessionKillSwitches() {
 }
 
 export function useKillSwitch(id: string) {
-  const clock = useContext(ClockContext);
+  const clock = useClock();
   return useApiQuery('getKillSwitch', id ? { path: { id } } : null, {
     staleTime: 0,
     refetchOnWindowFocus: true,
@@ -211,6 +211,24 @@ export function useKillSwitch(id: string) {
 
 export function useEngageKillSwitch() {
   return useApiMutation('engageKillSwitch');
+}
+
+/**
+ * What a farm node last said of its kill list, from the newest switch the API lists: every
+ * switch carries each node's latest report. `null`: no switch exists, or it does not list the
+ * node.
+ */
+export function useNodeKillStanding(name: string) {
+  const q = useApiQuery(
+    'listKillSwitches',
+    { query: { sort: '-engaged_at', limit: 1 } },
+    { staleTime: 0, refetchInterval: 30_000 },
+  );
+  const nodes = q.data?.items[0]?.nodes ?? [];
+  return {
+    ...q,
+    standing: nodes.find((n) => n.node === `farm_node:${name}` && !n.leaving) ?? null,
+  };
 }
 
 /** Leaves decoys paused when a switch is released. Only keeps more stopped: one person. */
@@ -339,6 +357,9 @@ export function useReplaceProfileVersion() {
 export function useDeleteProfileVersion() {
   return useApiMutation('deleteProfileVersion');
 }
+export function useUploadProfileBundle() {
+  return useApiMutation('uploadProfileBundle');
+}
 
 // The fidelity scorecard (`getFidelityScorecard`) is read by `FidelityGate` in the
 // investigation layer, shared with the approval page.
@@ -387,7 +408,11 @@ export const DEGRADED_LOOKBACK_MS = 30 * 24 * 3600_000;
  * The last session of a decoy that received a degraded answer (docs/05 W5: the session that
  * most likely identified it), over the last 30 days.
  */
-export function useLastDegradedSession(decoyId: string, now: number, enabled: boolean) {
+export function useLastDegradedSession(decoyId: string, enabled: boolean) {
+  const clock = useClock();
+  // Fixed while the page is open, so that the query does not change under it; no end, so that a
+  // read made later still sees what came since.
+  const [from] = useState(() => new Date(clock() - DEGRADED_LOOKBACK_MS).toISOString());
   return useApiQuery(
     'searchSessions',
     decoyId
@@ -396,8 +421,7 @@ export function useLastDegradedSession(decoyId: string, now: number, enabled: bo
             q: `decoy:${quoteValue(decoyId)} AND event.rshoney.response.fidelity:degraded`,
             sort: '-started_at',
             limit: 1,
-            from: new Date(now - DEGRADED_LOOKBACK_MS).toISOString(),
-            to: new Date(now + 60_000).toISOString(),
+            from,
           },
         }
       : null,

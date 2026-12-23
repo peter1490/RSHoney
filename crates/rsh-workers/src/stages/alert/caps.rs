@@ -7,7 +7,8 @@
 //! low-severity alerts from one attacker delays, but cannot hide, a critical alert about
 //! someone else. Only when the queue is full is the lowest-priority record dropped (counted).
 //! The first time a rule is capped in a window, one notice record says so; notices bypass
-//! the caps and are bounded by the number of rules per window.
+//! the caps and are bounded by the number of rules per window. The record of a muted alert
+//! notifies nobody: it takes no room under either cap.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,7 +16,7 @@ use rsh_core::Severity;
 use serde::{Deserialize, Serialize};
 
 use crate::partition::PartitionHints;
-use crate::records::Derived;
+use crate::records::{Derived, DerivedRecord};
 
 use super::RateCapConfig;
 
@@ -73,8 +74,17 @@ pub(super) struct Caps {
     pub dropped_total: u64,
 }
 
-fn priority(p: &Pending) -> (std::cmp::Reverse<Severity>, u64) {
-    (std::cmp::Reverse(p.severity), p.seq)
+/// The alert a record of a muted one is about.
+fn muted(p: &Pending) -> Option<&str> {
+    match &p.derived.record {
+        DerivedRecord::Alert(a) if a.muted => Some(&a.dedup_key),
+        _ => None,
+    }
+}
+
+/// Muted records last: they take no room, and are the first dropped from a full queue.
+fn priority(p: &Pending) -> (bool, std::cmp::Reverse<Severity>, u64) {
+    (muted(p).is_some(), std::cmp::Reverse(p.severity), p.seq)
 }
 
 impl Caps {
@@ -144,7 +154,19 @@ impl Caps {
         self.queue.sort_by_key(priority);
         let mut keep = Vec::with_capacity(self.queue.len());
         let queue = std::mem::take(&mut self.queue);
+        // The alerts of which a record waits.
+        let mut waiting = BTreeSet::new();
         for p in queue {
+            // Nothing notifies a muted alert, so it takes no room. Its record only waits
+            // behind an earlier one of the same alert, so as not to overtake it.
+            if let Some(alert) = muted(&p) {
+                if waiting.contains(alert) {
+                    keep.push(p);
+                } else {
+                    r.out.push(p);
+                }
+                continue;
+            }
             match self.admit(cfg, &p.rule) {
                 Ok(()) => {
                     if p.seq < first_new {
@@ -163,6 +185,9 @@ impl Caps {
                     }
                     if self.noticed.insert(p.rule.clone()) {
                         r.newly_capped.push((p.rule.clone(), p.severity, why));
+                    }
+                    if let DerivedRecord::Alert(a) = &p.derived.record {
+                        waiting.insert(a.dedup_key.clone());
                     }
                     keep.push(p);
                 }
@@ -184,7 +209,7 @@ impl Caps {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::{AlertRecord, DerivedRecord};
+    use crate::records::AlertRecord;
 
     fn rec(rule: &str, sev: Severity, n: u32) -> (String, Severity, PartitionHints, Derived) {
         let d = Derived::published(
@@ -225,6 +250,72 @@ mod tests {
         assert_eq!(r.released_late, 3);
         assert!(r.out.iter().any(|p| p.rule == "crit.y"));
         assert_eq!(caps.queued(), 1);
+    }
+
+    fn muted(rule: &str, dedup: &str, n: u32) -> (String, Severity, PartitionHints, Derived) {
+        let mut a = AlertRecord::new(rule, Severity::Critical, "", dedup);
+        a.muted = true;
+        let d = Derived::published(format!("alert:{rule}:{n}"), DerivedRecord::Alert(a));
+        (
+            rule.into(),
+            Severity::Critical,
+            PartitionHints::default(),
+            d,
+        )
+    }
+
+    #[test]
+    fn a_muted_alert_takes_no_room() {
+        let c = cfg();
+        let mut caps = Caps::default();
+        let mut batch: Vec<_> = (0..5).map(|i| muted("crit.quiet", "q", i)).collect();
+        batch.push(rec("crit.y", Severity::Critical, 0));
+        batch.push(rec("low.x", Severity::Low, 0));
+        batch.push(rec("low.x", Severity::Low, 1));
+        let r = caps.pass(&c, 0, batch);
+        // The global cap of 3 is the unmuted ones' alone, and no notice is about the muted.
+        assert_eq!(r.out.len(), 8);
+        assert_eq!(
+            (r.deferred_rule, r.deferred_global, caps.queued()),
+            (0, 0, 0)
+        );
+        assert!(r.newly_capped.is_empty());
+    }
+
+    #[test]
+    fn a_muted_record_does_not_overtake_one_of_its_alert_that_waits() {
+        let c = cfg();
+        let mut caps = Caps::default();
+        let opening = |dedup: &str, n: u32| {
+            let mut a = AlertRecord::new("high.z", Severity::High, "", dedup);
+            a.dedup_key = dedup.to_owned();
+            let d = Derived::published(format!("alert:{dedup}:{n}"), DerivedRecord::Alert(a));
+            (
+                "high.z".to_owned(),
+                Severity::High,
+                PartitionHints::default(),
+                d,
+            )
+        };
+        // The rule's cap of 2: the third opening waits, and so does what follows it.
+        let r = caps.pass(
+            &c,
+            0,
+            vec![opening("a", 0), opening("b", 1), opening("c", 2)],
+        );
+        assert_eq!((r.out.len(), caps.queued()), (2, 1));
+        let r = caps.pass(
+            &c,
+            1000,
+            vec![muted("high.z", "c", 3), muted("high.z", "a", 4)],
+        );
+        assert_eq!(r.out.len(), 1, "the one of an alert already sent");
+        assert_eq!(caps.queued(), 2);
+        // Next window: both, in arrival order.
+        let r = caps.pass(&c, 61_000, vec![]);
+        let keys: Vec<&str> = r.out.iter().map(|p| p.derived.key.as_str()).collect();
+        assert_eq!(keys, ["alert:c:2", "alert:high.z:3"]);
+        assert_eq!(caps.queued(), 0);
     }
 
     #[test]

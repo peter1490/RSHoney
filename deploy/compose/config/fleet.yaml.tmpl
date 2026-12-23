@@ -2,8 +2,9 @@
 #
 # Fleet of the single-host deployment (deploy/compose): the local demo's five decoys
 # (deploy/dev/demo/fleet.yaml.tmpl). Rendered by the `seed` job (bootstrap/seed.sh,
-# render.py): ${NAME} comes from the job's environment, `@include` inlines the demo's
-# persona documents.
+# render.py): ${NAME} comes from the job's environment, `@include` inlines the persona
+# documents of catalog/personas/. web-01 binds the captured Apache httpd bundle, over HTTP and
+# HTTPS; the profile of the others names their service descriptors (catalog/services/).
 #
 # Addresses. The platform gives every decoy an address of its own, and one host has
 # one address that clients see: RSH_DECOY_ADDRESS. files-01 (FTP) takes it, because
@@ -49,8 +50,8 @@ decoys:
     name: web-01
     persona: prs_01m9ytw742e02bn58ysdvb3sc2
     profiles:
-      - profile: illustrative-gateway@4.2.1
-        surfaces: [{port: 28080, protocol: http, transport: tcp}]
+      - profile: apache-httpd-2.4.72@2.4.72
+        surfaces: [{port: 28080, protocol: http, transport: tcp}, {port: 28443, protocol: https, transport: tcp, tls: {tls_persona: apache-httpd/2.4.72, certificate: web}}]
     addresses: [198.51.100.10]
     sensor_group: demo
     exposure: ${EXPOSURE_dcy_01m9ytw77he23s75kdrpbnnnv8}

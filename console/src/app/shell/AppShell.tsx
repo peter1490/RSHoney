@@ -6,6 +6,7 @@ import { MODULES } from '@/modules/registry';
 import { TimeProvider } from '../time';
 import { Sidebar } from './Sidebar';
 import { TopBar } from './TopBar';
+import { useCapabilityList } from './useCapabilityList';
 import styles from './Shell.module.css';
 
 const isSidebarState = (v: string): v is 'expanded' | 'collapsed' =>
@@ -20,6 +21,12 @@ function DocumentTitle() {
   return null;
 }
 
+/** What the server has not configured, read for the whole session. */
+function Capabilities() {
+  useCapabilityList();
+  return null;
+}
+
 /** Signed-in layout: skip link, sidebar, top bar, and the routed page in <main>. */
 export function AppShell() {
   const [sidebar, setSidebar] = usePersistentState('rsh.sidebar', 'expanded', isSidebarState);
@@ -28,6 +35,7 @@ export function AppShell() {
     <RequireAuth>
       <TimeProvider>
         <DocumentTitle />
+        <Capabilities />
         <div className={styles.shell} data-collapsed={collapsed}>
           <a href="#main" className={styles.skip}>
             Skip to content

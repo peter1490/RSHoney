@@ -30,7 +30,8 @@ principals. Keys come from two places:
   derives the key from the honey password and the salt, then decrypts the PA-ENC-TIMESTAMP.
   Derived keys sit in a small bounded cache.
 - `telemetry.rs`: turns `KdcEvent` into bus events. A request and its reply become one
-  `rshoney.line` event.
+  `rshoney.line` event. Its `raw_hex` has the encrypted timestamps cut that a credential event
+  of the request reports: they can be cracked, and reading them there takes a reveal.
 
 The shared helpers (facts, the event pump, TLS, aggregation, honeytoken places, `SeededEnv`)
 are in `src/shared/` (`facts`, `pump`, `tls`, `window`, `honeytokens`, `env`); see

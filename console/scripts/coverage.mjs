@@ -26,6 +26,26 @@ export const COVERAGE_PATH = join(ROOT, 'COVERAGE.md');
 export const REASONS = {
   pullDesiredState: 'Called by farm nodes and sensors with their node credential, not by people.',
   pullKillSwitches: 'Called by farm nodes and sensors with their node credential, not by people.',
+  ...Object.fromEntries(
+    ['pullNodeCatalogue', 'pullNodeObject', 'reportNodeContent'].map((id) => [
+      id,
+      'Called by farm nodes with their node credential, not by people. What a node reports is on the fleet Health page.',
+    ]),
+  ),
+  ...Object.fromEntries(
+    [
+      'waitingLabJobs',
+      'claimLabJob',
+      'renewLabJob',
+      'readLabJobInput',
+      'uploadLabJobArtifact',
+      'reportLabJob',
+      'publishLabCorpora',
+    ].map((id) => [
+      id,
+      'Called by a lab worker (`rsh-lab serve`) with its worker key, not by people. Jobs, workers and probe sets are on the Profile studio pages.',
+    ]),
+  ),
   getFeedList:
     'Read by the firewall or proxy that holds a feed key. The feed page creates and revokes those keys and shows the entries.',
   getOpenApi: 'The contract itself, for programs; this console is generated from it.',

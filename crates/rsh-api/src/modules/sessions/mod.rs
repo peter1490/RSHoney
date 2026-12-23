@@ -192,8 +192,10 @@ fn register_actions(r: &mut Registrar) {
         crate::modules::sharing::ports::MAX_ALLOW_ENTRIES,
     );
     r.port(move || {
-        Arc::new(actions::MemoryAllowList::with_shared(scanners, shared_allow))
-            as Arc<dyn actions::AllowList>
+        Arc::new(actions::MemoryAllowList::with_shared(
+            scanners,
+            shared_allow,
+        )) as Arc<dyn actions::AllowList>
     });
     r.port(|| {
         Arc::new(actions::MemoryLabReplayQueue::default()) as Arc<dyn actions::LabReplayQueue>

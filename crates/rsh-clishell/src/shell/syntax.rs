@@ -634,6 +634,8 @@ enum Mode {
 
 struct PendingDoc {
     index: usize,
+    /// Where the line of its operator begins.
+    line: usize,
     delim: Vec<u8>,
     strip: bool,
     expand: bool,
@@ -653,6 +655,8 @@ struct Lexer<'a> {
     bodies: Vec<Option<Word>>,
     eof: Option<&'static str>,
     heredoc_eof: Vec<String>,
+    /// Where the line begins that opened the first here-document left unfinished.
+    open_line: Option<usize>,
     /// Where each line after the first begins.
     line_starts: Vec<usize>,
 }
@@ -727,6 +731,7 @@ impl<'a> Lexer<'a> {
             bodies: Vec::new(),
             eof: None,
             heredoc_eof: Vec::new(),
+            open_line: None,
             line_starts: Vec::new(),
         }
     }
@@ -1156,6 +1161,7 @@ impl<'a> Lexer<'a> {
         self.bodies.push(None);
         self.pending.push(PendingDoc {
             index,
+            line: self.line_starts.last().copied().unwrap_or(0),
             delim: unquote(&delim.raw),
             strip,
             expand: !quoted,
@@ -1198,6 +1204,7 @@ impl<'a> Lexer<'a> {
             }
             if !closed {
                 self.at_eof("here-document");
+                self.open_line.get_or_insert(d.line);
                 self.heredoc_eof.push(lossy(&d.delim));
             }
             let word = if d.expand {
@@ -3176,6 +3183,9 @@ pub struct Program {
     pub heredoc_eof: Vec<String>,
     /// Offset in the source of the first line that is not in `script`.
     pub rest: usize,
+    /// Where the line begins that opened a here-document still unfinished (0: none, or the
+    /// first line).
+    pub heredoc_line: usize,
 }
 
 /// Parses a script line by line: an error keeps the commands of the lines before it.
@@ -3236,6 +3246,7 @@ pub fn parse_program(src: &[u8], limits: ParseLimits, opts: &ParseOptions) -> Pr
         incomplete,
         heredoc_eof,
         rest,
+        heredoc_line: lx.open_line.unwrap_or(0),
     }
 }
 

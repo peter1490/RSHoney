@@ -30,8 +30,8 @@ entries:
   - path: /etc/passwd
     type: file
     content:
-      inline: "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
-  - { path: /etc/group, type: file, content: { inline: "root:x:0:\nnogroup:x:65534:\n" } }
+      inline: "root:x:0:0:root:/root:/bin/sh\njsmith:x:1000:1000::/home/jsmith:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\n"
+  - { path: /etc/group, type: file, content: { inline: "root:x:0:\njsmith:x:1000:\nnogroup:x:65534:\n" } }
   - path: /etc/shadow
     type: file
     mode: "0600"

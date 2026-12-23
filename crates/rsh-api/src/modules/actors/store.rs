@@ -21,10 +21,10 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::model::*;
-use crate::macros::api_enum;
 use crate::etag::etag;
 use crate::list::eval::select;
 use crate::list::{FieldSet, ListQuery, PageOut};
+use crate::macros::api_enum;
 use crate::store::StoreError;
 
 /// Entity-tag kind of actors.
@@ -205,11 +205,7 @@ pub trait ClusterPort: Send + Sync + 'static {
         author: &'a str,
         reason: &'a str,
     ) -> BoxFuture<'a, Result<Submission, ClusterOpError>> {
-        Box::pin(async move {
-            self.undo(op, author, reason)
-                .await
-                .map(Submission::Applied)
-        })
+        Box::pin(async move { self.undo(op, author, reason).await.map(Submission::Applied) })
     }
     /// A queued request (none when the port applies everything at once).
     fn cluster_operation<'a>(

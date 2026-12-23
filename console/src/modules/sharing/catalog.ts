@@ -53,7 +53,7 @@ export const FEED_CATALOG: FieldCatalog = {
     f('purpose', 'keyword', 'Purpose.', { sortable: true, values: ['blocking', 'indicator_set'] }),
     f('kind', 'keyword', 'Kind carried.', { values: KINDS }),
     f('format', 'keyword', 'Format.', { values: ['plain', 'csv', 'jsonl', 'stix', 'misp'] }),
-    f('audience', 'keyword', 'Audience.', { sortable: true, values: ['internal', 'external'] }),
+    f('audience', 'keyword', 'Audience.', { values: ['internal', 'external'] }),
     f('recipient', 'keyword', 'External recipient.'),
     f('publication', 'keyword', 'Stored publication state.', {
       sortable: true,

@@ -32,16 +32,6 @@ EXTERNAL = {
     "probe_ssl_earliest_cert_expiry",
 }
 EXTERNAL_PREFIXES = ("node_", "kubelet_", "probe_")
-# rsh-farm metrics of the kill-switch change, used by rules that match nothing
-# until a node exports them. Remove an entry once the crate has it (reported).
-PENDING = {
-    "rsh_farm_(rsh_farm_)?kill_list_age_seconds",
-    "rsh_farm_(rsh_farm_)?kill_list_stops_everything",
-    "rsh_farm_kill_list_unreachable",
-    "rsh_farm_kill_list_refused",
-}
-
-
 def source(*parts: str) -> str:
     path = CRATES.joinpath(*parts)
     files = sorted(path.rglob("*.rs")) if path.is_dir() else [path]
@@ -56,10 +46,18 @@ def macro_names(text: str, macro: str) -> set[str]:
     return out
 
 
+def farm_gauge_names(text: str) -> set[str]:
+    """The names of the `(name, help, value)` tuples in the farm's `fn gauges`."""
+    body = re.search(r"^    fn gauges\(.*?^    \}", text, re.M | re.S)
+    if body is None:
+        return set()
+    return set(re.findall(r'\(\s*"([a-z0-9_]+)",\s*"', body[0]))
+
+
 def exported() -> dict[str, set[str]]:
     farm_counters = macro_names(source("rsh-farm/src/metrics.rs"), "counters")
     tunnel = macro_names(source("rsh-farm/src/frontend/tunnel/events.rs"), "tunnel_counters")
-    farm_gauges = set(re.findall(r'"rsh_farm_([a-z0-9_]+)"', source("rsh-farm/src/node.rs")))
+    farm_gauges = farm_gauge_names(source("rsh-farm/src/node.rs"))
     bus = set(re.findall(r'"([a-z0-9_]+)",', source("rsh-bus/src/telemetry.rs")))
     return {
         "farm_counter": farm_counters,
@@ -86,7 +84,8 @@ def check_metric(name: str, have: dict[str, set[str]]) -> str | None:
         return None if name.removeprefix("rsh_farm_tunnel_") in have["farm_tunnel"] else "no such tunnel counter"
     if name.startswith("rsh_farm_"):
         rest = name.removeprefix("rsh_farm_")
-        return None if rest in have["farm_counter"] else "no such farm counter (gauges are double-prefixed)"
+        known = have["farm_counter"] | have["farm_gauge"]
+        return None if rest in known else "rsh-farm has no such counter or gauge"
     if name.startswith("rsh_workers_"):
         return None if name in have["workers"] else "not found in rsh-workers"
     if name.startswith("rsh_api_"):
@@ -130,9 +129,6 @@ def check(rules: str, tests: str, have: dict[str, set[str]], names: set[str]) ->
             why = check_metric(name, have)
             if name.startswith(EXTERNAL_PREFIXES):
                 bad.append(f"metric {name}: add it to EXTERNAL")
-            elif name in PENDING:
-                if not why:
-                    print(f"note: {name} is exported now; remove it from PENDING")
             elif why:
                 bad.append(f"metric {name}: {why}")
 

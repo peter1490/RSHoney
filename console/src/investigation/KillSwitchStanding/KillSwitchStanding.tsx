@@ -6,28 +6,12 @@
  */
 
 import { AlertTriangle, CheckCircle2, CircleSlash, HelpCircle, OctagonAlert } from 'lucide-react';
-import { useContext, useEffect, useState } from 'react';
 import type { KillSwitch } from '@/api/schemas';
-import { ClockContext } from '@/app/time';
+import { useEvery, useNowTicking } from '@/app/time';
 import { Banner } from '@/components';
 import { problems, staleAfter, standing, type Standing } from '@/domain/killStanding';
 import { formatTimestamp } from '@/lib/format';
 import styles from './KillSwitchStanding.module.css';
-
-/** `read()`, again every `ms`: for ages that grow while nothing else changes. */
-function useEvery(ms: number, read: () => number): number {
-  const [value, setValue] = useState(read);
-  useEffect(() => {
-    const timer = setInterval(() => setValue(read()), ms);
-    return () => clearInterval(timer);
-  }, [ms, read]);
-  return value;
-}
-
-/** The app's clock, followed: a session switch is over 24 hours after it was engaged. */
-export function useNowTicking(): number {
-  return useEvery(30_000, useContext(ClockContext));
-}
 
 /**
  * How far a reading can vouch for the present: `null` while it is current (and before there is

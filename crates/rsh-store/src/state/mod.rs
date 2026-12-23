@@ -12,10 +12,13 @@ pub mod audit;
 pub mod entity;
 pub mod memory;
 pub mod migrations;
+pub mod misses;
 pub mod model;
 pub mod pg;
 pub mod pipeline;
 pub mod query;
+pub mod recording;
+pub mod records;
 pub mod table;
 pub mod value;
 
@@ -35,5 +38,7 @@ pub use query::{
     AggregateValue, RowAggregate, RowCursor, RowFilter, RowQuery, RowSort, SortOrder, SortedPage,
     TextOp,
 };
+pub use recording::{RecordingObjectRow, RecordingRow, RecordingStatus};
+pub use records::{ApiRecord, api_collection_range, api_record_id, api_record_row, api_records};
 pub use table::{HistoryEntry, HistoryOp, Meta, StoredRow, TableSpec};
 pub use value::{Doc, SqlType, SqlValue};

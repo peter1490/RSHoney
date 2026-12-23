@@ -241,6 +241,21 @@ pub struct SessionLimits {
     pub max_secs: u64,
     /// Seconds a response may take to be written before the connection is dropped.
     pub write_timeout_secs: u64,
+    /// Milliseconds spent reading what a client that can no longer be answered had sent.
+    /// Zero reads nothing more.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read then, at most.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2_000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 impl SessionLimits {
@@ -252,6 +267,18 @@ impl SessionLimits {
             u64::MAX,
         )?;
         check_range(&format!("{path}.max_secs"), self.max_secs, 1, 7 * 86_400)?;
+        check_range(
+            &format!("{path}.close_grace_ms"),
+            self.close_grace_ms,
+            0,
+            60_000,
+        )?;
+        check_range(
+            &format!("{path}.close_grace_bytes"),
+            self.close_grace_bytes,
+            0,
+            1 << 24,
+        )?;
         check_range(
             &format!("{path}.write_timeout_secs"),
             self.write_timeout_secs,

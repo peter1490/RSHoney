@@ -36,7 +36,7 @@ import {
   type TxView,
 } from './session/model';
 import { PivotsTab } from './session/PivotsTab';
-import { SessionActions } from './session/SessionActions';
+import { SessionActionNotices, SessionActions } from './session/SessionActions';
 import { ActionResultBanner, FollowBanner } from './session/SessionBanners';
 import { TerminalTab } from './session/TerminalTab';
 import { TimelineTab } from './session/TimelineTab';
@@ -202,6 +202,7 @@ export function SessionPage() {
   return (
     <Page>
       <Header d={d} txs={txs} onResult={(value) => setResult({ session: d.id, value })} />
+      <SessionActionNotices />
       {result && result.session === d.id && (
         <ActionResultBanner result={result.value} onClose={() => setResult(null)} />
       )}

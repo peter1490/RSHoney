@@ -20,4 +20,4 @@
       changed_when: false
       failed_when: >-
         'User=rsh-edge' not in sensor_verify.stdout or
-        (sensor_verify.stdout | regex_search('CapabilityBoundingSet=(.*)', '\1') | first | split | sort) != ['cap_net_admin', 'cap_net_raw']
+        (sensor_verify.stdout | regex_search('CapabilityBoundingSet=(.*)', '\\1') | first | split | sort) != ['cap_net_admin', 'cap_net_raw']

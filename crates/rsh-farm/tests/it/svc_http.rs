@@ -389,3 +389,58 @@ async fn the_captured_web_server_tls_personas_are_served_over_https() {
         farm.stop().await;
     }
 }
+
+/// A client that posts logins and leaves: each password is in one credential event and in no
+/// other, the domain is split as the profile splits it, and the requests that could not be
+/// answered are marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn logins_of_a_client_that_left_are_recorded_and_not_executed() {
+    let mut farm = Farm::start(FarmOpts::default()).await;
+    let passwords: Vec<String> = (0..6).map(|i| format!("Form-Left-{i}x")).collect();
+    let mut all = Vec::new();
+    for password in &passwords {
+        let body = format!("username=RETAIL%5Cann&password={password}");
+        all.extend(post_form("/api/login", &body));
+    }
+    let mut s = TcpStream::connect(farm.http_addr())
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    s.set_nodelay(true).unwrap_or_else(|e| panic!("{e}"));
+    s.write_all(&all).await.unwrap_or_else(|e| panic!("{e}"));
+    drop(s);
+    farm.wait_summaries(1).await;
+    farm.stop().await;
+
+    let events = farm.event_values();
+    let holding = |dataset_name: &str, text: &str| {
+        events
+            .iter()
+            .filter(|e| (dataset(e) == "rshoney.credential") == (dataset_name == "credential"))
+            .filter(|e| e.to_string().contains(text))
+            .count()
+    };
+    for password in &passwords {
+        assert_eq!(
+            holding("credential", password),
+            1,
+            "{password}: {events:#?}"
+        );
+        assert_eq!(holding("other", password), 0, "{password}: {events:#?}");
+    }
+    let requests = of_dataset(&events, "rshoney.http");
+    assert_eq!(requests.len(), passwords.len(), "{events:#?}");
+    let unanswered = requests
+        .iter()
+        .filter(|e| e.to_string().contains("\"answered\":false"))
+        .count();
+    assert!(unanswered >= 1, "{events:#?}");
+    let logins = of_dataset(&events, "rshoney.credential");
+    assert_eq!(logins.len(), passwords.len(), "{logins:#?}");
+    for login in logins {
+        let text = login.to_string();
+        assert!(
+            text.contains("\"ann\"") && text.contains("RETAIL"),
+            "{text}"
+        );
+    }
+}

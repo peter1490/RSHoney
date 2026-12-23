@@ -23,3 +23,6 @@ test	OS-detection run	needs nmap and privileges
 test	linux_stack	needs CAP_NET_ADMIN and a TUN device
 test	not in this client build	the runner's OpenSSH lacks some key exchanges
 test	no modp_2048 parameters	depends on the runner's OpenSSL build
+test	needs Docker with the (nginx|httpd) \S+ and (relay|gateway) images|the httpd \S+ reference is already in use	the lab references are built from sources, which CI does not do
+test	RSH_LAB_E2E_MEASURE	opt-in: a score and drift run of minutes against a lab reference
+test	strace cannot run here	strace may be missing on the hosted runner

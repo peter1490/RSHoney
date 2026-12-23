@@ -230,6 +230,11 @@ impl Assembler {
         self.pending.is_some()
     }
 
+    /// Takes the message being assembled, when the stream ends inside it.
+    pub fn take_partial(&mut self) -> Option<Message> {
+        self.pending.take()
+    }
+
     /// Adds one packet. Returns the message when this packet ends it.
     pub fn push(
         &mut self,

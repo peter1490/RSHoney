@@ -54,6 +54,8 @@ serde_json = { workspace = true }
 # Honeytoken minting over the keyring and kind descriptors the workers read (`[honeytokens]`),
 # so every token the API hands out is one the pipeline recognises.
 rsh-honeytoken = { workspace = true }
+# Bundles uploaded for the farm nodes are loaded as the nodes load them before being stored.
+rsh-profile = { workspace = true }
 serde_yaml_ng = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
@@ -84,6 +86,7 @@ pdf-writer = "0.16.0"
 zeroize = "1.9"
 
 [dev-dependencies]
+ed25519-dalek = "3.0.0"
 jsonschema = { version = "0.66.1", default-features = false }
 oas3 = { version = "0.22.0", default-features = false }
 proptest = { workspace = true }
@@ -93,6 +96,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 # The end-to-end proof (tests/it/pipeline.rs) runs the workers pipeline in-process.
 # One direction only: rsh-api dev-depends on rsh-workers, never the reverse.
 rsh-workers = { path = "../rsh-workers" }
+# The delivery proof (tests/it/node_delivery.rs) runs a farm node against the API over HTTPS.
+# One direction only, as above.
+rsh-farm = { path = "../rsh-farm" }
+tempfile = { workspace = true }
+# The lab worker against the real routes (tests/it/lab_worker.rs). Same direction.
+rsh-lab = { path = "../rsh-lab" }
 
 [lints]
 workspace = true

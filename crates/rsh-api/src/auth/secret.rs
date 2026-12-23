@@ -16,6 +16,8 @@ pub const API_KEY_PREFIX: &str = "rshk";
 pub const NODE_TOKEN_PREFIX: &str = "rshn";
 /// Prefix of the keys that read the list of one feed.
 pub const FEED_KEY_PREFIX: &str = "rshf";
+/// Prefix of the keys of lab workers.
+pub const LAB_TOKEN_PREFIX: &str = "rshl";
 const SUFFIX_LEN: usize = 26;
 const SECRET_LEN: usize = 43;
 

@@ -18,7 +18,8 @@
       changed_when: false
       failed_when: "'passwordauthentication no' not in base_verify.stdout or 'authorizedkeysfile none' not in base_verify.stdout"
     - name: Nothing flushes the ruleset
-      ansible.builtin.command: grep -q "flush ruleset" /etc/nftables.conf
+      # A rule, not the comment that says not to add one.
+      ansible.builtin.command: grep -Eq "^[^#]*flush ruleset" /etc/nftables.conf
       register: base_verify
       changed_when: false
       failed_when: base_verify.rc == 0

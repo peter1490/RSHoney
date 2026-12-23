@@ -76,6 +76,8 @@ pub enum DerivedRecord {
     Event(Box<Event>),
     /// A publication decision or delivery outcome (publish stage).
     Publication(PublicationRecord),
+    /// A request a decoy's profile could not answer exactly ([`crate::misses`]).
+    Miss(Box<rsh_store::state::misses::MissSighting>),
     /// Anything else.
     Custom(CustomRecord),
 }
@@ -96,6 +98,7 @@ impl DerivedRecord {
             DerivedRecord::Indicator(_) => "indicator",
             DerivedRecord::Event(_) => "event",
             DerivedRecord::Publication(_) => "publication",
+            DerivedRecord::Miss(_) => "miss",
             DerivedRecord::Custom(_) => "custom",
         }
     }
@@ -568,6 +571,12 @@ pub struct AlertRecord {
     pub actors: Vec<String>,
     /// Reasons, one per line.
     pub reasons: Vec<String>,
+    /// How many sessions the engine knows the alert to have (`sessions` may list fewer).
+    #[serde(default)]
+    pub sessions_total: Option<u64>,
+    /// `sessions` does not hold every session of the alert.
+    #[serde(default)]
+    pub sessions_cut: bool,
     /// Alert identifier (`alr_…`), the same for every record of one alert (opened,
     /// re-notified, updated, closed). `None` for a notice that is not an alert of its own
     /// (rate-cap notice).
@@ -594,6 +603,30 @@ pub struct AlertRecord {
     /// One-line summary.
     #[serde(default)]
     pub summary: Option<String>,
+    /// A silent mute covers it: it is recorded and no destination is told of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub muted: bool,
+    /// What the console's notification routes say of this record. `None` when no route
+    /// concerns it: every destination for alerts gets it, once per alert.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing: Option<AlertRouting>,
+}
+
+/// The console's notification routes applied to one record. A destination named in neither
+/// list has no route, and is served as its own configuration says.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AlertRouting {
+    /// Destinations with a route that this notification is for: each gets it once, also
+    /// when it already got an earlier one of the same alert.
+    #[serde(default)]
+    pub to: Vec<String>,
+    /// Destinations with a route that this notification is not for.
+    #[serde(default)]
+    pub skip: Vec<String>,
+    /// No destination outside `to` gets it: a route's digest, or a notification raised for
+    /// a route although `stages.alert.emit` leaves it out.
+    #[serde(default)]
+    pub only: bool,
 }
 
 impl AlertRecord {
@@ -613,6 +646,8 @@ impl AlertRecord {
             sessions: Vec::new(),
             actors: Vec::new(),
             reasons: Vec::new(),
+            sessions_total: None,
+            sessions_cut: false,
             alert_id: None,
             action: AlertAction::default(),
             status: AlertState::default(),
@@ -621,6 +656,8 @@ impl AlertRecord {
             last_seen: None,
             sources: Vec::new(),
             summary: None,
+            muted: false,
+            routing: None,
         }
     }
 }

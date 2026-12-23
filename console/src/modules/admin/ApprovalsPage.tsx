@@ -24,7 +24,7 @@ import {
   ChangeError,
 } from '@/components';
 import { DataTable, type ColumnDef } from '@/investigation';
-import { useTimeRange } from '@/app/time';
+import { useNowTicking } from '@/app/time';
 import { formatRelative, formatTimestamp } from '@/lib/format';
 import { useSearchParamState, useSetSearchParams } from '@/lib/hooks/useSearchParamState';
 import { quoteValue } from '@/lib/query';
@@ -115,7 +115,7 @@ const VIEW_LABEL: Record<InboxView, string> = {
 export function ApprovalsPage() {
   const { identity } = useAuth();
   const me = identity?.id ?? null;
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const navigate = useNavigate();
   const [viewRaw, setView] = useSearchParamState('view', 'awaiting', { replace: false });
   const view: InboxView = (VIEWS as readonly string[]).includes(viewRaw)

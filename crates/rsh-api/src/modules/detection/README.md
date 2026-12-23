@@ -11,9 +11,9 @@ Status: `complete`.
 |---|---|---|---|
 | `listAlertRules` `createAlertRule` `getAlertRule` `replaceAlertRule` `deleteAlertRule` | `/api/v1/detection/rules[/{id}]` | read `data.read`, write `detection.write` | Body is an `rsh-alert` rule (`id`, `version`, `when`, `threshold`, `sequence`, `absence`, `first_seen`, `dedup`, `exclusive`, `auto_close`, `renotify`…). Checked by the `RuleValidator` port (422 with every problem). A logic change needs a version bump; versions never decrease. `If-Match` on replace/delete. |
 | `backtestAlertRule` | `POST /api/v1/detection/rules/{id}/backtest` | `detection.write` | Body `{from?, to?}` (default last 7 days, at most 31). 202 with a job (`JobView`), `queued` on a store deployment (see Back-tests). |
-| `listNotificationRoutes` … `deleteNotificationRoute` | `/api/v1/detection/routes[/{id}]` | `data.read` / `detection.write` | Fields of an `rsh-alert` destination (`min_severity`, `notify_on`, `rules`, `exclude_rules`, `enabled`) plus `channel` and an optional `integration`. |
+| `listNotificationRoutes` … `deleteNotificationRoute` | `/api/v1/detection/routes[/{id}]` | `data.read` / `detection.write` | Fields of an `rsh-alert` destination (`min_severity`, `notify_on`, `rules`, `exclude_rules`, `enabled`) plus `channel`. Delivered by the workers' destination of the same `name`; `integration` is refused. |
 | `listMaintenanceWindows` … `deleteMaintenanceWindow` | `/api/v1/detection/maintenance-windows[/{id}]` | `data.read` / `detection.write` | `rsh-alert` maintenance spec; one window ≤ 7 days, a series ≤ 366 days. |
-| `listKnownScanners` `addKnownScanner` … | `/api/v1/detection/known-scanners[/{id}]` | `data.read` / `detection.write` | Networks no broader than /16 (IPv4) or /32 (IPv6), `https` reference without credentials. Also the default allow-list of `block_source` (sessions). |
+| `listKnownScanners` `addKnownScanner` … | `/api/v1/detection/known-scanners[/{id}]` | `data.read` / `detection.write` | Networks no broader than /16 (IPv4) or /32 (IPv6), `https` reference without credentials; stored as `address/prefix`, at most 10,000 entries. Also the default allow-list of `block_source` (sessions). |
 | `listRuleDrafts` `draftRule` `getRuleDraft` `replaceRuleDraft` `deleteRuleDraft` | `/api/v1/detection/drafts[/{id}]` | `data.read` / `detection.write` | Structured drafts (`DraftSpec`: format, conditions on a closed field list, severity, ATT&CK ids). Conditions are derived from `source.session` when omitted. The view carries the rendered rule. |
 | `testRuleDraft` | `POST …/drafts/{id}/test` | `detection.write` | `If-Match`. 202 job: true positives on the source cluster, false positives elsewhere. A pass marks the draft `tested` for that definition revision. |
 | `exportRuleDraft` | `POST …/drafts/{id}/export` | `detection.write` | `If-Match`. `conflict` unless the current definition passed its test. The rendered text is re-checked, then written through `RuleRepository`; `not_configured` without one. |
@@ -67,6 +67,7 @@ Tests: `tests/it/mod_detection.rs` (`hostile_values_stay_inside_their_quotes`, p
 | `dyn RuleTester` (drafts, back-tests) | `MemoryRuleTester` over `SessionStore` (≤ 5000 sessions, `when` only, documented operators; others marked `approximate`) | `backtest::QueuedRuleTester`: drafts as the memory tester (over the stored sessions), back-tests queued |
 | `backtest::BacktestSource` | none | `backtest::EventStoreSource` |
 | `dyn RuleRepository` | `MemoryRuleRepository` (keeps files) | `export::DirectoryRuleRepository` |
+| `live::LiveAlertConfig` | `MemoryLiveAlertConfig` (applies nothing) | `backend::alert_config::ReportedAlertConfig` (the workers' reports; crate README, "Nothing succeeds on a stand-in") |
 | `Repository<DetectionJob>`, `Repository<DraftRecord>`, `Repository<Stored<AlertRule…>>` | memory | `rsh-store` |
 
 ## Assumed, not verified against a real system

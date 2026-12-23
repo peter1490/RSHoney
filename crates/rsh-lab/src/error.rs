@@ -32,6 +32,9 @@ pub enum LabError {
     /// An external tool failed.
     #[error("tool: {0}")]
     Tool(String),
+    /// Docker, or a container it runs, failed: the same work may succeed later.
+    #[error("{0}")]
+    Docker(String),
 }
 
 impl LabError {

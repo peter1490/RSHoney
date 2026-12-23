@@ -1,0 +1,18 @@
+# UNVERIFIED — not captured from a reference system
+#
+# db-01: the captured PostgreSQL 18.7, engine and answers (no TLS: the reference has none).
+# Statements of the listed classes are kept as evidence. Every bound is the deployment's.
+persona: captured-postgres-18.7
+dialect: captured-postgres-18.7
+captured:
+  store: [command_execution, file_read, file_write, binary_function_creation,
+          extension_creation, outbound_connection]
+  max_statement_bytes: 65536
+  max_per_session: 32
+  rules: []
+limits:
+  max_statements: 1000
+  statements_exceeded_error: too_many_connections
+bridge:
+  event_queue: 8192
+  cancel_grace_ms: 2000

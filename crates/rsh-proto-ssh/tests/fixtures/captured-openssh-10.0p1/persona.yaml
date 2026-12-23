@@ -300,6 +300,8 @@ violations:
 limits:
   max_identification_line: 8194
   max_pre_identification_lines: 0
+# The umask of the one account captured: a file it opens without a mode is created 0664.
+account_umasks: { jsmith: 0o002 }
 # Served by the engine against the caller's file system. Evidence: sftp-exchanges.json.
 sftp:
   version: 3

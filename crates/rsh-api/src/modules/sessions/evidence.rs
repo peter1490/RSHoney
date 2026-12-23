@@ -50,6 +50,7 @@ use crate::ids::LabReplayId;
 use crate::list::filter::Filter;
 use crate::list::{ListQuery, SortKey, SortSpec};
 use crate::macros::api_enum;
+use crate::modules::profiles::lab::model::{LabProvenance, LabWorkerRef};
 use crate::store::StoreError;
 
 /// Largest manifest read, bytes.
@@ -632,6 +633,9 @@ pub struct StoredReference {
     pub lab_replay: Option<LabReplayId>,
     /// Response bytes as the reference sent them.
     pub bytes: Bytes,
+    /// Length of the answer when the lab kept only its beginning (`None`: `bytes` is all of
+    /// it).
+    pub full_length: Option<u64>,
     /// Digest of the decoy's response to the same request.
     pub decoy_response_sha256: Option<Sha256Digest>,
     /// Comparison with the decoy's response.
@@ -659,7 +663,7 @@ pub struct ReferenceResponse {
     pub media_type: String,
     /// Length of the whole response, bytes.
     pub length: u64,
-    /// Digest of the whole response.
+    /// Digest of the response as kept (the whole response unless the lab cut it).
     pub sha256: Sha256Digest,
     /// Only the first 64 KiB (or less, within the answer's budget) are in `data_b64`.
     pub truncated: bool,
@@ -683,8 +687,9 @@ pub struct ReplayedTransaction {
     pub transaction: TransactionId,
     /// Reference system it was replayed against.
     pub reference: String,
-    /// Outcome.
-    pub comparison: LabComparison,
+    /// Outcome (absent: the decoy's answer was not kept, so nothing was compared).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comparison: Option<LabComparison>,
     /// Digest of the reference's response (see the reference responses).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_response_sha256: Option<Sha256Digest>,
@@ -706,6 +711,9 @@ pub struct LabReplayResult {
     /// When.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_at: Option<Timestamp>,
+    /// The worker that took it, and reported what follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker: Option<LabWorkerRef>,
     /// When the lab started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_at: Option<Timestamp>,
@@ -724,6 +732,9 @@ pub struct LabReplayResult {
     /// What the lab reported (bounded text; why it failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    /// What it was measured against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<LabProvenance>,
 }
 
 /// Reference responses and replay results of a session.
@@ -875,12 +886,14 @@ fn queued(q: LabReplayRequest) -> LabReplayResult {
         status: LabReplayStatus::Queued,
         requested_by: Some(q.requested_by),
         requested_at: Some(q.requested_at),
+        worker: None,
         started_at: None,
         completed_at: None,
         references: Vec::new(),
         transactions: Vec::new(),
         reference_misbehaved: None,
         detail: None,
+        provenance: None,
     }
 }
 
@@ -914,7 +927,9 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
             Err(e) => tracing::warn!(error = %e, "lab replay queue unavailable"),
         }
     }
-    let stored = port.references(id, MAX_REFERENCES.saturating_add(1)).await?;
+    let stored = port
+        .references(id, MAX_REFERENCES.saturating_add(1))
+        .await?;
     let mut references_truncated = stored.len() > MAX_REFERENCES;
     let mut budget = MAX_LAB_PAGE_BYTES;
     let mut references = Vec::new();
@@ -926,6 +941,9 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
         }
         budget = budget.saturating_sub(keep);
         let data = r.bytes.get(..keep).unwrap_or_default();
+        let length = r
+            .full_length
+            .unwrap_or_else(|| u64::try_from(r.bytes.len()).unwrap_or(u64::MAX));
         references.push(ReferenceResponse {
             transaction: r.transaction,
             reference: crate::error::clip(&r.reference, 128),
@@ -933,9 +951,9 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
             captured_at: r.captured_at,
             lab_replay: r.lab_replay,
             media_type: super::replay::FRAME_MEDIA_TYPE.to_owned(),
-            length: u64::try_from(r.bytes.len()).unwrap_or(u64::MAX),
+            length,
             sha256: Sha256Digest::of(&r.bytes),
-            truncated: keep < r.bytes.len(),
+            truncated: u64::try_from(keep).unwrap_or(u64::MAX) < length,
             data_b64: base64::engine::general_purpose::STANDARD.encode(data),
             decoy_response_sha256: r.decoy_response_sha256,
             comparison: r.comparison,

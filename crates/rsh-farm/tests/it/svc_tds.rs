@@ -13,7 +13,7 @@ use rsh_farm::NodeConfig;
 use rsh_farm::frontend::channel::ChannelFrontend;
 use rsh_proto_ntlm::NegotiateFlags;
 use rsh_proto_ntlm::client::{ClientMode, NtlmClient};
-use rsh_proto_tds::codec::login7::{FLAG2_INTEGRATED_SECURITY, Login7Builder};
+use rsh_proto_tds::codec::login7::{FLAG2_INTEGRATED_SECURITY, Feature, Login7Builder, feature};
 use rsh_proto_tds::codec::packet::{frame, ptype};
 use rsh_proto_tds::codec::prelogin::encrypt;
 use rsh_proto_tds::codec::request::encode_sql_batch;
@@ -173,6 +173,8 @@ async fn logins_batches_and_procedure_calls_become_events() {
         .object(record)
         .unwrap_or_else(|| panic!("login record not stored"));
     assert!(!stored.is_empty());
+    // Its passwords are zeroed and it has no federated token.
+    assert_eq!(l.pointer("/rshoney/db/record/access"), None);
     assert_eq!(db_commands(&events, "PreLogin").len(), 3);
 
     // Every request is an event, answered as the descriptor said.
@@ -440,6 +442,136 @@ async fn an_attackers_password_is_in_its_credential_event_only() {
             assert!(!p.contains(password), "{password}: {p}");
         }
     }
+    // A statement stored for what it does to the host still holds its password: marked.
+    let labels = artifact_labels(&farm, &events);
+    assert!(
+        labels
+            .iter()
+            .any(|(_, l)| l == &format!("tds-statement;{CREDENTIAL_MARK}")),
+        "{labels:?}"
+    );
+    farm.stop().await;
+}
+
+/// Past the passwords one request gets credential events for, the request says how many
+/// were left: a password repeated counts once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_says_how_many_passwords_it_left_without_a_credential() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    assert!(logged(&c.logged_in(SA.0, SA.1).await));
+    let logins = |from: u32, to: u32| -> String {
+        (from..to)
+            .map(|i| format!("CREATE LOGIN u{i} WITH PASSWORD = 'Many-{i:02}-x';\n"))
+            .collect()
+    };
+    // Sixteen, one of them written twice; then 260, four more than are reported.
+    let _ = c.batch(&(logins(0, 16) + &logins(3, 4))).await;
+    let _ = c.batch(&logins(1000, 1260)).await;
+    drop(c);
+
+    let _ = farm.wait_summaries(1).await;
+    let events = farm
+        .wait_for("both batches", |v| db_commands(v, "SQLBatch").len() == 2)
+        .await;
+    assert_events_valid(&events);
+    let reported = of_dataset(&events, "rshoney.credential")
+        .into_iter()
+        .filter(|e| str_at(e, "/rshoney/credential/mechanism") == Some("tds_statement"))
+        .count();
+    assert_eq!(reported, 16 + 256);
+    let [first, second] = db_commands(&events, "SQLBatch")[..] else {
+        panic!("two batches");
+    };
+    assert!(
+        first
+            .pointer("/rshoney/db/passwords_not_reported")
+            .is_none()
+    );
+    assert_eq!(
+        second.pointer("/rshoney/db/passwords_not_reported"),
+        Some(&serde_json::json!(4)),
+        "{second}"
+    );
+    assert_eq!(str_at(second, "/rshoney/db/access"), Some("credential"));
+    let text = str_at(second, "/rshoney/db/statement").unwrap_or_default();
+    assert!(!text.contains("'Many-1000-x'"), "{text}");
+    farm.stop().await;
+}
+
+/// A federated token sent in the login record is in its credential event and in no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_federated_token_is_only_in_its_credential_event() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    let token = "eyJhbGciOiJub25lIn0.eyJ1cG4iOiJhQGV4YW1wbGUudGVzdCJ9.dGhlLXNpZ25hdHVyZQ";
+    let utf16: Vec<u8> = token.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    // The security-token library: options, length, token.
+    let mut data = vec![0x01 << 1];
+    data.extend_from_slice(&u32::try_from(utf16.len()).unwrap().to_le_bytes());
+    data.extend_from_slice(&utf16);
+    let mut login = login_as("", "");
+    login.features = vec![Feature {
+        id: feature::FEDAUTH,
+        data: data.clone(),
+    }];
+    let _ = c.prelogin(encrypt::NOT_SUP).await;
+    let _ = c.login(&login).await;
+    drop(c);
+    let events = farm.wait_summaries(1).await;
+    assert_events_valid(&events);
+    let (credentials, others): (Vec<_>, Vec<_>) = events
+        .iter()
+        .map(serde_json::Value::to_string)
+        .partition(|e| e.contains("\"rshoney.credential\""));
+    assert!(
+        credentials.iter().any(|e| e.contains(token)),
+        "{credentials:?}"
+    );
+    for e in &others {
+        assert!(!e.contains(token), "{e}");
+        assert!(!e.contains(&hex::encode(&utf16[..24])), "{e}");
+    }
+    // Its identifier, length and library are still said.
+    let said = format!("{{\"id\":2,\"len\":{},\"library\":1}}", data.len());
+    assert!(others.iter().any(|e| e.contains(&said)), "{others:?}");
+    farm.stop().await;
+}
+
+/// A login behind a refused one is not served: it carries no decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_login_behind_a_refused_one_carries_no_decision() {
+    let mut farm = tds_farm(ALPHA_SERVICE).await;
+    let mut c = connect(&farm).await;
+    let _ = c.prelogin(encrypt::NOT_SUP).await;
+    let first = login_as(SA.0, "Guess-one").encode();
+    let second = login_as(SA.0, "Guess-two").encode();
+    let (mut all, next) = frame(ptype::LOGIN7, 0, &first, 4096, 0, 2);
+    all.extend(frame(ptype::LOGIN7, 0, &second, 4096, 0, next).0);
+    c.send_raw(&all).await;
+    let events = farm.wait_summaries(1).await;
+    drop(c);
+    assert_events_valid(&events);
+    let creds = of_dataset(&events, "rshoney.credential");
+    assert_eq!(creds.len(), 2, "{}", dump(&creds));
+    let judged: Vec<_> = creds
+        .iter()
+        .map(|e| {
+            (
+                str_at(e, "/rshoney/credential/result"),
+                e.pointer("/rshoney/credential/answered").cloned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        judged,
+        vec![
+            (Some("rejected"), None),
+            (None, Some(serde_json::json!(false)))
+        ],
+        "{}",
+        dump(&creds)
+    );
     farm.stop().await;
 }
 
@@ -616,7 +748,21 @@ async fn integrated_logins_go_through_the_ntlm_persona() {
     for e in &creds {
         assert_eq!(str_at(e, "/user/name"), Some(REPORTING.0), "{e}");
     }
-    assert!(db_commands(&events, "SSPI").len() >= 4);
+    let legs = db_commands(&events, "SSPI");
+    assert!(legs.len() >= 4);
+    // The answer to a challenge is the login: that event says so, the opening does not.
+    for e in &legs {
+        let token = str_at(e, "/rshoney/db/client_token").unwrap_or_else(|| panic!("{e}"));
+        assert_eq!(
+            str_at(e, "/rshoney/db/access") == Some("credential"),
+            token.contains(&hex::encode(b"NTLMSSP\0\x03\0\0\0")),
+            "{e}"
+        );
+    }
+    let marked = legs
+        .iter()
+        .filter(|e| str_at(e, "/rshoney/db/access").is_some());
+    assert_eq!(marked.count(), 2);
     for p in raw_payloads(&farm) {
         assert!(!p.contains(REPORTING.1), "{p}");
     }

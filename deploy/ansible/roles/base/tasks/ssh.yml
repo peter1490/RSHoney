@@ -47,6 +47,14 @@
         mode: "0644"
       notify: Restart sshd
 
+    - name: Privilege separation directory, which sshd -t needs while sshd does not run
+      ansible.builtin.file:
+        path: /run/sshd
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
     - name: Check the complete sshd configuration
       ansible.builtin.command:
         cmd: /usr/sbin/sshd -t

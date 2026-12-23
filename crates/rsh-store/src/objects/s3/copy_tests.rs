@@ -132,10 +132,13 @@ async fn serve(mut io: tokio::net::TcpStream, seen: Arc<Mutex<Vec<Seen>>>, scrip
         };
         buf.drain(..head_end + length);
         let (status, body) = script(&request).unwrap_or_else(|| usual(&request));
+        let head_only = request.method == "HEAD";
         seen.lock().push(request);
+        // A HEAD answer says how long the object is and carries none of it.
         let answer = format!(
-            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{body}",
-            body.len()
+            "HTTP/1.1 {status} X\r\ncontent-length: {}\r\n\r\n{}",
+            body.len(),
+            if head_only { "" } else { body.as_str() }
         );
         if io.write_all(answer.as_bytes()).await.is_err() {
             return;
@@ -176,7 +179,7 @@ async fn a_large_object_is_copied_in_ranges_that_cover_it_exactly() {
     let d = double(Arc::new(|_| None)).await;
     let size = 5 * GIB + 3;
     store(d.port)
-        .copy_multipart("staging/a b", "objects/x", size, true)
+        .copy_multipart("staging/a b", "objects/x", size)
         .await
         .unwrap();
     let seen = d.seen.lock().clone();
@@ -191,11 +194,8 @@ async fn a_large_object_is_copied_in_ranges_that_cover_it_exactly() {
         seen.iter()
             .all(|r| r.path == format!("/{bucket}/objects/x"))
     );
-    // The new object gets the retention tag asked for.
-    assert_eq!(
-        seen[0].header("x-amz-tagging"),
-        Some("rsh-retention=expire")
-    );
+    // Nothing marks the new object to expire.
+    assert_eq!(seen[0].header("x-amz-tagging"), None);
     let mut next = 0u64;
     for (i, part) in seen[1..7].iter().enumerate() {
         assert_eq!(part.q("partNumber"), Some((i + 1).to_string().as_str()));
@@ -242,7 +242,7 @@ async fn a_failed_part_or_completion_aborts_the_upload() {
         }))
         .await;
         let e = store(d.port)
-            .copy_multipart("a", "b", 2 * GIB + 1, false)
+            .copy_multipart("a", "b", 2 * GIB + 1)
             .await
             .unwrap_err();
         let expected = match (status, code) {
@@ -264,13 +264,70 @@ async fn a_failed_part_or_completion_aborts_the_upload() {
 async fn sizes_that_cannot_be_copied_are_refused() {
     let d = double(Arc::new(|_| None)).await;
     let s = store(d.port);
-    assert!(s.copy_multipart("a", "b", 0, false).await.is_err());
-    let e = s
-        .copy_multipart("a", "b", u64::MAX, false)
-        .await
-        .unwrap_err();
+    assert!(s.copy_multipart("a", "b", 0).await.is_err());
+    let e = s.copy_multipart("a", "b", u64::MAX).await.unwrap_err();
     assert!(matches!(e, StoreError::LimitExceeded { .. }), "{e:?}");
     assert!(kinds(&d).is_empty());
+}
+
+/// The farm's user may write under `sha256/` and `staging/` only (`deploy/compose`): the mark
+/// of a re-offer has to be there, or every upload of bytes the store holds would fail.
+#[tokio::test]
+async fn the_re_offer_mark_is_within_what_the_farm_may_write() {
+    let data = Bytes::from_static(b"a recording");
+    let size = data.len();
+    let d = double(Arc::new(move |r: &Seen| match r.method.as_str() {
+        "HEAD" => Some((200, "x".repeat(size))),
+        "PUT" if !r.path.contains("/sha256/") && !r.path.contains("/staging/") => {
+            Some((403, "<Error><Code>AccessDenied</Code></Error>".into()))
+        }
+        "PUT" => Some((200, String::new())),
+        _ => None,
+    }))
+    .await;
+    store(d.port).put(data.clone()).await.unwrap();
+    let written: Vec<String> = d
+        .seen
+        .lock()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| r.path.clone())
+        .collect();
+    let hex = Sha256Digest::of(&data).to_hex();
+    let bucket = &S3Config::default().buckets.captures;
+    assert_eq!(
+        written,
+        [format!("/{bucket}/sha256/{}/{hex}.seen", &hex[..2])]
+    );
+}
+
+/// A mark that cannot be written must not stop an upload: the object is written again, which
+/// renews the date retention reads.
+#[tokio::test]
+async fn a_refused_re_offer_mark_writes_the_object_again() {
+    let data = Bytes::from_static(b"a recording");
+    let size = data.len();
+    let d = double(Arc::new(move |r: &Seen| match r.method.as_str() {
+        "HEAD" => Some((200, "x".repeat(size))),
+        "PUT" if r.path.ends_with(".seen") => {
+            Some((403, "<Error><Code>AccessDenied</Code></Error>".into()))
+        }
+        "PUT" => Some((200, String::new())),
+        _ => None,
+    }))
+    .await;
+    store(d.port).put(data.clone()).await.unwrap();
+    let written: Vec<(String, String)> = d
+        .seen
+        .lock()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| (r.path.clone(), r.body.clone()))
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert!(written[0].0.ends_with(".seen"));
+    assert_eq!(format!("{}.seen", written[1].0), written[0].0);
+    assert_eq!(written[1].1, "a recording");
 }
 
 /// The same requests against RustFS, with parts small enough to need three of them.
@@ -310,7 +367,7 @@ async fn a_multipart_copy_on_a_real_server_keeps_the_bytes() {
     let stored = s.put(data.clone()).await.unwrap();
     let from = s.key(&stored.sha256);
     let to = "copies/whole";
-    s.copy_in_parts(&from, to, data.len() as u64, MIN_PART, false)
+    s.copy_in_parts(&from, to, data.len() as u64, MIN_PART)
         .await
         .unwrap();
     assert_eq!(
@@ -332,7 +389,7 @@ async fn a_multipart_copy_on_a_real_server_keeps_the_bytes() {
 
     // A source that is not there leaves nothing behind.
     let e = s
-        .copy_in_parts("copies/none", "copies/other", MIN_PART * 2, MIN_PART, false)
+        .copy_in_parts("copies/none", "copies/other", MIN_PART * 2, MIN_PART)
         .await;
     assert!(e.is_err());
     assert_eq!(s.head_key("copies/other").await.unwrap(), None);

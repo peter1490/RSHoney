@@ -38,6 +38,10 @@ pub struct RetentionPolicy {
     /// Packet captures of sessions that are not flagged, not linked to a case and not above
     /// low severity.
     pub captures_days: u32,
+    /// The legal period of a closed case: its evidence is kept this long after the closure
+    /// when the case records no date of its own (docs/06 §8: "the life of the case plus the
+    /// legal period"; the plan names no figure).
+    pub case_legal_days: u32,
     /// Minimum life of the audit log (it is never deleted by this crate).
     pub audit_min_days: u32,
     /// Incomplete multipart uploads and staging objects.
@@ -60,6 +64,8 @@ impl Default for RetentionPolicy {
             aggregates_days: Some(1825),
             source_rollup_days: 395,
             captures_days: 30,
+            // Assumption: thirteen months, as the audit log.
+            case_legal_days: 395,
             audit_min_days: 395,
             staging_days: 1,
             objects_transition: None,
@@ -69,6 +75,12 @@ impl Default for RetentionPolicy {
 }
 
 impl RetentionPolicy {
+    /// Whether `name` can name the cold volume: the rule [`Self::validate`] applies, for a
+    /// caller that checks a setting before it stores it.
+    pub fn is_volume_name(name: &str) -> bool {
+        crate::config::is_identifier(name)
+    }
+
     /// Consistency checks: hot within total, credentials within total, non-zero periods.
     pub fn validate(&self) -> Result<(), String> {
         let positive = [
@@ -77,6 +89,7 @@ impl RetentionPolicy {
             ("credentials_days", self.credentials_days),
             ("source_rollup_days", self.source_rollup_days),
             ("captures_days", self.captures_days),
+            ("case_legal_days", self.case_legal_days),
             ("audit_min_days", self.audit_min_days),
             ("staging_days", self.staging_days),
         ];
@@ -103,9 +116,9 @@ impl RetentionPolicy {
             return Err("audit_min_days is at least 13 months (395 days)".into());
         }
         if let Some(v) = &self.events_cold_volume
-            && !crate::config::is_identifier(v)
+            && !Self::is_volume_name(v)
         {
-            return Err("events_cold_volume must match [a-z_][a-z0-9_]*".into());
+            return Err("events_cold_volume must match [a-z_][a-z0-9_]{0,62}".into());
         }
         if let Some(t) = &self.objects_transition
             && (t.storage_class.is_empty()

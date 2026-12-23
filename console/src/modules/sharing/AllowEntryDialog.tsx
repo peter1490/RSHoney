@@ -13,7 +13,12 @@ import {
   TextInput,
   useToast,
 } from '@/components';
-import { useCreateAllowEntry, useDeleteAllowEntry, useUpdateAllowEntry } from './data';
+import {
+  useCreateAllowEntry,
+  useDeleteAllowEntry,
+  useListsRefusal,
+  useUpdateAllowEntry,
+} from './data';
 import { ALLOW_CATEGORY_LABEL, ALLOW_KIND_LABEL } from './ui';
 import styles from './sharing.module.css';
 import { fieldErrorsOf } from '@/api';
@@ -46,6 +51,20 @@ export function AllowEntryDialog({
   const canUpdate = useOperationAccess('updateAllowEntry');
   const canDelete = useOperationAccess('deleteAllowEntry');
   const toast = useToast();
+  const held = useListsRefusal();
+  /** While the workers cannot read the lists, a change to them is no plain success. */
+  const done = (title: string, refused: string | null | undefined = held) =>
+    toast.show(
+      refused
+        ? {
+            title,
+            description:
+              'The workers were unable to read part of the lists and hold values back from their feeds: they may not have taken this change.',
+            tone: 'warning',
+            durationMs: 0,
+          }
+        : { title, tone: 'success' },
+    );
   const [category, setCategory] = useState<AllowCategory>(current?.category ?? 'research_scanner');
   const [kind, setKind] = useState<AllowKind>(current?.kind ?? 'network');
   const [value, setValue] = useState(current?.value ?? '');
@@ -66,10 +85,10 @@ export function AllowEntryDialog({
           ...(kind === 'hash' ? { algorithm } : {}),
           ...(kind === 'fingerprint' ? { method: method.trim() } : {}),
         };
-        await update.save(current, patch);
-        toast.show({ title: 'Allow-list entry saved', tone: 'success' });
+        const res = await update.save(current, patch);
+        done('Allow-list entry saved', res.body.refused ?? held);
       } else {
-        await create.create({
+        const res = await create.create({
           category,
           kind,
           value: value.trim(),
@@ -77,7 +96,7 @@ export function AllowEntryDialog({
           algorithm: kind === 'hash' ? algorithm : null,
           method: kind === 'fingerprint' ? method.trim() || null : null,
         });
-        toast.show({ title: 'Added to the allow-list', tone: 'success' });
+        done('Added to the allow-list', res.body.refused ?? held);
       }
       onClose();
     } catch (err) {
@@ -94,7 +113,7 @@ export function AllowEntryDialog({
         onClose={() => setConfirming(false)}
         onConfirm={async () => {
           await remove.remove(current);
-          toast.show({ title: 'Removed from the allow-list', tone: 'success' });
+          done('Removed from the allow-list');
           onClose();
         }}
       />

@@ -33,6 +33,7 @@ pub mod io;
 pub mod manifest;
 pub mod packet;
 pub mod pcapng;
+pub mod refs;
 pub mod session;
 pub mod sink;
 pub mod stamp;
@@ -56,6 +57,9 @@ pub use manifest::{
     LimitKind, ManifestChain, ManifestSigner, PendingBodyRecord, RecoveredChain, SessionEndReason,
     SessionManifest, TrustedKey, VerifyError, manifest_sha256, to_canonical_json, verify_chain,
     verify_chain_recovering, verify_manifest, verify_manifest_json,
+};
+pub use refs::{
+    MAX_MANIFEST_ARTIFACTS, MAX_MANIFEST_BYTES, ManifestRefs, RefsError, manifest_refs,
 };
 pub use session::{
     BodyMeta, BodyWriter, FinishedSession, Recorder, RecorderError, SessionHandle, SessionRecorder,

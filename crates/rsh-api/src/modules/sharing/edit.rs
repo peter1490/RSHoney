@@ -25,6 +25,7 @@ use crate::contract::Op;
 use crate::error::{ApiError, ErrorCode};
 use crate::etag::{IfMatch, etag};
 use crate::ids::{AllowEntryId, FeedId};
+use crate::modules::detection::live::lists_refusal;
 use crate::store::Versioned;
 
 /// Most keys in one withdrawal.
@@ -175,11 +176,7 @@ pub(super) fn register(r: &mut Registrar) {
 }
 
 /// The feed `id`, which this API writes, and its current tag checked against `if_match`.
-async fn writable(
-    ctx: &Ctx,
-    id: FeedId,
-    if_match: &IfMatch,
-) -> Result<Versioned<Feed>, ApiError> {
+async fn writable(ctx: &Ctx, id: FeedId, if_match: &IfMatch) -> Result<Versioned<Feed>, ApiError> {
     let cur = load_feed(ctx, id).await?;
     if_match.check(&etag("feed", &id.to_string(), cur.revision))?;
     not_pipeline(&cur.value)?;
@@ -429,7 +426,10 @@ async fn withdraw(
             .detail(json!({"keys": keys.len(), "reason": body.reason.trim()})),
     )
     .await?;
-    let result = eng.withdraw(id, &keys, ctx.now()).await.map_err(port_down)?;
+    let result = eng
+        .withdraw(id, &keys, ctx.now())
+        .await
+        .map_err(port_down)?;
     let entry_count = eng.count(id).await.map_err(port_down)?;
     Ok((
         StatusCode::OK,
@@ -493,7 +493,8 @@ async fn update_allow(
             .after(&next),
     )
     .await?;
-    let v = AllowView::of(allow_repo(&ctx)?.update(&key, cur.revision, next).await?);
+    let stored = allow_repo(&ctx)?.update(&key, cur.revision, next).await?;
+    let v = AllowView::of(stored, lists_refusal(&ctx).await);
     Ok(tagged(StatusCode::OK, &v.etag.clone(), &v))
 }
 

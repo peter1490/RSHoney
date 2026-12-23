@@ -280,6 +280,15 @@ pub enum TelnetEventKind {
         /// Stage.
         stage: Stage,
     },
+    /// From here on, what the client had sent is recorded and not served: nothing more is
+    /// written to it and nothing is run for it. A password is still judged by the policy
+    /// where the login dialogue was still being played (a client that left), and is reported
+    /// as rejected, without asking, behind the end of the dialogue.
+    Unanswered {
+        /// Why: the failed write or the close that ends the connection, or the server's own
+        /// end of the dialogue.
+        reason: EndReason,
+    },
     /// A line typed by the client.
     Line {
         /// Stage.

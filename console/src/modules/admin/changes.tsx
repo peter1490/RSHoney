@@ -8,7 +8,7 @@
 import { useState } from 'react';
 import { isApiError, useNotConfigured } from '@/api';
 import type { AdminChange, AdminChangeView, ForwardingOperation } from '@/api/schemas';
-import { useTimeRange } from '@/app/time';
+import { useClock } from '@/app/time';
 import {
   Button,
   Dialog,
@@ -28,6 +28,7 @@ export const CHANGE_KIND_LABEL: Record<AdminChange['kind'], string> = {
   sso_settings: 'Single sign-on settings',
   retention: 'Retention settings',
   audit_forwarding: 'Audit forwarding',
+  legal_hold_release: 'Lift a legal hold',
 };
 
 export const FORWARDING_LABEL: Record<ForwardingOperation, string> = {
@@ -64,7 +65,7 @@ export function RequestChangeDialog({
   const request = useRequestAdminChange();
   const missing = useNotConfigured('requestAdminChange', change.kind);
   const toast = useToast();
-  const { now } = useTimeRange();
+  const clock = useClock();
   const [reason, setReason] = useState('');
   const [hours, setHours] = useState('24');
   const h = Number.parseInt(hours, 10);
@@ -78,7 +79,7 @@ export function RequestChangeDialog({
   const submit = async () => {
     if (!ok) return;
     try {
-      const expires = new Date(now + h * 3_600_000).toISOString();
+      const expires = new Date(clock() + h * 3_600_000).toISOString();
       const r = await request.run(change, reason.trim(), h === 24 ? null : expires);
       toast.show({
         title: 'Change requested',

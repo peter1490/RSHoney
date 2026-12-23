@@ -67,7 +67,30 @@ channel-binding data), `credential` (`rsh_base::CapturedCredential` + decision +
 `login_complete`, `statement` (raw, normalised, classification, outcome), `miss` (raw,
 normalised, literal-normalised, bound parameters, full session state), `prepared`, `bound`,
 `function_call`, `setting_changed`, `upload_start`/`upload` (origin, SHA-256, size, stored,
-truncated), `anomaly`, `timeout`, `session_end`.
+truncated), `anomaly`, `timeout`, `unanswered`, `session_end`.
+
+A statement's outcome is `not_run` when it was received and not run: an earlier statement of
+the same `Query` failed, the message was skipped after an error in the extended protocol, or
+the client was gone.
+
+### A client that leaves
+
+A client may send everything at once and close, or reset. A reply that cannot be written does
+not end the session: `unanswered` is emitted before the first record of what follows, and what
+had been sent is read and recorded, within `limits.close_grace_ms` (default 2000) and
+`limits.close_grace_bytes` (default 256 KiB). Nothing is written, asked of the responder or
+applied:
+
+- statements are `not_run`; `Parse` keeps the statement so that `Bind` values are recorded. A
+  statement of the extended protocol is recorded once: at its `Execute`, or, never executed, at
+  the end of the session;
+- a `function_call` says `answered: false`; `COPY` data is kept as one upload;
+- passwords are reported as credentials, and uploads are kept;
+- an unfinished `Query` or `Parse` is recorded with an `anomaly` (`malformed`);
+- an authentication round that would need an answer from the client ends the exchange.
+
+When the server ends the session itself, what it had already received behind the startup is
+recorded the same way, without reading more.
 
 Modules shared verbatim with `rsh-proto-mysql`: `sqltok` (tolerant tokenizer with
 `Dialect::POSTGRES`/`MYSQL`, statement splitter, normaliser), `template`, `upload`,
@@ -87,7 +110,7 @@ Modules shared verbatim with `rsh-proto-mysql`: `sqltok` (tolerant tokenizer wit
 | `settings` | Every GUC the decoy knows: templated initial value (per user: `per_user`), read-only, reported, error for `SET` (`set_error`, unless `startup_allowed` at startup), error for roles not in `superusers` (`non_superuser_error`) and for their `SHOW` (`show_error`), keyword grammar (`keywords`: slots, canonical spellings, implied values, invalid / syntax / conflict errors) |
 | `superusers`, `custom_settings` | Roles with the superuser attribute; whether dotted (extension) setting names are accepted |
 | `databases`, `database_errors` | Databases that exist; databases refused after authentication, with their error |
-| `limits` | Message size per type class, auth message size and its own action (`auth_oversized`), oversized action, engine buffer bound and whether a message over it but within the product limit is drained (`engine_drain`), startup options, fields, statements per query, tokens, prepared statements, portals, upload cap, total input, event text size |
+| `limits` | Message size per type class, auth message size and its own action (`auth_oversized`), oversized action, engine buffer bound and whether a message over it but within the product limit is drained (`engine_drain`), startup options, fields, statements per query, tokens, prepared statements, portals, upload cap, total input, event text size, `close_grace_ms` and `close_grace_bytes` (what is still read from a client that left) |
 | `timeouts` | Authentication, idle, idle-in-transaction (each with optional error), session |
 | `pacing` | Delay before AuthenticationOk, after a failure, per query (range) |
 | `clock` | UTC offset for `{now:…}` |
@@ -255,6 +278,11 @@ result is sent at Parse.
 
 ## Known gaps
 
+- A client that left: only the byte budget and a zero time budget are tested, not the passing
+  of the deadline during a drain, nor what is recorded behind a session the server ends. A
+  client that stays but never reads may see the connection close up to `close_grace_ms` later.
+- Input that the network had not delivered when a connection was reset is lost.
+- Statements past `limits.max_statements` in one query are only counted.
 - A `Query` of several statements is answered statement by statement. PostgreSQL parses the
   whole string first, so a syntax error in a later statement stops the earlier ones there but
   not here.

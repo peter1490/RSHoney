@@ -57,6 +57,10 @@ let mut s = ShellSession::cmd(cmd, CmdPersona { facts, user, cwd, uid, gid },
 s.run(reader, writer).await -> SessionSummary      // interactive (PTY) or line mode
 s.serve(io: impl rsh_base::Io).await -> SessionSummary
 s.exec(b"uname -a").await -> ExecResult            // SSH exec / webshell: stdout, stderr, status, timed chunks
+s.exec_with_input(b"cat > x", stdin, stdout, stderr).await -> ExecResult
+                                                   // SSH exec with its input; writes the output itself
+s.outlive(departed_rx);                               // work on after the client left
+s.allow_input(Box::new(allowance));                   // account for the input held
 s.summary(); s.into_fs() -> Option<Box<dyn ShellFs>> // persist the actor's filesystem
 
 // Hooks (all async except honeytokens)
@@ -198,6 +202,7 @@ CompletionResult { erase, insert, listing, bell }
   - `<cmd>.delay_ms` and `<cmd>.jitter_ms`;
   - `printf.assign` (bash's `printf -v`), `readonly_exits` (whether a refused assignment ends the shell; default true);
   - `getopts.early_optind`, `getopts.optarg_empty` (what `dash` does and `bash` does not);
+  - `<name>.script_input`: how a child shell invoked as `<name>` takes a script from the client's input, `block` (default, as `dash`) or `line` (as `bash`);
   - `date.format`, `dd.bytes_per_second` (the speed `dd` claims), `ulimit.values` (letter to value), `ulimit.max` (letter to the highest value it may be set to), `alias.in_scripts` (default true, as `ash`; `bash` scripts do not expand aliases).
 
 **Other settings**
@@ -300,12 +305,29 @@ A Unix shell session keeps reading while a typed command is unfinished (open quo
 
 At the end of input, and at `^D` typed at a continuation prompt, the command is read as it stands (a syntax error, or a here-document ended early); `^D` leaves the session open. A session that ends any other way (dropped connection, idle timeout, a limit) runs nothing: the text is reported as a `CommandLine` with the error `unfinished`, with the downloads written in it.
 
+## Standard input of `exec`
+
+`exec_with_input` gives a command what the client sends (`ssh host 'cat > x'`, `ssh host sh < script`). The bytes are taken only as commands ask for them, block by block as they arrive, so what is left in the reader afterwards was read by nothing.
+
+- `cat` writes each block to the session as it arrives; redirected, piped or captured, it reads to the end first.
+- `read` takes one line, `head` the blocks that hold what it shows (`head -c` exactly that), the other filters everything.
+- `sh` (also `sh -s -- a b`, `/bin/sh`, `exec sh`) reads its script a block at a time and runs each command as soon as it is complete: with the whole script in one block, a `read` or `cat` inside finds nothing left, as with `dash`. With `<name>.script_input: line` it reads a line at a time, and the commands get what follows: `bash` reads so on the reference, and no captured shell dialect sets it yet. A line ending in a backslash waits for the next one. A command that is not finished (a here-document, a quote, a compound) waits whole, however many blocks it takes, while the complete commands above it run; past `max_file_bytes` the shell is killed and runs none of it. It stops at a syntax error, `exit`, or `sh -e`'s first failure; what it did not read stays in the input.
+- A command that reads nothing (`true`, `sh -c 'echo c'`) leaves the input untouched.
+- What a command takes is charged to the line's and the session's memory budget, and `cat` to the client stops reading once `max_output_bytes` is spent. An input without end ends the command.
+- A here-document or here-string is data for a command and is bounded as a file is. A word, a `$(…)` or a `read` line longer than `max_variable_bytes` (256 KiB) ends the command line as killed; a pattern is matched as far as it is held, and a value made longer by `+=` is kept as its first part.
+- A command holds at most `max_file_bytes` of input. From a longer one, `cat`, `tee`, `head` and `dd` fail where they write; anything else that would count, search or change a part of it ends as killed. `wc` and the checksum tools measure the bytes as they arrive and hold none, so their results are of everything or, past the memory budget, not given.
+- `/dev/stdin`, `/dev/fd/0` and `/proc/self/fd/0` are the input, to read (`cat`, `md5sum`, `dd if=`, `sh`, `.`, `<`); what is redirected to them is dropped. On the reference `cp /dev/stdin f` makes `f` with mode 0600, the pipe's; here it gets a new file's mode. Whether the names are listed is the filesystem manifest's to say.
+- A caller that accounts for input across sessions passes an `InputAllowance` to `allow_input`: it is asked before input is held (a file in the making, a script, typed lines), and released when the command line ends. Refused, the line ends as killed. Tools that only measure, and `cat` to the client, ask for nothing.
+- With a pseudo-terminal, lines go through the line discipline (echo, `^C`, `^D`). The end of the client's bytes is a hang-up: the command reading keeps what it got and nothing after it runs.
+
+A write that fails ends no work. To keep a command's effects when the client leaves, end its input, call `outlive` with a signal and give it, and wait for the command instead of dropping its future: from then nothing is slept or written, and the work goes on under the same budgets. The caller bounds the time. The reference does this without a terminal, with one difference: there a builtin that writes after the client left kills the shell (`SIGPIPE`; an external command only dies itself), where here the rest of the script runs, because what the client started is what a decoy wants to see.
+
 ## Limits and hostile input
 
 `Limits` bounds:
 
 - line length (`max_line_bytes` at a terminal, `max_plain_line_bytes` without one, where nothing cuts a line on a real system; the rest of a longer line is dropped with a `line_truncated` anomaly), pending input (`max_pending_input`; a here-document being typed may reach `max_plain_line_bytes`) and history;
-- output per response, and what a command substitution, a pipe or a redirection collects (cut with an `output_truncated` anomaly);
+- output per response (`max_output_bytes`); what a command substitution, a pipe or a redirection collects is held up to `max_file_bytes` instead (cut either way with an `output_truncated` anomaly). A redirection or `tee` whose output does not fit writes what fits and fails as on a full disk: the dialect's `write_error` text where it has one, else the shell's `no_space`. OpenSSH's reference prints `cat: write error: No space left on device`, status 1 (observed on `/dev/full`);
 - tokens and commands per line (`max_tokens`, `max_commands_per_line`; scripts, here-documents given to a shell and commands without a terminal have `max_script_tokens` and `max_script_commands`), nesting of `$(…)`, scripts and commands that run commands, and commands one line runs (`max_script_commands`);
 - downloads one line may ask the fetch hook for (`max_fetches_per_line`);
 - work and bytes built, per line (`max_line_work`, `max_line_memory`) and per session (`max_session_work`, `max_session_memory`);
@@ -332,7 +354,7 @@ They assert no panic, bounded output, and termination within a time bound. Runaw
 
 ## Verified against a real system vs not
 
-**No product dialect in this crate is verified against a reference system.** The Unix shell language is compared with real shells: `tests/differential.rs` runs 462 fixed scripts (written for the test; never attacker text), 851 comparisons in all, through `/bin/sh` or `bash` in an empty directory and through the emulator, and compares output and exit status. It covers the language, not any product's error texts: those come from the dialect. The `cmd` flavour has **no** such comparison: no Windows system was available.
+**No product dialect in this crate is verified against a reference system.** What `exec` commands read from the client was observed on OpenSSH 10.0p1 (Debian 13.4: `dash` as `sh`, `bash` as login shell, `ssh host <command>` with piped input, with and without `-tt`); `tests/exec_input.rs` follows those observations with the illustrative dialect's texts. The Unix shell language is compared with real shells: `tests/differential.rs` runs 462 fixed scripts (written for the test; never attacker text), 851 comparisons in all, through `/bin/sh` or `bash` in an empty directory and through the emulator, and compares output and exit status. It covers the language, not any product's error texts: those come from the dialect. The `cmd` flavour has **no** such comparison: no Windows system was available.
 
 **Which shells are the reference.** The emulator is written for a Linux one: dash as `/bin/sh`, bash 5 or later and GNU utilities (awk: `mawk` or GNU awk). The test asks the host (`tests/differential/reference.rs`): what `/bin/sh` resolves to, bash's version, what each utility's `--version` says, all with the scripts' `PATH` (`/usr/bin:/bin`). The operating system's name decides nothing.
 
@@ -375,6 +397,7 @@ Mechanisms whose real-world behaviour is assumed rather than captured:
 - **Utilities, not done:** `sed` `y w r n N D P G H g h x b t : {}` and the addresses `first~step`, `addr,+N`; `dd` `iflag`/`oflag` (so `skip_bytes` is not honoured) and other conversions; `xargs -L -P -E`; `date -d -s -r`; `od` formats of other sizes; `hexdump -e` and its default layout without `-C`; `ulimit` hard and soft limits apart.
 - **Interruption** works while a command's delays elapse and while a command reads the terminal, only through the session's `TermIo` (`Interaction::flush`/`read_input`); other `Interaction` implementations keep the old buffered behaviour. Type-ahead typed during a delay is buffered (bounded by `max_pending_input`) and discarded on `^C`.
 - **Missing options.** `ln` without `-s` makes hard links only through a `ShellFs` whose `supports_links()` is true (`MemFs` does: names share content and metadata, `nlink` follows `ln`, `rm` and rename-over, directories are refused; other implementations keep the miss until they implement `link`); `ls -l` and `stat` show link counts. `stat` (`-L`, `-c`, `--printf`, `-t` via option `stat.terse_format`, default layout from text `stat.default`, times through option `stat.time_format`) has no `%C`, `%m`, `%W` birth times or file-system mode (`-f`). awk is a bounded interpreter (`shell::awk`: patterns and ranges, `BEGIN`/`END`, fields and `NF`/`NR`/`FNR`/`FS`/`OFS`/`ORS`/`RS`, scalars and arrays, `if`/`while`/`do`/`for`/`for-in`, `printf`, `length` `substr` `index` `split` `sub` `gsub` `match` `sprintf` `tolower` `toupper` and the math functions) under `max_awk_steps`, `max_awk_entries` and `max_awk_memory`; user functions, `getline` from the input or a file, and `close` work; still misses: output redirection and pipes (`cmd | getline` too), `system`, `nextfile`; regexes are Rust syntax (`\<`, intervals on `{` edge cases differ), strings are bytes (C locale), `rand` is a fixed sequence. `cp` copies symbolic links inside trees as links and does not support `-L`/`-H`.
+- **Standard input of `exec`.** Only `cat` writes while its input still arrives: a file it writes (`cat > x`) appears when the input ends, and `sh -c cat` or `cat | grep x` answer at the end. `ssh -tt host sh` reads typed lines without a prompt. A client that ends its input on a pseudo-terminal without leaving is treated as gone, where OpenSSH keeps the command waiting. `sudo`, `su` and other prompts read nothing without a pseudo-terminal. Network CLI and `cmd` engines read no input.
 - **Uploads.** `curl -F` (multipart forms) carries no body; `-d @-`, `-T -` and `--post-file=-` read the command's standard input only when it is piped.
 - **CLI.** Multi-word abbreviation tables (`sh ip int br` style shortcuts) depend on the tree being captured with those keywords. Per-mode history (`terminal.history.per_mode`) has no `show history` command.
 - **The engine's `ShellFs` is synchronous.** The `rsh-vfs` adapter must load the actor's overlay before the session and persist it after (`ShellSession::into_fs`).

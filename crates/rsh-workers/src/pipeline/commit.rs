@@ -158,6 +158,13 @@ impl Committer {
                         self.published_at.push((p, event.timestamp));
                     }
                     self.count_event(&event, &item);
+                    // A request the decoy's profile missed: counted into a miss record.
+                    if let Some(miss) = crate::misses::sighting(&item.key, &event) {
+                        item.derived.push(Derived::stored(
+                            format!("{}/miss", item.key),
+                            DerivedRecord::Miss(Box::new(miss)),
+                        ));
+                    }
                     self.events.push(StoredEvent {
                         key: item.key.clone(),
                         event,

@@ -4,7 +4,8 @@ mod common;
 
 use common::*;
 use rsh_alert::{
-    AlertAction, EngineConfig, MaintenanceSpec, Millis, MuteScope, MuteSpec, Severity, Timestamp,
+    AlertAction, EngineConfig, MaintenanceSpec, Millis, MuteScope, MuteSpec, NotifyReason,
+    Severity, Timestamp,
 };
 use rsh_base::Env;
 use serde_json::{Value, json};
@@ -100,7 +101,188 @@ fn mute(id: &str, scope: MuteScope, expires_in_s: i64, env: &rsh_base::TestEnv) 
         starts_at: None,
         expires_at: Timestamp(now(env).0 + expires_in_s * 1000),
         max_severity: None,
+        silent: false,
     }
+}
+
+#[test]
+fn a_silent_mute_keeps_the_alert_and_notifies_nobody() {
+    let env = env();
+    let mut e = default_engine(env.clone());
+    let mut m = mute("quiet", MuteScope::Global, 3600, &env);
+    m.silent = true;
+    e.add_mute(m).unwrap();
+    let a = e.process(&ev(&env, exploit_from("unknown")));
+    let opened: Vec<_> = a
+        .iter()
+        .filter_map(|x| match x {
+            AlertAction::Opened { alert, routes } => Some((alert.silenced, routes.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, vec![(true, 0)]);
+    assert!(suppressed(&a).is_empty());
+    assert_eq!(e.open_alerts().len(), 1);
+}
+
+#[test]
+fn an_alert_notifies_again_once_its_silent_mute_ran_out() {
+    let env = env();
+    let mut e = default_engine(env.clone());
+    let mut m = mute("quiet", MuteScope::Global, 60, &env);
+    m.silent = true;
+    e.add_mute(m).unwrap();
+    e.process(&ev(&env, exploit_from("unknown")));
+    env.advance(std::time::Duration::from_secs(3600));
+    let a = e.process(&ev(&env, exploit_from("unknown")));
+    let notified = a.iter().any(|x| {
+        matches!(x, AlertAction::Updated { alert, routes, renotified: true }
+            if !alert.silenced && !routes.is_empty())
+    });
+    assert!(notified, "{a:?}");
+}
+
+/// A rule that deduplicates by decoy, so that one alert holds the firings of many sources.
+fn by_decoy(renotify: &str) -> String {
+    format!(
+        r#"
+  - id: t.hit
+    version: 1
+    severity: high
+    title: "hit on {{{{rshoney.decoy.id}}}}"
+    when: {{ field: kind, eq: hit }}
+    dedup: {{ by: [rshoney.decoy.id] }}
+    renotify: {renotify}
+    auto_close: 2h
+"#
+    )
+}
+
+fn hit(src: &str) -> Value {
+    json!({"kind": "hit", "source": {"ip": src}, "rshoney": {"decoy": {"id": "dcy_1"}}})
+}
+
+/// A silent mute of the source `src`, or of everything.
+fn quiet(src: Option<&str>, secs: i64, env: &rsh_base::TestEnv) -> MuteSpec {
+    let mut m = mute("quiet", MuteScope::Global, secs, env);
+    m.silent = true;
+    m.when = src.map(|s| json!({"field": "source.ip", "eq": s}));
+    m
+}
+
+/// The destinations and reasons an action was routed to.
+fn told(actions: &[AlertAction]) -> Vec<NotifyReason> {
+    let mut r: Vec<NotifyReason> = actions
+        .iter()
+        .flat_map(|a| a.routes().iter().map(|r| r.reason))
+        .collect();
+    r.sort_unstable();
+    r.dedup();
+    r
+}
+
+const MUTED: &str = "192.0.2.1";
+const OTHER: &str = "192.0.2.2";
+
+#[test]
+fn a_silent_mute_of_one_source_hides_no_other() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m, 1h]")), env.clone());
+    e.add_mute(quiet(Some(MUTED), 86_400, &env)).unwrap();
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    assert_eq!(e.open_alerts()[0].notifications, 0, "nobody was told");
+    advance(&env, 60);
+    // The first firing the mute does not cover is the alert's first notification.
+    let a = e.process(&ev(&env, hit(OTHER)));
+    assert_eq!(told(&a), vec![NotifyReason::Opened], "{a:?}");
+    match &a[0] {
+        AlertAction::Updated {
+            alert, renotified, ..
+        } => {
+            assert!(*renotified && !alert.silenced);
+            assert_eq!(alert.notifications, 1);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
+fn a_long_silent_mute_delays_nothing_after_it() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m, 1h, 6h, 24h]")), env.clone());
+    e.add_mute(quiet(None, 6 * 3600, &env)).unwrap();
+    for _ in 0..36 {
+        assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+        assert!(told(&e.tick(env.now())).is_empty());
+        advance(&env, 600);
+    }
+    let a = e.process(&ev(&env, hit(MUTED)));
+    assert_eq!(told(&a), vec![NotifyReason::Opened], "{a:?}");
+    // The schedule starts from that notification.
+    advance(&env, 600);
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    advance(&env, 300);
+    assert_eq!(told(&e.tick(env.now())), vec![NotifyReason::Renotified]);
+}
+
+#[test]
+fn an_alert_that_never_renotifies_is_still_told_of_after_its_mute() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[]")), env.clone());
+    e.add_mute(quiet(None, 60, &env)).unwrap();
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    advance(&env, 120);
+    assert!(told(&e.tick(env.now())).is_empty());
+    let a = e.process(&ev(&env, hit(MUTED)));
+    assert_eq!(told(&a), vec![NotifyReason::Opened], "{a:?}");
+    advance(&env, 3600);
+    assert!(
+        told(&e.process(&ev(&env, hit(MUTED)))).is_empty(),
+        "never again"
+    );
+}
+
+#[test]
+fn a_muted_firing_hides_neither_what_is_pending_nor_the_closing() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m, 1h]")), env.clone());
+    e.add_mute(quiet(Some(MUTED), 86_400, &env)).unwrap();
+    assert_eq!(
+        told(&e.process(&ev(&env, hit(OTHER)))),
+        vec![NotifyReason::Opened]
+    );
+    advance(&env, 60);
+    assert!(
+        told(&e.process(&ev(&env, hit(OTHER)))).is_empty(),
+        "not due"
+    );
+    advance(&env, 60);
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    // The other source's firing still waits, whatever the latest one was.
+    advance(&env, 900);
+    let a = e.tick(env.now());
+    assert_eq!(told(&a), vec![NotifyReason::Renotified], "{a:?}");
+    assert!(!a[0].alert().unwrap().silenced);
+    // Only muted firings since: nothing more to say, but who was told it opened is told it
+    // closed.
+    advance(&env, 60);
+    assert!(told(&e.process(&ev(&env, hit(MUTED)))).is_empty());
+    advance(&env, 3600);
+    assert!(told(&e.tick(env.now())).is_empty());
+    advance(&env, 3 * 3600);
+    assert_eq!(told(&e.tick(env.now())), vec![NotifyReason::Closed]);
+}
+
+#[test]
+fn an_alert_nobody_was_told_of_closes_quietly() {
+    let env = env();
+    let mut e = engine(pack(&by_decoy("[15m]")), env.clone());
+    e.add_mute(quiet(None, 86_400, &env)).unwrap();
+    e.process(&ev(&env, hit(MUTED)));
+    advance(&env, 3 * 3600);
+    let a = e.tick(env.now());
+    assert_eq!(kinds(&a), vec!["closed"]);
+    assert!(told(&a).is_empty());
 }
 
 #[test]
@@ -298,4 +480,155 @@ fn config_with_invalid_suppression_is_rejected_with_location() {
         err.to_string().contains("suppression_lists[0].when.equals"),
         "{err}"
     );
+}
+
+/// Two rules of one exclusive group.
+const GROUP: &str = r#"
+  - {id: x.high, version: 1, severity: high, exclusive: g, title: h, when: {field: k, eq: 1}}
+  - {id: x.low, version: 1, severity: low, exclusive: g, title: l, when: {field: k, exists: true}}
+"#;
+
+/// A silent mute of the rule `rule`.
+fn quiet_rule(rule: &str, env: &rsh_base::TestEnv) -> MuteSpec {
+    let mut m = mute("quiet", MuteScope::Rules(vec![rule.into()]), 3600, env);
+    m.silent = true;
+    m
+}
+
+/// `(rule, told)` of the alerts opened: not silenced, and counted as notified.
+fn told_of(actions: &[AlertAction]) -> Vec<(String, bool)> {
+    let mut v: Vec<(String, bool)> = actions
+        .iter()
+        .filter_map(|a| match a {
+            AlertAction::Opened { alert, .. } => Some((
+                alert.rule_id.clone(),
+                !alert.silenced && alert.notifications == 1,
+            )),
+            _ => None,
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn a_silent_mute_of_the_severe_rule_of_a_group_hides_no_other() {
+    let env = env();
+    let mut e = engine(pack(GROUP), env.clone());
+    e.add_mute(quiet_rule("x.high", &env)).unwrap();
+    // Within one event: the muted rule is raised and tells nobody; the other one does.
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(
+        told_of(&a),
+        vec![("x.high".to_owned(), false), ("x.low".to_owned(), true)],
+        "{a:?}"
+    );
+    assert_eq!(e.stats().superseded, 0);
+    // Across events: the muted alert, open, supersedes nothing that is told.
+    let a = e.process(&ev(&env, json!({"k": 2, "source": {"ip": "192.0.2.9"}})));
+    assert_eq!(told_of(&a), vec![("x.low".to_owned(), true)], "{a:?}");
+    advance(&env, 60);
+    assert!(
+        !e.process(&ev(&env, json!({"k": 1})))
+            .iter()
+            .any(|a| matches!(a, AlertAction::Closed { .. })),
+        "a muted firing closes no alert that was told"
+    );
+    assert_eq!(e.open_alerts().len(), 3);
+}
+
+#[test]
+fn a_silent_mute_of_the_group_leaves_one_alert() {
+    let env = env();
+    let mut e = engine(pack(GROUP), env.clone());
+    let mut m = quiet_rule("x.high", &env);
+    m.scope = MuteScope::Global;
+    e.add_mute(m).unwrap();
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(told_of(&a), vec![("x.high".to_owned(), false)], "{a:?}");
+    assert!(e.process(&ev(&env, json!({"k": 2}))).is_empty());
+    assert_eq!(e.open_alerts().len(), 1);
+}
+
+#[test]
+fn once_the_mute_is_over_the_severe_rule_supersedes_again() {
+    let env = env();
+    let mut e = engine(pack(GROUP), env.clone());
+    e.add_mute(quiet_rule("x.high", &env)).unwrap();
+    e.process(&ev(&env, json!({"k": 1})));
+    assert_eq!(e.open_alerts().len(), 2);
+    advance(&env, 7200);
+    let a = e.process(&ev(&env, json!({"k": 1})));
+    assert!(
+        a.iter()
+            .any(|a| matches!(a, AlertAction::Closed { alert, .. } if alert.rule_id == "x.low")),
+        "{a:?}"
+    );
+}
+
+/// Two rules of one exclusive group, one alert per vulnerability, in either order.
+fn one_activity(severe_first: bool) -> String {
+    let rule = |id: &str, severity: &str| {
+        format!(
+            "  - {{id: {id}, version: 1, severity: {severity}, exclusive: g, title: t, \
+             dedup: {{by: [vuln]}}, when: {{field: vuln, exists: true}}}}\n"
+        )
+    };
+    let (high, low) = (rule("x.high", "high"), rule("x.low", "low"));
+    if severe_first {
+        format!("{high}{low}")
+    } else {
+        format!("{low}{high}")
+    }
+}
+
+/// How often the alerts of `rule` were opened and closed.
+fn opened_and_closed(actions: &[AlertAction], rule: &str) -> (usize, usize) {
+    let mut n = (0, 0);
+    for a in actions {
+        match a {
+            AlertAction::Opened { alert, .. } if alert.rule_id == rule => n.0 += 1,
+            AlertAction::Closed { alert, .. } if alert.rule_id == rule => n.1 += 1,
+            _ => {}
+        }
+    }
+    n
+}
+
+#[test]
+fn a_severe_rule_muted_for_one_source_does_not_make_the_lower_one_flap() {
+    for (severe_first, muted_first) in [(true, true), (true, false), (false, true), (false, false)]
+    {
+        let case = format!("severe first {severe_first}, muted first {muted_first}");
+        let env = env();
+        let mut e = engine(pack(&one_activity(severe_first)), env.clone());
+        let mut m = quiet_rule("x.high", &env);
+        m.when = Some(json!({"field": "source.ip", "eq": "192.0.2.1"}));
+        e.add_mute(m).unwrap();
+        let from = |env: &rsh_base::TestEnv, muted: bool| {
+            let ip = if muted { "192.0.2.1" } else { "192.0.2.2" };
+            ev(env, json!({"vuln": "v1", "source": {"ip": ip}}))
+        };
+
+        let mut actions = Vec::new();
+        for n in 0..20 {
+            actions.extend(e.process(&from(&env, (n % 2 == 0) == muted_first)));
+            advance(&env, 1);
+        }
+        // Told of the lower rule once, before anybody was told of the severe one.
+        let low = usize::from(muted_first);
+        assert_eq!(opened_and_closed(&actions, "x.low"), (low, low), "{case}");
+        assert_eq!(opened_and_closed(&actions, "x.high"), (1, 0), "{case}");
+
+        // Nothing unmuted for longer than the re-notification interval: the mute hides what
+        // it matches and no more, so the lower rule speaks for the muted source.
+        advance(&env, 16 * 60);
+        let a = e.process(&from(&env, true));
+        assert_eq!(opened_and_closed(&a, "x.low"), (1, 0), "{case}: {a:?}");
+        // The severe one is heard again, and supersedes it.
+        let a = e.process(&from(&env, false));
+        assert_eq!(opened_and_closed(&a, "x.low"), (0, 1), "{case}: {a:?}");
+        let a = e.process(&from(&env, true));
+        assert_eq!(opened_and_closed(&a, "x.low"), (0, 0), "{case}: {a:?}");
+    }
 }

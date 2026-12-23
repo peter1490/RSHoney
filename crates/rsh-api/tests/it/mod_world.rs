@@ -437,6 +437,7 @@ async fn content_generation_is_queued_and_builder_findings_block_deployment() {
         world_revision: jobs[0].world_revision,
         job: jobs[0].id,
         frozen_sha256: Sha256Digest::of(b"frozen"),
+        frozen_bytes: Some(6),
         generated_at: common::env_now(&h.env),
         counts: [("mailboxes".to_owned(), 400u64)].into_iter().collect(),
         findings: vec![WorldFinding {

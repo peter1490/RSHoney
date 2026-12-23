@@ -51,7 +51,8 @@ pub struct DocPut {
 /// The generic document of `d` (none for pipeline events).
 pub fn doc_of(d: &Derived) -> Option<DocPut> {
     let (kind, entity, mode) = match &d.record {
-        DerivedRecord::Event(_) => return None,
+        // Misses are counted into records of their own (see `StoreDerivedSink`).
+        DerivedRecord::Event(_) | DerivedRecord::Miss(_) => return None,
         DerivedRecord::Session(s) => (
             DocKind::Session,
             format!("session:{}", s.summary.session_id),
@@ -126,6 +127,10 @@ pub struct AlertSpec {
     pub occurrences: i64,
     /// Sessions (bounded).
     pub sessions: Vec<String>,
+    /// How many sessions the alert is known to have.
+    pub sessions_total: i64,
+    /// `sessions` does not hold every one.
+    pub sessions_cut: bool,
     /// Source addresses (bounded).
     pub sources: Vec<String>,
     /// Actors, cluster identifiers (bounded).
@@ -200,6 +205,75 @@ pub struct CampaignSpec {
     pub tags: Vec<String>,
 }
 
+/// What a campaign holds now, as the cluster stage says after dividing it or joining
+/// another into it: the row's state and its membership are replaced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CampaignStateSpec {
+    /// Name (cluster campaign identifier).
+    pub name: String,
+    /// When the change happened.
+    pub at: Timestamp,
+    /// Still active.
+    pub ongoing: bool,
+    /// Start.
+    pub first_seen: Timestamp,
+    /// Latest activity.
+    pub last_seen: Timestamp,
+    /// Themes, as tags; they replace the row's.
+    pub themes: Vec<String>,
+    /// Actor (cluster identifier) and role of each member.
+    pub members: Vec<(String, String)>,
+    /// `members` lists every member: stored ones it does not name are removed.
+    pub complete: bool,
+    /// Key of the record that says so.
+    pub evidence: String,
+}
+
+/// Most members read from one campaign's state.
+const MAX_CAMPAIGN_MEMBERS: usize = 4096;
+/// Most campaigns read from one change.
+const MAX_CAMPAIGN_STATES: usize = 64;
+
+/// A campaign role as the stage writes it; `participant` for anything else.
+fn role_name(v: Option<&Value>) -> String {
+    v.and_then(Value::as_str)
+        .filter(|r| r.len() <= 32 && r.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .unwrap_or("participant")
+        .to_owned()
+}
+
+fn campaign_state(v: &Value, at: Timestamp, key: &str) -> Option<CampaignStateSpec> {
+    let name = v.get("campaign").and_then(Value::as_str).and_then(ident)?;
+    let time = |field: &str| {
+        v.get(field)
+            .and_then(Value::as_u64)
+            .and_then(|ms| i64::try_from(ms).ok())
+            .and_then(Timestamp::from_unix_millis)
+    };
+    let list = |field: &str| v.get(field).and_then(Value::as_array).into_iter().flatten();
+    Some(CampaignStateSpec {
+        name,
+        at,
+        ongoing: v.get("ongoing").and_then(Value::as_bool)?,
+        first_seen: time("started")?,
+        last_seen: time("last_seen")?,
+        themes: list("themes")
+            .filter_map(theme_tag)
+            .take(MAX_TAGS)
+            .collect(),
+        members: list("members")
+            .filter_map(|m| {
+                let actor = m.get("actor").and_then(Value::as_str).and_then(ident)?;
+                Some((actor, role_name(m.get("role"))))
+            })
+            .take(MAX_CAMPAIGN_MEMBERS)
+            .collect(),
+        complete: v.get("complete").and_then(Value::as_bool).unwrap_or(false)
+            && list("members").count() <= MAX_CAMPAIGN_MEMBERS,
+        evidence: bounded(key, MAX_TEXT),
+    })
+}
+
 /// An `actor_links` row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct LinkSpec {
@@ -249,6 +323,11 @@ pub enum Projection {
     Actor(ActorSpec),
     /// `campaigns`.
     Campaign(CampaignSpec),
+    /// `campaigns` and the `actor_links` of one campaign, replaced.
+    CampaignState(Box<CampaignStateSpec>),
+    /// The `actor_links` of a campaign that another one took in, removed: its members are the
+    /// other's. Its row stays.
+    CampaignAbsorbed(String),
     /// `actor_links`.
     ActorLink(LinkSpec),
     /// `objects`.
@@ -277,7 +356,9 @@ impl Projection {
             Projection::Indicator(_) => "published_indicators",
             Projection::TokenTrip(_) => "honeytoken_trips",
             Projection::Actor(_) => "actors",
-            Projection::Campaign(_) => "campaigns",
+            Projection::Campaign(_)
+            | Projection::CampaignState(_)
+            | Projection::CampaignAbsorbed(_) => "campaigns",
             Projection::ActorLink(_) => "actor_links",
             Projection::Object(_) => "objects",
             Projection::Session(_) => "sessions",
@@ -431,6 +512,13 @@ fn alert(a: &crate::records::AlertRecord) -> Option<AlertSpec> {
             .filter_map(|s| ident(s))
             .take(MAX_LISTED)
             .collect(),
+        sessions_total: i64::try_from(
+            a.sessions_total
+                .unwrap_or(0)
+                .max(u64::try_from(a.sessions.len()).unwrap_or(u64::MAX)),
+        )
+        .unwrap_or(i64::MAX),
+        sessions_cut: a.sessions_cut || a.sessions.len() > MAX_LISTED,
         sources: a
             .sources
             .iter()
@@ -637,14 +725,7 @@ fn cluster(f: &FindingRecord, key: &str) -> Vec<Projection> {
         }
         "campaign_actor_joined" => {
             if let (Some(name), Some(a)) = (s("campaign"), s("actor")) {
-                let role = d
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .filter(|r| {
-                        r.len() <= 32 && r.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
-                    })
-                    .unwrap_or("participant")
-                    .to_owned();
+                let role = role_name(d.get("role"));
                 out.push(Projection::Campaign(CampaignSpec {
                     name: name.clone(),
                     status: None,
@@ -683,6 +764,19 @@ fn cluster(f: &FindingRecord, key: &str) -> Vec<Projection> {
             }
         }
         _ => {}
+    }
+    // A campaign that was divided, or that took another one in: its members are what the
+    // cluster stage says they are now.
+    if matches!(ty, "campaign_split" | "campaign_ended") {
+        let states = d.get("campaigns").and_then(Value::as_array);
+        for c in states.into_iter().flatten().take(MAX_CAMPAIGN_STATES) {
+            if c.get("merged_into").is_some() {
+                let name = c.get("campaign").and_then(Value::as_str).and_then(ident);
+                out.extend(name.map(Projection::CampaignAbsorbed));
+            } else if let Some(state) = campaign_state(c, at, key) {
+                out.push(Projection::CampaignState(Box::new(state)));
+            }
+        }
     }
     out
 }

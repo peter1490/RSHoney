@@ -30,7 +30,7 @@
 #   lab/out/candidates/<name>/compose.yaml, target.yaml (lab/corpus/FORMAT.md §3) and
 #   ports.txt.
 # A replica of a bundle to put behind it:
-#   rsh-lab serve --bundle <bundle> --tls-persona <persona.yaml>   (prints its ports)
+#   rsh-lab serve-bundle --bundle <bundle> --tls-persona <persona.yaml>   (prints its ports)
 #
 # Names: references are rshlab-<ref>, engine crates use their crate name, candidates are
 # rshlab-cand-<name> and live under lab/out/candidates/, so none can collide. No reference is

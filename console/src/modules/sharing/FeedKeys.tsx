@@ -7,7 +7,7 @@ import { KeyRound } from 'lucide-react';
 import { useState } from 'react';
 import { fieldErrorsOf } from '@/api';
 import type { FeedDetail, FeedKeyView } from '@/api/schemas';
-import { useTimeRange } from '@/app/time';
+import { useClock, useNowTicking } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Badge,
@@ -39,7 +39,7 @@ export function FeedKeys({ feed }: { feed: FeedDetail }) {
   const access = useOperationAccess('listFeedKeys');
   const createAccess = useOperationAccess('createFeedKey');
   const revokeAccess = useOperationAccess('revokeFeedKey');
-  const { now } = useTimeRange();
+  const now = useNowTicking();
   const keys = useFeedKeys(feed.id, access.allowed);
   const revoke = useRevokeFeedKey();
   const [creating, setCreating] = useState(false);
@@ -117,7 +117,7 @@ export function FeedKeys({ feed }: { feed: FeedDetail }) {
           </div>
         </div>
       )}
-      {creating && <CreateKeyDialog feed={feed} now={now} onClose={() => setCreating(false)} />}
+      {creating && <CreateKeyDialog feed={feed} onClose={() => setCreating(false)} />}
       {revoking && (
         <ConfirmDialog
           title={`Revoke ${revoking.name}`}
@@ -135,15 +135,8 @@ export function FeedKeys({ feed }: { feed: FeedDetail }) {
   );
 }
 
-function CreateKeyDialog({
-  feed,
-  now,
-  onClose,
-}: {
-  feed: FeedDetail;
-  now: number;
-  onClose: () => void;
-}) {
+function CreateKeyDialog({ feed, onClose }: { feed: FeedDetail; onClose: () => void }) {
+  const clock = useClock();
   const create = useCreateFeedKey();
   const [name, setName] = useState('');
   const [days, setDays] = useState('90');
@@ -157,7 +150,7 @@ function CreateKeyDialog({
     try {
       await create.create(feed.id, {
         name: name.trim(),
-        expires_at: new Date(now + d * DAY).toISOString(),
+        expires_at: new Date(clock() + d * DAY).toISOString(),
       });
     } catch {
       // Shown in the dialog.

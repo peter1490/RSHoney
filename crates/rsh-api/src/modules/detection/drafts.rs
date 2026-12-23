@@ -499,8 +499,8 @@ pub fn session_matches(spec: &DraftSpec, rec: &SessionRecord) -> bool {
                     _ => return false,
                 };
                 // The exported Suricata rule reads hosts without regard to case.
-                let nocase = c.nocase
-                    || (spec.format == DraftFormat::Suricata && f == DraftField::HttpHost);
+                let nocase =
+                    c.nocase || (spec.format == DraftFormat::Suricata && f == DraftField::HttpHost);
                 docs.iter().any(|d| {
                     d.pointer(pointer)
                         .and_then(Value::as_str)

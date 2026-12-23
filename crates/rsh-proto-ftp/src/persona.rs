@@ -325,6 +325,22 @@ pub struct Limits {
     pub data_chunk_bytes: usize,
     /// Longest path argument kept; longer paths fail like a missing file.
     pub max_path_bytes: usize,
+    /// Once the client no longer takes replies or has closed, how long, in milliseconds, what
+    /// it had already sent is still read and recorded. Zero reads nothing more: only what was
+    /// already received is recorded.
+    #[serde(default = "default_close_grace_ms")]
+    pub close_grace_ms: u64,
+    /// Bytes read at most from such a client.
+    #[serde(default = "default_close_grace_bytes")]
+    pub close_grace_bytes: u64,
+}
+
+fn default_close_grace_ms() -> u64 {
+    2000
+}
+
+fn default_close_grace_bytes() -> u64 {
+    256 * 1024
 }
 
 /// Timeouts, in seconds.
@@ -1771,6 +1787,8 @@ impl FtpPersona {
         check_range("limits.max_session_secs", l.max_session_secs, 1, 7 * 86_400)?;
         check_range("limits.write_timeout_secs", l.write_timeout_secs, 1, 86_400)?;
         check_range("limits.max_upload_bytes", l.max_upload_bytes, 1, u64::MAX)?;
+        check_range("limits.close_grace_ms", l.close_grace_ms, 0, 60_000)?;
+        check_range("limits.close_grace_bytes", l.close_grace_bytes, 0, 1 << 24)?;
         check_range(
             "limits.max_listing_entries",
             l.max_listing_entries as u64,

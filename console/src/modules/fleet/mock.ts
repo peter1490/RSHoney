@@ -41,6 +41,7 @@ import {
 import {
   assemble,
   createFleetStore,
+  troubleNodes,
   validateState,
   type FleetStore,
   type Table,
@@ -66,6 +67,10 @@ const NAME = /^[A-Za-z0-9._-]{1,64}$/;
 
 /** What a publication fails with when the mocked server cannot sign (`MockFault`). */
 const SIGNER_DOWN = 'the signer could not be reached';
+/** The words of `state.rs` when 16 publications already wait. */
+const QUEUE_FULL = 'too many publications are waiting; this change is published later';
+/** After this long a content report no longer says what a node does now (`health.rs`). */
+const CONTENT_STALE_SECONDS = 1200;
 
 /** A change an engaged switch holds back (`holds.rs`). */
 function refuse(why: string | null): void {
@@ -307,8 +312,37 @@ export function nodeDocuments(store: FleetStore) {
   };
 }
 
+/** The server's sentences for a desired state a node does not take (`desired_state_reason`). */
+const DESIRED_STATE_REASON: Readonly<Record<S.DocumentFailure, string>> = {
+  wrong_node:
+    "refuses the desired state (wrong_node): it names another node. Set node.name in the node's configuration to this node's name and restart it",
+  unnamed:
+    'refuses the desired state (unnamed): it names no node and an earlier one did. Check that desired_state.url is this control plane, at this version or later',
+  bad_signature:
+    "refuses the desired state (bad_signature): no key under desired_state.trusted_keys verifies it. Add the control plane's signing key and restart the node",
+  unreadable:
+    "refuses the desired state (unreadable): it cannot read it. Upgrade the node to the control plane's version",
+  outdated:
+    'refuses the desired state (outdated): it is older than the one it applied. After a restore of the control plane, publish past what the nodes have',
+  too_large: 'refuses the desired state (too_large): raise desired_state.max_document_bytes',
+  not_stored:
+    'could not store the desired state (not_stored): a restart would not know it. Check the disk and the permissions of node.state_dir',
+};
+
+/** `kill_list_reason`: the two words of a node the health report repeats. */
+const KILL_LIST_REASON: Readonly<Record<string, string>> = {
+  refused:
+    "refuses the kill list: check desired_state.trusted_keys, the clocks, and the node's log",
+  unsaved:
+    'could not store its kill list: a restart would not know it. Check the disk and the permissions of node.state_dir',
+};
+
+const UNBUILT_CATALOGUE =
+  "its catalogue could not be built: it keeps the previous one. See the API's log; it is tried again";
+
 export default defineMock((ctx) => {
   const store = createFleetStore(ctx);
+  if (ctx.hasFault('node_trouble')) troubleNodes(store, ctx.now);
   const who = (p: MockPrincipal | null) => p?.id ?? 'unknown';
 
   // --- Desired state -----------------------------------------------------------------------
@@ -322,7 +356,11 @@ export default defineMock((ctx) => {
       issuedAt: at,
       issuedBy: by,
       keyId: store.publication?.keyId ?? 'fleet-signing-key-1',
-      audiences: ['farm', ...groups.map((g) => `group:${g}`)],
+      audiences: [
+        'farm',
+        ...groups.map((g) => `group:${g}`),
+        ...new Set(store.leaving.map((l) => `leaving:${l.node}`)),
+      ],
       state: assemble(store, generation, at),
     };
     return summary();
@@ -336,6 +374,8 @@ export default defineMock((ctx) => {
       issued_by: p.issuedBy,
       key_id: p.keyId,
       audiences: [...p.audiences],
+      // Nodes that keep their previous catalogue: the publication goes out without it.
+      ...(store.staleCatalogues.length > 0 ? { stale_catalogues: [...store.staleCatalogues] } : {}),
     };
   };
   /** Refuses (`policy_violation`) when the state would not validate with `decoys` applied. */
@@ -361,12 +401,19 @@ export default defineMock((ctx) => {
       );
   };
 
-  const signerDown = () => (ctx.hasFault('publication') ? SIGNER_DOWN : null);
+  const signerDown = () =>
+    ctx.hasFault('publication')
+      ? SIGNER_DOWN
+      : ctx.hasFault('publication_queue')
+        ? QUEUE_FULL
+        : null;
   /** `publish` after a recorded change: a failure is reported, not raised. */
   const republish = (
     by: string,
-  ): { publication?: S.PublicationSummary; publication_error?: string } =>
-    signerDown() ? { publication_error: SIGNER_DOWN } : { publication: publish(by) };
+  ): { publication?: S.PublicationSummary; publication_error?: string } => {
+    const down = signerDown();
+    return down ? { publication_error: down } : { publication: publish(by) };
+  };
   /** Why the publication left this decoy out (`why_left_out`). */
   const leftOut = (id: string): string | null => {
     const state = store.publication?.state;
@@ -389,10 +436,12 @@ export default defineMock((ctx) => {
     return { ...res, body: { ...res.body, ...p, ...(why ? { publication_error: why } : {}) } };
   };
   /** A sensor write: the kill list is published first, then the desired state (`publish_sensors`). */
-  const republishSensors = (by: string) =>
-    signerDown()
-      ? { publication_error: `kill list: ${SIGNER_DOWN}; ${SIGNER_DOWN}` }
+  const republishSensors = (by: string) => {
+    const down = signerDown();
+    return down
+      ? { publication_error: `kill list: ${down}; ${down}` }
       : { publication: publish(by) };
+  };
 
   // --- Decoys ------------------------------------------------------------------------------
 
@@ -539,6 +588,131 @@ export default defineMock((ctx) => {
     return { status: 'ok', reasons: [], telemetry };
   };
 
+  // --- Leaving (`leaving.rs`) --------------------------------------------------------------
+
+  const credentialsOf = (name: string) =>
+    [...store.credentials.values()]
+      .map((c) => c.view)
+      .filter((c) => c.node.kind === 'farm_node' && c.node.name === name);
+  const live = (c: S.NodeCredentialView) => !c.revoked_at && ctx.now < Date.parse(c.expires_at);
+  /** A removed node whose credential was used may still run until it says it stopped. */
+  const startLeaving = (name: string, deleted: boolean, by: string) => {
+    if (!credentialsOf(name).some((c) => c.last_used_at && live(c))) return;
+    store.leaving = store.leaving.filter((l) => l.node !== name);
+    const since = store.tick();
+    // The audiences of the publication name the leaving node.
+    store.leaving.push({ node: name, deleted, since, generation: null });
+    const published = republish(by).publication;
+    const entry = store.leaving.find((l) => l.node === name);
+    if (entry) entry.generation = published?.generation ?? null;
+  };
+  /** What a leaving node is still awaited for, in the server's words (`waiting_for`). */
+  const awaited = (name: string): string[] => {
+    const l = store.leaving.find((x) => x.node === name);
+    if (!l) return [];
+    const out = [
+      `leaving since ${iso(l.since)}: ${l.deleted ? 'deleted' : 'retired'}; its credential is revoked once it reports that it stopped`,
+    ];
+    const content = store.farmContent.get(name);
+    const fresh = content && Date.parse(content.reported_at) >= l.since ? content : undefined;
+    if (l.generation === null) out.push('the publication that stops it has not been made');
+    else if (!fresh || (fresh.report.desired_generation ?? -1) < l.generation)
+      out.push(`has not reported generation ${l.generation}`);
+    const releases = content?.report.releases?.length ?? 0;
+    if (releases > 0) out.push(`last reported ${releases} releases in use`);
+    const kill = store.nodeReports.get(`farm_node:${name}`);
+    if (!(kill && kill.reportedAt >= l.since && kill.status === 'applied'))
+      out.push('has not reported its kill list as applied');
+    const until = credentialsOf(name)
+      .filter(live)
+      .map((c) => c.expires_at)
+      .sort()
+      .at(-1);
+    out.push(
+      until
+        ? `its credential is valid until ${until}: a node that never answers keeps it until then, unless it is revoked`
+        : 'its credential is revoked or expired: it can no longer be told to stop. A machine that still runs keeps what it holds and stops everything a day after its last kill list',
+    );
+    return out;
+  };
+
+  /** A farm node's content report: how old it is, and what it adds to the health (`with_content`). */
+  const withContent = (row: S.NodeHealth): S.NodeHealth => {
+    const content = store.farmContent.get(row.id);
+    if (!content) return row;
+    const age = Math.max(0, Math.floor((ctx.now - Date.parse(content.reported_at)) / 1000));
+    const report = content.report;
+    const problems = report.problems ?? [];
+    const reasons = [
+      ...row.reasons,
+      ...(report.desired_state_problems ?? []).map((w) => DESIRED_STATE_REASON[w]),
+      ...problems.slice(0, 5).map((p) => `${p.kind} ${p.name}: ${p.code}`),
+      ...(problems.length > 5 ? [`${problems.length} content problems`] : []),
+      ...((report.failed?.length ?? 0) > 0
+        ? [`${report.failed?.length ?? 0} decoys not built as published`]
+        : []),
+      ...(age >= CONTENT_STALE_SECONDS
+        ? [`content report is ${Math.floor(age / 60)} minutes old`]
+        : []),
+    ];
+    const status =
+      reasons.length > row.reasons.length && (row.status === 'ok' || row.status === 'unknown')
+        ? 'lagging'
+        : row.status;
+    return { ...row, status, reasons, content, content_age_seconds: age };
+  };
+
+  /**
+   * What the server adds after the content: the node's word on its kill list while it says
+   * something about now, a catalogue that could not be built, and an operator's choice that lifts
+   * a protection (`health.rs`).
+   */
+  const withStanding = (row: S.NodeHealth, labels: Record<string, string>): S.NodeHealth => {
+    const kill = store.nodeReports.get(`farm_node:${row.id}`);
+    const fresh = kill && ctx.now - kill.reportedAt < CONTENT_STALE_SECONDS * 1000;
+    const added = [
+      ...(fresh && Object.hasOwn(KILL_LIST_REASON, kill.status)
+        ? [KILL_LIST_REASON[kill.status] as string]
+        : []),
+      ...(store.staleCatalogues.includes(row.id) ? [UNBUILT_CATALOGUE] : []),
+    ];
+    const why = labels['rsh.development-releases'];
+    const reasons = [
+      ...row.reasons,
+      ...added,
+      ...(why === undefined ? [] : [`takes development releases: ${why.slice(0, 200)}`]),
+    ];
+    const status =
+      added.length > 0 && (row.status === 'ok' || row.status === 'unknown')
+        ? 'lagging'
+        : row.status;
+    return { ...row, status, reasons };
+  };
+
+  const leavingRows = (): S.NodeHealth[] =>
+    store.leaving.map((l) => {
+      const content = store.farmContent.get(l.node);
+      const kill = store.nodeReports.get(`farm_node:${l.node}`);
+      const heard = Math.max(content ? Date.parse(content.reported_at) : 0, kill?.reportedAt ?? 0);
+      return {
+        id: l.node,
+        kind: 'farm_node',
+        name: l.node,
+        state: 'down',
+        status:
+          heard === 0 || ctx.now - heard >= HEALTH_POLICY.node_stale_after_minutes * 60_000
+            ? 'stale'
+            : 'lagging',
+        reasons: awaited(l.node),
+        telemetry: null,
+        content: content ?? null,
+        content_age_seconds: content
+          ? Math.max(0, Math.floor((ctx.now - Date.parse(content.reported_at)) / 1000))
+          : null,
+        leaving: true,
+      };
+    });
+
   const health = (): S.FleetHealth => {
     const decoys: S.DecoyBurnHealth[] = store.decoys
       .specs()
@@ -588,7 +762,7 @@ export default defineMock((ctx) => {
         .filter((f) => f.state !== 'retired')
         .map((f): S.NodeHealth => {
           const n = nodeStatus(f.state, f.name);
-          return {
+          const row = withContent({
             id: f.name,
             kind: 'farm_node',
             name: f.name,
@@ -596,8 +770,10 @@ export default defineMock((ctx) => {
             status: n.status,
             reasons: n.reasons,
             telemetry: n.telemetry,
-          };
+          });
+          return withStanding(row, f.labels ?? {});
         }),
+      ...leavingRows(),
     ].sort((a, b) => NODE_RANK[a.status] - NODE_RANK[b.status] || a.id.localeCompare(b.id));
     const count = (b: S.BurnStatus) => decoys.filter((d) => d.burn === b).length;
     return {
@@ -1276,11 +1452,30 @@ export default defineMock((ctx) => {
         nameOk(req.body.name);
         return createIn(store.farmNodes, req.body.name, req.body, who(req.principal));
       },
-      replaceFarmNode: (req) =>
-        replaceIn(store.farmNodes, req, req.body, req.body.name, 'farm node', (n) =>
+      replaceFarmNode: (req) => {
+        const before = store.farmNodes.get(req.path.id)?.spec.state;
+        const res = replaceIn(store.farmNodes, req, req.body, req.body.name, 'farm node', (n) =>
           nameOk(n.name),
-        ),
-      deleteFarmNode: (req) => deleteIn(store.farmNodes, req, 'farm node'),
+        );
+        const after = req.body.state;
+        if (before !== after) {
+          const name = req.body.name;
+          const by = who(req.principal);
+          if (after === 'retired') startLeaving(name, false, by);
+          else {
+            // Brought back before it stopped: the same token serves.
+            if (before === 'retired') store.leaving = store.leaving.filter((l) => l.node !== name);
+            republish(by);
+          }
+        }
+        return res;
+      },
+      deleteFarmNode: (req) => {
+        const cur = found(store.farmNodes, req.path.id, 'farm node');
+        const res = deleteIn(store.farmNodes, req, 'farm node');
+        startLeaving(cur.id, true, who(req.principal));
+        return res;
+      },
       issueFarmNodeCredential: (req) => {
         const n = found(store.farmNodes, req.path.id, 'farm node');
         return issue({ kind: 'farm_node', name: n.id }, req.body, who(req.principal));
@@ -1316,6 +1511,14 @@ export default defineMock((ctx) => {
         if (!rec) problem('not_found', 'no such node credential');
         checkIfMatch(req, rec.view.etag);
         const old = rec.view;
+        if (old.node.kind === 'farm_node') {
+          const name = old.node.name;
+          if (store.leaving.some((l) => l.node === name))
+            problem(
+              'conflict',
+              'the node was removed and is being told to stop; revoke the credential',
+            );
+        }
         const at = store.tick();
         if (old.revoked_at || at >= Date.parse(old.expires_at) || old.replaced_by)
           problem(
@@ -1374,10 +1577,15 @@ export default defineMock((ctx) => {
         if (p.persona.trim() === '') invalid('persona', 'required');
         return createIn(store.personas, p.id, p, who(req.principal));
       },
-      replacePersona: (req) =>
-        replaceIn(store.personas, req, req.body, req.body.id ?? '', 'persona', (p) => {
+      replacePersona: (req) => {
+        const res = replaceIn(store.personas, req, req.body, req.body.id ?? '', 'persona', (p) => {
           if (p.persona.trim() === '') invalid('persona', 'required');
-        }),
+        });
+        const used = store.decoys
+          .specs()
+          .some((d) => d.persona === res.body.id && isDeployedState(d.lifecycle));
+        return used ? { ...res, body: { ...res.body, ...republish(who(req.principal)) } } : res;
+      },
       deletePersona: (req) =>
         deleteIn(store.personas, req, 'persona', (id) =>
           store.decoys.specs().some((d) => d.persona === id) ? 'a decoy uses this persona' : null,
@@ -1390,6 +1598,65 @@ export default defineMock((ctx) => {
       // Profile versions
       listProfileVersions: (req) => listPage(req, store.versions.values(), VERSION_SPEC),
       getProfileVersion: (req) => ok(found(store.versions, req.path.id, 'profile version')),
+      uploadProfileBundle: async (req) => {
+        const v = found(store.versions, req.path.id, 'profile version').spec;
+        if (v.channel === 'withdrawn') problem('policy_violation', 'this version is withdrawn');
+        const files = new Map(
+          Object.entries(req.body.files).map(([path, encoded]) => {
+            let binary = '';
+            try {
+              binary = atob(encoded);
+            } catch {
+              invalid('files', `\`${path}\` is not base64`);
+            }
+            return [path, Uint8Array.from(binary, (c) => c.charCodeAt(0))] as const;
+          }),
+        );
+        const manifest = files.get('manifest.yaml');
+        if (!manifest) invalid('files', 'manifest.yaml is required');
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', manifest));
+        const sha = [...digest].map((b) => b.toString(16).padStart(2, '0')).join('');
+        if (sha !== v.bundle_sha256)
+          invalid('files', 'the SHA-256 of manifest.yaml is not the registered bundle_sha256');
+        const signature = files.get('signature.yaml');
+        const keyId = signature
+          ? (/^key_id:\s*(\S+)/m.exec(new TextDecoder().decode(signature))?.[1] ??
+            'illustrative-key')
+          : null;
+        if (v.signed_by && keyId && v.signed_by !== keyId)
+          invalid(
+            'files',
+            `signature.yaml is by key \`${keyId}\`, the record says \`${v.signed_by}\``,
+          );
+        const used = store.decoys
+          .specs()
+          .some(
+            (d) => isDeployedState(d.lifecycle) && d.profiles.some((b) => b.profile === v.profile),
+          );
+        const published = used ? republish(who(req.principal)) : {};
+        const delivered =
+          v.channel === 'canary' ||
+          v.channel === 'fleet' ||
+          store.farmNodes.specs().some((n) => n.labels?.['rsh.development-releases']);
+        const notDelivered =
+          used && !published.publication_error && !delivered
+            ? {
+                publication_error: `the version is in \`${v.channel}\`: no farm node gets it until it is promoted, or labelled \`rsh.development-releases\``,
+              }
+            : {};
+        return {
+          status: 200,
+          body: {
+            profile: v.profile,
+            bundle_sha256: v.bundle_sha256,
+            files: files.size,
+            bytes: [...files.values()].reduce((n, f) => n + f.length, 0),
+            signature_key_id: keyId,
+            ...published,
+            ...notDelivered,
+          },
+        };
+      },
       registerProfileVersion: (req) => {
         if ((req.body.notes ?? '').length > 2000) invalid('notes', 'at most 2000 characters');
         if (req.body.channel !== 'development')

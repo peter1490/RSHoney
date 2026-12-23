@@ -606,11 +606,11 @@ def check_compose() -> None:
 
     # The seed job writes the node token once the API has issued it.
     write(Path("/run/rsh/farm/node-token"), "rshn_config_check\n", 0o600, 65532, 65532)
-    rendered = yaml.safe_load(Path("/run/rsh/farm/farm.yaml").read_text())
+    rendered = yaml.safe_load(Path("/run/rsh/conf/farm.yaml").read_text())
     seed = Path("/run/rsh/control/fleet-signing.key").read_text().strip()
     key_id = next(iter(rendered["desired_state"]["trusted_keys"]))
     write(Path("/var/lib/rsh-farm/state") / LAST_GOOD, signed_empty_state(seed, key_id), 0o600, 65532, 65532)
-    problems = farm_check(Path("/run/rsh/farm/farm.yaml"), service_env(services["farm"]), 65532)
+    problems = farm_check(Path("/run/rsh/conf/farm.yaml"), service_env(services["farm"]), 65532)
     buckets = [
         b["bucket"]
         for b in yaml.safe_load(Path("/etc/rsh/workers.yaml").read_text())["bus"]["topology"].get("kv_buckets", [])
@@ -654,7 +654,9 @@ def bus_problems(farm: dict, buckets: list, conf_dir: Path | None = None) -> lis
         server = re.sub(r"^\s*#.*$", "", (conf_dir / "nats.conf").read_text(), flags=re.M)
         if not re.search(r"^include nats-accounts\.conf$", server, re.M):
             problems.append("nats.conf does not include nats-accounts.conf")
-        if re.search(r"\b(accounts|users|authorization|no_auth_user)\b", server):
+        # (The include line itself says "accounts": it is not one.)
+        rest = re.sub(r"^include nats-accounts\.conf$", "", server, flags=re.M)
+        if re.search(r"\b(accounts|users|authorization|no_auth_user)\b", rest):
             problems.append("nats.conf defines its own accounts or users: only the generated file may")
         if (conf_dir / "nats-accounts.conf").read_text() != accounts.render([ident], single=True):
             problems.append(f"nats-accounts.conf is not what `nats-accounts.py --single {ident}` writes")
@@ -783,6 +785,9 @@ PRIVATE_KEY_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 URL_PASSWORD = re.compile(r"\b[a-z][a-z0-9+.-]*://[^/\s:@'\"]*:[^/\s@'\"$]+@")
 ASSIGNMENT = re.compile(r"""([\w.-]+)["']?\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;{}\[\]]+)""")
 XML_ELEMENT = re.compile(r"<([\w.-]+)>([^<]*)</\1>")
+# `${VAR:?message}` stops when VAR is unset: what follows the `?` is no value of it.
+# (`${VAR:-default}` stays: a default is a value written here.)
+REQUIRED_VARIABLE = re.compile(r"\$\{\w+:?\?[^}]*\}")
 
 
 def is_literal(value) -> bool:
@@ -790,7 +795,10 @@ def is_literal(value) -> bool:
     if not isinstance(value, str):
         return False
     value = value.strip().strip("\"'")
-    return bool(value) and value[0] not in "$/{<" and value not in ("null", "true", "false") and not value.isdigit()
+    # `%s` is a printf placeholder, and `x$(command)` is generated when the script runs.
+    if "$(" in value or value in ("null", "true", "false", "%s"):
+        return False
+    return bool(value) and value[0] not in "$/{<" and not value.isdigit()
 
 
 def text_secrets(text: str) -> list[str]:
@@ -803,6 +811,7 @@ def text_secrets(text: str) -> list[str]:
             continue
         if URL_PASSWORD.search(line):
             found.append("a password inside a URL")
+        line = REQUIRED_VARIABLE.sub("$REQUIRED", line)
         for name, value in [*ASSIGNMENT.findall(line), *XML_ELEMENT.findall(line)]:
             if SECRET_NAME.search(name) and is_literal(value):
                 found.append(f"a literal {name}")
@@ -843,7 +852,10 @@ def check_no_written_secrets() -> None:
             if SECRET_NAME.search(key) and is_literal(value):
                 problems.append(f"compose {name}: a literal {key}")
     for path in sorted((DEPLOY / "compose").rglob("*")):
-        if path.is_file() and path.suffix != ".md":
+        # .env is what setup.sh writes on an operator's machine, ignored by git. The accounts
+        # of the decoys' personas are bait, public on purpose.
+        bait = path.is_relative_to(DEPLOY / "compose/catalog/personas")
+        if path.is_file() and path.suffix != ".md" and path.name != ".env" and not bait:
             seen += 1
             problems += [f"{path.relative_to(DEPLOY)}: {f}" for f in text_secrets(path.read_text(errors="replace"))]
     report("no secret is written into a manifest, ConfigMap or compose file", sorted(set(problems)))

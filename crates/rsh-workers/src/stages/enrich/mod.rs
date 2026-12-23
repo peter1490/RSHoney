@@ -40,6 +40,7 @@ pub use honeytokens::{MemoryPlacements, PlacementDirectory};
 pub use lists::{HttpsListFetcher, ListFetchConfig, configured_locations};
 
 use crate::annotations::SourceAnnotation;
+use crate::console::ConsoleFeed;
 use crate::error::WorkerError;
 use crate::item::{WorkItem, caps};
 use crate::partition::{Partition, PartitionHints};
@@ -181,6 +182,8 @@ struct Shared {
     /// Start the provider retry task.
     provider_retry: bool,
     background: Background,
+    /// The console's known scanners and allow-list, when the store is in use.
+    console: Option<ConsoleFeed>,
 }
 
 impl Shared {
@@ -293,6 +296,7 @@ pub fn registration() -> StageRegistration {
             fetcher: if setup.check_only { None } else { fetcher },
             provider_retry: provider_retry && !setup.check_only,
             background: Background::default(),
+            console: setup.services.get::<ConsoleFeed>(),
         });
         Ok(Arc::new(
             move |lane: LaneInfo| -> Result<Box<dyn Stage>, WorkerError> {
@@ -331,6 +335,16 @@ pub struct Enrich {
     recent: VecDeque<IpAddr>,
     recent_set: HashSet<IpAddr>,
     lane: LaneInfo,
+}
+
+/// The name under which the console's known-scanner list holds `ip`. The allow-list counts
+/// for nothing here, whatever its category: a scanner's alerts are suppressed, and allowing an
+/// address to go unblocked is not the right to silence it.
+fn listed_by(console: &ConsoleFeed, ip: IpAddr) -> Option<String> {
+    console
+        .lists()
+        .scanner_of(ip, console.now_ms())
+        .map(|s| s.name.clone())
 }
 
 fn class_of(ctx: &SourceContext) -> Option<SourceClass> {
@@ -570,8 +584,16 @@ impl Stage for Enrich {
         // Source context.
         if let Some(ip) = ev.source.as_ref().and_then(|s| s.ip) {
             let ctx = shared.enricher.enrich_fast(ip, None);
-            let class = class_of(&ctx);
+            let mut class = class_of(&ctx);
             let mut scanner_name = known_scanner(&ctx);
+            // The console's lists count like the files': a listed address is a research
+            // scanner, whatever its user agent says.
+            if let Some(listed) = shared.console.as_ref().and_then(|c| listed_by(c, ip)) {
+                class = class.or(Some(SourceClass::ResearchScanner));
+                if scanner_name.as_ref().is_none_or(|n| n.starts_with("ua:")) {
+                    scanner_name = Some(listed);
+                }
+            }
             if scanner_name.is_none()
                 && let Some(ua) = ev.user_agent.as_ref().and_then(|u| u.original.as_deref())
             {

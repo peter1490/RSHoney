@@ -1,0 +1,39 @@
+# UNVERIFIED — not captured from a reference system
+#
+# World persona of the single-host deployment's decoy `files-01`: invented names and accounts,
+# kept public on purpose. The two accounts are the local users of the captured vsftpd
+# reference (their home directories are in its captured file system).
+persona: files-01
+host:
+  hostname: files-01
+  fqdn: files-01.northwind-trading.example
+os:
+  family: linux
+  name: Debian GNU/Linux
+  version: "13"
+timezone: UTC
+install_date: 2025-09-14T09:00:00Z
+last_boot: 2026-03-01T06:30:00Z
+certificates:
+  - id: ftp
+    template: illustrative-chain-rsa
+    subject_cn: files-01.northwind-trading.example
+    subject_alt_names: [files-01.northwind-trading.example, localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: jsmith
+    password: Northwind2026!
+    role: user
+    honey: true
+    services: [ftp]
+    email: jsmith@example.test
+  - username: upload
+    password: upload2024
+    role: user
+    honey: true
+    services: [ftp]
+facts:
+  host:
+    name: files-01
+    boot_time: "2026-03-01T06:30:00Z"

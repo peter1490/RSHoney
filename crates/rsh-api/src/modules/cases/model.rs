@@ -11,6 +11,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::ids::{CaseItemId, EvidenceExportId, NoteId};
 use crate::list::FieldSet;
 use crate::macros::api_enum;
+use crate::modules::admin::settings::AlertSessionCoverage;
 
 api_enum! {
     /// State of a case.
@@ -31,7 +32,7 @@ api_enum! {
         Alert => "alert",
         /// A session (`ses_…`).
         Session => "session",
-        /// An artifact (`art_…`).
+        /// An artifact (its SHA-256).
         Artifact => "artifact",
         /// A honeytoken trip (`trp_…`).
         TokenTrip => "token_trip",
@@ -66,6 +67,9 @@ pub struct CaseItem {
     pub added_by: String,
     /// When.
     pub added_at: Timestamp,
+    /// For an alert that lists only some of its sessions: how many it has, at least.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_total: Option<u64>,
 }
 
 /// One timeline entry.
@@ -96,6 +100,27 @@ pub struct ExternalLink {
     pub url: Option<String>,
     /// Last synchronisation.
     pub synced_at: Timestamp,
+}
+
+/// A legal hold: the case's evidence is exempt from retention and erasure until two
+/// administrators lift it (docs/06 §8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LegalHold {
+    /// Who set it.
+    pub set_by: String,
+    /// When.
+    pub set_at: Timestamp,
+    /// Why.
+    pub reason: String,
+}
+
+/// The body of `holdCase`.
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewLegalHold {
+    /// Why the evidence must be kept (1–1000 characters).
+    pub reason: String,
 }
 
 /// A case.
@@ -138,6 +163,13 @@ pub struct Case {
     /// Closing time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<Timestamp>,
+    /// Evidence of a closed case is kept until this: the closure plus the legal period of the
+    /// retention settings (`case_legal_days`) at the time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retain_until: Option<Timestamp>,
+    /// Legal hold, when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legal_hold: Option<LegalHold>,
     /// Creator.
     pub created_by: String,
     /// Creation time.
@@ -244,6 +276,9 @@ pub struct CaseItemAdded {
     pub case_revision: u64,
     /// Entity tag of the case afterwards.
     pub case_etag: String,
+    /// For an alert that lists only some of its sessions: what the case keeps of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_sessions: Option<AlertSessionCoverage>,
 }
 
 /// An evidence export request.

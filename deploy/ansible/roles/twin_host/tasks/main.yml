@@ -14,7 +14,7 @@
 - name: Check every twin network is in the ruleset's twin set
   ansible.builtin.assert:
     that:
-      - base_zone_rules is search(item.subnet | regex_escape)
+      - base_zone_rules | rsh_set_covers('z2_twin_loc4', item.subnet)
       - base_zone_rules is search((item.gateway ~ '/32') | regex_escape)
     fail_msg: "{{ item.name }} ({{ item.subnet }}, gateway {{ item.gateway }}) is not in the zone model; edit deploy/zones/environments/ and regenerate"
     quiet: true

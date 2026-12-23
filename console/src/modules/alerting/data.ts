@@ -328,3 +328,53 @@ export function useExposure(vuln: string | null) {
 export function useDecoy(id: string | null) {
   return useApiQuery('getDecoy', id ? { path: { id } } : null, { staleTime: 60_000 });
 }
+
+// --- What the engines refuse ---------------------------------------------------------------
+
+/** How often the refusal is read again: the engines take a change some time after it is made. */
+const REFUSAL_REFRESH_MS = 15_000;
+
+const oneRow = (enabled: boolean) => ({
+  enabled,
+  staleTime: 0,
+  refetchInterval: REFUSAL_REFRESH_MS,
+});
+
+/**
+ * Why the engines refuse what the console holds. Every record they load carries it, so it is read
+ * from the configuration as a whole and not from the rows on screen: those say nothing once the
+ * last one is deleted or a query matches none. One row is enough; the next kind is read only when
+ * the ones before hold nothing. `null`: they take it, or no record is left to say.
+ */
+export function useConfigRefusal(): string | null {
+  const args = { query: { limit: 1 } };
+  const rules = useApiQuery('listAlertRules', args, oneRow(true));
+  const routes = useApiQuery(
+    'listNotificationRoutes',
+    args,
+    oneRow(rules.data?.items.length === 0),
+  );
+  const suppressions = useApiQuery(
+    'listSuppressions',
+    args,
+    oneRow(routes.data?.items.length === 0),
+  );
+  const scanners = useApiQuery(
+    'listKnownScanners',
+    args,
+    oneRow(suppressions.data?.items.length === 0),
+  );
+  const windows = useApiQuery(
+    'listMaintenanceWindows',
+    args,
+    oneRow(scanners.data?.items.length === 0),
+  );
+  return (
+    rules.data?.items[0]?.refused ??
+    routes.data?.items[0]?.refused ??
+    suppressions.data?.items[0]?.refused ??
+    scanners.data?.items[0]?.refused ??
+    windows.data?.items[0]?.refused ??
+    null
+  );
+}

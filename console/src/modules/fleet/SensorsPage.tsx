@@ -1,8 +1,9 @@
-import { useContext, useState } from 'react';
+import { useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router';
+import { isApiError, type ApiError } from '@/api';
 import type { NodeState, Sensor, SensorView, SensorWritten } from '@/api/schemas';
 import { withGlobalParams } from '@/app/navigation';
-import { ClockContext } from '@/app/time';
+import { useClock } from '@/app/time';
 import { useOperationAccess } from '@/auth';
 import {
   Button,
@@ -174,7 +175,7 @@ export function SensorDialog({
   onClose: () => void;
   onSaved?: (s: SensorView) => void;
 }) {
-  const now = useContext(ClockContext);
+  const clock = useClock();
   const create = useCreateSensor();
   const replace = useReplaceSensor();
   const toast = useToast();
@@ -193,7 +194,7 @@ export function SensorDialog({
   const submit = async () => {
     if (!ready) return;
     const body: Sensor = {
-      id: spec?.id ?? newTypedId('sns', now()),
+      id: spec?.id ?? newTypedId('sns', clock()),
       name: name.trim(),
       group: group.trim(),
       region: region.trim() || null,
@@ -520,8 +521,18 @@ export function SensorPage() {
           description="Decoys on its addresses lose their sensor: a publication leaves them out (address_not_owned) until they move. A sensor that still holds a credential is told to stop before the credential is revoked."
           confirmLabel="Delete"
           onConfirm={async () => {
-            await remove.mutateAsync({ path: { id: sensor.id }, ifMatch: etag });
-            toast.show({ title: `${s.name} deleted`, tone: 'success' });
+            try {
+              await remove.mutateAsync({ path: { id: sensor.id }, ifMatch: etag });
+              toast.show({ title: `${s.name} deleted`, tone: 'success' });
+            } catch (e) {
+              // The record is gone and the publication failed: the server says both.
+              if (!isDeletedNotPublished(e)) throw e;
+              toast.show({
+                title: `${s.name} deleted, not published`,
+                description: e.detail ?? e.title,
+                tone: 'danger',
+              });
+            }
             navigate(link(paths.sensors));
           }}
           onClose={() => setOpen(null)}
@@ -530,4 +541,12 @@ export function SensorPage() {
       )}
     </Page>
   );
+}
+
+/**
+ * `deleteSensor` answers `503` "the sensor is deleted, but nodes do not know it yet" after the
+ * record is gone. Another wording is read as an unknown outcome, which is the safe side.
+ */
+function isDeletedNotPublished(e: unknown): e is ApiError {
+  return isApiError(e) && e.status === 503 && !!e.detail?.startsWith('the sensor is deleted');
 }

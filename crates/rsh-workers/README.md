@@ -81,6 +81,115 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
   and memory stays bounded by `in_flight_max` plus the admission queue; nothing is dropped
   (`store_sinks::an_event_store_outage_stops_the_pipeline_and_loses_nothing`).
 
+## The console's configuration and lists
+
+With a store (`store.kind` other than none) the workers also run what analysts stored through
+rsh-api, read from the same PostgreSQL state store: alert rules, notification routes,
+maintenance windows, suppressions and mutes, known scanners and the allow-list
+(`src/console/`). It is read before the first item, then every `poll_interval_ms`.
+
+**Precedence.** Files stay. A console record replaces the file entry of the same identifier
+(rule id, route name = destination name); the others of both are run. Maintenance windows,
+suppressions and mutes of the console are added to the file's.
+
+**Applying.** The alert set (rules, routes, maintenance windows, suppressions and mutes) is built
+and validated whole, and the engine swaps it between two items of a lane. A set that is refused
+(a rule the engine cannot load, a record that cannot be read, more than `max_records` in one of
+its collections) changes nothing: the last good one stays, `console_refused` is 1 and the reason,
+with the record, is logged and reported (rsh-api serves it as `refused`).
+
+**Restarts.** The alert lane's checkpoint keeps the last set it took (rules, routes reduced to
+the fields of a destination, windows and suppressions; no secret), and a restored lane runs it
+again before it looks at the store's: a set that is refused, or cannot be read, then changes
+nothing. Until a set was ever taken (a first start on a refused set), **nothing is sent to a
+destination that has a stored route**, since what the route asks is not known (`not_routed`; a
+digest of theirs is dropped and counted `digests_held_back`). Two cases are not covered: a lane
+without a checkpoint (no state backend) forgets its set on restart, and a lane that starts with
+the store unreadable and nothing restored does not know which routes are stored, and serves the
+files' destinations as the files say. With `store.console.enabled` off, a restored lane runs
+nothing of what its checkpoint kept of the console, and its next checkpoint keeps none.
+
+The two lists (known scanners and allow-list) are applied apart from that set: a refused set does
+not stop a new allow entry from applying. Networks and names are read by the functions the API
+writes them with (`rsh_alert::console::values`), so what the API takes is what is applied. The
+API takes at most 10,000 entries of each list; the workers read up to 20,000 (`list_bound`), for
+what was stored before that limit or written at once through several API instances.
+
+**A record that cannot be read** (one stored before the API checked it) does not stop every
+publication: what it might have allowed is held back, and the rest goes on.
+
+| Record | Held back from the feeds |
+|---|---|
+| a known scanner with an unreadable network, or with none (`network` written for `networks`) | every address and network, and URLs on one, until the scanner expires |
+| an unreadable `network` allow entry | every address and network, and URLs on one |
+| a `domain` entry written like a name that is not one (`xn--a.example.com`) | that name, every name under or above it, and URLs on them |
+| any other unreadable `domain` entry | every name, and URLs on a name |
+| a `domain` entry that holds an address or a network | every address and network too |
+| a `hash` entry without a known algorithm or with a malformed digest, a `fingerprint` without a method | every file hash, every client fingerprint |
+| an entry that does not say its kind, more allow entries than are read | everything |
+| more known scanners than are read | every address and network |
+
+An IPv4-mapped network with a prefix under 96 (`::ffff:192.0.2.0/24`) reads two ways: both are
+listed, and it is reported. A network at `::` with a prefix of 1 to 95 is unreadable: it is what
+such a value was once stored as (`::/24`), so which IPv4 network was meant is not known. Digests
+and hexadecimal fingerprints are compared in lower case. The reason for this choice: an entry protects something from being
+blocked, a publication cannot be taken back, and holding a value back can. Where a record says
+what it is about, the values it cannot concern are still safe to send.
+
+While something is held back, a new indicator it covers is refused (`console_lists_unavailable`)
+and one already waiting stays. The publish stage sets the gauge `console_lists_unavailable`;
+what is held back and the record at fault are logged, reported (`console_refused` is 1) and
+served by rsh-api as `refused` on the allow-list entries, the feeds and the console's alert
+records. The labels go on from the lists read. While the store does not answer, the last
+records stay.
+
+**Reports.** Each alert lane writes what it runs to the actor-state namespace
+`alert_config_reports`: the load time, the revision of each console rule, the destinations
+alerts can reach, why a set was refused and what the lists hold back. The report expires after `report_ttl_secs`; a
+stopping lane removes it. rsh-api answers `enforced` and accepts routes from the reports of all
+live instances. Reports are written, and the records read, by background tasks: a store that does
+not answer holds back neither events nor alerts (one report write is in flight per lane at most,
+and a failed one is retried an interval later).
+
+**Lists.** A known scanner is labelled by the enrich stage (`rshoney.pipeline.source
+.known_scanner`) and marked in the alert stage's view (`rshoney.source.known_scanner`), so the
+file's `known-scanners` suppression list applies to it. An allow entry of any category, research
+scanners included, only adds the label `rshoney.source.allow_listed` there and suppresses
+nothing: writing one needs `feeds.publish`, silencing alerts needs `detection.write` (a known
+scanner or a suppression). The publish stage
+adds both lists to every feed destination's allow-list. An address on either is not published
+to a blocking feed, whoever proposed it. An indicator is held against the lists when it is
+accepted, again while it waits, and before every delivery attempt, so a retry, a queue restored
+after a restart and the submission that follows a checkpoint are judged alike. One that is
+listed by then is taken back (`withdrawn_allow_listed`) and left out of the batch it was in.
+Until the lists have been read once, no indicator is submitted: a new one is refused
+(`console_lists_unavailable`) and a restored one waits. A send that already succeeded is not
+retracted, and an entry is applied only once it has been read (up to `poll_interval_ms`).
+
+**Routes.** The workers deliver through their own `stages.publish.destinations` (at-least-once,
+one dead-letter place). A destination that has a console route gets each notification the engine
+addresses to it (route's severity, reasons, rules, rate limit and digest), once, and nothing
+else (`not_routed`); it can get later notifications of one alert, which a destination without a
+route does not. The destination's own `min_severity`, `max_tlp` and opsec filters still apply. A
+disabled route sends its destination nothing, engine notices (rate caps) and what was held for
+its digest before it was disabled included (that digest is dropped); a notification already
+queued for delivery when the route is disabled is still delivered. Deleting the route gives the
+destination back what its configuration says, and what the route held for a digest still goes to
+that destination alone, also after a restart. A notification that only a route asks for (`updated`, or one
+`stages.alert.emit` leaves out) goes to that destination alone.
+
+**Replay** (`rsh-workers replay`) runs what the console holds now and reports nothing.
+
+```yaml
+store:
+  console: { enabled: true, poll_interval_ms: 5000, report_interval_ms: 5000,
+             report_ttl_secs: 30, load_timeout_ms: 10000, max_records: 10000 }
+```
+
+`enabled: false` runs the files alone; the instance then reports that it runs no console rule
+and offers no destination for a route. rsh-api still stores suppressions and maintenance
+windows: they have no effect on such an instance.
+
 ## Storage (rsh-store)
 
 `sinks.events: { kind: store }` and `sinks.derived: { kind: store }` write through
@@ -90,6 +199,15 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
   rsh-store deduplicates on `(timestamp, event.id)`; an event without an id is stored with the
   pipeline's idempotency key as `event.id`. A write the store refuses for good (an invalid row)
   becomes a `rejected_event` document holding the reason and the already-protected event.
+- **Recordings.** The last event of a session, or of a `datagram-summary`, names the manifest
+  of its recording (`rshoney.capture.manifest_sha256`). The event sink writes one
+  `recordings` row for it (session, aggregate or not, digest, event time, source address,
+  and `rshoney.capture.marks_reoffers`: absent from the events of earlier farm nodes, and
+  rsh-store deletes no recorded object while a recent row lacks it)
+  before it queues the event; a failure fails the write. A redelivery writes nothing. No
+  object is read here. rsh-store's jobs list the row and expire, hold and erase recordings
+  with it. An event that never reaches the sink leaves its objects unnamed: they are counted
+  and never deleted. Upgrade every worker before retention of captures is applied.
 - **Derived records** are written as keyed documents (the generic form below) and, where a
   typed rsh-store entity fits, projected onto it. Row ids are UUIDv7 derived from the record's
   idempotency key and time, so a replay writes the same rows; updates are read-merge-write with
@@ -103,8 +221,8 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 | `Finding` (cluster: actor and campaign changes) | `actors`, `actor_links`, `campaigns`, and a `findings` row | `finding`, once |
 | `Finding` (malware `malware_analysis`) | `objects` (size, severity, `flagged`), and a `findings` row | `finding`, once |
 | `Finding` (other stages) | `findings` row, once (detail capped at 16 KiB) | `finding`, once |
-| `TokenTrip` | `honeytoken_trips` row; the token `planted → tripped`. The token is the one the trip names, else the single `honeytokens` row the API's keyring minter registered for the trip's kind and placement (`placement = "minter:<n>"`) | `token_trip`, once |
-| `Alert` | `alerts`, one row per alert id (first/last seen, occurrences, status); `alert_details` with the same id (sessions, sources, actors, reasons, the decoy and its exposure class from the first session's row; the console's triage fields are never touched, only an engine close sets `closed`); the severity of up to 16 of its sessions is raised (`sessions` row, or a `session_severity` document the row reads when written later) | `alert`, once per record |
+| `TokenTrip` | `honeytoken_trips` row; the token `planted → tripped`. The token is the one the trip names, else the single `honeytokens` row the API's keyring minter registered for the trip's kind and placement (`placement = "minter:<n>"`). The row's detail says where the API planted the token, read from the `settings` row `placement-of/<token uuid>` that `rsh-api` keeps: all places under `placed`, and `planted` (decoy, location) only when there is exactly one and the placement directory named none. A token planted before that row existed has neither; the `rshoney.honeytoken` event still takes `planted` from the placement directory alone | `token_trip`, once |
+| `Alert` | `alerts`, one row per alert id (first/last seen, occurrences, status); `alert_details` with the same id (sessions, with `sessions_total` and `sessions_cut` when not all are listed, sources, actors, reasons, the decoy and its exposure class from the first session's row; the console's triage fields are never touched, only an engine close sets `closed`; a row of 32 sessions or more from before the cut was recorded stays of unknown completeness, which readers take for cut); the severity of up to 16 of its sessions is raised (`sessions` row, or a `session_severity` document the row reads when written later) | `alert`, once per record |
 | `Indicator` | `published_indicators` in the feed `rsh-workers-observed` (disabled, TLP red) | `indicator`, once |
 | `Publication` (delivered) | `published_indicators` in the destination's feed, when that feed is a known id | `publication`, once |
 | `Link` | `source_links` row (unique `type|from|to`; strength and evidence follow) | `link`, once |
@@ -112,6 +230,7 @@ cluster → malware → alert → publish`. Every stage is always built; an anal
 | `EnrichmentUpdate` | `enrichment_updates` row, once (source, session, event key, changed fields, ASN, organisation, country, reverse DNS, network classes, allow-listing, the bounded context) | `enrichment_update`, once |
 | `Quarantine` | `quarantines` row, once (stage, code, detail, subject, stream position, producer, payload digest and length) | `quarantine`, once |
 | `Custom` | none | `custom`, once |
+| `Miss` | `miss` and `miss_tally` records of the API (below) | none |
 | `Event` | the event store | — |
 
 The generic form is rsh-store's keyed-document table (`actor_state`): namespace
@@ -125,6 +244,73 @@ row the store refused, with the reason), `rejected_event`, `cluster_actor` (clus
 row id), `delivery_ledger`, the checkpoint chunks (`rsh-workers/checkpoint/<name>`) and the
 novelty baseline (`rsh-workers/novelty-baseline/<name>`: chunks `b<generation>.<n>` and a
 `head` written under compare-and-set).
+
+### Miss records
+
+A miss is a request that a decoy's profile could not answer exactly. The workers make one from
+each `rshoney.http` event that carries `rshoney.response.miss` (`src/misses.rs`), and write it
+with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
+
+- **What is a miss.** Only what the farm calls one: answered by the nearest class rule
+  (`degraded`), by a twin (`twin`), or by nothing (`none`). Events without the member, requests
+  never answered, connection-policy answers and killed decoys are not. SSH, MySQL and
+  PostgreSQL events are not read. Requests that follow on a session already on a twin carry no
+  `miss` member.
+- **One record per profile version and shape.** Shape: method; HTTP version; path; query
+  parameter names (not values), sorted, without repeats; the reason with its rule, route or
+  handler; the near routes. In a path segment, digits become `{n}`, UUIDs `{uuid}`, long
+  hexadecimal names `{hex}`, mixed letter and digit names `{token}`, `;parameters` `;{m}`,
+  over 64 characters `{long}`, and after 16 segments `{more}`. Percent-escapes are written in
+  lower case. Case is kept.
+- **Once per event.** Each counted event writes a mark in the same transaction, so redelivery
+  and two worker processes count it once. Marks are kept `seen_retention_days` (3). A message
+  comes again within minutes (`ack_wait` times `max_deliveries`: 10 minutes at 30 s and 20);
+  the rest is for workers stopped over a weekend with counted messages not yet acknowledged.
+  After a longer stop at most `max_ack_pending` (1 000) of them count twice.
+  `rsh-workers replay` counts no miss, since it could not know what was counted.
+- **Content.** Count, first and last seen (in `miss_tally`, so that counting never changes the
+  revision an analyst writes against), the first 32 decoys and the latest 32 sessions, and one
+  example request. The example has a `request_sha256` only when the stored bytes are complete
+  and are the ones received (not HTTP/2, not cut). An example with the `credential` mark keeps
+  it and says so (`request.access`). The API decides who sees the bytes. An example older than
+  `example_retention_days` (30, the captures' period: set it to that period if you change it)
+  gives way to the next one, so that a replay is not offered for bytes that are gone. A miss
+  that is not seen again keeps its example, bytes or not.
+- **No secrets.** The record holds the target and one request line made of it, nothing else of
+  the request. In both, masked as `[redacted]`: every query value, whatever its name (split at
+  `&` and `;`); all of a part that does not read as `name=value` (a bare string, JSON, `%3D`
+  in place of `=`, Base64 with its padding, a name that looks like a token or a number);
+  `user:password@` in front of a host; the values of a path segment that holds `=` or `;`
+  (matrix parameters), and all of a segment that holds them percent-encoded. Parameter names
+  are kept (64 characters at most). **A path can hold a secret** that is not written as a
+  parameter (`/reset/<token>`): it stays as sent. So may a name, when an attacker sends a
+  secret as one (`?secret=` with nothing after it). The whole request is in the object store:
+  that is where one reads it. Control and direction characters are written out. The events in
+  the event store are not changed by this.
+- **A closed miss seen again** is counted and stays closed. Closing is a person's decision. A
+  later profile version has its own records. The `left_out_…` records are the exception: one
+  that counts again is opened again.
+- **Limits** (`store.sinks.mapping.misses.limits`): `max_open_per_profile` 500,
+  `max_new_per_source_per_hour` 30, `max_records` 20 000. What is over a limit is counted in
+  one record per profile version and limit (reason `left_out_…_limit`, no request bytes) and in
+  the metrics. It never stops the pipeline. `store.sinks.mapping.misses.enabled: false` stops
+  the writing.
+- **A source** is an IPv4 address (an IPv4-mapped one counts as it), or an IPv6 /64.
+- **One IPv4 address can still fill a version's queue**, in about 17 hours at the defaults
+  (500 open misses, 30 new ones an hour). The operator then sees one row per profile version,
+  reason `left_out_profile_limit`, whose count rises, and
+  `rsh_workers_store_misses_left_out_profile_total`. New shapes of anyone get no row of their
+  own until misses are closed (the open ones are counted again at most every 30 s).
+- **Cost.** One write per batch of events (150 per transaction). A store error that can pass
+  is retried by the sink. Any other is logged and counted in `misses_failed`.
+- **Size.** A mark takes about 360 bytes in PostgreSQL with its indexes (measured on 20 000
+  marks). At 100 misses a second: 3.1 GB written a day, 9 to 12.5 GB held (the marks of the
+  last 3 to 4 days). Old marks are removed at checkpoints, at most every 10 minutes, in passes
+  that go on until none is left. PostgreSQL reuses the space after a vacuum.
+- **What stays.**
+  - Records are never deleted. The retention pass and `erase_source` do not touch them.
+  - They hold personal data: session ids, and the path and parameter names of the example.
+  - `max_records` counts closed records too.
 
 Checkpoints (store and KV backends) are incremental: each stage-lane snapshot is cut into
 content-defined chunks (gear rolling hash, at most `chunk_bytes`) stored once under their
@@ -191,7 +377,7 @@ non-zero if anything fails.
 Replay keys outputs as the live run does, so replaying into the same sinks writes nothing
 twice. It keeps checkpoints in memory and turns ticks off (lane clocks follow the replayed
 events). `--fresh-keys` re-derives keys instead of trusting the `pipeline.key` of
-stored events.
+stored events. A replay counts no miss: see "Miss records".
 
 ### Configuration
 
@@ -292,7 +478,9 @@ credentials, honeytoken kinds) all come from configuration files; none is shippe
 Loopback by default (`127.0.0.1:9102`): `/metrics` (Prometheus text: the pipeline, the stages,
 the bus client, the store sinks: `rsh_workers_store_{events_written,events_resubmitted,
 events_rejected,ingest_inserts,ingest_retries,docs_written,docs_unchanged,rows_written,
-rows_unchanged,rows_skipped,rows_refused}_total`), `/healthz` (live: no pipeline task failed), `/readyz` (running, not draining, no sink
+rows_unchanged,rows_skipped,rows_refused}_total`, and
+`rsh_workers_store_misses_{counted,created,duplicate,left_out_profile,left_out_source,
+left_out_records,failed}_total`), `/healthz` (live: no pipeline task failed), `/readyz` (running, not draining, no sink
 failing),
 `/status` (JSON summary). Indicators of docs/06 §10: per-stage throughput
 (`rsh_workers_stage_items_total`), latency histograms (`rsh_workers_stage_latency_seconds`,
@@ -431,6 +619,11 @@ and one stack runs at a time (`support::docker::stack_lock`). Images are never p
 
 ## Verified and assumed
 
+Miss records (2026-12-23, macOS arm64): made from events an `rsh-farm` test farm published
+with the illustrative profile (HTTP/1.x, HTTP/2, a twin hand-off), on the in-memory double.
+Not tried with real traffic: the shape rules and the three limits are choices, not
+measurements.
+
 Verified by tests in this crate (last full run 2026-12-21, Linux x86_64):
 
 - the guarantees above, against the in-memory bus and against a real JetStream 2.12 server
@@ -461,6 +654,13 @@ Assumed, not verified against a production system:
   different events that claim the same id and timestamp collapse into one row in rsh-store.
 - Indicators the pipeline observes go to one feed, `rsh-workers-observed`, created disabled
   at TLP red: publishing is the publish stage's decision, not the store's.
+- A `campaign_split`, and a `campaign_ended` for a campaign merged into another, carry what each
+  campaign concerned holds (`campaigns` in the finding's detail); the sink replaces the row's
+  status, dates and themes and the membership links with it. A campaign that was merged into
+  another is named with `merged_into`: its membership links are removed and its row keeps its
+  dates and themes, `dormant`. A descriptor that names any `campaign_*` finding gets
+  `campaign_split` (at `informational` unless it says otherwise). Actor links to a campaign
+  absorbed before this was done stay until the campaign is split again.
 - Actors created from cluster changes get confidence 0.5; `campaign_ended` sets a campaign
   `dormant` (an analyst closes it); an alert row's id derives from the alert id and its first
   firing time.
@@ -485,6 +685,15 @@ Assumed, not verified against a production system:
 
 ## Known gaps
 
+- Miss records: the shape rules are fixed. A value an attacker varies in a way they do not
+  know (words, for example) makes new shapes, up to the limits. Old miss records are not
+  purged: after `max_records` new shapes are only counted as left out. Marks of events older
+  than the retention by more than 30 days (a backfill) are not purged.
+- The console's records are polled: a change applies within `poll_interval_ms`. Suppressions
+  can filter only on rule, severity, source address, decoy, session and actor. A destination
+  with no console route gets one publication per alert, as before.
+- An instance that stops without saying so counts in the API's answers until its report
+  expires (`report_ttl_secs`).
 - Incremental checkpoints still serialise each lane's whole snapshot at every checkpoint
   (only the writes are incremental), and a stage whose encoding reorders its state (hash
   maps) changes more chunks than it changed data. Chunks left by a crash between the head

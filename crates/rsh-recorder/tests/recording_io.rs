@@ -346,6 +346,109 @@ async fn fail_closed_stops_the_session() {
     assert_eq!(done.manifest.streams[0].end, StreamEnd::LocalAbort);
 }
 
+/// A sink that budgets what clients send: it declines a body at its start when the client is
+/// `refused`, and at its commit otherwise. Everything else goes to memory.
+#[derive(Clone)]
+struct BudgetSink {
+    inner: MemorySink,
+    at_start: bool,
+    from: Arc<std::sync::Mutex<Vec<std::net::IpAddr>>>,
+}
+
+struct DeclinedAtCommit(Box<dyn ObjectUpload>);
+
+impl ObjectUpload for DeclinedAtCommit {
+    fn write<'a>(&'a mut self, chunk: &'a [u8]) -> BoxFuture<'a, Result<(), StorageError>> {
+        self.0.write(chunk)
+    }
+
+    fn commit(
+        self: Box<Self>,
+        _digest: Sha256Digest,
+        _size: u64,
+    ) -> BoxFuture<'static, Result<rsh_recorder::sink::CommitOutcome, StorageError>> {
+        let inner = self.0;
+        Box::pin(async move {
+            inner.abort().await;
+            Err(StorageError::Refused("over budget".into()))
+        })
+    }
+
+    fn abort(self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.0.abort()
+    }
+}
+
+impl ObjectSink for BudgetSink {
+    fn begin<'a>(
+        &'a self,
+        media_type: &'a str,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        self.inner.begin(media_type)
+    }
+
+    fn begin_body<'a>(
+        &'a self,
+        media_type: &'a str,
+        from: std::net::IpAddr,
+    ) -> BoxFuture<'a, Result<Box<dyn ObjectUpload>, StorageError>> {
+        self.from.lock().unwrap().push(from);
+        Box::pin(async move {
+            if self.at_start {
+                return Err(StorageError::Refused("over budget".into()));
+            }
+            let upload = self.inner.begin(media_type).await?;
+            Ok(Box::new(DeclinedAtCommit(upload)) as Box<dyn ObjectUpload>)
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_body_the_sink_declines_is_a_limit_not_a_failure() {
+    for at_start in [true, false] {
+        let obs = MemoryObserver::new(1000);
+        let sink = BudgetSink {
+            inner: MemorySink::new(),
+            at_start,
+            from: Arc::default(),
+        };
+        let rec = Recorder::new(
+            RecorderConfig {
+                failure_policy: FailurePolicy::FailClosed,
+                ..RecorderConfig::default()
+            },
+            Arc::new(sink.clone()),
+            Arc::new(obs.clone()),
+            Arc::new(TestEnv::default()),
+            ManifestSigner::from_seed([1u8; 32], "k"),
+        );
+        let conn = ConnInfo::for_test();
+        let session = rec.start_session(conn.clone());
+        let err = session
+            .store_body(BodyMeta::new(BodyRole::Upload), b"payload")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, RecorderError::Storage(StorageError::Refused(_))),
+            "{err:?}"
+        );
+        assert!(!session.must_stop(), "a declined body stops nothing");
+        // Only the body was budgeted, under the client's address.
+        assert_eq!(*sink.from.lock().unwrap(), [conn.peer.ip()]);
+        let done = session.finish().await.unwrap();
+        assert!(done.manifest.storage_failures.is_empty());
+        assert_eq!(done.manifest.limits.hit.len(), 1);
+        assert_eq!(done.manifest.limits.hit[0].limit, LimitKind::Bodies);
+        assert!(done.manifest.limits.hit[0].detail.contains("declined"));
+        assert!(done.manifest.bodies_in_progress.is_empty());
+        assert!(
+            !obs.events()
+                .iter()
+                .any(|e| matches!(e, RecorderEvent::StorageFailure { .. }))
+        );
+    }
+}
+
 #[tokio::test]
 async fn continue_policy_keeps_serving() {
     let (rec, _sink, obs) = picky_recorder(FailurePolicy::ContinueUnrecorded);

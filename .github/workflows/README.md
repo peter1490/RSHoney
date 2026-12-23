@@ -10,13 +10,13 @@
 
 | Job | What fails it |
 |---|---|
-| `rustfmt` | `cargo fmt --all --check` |
+| `rustfmt` | `cargo fmt --all --check`, then `rustfmt --check` on every tracked source file (`cargo fmt` does not see modules that a macro declares) |
 | `clippy` | `cargo clippy --workspace --all-targets --features rsh-farm/all-services --locked -- -D warnings` |
 | `test (x86_64, aarch64)` | `cargo test` of the workspace with `rsh-farm/all-services`, on native x86_64 and arm64 runners, without the performance and scale tests; then any test that skipped itself and is not on the allow list |
 | `network namespace tests` | `crates/rsh-fakenet/tests/netns.sh`, `crates/rsh-edge/tests/netns.sh`: netfilter, TPROXY and packet sockets in containers with their own network namespace |
 | `sensor in containers` | `cargo test -p rsh-edge --test docker` with `RSH_EDGE_DOCKER=1`, without its round-trip time bound |
 | `twin containment in containers` | `cargo test -p rsh-twin --test docker_containment`, after building the gateway image |
-| `deployment checks` | `deploy/validate.sh --strict`: zone model, firewall rules, OpenTofu, Kubernetes, policies, every shipped configuration parsed by the real binary, systemd units, the fetch proxy, alert rules, runbooks, Ansible lint and role convergence |
+| `deployment checks` | `deploy/validate.sh --strict`: zone model, firewall rules, OpenTofu, Kubernetes, policies, every shipped configuration parsed by the real binary, systemd units, the fetch proxy, alert rules, runbooks and Ansible lint. `--strict` leaves role convergence out (`deploy/validate.sh`) |
 | `cargo-deny` | `cargo deny --all-features check`: advisories, licences, bans (OpenSSL), sources. Policy in `/deny.toml`. |
 | `dependency audit` | `just audit` (cargo-audit with the accepted advisories of `deny.toml`); on PRs, GitHub dependency review (informative until the dependency graph is enabled on the repository) |
 | `SBOM (CycloneDX)` | `just sbom` (one CycloneDX 1.5 JSON per workspace crate) and `npm sbom` for the console; uploaded as artifact `sbom-<sha>` (30 days) |

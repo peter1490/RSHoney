@@ -20,14 +20,17 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::guard::{Accepted, FeedRules, GuardPolicy, RejectionCode, check};
+use super::guard::{Accepted, FeedRules, GuardPolicy, RejectionCode, check, scanner_refusal};
 use super::model::{
     AcceptedEntry, AllowEntry, Candidate, DeliveryState, Disclosure, EntryWarning, Feed,
-    ManifestFile, PackageManifest, PublishedEntry, RejectedEntry, SubmitReport, entry_fields,
+    FeedPurpose, ManifestFile, PackageManifest, PublishedEntry, RejectedEntry, SubmitReport,
+    entry_fields,
 };
 use super::opsec::{OpsecFilter, OpsecInventory};
 use crate::ids::FeedId;
 use crate::list::{Filter, ListQuery, PageOut};
+use crate::modules::detection::routing::KnownScanner;
+use crate::modules::shared::Stored;
 use crate::store::{MemoryRepository, Repository, StoreError};
 
 /// Delivery of an external feed.
@@ -168,6 +171,8 @@ pub const MAX_ALLOW_ENTRIES: usize = 100_000;
 /// key, caps by priority. It renders and sends nothing: no destination is configured.
 pub struct MemoryPublicationEngine {
     allow: Arc<dyn Repository<AllowEntry>>,
+    /// The known scanners, which no blocking feed carries.
+    scanners: Option<Arc<dyn Repository<Stored<KnownScanner>>>>,
     inventory: Arc<dyn OpsecInventory>,
     policy: GuardPolicy,
     entries: Arc<dyn Repository<PublishedEntry>>,
@@ -187,6 +192,7 @@ impl MemoryPublicationEngine {
     ) -> Self {
         Self {
             allow,
+            scanners: None,
             inventory,
             policy,
             entries: Arc::new(MemoryRepository::new(capacity)),
@@ -206,6 +212,7 @@ impl MemoryPublicationEngine {
     ) -> Self {
         Self {
             allow,
+            scanners: None,
             inventory,
             policy,
             entries,
@@ -213,6 +220,12 @@ impl MemoryPublicationEngine {
             external: RwLock::new(BTreeMap::new()),
             sent: AtomicU64::new(0),
         }
+    }
+
+    /// Refuses in blocking feeds what the known scanners in `scanners` list.
+    pub fn with_scanners(mut self, scanners: Arc<dyn Repository<Stored<KnownScanner>>>) -> Self {
+        self.scanners = Some(scanners);
+        self
     }
 
     /// Keeps the tombstones of withdrawn entries in `tombstones`.
@@ -243,7 +256,10 @@ impl MemoryPublicationEngine {
         if key.len() <= 200 {
             format!("{feed}/{key}")
         } else {
-            format!("{feed}/sha256:{}", hex::encode(Sha256::digest(key.as_bytes())))
+            format!(
+                "{feed}/sha256:{}",
+                hex::encode(Sha256::digest(key.as_bytes()))
+            )
         }
     }
 
@@ -314,6 +330,17 @@ impl MemoryPublicationEngine {
             .into_iter()
             .map(|(_, v)| v.value)
             .collect();
+        // Read for a blocking feed only; a record that cannot be decoded fails the request.
+        let scanners: Vec<(String, KnownScanner)> = match &self.scanners {
+            Some(scanners) if feed.purpose == FeedPurpose::Blocking => scanners
+                .scan(MAX_ALLOW_ENTRIES)
+                .await
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|(id, v)| (id, v.value.spec))
+                .collect(),
+            _ => Vec::new(),
+        };
         let opsec = OpsecFilter::new(&self.inventory.snapshot().await?);
         let rules = FeedRules {
             purpose: feed.purpose,
@@ -327,6 +354,14 @@ impl MemoryPublicationEngine {
         let mut by_key: BTreeMap<String, (Vec<usize>, Accepted)> = BTreeMap::new();
         for (index, c) in candidates.iter().enumerate() {
             match check(c, &rules, &allow, &opsec, &self.policy, now) {
+                Ok(acc) if let Some(why) = scanner_refusal(&acc.canon, &scanners, now) => {
+                    rejected.push(RejectedEntry {
+                        index,
+                        key: Some(acc.canon.key()),
+                        reason: RejectionCode::SourceClassExcluded,
+                        detail: why,
+                    });
+                }
                 Ok(acc) => {
                     warnings.extend(acc.warnings.iter().map(|w| EntryWarning {
                         index,

@@ -38,7 +38,9 @@ use rsh_store::events::Ingester;
 use rsh_store::state::{MemoryStateStore, StateStore};
 use serde::{Deserialize, Serialize};
 
-pub use derived::{DerivedMappingConfig, DerivedReader, DerivedSinkStats, StoreDerivedSink};
+pub use derived::{
+    DerivedMappingConfig, DerivedReader, DerivedSinkStats, MissSettings, StoreDerivedSink,
+};
 pub use docs::{
     DOC_FORMAT, DocEnvelope, DocKind, DocLocation, DocMode, DocOutcome, DocRetention, DocStore,
     MAX_SHARDS, NAMESPACE_ROOT,
@@ -121,6 +123,8 @@ pub struct StoreBackends {
     pub objects: Arc<dyn rsh_core::ports::ObjectStore>,
     /// In-memory doubles (refused in production unless allowed).
     pub in_memory: bool,
+    /// The clock the backends were opened with.
+    pub env: Arc<dyn Env>,
     probes: Vec<Probe>,
 }
 
@@ -143,8 +147,9 @@ impl StoreBackends {
             )),
             state: Arc::new(MemoryStateStore::new(env.clone())),
             docs: Arc::new(MemoryCasActorStateStore::new(env.clone())),
-            objects: Arc::new(rsh_store::objects::MemoryObjects::new(env)),
+            objects: Arc::new(rsh_store::objects::MemoryObjects::new(env.clone())),
             in_memory: true,
+            env,
             probes: Vec::new(),
         }
     }
@@ -176,7 +181,7 @@ impl StoreBackends {
         let captures = Arc::new(rsh_store::objects::S3ObjectStore::new(
             &cfg.s3,
             rsh_store::objects::ObjectKind::Capture,
-            env,
+            env.clone(),
         )?);
         let samples: Arc<dyn rsh_core::ports::ObjectStore> = Arc::new(
             promote::PromotingObjectStore::new(objects.clone(), captures),
@@ -215,6 +220,7 @@ impl StoreBackends {
             docs,
             objects: samples,
             in_memory: false,
+            env,
             probes,
         })
     }
@@ -267,12 +273,15 @@ impl StoreSinks {
             settings.retention.clone(),
         );
         let ingester = Ingester::spawn(backends.events.clone(), env, settings.ingest, None);
-        let events = Arc::new(StoreEventSink::new(
-            ingester,
-            docs.clone(),
-            settings.max_pending_events,
-            settings.events_policy,
-        ));
+        let events = Arc::new(
+            StoreEventSink::new(
+                ingester,
+                docs.clone(),
+                settings.max_pending_events,
+                settings.events_policy,
+            )
+            .registering_in(backends.state.clone()),
+        );
         let derived = Arc::new(StoreDerivedSink::new(
             docs.clone(),
             backends.state.clone(),

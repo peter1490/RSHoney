@@ -131,6 +131,8 @@ async fn raw_mode_hands_bytes_to_the_backend_and_still_records_lines() {
         [
             BackendInput::Data(Bytes::from_static(b"i")),
             BackendInput::Data(Bytes::from_static(b"d\r")),
+            // The client closed: the backend is told and given the time to finish.
+            BackendInput::Eof,
         ]
     );
     let session_line = events.iter().find_map(|e| match &e.kind {

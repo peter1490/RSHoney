@@ -163,6 +163,14 @@ pub fn store_services(
         let docs: Arc<dyn rsh_core::ports::ActorStateStore> = store.backends.docs.clone();
         services.insert(crate::stages::alert::AlertStateStore(docs));
     }
+    if services.get::<crate::console::ConsoleFeed>().is_none() {
+        services.insert(crate::console::ConsoleFeed::new(
+            store.backends.state.clone(),
+            store.backends.docs.clone(),
+            store.backends.env.clone(),
+            cfg.store.console.clone(),
+        ));
+    }
     if services
         .get::<crate::stages::novelty::NoveltyVerdictStore>()
         .is_none()
@@ -216,6 +224,41 @@ pub fn render_store_metrics(sinks: &StoreSinks) -> String {
         "docs_unchanged_total",
         "Documents already stored.",
         d.docs_unchanged.load(Relaxed),
+    );
+    c(
+        "misses_counted_total",
+        "Missed requests counted on a miss record.",
+        d.misses_counted.load(Relaxed),
+    );
+    c(
+        "misses_created_total",
+        "Miss records created (new request shapes).",
+        d.misses_created.load(Relaxed),
+    );
+    c(
+        "misses_duplicate_total",
+        "Missed requests counted before (redelivered).",
+        d.misses_duplicate.load(Relaxed),
+    );
+    c(
+        "misses_left_out_profile_total",
+        "New shapes counted only on the overflow record: too many open misses of the profile.",
+        d.misses_left_out_profile.load(Relaxed),
+    );
+    c(
+        "misses_left_out_source_total",
+        "New shapes counted only on the overflow record: too many of one source within an hour.",
+        d.misses_left_out_source.load(Relaxed),
+    );
+    c(
+        "misses_left_out_records_total",
+        "New shapes counted only on the overflow record: too many miss records.",
+        d.misses_left_out_records.load(Relaxed),
+    );
+    c(
+        "misses_failed_total",
+        "Missed requests the state store refused to count.",
+        d.misses_failed.load(Relaxed),
     );
     c(
         "rows_written_total",
@@ -588,6 +631,18 @@ pub async fn run(
         None => services,
     };
     let baseline_job = start_baseline_job(&cfg, store.as_ref(), env.clone(), &mut services).await?;
+    // What the console holds is read before the first item, then polled; the engine
+    // instances report what they run.
+    let console = services.get::<crate::console::ConsoleFeed>();
+    let console_cancel = shutdown.child_token();
+    let console_task = match &console {
+        Some(feed) => {
+            load_console(feed).await;
+            feed.start_reporting();
+            Some(feed.spawn_poller(console_cancel.clone()))
+        }
+        None => None,
+    };
     let (state, sweep_stats) =
         build_state_with_stats(&cfg.state, Some(&bus), store.as_ref().map(|s| &s.backends)).await?;
     let sinks = build_sinks(&cfg.sinks, Some(&bus), store.as_ref().map(|s| &s.sinks))?;
@@ -642,6 +697,10 @@ pub async fn run(
         }
     };
     ops_cancel.cancel();
+    console_cancel.cancel();
+    if let Some(h) = console_task {
+        let _ = h.await;
+    }
     if let Some(h) = ops_task {
         let _ = h.await;
     }
@@ -654,6 +713,14 @@ pub async fn run(
         }
     }
     result
+}
+
+/// The first read of the console's records. A store that does not answer yet leaves the
+/// files' configuration until the poller succeeds.
+async fn load_console(feed: &crate::console::ConsoleFeed) {
+    if let Err(e) = feed.refresh().await {
+        tracing::warn!(error = %e, "the console's records are not read yet: the files alone apply");
+    }
 }
 
 /// A running baseline job: the job, and how to stop its timer.
@@ -758,7 +825,7 @@ pub struct ReplayReport {
 }
 
 /// Re-runs a time range through chosen stages into chosen sinks. Outputs are keyed as in the
-/// live run, so a replay into the same sinks writes nothing twice. Checkpoints are kept in
+/// live run, so a replay into the same sinks writes nothing twice; misses are not counted. Checkpoints are kept in
 /// memory (the live state is not touched) and ticks are off, so that the lane clocks follow
 /// the replayed events only.
 pub async fn replay(
@@ -769,6 +836,9 @@ pub async fn replay(
     args: ReplayArgs,
 ) -> Result<ReplayReport, WorkerError> {
     cfg.pipeline.tick_interval_ms = 0;
+    // Miss records count events by marks that are kept a few days: a replay of older events
+    // would count them a second time.
+    cfg.store.sinks.mapping.misses.enabled = false;
     if let Some(stages) = &args.stages {
         cfg.selection = StageSelection {
             only: Some(stages.clone()),
@@ -814,6 +884,11 @@ pub async fn replay(
         Some(s) => store_services(services, &cfg, s),
         None => services,
     };
+    // A replay runs what the console holds now, and reports nothing: it raises no alert of
+    // its own to enforce.
+    if let Some(feed) = services.get::<crate::console::ConsoleFeed>() {
+        load_console(&feed).await;
+    }
     let sinks = build_sinks(&cfg.sinks, bus.as_ref(), store.as_ref().map(|s| &s.sinks))?;
     let from = args.from.unwrap_or(SystemTime::UNIX_EPOCH);
     let to = args

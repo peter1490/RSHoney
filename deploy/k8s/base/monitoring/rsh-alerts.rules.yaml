@@ -5,11 +5,10 @@
 # alert-rules`): every alert has a case that fires it, and the metric names are
 # checked against the crates that export them.
 #
-# Farm gauges are matched as `rsh_farm_(rsh_farm_)?NAME`: rsh-farm currently
-# prefixes its gauges twice, and the rules keep working when that is fixed.
-# The `kill_list_*` metrics come with the change that gives the kill list its own
-# signed document and loop: until a node exports them, their clauses match nothing
-# and the failed pulls of the desired state stand in.
+# Some farm gauges are matched as `rsh_farm_(rsh_farm_)?NAME`: rsh-farm once
+# prefixed its gauges twice, and the rules take either form.
+# A node with no kill list configured exports no `kill_list_*` metric: their
+# clauses then match nothing and the failed pulls of the desired state stand in.
 #
 # Signals with no metric yet, so no rule (requests to their owners):
 #   - a kill switch engaged in the control plane but not acknowledged by a node

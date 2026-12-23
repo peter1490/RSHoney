@@ -45,6 +45,8 @@ async fn raise(h: &Harness, title: &str, severity: Severity, ip: &str) -> String
         rule: Some("exploit-attempt".into()),
         raised_at: common::env_now(&h.env),
         sessions: Vec::new(),
+        sessions_total: None,
+        sessions_cut: None,
         decoy_id: None,
         source_ip: ip.parse().ok(),
         actor_id: None,

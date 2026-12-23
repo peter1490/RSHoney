@@ -35,7 +35,11 @@ export function nodeNames(store: FleetStore): string[] {
 }
 
 export function applications(store: FleetStore, k: S.KillSwitch, now: number): S.NodeApplication[] {
-  return nodeNames(store).map((node) => {
+  const nodes = [
+    ...nodeNames(store).map((node) => ({ node, leaving: false })),
+    ...store.leaving.map((l) => ({ node: `farm_node:${l.node}`, leaving: true })),
+  ];
+  return nodes.map(({ node, leaving }) => {
     const report = store.nodeReports.get(node);
     const heard = !!report && now - report.reportedAt < SILENT_AFTER_MS;
     const status: S.NodeApplicationStatus =
@@ -52,6 +56,7 @@ export function applications(store: FleetStore, k: S.KillSwitch, now: number): S
       generation: report?.generation ?? null,
       list_status: report?.status ?? null,
       reported_at: report ? new Date(report.reportedAt).toISOString() : null,
+      ...(leaving ? { leaving: true } : {}),
     };
   });
 }

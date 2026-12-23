@@ -147,7 +147,7 @@ directory redirects has no path condition. The server bundles do not do this.
 been replaced since; the WordPress one is still the one here.
 
 The pinned wrappers in `lab/tools` were run against the reference and against the replica
-served by `rsh-lab serve` behind `lab/candidate.sh`, and compared with `lab/tools/compare.py`.
+served by `rsh-lab serve-bundle` behind `lab/candidate.sh`, and compared with `lab/tools/compare.py`.
 `testssl` and `sslyze` are not pinned and were not run.
 
 | tool | nginx 1.30.9 | WordPress 7.2.0 |

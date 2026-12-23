@@ -10,7 +10,8 @@
       changed_when: false
       failed_when: "'10.66.1.30:3128' not in fetch_proxy_verify.stdout or '0.0.0.0:3128' in fetch_proxy_verify.stdout"
     - name: Only the tinyproxy account may reach the internet
-      ansible.builtin.command: nft list chain inet rsh_zone output
+      # --guid: nft lists an account as its number otherwise.
+      ansible.builtin.command: nft --guid list chain inet rsh_zone output
       register: fetch_proxy_verify
       changed_when: false
       failed_when: "'meta skuid \"tinyproxy\"' not in fetch_proxy_verify.stdout"

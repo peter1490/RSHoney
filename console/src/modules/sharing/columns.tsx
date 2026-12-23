@@ -47,7 +47,13 @@ export const FEED_COLUMNS: readonly ColumnDef<FeedView>[] = [
     width: 120,
     sortable: false,
   },
-  { id: 'audience', header: 'Audience', value: (f) => AUDIENCE_LABEL[f.audience], width: 100 },
+  {
+    id: 'audience',
+    header: 'Audience',
+    value: (f) => AUDIENCE_LABEL[f.audience],
+    width: 100,
+    sortable: false,
+  },
   {
     id: 'publication',
     header: 'Publication',

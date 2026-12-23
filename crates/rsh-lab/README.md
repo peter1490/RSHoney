@@ -53,7 +53,7 @@ rsh-lab build --bundle bundles/apache --corpus lab/corpus/http-core --reps 5 --j
         # --require bytes: exit 0 when these checks passed; --no-record: leave the bundle as it is
 rsh-lab verdict --bundle bundles/apache            # what the recorded measurement amounts to
         # --require bytes,consistency: judge these checks only (default: every check the profile asks for)
-rsh-lab serve --bundle bundles/apache --tls-persona profiles/tls/apache-httpd/2.4.72/persona.yaml
+rsh-lab serve-bundle --bundle bundles/apache --tls-persona profiles/tls/apache-httpd/2.4.72/persona.yaml
         # the replica of build, kept up for external tools; prints http=<port> https=<port>
 rsh-lab explain --bundle bundles/apache --route http-core.get-root.0 --offset 0 --offset 120
 rsh-lab coverage --bundle bundles/apache
@@ -69,6 +69,11 @@ rsh-lab tls-compare --reference tls/nginx/observation.json --addr <decoy> --json
 # Requests a decoy could not answer, replayed on the reference (and nowhere else).
 rsh-lab import-misses --misses misses.json --objects ./objects --target lab/refs/apache-a \
         --out misses/            # starts its own reference, without network; --dry-run: send nothing
+# The lab's worker: the console's replays, scores and drift checks.
+rsh-lab serve --server https://console.example --token-file lab.token --root . \
+        --label patched=<reference> --label unpatched=<reference>
+        # without --token-file: RSH_LAB_TOKEN. --kind score (only those jobs); --once: one job
+        # (exit 3 if it failed); --lease-seconds, --poll-seconds, --job-timeout-seconds, --reps
 ```
 
 `diff`, `build` and `drift` compare response times only with `--timing`. Without it the reports
@@ -477,8 +482,80 @@ devices (`tunl0`, `sit0`…, Docker Desktop does): they stay down, without addre
 forbidden option are tested with the answers Docker would give (`tests/misses.rs`). Docker must
 be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context says).
 
+## The lab worker (`serve`)
+
+The console asks for lab work; the lab fetches it. `serve` connects **out** to the control plane
+(`https://`, or `http://` to this machine), asks whether work waits, takes one job at a time
+under a lease and reports the result. The control plane never connects to the lab. The key (`rshl_…`, made under
+`/api/v1/lab/workers`) does this and nothing else. It comes from a file or `RSH_LAB_TOKEN`,
+never from an argument.
+
+**The key vouches for the results.** The control plane cannot check that a result was measured.
+Whoever holds a worker key can report results that never were: a clean drift check and a score
+included (a score stays `fail` or `incomplete`, never `pass`). Keep the key on the lab machine.
+If it is lost, or the machine is not trusted any more:
+
+1. revoke it: `revokeLabWorker` (`DELETE /api/v1/lab/workers/{id}`), and make a new one;
+2. find what it reported: every job and result names the key (`worker: {id, name}` on the job
+   list, scorecard, diff, drift check, miss replay, proposed route and session replay), and the
+   audit log has `labworker:{id}` on each claim and result;
+3. ask again for those measurements and replays, and delete the probe set versions it
+   published (`deleteCorpusSet`, `DELETE /api/v1/corpora/{set}?version=`).
+
+| Job | What is done | What is reported |
+|---|---|---|
+| miss replay | one HTTP or HTTPS request, on a reference without network | the answer (64 KiB at most), and a candidate route compiled from that one capture, marked not approved |
+| session replay | the session's requests (200 at most), each on its own connection, on a reference without network | each answer and how it differs from what the decoy answered |
+| score | the published bundle served by the real runtime, replayed with the probe sets it was compiled from, held-out ones too | byte parity per set (probes compared, held out or not) and per probe; no score when nothing was compared |
+| drift | the same, always against new captures of the reference | what changed, and the alert |
+
+- Every result names the reference, the image digest, the capture ids and the corpus versions.
+- **Response times are never measured**, and neither are fingerprints, tools, detectors,
+  consistency and generalisation. The report says `not measured` for each.
+- A score uses the captures the bundle was compiled from, when `lab/out` has all of them with
+  what the image ran; otherwise it captures the reference again.
+- A score or drift check needs this checkout's bundle to be the registered one (same
+  `manifest.yaml`).
+- Attacker bytes go only through `isolation::Route` (see above). A score or drift check sends the
+  corpus only, to the reference started by `lab/up.sh`; a stack of another checkout is left alone
+  and the job is tried again later. The worker takes down only what it started.
+- Each stack the worker starts has a marker, `lab/out/runner/stacks/<reference>.json`, locked
+  while the worker lives. A worker killed (SIGKILL, power) leaves the marker: at the next start,
+  and before the next use of that reference, the stack it names is taken down. Containers it did
+  not start are left. Killed while `lab/up.sh` ran, it takes what was created in that run
+  (the 15 minutes `up.sh` may take, 2 minutes of clock difference either side). So a stack of
+  the same reference that somebody starts by hand from this checkout, shortly after a worker was
+  killed during `lab/up.sh`, is removed by the next worker start.
+- A job names a profile version and a reference. Both must be plain names of directories of
+  `--root`. `patched` and `unpatched` mean what `--label` says, and nothing without it; any
+  other name is used as it is.
+- A request that does not begin with a request line is refused: only its body was kept.
+- A Docker failure, a busy reference or a stopped worker is worth another try (the control
+  plane waits before giving it out again); a refusal is not.
+- Bounds: the lease is renewed every third of its length until the result is taken, and a lost
+  lease reports nothing. A result is sent again, 5 times at most, after a 5xx or no answer;
+  `--job-timeout-seconds`; requests and uploaded answers 64 KiB; reports 900 KiB; 500 probes in
+  a report; the last 200 job directories under `lab/out/runner/jobs`.
+- SIGINT or SIGTERM gives the current job back.
+- With a job in hand, it tells the control plane which probe sets `lab/corpus` holds, when
+  they changed. It warns when some were not stored (no room, or a version already published
+  with other content), and sends them again with its next job while there was no room.
+
 ## Verified against a real system vs not
 
+- Lab worker, verified against a real control plane and real Docker (rsh-api
+  `tests/it/lab_worker.rs`; the control plane's state is in memory):
+  a miss replayed on nginx 1.30.9 without network, with a candidate route proposed; a session
+  replayed the same way; a score and a drift check of the published `apache-httpd@2.4.72` (only
+  with `RSH_LAB_E2E_MEASURE=1`: 10 minutes). That score failed: 365 of 390 probes
+  byte-identical. The other 25 are 24 `OPTIONS` and method probes (order of `Allow`, compared by
+  eye on three of them) and `range-multi` (multipart boundary). This Apache picks both when it
+  starts (seen on three instances) and the bundle holds them as constants. So a drift check of
+  this bundle depends on the instance it meets: it found 25 probes changed in one run and 1 in
+  the next. Not run: the worker against a deployed control plane, over TLS.
+- Stack cleanup is tested with stand-in lab scripts and a stand-in `docker` command
+  (`runner/refs.rs`), and Docker failures and report retries with a stand-in Docker and control
+  plane (`tests/runner_worker.rs`). Not tried: killing a real worker during a real run.
 - Verified: capture/analysis/diff/tool parity against `nginx:alpine` 1.31.11 in Docker
   (`tests/docker_nginx.rs`): every field classified, a second container passes the diff, curl
   output identical after normalisation. TCP/TLS/STARTTLS/UDP rig behaviour against local
@@ -511,7 +588,7 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
   last review (775/776, held out 9/18); the rebuild is not published (known gaps). No release
   gate passes: `tools`, `detectors` and `timing` are not measured, JARM differs, and held-out
   probes fail.
-- Tool parity through `lab/candidate.sh` and `rsh-lab serve`: see `profiles/README.md`.
+- Tool parity through `lab/candidate.sh` and `rsh-lab serve-bundle`: see `profiles/README.md`.
 - Timing on lab references: measured on 2026-12-15 to 2026-12-17 only, on bundles since
   replaced (`http-core`, 10 runs per probe): they passed the timing family. The replica
   answers `host-empty` 1.8–2.5 ms late, which its own class test cannot see. Two sessions of
@@ -524,6 +601,16 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
 
 ## Known gaps
 
+- Replays (`import-misses` and `serve`) are `http` and `https` only, one request per connection:
+  a request that depended on an earlier one on the same connection or session is replayed
+  without it. `import-misses` does not compile anything: its captures go to `analyze` and
+  `learn`. `serve` compiles a candidate route from the one capture of a miss: nothing says which
+  of its bytes vary.
+- A drift check by `serve` compares a new server instance with captures of others. What differs
+  between instances but not within one (Apache 2.4.72's order of `Allow` and its multipart
+  boundary) shows as drift. The compiler has no form for a value chosen once per instance.
+- The `drift` command writes a file and posts nothing; only a drift job of `serve` reaches the
+  console.
 - Echoes are looked for in urlencoded form fields only. A literal header or cookie value that
   an answer repeats is not detected; XML bodies are told apart by their method name alone, so
   what an XML-RPC answer says about its parameters is that of the captured parameters.
@@ -540,11 +627,6 @@ be the one of this machine (a unix socket, whatever `DOCKER_HOST` or the context
 - Two captures of one request can see different ranges of one random number (nine or ten
   digits in one, tens only in the other). Their rules differ, one of the two probes is dropped
   and reported, and the gate can fail on it when the replica draws a length it never showed.
-- `import-misses` replays `http` and `https` misses only, one request per connection: a miss that depended on an earlier request on
-  the same connection or session is replayed without it. It does not compile anything: the
-  captures go to `analyze` and `learn`.
-- The drift report is a file. The platform has no endpoint for it yet; its format
-  (`rsh-lab/drift@1`) is the proposal.
 - Fingerprints are compared by `rsh-lab fingerprints` (JA3S over the wire ServerHello, X.509
   shape per certificate, TLS session, JARM, hasshServer, HTTP header order, the HTTP/2 server
   fingerprint and the TCP SYN-ACK) and cross-service consistency by the same command

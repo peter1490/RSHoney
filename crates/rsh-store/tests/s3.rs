@@ -128,6 +128,7 @@ async fn s3_backend() {
     step!("lifecycle_from_retention", lifecycle(port));
     step!("versioned_purge", versioned_purge(port));
     step!("wrong_credentials", wrong_credentials(port));
+    step!("offered_again_is_marked", offered_again(port));
     drop(container);
     assert!(
         failures.is_empty(),
@@ -339,11 +340,7 @@ async fn lifecycle(port: u16) -> R<()> {
         .await
         .map_err(err("read"))?
         .ok_or("no lifecycle configuration")?;
-    for id in [
-        "rsh-abort-multipart",
-        "rsh-staging",
-        "rsh-captures-expirable",
-    ] {
+    for id in ["rsh-abort-multipart", "rsh-staging"] {
         if !xml.contains(id) {
             return Err(format!("rule {id} missing from {xml}"));
         }
@@ -352,6 +349,39 @@ async fn lifecycle(port: u16) -> R<()> {
     s.apply_lifecycle(&RetentionPolicy::default())
         .await
         .map_err(err("apply again"))?;
+    // What the server gives back reads as what was applied, and a changed period as drift.
+    let drift = s
+        .retention_drift(&RetentionPolicy::default())
+        .await
+        .map_err(err("drift"))?;
+    if !drift.is_empty() {
+        let xml = s.lifecycle_xml().await.map_err(err("read"))?;
+        return Err(format!("applied rules read as drift {drift:?}: {xml:?}"));
+    }
+    let other = RetentionPolicy {
+        captures_days: 45,
+        staging_days: 2,
+        objects_transition: None,
+        ..RetentionPolicy::default()
+    };
+    if s.retention_drift(&other)
+        .await
+        .map_err(err("drift other"))?
+        .len()
+        != 3
+    {
+        return Err("a changed period is not told".into());
+    }
+    s.apply_retention(&other)
+        .await
+        .map_err(err("apply other"))?;
+    let drift = s
+        .retention_drift(&other)
+        .await
+        .map_err(err("drift after"))?;
+    if !drift.is_empty() {
+        return Err(format!("{drift:?}"));
+    }
     Ok(())
 }
 
@@ -461,4 +491,69 @@ async fn wrong_credentials(port: u16) -> R<()> {
         Err(StoreError::Forbidden(_)) => Ok(()),
         other => Err(format!("put with a wrong secret: {other:?}")),
     }
+}
+
+/// A capture offered again is marked, whichever way it was written, so that retention leaves
+/// it; the mark is no object of the bucket and goes with the object.
+async fn offered_again(port: u16) -> R<()> {
+    for (bucket, locked) in [("rsh-store-seen", false), ("rsh-store-seen-locked", true)] {
+        let mut cfg = config(port);
+        cfg.buckets.captures = bucket.into();
+        if locked {
+            cfg.object_lock = Some(ObjectLockConfig {
+                mode: ObjectLockMode::Governance,
+                retain_days: 1,
+            });
+        }
+        let s = store(&cfg, ObjectKind::Capture)?;
+        s.ensure_bucket().await.map_err(err("bucket"))?;
+        let small = Bytes::from_static(b"offered twice");
+        let large = Bytes::from(vec![7u8; 7 << 20]);
+        for (name, data) in [("small", small), ("multipart", large)] {
+            let sha = Sha256Digest::of(&data);
+            // As the farm uploads: a stream with the digest it must have.
+            let opts = PutOptions {
+                expected: Some(sha),
+                ..PutOptions::default()
+            };
+            let body = || {
+                let chunk = data.clone();
+                futures::stream::once(async move { Ok::<_, StoreError>(chunk) }).boxed()
+            };
+            s.put_stream(body(), opts).await.map_err(err("put"))?;
+            if s.seen_again(&sha).await.map_err(err("seen"))?.is_some() {
+                return Err(format!("{name}: marked after one upload"));
+            }
+            s.put_stream(body(), opts).await.map_err(err("put again"))?;
+            let first = s.seen_again(&sha).await.map_err(err("seen"))?;
+            if first.is_none() {
+                return Err(format!("{name}: not marked when offered again"));
+            }
+            // A mark of the last day is not written over: one second later it reads the same.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            s.put_stream(body(), opts)
+                .await
+                .map_err(err("put a third time"))?;
+            if s.seen_again(&sha).await.map_err(err("seen"))? != first {
+                return Err(format!("{name}: a fresh mark was written again"));
+            }
+        }
+        let listed = s.list(None, 100).await.map_err(err("list"))?;
+        if listed.len() != 2 {
+            return Err(format!("the marks are listed as objects: {listed:?}"));
+        }
+        if !locked {
+            let sha = listed.first().ok_or("empty")?.sha256;
+            s.delete(&sha).await.map_err(err("delete"))?;
+            if s.seen_again(&sha).await.map_err(err("seen"))?.is_some() {
+                return Err("the mark stays after its object".into());
+            }
+            let other = listed.last().ok_or("empty")?.sha256;
+            s.purge_versions(&other).await.map_err(err("purge"))?;
+            if s.seen_again(&other).await.map_err(err("seen"))?.is_some() {
+                return Err("the mark stays after its object is purged".into());
+            }
+        }
+    }
+    Ok(())
 }

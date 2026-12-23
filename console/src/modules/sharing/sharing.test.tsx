@@ -131,6 +131,13 @@ describe('Feeds', () => {
     await screen.findByRole('grid', { name: 'Allow-list' });
   });
 
+  it('offers no sort the server cannot make', async () => {
+    renderApp({ path: paths.sharing, roles: ['intel'] });
+    const grid = await screen.findByRole('grid', { name: 'Feeds' });
+    const audience = within(grid).getByRole('columnheader', { name: 'Audience' });
+    expect(within(audience).queryByRole('button')).toBeNull();
+  });
+
   it('shows the API’s filter errors', async () => {
     renderApp({ path: '/sharing?feeds.q=nope%3A1' });
     const errors = await screen.findByRole('alert', { name: 'Query errors' });
