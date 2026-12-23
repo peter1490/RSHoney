@@ -14,12 +14,12 @@ use std::sync::Arc;
 use base64::Engine;
 use bytes::Bytes;
 use http::StatusCode;
+use rsh_api::list::{ListQuery, PageOut};
 use rsh_api::modules::artifacts::{
     ArtifactCatalog, MemoryArtifactCatalog, MemorySampleVault, SampleVault, StoredArtifact,
 };
 use rsh_api::modules::sessions::evidence::{LabEvidence, MemoryLabEvidence, StoredReference};
 use rsh_api::modules::sessions::marks::RecordingObject;
-use rsh_api::list::{ListQuery, PageOut};
 use rsh_api::modules::sessions::model::{
     MemorySessionStore, SessionRecord, SessionStore, SessionSummary, record_from_events,
 };
@@ -692,7 +692,9 @@ async fn newer_sessions_naming_a_captured_file_do_not_clear_its_mark() {
 
 /// A stored sample with nothing marked, catalogued, for an archive.
 async fn plain_sample(catalog: &MemoryArtifactCatalog, vault: &MemorySampleVault) -> Sha256Digest {
-    let sha = vault.put(Bytes::from_static(b"an ordinary dropper")).unwrap();
+    let sha = vault
+        .put(Bytes::from_static(b"an ordinary dropper"))
+        .unwrap();
     let stored: StoredArtifact = serde_json::from_value(json!({
         "sha256": sha.to_hex(), "sha1": "0".repeat(40), "md5": "0".repeat(32),
         "size": 19, "tlsh": null, "file_type": "text", "mime": null, "names": ["f"],
@@ -851,5 +853,62 @@ async fn a_session_that_cannot_be_read_does_not_clear_a_file() {
         )
         .await;
     assert_eq!(r.code(), "forbidden", "{}", r.text());
-    assert!(r.text().contains("could not be established"), "{}", r.text());
+    assert!(
+        r.text().contains("could not be established"),
+        "{}",
+        r.text()
+    );
+}
+
+#[tokio::test]
+async fn the_secret_headers_of_a_marked_request_are_not_read_in_its_event() {
+    let m = marked().await;
+    let w = &m.w;
+    let env = TestEnv::new(common::START, 97);
+    let sid = SessionId::generate(&env);
+    let mut doc = serde_json::to_value(event(
+        sid,
+        json!({"request_access": "credential"}),
+        Value::Null,
+    ))
+    .unwrap();
+    doc["rshoney"]["http"] = json!({"request_headers": [
+        {"name": "Host", "value": "decoy.invalid"},
+        {"name": "COOKIE", "value": "sid=synthetic-cookie"},
+        {"name": "authorization", "value": "Bearer synthetic-token"},
+        {"name": "Cookie", "value": "other=synthetic-second"},
+        {"name": "Proxy-Authorization", "value": "Basic synthetic-proxy"},
+    ]});
+    doc["rshoney"]["pipeline"] = json!({"normalised": {"headers": [
+        {"index": 1, "name": "cookie", "value": "sid=synthetic-cookie", "flags": []}
+    ]}});
+    let e: Event = serde_json::from_value(doc).unwrap();
+    w.store
+        .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+        .unwrap();
+
+    let c = w.h.contract();
+    let vic = w.h.token("vic", &["viewer"]);
+    let ivy = w.h.token("ivy", &["intel"]);
+    let detail = format!("/api/v1/sessions/{sid}");
+    let r = w.h.get(&detail, &vic).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    c.check("getSession", &r);
+    for kept in [
+        "COOKIE",
+        "Proxy-Authorization",
+        "decoy.invalid",
+        "[withheld: credential]",
+    ] {
+        assert!(r.text().contains(kept), "{kept}: {}", r.text());
+    }
+    for value in ["-cookie", "-token", "-second", "-proxy"] {
+        assert!(!r.text().contains(&format!("synthetic{value}")), "{value}");
+    }
+    assert!(w.audited("revealCredentialSecret").is_empty());
+
+    grant(w, "ivy").await;
+    let r = w.h.get(&detail, &ivy).await;
+    assert!(r.text().contains("synthetic-cookie"), "{}", r.text());
+    assert_eq!(w.audited("revealCredentialSecret").len(), 1);
 }

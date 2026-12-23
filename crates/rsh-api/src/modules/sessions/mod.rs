@@ -410,8 +410,9 @@ async fn detail(
     }
     // Bodies are attacker bytes: never a raw download, only data in the replay.
     let replay = format!("/api/v1/sessions/{id}/replay?kind=http");
-    // A statement can keep passwords the farm could not cut: those of the text are read by
-    // who may read passwords, and recorded.
+    // A statement can keep passwords the farm could not cut, and the secret headers of a
+    // marked request are credentials by themselves: both are read by who may read passwords,
+    // and recorded.
     let held: Vec<TransactionId> = {
         let marks = marks::event_marks(&record);
         record
@@ -421,8 +422,15 @@ async fn detail(
             .map(|t| t.id)
             .collect()
     };
+    let headers: Vec<TransactionId> = record
+        .transactions
+        .iter()
+        .filter(|t| marks::blank_headers(&mut t.event.clone()))
+        .map(|t| t.id)
+        .collect();
     let mut withheld = Vec::new();
-    if !held.is_empty() {
+    let mut blank = false;
+    if !(held.is_empty() && headers.is_empty()) {
         match marks::cleartext(&ctx).await {
             Some(decision) => {
                 marks::reveal(
@@ -430,11 +438,12 @@ async fn detail(
                     &decision,
                     "session",
                     id,
-                    serde_json::json!({ "statements": held }),
+                    serde_json::json!({ "statements": held, "headers": headers }),
                 )
                 .await?;
             }
             None => {
+                blank = true;
                 withheld = held
                     .iter()
                     .map(|t| WithheldTransaction {
@@ -452,6 +461,10 @@ async fn detail(
             t.event = t.event.redacted();
             if withheld.iter().any(|w| w.transaction == t.id) {
                 marks::scrub_event(&mut t.event);
+            }
+            // The text that stands for a header says itself that it is withheld.
+            if blank {
+                marks::blank_headers(&mut t.event);
             }
             if let Some(h) = t.request_sha256 {
                 links.push(link("request", Some(t.id), h, replay.clone()));

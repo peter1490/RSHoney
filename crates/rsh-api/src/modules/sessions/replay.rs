@@ -398,14 +398,7 @@ pub(super) async fn get(
     }
     let next_from = (page.more || cut_early).then_some(index);
     if let Some(decision) = clear.as_ref().filter(|_| !revealed.is_empty()) {
-        marks::reveal(
-            &ctx,
-            decision,
-            "session",
-            id,
-            json!({ "replay": revealed }),
-        )
-        .await?;
+        marks::reveal(&ctx, decision, "session", id, json!({ "replay": revealed })).await?;
     }
     ctx.audit(AuditEvent::object("session", id).detail(json!({
         "kind": params.kind.map(ReplayKind::as_str),

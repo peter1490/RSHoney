@@ -30,8 +30,8 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
-use rsh_core::fleet::Decoy;
 use rsh_core::event::Event;
+use rsh_core::fleet::Decoy;
 use rsh_core::{AttackStage, CaseId, SessionId, Sha256Digest, Timestamp, TransactionId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -140,9 +140,11 @@ pub(super) fn whole_request(event: &Event) -> Result<Sha256Digest, String> {
     match get("request_form").and_then(Value::as_str) {
         Some("exact") => {}
         Some("rebuilt") => {
-            return Err("the kept request was rebuilt (HTTP/2 has no such bytes on the wire): \
+            return Err(
+                "the kept request was rebuilt (HTTP/2 has no such bytes on the wire): \
                         it is not the client's request"
-                .into());
+                    .into(),
+            );
         }
         _ => return Err("the kept request is not marked as the client's exact bytes".into()),
     }

@@ -1051,14 +1051,7 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
     if let Some(decision) = clear.as_ref().filter(|_| !revealed.is_empty()) {
         revealed.sort();
         revealed.dedup();
-        marks::reveal(
-            &ctx,
-            decision,
-            "session",
-            id,
-            json!({ "lab": revealed }),
-        )
-        .await?;
+        marks::reveal(&ctx, decision, "session", id, json!({ "lab": revealed })).await?;
     }
     ctx.audit(AuditEvent::object("session", id).detail(json!({
         "lab": true,

@@ -30,9 +30,9 @@ use super::jobs::{
     MemoryRuleTester, Progress, RuleTester,
 };
 use super::rules::AlertRule;
-use crate::modules::sessions::marks;
 use crate::app::AppState;
 use crate::ids::DetectionJobId;
+use crate::modules::sessions::marks;
 use crate::store::{Repository, StoreError};
 
 /// Most events one back-test reads.

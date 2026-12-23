@@ -283,14 +283,10 @@ impl MemorySessionStore {
 impl MemorySessionStore {
     fn select_page(&self, query: &ListQuery, hide: bool) -> PageOut<SessionSummary> {
         let rows = self.rows.read();
-        // A search over the text of events does not look at those hidden from it.
+        // A search over the text of events does not look at what is hidden from it.
         let shown: Vec<Value> = if hide && marks::searches_text(query) {
             rows.iter()
-                .map(|(_, r, _)| {
-                    let mut r = r.clone();
-                    r.transactions.retain(|t| !marks::hides_text(&t.event));
-                    serde_json::to_value(&r).unwrap_or(Value::Null)
-                })
+                .map(|(_, r, _)| serde_json::to_value(marks::searchable(r)).unwrap_or(Value::Null))
                 .collect()
         } else {
             Vec::new()
@@ -299,7 +295,9 @@ impl MemorySessionStore {
             select(rows.iter().map(|(id, _, j)| (id.as_str(), j)), query)
         } else {
             select(
-                rows.iter().zip(&shown).map(|((id, _, _), j)| (id.as_str(), j)),
+                rows.iter()
+                    .zip(&shown)
+                    .map(|((id, _, _), j)| (id.as_str(), j)),
                 query,
             )
         };

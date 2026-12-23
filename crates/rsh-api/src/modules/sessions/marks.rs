@@ -47,8 +47,8 @@ use super::objects::{ObjectKind, runnable_or_renderable};
 use super::replay::{FrameDirection, FrameOrigin, SourceFrame};
 use crate::app::Ctx;
 use crate::audit::AuditEvent;
-use crate::backend::objects::BuiltObject;
 use crate::authz::{Access, Decision, Permission};
+use crate::backend::objects::BuiltObject;
 use crate::error::ApiError;
 use crate::list::filter::Filter;
 use crate::list::{FieldSet, ListQuery};
@@ -212,9 +212,7 @@ impl SessionMarks {
             FrameOrigin::Event => None,
             // The recorder's streams are captures.
             FrameOrigin::Recorded if self.any() => Some(Withheld::CredentialSession),
-            FrameOrigin::Recorded | FrameOrigin::Object => {
-                self.object(&Sha256Digest::of(&f.bytes))
-            }
+            FrameOrigin::Recorded | FrameOrigin::Object => self.object(&Sha256Digest::of(&f.bytes)),
         }
     }
 }
@@ -246,8 +244,8 @@ fn walk(v: &Value, depth: usize, out: &mut EventMark) {
         Value::Object(m) => {
             out.access |= is_credential(m, "access");
             out.request |= is_credential(m, "request_access");
-            out.text |= m.contains_key("passwords_not_reported")
-                || m.contains_key("passwords_uncounted");
+            out.text |=
+                m.contains_key("passwords_not_reported") || m.contains_key("passwords_uncounted");
             for (k, child) in m {
                 // The manifest is the recording's index, not an object of what was sent.
                 if (k == "sha256" || k.ends_with("_sha256"))
@@ -464,7 +462,13 @@ fn built(sha: &Sha256Digest, what: &str, size: u64, at: Timestamp, marked: bool)
 /// [`register_built`] for a request handler.
 pub async fn mark_built(ctx: &Ctx, stored: &StoredObject, marked: bool) -> Result<(), ApiError> {
     let repo = ctx.port::<dyn Repository<BuiltObject>>()?;
-    let record = built(&stored.sha256, "sample_archive", stored.size, ctx.now(), marked);
+    let record = built(
+        &stored.sha256,
+        "sample_archive",
+        stored.size,
+        ctx.now(),
+        marked,
+    );
     if register_built(repo.as_ref(), &stored.sha256, record).await {
         Ok(())
     } else {
@@ -530,7 +534,11 @@ impl ObjectStore for BuiltStore {
 
 /// The marks of `record`, a session read with every one of its events (`truncated` when not
 /// every one could be).
-async fn marks_of(ctx: &Ctx, record: &SessionRecord, truncated: bool) -> Result<SessionMarks, ApiError> {
+async fn marks_of(
+    ctx: &Ctx,
+    record: &SessionRecord,
+    truncated: bool,
+) -> Result<SessionMarks, ApiError> {
     let id = record.summary.id;
     let mut marks = event_marks(record);
     marks.unreadable |= truncated;
@@ -637,10 +645,7 @@ pub async fn raw(
     if built.as_ref().is_some_and(|b| b.marked) {
         return Ok(Raw::Reveal(Withheld::Credential));
     }
-    if built.is_some()
-        || kind == Some(ObjectKind::Package)
-        || is_manifest(ctx, sha, bytes).await?
-    {
+    if built.is_some() || kind == Some(ObjectKind::Package) || is_manifest(ctx, sha, bytes).await? {
         return Ok(Raw::Open);
     }
     let known = index(ctx)?
@@ -837,12 +842,88 @@ pub fn scrub_event(event: &mut rsh_core::Event) {
     }
 }
 
-/// Removes the text of an event that holds a credential before something without a caller to
-/// ask (the test of a rule draft) reads it.
+/// What stands for the value of a secret header of a marked request.
+pub const WITHHELD_VALUE: &str = "[withheld: credential]";
+/// The request headers whose value is a credential by itself: the farm cuts only the
+/// passwords it reported.
+pub const SECRET_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+
+fn secret_header(name: Option<&str>) -> bool {
+    name.is_some_and(|n| {
+        SECRET_HEADERS
+            .iter()
+            .any(|h| n.trim().eq_ignore_ascii_case(h))
+    })
+}
+
+/// The copy of the flagged headers the pipeline puts in the event.
+fn normalised_headers(event: &mut rsh_core::Event) -> Option<&mut Vec<Value>> {
+    let pipeline = event.rshoney.extra.get_mut("pipeline")?;
+    pipeline
+        .get_mut("normalised")?
+        .get_mut("headers")?
+        .as_array_mut()
+}
+
+/// Replaces, in an event whose request or text is marked, the value of every
+/// [`SECRET_HEADERS`] field wherever the event carries request headers; names, order and
+/// everything else stay. `true`: there was such a value.
+pub fn blank_headers(event: &mut rsh_core::Event) -> bool {
+    let sent = event
+        .rshoney
+        .http
+        .as_ref()
+        .and_then(|h| h.request_headers.as_ref())
+        .is_some_and(|h| h.iter().any(|h| secret_header(h.name.as_deref())));
+    let copied = normalised_headers(event).is_some_and(|h| {
+        h.iter()
+            .any(|h| secret_header(h.get("name").and_then(Value::as_str)))
+    });
+    if !(sent || copied) || !event_holds_credential(event) {
+        return false;
+    }
+    if let Some(headers) = event
+        .rshoney
+        .http
+        .as_mut()
+        .and_then(|h| h.request_headers.as_mut())
+    {
+        for h in headers
+            .iter_mut()
+            .filter(|h| secret_header(h.name.as_deref()))
+        {
+            h.value = Some(WITHHELD_VALUE.to_owned());
+            h.extra.clear();
+        }
+    }
+    for h in normalised_headers(event).into_iter().flatten() {
+        if let Some(h) = h.as_object_mut()
+            && secret_header(h.get("name").and_then(Value::as_str))
+        {
+            h.insert("value".to_owned(), Value::from(WITHHELD_VALUE));
+        }
+    }
+    true
+}
+
+/// What a search over the text of events sees of `record` without the right to read what is
+/// marked: an event marked for its text is not looked at, and a secret header is blank.
+pub fn searchable(record: &SessionRecord) -> SessionRecord {
+    let mut shown = record.clone();
+    shown.transactions.retain(|t| !hides_text(&t.event));
+    for t in &mut shown.transactions {
+        blank_headers(&mut t.event);
+    }
+    shown
+}
+
+/// Removes what holds a credential from an event before something without a caller to ask
+/// (the test of a rule draft, a draft derived from a session) reads it.
 pub fn without_marked_text(event: &mut rsh_core::Event) {
     if hides_text(event) {
         scrub_event(event);
     }
+    blank_headers(event);
 }
 
 #[cfg(test)]
@@ -863,13 +944,40 @@ mod tests {
             event_holds_credential(&serde_json::from_value(v).unwrap())
         };
         use serde_json::json;
-        assert!(mark(
-            json!({"capture": {"request_access": "credential"}})
-        ));
+        assert!(mark(json!({"capture": {"request_access": "credential"}})));
         assert!(mark(json!({"db": {"access": "credential"}})));
         assert!(mark(json!({"command": {"passwords_not_reported": 2}})));
         assert!(!mark(json!({"capture": {"request_sha256": "00"}})));
         assert!(!mark(json!({"smb": {"access": "read"}})));
+    }
+
+    #[test]
+    fn a_search_and_a_rule_under_test_do_not_see_a_secret_header() {
+        let mut v = serde_json::to_value(rsh_core::Event::new(
+            rsh_core::Timestamp::from_unix_seconds(1_700_000_000).unwrap(),
+            rsh_core::event::Dataset::Http,
+        ))
+        .unwrap();
+        v["rshoney"]["capture"] = json!({"request_access": "credential"});
+        v["rshoney"]["http"] = json!({"request_headers": [
+            {"name": "Cookie", "value": "sid=synthetic"},
+            {"name": "Accept", "value": "text/html"},
+        ]});
+        let e: rsh_core::Event = serde_json::from_value(v).unwrap();
+        let env = rsh_base::TestEnv::new(1_700_000_000, 3);
+        let record = crate::modules::sessions::model::record_from_events(
+            SessionId::generate(&env),
+            vec![(TransactionId::generate(&env), e.clone())],
+        )
+        .unwrap();
+        let mut ruled = e;
+        without_marked_text(&mut ruled);
+        for event in [&searchable(&record).transactions[0].event, &ruled] {
+            let text = serde_json::to_string(event).unwrap();
+            assert!(!text.contains("synthetic"), "{text}");
+            assert!(text.contains("Cookie") && text.contains("text/html"));
+            assert!(text.contains(WITHHELD_VALUE));
+        }
     }
 
     #[test]

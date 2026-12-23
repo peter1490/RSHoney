@@ -695,11 +695,9 @@ impl EventSessionStore {
         let rows: Vec<(String, Value, &SessionRecord)> = records
             .iter()
             .filter_map(|r| {
-                // A search over the text of events does not look at those hidden from it.
+                // A search over the text of events does not look at what is hidden from it.
                 let shown = if hide {
-                    let mut shown = r.clone();
-                    shown.transactions.retain(|t| !marks::hides_text(&t.event));
-                    serde_json::to_value(&shown)
+                    serde_json::to_value(marks::searchable(r))
                 } else {
                     serde_json::to_value(r)
                 };

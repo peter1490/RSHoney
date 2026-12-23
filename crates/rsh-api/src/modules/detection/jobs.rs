@@ -14,12 +14,12 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::modules::sessions::marks;
 use crate::app::{ApiPath, Ctx};
 use crate::error::ApiError;
 use crate::ids::{DetectionJobId, RuleDraftId};
 use crate::list::ListQuery;
 use crate::macros::api_enum;
+use crate::modules::sessions::marks;
 use crate::modules::sessions::model::{SessionRecord, SessionStore, session_fields};
 use crate::store::{Repository, Versioned};
 
