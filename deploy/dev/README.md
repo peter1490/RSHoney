@@ -272,7 +272,7 @@ API reserves to people (two Dex users sign in with authorization code + PKCE).
 | `session.<protocol>` | sessions exist for each of the seven protocols |
 | `recording.<protocol>` | the session's recording manifest and `wire.pcapng` download (digests verified), and the client byte stream in the capture equals what the attack sent (SSH: the identification line; the rest is encrypted) |
 | `credentials.captured` | every attempt the attack made is captured, right ones `accepted`, wrong ones not |
-| `credentials.one_record_per_attempt` | one stored attempt per attempt made (known gap: a MySQL plugin switch counts twice) |
+| `credentials.one_record_per_attempt` | one stored attempt per attempt made (known gap: a MySQL plugin switch counts twice; both secrets are kept on purpose) |
 | `credentials.patterns_served`, `.directory_matches_served`, `.honey_credentials_served` | the API serves the attack's credential patterns, the directory matches of the names tried and the use of the planted credential |
 | `credentials.reveal_refused` | clear-text reveal without a named grant answers 403 `grant_required` |
 | `alerts.raised_by_rules` | alerts raised by `low.bruteforce`, `low.credential-attempt`, `med.file-dropped` and `high.honeytoken-trip`, each naming its rule |
@@ -280,7 +280,7 @@ API reserves to people (two Dex users sign in with authorization code + PKCE).
 | `artifacts.ftp_upload` | the uploaded file is an artifact with the same SHA-256 and size, and its sample is held |
 | `feeds.pipeline_entries_served` | the pipeline's feed lists the attack's indicators and the uploaded sample |
 | `honeytoken.trip_recorded` | the honey API key's use is a token trip on that token |
-| `honeytoken.row_names_decoy` | the `honeytokens` row the pipeline reads names the decoy the token is planted on (known gap: the API writes no decoy) |
+| `honeytoken.trip_names_place` | the trip read through the API names the token's placement, which is on web-01 |
 | `cli.sessions_search_and_get` | `rsh sessions search` and `rsh sessions get` work with the dev key |
 | `killswitch.engage_stops_decoy` | `POST /api/v1/kill-switches` on the web decoy: the farm stops listening within seconds and refuses connections |
 | `killswitch.release_two_person` | release requested by one person, approved by another, executed: the decoy listens again |
@@ -312,10 +312,11 @@ It does not prove:
 
 ### Verified (2026-12-23, macOS arm64, Docker 29.10.2)
 
-`demo.sh e2e` once from a clean start: 29 passed, 0 failed, 2 known gaps, 1
-skipped (the console's dependencies were not installed). On a disk that does
-not tell `KILL` from `kill`, as macOS's by default, the farm had held every
-decoy: its kill file and its kill directory now have different names.
+`demo.sh e2e` from empty volumes on the merged tree: 30 passed, 0 failed, 1
+known gap (the MySQL double count), 1 skipped (the console's dependencies were
+not installed). On a disk that does not tell `KILL` from `kill`, as macOS's by
+default, the farm had held every decoy: its kill file and its kill directory now
+have different names.
 
 ### Verified earlier (2026-12-16)
 

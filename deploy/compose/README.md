@@ -399,6 +399,13 @@ images built from the tree of that day:
 - ClickHouse: the account `rsh` holds the grants of
   `config/clickhouse-users.xml` and no other; reading `system.users` and
   creating a user are denied. The API and the workers log no refusal.
+- Retention stopped in mid-pass (`[retention] apply = true`, `interval_secs =
+  60`, one event copied into 300 expired days): the first pass only counted.
+  `docker stop` on the API while the second was deleting: stopped in under 2 s,
+  exit 0; the pass record says `stopped: the server is shutting down`; the audit
+  record says 3 events expired, which is what had gone from the table. After
+  the restart the next pass carried on, and no `retention.unfinished` was
+  written. The audit record itself does not say the pass was cut short.
 
 On 2026-12-18, on the same machine (Compose v5.8.1, 14 CPUs), from a clean
 state:
@@ -527,6 +534,10 @@ Not verified:
 - **The farm's object-store key can read recordings by hash.** The recorder
   checks whether an object exists before uploading it, which needs read
   access under `sha256/`. It cannot list them.
+- **Retention is slow on a backlog.** ClickHouse runs with the development
+  stack's `background_pool_size` of 2, and each delete rewrites every part of
+  the table: with 300 day partitions, deleting one day took about 95 s.
+  Turned on late, retention needs many passes to catch up.
 - **Recordings never expire** here (events do, after 90 days). Watch the
   `s3-data` volume.
 - **The farm's object-store secret is briefly on a command line:** the

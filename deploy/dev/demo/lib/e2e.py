@@ -38,12 +38,7 @@ KNOWN_GAPS = {
     "credentials.one_record_per_attempt": (
         "rsh-proto-mysql records the response a client sends before an AuthSwitchRequest as an "
         "attempt of its own (session.rs, capture_initial), so one MySQL login that switches "
-        "plugin counts twice; reported to the engine's owner"
-    ),
-    "honeytoken.row_names_decoy": (
-        "rsh-api writes the typed honeytokens row with no decoy (backend/projections.rs, "
-        "HoneytokenProjection sets decoy_id to None), so what the pipeline reads does not name "
-        "the decoy the token is planted on; reported to the API's owner"
+        "plugin counts twice. Both secrets are kept on purpose; only the count is doubled"
     ),
 }
 
@@ -445,14 +440,18 @@ def main():
         return bool(t), f"{len(t)} trip(s) of {ht['token_id']}" + (f" (field {t[0].get('field')}, method {t[0].get('method')}, decoy {t[0].get('decoy_id')})" if t else "")
     check("honeytoken.trip_recorded", trips)
 
-    def token_row():
-        # The typed `honeytokens` row the pipeline reads names the decoy the token is planted on.
-        rows = demolib.state_query(
-            "SELECT d.name FROM honeytokens h LEFT JOIN decoys d ON d.id = h.decoy_id "
-            "WHERE h.label = :'p1' AND h.deleted_at IS NULL", ("demo export API key",))
-        names = [r[0] for r in rows]
-        return names == ["web-01"], f"honeytokens row of the demo token: decoy {names or 'no row'}"
-    check("honeytoken.row_names_decoy", token_row)
+    def token_place():
+        # The trip names where the token was planted: its placement, which the token lists on web-01.
+        ht = manifest.get("honeytoken")
+        if not ht:
+            return False, "the attack did not present the honeytoken"
+        placed = {p["id"]: p for p in api.get(f"/api/v1/honeytokens/{ht['token_id']}")["placements"]}
+        t = [x for x in api.list_all("/api/v1/honeytokens/trips", **{"from": window}) if x["token_id"] == ht["token_id"]]
+        named = [placed.get(x.get("placement_id")) or {} for x in t]
+        ok = bool(t) and all(p.get("decoy_id") == WEB_DECOY for p in named)
+        return ok, (f"{len(t)} trip(s); placement of the first: "
+                    f"{named[0].get('location') if named else None} on {named[0].get('decoy_id') if named else None}")
+    check("honeytoken.trip_names_place", token_place)
 
     def cli():
         env = dict(E, RSH_API_URL=API, RSH_API_KEY_FILE=os.path.join(RUN, "api-key"))
