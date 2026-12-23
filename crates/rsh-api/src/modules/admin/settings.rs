@@ -477,6 +477,8 @@ pub struct Uncovered {
     pub store: &'static str,
     /// The store's own words, for the log.
     pub error: String,
+    /// What is not covered, when the answer to the caller can name it.
+    pub detail: Option<String>,
 }
 
 /// What the stores can do whether or not retention is applied: keep what cases refer to, and

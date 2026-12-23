@@ -83,9 +83,9 @@ pub use expiry::{
 };
 pub use recordings::{
     LISTING_PATIENCE, LISTINGS_PER_STEP, ListingWalk, MAX_MANIFEST_BYTES, MAX_MANIFEST_OBJECTS,
-    Manifest, ManifestReader, NewRecording, RECORDINGS_PER_STEP, RecordingErasure,
-    RecordingExpiryReport, RecordingHold, RecordingWalk, UNREADABLE_AFTER, UPLOAD_GRACE,
-    UnnamedWalk, recordings_since, register_recording,
+    Manifest, ManifestReader, NewRecording, OBJECTS_PER_STEP, RECORDINGS_PER_STEP,
+    RecordingErasure, RecordingExpiryReport, RecordingHold, RecordingWalk, UNREADABLE_AFTER,
+    UPLOAD_GRACE, UnnamedWalk, recordings_since, register_recording,
 };
 pub use sessions::{AlertSessions, MAX_ALERT_SESSIONS, UNRECORDED_CUT, alert_key_digest};
 
@@ -330,6 +330,10 @@ pub struct LegalHoldReport {
     pub recordings_unlisted: u64,
     /// Recordings of the case that cannot be read: their objects are not marked.
     pub recordings_unreadable: u64,
+    /// Sessions of the case that were recorded and whose recording cannot be told.
+    pub recordings_unknown: u64,
+    /// The sessions of the three counts above, the first few.
+    pub recordings_uncovered: Vec<String>,
 }
 
 /// Which cases a question is about.
@@ -991,6 +995,8 @@ impl Jobs<'_> {
             on,
             ..LegalHoldReport::default()
         };
+        // Buckets without object lock: none of their objects is asked about again.
+        let mut unlockable = Vec::new();
         for v in self.objects_of(&of_case).await? {
             let r = &v.record;
             let desired = on || others.covers(r);
@@ -1006,10 +1012,16 @@ impl Jobs<'_> {
             else {
                 continue;
             };
+            if unlockable.contains(&r.kind) {
+                continue;
+            }
             match store.set_legal_hold(&sha, desired).await {
                 Ok(()) => report.storage_holds_applied += 1,
                 Err(StoreError::NotFound { .. }) => report.storage_missing += 1,
                 Err(e) if !e.is_retryable() => {
+                    if matches!(e, StoreError::Rejected(_)) {
+                        unlockable.push(r.kind);
+                    }
                     if report.storage_errors.len() < 20 {
                         report.storage_errors.push(e.to_string());
                     }
@@ -1023,6 +1035,8 @@ impl Jobs<'_> {
         report.recording_holds_applied = recordings.applied;
         report.recordings_unlisted = recordings.unlisted;
         report.recordings_unreadable = recordings.unreadable;
+        report.recordings_unknown = recordings.unknown;
+        report.recordings_uncovered = recordings.uncovered;
         report.storage_missing += recordings.missing;
         for e in recordings.errors {
             if report.storage_errors.len() < 20 {

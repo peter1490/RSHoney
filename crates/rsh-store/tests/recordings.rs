@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -12,12 +13,11 @@ use rsh_core::digest::Sha256Digest;
 use rsh_core::ids::Id;
 use rsh_core::ports::ObjectStore;
 use rsh_core::{Severity, Timestamp};
-use rsh_store::StoreResult;
 use rsh_store::config::QueryLimits;
 use rsh_store::events::MemoryEventStore;
 use rsh_store::jobs::{
-    Buckets, Jobs, Manifest, ManifestReader, NewRecording, RecordingExpiryReport, StepGate,
-    UnnamedWalk, recordings_since, register_recording,
+    Buckets, Jobs, Manifest, ManifestReader, NewRecording, OBJECTS_PER_STEP, RecordingExpiryReport,
+    StepGate, UnnamedWalk, recordings_since, register_recording,
 };
 use rsh_store::objects::{MemoryObjects, ObjectKind, ObjectStoreExt};
 use rsh_store::retention::RetentionPolicy;
@@ -25,9 +25,10 @@ use rsh_store::state::model::{
     Case, CaseItem, CaseItemKind, CaseStatus, ErasureRequest, ErasureStatus, ObjectRecord,
 };
 use rsh_store::state::{
-    AlertDetails, MemoryStateStore, RecordingObjectRow, RecordingRow, RecordingStatus,
-    StateStoreExt,
+    AlertDetails, ChangeSet, Entity, MemoryStateStore, Op, RecordingObjectRow, RecordingRow,
+    RecordingStatus, SessionRow, StateStore, StateStoreExt,
 };
+use rsh_store::{StoreError, StoreResult};
 
 const ACTOR: &str = "system:retention";
 const DAY: u64 = 86_400;
@@ -153,6 +154,7 @@ impl World {
                 manifest_sha256: manifest.to_hex(),
                 last_event: self.now(),
                 source_ip: Some(source.parse().unwrap()),
+                marks_reoffers: true,
             },
         )
         .await
@@ -426,6 +428,7 @@ async fn a_lying_manifest_cannot_remove_another_sessions_objects() {
         manifest_sha256: manifest.to_hex(),
         last_event: start,
         source_ip: None,
+        marks_reoffers: true,
     };
     register_recording(&w.state, "pipeline", &old)
         .await
@@ -496,6 +499,7 @@ async fn a_redelivery_writes_nothing_and_a_late_one_is_harmless() {
                 manifest_sha256: "not a digest".into(),
                 last_event: w.now(),
                 source_ip: None,
+                marks_reoffers: true,
             }
         )
         .await
@@ -515,7 +519,10 @@ async fn an_object_offered_again_lately_stays_until_its_session_is_known() {
     let report = w.expire().await;
     assert_eq!(report.deferred, 1, "{report:?}");
     assert!(w.has(again).await);
-    assert!(!w.has(a.manifest).await);
+    assert!(
+        w.has(a.manifest).await,
+        "a deferred recording is left whole"
+    );
     assert_eq!(w.rows().await.0, 1, "the rows wait with the object");
 
     // Its session ends and is registered: it names it.
@@ -583,6 +590,7 @@ async fn an_object_older_than_registration_is_never_removed() {
         manifest_sha256: manifest.to_hex(),
         last_event: w.now(),
         source_ip: None,
+        marks_reoffers: true,
     };
     register_recording(&fresh, "pipeline", &new).await.unwrap();
     w.advance(40);
@@ -777,5 +785,347 @@ async fn a_listed_file_goes_only_when_a_bucket_of_files_has_its_own_copy() {
     assert!(!w.has(a.objects[0]).await, "the artifacts bucket has it");
     assert!(w.has(a.objects[1]).await, "the only copy");
     assert!(w.has(a.objects[2]).await, "a file that matters");
+    assert!(!w.has(a.manifest).await);
+}
+
+/// The `sessions` row a worker writes, whether or not it registers recordings.
+fn session_row(id: &str, now: Timestamp) -> SessionRow {
+    SessionRow {
+        id: id.parse().unwrap(),
+        version: 1,
+        closed: true,
+        close_reason: None,
+        started_at: now,
+        last_seen: now,
+        duration_ms: 1000,
+        decoy_id: None,
+        sensor_id: None,
+        persona: None,
+        profile: None,
+        exposure: None,
+        source_ip: None,
+        source_port: None,
+        asn: None,
+        as_org: None,
+        country: None,
+        destination_ip: None,
+        destination_port: None,
+        transport: Some("tcp".into()),
+        protocol: None,
+        protocols: Vec::new(),
+        event_count: 1,
+        transaction_count: 1,
+        credential_count: 0,
+        credentials_accepted: 0,
+        file_count: 0,
+        command_count: 0,
+        token_trip_count: 0,
+        response_sources: Vec::new(),
+        stage: None,
+        outcome: "connection_only".into(),
+        vulns: Vec::new(),
+        techniques: Vec::new(),
+        tool: None,
+        source_class: None,
+        actor_ref: None,
+        actor_id: None,
+        severity: None,
+        novelty_max: None,
+        ja3: None,
+        ja4: None,
+        hassh: None,
+        user_agent: None,
+        usernames: Vec::new(),
+        paths: Vec::new(),
+        file_digests: Vec::new(),
+        honey_credential_used: false,
+        capture_sha256: None,
+        detail: serde_json::json!({ "counts": { "connections_opened": 1 } }),
+    }
+}
+
+impl World {
+    /// A session no worker registered: its bytes and manifest are stored, its row names them.
+    async fn unregistered(&self, body: &str) -> Recorded {
+        let session = session_id(&self.env);
+        let object = self.put(body).await;
+        let manifest = self.put(&Self::manifest_bytes(&session, &[object])).await;
+        let row = SessionRow {
+            capture_sha256: Some(manifest.to_hex()),
+            ..session_row(&session, self.now())
+        };
+        self.state.create(ACTOR, &row).await.unwrap();
+        Recorded {
+            session,
+            manifest,
+            objects: vec![object],
+        }
+    }
+
+    async fn audited(&self, action: &str) -> usize {
+        let records = self.state.audit_records(0, 10_000).await.unwrap();
+        records.iter().filter(|r| r.action == action).count()
+    }
+}
+
+/// B's last event was handled by a worker that does not register, and B is evidence.
+#[tokio::test]
+async fn a_held_session_nobody_registered_keeps_what_it_shares() {
+    let w = World::new().await;
+    let a = w.record(&["payload"], "203.0.113.1").await;
+    w.advance(5);
+    let b = w.unregistered("payload").await;
+    assert_eq!(a.objects[0], b.objects[0]);
+    let case = w.case(true, &[&b.session]).await;
+    let hold = w.jobs().set_case_legal_hold(case, true).await.unwrap();
+    assert_eq!(hold.recording_holds_applied, 2, "{hold:?}");
+    assert!(hold.recordings_uncovered.is_empty(), "{hold:?}");
+    w.advance(35);
+    let report = w.expire().await;
+    assert_eq!(report.deleted, 1, "A goes: {report:?}");
+    assert!(w.has(b.objects[0]).await && w.has(b.manifest).await);
+    assert!(!w.has(a.manifest).await);
+}
+
+/// The same without a case: above low severity, or in an open case that is not held.
+#[tokio::test]
+async fn an_unregistered_session_that_matters_is_registered_before_anything_goes() {
+    for how in ["severity", "open case", "followed"] {
+        let w = World::new().await;
+        let a = w.record(&["payload"], "203.0.113.1").await;
+        w.list().await;
+        w.advance(5);
+        let b = w.unregistered("payload").await;
+        let mut followed = BTreeSet::new();
+        match how {
+            "severity" => {
+                let id = b.session.parse().unwrap();
+                let row = w.state.get::<SessionRow>(id).await.unwrap().unwrap();
+                let mut severe = row.record.clone();
+                severe.severity = Some(Severity::High);
+                w.state
+                    .update(ACTOR, &severe, row.meta.revision)
+                    .await
+                    .unwrap();
+            }
+            "open case" => {
+                w.case(false, &[&b.session]).await;
+            }
+            _ => {
+                followed.insert(b.session.clone());
+            }
+        }
+        w.advance(35);
+        // Without a listing first: the expiry walk itself registers, and waits.
+        let jobs = w.jobs();
+        let mut walk = jobs.recording_walk();
+        while !walk.done() {
+            jobs.expire_recordings_step(&mut walk, false, &followed, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            (walk.report.blocked_by, walk.report.deleted),
+            (1, 0),
+            "{how}: {:?}",
+            walk.report
+        );
+        let report = w.expire_flagged(&followed).await;
+        assert_eq!(report.deleted, 1, "{how}: {report:?}");
+        assert!(w.has(b.objects[0]).await, "{how}");
+        assert!(!w.has(a.manifest).await, "{how}");
+    }
+}
+
+/// A recorded session whose row has no manifest digest, or whose manifest never arrived: a
+/// hold says it cannot cover it, and the files its row names stay.
+#[tokio::test]
+async fn a_hold_is_told_what_it_cannot_cover_and_the_named_files_stay() {
+    let w = World::new().await;
+    let a = w.record(&["payload"], "203.0.113.1").await;
+    w.advance(5);
+    let shared = w.put("payload").await;
+    // The last event never came: files, no digest.
+    let silent = session_id(&w.env);
+    let row = SessionRow {
+        file_digests: vec![shared.to_hex()],
+        ..session_row(&silent, w.now())
+    };
+    w.state.create(ACTOR, &row).await.unwrap();
+    // Registered, its manifest lost with its node.
+    let lost = session_id(&w.env);
+    w.register(
+        &lost,
+        Sha256Digest::of(b"lost with the node"),
+        "203.0.113.2",
+    )
+    .await;
+    // Nothing was ever recorded of it.
+    let none = session_id(&w.env);
+    let row = SessionRow {
+        detail: serde_json::json!({}),
+        ..session_row(&none, w.now())
+    };
+    w.state.create(ACTOR, &row).await.unwrap();
+    w.advance(8);
+    let case = w.case(true, &[&silent, &lost, &none]).await;
+    let hold = w.jobs().set_case_legal_hold(case, true).await.unwrap();
+    assert_eq!(
+        (hold.recordings_unknown, hold.recordings_unreadable),
+        (1, 1),
+        "{hold:?}"
+    );
+    let mut expected = vec![silent.clone(), lost];
+    expected.sort();
+    assert_eq!(hold.recordings_uncovered, expected);
+
+    let mut listing = w.jobs().listing_walk();
+    while !listing.done() {
+        w.jobs().list_recordings_step(&mut listing).await.unwrap();
+    }
+    assert_eq!(listing.unknown(), (1, vec![silent.as_str()]));
+    w.advance(27);
+    let report = w.expire().await;
+    assert_eq!(report.deleted, 1, "A goes: {report:?}");
+    assert!(w.has(shared).await, "the held session's row names it");
+    assert!(!w.has(a.manifest).await);
+}
+
+struct Asked(AtomicUsize, usize);
+
+impl StepGate for Asked {
+    fn before_delete(&self, _: Duration) -> BoxFuture<'_, StoreResult<bool>> {
+        Box::pin(async move {
+            if self.0.fetch_add(1, Ordering::SeqCst) >= self.1 {
+                return Err(StoreError::Unavailable("lock lost".into()));
+            }
+            Ok(true)
+        })
+    }
+}
+
+/// Many bodies another session sent too: the gate is asked for each, and a step ends after
+/// its share of them.
+#[tokio::test]
+async fn a_step_is_bounded_and_asks_the_gate_for_what_stays() {
+    let w = World::new().await;
+    let bodies: Vec<String> = (0..OBJECTS_PER_STEP * 3 / 5)
+        .map(|i| format!("body {i}"))
+        .collect();
+    let refs: Vec<&str> = bodies.iter().map(String::as_str).collect();
+    let a = w.record(&refs, "203.0.113.1").await;
+    w.advance(20);
+    let b = w.record(&refs, "203.0.113.1").await;
+    w.advance(20);
+    w.list().await;
+    let gate = Asked(0.into(), usize::MAX);
+    let jobs = w.jobs();
+    let mut walk = jobs.recording_walk();
+    let mut steps = 0;
+    let mut most = 0;
+    while !walk.done() {
+        let before = gate.0.load(Ordering::SeqCst);
+        jobs.expire_recordings_step(&mut walk, false, &BTreeSet::new(), Some(&gate))
+            .await
+            .unwrap();
+        most = most.max(gate.0.load(Ordering::SeqCst) - before);
+        steps += 1;
+        assert!(steps < 20, "no progress: {:?}", walk.report);
+    }
+    assert!(most <= OBJECTS_PER_STEP, "{most}");
+    assert!(gate.0.load(Ordering::SeqCst) > OBJECTS_PER_STEP);
+    assert_eq!(walk.report.deleted, 1, "{:?}", walk.report);
+    assert_eq!(walk.report.objects_shared, refs.len() as u64);
+    assert!(!w.has(a.manifest).await && w.has(b.objects[0]).await);
+}
+
+/// A store or lock error in the middle of a page: what went before it is in the audit log.
+#[tokio::test]
+async fn an_error_keeps_the_audit_of_what_went() {
+    let w = World::new().await;
+    for i in 0..3 {
+        w.record(&[&format!("own {i}")], "203.0.113.1").await;
+    }
+    w.advance(40);
+    w.list().await;
+    // Two objects a recording, each asked for twice: two recordings, then no more.
+    let gate = Asked(0.into(), 8);
+    let jobs = w.jobs();
+    let mut walk = jobs.recording_walk();
+    let mut failed = false;
+    while !walk.done() && !failed {
+        failed = jobs
+            .expire_recordings_step(&mut walk, false, &BTreeSet::new(), Some(&gate))
+            .await
+            .is_err();
+    }
+    assert!(failed);
+    assert_eq!(walk.report.deleted, 2, "{:?}", walk.report);
+    assert_eq!(w.audited("retention.recordings.removed").await, 2);
+}
+
+/// One body named by very many sessions: a release still works.
+#[tokio::test]
+async fn a_popular_object_does_not_stop_a_release() {
+    let w = World::new().await;
+    let a = w.record(&["popular"], "203.0.113.1").await;
+    let held = w.record(&["popular"], "203.0.113.2").await;
+    let first = w.case(true, &[&a.session]).await;
+    let second = w.case(true, &[&held.session]).await;
+    w.jobs().set_case_legal_hold(first, true).await.unwrap();
+    w.jobs().set_case_legal_hold(second, true).await.unwrap();
+    let sha = a.objects[0].to_hex();
+    for c in 0..12 {
+        let mut cs = ChangeSet::new("t");
+        for i in 0..100 {
+            let row = RecordingObjectRow {
+                id: Id::generate(w.env.as_ref()),
+                sha256: sha.clone(),
+                recording: format!("rec_{c}_{i}"),
+                session_id: format!("s_{c}_{i}"),
+            };
+            cs = cs.op(Op::Insert {
+                table: RecordingObjectRow::TABLE,
+                id: row.id.uuid(),
+                values: row.to_row(),
+            });
+        }
+        w.state.apply(&cs).await.unwrap();
+    }
+    w.jobs().mark_case_objects(first, false).await.unwrap();
+    assert!(!w.captures.legal_hold(&a.manifest).await.unwrap());
+    assert!(
+        w.captures.legal_hold(&a.objects[0]).await.unwrap(),
+        "the other held session names it"
+    );
+}
+
+/// A farm node of an earlier version writes no mark: bytes it offers again look untouched.
+#[tokio::test]
+async fn nothing_goes_while_a_recent_recording_comes_from_a_node_that_marks_nothing() {
+    let w = World::new().await;
+    let a = w.record(&["payload"], "203.0.113.1").await;
+    w.advance(40);
+    let session = session_id(&w.env);
+    let body = w.put("of an old node").await;
+    let manifest = w.put(&World::manifest_bytes(&session, &[body])).await;
+    let new = NewRecording {
+        session_id: session,
+        aggregate: false,
+        manifest_sha256: manifest.to_hex(),
+        last_event: w.now(),
+        source_ip: None,
+        marks_reoffers: false,
+    };
+    register_recording(&w.state, "pipeline", &new)
+        .await
+        .unwrap();
+    let report = w.expire().await;
+    assert_eq!((report.unmarked, report.deleted), (1, 0), "{report:?}");
+    assert!(w.has(a.manifest).await);
+    // A week on, the node has been upgraded and nothing recent lacks the mark.
+    w.advance(8);
+    let report = w.expire().await;
+    assert_eq!((report.unmarked, report.deleted), (0, 1), "{report:?}");
     assert!(!w.has(a.manifest).await);
 }

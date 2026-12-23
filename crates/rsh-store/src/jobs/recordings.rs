@@ -34,18 +34,25 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+mod register;
+
+use register::Registration;
+
 use super::{Held, Jobs, MAX_RECORDS_PER_RUN, Scope, StepGate, before, days, min_timestamp};
 use crate::error::{StoreError, StoreResult};
 use crate::objects::{ObjectKind, ObjectStoreExt};
 use crate::state::model::{Alert, ObjectRecord, Setting, kind as model};
 use crate::state::value::SqlField;
 use crate::state::{
-    AlertDetails, ChangeSet, Cond, Entity, ListQuery, Op, RecordingObjectRow, RecordingRow,
-    RecordingStatus, SessionRow, SqlValue, StateStore, StateStoreExt, Versioned,
+    AlertDetails, AuditInput, ChangeSet, Cond, Entity, ListQuery, Op, RecordingObjectRow,
+    RecordingRow, RecordingStatus, SessionRow, SqlValue, StateStore, StateStoreExt, Versioned,
 };
 
 /// Recordings one expiry step looks at.
 pub const RECORDINGS_PER_STEP: u32 = 100;
+/// Objects one expiry step looks at or deletes, whatever the recordings hold: the caller's
+/// lock is let go in between.
+pub const OBJECTS_PER_STEP: usize = 1_000;
 /// Recordings one listing step reads the manifests of.
 pub const LISTINGS_PER_STEP: u32 = 100;
 /// Largest manifest read (the recorder's own limit on what it reads).
@@ -76,6 +83,8 @@ const MAX_ERASURE_LISTINGS: usize = 100;
 const UPDATE_SLACK: Duration = Duration::from_secs(300);
 /// Values of one `In` condition.
 const CHUNK: usize = 500;
+/// The audit record of a recording a pass removed.
+const REMOVED: &str = "retention.recordings.removed";
 /// Failures and unlisted recordings named in a report.
 const NAMED: usize = 10;
 /// The settings key of the time registration began.
@@ -110,6 +119,9 @@ pub struct NewRecording {
     pub last_event: Timestamp,
     /// Source address.
     pub source_ip: Option<IpAddr>,
+    /// The farm node says it marks the bytes it offers to the store again
+    /// ([`ObjectStoreExt::seen_again`]).
+    pub marks_reoffers: bool,
 }
 
 fn derived_id<K: rsh_core::ids::IdKind>(at: Timestamp, key: &str) -> StoreResult<Id<K>> {
@@ -178,6 +190,16 @@ pub async fn register_recording(
     {
         return Ok(false);
     }
+    register(state, actor, new, false).await
+}
+
+/// [`register_recording`], or the same from a session's row.
+async fn register(
+    state: &dyn StateStore,
+    actor: &str,
+    new: &NewRecording,
+    from_session: bool,
+) -> StoreResult<bool> {
     recordings_since(state, actor).await?;
     let key = format!("recording:{}:{}", new.session_id, new.manifest_sha256);
     let row = RecordingRow {
@@ -190,6 +212,8 @@ pub async fn register_recording(
         status: RecordingStatus::Registered,
         tries: 0,
         next_try: state.now(),
+        from_session,
+        marks_reoffers: new.marks_reoffers,
     };
     insert(state, actor, std::slice::from_ref(&row)).await
 }
@@ -242,6 +266,8 @@ pub struct ListingWalk {
     after: Option<Uuid>,
     examined: usize,
     done: bool,
+    registration: Registration,
+    followed: BTreeSet<String>,
     /// Recordings listed.
     pub listed: u64,
     /// Looked at and not yet there.
@@ -256,6 +282,22 @@ impl ListingWalk {
     /// Whether no step is left.
     pub fn done(&self) -> bool {
         self.done
+    }
+
+    /// Sessions whose recording is registered from their row like those of cases: the ones
+    /// an analyst follows.
+    pub fn follow(&mut self, sessions: BTreeSet<String>) {
+        self.followed = sessions;
+    }
+
+    /// Sessions of cases, followed or above low severity that were recorded and whose
+    /// recording cannot be told: how many, and the first few.
+    pub fn unknown(&self) -> (usize, Vec<&str>) {
+        let named = self.registration.unknown.iter().take(NAMED);
+        (
+            self.registration.unknown.len(),
+            named.map(String::as_str).collect(),
+        )
     }
 }
 
@@ -290,6 +332,8 @@ pub struct RecordingExpiryReport {
     pub objects_from_before: u64,
     /// Recordings older than [`LISTING_PATIENCE`] not yet listed: no object is deleted.
     pub blocked_by: u64,
+    /// Recent recordings of farm nodes that mark no re-offer: no object is deleted.
+    pub unmarked: u64,
     /// Deletes that failed; the next run tries them again.
     pub failed: u64,
     /// Which and why, the first few.
@@ -301,7 +345,9 @@ pub struct RecordingExpiryReport {
 /// Which pages of an expiry walk are under way.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Phase {
+    /// Registering what only the rows of protected sessions name.
     #[default]
+    Register,
     Listed,
     Unreadable,
 }
@@ -318,6 +364,8 @@ pub struct RecordingWalk {
     started: bool,
     alerts: AlertNames,
     kept: BTreeSet<String>,
+    registration: Registration,
+    progress: Progress,
     /// What it did so far.
     pub report: RecordingExpiryReport,
 }
@@ -331,7 +379,7 @@ impl RecordingWalk {
     /// Objects no recording may take with it: what the caller keeps in the same bucket, such
     /// as the archives it built (a session may have recorded the same bytes).
     pub fn keep(&mut self, objects: BTreeSet<String>) {
-        self.kept = objects;
+        self.kept.extend(objects);
     }
 
     fn failed(&mut self, what: &str, why: &dyn std::fmt::Display) {
@@ -376,6 +424,8 @@ struct Removal<'r> {
     age_grace: bool,
     /// Every version, as an erasure does.
     purge: bool,
+    /// What the audit record of a removed recording is called.
+    action: &'static str,
 }
 
 /// How the removal of one recording ended.
@@ -384,8 +434,38 @@ enum Removed {
     Done,
     /// Something of it stays for now; the rows stay.
     Later,
-    /// The caller has to give up the step (a protection waits).
+    /// The step ends here: a protection waits, or its share of objects is used.
     Yield,
+}
+
+/// Where the removal of one recording stands, when a step did not finish it. Every object is
+/// looked at before the first is deleted, so that a recording something keeps for now is left
+/// whole.
+#[derive(Debug, Default)]
+struct Progress {
+    recording: String,
+    /// All have been looked at: deleting.
+    deleting: bool,
+    /// The last object of this round dealt with.
+    after: Option<String>,
+    /// Something of it stays for now.
+    later: bool,
+    /// Objects removed so far.
+    objects: u64,
+}
+
+/// What is to happen to one object of a recording.
+enum Verdict {
+    /// Something else names it, or the caller keeps it.
+    Shared,
+    /// Written before registration began.
+    FromBefore,
+    /// Not in the store.
+    Absent,
+    /// Written or offered again lately.
+    Later,
+    /// Nothing needs it; its size.
+    Delete(u64),
 }
 
 /// The counts of a removal.
@@ -412,6 +492,10 @@ pub struct RecordingHold {
     pub unlisted: u64,
     /// Recordings that cannot be read: their objects are not marked.
     pub unreadable: u64,
+    /// Sessions that were recorded and whose recording cannot be told.
+    pub unknown: u64,
+    /// The sessions of the three counts above, the first few.
+    pub uncovered: Vec<String>,
 }
 
 /// What an erasure did to the recordings of a network.
@@ -476,8 +560,15 @@ impl Jobs<'_> {
         ListingWalk::default()
     }
 
-    /// One step: reads the manifests of a page of recordings that are due. Deletes nothing.
+    /// One step: first registers, a few at a time, what only the rows of protected sessions
+    /// name; then reads the manifests of a page of recordings that are due. Deletes nothing.
     pub async fn list_recordings_step(&self, walk: &mut ListingWalk) -> StoreResult<()> {
+        if !walk.registration.done {
+            let since = recordings_since(self.state, self.actor).await?;
+            self.register_sessions_step(&mut walk.registration, &walk.followed, since)
+                .await?;
+            return Ok(());
+        }
         let now = self.state.now();
         let mut q = ListQuery::new(self.page(LISTINGS_PER_STEP));
         q.conditions = vec![
@@ -686,19 +777,44 @@ impl Jobs<'_> {
             .await
     }
 
-    /// Recordings, older than [`LISTING_PATIENCE`], whose manifest has not been read: any of
-    /// them may name any object.
+    /// Recordings whose manifest has not been read and may name any object: older than
+    /// [`LISTING_PATIENCE`], or built from a session's row, at any age.
     pub async fn recordings_blocking(&self) -> StoreResult<u64> {
         let old = before(self.state.now(), LISTING_PATIENCE);
+        let registered = Cond::Eq("status".into(), RecordingStatus::Registered.to_sql());
+        let late = [
+            registered.clone(),
+            Cond::Lt("created_at".into(), SqlValue::Timestamp(old)),
+        ];
+        let rebuilt = [
+            registered,
+            Cond::Ge("created_at".into(), SqlValue::Timestamp(old)),
+            Cond::Eq("from_session".into(), SqlValue::Bool(true)),
+        ];
+        let late = self
+            .state
+            .count_rows(RecordingRow::TABLE, &late, false)
+            .await?;
+        let rebuilt = self
+            .state
+            .count_rows(RecordingRow::TABLE, &rebuilt, false)
+            .await?;
+        Ok(late.saturating_add(rebuilt))
+    }
+
+    /// Recordings of the last [`UPLOAD_GRACE`] registered by the last event of a farm node
+    /// that marks nothing: bytes such a node offered again look untouched, so no object is
+    /// deleted until none is left.
+    pub async fn recordings_unmarked(&self) -> StoreResult<u64> {
+        let recent = before(self.state.now(), UPLOAD_GRACE);
+        let conditions = [
+            Cond::Eq("marks_reoffers".into(), SqlValue::Bool(false)),
+            Cond::Ge("last_event".into(), SqlValue::Timestamp(recent)),
+            // A row built from a session's summary does not say either way.
+            Cond::Eq("from_session".into(), SqlValue::Bool(false)),
+        ];
         self.state
-            .count_rows(
-                RecordingRow::TABLE,
-                &[
-                    Cond::Eq("status".into(), RecordingStatus::Registered.to_sql()),
-                    Cond::Lt("created_at".into(), SqlValue::Timestamp(old)),
-                ],
-                false,
-            )
+            .count_rows(RecordingRow::TABLE, &conditions, false)
             .await
     }
 
@@ -742,18 +858,34 @@ impl Jobs<'_> {
         let now = self.state.now();
         let cutoff = walk.report.cutoff.unwrap_or_else(min_timestamp);
         if !walk.started {
-            walk.report.blocked_by = self.recordings_blocking().await?;
-            if !count_only {
+            if count_only {
+                walk.phase = Phase::Listed;
+            } else {
                 walk.since = Some(recordings_since(self.state, self.actor).await?);
             }
             walk.started = true;
         }
-        if walk.report.blocked_by > 0 && !count_only {
+        // Nothing is deleted before every protected session has its row: an object it names
+        // and no row says so would go with another recording.
+        if walk.phase == Phase::Register {
+            let since = walk.since.unwrap_or(now);
+            let files = self
+                .register_sessions_step(&mut walk.registration, flagged, since)
+                .await?;
+            walk.kept.extend(files);
+            if walk.registration.done {
+                walk.phase = Phase::Listed;
+            }
+            return Ok(());
+        }
+        walk.report.blocked_by = self.recordings_blocking().await?;
+        walk.report.unmarked = self.recordings_unmarked().await?;
+        if (walk.report.blocked_by > 0 || walk.report.unmarked > 0) && !count_only {
             walk.done = true;
             return Ok(());
         }
         let status = match walk.phase {
-            Phase::Listed => RecordingStatus::Listed,
+            Phase::Register | Phase::Listed => RecordingStatus::Listed,
             Phase::Unreadable => RecordingStatus::Unreadable,
         };
         let mut q = ListQuery::new(self.page(RECORDINGS_PER_STEP));
@@ -772,7 +904,7 @@ impl Jobs<'_> {
         let kept = self
             .kept_sessions(&page.items, flagged, &mut walk.alerts)
             .await?;
-        let mut removed = Vec::new();
+        let mut budget = OBJECTS_PER_STEP;
         for row in &page.items {
             let r = &row.record;
             let session = &r.session_id;
@@ -788,6 +920,7 @@ impl Jobs<'_> {
                 None
             };
             if let Some(counter) = why {
+                walk.progress = Progress::default();
                 *counter += 1;
                 walk.report.examined += 1;
                 if !count_only && walk.phase == Phase::Listed {
@@ -804,11 +937,11 @@ impl Jobs<'_> {
                 walk.report.examined += 1;
                 // Its names go with it; no object does.
                 let names = self.objects_named(&r.id.to_string()).await?;
-                self.purge_recording(r, &names).await?;
-                walk.report.unreadable_dropped += 1;
-                removed.push(serde_json::json!({
+                let why = serde_json::json!({
                     "session": r.session_id, "manifest": r.manifest_sha256, "unreadable": true,
-                }));
+                });
+                self.purge_recording(r, &names, REMOVED, why).await?;
+                walk.report.unreadable_dropped += 1;
             } else {
                 let removal = Removal {
                     held: &held,
@@ -816,9 +949,19 @@ impl Jobs<'_> {
                     since: walk.since.unwrap_or(now),
                     age_grace: true,
                     purge: false,
+                    action: REMOVED,
                 };
                 let mut counted = Counted::default();
-                let end = self.remove_recording(r, &removal, gate, &mut counted).await;
+                let end = self
+                    .remove_recording(
+                        r,
+                        &removal,
+                        gate,
+                        &mut counted,
+                        &mut budget,
+                        &mut walk.progress,
+                    )
+                    .await;
                 walk.report.objects_deleted += counted.objects;
                 walk.report.bytes_deleted = walk.report.bytes_deleted.saturating_add(counted.bytes);
                 walk.report.objects_shared += counted.shared;
@@ -832,10 +975,7 @@ impl Jobs<'_> {
                     walk.failed(&format!("recording of {}", r.session_id), &why);
                 }
                 match end? {
-                    Removed::Yield => {
-                        self.audit_recordings(&removed).await?;
-                        return Ok(());
-                    }
+                    Removed::Yield => return Ok(()),
                     Removed::Later => {
                         walk.report.examined += 1;
                         walk.report.deferred += 1;
@@ -844,14 +984,9 @@ impl Jobs<'_> {
                     Removed::Done => {
                         walk.report.examined += 1;
                         walk.report.deleted += 1;
-                        removed.push(serde_json::json!({
-                            "session": r.session_id, "manifest": r.manifest_sha256,
-                            "objects_deleted": counted.objects,
-                        }));
                     }
                 }
                 if walk.unanswered >= UNANSWERED_DELETES {
-                    self.audit_recordings(&removed).await?;
                     return Err(StoreError::Unavailable(
                         "the capture store does not answer deletes".into(),
                     ));
@@ -860,7 +995,6 @@ impl Jobs<'_> {
             walk.after = Some(r.id.uuid());
             walk.examined += 1;
         }
-        self.audit_recordings(&removed).await?;
         match page.next {
             Some(n) if walk.examined < MAX_RECORDS_PER_RUN => walk.after = Some(n),
             Some(_) => {
@@ -880,19 +1014,6 @@ impl Jobs<'_> {
         let mut later = row.record.clone();
         later.next_try = now.checked_add(KEPT_AGAIN).unwrap_or(now);
         self.put_recording(&later, row.meta.revision).await
-    }
-
-    async fn audit_recordings(&self, removed: &[serde_json::Value]) -> StoreResult<()> {
-        if removed.is_empty() {
-            return Ok(());
-        }
-        self.audit(
-            "retention.recordings.removed",
-            "ObjectStore",
-            "captures",
-            &serde_json::json!({ "recordings": removed }),
-        )
-        .await
     }
 
     /// The audit record of a whole run over the recordings.
@@ -1108,97 +1229,182 @@ impl Jobs<'_> {
         Ok(false)
     }
 
-    /// Deletes the objects of `r` that nothing else needs, then its rows. What may still be
-    /// needed stays, and when that is for now only, the rows stay with it.
+    /// What is to happen to the object `sha` of the recording `id`.
+    async fn verdict(&self, sha: &str, id: &str, removal: &Removal<'_>) -> StoreResult<Verdict> {
+        let Ok(digest) = Sha256Digest::parse(sha) else {
+            return Ok(Verdict::Absent);
+        };
+        if removal.kept.contains(sha) || self.named_elsewhere(sha, id, removal.held).await? {
+            return Ok(Verdict::Shared);
+        }
+        let store = self.captures()?;
+        let Some(info) = store.head(&digest).await? else {
+            return Ok(Verdict::Absent);
+        };
+        let recent_from = before(self.state.now(), UPLOAD_GRACE);
+        Ok(match info.last_modified {
+            Some(at) if at >= removal.since => {
+                let again = store.seen_again(&digest).await?;
+                if again.is_some_and(|a| a > recent_from) || (removal.age_grace && at > recent_from)
+                {
+                    Verdict::Later
+                } else {
+                    Verdict::Delete(info.size)
+                }
+            }
+            // Written before registration began: it may be anyone's.
+            Some(_) => Verdict::FromBefore,
+            None => Verdict::Later,
+        })
+    }
+
+    /// Deletes the objects of `r` that nothing else needs, then its rows. Every object is
+    /// looked at first; when one has to stay for now, none is deleted. What may still be
+    /// needed stays, and when that is for now only, the rows stay with it. The gate is asked
+    /// for every object, and `budget` of them are dealt with: a later call goes on from
+    /// `progress`.
     async fn remove_recording(
         &self,
         r: &RecordingRow,
         removal: &Removal<'_>,
         gate: Option<&dyn StepGate>,
         counted: &mut Counted,
+        budget: &mut usize,
+        progress: &mut Progress,
     ) -> StoreResult<Removed> {
         let store = self.captures()?;
         let id = r.id.to_string();
+        if progress.recording != id {
+            *progress = Progress {
+                recording: id.clone(),
+                ..Progress::default()
+            };
+        }
         let rows = self.objects_named(&id).await?;
         let mut names: BTreeSet<String> = rows.iter().map(|v| v.record.sha256.clone()).collect();
         names.insert(r.manifest_sha256.clone());
-        let now = self.state.now();
-        let recent_from = before(now, UPLOAD_GRACE);
-        let mut later = false;
-        for sha in &names {
-            let Ok(digest) = Sha256Digest::parse(sha) else {
-                continue;
-            };
-            if removal.kept.contains(sha) || self.named_elsewhere(sha, &id, removal.held).await? {
-                counted.shared += 1;
-                continue;
-            }
-            let Some(info) = store.head(&digest).await? else {
-                continue;
-            };
-            match info.last_modified {
-                Some(at) if at >= removal.since => {
-                    let again = store.seen_again(&digest).await?;
-                    let lately = again.is_some_and(|a| a > recent_from)
-                        || (removal.age_grace && at > recent_from);
-                    if lately {
-                        later = true;
+        loop {
+            let after = progress.after.clone();
+            for sha in names
+                .iter()
+                .filter(|s| after.as_ref().is_none_or(|a| *s > a))
+            {
+                if *budget == 0 {
+                    return Ok(Removed::Yield);
+                }
+                if let Some(gate) = gate
+                    && !gate.before_delete(DELETE_TIMEOUT).await?
+                {
+                    return Ok(Removed::Yield);
+                }
+                *budget -= 1;
+                let verdict = self.verdict(sha, &id, removal).await?;
+                if !progress.deleting {
+                    if matches!(verdict, Verdict::Later) {
+                        *progress = Progress::default();
+                        return Ok(Removed::Later);
+                    }
+                    progress.after = Some(sha.clone());
+                    continue;
+                }
+                let size = match verdict {
+                    Verdict::Delete(size) => size,
+                    Verdict::Shared => {
+                        counted.shared += 1;
+                        progress.after = Some(sha.clone());
                         continue;
                     }
-                }
-                // Written before registration began: it may be anyone's.
-                Some(_) => {
-                    counted.from_before += 1;
-                    continue;
-                }
-                None => {
-                    later = true;
-                    continue;
-                }
-            }
-            if let Some(gate) = gate
-                && !gate.before_delete(DELETE_TIMEOUT).await?
-            {
-                return Ok(Removed::Yield);
-            }
-            let delete = async {
-                // Looked at once more, the gate may have waited: what is left unguarded is an
-                // offer between this look and the delete.
-                let again = store.seen_again(&digest).await?;
-                if again.is_some_and(|a| a > recent_from) {
-                    return Ok::<_, StoreError>(None);
-                }
-                if removal.purge {
-                    store.purge_versions(&digest).await.map(|n| Some(n > 0))
-                } else {
-                    store.delete(&digest).await.map(Some)
-                }
-            };
-            match tokio::time::timeout(DELETE_TIMEOUT, delete).await {
-                Err(_) => {
-                    counted.unanswered = true;
-                    counted.failure = Some("the delete did not finish in time".into());
-                    return Ok(Removed::Later);
-                }
-                Ok(Ok(None)) => later = true,
-                Ok(Ok(Some(deleted))) => {
-                    if deleted {
-                        counted.objects += 1;
-                        counted.bytes = counted.bytes.saturating_add(info.size);
+                    Verdict::FromBefore => {
+                        counted.from_before += 1;
+                        progress.after = Some(sha.clone());
+                        continue;
                     }
-                }
-                Ok(Err(StoreError::Forbidden(_))) => later = true,
-                Ok(Err(e)) => {
-                    counted.failure = Some(e.to_string());
+                    Verdict::Absent => {
+                        progress.after = Some(sha.clone());
+                        continue;
+                    }
+                    Verdict::Later => {
+                        progress.later = true;
+                        progress.after = Some(sha.clone());
+                        continue;
+                    }
+                };
+                let Ok(digest) = Sha256Digest::parse(sha) else {
+                    continue;
+                };
+                let recent_from = before(self.state.now(), UPLOAD_GRACE);
+                let delete = async {
+                    // Looked at once more, the gate may have waited: what is left unguarded
+                    // is an offer between this look and the delete.
+                    let again = store.seen_again(&digest).await?;
+                    if again.is_some_and(|a| a > recent_from) {
+                        return Ok::<_, StoreError>(None);
+                    }
+                    if removal.purge {
+                        store.purge_versions(&digest).await.map(|n| Some(n > 0))
+                    } else {
+                        store.delete(&digest).await.map(Some)
+                    }
+                };
+                let failure = match tokio::time::timeout(DELETE_TIMEOUT, delete).await {
+                    Err(_) => {
+                        counted.unanswered = true;
+                        Some("the delete did not finish in time".to_owned())
+                    }
+                    Ok(Ok(None)) | Ok(Err(StoreError::Forbidden(_))) => {
+                        progress.later = true;
+                        None
+                    }
+                    Ok(Ok(Some(deleted))) => {
+                        if deleted {
+                            progress.objects += 1;
+                            counted.objects += 1;
+                            counted.bytes = counted.bytes.saturating_add(size);
+                        }
+                        None
+                    }
+                    Ok(Err(e)) => Some(e.to_string()),
+                };
+                if let Some(failure) = failure {
+                    counted.failure = Some(failure);
+                    self.audit_objects(r, progress.objects).await?;
+                    *progress = Progress::default();
                     return Ok(Removed::Later);
                 }
+                progress.after = Some(sha.clone());
             }
+            if progress.deleting {
+                break;
+            }
+            progress.deleting = true;
+            progress.after = None;
         }
-        if later {
+        if progress.later {
+            self.audit_objects(r, progress.objects).await?;
+            *progress = Progress::default();
             return Ok(Removed::Later);
         }
-        self.purge_recording(r, &rows).await?;
+        let why = serde_json::json!({
+            "session": r.session_id, "manifest": r.manifest_sha256,
+            "objects_deleted": progress.objects,
+        });
+        self.purge_recording(r, &rows, removal.action, why).await?;
+        *progress = Progress::default();
         Ok(Removed::Done)
+    }
+
+    /// The audit record of objects removed from a recording whose rows stay.
+    async fn audit_objects(&self, r: &RecordingRow, objects: u64) -> StoreResult<()> {
+        if objects == 0 {
+            return Ok(());
+        }
+        self.audit(
+            "retention.recordings.objects_removed",
+            "Recording",
+            &r.id.to_string(),
+            &serde_json::json!({ "session": r.session_id, "objects_deleted": objects }),
+        )
+        .await
     }
 
     async fn purge_objects(&self, objects: &[Versioned<RecordingObjectRow>]) -> StoreResult<()> {
@@ -1215,17 +1421,22 @@ impl Jobs<'_> {
         Ok(())
     }
 
-    /// Removes the rows of a recording, its object rows first.
+    /// Removes the rows of a recording, its object rows first; the recording's own goes in
+    /// one change with the audit record that says so.
     async fn purge_recording(
         &self,
         r: &RecordingRow,
         objects: &[Versioned<RecordingObjectRow>],
+        action: &str,
+        why: serde_json::Value,
     ) -> StoreResult<()> {
         self.purge_objects(objects).await?;
-        let cs = ChangeSet::new(self.actor).op(Op::Purge {
-            table: RecordingRow::TABLE,
-            id: r.id.uuid(),
-        });
+        let cs = ChangeSet::new(self.actor)
+            .op(Op::Purge {
+                table: RecordingRow::TABLE,
+                id: r.id.uuid(),
+            })
+            .audit(AuditInput::new(action, "Recording", r.id.to_string()).with_details(why));
         self.state.apply(&cs).await.map(drop)
     }
 
@@ -1249,8 +1460,24 @@ impl Jobs<'_> {
         Ok(out)
     }
 
+    /// Registers what only the rows of the sessions of `case` name, so that no pass takes it
+    /// before it is listed. Reads no manifest and deletes nothing.
+    pub async fn register_case_recordings(
+        &self,
+        case: Id<rsh_core::ids::kind::Case>,
+    ) -> StoreResult<()> {
+        if self.objects.get(ObjectKind::Capture).is_none() || self.objects.manifests().is_none() {
+            return Ok(());
+        }
+        let sessions = self.refs(Scope::One(case)).await?.references.sessions;
+        let since = recordings_since(self.state, self.actor).await?;
+        self.look_at_sessions(&sessions, since).await?;
+        Ok(())
+    }
+
     /// The hold of the objects of the recordings of `sessions`: set (`on`), or lifted where no
-    /// case of `others` still needs them. A recording not listed yet is listed first.
+    /// case of `others` still needs them. A recording not registered or not listed yet is
+    /// registered and listed first.
     pub(super) async fn mark_recordings(
         &self,
         sessions: &BTreeSet<String>,
@@ -1263,12 +1490,31 @@ impl Jobs<'_> {
             return Ok(out);
         }
         let store = self.captures()?;
+        let mut uncovered = BTreeSet::new();
+        if on {
+            let since = recordings_since(self.state, self.actor).await?;
+            let looked = self.look_at_sessions(sessions, since).await?;
+            out.unknown = u64::try_from(looked.unknown.len()).unwrap_or(u64::MAX);
+            uncovered.extend(looked.unknown);
+        }
         let mut seen = BTreeSet::new();
+        // The bucket has no object lock: no object of it is asked about again.
+        let mut unlockable = false;
         for row in self.recordings_of(sessions).await? {
+            let session = &row.record.session_id;
             match self.list_one(&row).await? {
                 RecordingStatus::Listed => {}
-                RecordingStatus::Registered => out.unlisted += 1,
-                RecordingStatus::Unreadable => out.unreadable += 1,
+                RecordingStatus::Registered => {
+                    out.unlisted += 1;
+                    uncovered.insert(session.clone());
+                }
+                RecordingStatus::Unreadable => {
+                    out.unreadable += 1;
+                    uncovered.insert(session.clone());
+                }
+            }
+            if unlockable {
+                continue;
             }
             // The manifest is marked even when the rest is not known.
             let mut names: BTreeSet<String> = self
@@ -1279,7 +1525,7 @@ impl Jobs<'_> {
                 .collect();
             names.insert(row.record.manifest_sha256.clone());
             for sha in names {
-                if !seen.insert(sha.clone()) {
+                if unlockable || !seen.insert(sha.clone()) {
                     continue;
                 }
                 let Ok(digest) = Sha256Digest::parse(&sha) else {
@@ -1292,6 +1538,7 @@ impl Jobs<'_> {
                     Ok(()) => out.applied += 1,
                     Err(StoreError::NotFound { .. }) => out.missing += 1,
                     Err(e) if !e.is_retryable() => {
+                        unlockable = matches!(e, StoreError::Rejected(_));
                         if out.errors.len() < NAMED {
                             out.errors.push(e.to_string());
                         }
@@ -1300,41 +1547,46 @@ impl Jobs<'_> {
                 }
             }
         }
+        out.uncovered = uncovered.into_iter().take(NAMED).collect();
         Ok(out)
     }
 
-    /// Whether another held case still needs the object `sha`.
+    /// Whether another held case still needs the object `sha`. Looks for one row of the
+    /// sessions of those cases: however many sessions name an object, few rows are read.
     async fn still_held(&self, sha: &str, others: &Held) -> StoreResult<bool> {
         if others.references.sha256.contains(sha) {
             return Ok(true);
         }
-        let by_sha = vec![Cond::Eq("sha256".into(), SqlValue::Text(sha.to_owned()))];
-        let rows = self
-            .state
-            .list_all::<RecordingObjectRow>(by_sha, MAX_RECORDS_PER_RUN)
-            .await?;
-        if rows
-            .iter()
-            .any(|v| others.references.sessions.contains(&v.record.session_id))
-        {
-            return Ok(true);
-        }
-        let by_manifest = vec![Cond::Eq(
-            "manifest_sha256".into(),
-            SqlValue::Text(sha.to_owned()),
-        )];
-        let rows = self
-            .state
-            .list_all::<RecordingRow>(by_manifest, MAX_RECORDS_PER_RUN)
-            .await?;
-        if rows
-            .iter()
-            .any(|v| others.references.sessions.contains(&v.record.session_id))
-        {
-            return Ok(true);
+        let digest = SqlValue::Text(sha.to_owned());
+        let sessions = texts(&others.references.sessions);
+        for chunk in sessions.chunks(CHUNK) {
+            let by_object = ListQuery::new(1)
+                .when(Cond::Eq("sha256".into(), digest.clone()))
+                .when(Cond::In("session_id".into(), chunk.to_vec()));
+            if !self
+                .state
+                .list::<RecordingObjectRow>(&by_object)
+                .await?
+                .items
+                .is_empty()
+            {
+                return Ok(true);
+            }
+            let by_manifest = ListQuery::new(1)
+                .when(Cond::Eq("manifest_sha256".into(), digest.clone()))
+                .when(Cond::In("session_id".into(), chunk.to_vec()));
+            if !self
+                .state
+                .list::<RecordingRow>(&by_manifest)
+                .await?
+                .items
+                .is_empty()
+            {
+                return Ok(true);
+            }
         }
         let locked = [
-            Cond::Eq("sha256".into(), SqlValue::Text(sha.to_owned())),
+            Cond::Eq("sha256".into(), digest),
             Cond::Eq("legal_hold".into(), SqlValue::Bool(true)),
         ];
         Ok(self
@@ -1368,6 +1620,14 @@ impl Jobs<'_> {
         let since = recordings_since(self.state, self.actor).await?;
         // What any other recording names must be known before an object goes.
         let mut walk = self.listing_walk();
+        while !walk.registration.done {
+            self.list_recordings_step(&mut walk).await?;
+        }
+        // What a held session's row names and its recording does not say yet.
+        let kept = self
+            .look_at_sessions(&held.references.sessions, since)
+            .await?
+            .files;
         for _ in 0..MAX_ERASURE_LISTINGS {
             if walk.done() {
                 break;
@@ -1387,12 +1647,12 @@ impl Jobs<'_> {
             }
             listed.push(row.record);
         }
-        // A recording not listed may name anything.
-        if self.recordings_blocking().await? > 0 {
+        // A recording not listed may name anything, and a farm node that marks nothing may
+        // have offered any of these objects again.
+        if self.recordings_blocking().await? > 0 || self.recordings_unmarked().await? > 0 {
             out.more |= !listed.is_empty();
             return Ok(out);
         }
-        let kept = BTreeSet::new();
         for r in listed {
             let removal = Removal {
                 held,
@@ -1400,10 +1660,13 @@ impl Jobs<'_> {
                 since,
                 age_grace: false,
                 purge: true,
+                action: "erasure.recording.removed",
             };
             let mut counted = Counted::default();
+            let mut budget = usize::MAX;
+            let mut progress = Progress::default();
             let end = self
-                .remove_recording(&r, &removal, None, &mut counted)
+                .remove_recording(&r, &removal, None, &mut counted, &mut budget, &mut progress)
                 .await?;
             out.objects_deleted += counted.objects;
             out.objects_kept += counted.shared + counted.from_before;
@@ -1413,6 +1676,30 @@ impl Jobs<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// Whether any row names the object `sha`. One row of each table is looked for: one body
+    /// may be named by any number of sessions.
+    async fn names_anything(&self, sha: &str) -> StoreResult<bool> {
+        let one = |column: &str| {
+            ListQuery::new(1).when(Cond::Eq(column.into(), SqlValue::Text(sha.to_owned())))
+        };
+        let by_object = self
+            .state
+            .list::<RecordingObjectRow>(&one("sha256"))
+            .await?;
+        if !by_object.items.is_empty() {
+            return Ok(true);
+        }
+        let by_manifest = self
+            .state
+            .list::<RecordingRow>(&one("manifest_sha256"))
+            .await?;
+        if !by_manifest.items.is_empty() {
+            return Ok(true);
+        }
+        let by_file = self.state.list::<ObjectRecord>(&one("sha256")).await?;
+        Ok(!by_file.items.is_empty())
     }
 
     /// One step over the captures bucket: a page of objects, counting those older than
@@ -1432,44 +1719,13 @@ impl Jobs<'_> {
         }
         walk.after = page.last().map(|o| o.sha256.to_hex());
         let old = before(self.state.now(), UPLOAD_GRACE);
-        let candidates: Vec<(String, u64)> = page
+        for object in page
             .iter()
             .filter(|o| o.last_modified.is_some_and(|at| at < old))
-            .map(|o| (o.sha256.to_hex(), o.size))
-            .collect();
-        let mut named = BTreeSet::new();
-        for chunk in candidates.chunks(CHUNK) {
-            let shas: Vec<SqlValue> = chunk
-                .iter()
-                .map(|(s, _)| SqlValue::Text(s.clone()))
-                .collect();
-            let by = |column: &str| vec![Cond::In(column.to_owned(), shas.clone())];
-            for v in self
-                .state
-                .list_all::<RecordingObjectRow>(by("sha256"), MAX_RECORDS_PER_RUN * 10)
-                .await?
-            {
-                named.insert(v.record.sha256);
-            }
-            for v in self
-                .state
-                .list_all::<RecordingRow>(by("manifest_sha256"), MAX_RECORDS_PER_RUN)
-                .await?
-            {
-                named.insert(v.record.manifest_sha256);
-            }
-            for v in self
-                .state
-                .list_all::<ObjectRecord>(by("sha256"), MAX_RECORDS_PER_RUN)
-                .await?
-            {
-                named.insert(v.record.sha256);
-            }
-        }
-        for (sha, size) in candidates {
-            if !named.contains(&sha) {
+        {
+            if !self.names_anything(&object.sha256.to_hex()).await? {
                 walk.objects += 1;
-                walk.bytes = walk.bytes.saturating_add(size);
+                walk.bytes = walk.bytes.saturating_add(object.size);
             }
         }
         if page.len() < limit {

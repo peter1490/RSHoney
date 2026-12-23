@@ -189,12 +189,18 @@ async fn the_last_event_of_a_session_registers_its_recording_once() {
             event: ev,
         }
     };
-    let batch = [
+    let mut batch = [
         last(&one, 1, None, "connection-open"),
         last(&one, 2, Some(&digest), "connection-close"),
         last(&many, 3, Some(&digest), "datagram-summary"),
         last(&many, 4, Some("not a digest"), "datagram-summary"),
     ];
+    // Only the second session's node says that it marks the bytes it offers again.
+    if let Some(capture) = batch[2].event.rshoney.capture.as_mut() {
+        capture
+            .extra
+            .insert("marks_reoffers".into(), Value::Bool(true));
+    }
     for _ in 0..2 {
         events.write(&batch).await.unwrap();
         events.flush().await.unwrap();
@@ -212,6 +218,7 @@ async fn the_last_event_of_a_session_registers_its_recording_once() {
     assert_eq!(rows[0].session_id, one);
     assert_eq!(rows[1].session_id, many);
     assert!(!rows[0].aggregate && rows[1].aggregate);
+    assert!(!rows[0].marks_reoffers && rows[1].marks_reoffers);
     for r in &rows {
         assert_eq!(r.manifest_sha256, digest.to_lowercase());
         assert_eq!(r.status, RecordingStatus::Registered);

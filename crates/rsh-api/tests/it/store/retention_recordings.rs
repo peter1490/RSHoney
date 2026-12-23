@@ -41,6 +41,7 @@ async fn register(w: &World, session: &str, manifest: &Sha256Digest) {
         manifest_sha256: manifest.to_hex(),
         last_event: w.ago(0),
         source_ip: Some("203.0.113.9".parse().unwrap()),
+        marks_reoffers: true,
     };
     let state = w.backend.shared().state().clone();
     register_recording(state.as_ref(), "test", &new)
@@ -188,6 +189,36 @@ async fn a_hold_waits_for_a_recording_that_has_not_arrived_and_then_keeps_it() {
     let record = w.pass(&lease).await.unwrap();
     assert_eq!(record.captures_deleted, 0, "{record:?}");
     assert!(has(&w, &body).await && has(&w, &digest).await);
+}
+
+/// A recorded session whose summary has no manifest digest (a recording that did not finish).
+#[tokio::test]
+async fn a_hold_that_cannot_cover_a_recording_is_refused_and_names_the_session() {
+    let w = world().await;
+    let session: SessionId = Id::generate(w.env.as_ref());
+    w.session_event(398, "evidence", session).await;
+    let row: rsh_store::state::SessionRow = serde_json::from_value(json!({
+        "id": session, "version": 1, "closed": true,
+        "started_at": w.ago(0), "last_seen": w.ago(0), "duration_ms": 1,
+        "protocols": [], "event_count": 1, "transaction_count": 0, "credential_count": 0,
+        "credentials_accepted": 0, "file_count": 0, "command_count": 0, "token_trip_count": 0,
+        "response_sources": [], "outcome": "connection_only", "vulns": [], "techniques": [],
+        "usernames": [], "paths": [], "file_digests": [], "honey_credential_used": false,
+        "detail": {"counts": {"connections_opened": 1}},
+    }))
+    .unwrap();
+    let state = w.backend.shared().state().clone();
+    state.create("test", &row).await.unwrap();
+    let alert = w.alert(session).await;
+    let case = case_with(&w, &[("alert", &alert)]).await;
+
+    let ada = w.h.token("ada", &["admin"]);
+    let path = format!("/api/v1/cases/{case}/legal-hold");
+    let why = json!({"reason": "police complaint"});
+    let r = w.h.post(&path, &ada, why).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "{}", r.text());
+    assert!(r.text().contains(&session.to_string()), "{}", r.text());
+    assert!(r.text().contains("no manifest known"), "{}", r.text());
 }
 
 /// The pipeline lists every session file; the recording bucket is the only place that holds it

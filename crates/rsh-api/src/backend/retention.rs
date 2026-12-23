@@ -1832,6 +1832,7 @@ impl RetentionGuard for StoreRetention {
                 move |e: rsh_store::StoreError| Uncovered {
                     store,
                     error: e.to_string(),
+                    detail: None,
                 }
             };
             self.token_trip_rows(Some(case))
@@ -1839,6 +1840,7 @@ impl RetentionGuard for StoreRetention {
                 .map_err(|error| Uncovered {
                     store: "state store",
                     error,
+                    detail: None,
                 })?;
             let jobs = self.jobs_for_objects(&self.baseline);
             // From here on every delete of events spares what the case refers to, one that was
@@ -1853,6 +1855,11 @@ impl RetentionGuard for StoreRetention {
                     .await
                     .map_err(of("events store"))?;
             }
+            // Held or not, the case's sessions have their recordings' rows from here on: no
+            // pass takes what they name before it has read them.
+            jobs.register_case_recordings(case)
+                .await
+                .map_err(of("state store or captures bucket"))?;
             let row = self
                 .state
                 .get::<CaseRow>(case)

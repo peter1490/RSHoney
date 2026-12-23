@@ -56,11 +56,16 @@ entity! {
             tries: i64,
             /// Not looked at again before.
             next_try: Timestamp,
+            /// Built from the session's row, no last event having registered it: until it is
+            /// listed, no object is deleted.
+            from_session: bool,
+            /// The farm node that recorded it marks the bytes it offers to the store again.
+            marks_reoffers: bool,
         },
         unique: [["session_id", "manifest_sha256"]],
         references: [],
         checks: [],
-        indexes: [["status", "next_try"], ["status", "last_event"], ["manifest_sha256"], ["source_ip"]],
+        indexes: [["status", "next_try"], ["status", "last_event"], ["manifest_sha256"], ["source_ip"], ["marks_reoffers", "last_event"]],
         soft_delete: false,
         history: false,
     }

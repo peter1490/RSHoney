@@ -81,12 +81,20 @@ impl std::fmt::Debug for StoreEventSink {
 fn recording_of(ev: &rsh_core::Event) -> Option<NewRecording> {
     let manifest_sha256 = capture_manifest_sha256(ev)?;
     let session_id = ev.rshoney.session.as_ref()?.id.clone()?;
+    let marks_reoffers = ev
+        .rshoney
+        .capture
+        .as_ref()
+        .and_then(|c| c.extra.get("marks_reoffers"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     Some(NewRecording {
         session_id,
         aggregate: ev.event.action.as_deref() == Some("datagram-summary"),
         manifest_sha256,
         last_event: ev.timestamp,
         source_ip: ev.source.as_ref().and_then(|s| s.ip),
+        marks_reoffers,
     })
 }
 

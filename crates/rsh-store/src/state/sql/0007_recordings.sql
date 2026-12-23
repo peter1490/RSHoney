@@ -17,13 +17,16 @@ CREATE TABLE IF NOT EXISTS recordings (
     source_ip inet,
     status text NOT NULL CHECK (status IN ('registered', 'listed', 'unreadable')),
     tries bigint NOT NULL,
-    next_try timestamptz NOT NULL
+    next_try timestamptz NOT NULL,
+    from_session boolean NOT NULL,
+    marks_reoffers boolean NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS recordings_session_id_manifest_sha256_key ON recordings (session_id, manifest_sha256);
 CREATE INDEX IF NOT EXISTS recordings_status_next_try_idx ON recordings (status, next_try);
 CREATE INDEX IF NOT EXISTS recordings_status_last_event_idx ON recordings (status, last_event);
 CREATE INDEX IF NOT EXISTS recordings_manifest_sha256_idx ON recordings (manifest_sha256);
 CREATE INDEX IF NOT EXISTS recordings_source_ip_idx ON recordings (source_ip);
+CREATE INDEX IF NOT EXISTS recordings_marks_reoffers_last_event_idx ON recordings (marks_reoffers, last_event);
 
 CREATE TABLE IF NOT EXISTS recording_objects (
     id uuid PRIMARY KEY,
@@ -38,6 +41,9 @@ CREATE TABLE IF NOT EXISTS recording_objects (
 CREATE UNIQUE INDEX IF NOT EXISTS recording_objects_sha256_recording_key ON recording_objects (sha256, recording);
 CREATE INDEX IF NOT EXISTS recording_objects_recording_idx ON recording_objects (recording);
 CREATE INDEX IF NOT EXISTS recording_objects_session_id_idx ON recording_objects (session_id);
+
+-- A pass registers the recordings of the sessions above low severity that nobody registered.
+CREATE INDEX IF NOT EXISTS sessions_severity_idx ON sessions (severity);
 
 -- The application role reads and writes these tables, as those of the earlier migrations.
 GRANT SELECT, INSERT, UPDATE, DELETE ON recordings, recording_objects

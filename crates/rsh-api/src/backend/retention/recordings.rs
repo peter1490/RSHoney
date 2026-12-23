@@ -113,17 +113,31 @@ pub struct RecordingSources {
     pub disclosures: Arc<dyn Repository<PackageArchive>>,
 }
 
-/// A hold whose recordings could not all be marked is not in place.
+/// A hold whose recordings could not all be marked is not in place: those not arrived yet,
+/// those that cannot be read, and sessions that were recorded and show no recording.
 pub(super) fn covered(report: &LegalHoldReport) -> Result<(), Uncovered> {
-    if report.recordings_unlisted == 0 {
+    let counts = [
+        (report.recordings_unlisted, "not arrived yet"),
+        (report.recordings_unreadable, "unreadable"),
+        (report.recordings_unknown, "recorded with no manifest known"),
+    ];
+    let said: Vec<String> = counts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+    if said.is_empty() {
         return Ok(());
     }
+    let detail = format!(
+        "recordings of the case cannot be marked ({}), of sessions {}",
+        said.join(", "),
+        report.recordings_uncovered.join(", ")
+    );
     Err(Uncovered {
         store: "captures bucket",
-        error: format!(
-            "{} recordings of the case have not arrived in the store yet; try again shortly",
-            report.recordings_unlisted
-        ),
+        error: detail.clone(),
+        detail: Some(detail),
     })
 }
 
@@ -181,6 +195,13 @@ impl StoreRetention {
     ) -> Result<(), String> {
         let jobs = self.jobs(policy);
         let mut walk = jobs.listing_walk();
+        if self.recordings.is_some() {
+            match self.followed_sessions().await {
+                Ok(followed) => walk.follow(followed),
+                // The expiry reads them again, and deletes nothing when it cannot.
+                Err(e) => problems.push(format!("followed sessions not read: {e}")),
+            }
+        }
         while !walk.done() {
             if self.halting() || !self.keep(lease).await? {
                 break;
@@ -197,6 +218,15 @@ impl StoreRetention {
                 }
                 None => break,
             }
+        }
+        let (unknown, named) = walk.unknown();
+        if unknown > 0 {
+            problems.push(format!(
+                "{unknown} sessions of cases, followed or above low severity were recorded and \
+                 have no manifest known: only the files their summaries name are kept for them \
+                 (sessions {})",
+                named.join(", ")
+            ));
         }
         Ok(())
     }
@@ -415,8 +445,16 @@ impl StoreRetention {
         match jobs.recordings_blocking().await {
             Ok(0) => {}
             Ok(n) => problems.push(format!(
-                "{n} recordings have not arrived in the store after a day: no recorded object is \
-                 deleted until they are read"
+                "{n} recordings are not read yet (older than a day, or found through a session's \
+                 summary): no recorded object is deleted until they are"
+            )),
+            Err(e) => problems.push(format!("recordings not counted: {e}")),
+        }
+        match jobs.recordings_unmarked().await {
+            Ok(0) => {}
+            Ok(n) => problems.push(format!(
+                "{n} recordings of the last 7 days come from farm nodes that do not mark the bytes \
+                 they offer again: no recorded object is deleted until those nodes are upgraded"
             )),
             Err(e) => problems.push(format!("recordings not counted: {e}")),
         }
@@ -530,5 +568,25 @@ impl StoreRetention {
                     counted_at: c.at,
                 }),
             }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hold_that_leaves_a_recording_unmarked_is_refused_and_names_the_sessions() {
+        let mut report = LegalHoldReport::default();
+        assert!(covered(&report).is_ok());
+        report.recordings_uncovered = vec!["ses_a".into(), "ses_b".into()];
+        for (unlisted, unreadable, unknown) in [(1, 0, 0), (0, 1, 0), (0, 0, 1)] {
+            report.recordings_unlisted = unlisted;
+            report.recordings_unreadable = unreadable;
+            report.recordings_unknown = unknown;
+            let refused = covered(&report).expect_err("not covered");
+            let said = refused.detail.expect("a detail");
+            assert!(said.contains("sessions ses_a, ses_b"), "{said}");
+        }
     }
 }

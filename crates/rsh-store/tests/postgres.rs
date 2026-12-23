@@ -587,6 +587,7 @@ async fn recording_jobs(c: &Container) -> R<()> {
             manifest_sha256: manifest.to_hex(),
             last_event: rsh_core::Timestamp::now(env.as_ref()),
             source_ip: Some("203.0.113.7".parse().map_err(err("ip"))?),
+            marks_reoffers: true,
         };
         for first in [true, false] {
             let done = register_recording(&state, "t", &new)
