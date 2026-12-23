@@ -301,6 +301,35 @@ async fn the_re_offer_mark_is_within_what_the_farm_may_write() {
     );
 }
 
+/// A mark that cannot be written must not stop an upload: the object is written again, which
+/// renews the date retention reads.
+#[tokio::test]
+async fn a_refused_re_offer_mark_writes_the_object_again() {
+    let data = Bytes::from_static(b"a recording");
+    let size = data.len();
+    let d = double(Arc::new(move |r: &Seen| match r.method.as_str() {
+        "HEAD" => Some((200, "x".repeat(size))),
+        "PUT" if r.path.ends_with(".seen") => {
+            Some((403, "<Error><Code>AccessDenied</Code></Error>".into()))
+        }
+        "PUT" => Some((200, String::new())),
+        _ => None,
+    }))
+    .await;
+    store(d.port).put(data.clone()).await.unwrap();
+    let written: Vec<(String, String)> = d
+        .seen
+        .lock()
+        .iter()
+        .filter(|r| r.method == "PUT")
+        .map(|r| (r.path.clone(), r.body.clone()))
+        .collect();
+    assert_eq!(written.len(), 2, "{written:?}");
+    assert!(written[0].0.ends_with(".seen"));
+    assert_eq!(format!("{}.seen", written[1].0), written[0].0);
+    assert_eq!(written[1].1, "a recording");
+}
+
 /// The same requests against RustFS, with parts small enough to need three of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_multipart_copy_on_a_real_server_keeps_the_bytes() {

@@ -525,8 +525,17 @@ async fn offered_again(port: u16) -> R<()> {
                 return Err(format!("{name}: marked after one upload"));
             }
             s.put_stream(body(), opts).await.map_err(err("put again"))?;
-            if s.seen_again(&sha).await.map_err(err("seen"))?.is_none() {
+            let first = s.seen_again(&sha).await.map_err(err("seen"))?;
+            if first.is_none() {
                 return Err(format!("{name}: not marked when offered again"));
+            }
+            // A mark of the last day is not written over: one second later it reads the same.
+            tokio::time::sleep(Duration::from_millis(1100)).await;
+            s.put_stream(body(), opts)
+                .await
+                .map_err(err("put a third time"))?;
+            if s.seen_again(&sha).await.map_err(err("seen"))? != first {
+                return Err(format!("{name}: a fresh mark was written again"));
             }
         }
         let listed = s.list(None, 100).await.map_err(err("list"))?;
@@ -538,6 +547,11 @@ async fn offered_again(port: u16) -> R<()> {
             s.delete(&sha).await.map_err(err("delete"))?;
             if s.seen_again(&sha).await.map_err(err("seen"))?.is_some() {
                 return Err("the mark stays after its object".into());
+            }
+            let other = listed.last().ok_or("empty")?.sha256;
+            s.purge_versions(&other).await.map_err(err("purge"))?;
+            if s.seen_again(&other).await.map_err(err("seen"))?.is_some() {
+                return Err("the mark stays after its object is purged".into());
             }
         }
     }
