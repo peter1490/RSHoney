@@ -18,7 +18,8 @@
     state: present
     install_recommends: false
     update_cache: "{{ base_apt_update_cache }}"
-    cache_valid_time: 3600
+    # The module refreshes the cache whenever this is set, whatever update_cache says.
+    cache_valid_time: "{{ 3600 if base_apt_update_cache else 0 }}"
 
 - name: Purge packages a decoy platform host must not have
   ansible.builtin.apt:

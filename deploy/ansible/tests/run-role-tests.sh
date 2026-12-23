@@ -26,10 +26,11 @@ for role in "${ROLES[@]}"; do
   docker run -d --name "$name" --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
     --tmpfs /run --tmpfs /run/lock --network none "$TARGET" >/dev/null || { fail=1; continue; }
   run() {
-    docker run --rm --name "rsh-deploy-ansible-$role" -v /var/run/docker.sock:/var/run/docker.sock \
+    # Root: the Docker socket belongs to root, the tools image runs as another user.
+    docker run --rm --name "rsh-deploy-ansible-$role" --user 0 -v /var/run/docker.sock:/var/run/docker.sock \
       -v "$ANSIBLE_DIR/..:/deploy:ro" -w /deploy/ansible -e RSH_SECRET_BACKEND=file -e RSH_SECRET_DIR=/tmp/secrets \
       -e ANSIBLE_CONFIG=/deploy/ansible/ansible.cfg "$TOOLS" bash -c "
-        ansible-playbook -i tests/inventory.yml tests/prepare.yml >/dev/null &&
+        { ansible-playbook -i tests/inventory.yml tests/prepare.yml >/tmp/prepare || { cat /tmp/prepare; false; }; } &&
         ansible-playbook -i tests/inventory.yml --limit $name roles/$role/molecule/default/converge.yml &&
         ansible-playbook -i tests/inventory.yml --limit $name roles/$role/molecule/default/converge.yml | tee /tmp/second &&
         grep -Eq 'changed=0 .*failed=0' /tmp/second &&
