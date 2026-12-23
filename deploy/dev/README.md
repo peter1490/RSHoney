@@ -306,9 +306,8 @@ It does not prove:
 - the edge path (`rsh-edge`, sensors, tunnels), twins, the sandbox, sharing
   feeds, reports, integrations, retention: not exercised;
 - scale, memory under load, or behaviour across restarts of a running demo;
-- the console's pages in a browser: the launcher and the sign-in flow it uses
-  are scripted, but no page is driven (the live test covers the transport and
-  the contract of every list the pages call, not their rendering);
+- the console's pages in a browser: `demo.sh` does not drive them. Two scripts
+  of the console do, by hand, against a running demo (`console/README.md`);
 - production settings: no TLS between components except the farm's pull,
   development API key, public credentials, one host.
 

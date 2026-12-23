@@ -36,7 +36,7 @@ lucide-react. Dev dependencies add Ajv (JSON Schema validation of the mock, neve
 | `src/lib/`           | Pure helpers: bytes, SHA-256, HTTP/1.x parser, bounded body decompression (`decompress.ts`), byte diff, VT terminal, query language, formatting, time ranges, CSV export, indicators (`indicators.ts`), SIEM hunt queries (`hunt.ts`), hooks                                                                                                                                                                                               |
 | `src/modules/`       | Registry (16 modules, 5 groups), discovery (`routes.tsx`, `mock.ts` by glob; a registry module without pages fails at start-up), one folder per module                                                                                                                                                                                                                                                                                     |
 | `build/`             | `productionGuard` Vite plugin and its test                                                                                                                                                                                                                                                                                                                                                                                                 |
-| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`, `coverage.mjs` (writes [COVERAGE.md](COVERAGE.md))                                                                                                                                                                                                                                            |
+| `scripts/`           | `gen-api.mjs` (the generator; a `application/…+json` request body, e.g. TAXII, keeps its media type as `bodyMediaType`), `module-check.mjs`, `coverage.mjs` (writes [COVERAGE.md](COVERAGE.md)), `live-sweep.mjs` and `live-flows.mjs` (the console in Chrome against a running API, see below; `live-browser.mjs` and `live-app.mjs` are their shared parts)                                                                              |
 | `src/test/`          | Test setup, `testRuntime` / `renderApp` / `renderWithProviders`, the link crawler and reference walker (`crawl.ts`, `references.ts`, `linkTargets.ts`)                                                                                                                                                                                                                                                                                     |
 
 ## Public API sketch (what module pages use)
@@ -119,6 +119,39 @@ RSH_LIVE_API=http://127.0.0.1:8081 RSH_LIVE_API_KEY_FILE=../deploy/dev/.run/api-
 Operations nested under a parent take the parent list's first id; a parent with no rows, and
 operations behind a named grant (refused to API keys with the declared 403 `grant_required`),
 are reported as warnings rather than checked. `just demo-e2e` runs it as one of its checks.
+
+## The console in a browser, against a running API
+
+Two scripts drive the installed Google Chrome headless over the DevTools protocol (Node's own
+`WebSocket`: no dependency, nothing downloaded) against the local demo:
+
+```sh
+DEMO_COMPOSE_PROJECT=rsh-mine just demo-up && just demo-attack   # from the repository root
+just demo-console                                                # keep running
+cd console
+node scripts/live-sweep.mjs admin,analyst,viewer,auditor         # read-only
+node scripts/live-flows.mjs                                      # changes the demo's data
+```
+
+`live-sweep.mjs` signs in through the dev stack's Dex as each role and opens every route of the
+route table, with real identifiers from the API, its tabs, the create forms, two links out of
+each page and a well-formed identifier that names nothing. It reports, one line per page:
+uncaught exceptions, console errors and warnings, refused or failed requests, request storms,
+error boundaries and alerts, pages that never leave loading, empty pages, and values like
+`undefined` or `NaN` in the text. What the server says it has not configured is a note. The few
+accepted refusals are listed in the script, each with its reason. Options: `--only=<prefix>`,
+`--no-links`.
+
+`live-flows.mjs` clicks through what an analyst does (session search to replay, evidence
+downloads, alert to acknowledged, a case with a legal hold set and lifted by two people, an
+artifact, a report built and downloaded, retention, a kill switch engaged and released on the
+web decoy by two people), checks each result through the API and each answer the pages got
+against the contract. Run it on a demo you own. Name flows to run some of them.
+
+Both accept loopback origins only and skip when there is no Chrome. Environment:
+`RSH_SWEEP_CONSOLE`, `RSH_SWEEP_API`, `RSH_LIVE_API_KEY_FILE`, `RSH_SWEEP_PASSWORD`,
+`RSH_SWEEP_CHROME`, and `RSH_SWEEP_SHOTS`, `RSH_SWEEP_REPORT` (the sweep),
+`RSH_SWEEP_HTTP_PORT` (the flows). Nothing runs them in CI.
 
 ## Coverage of the API
 
@@ -206,6 +239,16 @@ Verified by tests in this directory:
 - Every file a mock produces (case evidence packages, report outputs, sample archives, disclosure
   packages) downloads through the one `downloadObject` handler, under its access rule.
 
+Verified against a running API (the local demo, one farm node and the workers, 23 December 2026),
+by the live contract check and the two scripts above:
+
+- Every list operation the modules call answers within the contract.
+- Every route opens for an admin, an analyst, a viewer and an auditor; what a role may not read
+  is said on the page and not asked for.
+- Sign-in through Dex (discovery, pop-up, PKCE code exchange).
+- The analyst flows of `live-flows.mjs`, the kill switch among them: the decoy stopped listening,
+  an approval alone released nothing, and it listened again after the second person executed.
+
 Not verified against a real system:
 
 - **All mock data is illustrative** (`src/api/mock/world/wire.ts` is marked `UNVERIFIED — not
@@ -218,8 +261,8 @@ captured from a reference system`). Documentation address ranges only, `.example
   server's `SESSION_KILL_TTL`; the contract does not say it.
 - Session action permissions come from the description of `runSessionAction`, not from a
   machine-readable field.
-- OIDC against a real provider (discovery, pop-up callback, refresh, `prompt=none` renewal) has
-  not been exercised.
+- OIDC: token refresh and `prompt=none` renewal have not been exercised against a provider, and
+  Dex with fictional accounts is the only provider tried.
 - Body decompression relies on the browser's `DecompressionStream` (gzip, deflate, deflate-raw;
   brotli only where the browser offers it) and has no test of its own.
 - SIEM hunt queries (KQL, Lucene) assume ECS field names in the organisation's SIEM (the API's
@@ -233,13 +276,15 @@ captured from a reference system`). Documentation address ranges only, `.example
   puts back, whether an address makes a decoy Internet-facing, and the template preview.
 - `COVERAGE.md` is read from the source, not from a browser. A call inside a shared hook counts
   for every page that uses the hook, and it does not say which roles may use it there.
-- Retention preview, legal holds, evidence of alerts, audit forwarding and the capability list:
-  written from the handlers and tested on mocks, not against a running server, store or SIEM.
+- Retention preview, evidence of alerts and audit forwarding: written from the handlers and
+  tested on mocks, not against a running server, store or SIEM.
 - Node content reports, leaving nodes, refused configurations, the lab's jobs, keys and
   results: tested on mocks written from the handlers, not against a running server, farm node or
-  lab worker.
-- **Accessibility:** no automated axe or browser end-to-end run. The kill-switch flow is tested
-  by roles, names and keyboard in jsdom only.
+  lab worker. The demo has no lab, twin farm, case tool, notification channel, cases of the CTI
+  platforms or published intelligence: those pages were opened empty or as not configured.
+- The live run used one browser (Chrome) at one window size.
+- **Accessibility:** no automated run (axe), and the browser scripts do not check it. The
+  kill-switch flow is tested by roles, names and keyboard in jsdom only.
 
 ## Known gaps
 
@@ -265,4 +310,6 @@ captured from a reference system`). Documentation address ranges only, `.example
   answer came; session actions and other forms stay busy without saying it.
 - After a lost answer, only the kill switch, approval, alert and pin views and the saved
   searches read again by themselves. Elsewhere, reload the page to see what was done.
-- No end-to-end browser tests.
+- The browser scripts need a running demo and Google Chrome: nothing runs them in CI, and they
+  cover the flows listed above only (no honeytoken, sharing, world, profile or administration
+  change is driven).
