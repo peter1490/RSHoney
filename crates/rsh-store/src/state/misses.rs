@@ -405,6 +405,19 @@ fn put(collection: &str, key: &str, value: Value, row: Option<&StoredRow>) -> St
     })
 }
 
+/// The order in which every transaction here takes its rows. Two writers that hold the same
+/// rows then wait for each other: in the order of arrival, they deadlocked.
+fn lock_order(op: &Op) -> (&'static str, Uuid) {
+    match op {
+        Op::Insert { table, id, .. }
+        | Op::Update { table, id, .. }
+        | Op::Delete { table, id, .. }
+        | Op::Restore { table, id, .. }
+        | Op::Purge { table, id }
+        | Op::RewriteHistory { table, id, .. } => (table.name, *id),
+    }
+}
+
 fn to_json<T: Serialize>(v: &T) -> StoreResult<Value> {
     serde_json::to_value(v).map_err(|e| StoreError::invalid(format!("miss record: {e}")))
 }
@@ -861,6 +874,7 @@ async fn write_chunk(
         }
     }
     ops.extend(admission.ops()?);
+    ops.sort_by_key(lock_order);
     let changes = ChangeSet {
         actor: ACTOR.into(),
         ops,
@@ -900,15 +914,17 @@ pub async fn purge_miss_marks(
             if rows.is_empty() {
                 break;
             }
+            let mut ops: Vec<Op> = rows
+                .iter()
+                .map(|r| Op::Purge {
+                    table: Setting::TABLE,
+                    id: r.id,
+                })
+                .collect();
+            ops.sort_by_key(lock_order);
             let changes = ChangeSet {
                 actor: ACTOR.into(),
-                ops: rows
-                    .iter()
-                    .map(|r| Op::Purge {
-                        table: Setting::TABLE,
-                        id: r.id,
-                    })
-                    .collect(),
+                ops,
                 ..ChangeSet::default()
             };
             state.apply(&changes).await?;

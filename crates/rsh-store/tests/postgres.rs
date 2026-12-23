@@ -137,7 +137,7 @@ async fn postgres_backend() {
     step!("actor_state_conformance", actor_state_suite(port));
     step!("audit_permissions", audit_permissions(&container));
     step!("concurrent_updates", concurrent_updates(port));
-    step!("miss_records", miss_records(port));
+    step!("miss_records", miss_records(&container, port));
     step!("outage_is_retryable", outage_is_retryable(&container));
     step!("audit_tamper_detected", audit_tamper(&container));
     drop(container);
@@ -441,7 +441,7 @@ async fn audit_tamper(c: &Container) -> R<()> {
 }
 
 /// The miss records, concurrent writers included, on the real store.
-async fn miss_records(port: u16) -> R<()> {
+async fn miss_records(container: &Container, port: u16) -> R<()> {
     let env = miss_suite::env();
     let store = Arc::new(
         PgStateStore::connect(&config(port, "rsh"), miss_suite::dynamic(&env))
@@ -449,7 +449,13 @@ async fn miss_records(port: u16) -> R<()> {
     );
     let r = miss_suite::suite(store.clone(), &env).await;
     store.close().await;
-    r
+    r?;
+    // Writers take their rows in one order.
+    let log = docker::logs(container);
+    match log.matches("deadlock detected").count() {
+        0 => Ok(()),
+        n => Err(format!("the server reports {n} deadlocks")),
+    }
 }
 
 async fn concurrent_updates(port: u16) -> R<()> {

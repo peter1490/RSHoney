@@ -373,7 +373,51 @@ pub async fn suite(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
     counting(state.as_ref(), env).await?;
     examples(state.as_ref(), env).await?;
     writers_and_purge(state.clone(), env).await?;
+    opposite_orders(state.clone(), env).await?;
     bounds(state.as_ref(), env).await
+}
+
+/// Two writers that meet the same shapes in opposite orders, round after round: every write
+/// goes through (a database deadlock would be an error here) and every event counts once.
+async fn opposite_orders(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
+    const ROUNDS: u64 = 8;
+    const SHAPES: u64 = 40;
+    let limits = MissLimits {
+        max_open_per_profile: 1_000,
+        max_new_per_source_per_hour: 1_000,
+        max_records: 10_000,
+        ..MissLimits::default()
+    };
+    let profile = "opposite-orders@1.0.0";
+    for round in 0..ROUNDS {
+        let batch = |writer: u64| {
+            let mut all: Vec<MissSighting> = (0..SHAPES)
+                .map(|n| sighting(env, profile, n, round * 1_000 + writer * 100 + n))
+                .collect();
+            if writer == 1 {
+                all.reverse();
+            }
+            all
+        };
+        let writers = [0, 1].map(|w| {
+            let (state, all) = (state.clone(), batch(w));
+            tokio::spawn(async move { record_misses(state.as_ref(), &all, &limits).await })
+        });
+        for w in writers {
+            let report = w
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| format!("round {round}: {e}"))?;
+            check(report.counted == SHAPES, || format!("{report:?}"))?;
+        }
+    }
+    let made = records(state.as_ref(), profile).await;
+    check(made.len() == 40, || format!("{} records", made.len()))?;
+    for (key, _) in made {
+        let count = tally(state.as_ref(), &key).await.count;
+        check(count == ROUNDS * 2, || format!("{key}: {count}"))?;
+    }
+    Ok(())
 }
 
 /// The environment the suite runs on.
