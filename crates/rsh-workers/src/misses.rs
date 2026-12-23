@@ -14,6 +14,12 @@
 //! normalised the same way, sorted and without repeats; why the profile missed (the reason
 //! and the rule, route or handler it names, not an error text); and the near routes.
 //!
+//! **What a record holds of the request** (`target`, and one request line made of it): the
+//! path, the names of the query parameters and of path parameters. Every value is hidden,
+//! whatever its name, and so is `user:password@` in front of a host. What does not read as
+//! `name=value` is hidden whole. A path keeps what it holds outside `name=value` and `;`
+//! parameters: a token written as a segment stays. The whole request is in the object store.
+//!
 //! **Path normalisation.** A scheme and authority in front are dropped. The path is cut at
 //! `/`, empty segments kept. In each segment: percent-escapes are written in lower case;
 //! `;parameters` become `;{m}`; a segment of digits only is `{n}`; a UUID is `{uuid}`; a name
@@ -45,11 +51,13 @@ const MAX_SEGMENT: usize = 64;
 /// Most query names told apart, and the longest one.
 const MAX_NAMES: usize = 16;
 const MAX_NAME: usize = 32;
+/// Longest parameter name a record shows.
+const MAX_SHOWN_NAME: usize = 64;
 /// Most near routes in a shape, and the longest name of a route, rule or reason.
 const MAX_NEAR: usize = 8;
 const MAX_ROUTE: usize = 128;
 
-/// What stands for a value that may be a secret.
+/// What stands for a value, which may be a secret.
 const REDACTED: &str = "[redacted]";
 
 /// The sighting `event` makes, when the farm says its request was missed. `key` identifies an
@@ -223,17 +231,6 @@ fn printable(s: &str, max: usize) -> String {
     out
 }
 
-/// Whether a parameter of this name may hold a secret.
-fn secret_name(name: &str) -> bool {
-    let n = percent_decoded(cut(name, 64)).to_ascii_lowercase();
-    [
-        "pass", "pwd", "secret", "token", "auth", "cred", "sess", "jwt", "key", "sign",
-    ]
-    .iter()
-    .any(|w| n.contains(w))
-        || matches!(n.as_str(), "pw" | "sid" | "pin" | "otp" | "sig" | "code")
-}
-
 fn percent_decoded(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
@@ -253,55 +250,110 @@ fn percent_decoded(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// `name=value` with the value hidden when the name asks for it.
-fn masked_pair(pair: &str) -> String {
-    match pair.split_once('=') {
-        Some((name, value)) if !value.is_empty() && secret_name(name) => {
+/// Whether `name` reads as a parameter's name, which a record shows: decoded once it holds
+/// only the characters names are made of, it is short, and it does not look like a value
+/// (digits, an identifier, a token).
+fn is_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SHOWN_NAME
+        && percent_decoded(name)
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.[]$".contains(&b))
+        && !matches!(
+            normalise_word(name).as_str(),
+            "{n}" | "{uuid}" | "{hex}" | "{token}"
+        )
+}
+
+/// One parameter with its value hidden: `name=[redacted]`, or all of it hidden when it does
+/// not read as `name=value` (JSON, a bare string, `%3D`, Base64 with its padding).
+fn masked_parameter(part: &str) -> String {
+    match part.split_once('=') {
+        _ if part.is_empty() => String::new(),
+        Some((name, "")) if is_name(name) => format!("{name}="),
+        Some((name, value)) if is_name(name) && !value.bytes().all(|b| b == b'=') => {
             format!("{name}={REDACTED}")
         }
-        _ => pair.to_owned(),
+        _ => REDACTED.to_owned(),
     }
 }
 
-/// The target without a password in its authority and without the values of parameters whose
-/// name says they are secrets. The farm cuts the passwords it reads; a request that missed
-/// is one whose fields the profile did not name.
+/// `text` cut at `&` and `;`, each part through `part` (which is told whether it is the
+/// first), the separators kept.
+fn masked_parts(text: &str, part: impl Fn(&str, bool) -> String) -> String {
+    let mut out = String::new();
+    for (i, piece) in text.split_inclusive(['&', ';']).enumerate() {
+        let bare = piece.strip_suffix(['&', ';']).unwrap_or(piece);
+        out.push_str(&part(bare, i == 0));
+        out.push_str(piece.strip_prefix(bare).unwrap_or_default());
+    }
+    out
+}
+
+/// A path segment without the values of its parameters. One that holds `=` or `;` (matrix
+/// parameters) keeps the name in front and the parameters' names; one that holds them only
+/// percent-encoded is hidden whole.
+fn masked_segment(segment: &str) -> String {
+    let holds = |s: &str| s.contains(['=', ';']);
+    if !holds(segment) {
+        return if holds(&percent_decoded(segment)) {
+            REDACTED.to_owned()
+        } else {
+            segment.to_owned()
+        };
+    }
+    masked_parts(segment, |part, first| {
+        // The segment's own name, before its parameters.
+        if first && !part.contains('=') && !holds(&percent_decoded(part)) {
+            part.to_owned()
+        } else {
+            masked_parameter(part)
+        }
+    })
+}
+
+/// The target as a record shows it: no `user:password@`, no value of a query parameter, no
+/// value of a path parameter. The whole request is in the object store: that is where one
+/// reads it.
 fn masked_target(target: &str) -> String {
     let target = cut(target, MAX_INPUT);
-    let (before, query) = match target.split_once('?') {
-        Some((b, q)) => (b, Some(q)),
-        None => (target, None),
+    // Where a host is named: after `scheme://` or `//`, or in front of a target that has no
+    // path of its own (`user@host:port`).
+    let scheme = target
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains(['/', '?', '#', '=', ';', '&']));
+    let (front, rest) = match scheme {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => match target.strip_prefix("//") {
+            Some(rest) => ("//".to_owned(), rest),
+            None => (String::new(), target),
+        },
     };
-    let mut before = before.to_owned();
-    if let Some((scheme, rest)) = before.split_once("://") {
-        let (authority, path) = match rest.find('/') {
-            Some(i) => rest.split_at(i),
-            None => (rest, ""),
-        };
-        if let Some((_, host)) = authority.rsplit_once('@') {
-            before = format!("{scheme}://{REDACTED}@{host}{path}");
-        }
-    }
-    if before.contains(';') {
-        // A segment's `;name=value` parameters.
-        before = before
-            .split('/')
-            .map(|segment| {
-                segment
-                    .split(';')
-                    .map(masked_pair)
-                    .collect::<Vec<_>>()
-                    .join(";")
-            })
-            .collect::<Vec<_>>()
-            .join("/");
-    }
+    let names_host = !front.is_empty() || !rest.starts_with('/');
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (front, rest) = match authority.rsplit_once('@') {
+        Some((userinfo, _)) if names_host => (
+            format!("{front}{REDACTED}@"),
+            rest.get(userinfo.len().saturating_add(1)..)
+                .unwrap_or_default(),
+        ),
+        _ => (front, rest),
+    };
+    let (path, query) = match rest.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (rest, None),
+    };
+    let path = path
+        .split('/')
+        .map(masked_segment)
+        .collect::<Vec<_>>()
+        .join("/");
     match query {
-        None => before,
-        Some(q) => {
-            let q = q.split('&').map(masked_pair).collect::<Vec<_>>().join("&");
-            format!("{before}?{q}")
-        }
+        None => format!("{front}{path}"),
+        Some(q) => format!(
+            "{front}{path}?{}",
+            masked_parts(q, |part, _| masked_parameter(part))
+        ),
     }
 }
 
@@ -495,28 +547,111 @@ mod tests {
     }
 
     #[test]
-    fn secrets_in_a_target_are_hidden() {
+    fn no_value_of_a_target_is_shown() {
         for (target, kept) in [
             (
                 "/x?user=admin&password=Atk-Query-7",
-                "/x?user=admin&password=[redacted]",
-            ),
-            ("/x?p%61ssword=abc&q=1", "/x?p%61ssword=[redacted]&q=1"),
-            (
-                "/x?api_key=abc&file=../../etc/passwd",
-                "/x?api_key=[redacted]&file=../../etc/passwd",
+                "/x?user=[redacted]&password=[redacted]",
             ),
             (
-                "/a;jsessionid=AB12/b?PWD=1",
-                "/a;jsessionid=[redacted]/b?PWD=[redacted]",
+                "/x?q=1&file=../../etc/passwd&debug=&a[]=2",
+                "/x?q=[redacted]&file=[redacted]&debug=&a[]=[redacted]",
             ),
+            ("/x?p%61ssword=abc", "/x?p%61ssword=[redacted]"),
+            (
+                "/x?a=1;b=2&&c=3",
+                "/x?a=[redacted];b=[redacted]&&c=[redacted]",
+            ),
+            // Nothing that reads as `name=value`.
+            ("/x?hunter2", "/x?[redacted]"),
+            ("/x?{\"password\":\"x\"}", "/x?[redacted]"),
+            ("/x?{\"a\":\"b=c\"}", "/x?[redacted]"),
+            ("/x?password%3Dhunter2", "/x?[redacted]"),
+            ("/x?password%3Dhunter2=1", "/x?[redacted]"),
+            ("/x?dXNlcjpwYXNz==", "/x?[redacted]"),
+            ("/x?QWxhZGRpbjpvcGVuIHNlc2FtZQ=", "/x?[redacted]"),
+            // Path parameters.
+            (
+                "/a;jsessionid=AB12/b;AB12?PWD=1",
+                "/a;jsessionid=[redacted]/b;[redacted]?PWD=[redacted]",
+            ),
+            ("/reset/token=abc", "/reset/token=[redacted]"),
+            ("/x%3Bpassword%3Dhunter2/y", "/[redacted]/y"),
+            // Who is named in front of the host.
             ("http://eve:hunter2@h/admin", "http://[redacted]@h/admin"),
+            (
+                "http://eve:hu?n#t@h/a?b=c",
+                "http://[redacted]@h/a?b=[redacted]",
+            ),
+            ("//eve:hunter2@h/x", "//[redacted]@h/x"),
+            ("eve:hunter2@h:443", "[redacted]@h:443"),
+            // What is left as it is.
+            (
+                "/users/bob@example.com/x.pdf",
+                "/users/bob@example.com/x.pdf",
+            ),
+            ("*", "*"),
         ] {
             assert_eq!(masked_target(target), kept, "{target}");
         }
     }
 
+    /// A real farm event of a miss, asking for `target`.
+    fn asking_for(target: &str) -> Event {
+        let fixture = include_str!("../tests/fixtures/misses/illustrative-farm-events.jsonl");
+        let mut event: Event =
+            serde_json::from_str(fixture.lines().next().expect("an event")).expect("an event");
+        let url = event.url.as_mut().expect("url");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        url.path = Some(path.to_owned());
+        url.query = Some(query.to_owned());
+        url.original = Some(target.to_owned());
+        event
+    }
+
+    /// A parameter holding `value`, written one of the ways an attacker may.
+    fn written(form: u8, name: &str, value: &str) -> String {
+        match form {
+            0 => format!("{name}={value}"),
+            1 => value.to_owned(),
+            2 => format!("{value}=="),
+            3 => format!("{name}%3D{value}"),
+            4 => format!("{{\"{name}\":\"{value}\"}}"),
+            5 => format!("%7B%22{name}%22%3A%22{value}%22%7D"),
+            6 => format!("{name}={name}={value}"),
+            _ => format!("{name}%3D{value}={value}"),
+        }
+    }
+
     proptest! {
+        #[test]
+        fn no_value_reaches_the_record(
+            // Names and values from alphabets apart, so that a value found is a value shown.
+            parts in prop::collection::vec(
+                (0_u8..8, "[a-m]{1,8}", "[Q-Z]{4,12}", prop::bool::ANY), 1..12),
+            at in 0_u8..4,
+        ) {
+            let mut list = String::new();
+            for (form, name, value, semicolon) in &parts {
+                if !list.is_empty() {
+                    list.push(if *semicolon { ';' } else { '&' });
+                }
+                list.push_str(&written(*form, name, value));
+            }
+            let first = &parts[0].2;
+            let target = match at {
+                0 => format!("/p?{list}"),
+                1 => format!("/p;{list}/q"),
+                2 => format!("/p;{list}?{list}"),
+                _ => format!("http://{first}:{first}@h/p?{list}"),
+            };
+            let s = sighting("key", &asking_for(&target)).expect("a miss");
+            let kept = serde_json::to_string(&s.request).expect("json");
+            for (_, _, value, _) in &parts {
+                prop_assert!(!kept.contains(value.as_str()), "{value} of {target} in {kept}");
+            }
+        }
+
         #[test]
         fn any_path_and_query_give_a_bounded_shape(path in ".{0,600}", query in ".{0,600}") {
             let p = normalise_path(&path);

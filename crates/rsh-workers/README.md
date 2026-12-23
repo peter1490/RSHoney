@@ -260,10 +260,17 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
   example request. The example has a `request_sha256` only when the stored bytes are complete
   and are the ones received (not HTTP/2, not cut). An example with the `credential` mark keeps
   it and says so (`request.access`). The API decides who sees the bytes.
-- **No secrets.** The record holds the target and one request line. The values of parameters
-  whose name says they are secrets, and a password in the authority, are written
-  `[redacted]`. The farm does not cut a `password=` query value on a path it does not know, so
-  this is done here by name. Control and direction characters are written out.
+- **No secrets.** The record holds the target and one request line made of it, nothing else of
+  the request. In both, masked as `[redacted]`: every query value, whatever its name (split at
+  `&` and `;`); all of a part that does not read as `name=value` (a bare string, JSON, `%3D`
+  in place of `=`, Base64 with its padding, a name that looks like a token or a number);
+  `user:password@` in front of a host; the values of a path segment that holds `=` or `;`
+  (matrix parameters), and all of a segment that holds them percent-encoded. Parameter names
+  are kept (64 characters at most). **A path can hold a secret** that is not written as a
+  parameter (`/reset/<token>`): it stays as sent. So may a name, when an attacker sends a
+  secret as one (`?secret=` with nothing after it). The whole request is in the object store:
+  that is where one reads it. Control and direction characters are written out. The events in
+  the event store are not changed by this.
 - **A closed miss seen again** is counted and stays closed. Closing is a person's decision. A
   later profile version has its own records.
 - **Limits** (`store.sinks.mapping.misses.limits`): `max_open_per_profile` 500,

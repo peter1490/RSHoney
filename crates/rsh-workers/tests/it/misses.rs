@@ -96,7 +96,7 @@ fn a_record_keeps_what_replay_needs_and_no_secret() {
     }
     assert_eq!(
         made(&events, 6).request.target.as_deref(),
-        Some("/api/nope?user=admin&password=[redacted]")
+        Some("/api/nope?user=[redacted]&password=[redacted]")
     );
     assert_eq!(made(&events, 0).request.excerpt, "GET /api/nope HTTP/1.1");
     // The digest is the farm's.

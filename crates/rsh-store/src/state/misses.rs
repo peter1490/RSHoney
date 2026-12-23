@@ -98,7 +98,7 @@ pub struct MissRequest {
     /// Method.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    /// Target, as the farm's event has it (presented passwords already cut).
+    /// Target, with its values hidden (rsh-workers hides every one).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Printable excerpt.
