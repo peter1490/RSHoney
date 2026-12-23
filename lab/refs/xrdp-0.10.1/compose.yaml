@@ -1,0 +1,101 @@
+# Lab reference: xrdp 0.10.1 as packaged by Debian 13 (xrdp 0.10.1-3.1+deb13u2),
+# built locally from a digest-pinned debian:trixie-slim and the Debian snapshot
+# archive of 2026-11-23 (see Dockerfile). Configuration as shipped by the package.
+#
+# Instance a: xrdp 10.231.25.10:3389 (security_layer=negotiate: TLS or Standard
+# RDP Security).
+# Variants of the same image, internal only (entrypoint.sh, LAB_VARIANT):
+#   xrdp-tls 10.231.25.11, xrdp-tls-nokey 10.231.25.12, xrdp-rdp 10.231.25.13,
+#   xrdp-sysv 10.231.25.14
+# Published on 127.0.0.1 only, through the gateway:
+#   18250 -> xrdp:3389
+# Network "lab" is internal (no egress). Start with lab/up.sh xrdp-0.10.1.
+name: rshlab-xrdp-0-10-1
+
+x-xrdp: &xrdp
+  cap_drop: [NET_RAW]
+  ulimits: { core: { soft: 1, hard: 1 } }
+  image: rshlab/xrdp:0.10.1-3.1-deb13u2
+  restart: "no"
+  init: true
+  domainname: northwind-trading.example
+  healthcheck:
+    # A connection of this check is one "libxrdp_force_read: header read error"
+    # pair in xrdp's log.
+    test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/3389"]
+    interval: 60s
+    timeout: 5s
+    retries: 3
+    start_period: 30s
+    start_interval: 1s
+
+services:
+  xrdp:
+    <<: *xrdp
+    build: .
+    hostname: nwt-rdp01
+    networks:
+      lab:
+        ipv4_address: 10.231.25.10
+        aliases: [nwt-rdp01.northwind-trading.example]
+
+  xrdp-tls:
+    <<: *xrdp
+    pull_policy: never
+    hostname: nwt-rdp02
+    environment: { LAB_VARIANT: tls }
+    networks:
+      lab: { ipv4_address: 10.231.25.11 }
+
+  xrdp-tls-nokey:
+    <<: *xrdp
+    pull_policy: never
+    hostname: nwt-rdp03
+    environment: { LAB_VARIANT: tls-nokey }
+    networks:
+      lab: { ipv4_address: 10.231.25.12 }
+
+  xrdp-rdp:
+    <<: *xrdp
+    pull_policy: never
+    hostname: nwt-rdp04
+    environment: { LAB_VARIANT: rdp }
+    networks:
+      lab: { ipv4_address: 10.231.25.13 }
+
+  xrdp-sysv:
+    <<: *xrdp
+    pull_policy: never
+    hostname: nwt-rdp05
+    environment: { LAB_VARIANT: sysv }
+    networks:
+      lab: { ipv4_address: 10.231.25.14 }
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18250=xrdp:3389"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18250:18250"
+    networks:
+      lab:
+        ipv4_address: 10.231.25.2
+      edge: {}
+    depends_on:
+      xrdp: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.25.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

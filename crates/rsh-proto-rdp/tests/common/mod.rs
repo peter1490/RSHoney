@@ -74,6 +74,34 @@ impl TlsUpgrader for PlainUpgrader {
     }
 }
 
+/// For replaying captures, which hold the plaintext inside TLS: reads the one byte that stands
+/// in for the handshake and keeps the stream.
+pub struct StandInTls;
+
+impl TlsUpgrader for StandInTls {
+    fn upgrade<'a>(
+        &'a self,
+        mut io: BoxedIo,
+        _conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
+        Box::pin(async move {
+            let mut byte = [0u8; 1];
+            io.read_exact(&mut byte)
+                .await
+                .map_err(|e| UpgradeError(e.to_string()))?;
+            Ok((
+                io,
+                TlsSummary {
+                    version: "TLSv1.3".to_owned(),
+                    cipher_suite: "STAND_IN".to_owned(),
+                    sni: None,
+                    alpn: None,
+                },
+            ))
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Real TLS through rustls.
 
@@ -260,6 +288,7 @@ pub struct Recorder {
     pub events: Mutex<Vec<RdpEvent>>,
     pub extensions: Mutex<Vec<RdpExtensionEvent>>,
     pub public_key: Option<Vec<u8>>,
+    pub tls: Arc<dyn TlsUpgrader>,
 }
 
 impl Recorder {
@@ -268,6 +297,17 @@ impl Recorder {
             events: Mutex::new(Vec::new()),
             extensions: Mutex::new(Vec::new()),
             public_key: Some(test_public_key()),
+            tls: Arc::new(PlainUpgrader),
+        })
+    }
+
+    /// A recorder whose TLS is [`StandInTls`].
+    pub fn replaying() -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            extensions: Mutex::new(Vec::new()),
+            public_key: None,
+            tls: Arc::new(StandInTls),
         })
     }
 
@@ -308,7 +348,7 @@ impl RdpHandler for Recorder {
         self.extensions.lock().unwrap().push(event);
     }
     fn tls_upgrader(&self) -> Option<Arc<dyn TlsUpgrader>> {
-        Some(Arc::new(PlainUpgrader))
+        Some(self.tls.clone())
     }
     fn token_exchange(&self) -> Option<Arc<dyn TokenExchangeFactory>> {
         Some(Arc::new(ScriptedTokens))

@@ -340,6 +340,19 @@ impl Direction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacMismatch;
 
+/// The MAC of 5.3.6.1 with an empty key: what a server that has no session keys (the client
+/// skipped the Security Exchange) writes over the plain text it sends.
+pub fn unkeyed_mac(data: &[u8]) -> [u8; 8] {
+    let len = u32::try_from(data.len()).unwrap_or(u32::MAX).to_le_bytes();
+    let s = sha1(&[&PAD1, &len, data]);
+    let m = md5(&[&PAD2, &s]);
+    let mut out = [0u8; 8];
+    for (d, s) in out.iter_mut().zip(m.iter()) {
+        *d = *s;
+    }
+    out
+}
+
 /// Server-side standard RDP security state after a successful Security Exchange.
 #[derive(Clone)]
 pub struct StandardSecurity {

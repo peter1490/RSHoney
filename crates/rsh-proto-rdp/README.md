@@ -1,6 +1,6 @@
 # rsh-proto-rdp
 
-RDP server engine for RSHoney. It negotiates the way a specific Windows build would and records who tried to log in, and with what. It covers the connection sequence up to and including authentication:
+RDP server engine for RSHoney. It negotiates the way the server its persona describes would (a Windows build, or xrdp) and records who tried to log in, and with what. It covers the connection sequence up to and including authentication:
 
 | Stage | What happens |
 |---|---|
@@ -16,6 +16,19 @@ RDP server engine for RSHoney. It negotiates the way a specific Windows build wo
 | Ending | Licence Error PDU (or skip), Set Error Info PDU, Disconnect Provider Ultimatum. Each step comes from the persona. |
 
 A graphical session is out of scope. When policy wants one, the caller relays the TCP connection to a VM before this engine is involved.
+
+## Personas
+
+| Fixtures under `tests/fixtures/` | What they are |
+|---|---|
+| `captured-xrdp-0.10.1/persona*.yaml` | **Captured** from xrdp 0.10.1 as Debian 13 packages it (`lab/refs/xrdp-0.10.1`): negotiate, TLS only, TLS only with an unreadable key, standard security only. See its `PROVENANCE.md`. |
+| `illustrative-windows-server-*.yaml` | **Unverified** shapes of a Windows server, written from the specification. No Windows reference is available. |
+
+The captured personas keep the server's behaviour after the logon: xrdp leaves its login window
+up, so they hold the session open (`activation.hold`), answer as xrdp does, and report what is
+typed. The engine draws nothing, so an interactive client sees an empty screen where xrdp shows
+the window. Their RSA key and certificate are the lab image's and are public in this repository:
+give a deployment its own pair.
 
 ## Public API
 
@@ -67,6 +80,7 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
   - `rdstls`: the RDSTLS redirection credential; the password blob is opaque and reported as `Hash { scheme: "rdstls-redirection-password", value: hex }`.
   - `credssp_ts_credentials`: the clear-text password after NLA.
   - `client_info`: clear text without NLA. After NLA it is informational, with decision `None`.
+  - `login_window`: keystrokes of a held session, taken at each `ENTER` (`activation.capture_typed_credentials`). Scancodes are read with the US layout; `TAB` separates the user name from the password, and with one field the user name is the Client Info's. Decision `None`.
 - `RdpExtensionEvent` (serde, tag `event`), through `on_extension_event`: `standard_security_selected` (client methods, chosen method and level, server random), `security_exchange` (encrypted and decrypted client random), `mac_mismatch`, `rdstls_capabilities`, `rdstls_auth_request` (user, domain, GUID, password length, auto-reconnect cookie), `rdstls_auth_response`, `demand_active_sent`, `confirm_active` (every capability set, general capability OS fields), `activation_pdu`, `fast_path_pdu`, `activation_complete`, `auto_reconnect_cookie_issued` (logon id), `auto_reconnect_checked` (logon id, `valid` / `bad_verifier` / `unknown_logon_id` / `malformed`, owner of a valid one). Stages also include `rdstls` and `activation`.
 - `ConnectionRequest.routing` interprets the routing token: `msts` (target IPv4 address and port decoded from `Cookie: msts=`), `tsv` (Connection Broker URL and collection), `cookie` or `opaque`. `ExtendedInfo.auto_reconnect_cookie` decodes `ARC_CS_PRIVATE_PACKET`.
 - `RdpSummary` holds the last stage, the disconnect reason, cookie, requested protocols, negotiation result, TLS summary, CredSSP client version, number of credentials and anomalies, authenticated principal, client name and build, duration, the standard-security method and whether the activation completed.
@@ -78,7 +92,7 @@ pub struct MemoryReconnectStore;  // ::new(capacity).with_per_source(n): one coo
 
 ## Persona reference (`RdpPersona`, serde, unknown keys rejected)
 
-Three illustrative fixtures live under `tests/fixtures/`: `illustrative-windows-server-nla.yaml`, `-tls.yaml` and `-standard.yaml`. `RdpPersona::validate()` runs at the start of every connection.
+`RdpPersona::validate()` runs at the start of every connection. Every field added for xrdp is optional, with a default that keeps the behaviour the illustrative personas had.
 
 | Section | Fields |
 |---|---|
@@ -96,6 +110,29 @@ Three illustrative fixtures live under `tests/fixtures/`: `illustrative-windows-
 | `rdstls` | Optional, required when a rule selects `rdstls`: `version`, `supported_versions`, `accepted_result`, `rejected_result`, `close_after_rejection`. |
 | `activation` | Optional: `only_when_accepted`, `share_id`, `pdu_source`, `source_descriptor` (hex), `pad2_octets`, `capability_sets: [{capability_type, data (hex)}]`, `session_id`, `finalisation: [{after, send}]` where `after` is `confirm_active`, `synchronize`, `control_cooperate`, `control_request_control`, `persistent_key_list` or `font_list` and `send` is `{pdu: synchronize, message_type, target_user}`, `{pdu: control, action, grant_id, control_id}`, `{pdu: font_map, ...}`, `{pdu: auto_reconnect_cookie, first_logon_id}` (sent only to an accepted session, and only with a store) or `{pdu: raw, pdu_type2, payload}` (ids are `{mode: fixed, value}`, `user_channel`, `server_initiator` or `io_channel`); `complete_after`, `max_client_pdus`. |
 | `violations` | One action per kind: `not_tpkt`, `bad_tpkt_length`, `bad_connection_request`, `bad_negotiation_request`, `unexpected_tpdu`, `bad_credssp_message`, `bad_mcs_connect_initial`, `selected_protocol_mismatch`, `bad_mcs_domain_pdu`, `unexpected_mcs_pdu`, `bad_client_info`, `limit_exceeded`, and (default `close`) `no_common_encryption_method`, `bad_security_exchange`, `bad_encrypted_pdu`, `bad_rdstls_message`, `bad_activation_pdu`. Each action is `{action: close}`, `{action: hang}`, `{action: x224_disconnect, reason}` or `{action: mcs_disconnect, reason}`. |
+
+### Fields for behaviour beyond the illustrative personas
+
+| Field | Default | Effect |
+|---|---|---|
+| `framing` | `{mode: tpkt}` | `{mode: first_byte, max_length}`: a PDU that starts with `0x03` has a TPKT length, anything else a fast-path length; the version is checked once the whole PDU is read. |
+| `x224.request_scan` | none (strict parser) | `{negotiation_flags, max_requested_protocols}`: read the request as a list of items by their first byte, skipping what is not one. |
+| `negotiation.after_failure` | none | Disconnect Provider Ultimatum with this reason after an `RDP_NEG_FAILURE`. |
+| `negotiation.bare_confirm_on_failure_without_request` | `false` | A client with no `RDP_NEG_REQ` gets a bare Connection Confirm instead of the failure. |
+| `violations.not_tls_handshake` | none (the upgrader sees every byte) | Action when the first byte after selecting TLS is not `0x16`. |
+| `mcs.gcc.two_octet_user_data_length` | `false` | The PER length of the response's `userData` always takes two octets. |
+| `mcs.ber_length_form` | | New value `short_or_long2`: short form below 128, else `0x82`. |
+| `mcs.client_data` | strict | What a Connect Initial must satisfy: `require_h221_key`, `require_core`, `check_selected_protocol` (all `true`), `lenient_connect_initial`, `gcc_header_skip: {bytes, min_length}`, `min_length_after_domain`, `require_terminated_channel_names`, `refuse_excess_channels`. |
+| `mcs.domain_sequence` | all `false` | `ordered`, `refuse_trailing_bytes`, `exact_joins`, `confirm_assigned_initiator`. |
+| `mcs.indications_from_user_channel`, `mcs.user_channel_without_client_network` | `false`, none | The sender of server data; the user channel when the client sent no network block. |
+| `client_info` | none | `{required_flags, max_field_bytes}`: refuse other Client Info PDUs (still reported). |
+| `client_disconnect_reply` | none | Answer a client's Disconnect Provider Ultimatum with one. |
+| `standard_security.announce_without_common_method`, `.tolerate_unencrypted_client`, `.client_mac_unsalted` | `false` | Announce a method the client did not offer; accept unencrypted PDUs and a missing Security Exchange; verify MACs as unsalted even when the client salts them. |
+| `activation.source_is_user_channel`, `.compressed_length_is_total`, `.deny_shutdown_requests`, `.font_list_flags` | `false`, `false`, `false`, 0 | Share header details; answer a Shutdown Request with Shutdown Denied; `listFlags` bits a Font List needs to count. |
+| `activation.capability_sets[].patches`, `.client_info_flags` | none | `[{offset, value}]` writes a value of this client into the set (`{from: user_channel \| desktop_width \| desktop_height \| color_depth \| tiled_screen_bytes}`); send the set only when Client Info has one of these flags. |
+| `activation.hold` | none | `{idle_ms, max_client_pdus}`: stay connected after `complete_after`. |
+| `activation.capture_typed_credentials` | `false` | Report typed text as `login_window` credentials. |
+| `activation.finalisation[].send` | | New `{pdu: update_synchronize}`: fast-path when the client supports it, else a slow Update PDU. |
 
 ## A client that leaves
 
@@ -141,8 +178,25 @@ The following is verified against a real client or the specification:
   closes without a TLS alert. This engine closes without an alert too, and echoes nothing.
 - The derivations follow 5.3.5, 5.3.6 and 5.3.7; section 4 publishes no vector for them (`stdsec::tests::ms_rdpbcgr_section_4_known_answers` checks the RSA step and the certificate), so the FreeRDP runs are the evidence.
 
+- **xrdp 0.10.1** (`tests/replay_xrdp.rs`): 318 conversations captured from the lab reference
+  (negotiation and its failures, malformed framing, TLS refusals, MCS and GCC variations, the
+  domain sequence, standard security with and without a Security Exchange, Client Info
+  variants, capability sets for 19 kinds of client, the finalisation, shutdown, disconnects,
+  typing) are replayed and every server byte is compared, the ciphertext of standard security
+  included (the captured server random is replayed). Not compared: the TLS handshake and its
+  alerts (`tls-1.0-only`, `tls-1.1-only` are skipped), and the login window's graphics.
+- **FreeRDP 3.15.0 and nmap 7.95** (`tests/interop_xrdp.rs`): eight FreeRDP command lines and
+  nmap's `rdp-enum-encryption`, `rdp-ntlm-info` and `-sV` give the same verdict, exit status and
+  lines against this engine with rustls as against the reference.
+- **`lab/corpus/rdp`** (79 probes, nmap's service probes among them), run by hand with
+  `rsh-lab capture`, `analyze` and `diff` against the reference and `serve_persona`: 78 probes
+  answer the same bytes. The six probes that carry the server random need more than two
+  reference repetitions for the analysis to see all of it (6 of 6 with 12). The one difference
+  is `tls-finalisation`: the engine's answer is, byte for byte, the start of xrdp's, which then
+  draws its login window (43 more PDUs). Response times were not compared.
+
 The following is not verified and is assumed:
-- Every value in the fixtures beyond the spec examples is a placeholder, not a capture: flags, failure codes, CredSSP version, server core version, error-info codes, licence choice, capability sets, certificates, timeouts and violation reactions. The fixtures are named `illustrative-*` and marked `UNVERIFIED`. Before exposure, build personas from captures of pinned Windows builds.
+- Every value in the illustrative fixtures beyond the spec examples is a placeholder, not a capture: flags, failure codes, CredSSP version, server core version, error-info codes, licence choice, capability sets, certificates, timeouts and violation reactions. The fixtures are named `illustrative-*` and marked `UNVERIFIED`. Before exposure, build personas from captures of pinned Windows builds.
 - Whether Windows reports the `errorCode` to CredSSP v2 and v5 clients. The fixture assumes it reports to v3, v4 and v6 only, following the [MS-CSSP] text.
 - What Windows does on a wrong password from a client too old for `errorCode`. `rdp_check.py`
   looks for a TLS `access_denied` alert (and prints an empty error without one), so presumably
@@ -173,6 +227,11 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
 | `proptest_engine` | Arbitrary bytes injected at each stage, standard security (RC4 and FIPS) after a real Security Exchange included, with time paused. Asserts no panic, termination within `session_total_ms + shutdown_ms`, at most 64 events, and excerpts of at most 64 bytes. |
 | `rdstls_activation` | Activation PDUs of 4.1.13–4.1.22 byte for byte, the activation's order and bounds, RDSTLS requests, auto-reconnect with a store. |
 | `interop_freerdp`, `interop_freerdp_stdsec`, `interop_freerdp_rdstls` | The real-client tests described above. |
+| `replay_xrdp` | The captured xrdp conversations, the credentials they reported, and a check that a wrong persona fails the replay. |
+| `proptest_xrdp` | Arbitrary and mutated captured input to the parsers and personas added for xrdp, the held session included. |
+| `interop_xrdp` | FreeRDP and nmap against the captured persona. Needs the lab client image (`lab/refs/xrdp-0.10.1/capture/run.sh` builds `rsh-proto-rdp-capture:1`) and Docker host networking; prints `SKIPPED` without them. |
+
+`cargo run --example serve_persona -- PERSONA.yaml [ADDRESS]` serves a persona for comparisons by hand.
 
 ## Known gaps
 
@@ -180,9 +239,14 @@ docker build -t rsh-proto-rdp-rdstls:1 tests/docker/rdstls
   the deadline during a drain, and no property test covers that path. A client that stays but
   never reads may see the connection close up to `close_grace_ms` later.
 - RDSAAD is not implemented.
-- Auto-reconnect cookies are not refreshed during a session and do not expire ([MS-RDPBCGR] 1.3.1.5 has them replaced hourly); how long a store keeps them is its own affair. Fast-path server output is never sent, so FIPS fast-path output is not implemented.
+- The xrdp login window is not drawn, so a person at a client sees a blank session. The same
+  window's OK button, clicked with the mouse, does not submit what was typed.
+- Keystrokes are read with the US layout whatever the client's keyboard layout.
+- xrdp: no TLS persona is compiled (version, ciphers, certificate, alerts belong to the TLS
+  layer); what follows a successful login (session, channels) was not captured.
+- Auto-reconnect cookies are not refreshed during a session and do not expire ([MS-RDPBCGR] 1.3.1.5 has them replaced hourly); how long a store keeps them is its own affair. The only fast-path server output is the update-synchronize PDU, whose FIPS form is untested.
 - The RDSTLS redirection password blob is recorded, not decrypted.
 - Kerberos session security for `pubKeyAuth`: a handler can supply one through `session_security`. The default covers NTLM only.
-- The activation stops at the persona's last finalisation PDU; the graphical session (bitmap updates, input handling) is out of scope.
+- The activation stops at the persona's last finalisation PDU; the graphical session (bitmap updates) is out of scope. Input is only decoded and reported.
 - No ALPN or TLS-level fingerprint is recorded here; the upgrader owns that.
 - Multitransport requests and Remote Credential Guard credentials are recorded but not acted on.

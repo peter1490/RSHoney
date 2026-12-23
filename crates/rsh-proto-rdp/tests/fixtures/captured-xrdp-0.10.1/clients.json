@@ -1,0 +1,479 @@
+[
+ {
+  "id": "wait-nothing",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330271,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-partial-header",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330275,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-partial-body",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330271,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-after-cc-ssl",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330279,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-after-cc-rdp",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330275,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-after-tls",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330283,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-after-domain",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330267,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-after-connect",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330303,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "wait-after-demand",
+  "target": "xrdp",
+  "waited": [
+   {
+    "waited_ms": 330286,
+    "closed": false
+   }
+  ]
+ },
+ {
+  "id": "freerdp-tls-wrong",
+  "target": "xrdp",
+  "args": [
+   "/sec:tls",
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "/w:1024",
+   "/h:768",
+   "/bpp:16"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "freerdp-rdp-wrong",
+  "target": "xrdp",
+  "args": [
+   "/sec:rdp",
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "/w:1024",
+   "/h:768",
+   "/bpp:16"
+  ],
+  "exit": 131,
+  "lines": [
+   "ERRINFO_LOGOFF_BY_USER (0x0000000C):The disconnection was initiated by the user logging off their session on the server.",
+   "ERRINFO_LOGOFF_BY_USER [0x0001000C]"
+  ]
+ },
+ {
+  "id": "freerdp-tls-no-password",
+  "target": "xrdp",
+  "args": [
+   "/sec:tls",
+   "/u:jsmith",
+   "/p:",
+   "/w:800",
+   "/h:600"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "freerdp-default-security",
+  "target": "xrdp",
+  "args": [
+   "/u:jsmith",
+   "/p:Summer2026!"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "freerdp-nla",
+  "target": "xrdp",
+  "args": [
+   "/sec:nla",
+   "/u:jsmith",
+   "/p:Summer2026!"
+  ],
+  "exit": 133,
+  "lines": [
+   "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0002000C]",
+   "Protocol Security Negotiation Failure"
+  ]
+ },
+ {
+  "id": "freerdp-auth-only",
+  "target": "xrdp",
+  "args": [
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "+auth-only"
+  ],
+  "exit": 0,
+  "lines": [
+   "Authentication only, exit status 1",
+   "Authentication only. Don't connect to X.",
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]"
+  ]
+ },
+ {
+  "id": "freerdp-auth-only-tls",
+  "target": "xrdp",
+  "args": [
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "+auth-only",
+   "/sec:tls"
+  ],
+  "exit": 0,
+  "lines": [
+   "Authentication only, exit status 1",
+   "Authentication only. Don't connect to X.",
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]"
+  ]
+ },
+ {
+  "id": "freerdp-clipboard-drive",
+  "target": "xrdp",
+  "args": [
+   "/sec:tls",
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "+clipboard",
+   "/sound",
+   "/drive:x,/tmp",
+   "/w:1920",
+   "/h:1080",
+   "/bpp:32"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "nmap-scripts-xrdp",
+  "target": "xrdp",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server",
+   "| rdp-enum-encryption: ",
+   "|   Security layer",
+   "|     CredSSP (NLA): SUCCESS",
+   "|     CredSSP with Early User Auth: SUCCESS",
+   "|     Native RDP: SUCCESS",
+   "|     RDSTLS: SUCCESS",
+   "|     SSL: SUCCESS",
+   "|   RDP Encryption level: High",
+   "|     128-bit RC4: SUCCESS",
+   "|_  RDP Protocol Version:  RDP 5.x, 6.x, 7.x, or 8.x server"
+  ]
+ },
+ {
+  "id": "nmap-version-xrdp",
+  "target": "xrdp",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server Microsoft Terminal Service",
+   "Service Info: OS: Windows; CPE: cpe:/o:microsoft:windows"
+  ]
+ },
+ {
+  "id": "nmap-scripts-xrdp-tls",
+  "target": "xrdp-tls",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server",
+   "|_rdp-enum-encryption: ERROR: Script execution failed (use -d to debug)"
+  ]
+ },
+ {
+  "id": "nmap-version-xrdp-tls",
+  "target": "xrdp-tls",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server Microsoft Terminal Service",
+   "Service Info: OS: Windows; CPE: cpe:/o:microsoft:windows"
+  ]
+ },
+ {
+  "id": "nmap-scripts-xrdp-tls-nokey",
+  "target": "xrdp-tls-nokey",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server",
+   "|_rdp-enum-encryption: ERROR: Script execution failed (use -d to debug)"
+  ]
+ },
+ {
+  "id": "nmap-version-xrdp-tls-nokey",
+  "target": "xrdp-tls-nokey",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server Microsoft Terminal Service",
+   "Service Info: OS: Windows; CPE: cpe:/o:microsoft:windows"
+  ]
+ },
+ {
+  "id": "nmap-scripts-xrdp-rdp",
+  "target": "xrdp-rdp",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server",
+   "| rdp-enum-encryption: ",
+   "|   Security layer",
+   "|     CredSSP (NLA): SUCCESS",
+   "|     CredSSP with Early User Auth: SUCCESS",
+   "|     Native RDP: SUCCESS",
+   "|     RDSTLS: SUCCESS",
+   "|     SSL: SUCCESS",
+   "|   RDP Encryption level: High",
+   "|     128-bit RC4: SUCCESS",
+   "|_  RDP Protocol Version:  RDP 5.x, 6.x, 7.x, or 8.x server"
+  ]
+ },
+ {
+  "id": "nmap-version-xrdp-rdp",
+  "target": "xrdp-rdp",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server Microsoft Terminal Service",
+   "Service Info: OS: Windows; CPE: cpe:/o:microsoft:windows"
+  ]
+ },
+ {
+  "id": "nmap-scripts-xrdp-sysv",
+  "target": "xrdp-sysv",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server",
+   "| rdp-enum-encryption: ",
+   "|   Security layer",
+   "|     CredSSP (NLA): SUCCESS",
+   "|     CredSSP with Early User Auth: SUCCESS",
+   "|     Native RDP: SUCCESS",
+   "|     RDSTLS: SUCCESS",
+   "|     SSL: SUCCESS",
+   "|   RDP Encryption level: High",
+   "|     128-bit RC4: SUCCESS",
+   "|_  RDP Protocol Version:  RDP 5.x, 6.x, 7.x, or 8.x server"
+  ]
+ },
+ {
+  "id": "nmap-version-xrdp-sysv",
+  "target": "xrdp-sysv",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server Microsoft Terminal Service",
+   "Service Info: OS: Windows; CPE: cpe:/o:microsoft:windows"
+  ]
+ },
+ {
+  "id": "nmap-scripts",
+  "target": "gateway",
+  "lines": [
+   "PORT/tcp open  unknown",
+   "| rdp-enum-encryption: ",
+   "|   Security layer",
+   "|     CredSSP (NLA): SUCCESS",
+   "|     CredSSP with Early User Auth: SUCCESS",
+   "|     Native RDP: SUCCESS",
+   "|     RDSTLS: SUCCESS",
+   "|     SSL: SUCCESS",
+   "|   RDP Encryption level: High",
+   "|     128-bit RC4: SUCCESS",
+   "|_  RDP Protocol Version:  RDP 5.x, 6.x, 7.x, or 8.x server"
+  ]
+ },
+ {
+  "id": "nmap-version",
+  "target": "gateway",
+  "lines": [
+   "PORT/tcp open  ms-wbt-server xrdp"
+  ]
+ },
+ {
+  "id": "freerdp-tls-wrong",
+  "target": "gateway",
+  "args": [
+   "/sec:tls",
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "/w:1024",
+   "/h:768",
+   "/bpp:16"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "freerdp-rdp-wrong",
+  "target": "gateway",
+  "args": [
+   "/sec:rdp",
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "/w:1024",
+   "/h:768",
+   "/bpp:16"
+  ],
+  "exit": 131,
+  "lines": [
+   "ERRINFO_LOGOFF_BY_USER (0x0000000C):The disconnection was initiated by the user logging off their session on the server.",
+   "ERRINFO_LOGOFF_BY_USER [0x0001000C]"
+  ]
+ },
+ {
+  "id": "freerdp-tls-no-password",
+  "target": "gateway",
+  "args": [
+   "/sec:tls",
+   "/u:jsmith",
+   "/p:",
+   "/w:800",
+   "/h:600"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "freerdp-default-security",
+  "target": "gateway",
+  "args": [
+   "/u:jsmith",
+   "/p:Summer2026!"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ },
+ {
+  "id": "freerdp-nla",
+  "target": "gateway",
+  "args": [
+   "/sec:nla",
+   "/u:jsmith",
+   "/p:Summer2026!"
+  ],
+  "exit": 133,
+  "lines": [
+   "ERRCONNECT_SECURITY_NEGO_CONNECT_FAILED [0x0002000C]",
+   "Protocol Security Negotiation Failure"
+  ]
+ },
+ {
+  "id": "freerdp-auth-only",
+  "target": "gateway",
+  "args": [
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "+auth-only"
+  ],
+  "exit": 0,
+  "lines": [
+   "Authentication only, exit status 1",
+   "Authentication only. Don't connect to X.",
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]"
+  ]
+ },
+ {
+  "id": "freerdp-auth-only-tls",
+  "target": "gateway",
+  "args": [
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "+auth-only",
+   "/sec:tls"
+  ],
+  "exit": 0,
+  "lines": [
+   "Authentication only, exit status 1",
+   "Authentication only. Don't connect to X.",
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]"
+  ]
+ },
+ {
+  "id": "freerdp-clipboard-drive",
+  "target": "gateway",
+  "args": [
+   "/sec:tls",
+   "/u:jsmith",
+   "/p:Summer2026!",
+   "+clipboard",
+   "/sound",
+   "/drive:x,/tmp",
+   "/w:1920",
+   "/h:1080",
+   "/bpp:32"
+  ],
+  "exit": 124,
+  "lines": [
+   "ERRCONNECT_CONNECT_CANCELLED [0x0002000B]",
+   "Network disconnect!"
+  ]
+ }
+]

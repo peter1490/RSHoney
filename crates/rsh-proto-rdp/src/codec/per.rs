@@ -29,6 +29,16 @@ pub fn write_length(out: &mut Vec<u8>, len: usize) -> Result<(), EncodeError> {
     Ok(())
 }
 
+/// Writes a PER length determinant in its two-octet form, whatever the length.
+pub fn write_length_two_octets(out: &mut Vec<u8>, len: usize) -> Result<(), EncodeError> {
+    if len >= 0x4000 {
+        return Err(EncodeError("per length"));
+    }
+    out.push(0x80 | (len >> 8) as u8);
+    out.push((len & 0xFF) as u8);
+    Ok(())
+}
+
 /// Reads a constrained whole number with lower bound `min` encoded in two octets.
 pub fn read_integer16(r: &mut Reader<'_>, min: u16) -> Result<u16, DecodeError> {
     let v = r.u16_be("per integer16")?;
@@ -115,6 +125,10 @@ mod tests {
         assert_eq!(read_length(&mut r).unwrap(), 0x11c);
         assert!(read_length(&mut Reader::new(&[0xc1, 0])).is_err());
         assert!(write_length(&mut Vec::new(), 0x4000).is_err());
+        let mut two = Vec::new();
+        write_length_two_octets(&mut two, 0x24).unwrap();
+        assert_eq!(two, [0x80, 0x24]);
+        assert!(write_length_two_octets(&mut Vec::new(), 0x4000).is_err());
     }
 
     #[test]

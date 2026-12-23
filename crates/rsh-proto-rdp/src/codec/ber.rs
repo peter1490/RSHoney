@@ -23,6 +23,8 @@ pub enum LengthForm {
     Minimal,
     /// Always the long form with two length bytes (`0x82 LL LL`).
     Long2,
+    /// Short form below `0x80`, otherwise two length bytes (`0x82 LL LL`).
+    ShortOrLong2,
 }
 
 /// Reads a definite length (short form or long form with up to four bytes).
@@ -52,7 +54,7 @@ pub fn read_length(r: &mut Reader<'_>) -> Result<usize, DecodeError> {
 /// Writes a definite length.
 pub fn write_length(out: &mut Vec<u8>, len: usize, form: LengthForm) -> Result<(), EncodeError> {
     match form {
-        LengthForm::Minimal if len < 0x80 => out.push(len as u8),
+        LengthForm::Minimal | LengthForm::ShortOrLong2 if len < 0x80 => out.push(len as u8),
         LengthForm::Minimal if len <= 0xFF => out.extend_from_slice(&[0x81, len as u8]),
         _ => {
             let v = u16::try_from(len).map_err(|_| EncodeError("ber length"))?;
@@ -270,6 +272,10 @@ mod tests {
         write_length(&mut out, 0x145, LengthForm::Minimal).unwrap();
         write_length(&mut out, 5, LengthForm::Long2).unwrap();
         assert_eq!(out, [0x7f, 0x81, 0x80, 0x82, 0x01, 0x45, 0x82, 0x00, 0x05]);
+        let mut short = Vec::new();
+        write_length(&mut short, 0x7f, LengthForm::ShortOrLong2).unwrap();
+        write_length(&mut short, 0x80, LengthForm::ShortOrLong2).unwrap();
+        assert_eq!(short, [0x7f, 0x82, 0x00, 0x80]);
         let mut r = Reader::new(&out);
         assert_eq!(read_length(&mut r).unwrap(), 0x7f);
         assert_eq!(read_length(&mut r).unwrap(), 0x80);

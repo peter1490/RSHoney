@@ -1,0 +1,38 @@
+# Lab target (xrdp-0.10.1, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh xrdp-0.10.1; see lab/refs/xrdp-0.10.1/README.md.
+# facts: identity-bearing values only. Lab and build details live under
+# product.deployment.
+ref: xrdp-0.10.1
+variant: A
+description: "xrdp 0.10.1 (Debian 13), persona northwind (nwt-rdp01.northwind-trading.example)"
+product:
+  name: xrdp
+  version: "0.10.1"
+  package: "xrdp 0.10.1-3.1+deb13u2, ssl-cert 1.1.3"
+  image: "rshlab/xrdp:0.10.1-3.1-deb13u2 (local build, lab/refs/xrdp-0.10.1/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13 (trixie), container"
+  tls_library: "OpenSSL 3.5.9 (libssl3t64 3.5.9-1~deb13u1)"
+  config: "Debian stock xrdp.ini and sesman.ini; self-signed certificate regenerated at start (make-ssl-cert), rsakeys.ini from the package's postinst"
+  deployment:
+    compose: lab/refs/xrdp-0.10.1/compose.yaml
+    service: xrdp
+    network: rshlab-xrdp-0-10-1_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_rdp: xrdp:3389
+    internal_tls_required: xrdp-tls:3389
+    internal_tls_required_no_key: xrdp-tls-nokey:3389
+    internal_standard_only: xrdp-rdp:3389
+    internal_sysv: xrdp-sysv:3389
+host: nwt-rdp01.northwind-trading.example
+services:
+  rdp: { host: "127.0.0.1", port: 18250, sni: nwt-rdp01.northwind-trading.example }
+facts:
+  hostname: nwt-rdp01
+  fqdn: nwt-rdp01.northwind-trading.example
+  domain: northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith]
+  tls: { cn: nwt-rdp01.northwind-trading.example }
+  addresses: { server: "10.231.25.10", client_seen_by_server: "10.231.25.2" }

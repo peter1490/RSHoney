@@ -104,6 +104,26 @@ pub fn parse_connect_initial(data: &[u8]) -> Result<ConnectInitial, DecodeError>
 }
 
 /// Encodes an MCS Connect-Response around GCC `user_data`.
+/// Parses a Connect Initial the way a server that does not look at the outer BER length
+/// does: the fields follow one another and `userData` must end the packet.
+pub fn parse_connect_initial_unbounded(data: &[u8]) -> Result<ConnectInitial, DecodeError> {
+    let mut r = Reader::new(data);
+    let _ = ber::read_application_tag(&mut r, CONNECT_INITIAL)?;
+    let initial = ConnectInitial {
+        calling_domain_selector: ber::read_octet_string(&mut r)?.to_vec(),
+        called_domain_selector: ber::read_octet_string(&mut r)?.to_vec(),
+        upward_flag: ber::read_boolean(&mut r)?,
+        target_parameters: DomainParameters::read(&mut r)?,
+        minimum_parameters: DomainParameters::read(&mut r)?,
+        maximum_parameters: DomainParameters::read(&mut r)?,
+        user_data: ber::read_octet_string(&mut r)?.to_vec(),
+    };
+    if !r.is_empty() {
+        return Err(r.invalid("mcs connect-initial", "bytes after userData"));
+    }
+    Ok(initial)
+}
+
 pub fn encode_connect_response(
     result: u8,
     called_connect_id: u32,

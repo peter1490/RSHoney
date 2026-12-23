@@ -12,7 +12,7 @@ use crate::codec::ber::LengthForm;
 use crate::codec::credssp::TsRequestEncoding;
 use crate::codec::mcs::DomainParameters;
 use crate::codec::rdp::{LicenseErrorAlert, ShareDataHeader};
-use crate::codec::x224::NegotiationRequest;
+use crate::codec::x224::{NegotiationRequest, ScanRules};
 
 /// The complete observable behaviour of one RDP server build and configuration.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +41,45 @@ pub struct RdpPersona {
     /// persona's ending follows licensing directly.
     #[serde(default)]
     pub activation: Option<ActivationPersona>,
+    /// How a client packet is delimited before the activation.
+    #[serde(default)]
+    pub framing: Framing,
+    /// What the server insists on in the Client Info PDU beyond what the structure requires.
+    #[serde(default)]
+    pub client_info: Option<ClientInfoRules>,
+    /// Reason of the Disconnect Provider Ultimatum sent back when the client sends one.
+    /// `None`: close without answering.
+    #[serde(default)]
+    pub client_disconnect_reply: Option<u8>,
+}
+
+/// How the server finds the end of a client packet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Framing {
+    /// TPKT ([ITU-T T.123]): the four-byte header is judged as soon as it has arrived
+    /// (version 3, length covering the header).
+    #[default]
+    Tpkt,
+    /// The first byte chooses the length field: `3` a TPKT 16-bit length, anything else the
+    /// one- or two-octet length of a fast-path PDU. The whole packet is read before the
+    /// TPKT version is checked.
+    FirstByte {
+        /// Longest packet accepted (at least 4).
+        max_length: u16,
+    },
+}
+
+/// Checks of the Client Info PDU ([MS-RDPBCGR] 2.2.1.11) that end the connection. A refused
+/// PDU is still parsed and its credential reported; the server only never answers it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientInfoRules {
+    /// Bits of `flags` that must all be set.
+    pub required_flags: u32,
+    /// Byte counts of domain, user name, password, alternate shell and working directory
+    /// must be below this.
+    pub max_field_bytes: u16,
 }
 
 /// Byte strings written as hexadecimal text in persona documents.
@@ -73,6 +112,10 @@ pub struct X224Persona {
     pub confirm_src_ref: u16,
     /// Class and options byte of the Connection Confirm.
     pub confirm_class_option: u8,
+    /// Read the variable part of the Connection Request structure by structure instead of in
+    /// the order of [MS-RDPBCGR] 2.2.1.1.
+    #[serde(default)]
+    pub request_scan: Option<ScanRules>,
 }
 
 /// How a reference field is filled.
@@ -166,6 +209,14 @@ pub struct NegotiationPersona {
     pub otherwise: SelectionOutcome,
     /// Outcome when the Connection Request carries no `RDP_NEG_REQ` at all.
     pub without_negotiation_request: SelectionOutcome,
+    /// Reason of a Disconnect Provider Ultimatum sent after a Connection Confirm that
+    /// refuses the client.
+    #[serde(default)]
+    pub after_failure: Option<u8>,
+    /// A refused request without `RDP_NEG_REQ` gets a Connection Confirm with no
+    /// negotiation structure instead of `RDP_NEG_FAILURE`.
+    #[serde(default)]
+    pub bare_confirm_on_failure_without_request: bool,
 }
 
 impl NegotiationPersona {
@@ -364,12 +415,111 @@ pub struct McsPersona {
     pub user_channel: UserChannel,
     /// Initiator of server Send Data Indications (the server's own MCS user).
     pub server_initiator: u16,
+    /// Name the client's user channel as the initiator instead of
+    /// [`McsPersona::server_initiator`].
+    #[serde(default)]
+    pub indications_from_user_channel: bool,
     /// Attach User Confirm result.
     pub attach_user_result: u8,
     /// Channel Join Confirm result for a channel that was never assigned.
     pub join_unknown_channel_result: u8,
     /// Share headers of server data PDUs (Set Error Info).
     pub share: ShareDataHeader,
+    /// How the Connect Initial and its GCC data are read.
+    #[serde(default)]
+    pub client_data: ClientDataRules,
+    /// Order and number of the MCS domain PDUs.
+    #[serde(default)]
+    pub domain_sequence: DomainSequence,
+    /// User channel of a client that sent no `CS_NET`. `None`: [`Self::user_channel`].
+    #[serde(default)]
+    pub user_channel_without_client_network: Option<u16>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// How strictly the client's Connect Initial is read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientDataRules {
+    /// Refuse a GCC request whose H.221 key is not `Duca`.
+    #[serde(default = "yes")]
+    pub require_h221_key: bool,
+    /// Refuse client data without `CS_CORE`.
+    #[serde(default = "yes")]
+    pub require_core: bool,
+    /// Refuse a `serverSelectedProtocol` that differs from the negotiated protocol.
+    #[serde(default = "yes")]
+    pub check_selected_protocol: bool,
+    /// Do not check the outer BER length of the Connect Initial; its `userData` must end
+    /// the packet.
+    #[serde(default)]
+    pub lenient_connect_initial: bool,
+    /// When set, skip a fixed number of bytes instead of parsing the GCC header, then read
+    /// data blocks until the first one that does not fit.
+    #[serde(default)]
+    pub gcc_header_skip: Option<GccHeaderSkip>,
+    /// A `userData` shorter than this is accepted at first and refused
+    /// ([`ViolationKind::BadMcsConnectInitial`]) once the domain sequence is over: under
+    /// enhanced security after the last expected channel join, under standard security after
+    /// the Attach User Confirm.
+    #[serde(default)]
+    pub min_length_after_domain: u16,
+    /// Assign a channel only to names that are NUL-terminated after 1 to 7 characters.
+    #[serde(default)]
+    pub require_terminated_channel_names: bool,
+    /// Treat more channel definitions than `network.max_static_channels` as a violation
+    /// (`limit_exceeded`) instead of ignoring the rest.
+    #[serde(default)]
+    pub refuse_excess_channels: bool,
+}
+
+impl Default for ClientDataRules {
+    fn default() -> Self {
+        Self {
+            require_h221_key: true,
+            require_core: true,
+            check_selected_protocol: true,
+            lenient_connect_initial: false,
+            gcc_header_skip: None,
+            min_length_after_domain: 0,
+            require_terminated_channel_names: false,
+            refuse_excess_channels: false,
+        }
+    }
+}
+
+/// A GCC Conference Create Request read by offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GccHeaderSkip {
+    /// Bytes of the MCS `userData` before the first client data block.
+    pub bytes: u16,
+    /// Shortest `userData` accepted.
+    pub min_length: u16,
+}
+
+/// Rules of the MCS domain sequence ([MS-RDPBCGR] 1.3.1.1 phase 4). All off: Erect Domain,
+/// Attach User and Channel Join are answered in any order and any number.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainSequence {
+    /// Erect Domain Request, then Attach User Request, then the rest.
+    #[serde(default)]
+    pub ordered: bool,
+    /// Bytes after an Erect Domain Request or an Attach User Request are refused.
+    #[serde(default)]
+    pub refuse_trailing_bytes: bool,
+    /// Under enhanced security, exactly one Channel Join Request per static channel plus two
+    /// comes before the Client Info PDU.
+    #[serde(default)]
+    pub exact_joins: bool,
+    /// Under enhanced security the Channel Join Confirm names the assigned user channel, not
+    /// the initiator the client wrote.
+    #[serde(default)]
+    pub confirm_assigned_initiator: bool,
 }
 
 /// GCC Conference Create Response fields.
@@ -383,6 +533,9 @@ pub struct GccPersona {
     pub h221_key: String,
     /// Declared `connectPDU` length; `None` writes the real length.
     pub connect_pdu_length: Option<u16>,
+    /// Write the length of the server `userData` in two octets even when one would do.
+    #[serde(default)]
+    pub two_octet_user_data_length: bool,
 }
 
 /// `TS_UD_SC_CORE`.
@@ -566,6 +719,8 @@ pub enum ViolationKind {
     BadRdstlsMessage,
     /// Malformed or unexpected PDU during capability exchange and finalisation.
     BadActivationPdu,
+    /// Something other than a TLS ClientHello after TLS was selected.
+    NotTlsHandshake,
 }
 
 fn close_action() -> ViolationAction {
@@ -598,6 +753,10 @@ pub struct ViolationsPersona {
     pub bad_rdstls_message: ViolationAction,
     #[serde(default = "close_action")]
     pub bad_activation_pdu: ViolationAction,
+    /// The first byte after a Connection Confirm that selects TLS is not a TLS handshake.
+    /// `None`: hand whatever arrives to the TLS stack.
+    #[serde(default)]
+    pub not_tls_handshake: Option<ViolationAction>,
 }
 
 impl ViolationsPersona {
@@ -621,6 +780,9 @@ impl ViolationsPersona {
             ViolationKind::BadEncryptedPdu => self.bad_encrypted_pdu,
             ViolationKind::BadRdstlsMessage => self.bad_rdstls_message,
             ViolationKind::BadActivationPdu => self.bad_activation_pdu,
+            ViolationKind::NotTlsHandshake => {
+                self.not_tls_handshake.unwrap_or(ViolationAction::Close)
+            }
         }
     }
 }
@@ -748,6 +910,16 @@ impl RdpPersona {
         if let Some(a) = &self.activation {
             a.validate()?;
         }
+        if let Framing::FirstByte { max_length } = self.framing
+            && max_length < 4
+        {
+            return err("framing.max_length below 4".to_owned());
+        }
+        if let Some(id) = m.user_channel_without_client_network
+            && id < 1001
+        {
+            return err("mcs.user_channel_without_client_network below 1001".to_owned());
+        }
         Ok(())
     }
 }
@@ -796,6 +968,19 @@ pub struct StandardSecurityPersona {
     /// levels 2 and 3.
     #[serde(default)]
     pub license_encryption: LicenseEncryption,
+    /// Announce the first of [`Self::method_preference`] whatever the client offers, instead
+    /// of the first one it offers.
+    #[serde(default)]
+    pub announce_without_common_method: bool,
+    /// Verify client MACs as unsalted even when the client set `SEC_SECURE_CHECKSUM`, as a
+    /// server without the salted MAC does: such a client is refused.
+    #[serde(default)]
+    pub client_mac_unsalted: bool,
+    /// Take client PDUs without `SEC_ENCRYPT`, even before or without a Security Exchange.
+    /// With no exchange, server PDUs carry `SEC_ENCRYPT` and a MAC with an empty key over
+    /// plain text.
+    #[serde(default)]
+    pub tolerate_unencrypted_client: bool,
 }
 
 /// When the server encrypts its licensing PDU under standard security.
@@ -930,6 +1115,38 @@ pub struct ActivationPersona {
     pub complete_after: ClientActivationPdu,
     /// Most client PDUs accepted during the activation.
     pub max_client_pdus: u32,
+    /// The `pduSource` of every server PDU is the client's user channel (instead of
+    /// `pdu_source` and `mcs.share.pdu_source`).
+    #[serde(default)]
+    pub source_is_user_channel: bool,
+    /// Server Share Data Headers repeat `uncompressedLength` as `compressedLength`.
+    #[serde(default)]
+    pub compressed_length_is_total: bool,
+    /// Report what a connected client types, `ENTER` by `ENTER`, as a captured credential
+    /// ([`crate::CredentialSource::LoginWindow`]).
+    #[serde(default)]
+    pub capture_typed_credentials: bool,
+    /// Bits of the Font List's `listFlags` without which it does not count as the
+    /// [`ClientActivationPdu::FontList`] trigger.
+    #[serde(default)]
+    pub font_list_flags: u16,
+    /// Answer a Shutdown Request with Shutdown Request Denied and go on, instead of ending.
+    #[serde(default)]
+    pub deny_shutdown_requests: bool,
+    /// Stay connected once the activation is complete. `None`: the ending follows at once.
+    #[serde(default)]
+    pub hold: Option<HoldPersona>,
+}
+
+/// A connected session without graphics: the client's input is read and recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HoldPersona {
+    /// Longest silence from the client, in milliseconds. The whole connection is bounded by
+    /// `timeouts.session_total_ms` in any case.
+    pub idle_ms: u64,
+    /// Most client PDUs read while connected.
+    pub max_client_pdus: u32,
 }
 
 impl ActivationPersona {
@@ -948,6 +1165,23 @@ impl ActivationPersona {
             .sum();
         if total > 32 * 1024 || self.capability_sets.iter().any(|c| c.data.len() > 0xFFFB) {
             return err("capability sets too large");
+        }
+        for set in &self.capability_sets {
+            for patch in &set.patches {
+                let end = usize::from(patch.offset).saturating_add(patch.value.width());
+                if end > set.data.len() {
+                    return err("a capability patch lies outside its data");
+                }
+                if matches!(patch.value, PatchValue::TiledScreenBytes { tile: 0, .. }) {
+                    return err("a tiled screen patch needs a tile size");
+                }
+            }
+        }
+        if self
+            .hold
+            .is_some_and(|h| h.idle_ms == 0 || h.max_client_pdus == 0)
+        {
+            return err("hold limits must be positive");
         }
         for step in &self.finalisation {
             if let ServerActivationPdu::Raw { payload, .. } = &step.send
@@ -969,6 +1203,61 @@ pub struct CapabilitySetPersona {
     /// The capability data after the four-byte header.
     #[serde(with = "hex_bytes")]
     pub data: Vec<u8>,
+    /// Fields of `data` overwritten with values of the connecting client.
+    #[serde(default)]
+    pub patches: Vec<CapabilityPatch>,
+    /// Sent only to a client whose Client Info `flags` have one of these bits.
+    #[serde(default)]
+    pub client_info_flags: Option<u32>,
+}
+
+/// A field of a capability set taken from the connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityPatch {
+    /// Offset in [`CapabilitySetPersona::data`].
+    pub offset: u16,
+    /// What is written there, little-endian.
+    pub value: PatchValue,
+}
+
+/// A value of the connecting client.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "from", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PatchValue {
+    /// The MCS user channel (two bytes).
+    UserChannel,
+    /// `desktopWidth` of `CS_CORE` (two bytes).
+    DesktopWidth,
+    /// `desktopHeight` of `CS_CORE` (two bytes).
+    DesktopHeight,
+    /// The colour depth `CS_CORE` asks for ([MS-RDPBCGR] 2.2.1.3.2), at most `max` (two
+    /// bytes).
+    ColorDepth {
+        /// Largest depth the server offers.
+        max: u16,
+    },
+    /// Room for one full screen in square tiles: `ceil(width / tile) * ceil(height / tile) *
+    /// bytes_per_tile + extra_bytes` (four bytes, saturating).
+    TiledScreenBytes {
+        /// Tile edge in pixels (not zero).
+        tile: u16,
+        bytes_per_tile: u32,
+        extra_bytes: u32,
+    },
+}
+
+impl PatchValue {
+    /// Bytes written.
+    pub fn width(self) -> usize {
+        match self {
+            Self::UserChannel
+            | Self::DesktopWidth
+            | Self::DesktopHeight
+            | Self::ColorDepth { .. } => 2,
+            Self::TiledScreenBytes { .. } => 4,
+        }
+    }
 }
 
 /// A client PDU of the activation, used as a trigger.
@@ -1035,6 +1324,9 @@ pub enum ServerActivationPdu {
         map_flags: u16,
         entry_size: u16,
     },
+    /// The update synchronize that tells the client graphics follow: a fast-path update
+    /// when the client's Confirm Active allows fast-path output, else an Update PDU.
+    UpdateSynchronize,
     /// Any other data PDU, verbatim (for example a Save Session Info PDU).
     Raw {
         pdu_type2: u8,

@@ -1,0 +1,224 @@
+//! FreeRDP 3 and nmap against the engine with the persona captured from xrdp 0.10.1, compared
+//! with what the same programs said about the reference (`clients.json`, target `gateway`).
+//!
+//! Needs Docker and the client image of the lab reference (built by
+//! `lab/refs/xrdp-0.10.1/capture/run.sh`); prints `SKIPPED` without them. TLS is rustls with a
+//! self-signed certificate. The container shares the host's network to reach the engine on the
+//! loopback address.
+
+mod common;
+
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+
+use common::{persona, rustls_upgrader};
+use rsh_base::{
+    AuthDecision, AuthPolicy, BoxFuture, BoxedIo, CapturedCredential, ConnInfo, SystemEnv,
+    TlsSummary, TlsUpgrader, TokenExchangeFactory, UpgradeError,
+};
+use rsh_proto_rdp::{RdpEvent, RdpHandler, serve_connection};
+use serde_json::Value;
+use tokio::net::TcpListener;
+
+const IMAGE: &str = "rsh-proto-rdp-capture:1";
+
+struct Refuse;
+
+impl AuthPolicy for Refuse {
+    fn check<'a>(
+        &'a self,
+        _conn: &'a ConnInfo,
+        _service: &'a str,
+        _credential: &'a CapturedCredential,
+    ) -> BoxFuture<'a, AuthDecision> {
+        Box::pin(async { AuthDecision::Reject })
+    }
+
+    fn known_password(&self, _: &str, _: &str, _: Option<&str>) -> Option<String> {
+        None
+    }
+}
+
+struct Shared<U>(Arc<U>);
+
+impl<U: TlsUpgrader> TlsUpgrader for Shared<U> {
+    fn upgrade<'a>(
+        &'a self,
+        io: BoxedIo,
+        conn: &'a ConnInfo,
+    ) -> BoxFuture<'a, Result<(BoxedIo, TlsSummary), UpgradeError>> {
+        self.0.upgrade(io, conn)
+    }
+}
+
+struct Handler {
+    tls: Arc<common::RustlsUpgrader>,
+}
+
+impl RdpHandler for Handler {
+    fn on_event(&self, _conn: &ConnInfo, _event: RdpEvent) {}
+    fn tls_upgrader(&self) -> Option<Arc<dyn TlsUpgrader>> {
+        Some(Arc::new(Shared(self.tls.clone())))
+    }
+    fn token_exchange(&self) -> Option<Arc<dyn TokenExchangeFactory>> {
+        None
+    }
+    fn auth_policy(&self) -> Arc<dyn AuthPolicy> {
+        Arc::new(Refuse)
+    }
+    fn server_public_key(&self, _conn: &ConnInfo) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+fn docker_image_present() -> bool {
+    Command::new("docker")
+        .args(["image", "inspect", IMAGE])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// What one program said, in the form `make_fixtures.py` stores for the reference.
+fn verdict(facts: &Value) -> (Option<i64>, Vec<String>) {
+    if let Some(run) = facts.get("freerdp") {
+        let mut lines: Vec<String> = run["output"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|l| {
+                [
+                    "ERRINFO",
+                    "ERRCONNECT",
+                    "Authentication only",
+                    "disconnect",
+                    "Negotiation",
+                ]
+                .iter()
+                .any(|w| l.contains(w))
+            })
+            .map(|l| l.split_once("]: ").map_or(l, |(_, rest)| rest).to_owned())
+            .collect();
+        lines.sort();
+        lines.dedup();
+        return (run["exit"].as_i64(), lines);
+    }
+    let lines = facts["output"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|l| {
+            if l.starts_with('|') || l.starts_with("Service Info") {
+                return Some(l.to_owned());
+            }
+            let (port, rest) = l.split_once("/tcp ")?;
+            port.chars()
+                .all(|c| c.is_ascii_digit())
+                .then(|| format!("PORT/tcp {rest}"))
+        })
+        .collect();
+    (None, lines)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn freerdp_and_nmap_say_what_they_said_about_xrdp() {
+    if !docker_image_present() {
+        println!("SKIPPED: Docker or the image {IMAGE} is missing");
+        return;
+    }
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let capture = manifest.join("../../lab/refs/xrdp-0.10.1/capture");
+    let fixtures = manifest.join("tests/fixtures/captured-xrdp-0.10.1");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let persona = Arc::new(persona("captured-xrdp-0.10.1/persona"));
+    let tls = Arc::new(rustls_upgrader().0);
+    let server = tokio::spawn(async move {
+        let env = Arc::new(SystemEnv::new());
+        while let Ok((stream, _)) = listener.accept().await {
+            let handler = Arc::new(Handler { tls: tls.clone() });
+            tokio::spawn(serve_connection(
+                stream,
+                ConnInfo::for_test(),
+                persona.clone(),
+                handler,
+                env.clone(),
+            ));
+        }
+    });
+
+    let out = std::env::temp_dir().join(format!("rsh-proto-rdp-interop-{}", std::process::id()));
+    std::fs::create_dir_all(&out).unwrap();
+    let mounts = [
+        format!("{}:/capture:ro", capture.canonicalize().unwrap().display()),
+        format!("{}:/out", out.display()),
+    ];
+    let name = format!("rsh-proto-rdp-interop-{port}");
+    let target = format!("127.0.0.1:{port}");
+    let run = tokio::task::spawn_blocking(move || {
+        Command::new("docker")
+            .args(["run", "--rm", "--name", &name, "--network", "host"])
+            .args(["--cap-drop", "NET_RAW"])
+            .args(["-v", &mounts[0], "-v", &mounts[1], IMAGE])
+            .args(["python3", "-B", "/capture/capture.py"])
+            .args(["--target", &target, "--out", "/out/engine.json"])
+            .output()
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    server.abort();
+    assert!(
+        run.status.success(),
+        "the client container failed: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    let read = |path: PathBuf| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    };
+    let engine = read(out.join("engine.json"));
+    let reference = read(fixtures.join("clients.json"));
+
+    let mut compared = 0;
+    let mut differences = Vec::new();
+    for expected in reference.as_array().unwrap() {
+        if expected["target"] != "gateway" {
+            continue;
+        }
+        let id = expected["id"].as_str().unwrap();
+        let got = engine["scenarios"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"].as_str().unwrap().replace("-127.0.0.1", "") == id)
+            .unwrap_or_else(|| panic!("the client run has no {id}"));
+        let got = verdict(&got["facts"]);
+        let want_lines: Vec<String> = expected["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        let want = (expected["exit"].as_i64(), want_lines);
+        if got != want {
+            differences.push(format!("{id}:\n  xrdp   {want:?}\n  engine {got:?}"));
+        } else {
+            println!("{id}: {got:?}");
+        }
+        compared += 1;
+    }
+    // The full output of both programs stays behind for a failure to be looked into.
+    assert!(
+        differences.is_empty(),
+        "{}\nsee {}",
+        differences.join("\n"),
+        out.join("engine.json").display()
+    );
+    let _ = std::fs::remove_dir_all(&out);
+    assert_eq!(compared, 10, "two nmap runs and eight FreeRDP cases");
+}
