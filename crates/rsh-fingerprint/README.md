@@ -18,11 +18,15 @@ Randomness (JARM probes) comes from `rsh_base::Env`. `#![forbid(unsafe_code)]`.
 
 > **JA4+ is behind the cargo feature `ja4plus`, which is OFF by default.**
 > JA4S, JA4H, JA4X, JA4T, JA4TS, JA4SSH, JA4L, JA4LS, JA4D and JA4N are part of FoxIO's
-> JA4+ family. They are licensed under
-> the **FoxIO License 1.1**, which is separate from JA4's BSD-3-Clause licence. That licence
-> allows internal business use, but not monetisation without an OEM licence from FoxIO.
-> docs/06 §4.1 asks for the terms to be checked before use. **This project has not cleared
-> them yet**, so keep the feature off until it has. Without the feature, none of that code is
+> JA4+ family. They are licensed under the
+> **[FoxIO License 1.1](https://github.com/FoxIO-LLC/ja4/blob/main/LICENSE)**, which is separate
+> from JA4's BSD-3-Clause licence, and FoxIO states that the methods are patent pending. The
+> licence allows internal business use. It does not allow selling the software, or running it as
+> a hosted or managed service for others, without an OEM licence from FoxIO. Whoever gets a copy
+> of this crate must get those terms too, so keep this notice with it.
+> docs/06 §4.1 asks for the terms to be checked before use. They were read on 23 December 2026:
+> internal use with no commercial use is within them. The feature stays off because no other
+> crate turns it on yet. Without the feature, none of that code is
 > compiled. The `FingerprintKind::Ja4*` enum variants always exist, so that stored data stays
 > readable.
 
@@ -302,7 +306,7 @@ The JARM scanner tests start a rustls server on `127.0.0.1:0` (dev-dependencies 
 
 ## Known gaps
 
-* JA4+ as a whole stays off until its licence is cleared. JA4D6 (DHCPv6) is not implemented:
+* JA4+ as a whole is off: no other crate turns the feature on yet. JA4D6 (DHCPv6) is not implemented:
   the plugin's DHCPv6 fields (`dhcpv6.iata`, `dhcpv6.client_domain`) could not be mapped to
   wire options with confidence. JA4SSH and JA4L/JA4LS were not compared with a capture that
   FoxIO's tools fingerprinted.

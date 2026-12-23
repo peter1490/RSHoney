@@ -645,8 +645,8 @@ If it is lost, or the machine is not trusted any more:
   `score --fingerprints --consistency` turns them into gate components. `build` computes the
   TLS part of them for the TLS probes it replays; it has no SSH surface, and `consistency`
   needs two services in the captures.
-- JA4S is not computed: the licence of the JA4+ code behind `rsh-fingerprint`'s `ja4plus`
-  feature has not been cleared, so it stays off.
+- JA4S is not computed: `rsh-fingerprint`'s `ja4plus` feature is off (its licence allows
+  internal use only, see that crate's README).
 - `jarm.json` holds one scan of each TLS service at the end of a capture. A JARM scan ends at
   the first timeout, which gives a fingerprint of zeros: compare it only when it is not. The capture rig does not see packets: a SYN-ACK is compared only when a capture
   directory holds `packets.pcap` (a classic pcap, `tcpdump -w`, taken where the server is,
