@@ -632,7 +632,7 @@ pub struct MissRequest {
     /// Method or verb.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub method: Option<String>,
-    /// Target as sent.
+    /// Target, with the values of its parameters and any `user:password@` hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     /// Printable excerpt (escaped).

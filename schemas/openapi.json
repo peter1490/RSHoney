@@ -20610,7 +20610,7 @@
             "description": "Raw request bytes in the object store (needed for a replay)."
           },
           "target": {
-            "description": "Target as sent.",
+            "description": "Target, with the values of its parameters and any `user:password@` hidden.",
             "type": [
               "string",
               "null"
