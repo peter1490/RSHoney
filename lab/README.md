@@ -61,13 +61,17 @@ All versions below were read from the running software, not from the image tags 
 | `redis-8.12.2` | Redis 8.12.2, `redis:8.12.2-alpine@sha256:7c001f90…ddb2` | cache01.northwind-trading.example 18170 |
 | `openldap-2.6.10` | Debian `slapd=2.6.10+dfsg-1` | ldap.northwind-trading.example 18180, ldaps 18181 |
 | `samba-4.22.11` | Debian `samba=2:4.22.11+dfsg-0+deb13u1` (standalone file server) | fs01.northwind-trading.example 18190 (445), 18191 (139) |
+| `inetutils-telnetd-2.6` | Debian `inetutils-telnetd=2:2.6-3+deb13u3`; BusyBox 1.37.0 telnetd, `busybox:1.37.0-uclibc@sha256:7aa3d3c5…b072` | inetutils 18200; BusyBox 18205 |
+| `dovecot-2.4.1` | Debian Dovecot `1:2.4.1+dfsg1-6+deb13u7` (IMAP and POP3) | mail.northwind-trading.example imap 18210, imaps 18211, pop3 18212, pop3s 18213 |
+| `krb5-kdc-1.21.3` | Debian MIT Kerberos `krb5-kdc=1.21.3-5+deb13u2`, five KDC configurations | kdc01 18220 (TCP); UDP and the other four only on the lab network |
 
 Full digests are in each `compose.yaml`. The Debian-built images use
 `debian:trixie-20261123-slim@sha256:8aa5a7bf…b44a0`, with exact package versions from the Debian snapshot
 archive `20261123T000000Z`. WordPress core, plugins, themes and wp-cli are pinned by SHA-256 in
 `refs/_shared/wordpress/artifacts.lock`; the sites are seeded deterministically with wp-cli
-(`refs/_shared/wordpress/seed.sh`). All 14 references were started, reached `healthy`, were probed and
-were torn down on 2026-12-14/15 (Docker Desktop, arm64).
+(`refs/_shared/wordpress/seed.sh`). The first 14 references were started, reached `healthy`, were probed and
+were torn down on 2026-12-14/15 (Docker Desktop, arm64). The ones below `samba-4.22.11` were built and
+captured on 2026-12-23 on Linux x86_64 (Docker Engine).
 
 ### Two instances that differ in identity facts
 
