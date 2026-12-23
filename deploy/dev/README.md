@@ -193,7 +193,7 @@ fictional, and the farm's egress stays at default-deny.
 
 ```sh
 just demo-up              # build, start the stack (if not running), API, workers, farm
-just demo-up --fresh      # the same, after deleting the rsh-dev volumes
+just demo-up --fresh      # the same, after deleting the rsh-dev volumes and the farm node's state
 just demo-status          # what runs and where it listens
 just demo-attack          # the scripted attack (or some steps: just demo-attack ssh ftp)
 just demo-e2e             # down, up --fresh, attack, check everything through the API, down
@@ -227,7 +227,9 @@ Ports are set in `demo/demo.env`. Run-time state lives in `deploy/dev/.run/`
 rendered configuration, logs, pids, copies of the binaries, attack manifests.
 `demo down` stops the components it recorded and stops the stack only when
 `demo up` started it (`.run/stack-started-by-demo`); a failed `demo up` stops
-what it started. Volumes are deleted only by `--fresh` (and by `demo-e2e`).
+what it started. Volumes are deleted only by `--fresh` (and by `demo-e2e`), together
+with the farm node's state (`.run/farm/state` and its spools): a node that kept the kill list of
+a deleted control plane would refuse the lists of the new one.
 
 Start-up order: migrations (`rsh-api --migrate`, retried while the stores
 settle), the API, the TLS front, `lib/seed.py` (registers the profile

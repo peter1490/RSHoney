@@ -170,6 +170,9 @@ stack_up() {
   if [ "${1:-}" = fresh ]; then
     say "resetting the dev stack ($DEMO_COMPOSE_PROJECT containers and volumes)"
     "${COMPOSE[@]}" --profile monitoring --profile init down --volumes --remove-orphans >>"$RUN/logs/stack.log" 2>&1
+    # What the farm node remembers belongs to the control plane just deleted: left in place, its
+    # kill list would be newer than any the new one publishes, and the node would refuse them.
+    rm -rf "$RUN/farm/state" "$RUN/farm/object-spool" "$RUN/farm/kill-decoys"
   fi
   say "starting the dev stack"
   "${COMPOSE[@]}" up -d --wait --wait-timeout 300 >>"$RUN/logs/stack.log" 2>&1 \
