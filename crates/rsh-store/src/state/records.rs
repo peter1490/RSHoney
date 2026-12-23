@@ -10,13 +10,14 @@
 //! writes is what this reader lists.
 
 use rsh_core::Timestamp;
+use rsh_core::ids::Id;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use super::api::{Cond, ListQuery, StateStore};
 use super::entity::Entity;
-use super::model::Setting;
+use super::model::{Setting, kind};
 use super::table::StoredRow;
 use super::value::SqlValue;
 use crate::error::StoreError;
@@ -43,6 +44,38 @@ pub fn api_collection_range(collection: &str) -> (Uuid, Uuid) {
     let low = (tag << 80) | (7u128 << 76) | (0b10u128 << 62);
     let high = low | (0xFFFu128 << 64) | ((1u128 << 62) - 1);
     (Uuid::from_u128(low), Uuid::from_u128(high))
+}
+
+/// The identifier of the row that holds the record `key` of `collection`.
+pub fn api_record_id(collection: &str, key: &str) -> Uuid {
+    let (low, _) = api_collection_range(collection);
+    let mut h = Sha256::new();
+    h.update(collection.as_bytes());
+    h.update([0u8]);
+    h.update(key.as_bytes());
+    let d = h.finalize();
+    let mut b = [0u8; 16];
+    b.copy_from_slice(d.get(..16).unwrap_or(&[0; 16]));
+    let r = u128::from_be_bytes(b);
+    let rand_a = (r >> 64) & 0xFFF;
+    let rand_b = r & ((1u128 << 62) - 1);
+    Uuid::from_u128(low.as_u128() | (rand_a << 64) | rand_b)
+}
+
+/// The columns of that row, for a writer of its own [`super::api::Op`]s.
+pub fn api_record_row(
+    collection: &str,
+    key: &str,
+    value: Value,
+) -> Result<Vec<SqlValue>, StoreError> {
+    let id = Id::<kind::Setting>::from_uuid(api_record_id(collection, key))
+        .map_err(|e| StoreError::invalid(e.to_string()))?;
+    Ok(Setting {
+        id,
+        key: format!("api/{collection}/{key}"),
+        value,
+    }
+    .to_row())
 }
 
 /// The live records of `collection`, at most `max`: more is an error (never a part of the
@@ -103,10 +136,9 @@ mod tests {
     use std::sync::Arc;
 
     use rsh_base::TestEnv;
-    use rsh_core::ids::Id;
 
     use super::*;
-    use crate::state::{MemoryStateStore, StateStoreExt, model::kind};
+    use crate::state::{MemoryStateStore, StateStoreExt};
 
     async fn write(state: &MemoryStateStore, collection: &str, n: u128) {
         let id = Uuid::from_u128(api_collection_range(collection).0.as_u128() + n);

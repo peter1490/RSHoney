@@ -5,6 +5,8 @@ mod common;
 #[path = "../../rsh-core/tests/common/mod.rs"]
 #[allow(dead_code, clippy::all)]
 mod core_samples;
+#[path = "common/misses.rs"]
+mod miss_suite;
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
@@ -135,6 +137,7 @@ async fn postgres_backend() {
     step!("actor_state_conformance", actor_state_suite(port));
     step!("audit_permissions", audit_permissions(&container));
     step!("concurrent_updates", concurrent_updates(port));
+    step!("miss_records", miss_records(port));
     step!("outage_is_retryable", outage_is_retryable(&container));
     step!("audit_tamper_detected", audit_tamper(&container));
     drop(container);
@@ -435,6 +438,18 @@ async fn audit_tamper(c: &Container) -> R<()> {
         Some((2, _)) => Ok(()),
         other => Err(format!("tampering not located: {other:?}")),
     }
+}
+
+/// The miss records, concurrent writers included, on the real store.
+async fn miss_records(port: u16) -> R<()> {
+    let env = miss_suite::env();
+    let store = Arc::new(
+        PgStateStore::connect(&config(port, "rsh"), miss_suite::dynamic(&env))
+            .map_err(err("connect"))?,
+    );
+    let r = miss_suite::suite(store.clone(), &env).await;
+    store.close().await;
+    r
 }
 
 async fn concurrent_updates(port: u16) -> R<()> {

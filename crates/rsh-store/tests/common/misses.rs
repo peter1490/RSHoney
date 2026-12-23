@@ -1,0 +1,387 @@
+//! The miss records (`rsh_store::state::misses`), run on the in-memory store and on
+//! PostgreSQL.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rsh_base::{Env, TestEnv};
+use rsh_core::{DecoyId, ProfileRef, SessionId, Sha256Digest, Timestamp};
+use rsh_store::state::misses::{
+    MISS_COLLECTION, MISS_TALLY_COLLECTION, MissBasis, MissLimits, MissRequest, MissSighting,
+    MissTally, miss_key, purge_miss_marks, record_misses,
+};
+use rsh_store::state::model::Setting;
+use rsh_store::state::{
+    ChangeSet, Entity, Op, StateStore, StoredRow, api_record_id, api_record_row, api_records,
+};
+use serde_json::{Value, json};
+
+type R = Result<(), String>;
+
+fn check(ok: bool, what: impl FnOnce() -> String) -> R {
+    if ok { Ok(()) } else { Err(what()) }
+}
+
+/// A sighting of shape `shape` in event `event`, under `profile`.
+fn sighting(env: &TestEnv, profile: &str, shape: u64, event: u64) -> MissSighting {
+    let tag = format!("{profile}/{event}");
+    MissSighting {
+        event: Sha256Digest::of(tag.as_bytes()).0,
+        at: Timestamp::now(env),
+        profile: profile.parse::<ProfileRef>().expect("profile"),
+        shape: Sha256Digest::of(&shape.to_be_bytes()).0,
+        reason: "no_route".into(),
+        near_route: Some("login".into()),
+        basis: MissBasis::Degraded,
+        request: MissRequest {
+            protocol: "http".into(),
+            method: Some("GET".into()),
+            target: Some(format!("/x/{shape}")),
+            excerpt: format!("GET /x/{shape} HTTP/1.1"),
+            request_sha256: Some(Sha256Digest::of(tag.as_bytes())),
+            access: None,
+        },
+        decoy: Some(DecoyId::generate(env)),
+        session: Some(SessionId::generate(env)),
+        source: Some("198.51.100.7".parse().expect("ip")),
+    }
+}
+
+async fn row(state: &dyn StateStore, collection: &str, key: &str) -> Option<StoredRow> {
+    state
+        .get_row(Setting::TABLE, api_record_id(collection, key))
+        .await
+        .expect("read")
+}
+
+fn value(row: &StoredRow) -> Value {
+    match &row.values[1] {
+        rsh_store::state::SqlValue::Json(v) => v.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn tally(state: &dyn StateStore, key: &str) -> MissTally {
+    let r = row(state, MISS_TALLY_COLLECTION, key).await.expect("tally");
+    serde_json::from_value(value(&r)).expect("tally")
+}
+
+/// The records of `profile`.
+async fn records(state: &dyn StateStore, profile: &str) -> Vec<(String, Value)> {
+    api_records(state, MISS_COLLECTION, 50_000)
+        .await
+        .expect("listed")
+        .into_iter()
+        .filter(|r| r.value["profile"] == profile)
+        .map(|r| (r.key, r.value))
+        .collect()
+}
+
+/// What an analyst writes on a record (rsh-api writes the whole record at its revision).
+async fn edit(state: &dyn StateStore, key: &str, change: impl FnOnce(&mut Value)) {
+    let r = row(state, MISS_COLLECTION, key).await.expect("record");
+    let mut v = value(&r);
+    change(&mut v);
+    let values = api_record_row(MISS_COLLECTION, key, v).expect("row");
+    let cs = ChangeSet::new("user:dee").op(Op::Update {
+        table: Setting::TABLE,
+        id: r.id,
+        expected_revision: r.meta.revision,
+        values,
+    });
+    state.apply(&cs).await.expect("edited");
+}
+
+fn limits() -> MissLimits {
+    MissLimits {
+        max_open_per_profile: 3,
+        max_new_per_source_per_hour: 100,
+        max_records: 1_000,
+        seen_retention_days: 8,
+    }
+}
+
+async fn counting(state: &dyn StateStore, env: &TestEnv) -> R {
+    let p = "acme-counting@1.0";
+    let l = limits();
+    let first = sighting(env, p, 1, 1);
+    let key = miss_key(&first.profile, &first.shape);
+    let r = record_misses(state, std::slice::from_ref(&first), &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 1 && r.counted == 1, || format!("first: {r:?}"))?;
+    let record = row(state, MISS_COLLECTION, &key).await.expect("record");
+    let v = value(&record);
+    check(
+        v["id"] == key
+            && key.starts_with("mis_")
+            && v["status"] == "open"
+            && v["basis"] == "degraded"
+            && v["count"] == 1
+            && v["near_route"] == "login"
+            && v["replays"] == json!([])
+            && v["request"]["request_sha256"] == json!(first.request.request_sha256),
+        || format!("record: {v}"),
+    )?;
+
+    // Delivered again, alone and among new ones: counted once.
+    let more: Vec<MissSighting> = (2..=40).map(|e| sighting(env, p, 1, e)).collect();
+    let mut batch = vec![first.clone(), first.clone()];
+    batch.extend(more.clone());
+    let r = record_misses(state, &batch, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(
+        r.counted == 39 && r.duplicates == 2 && r.created == 0,
+        || format!("batch: {r:?}"),
+    )?;
+    let r = record_misses(state, &batch, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.counted == 0 && r.duplicates == 41, || {
+        format!("again: {r:?}")
+    })?;
+    let t = tally(state, &key).await;
+    check(t.count == 40, || format!("count {}", t.count))?;
+    check(t.decoys.len() == 32 && t.sessions.len() == 32, || {
+        format!("{} decoys, {} sessions", t.decoys.len(), t.sessions.len())
+    })?;
+    check(
+        t.sessions.last() == more.last().and_then(|s| s.session.as_ref()),
+        || "the latest sessions are kept".into(),
+    )?;
+    // Counting does not move the record: an analyst's If-Match holds.
+    let after = row(state, MISS_COLLECTION, &key).await.expect("record");
+    check(after.meta.revision == record.meta.revision, || {
+        "counting changed the record".into()
+    })?;
+
+    // Closed, it is still counted and stays closed, with what the analyst wrote.
+    edit(state, &key, |v| {
+        v["status"] = "closed".into();
+        v["closure"] = json!({"resolution": "accepted", "closed_by": "user:dee",
+            "closed_at": "2026-01-01T00:00:00Z"});
+    })
+    .await;
+    record_misses(state, &[sighting(env, p, 1, 41)], &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    let v = value(&row(state, MISS_COLLECTION, &key).await.expect("record"));
+    check(
+        v["status"] == "closed" && v["closure"]["resolution"] == "accepted",
+        || format!("closed: {v}"),
+    )?;
+    check(tally(state, &key).await.count == 41, || {
+        "a closed miss is counted".into()
+    })
+}
+
+async fn examples(state: &dyn StateStore, env: &TestEnv) -> R {
+    let p = "acme-examples@1.0";
+    let l = limits();
+    let mut none = sighting(env, p, 1, 1);
+    none.request.request_sha256 = None;
+    none.basis = MissBasis::Twin;
+    let key = miss_key(&none.profile, &none.shape);
+    let go = async |s: MissSighting| {
+        record_misses(state, &[s], &l)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    go(none).await?;
+    edit(state, &key, |v| v["note_of_the_lab"] = "kept".into()).await;
+
+    let mut marked = sighting(env, p, 1, 2);
+    marked.request.access = Some("credential".into());
+    marked.basis = MissBasis::Twin;
+    go(marked.clone()).await?;
+    let v = value(&row(state, MISS_COLLECTION, &key).await.expect("record"));
+    check(
+        v["request"]["access"] == "credential" && v["basis"] == "twin",
+        || format!("marked: {v}"),
+    )?;
+
+    let plain = sighting(env, p, 1, 3);
+    go(plain.clone()).await?;
+    // A later marked one does not replace the plain one.
+    let mut again = sighting(env, p, 1, 4);
+    again.request.access = Some("credential".into());
+    again.basis = MissBasis::None;
+    go(again).await?;
+    let v = value(&row(state, MISS_COLLECTION, &key).await.expect("record"));
+    check(
+        v["request"]["request_sha256"] == json!(plain.request.request_sha256)
+            && v["request"]["access"].is_null()
+            && v["basis"] == "none"
+            && v["note_of_the_lab"] == "kept",
+        || format!("plain: {v}"),
+    )
+}
+
+async fn bounds(state: &dyn StateStore, env: &TestEnv) -> R {
+    let p = "acme-bounds@1.0";
+    let l = limits();
+    // Three shapes are recorded, the rest counted on the overflow record.
+    let batch: Vec<MissSighting> = (1..=10).map(|n| sighting(env, p, n, n)).collect();
+    let r = record_misses(state, &batch, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(
+        r.created == 3 && r.left_out_profile == 7 && r.counted == 10,
+        || format!("profile limit: {r:?}"),
+    )?;
+    let all = records(state, p).await;
+    check(all.len() == 4, || format!("{} records", all.len()))?;
+    let (overflow, v) = all
+        .iter()
+        .find(|(_, v)| v["reason"] == "left_out_profile_limit")
+        .ok_or("no overflow record")?;
+    check(
+        v["request"]["request_sha256"].is_null() && v["request"]["target"].is_null(),
+        || format!("overflow: {v}"),
+    )?;
+    check(tally(state, overflow).await.count == 7, || {
+        "7 left out".into()
+    })?;
+    // A recorded shape is counted without limit; the overflow keeps counting.
+    let r = record_misses(
+        state,
+        &[sighting(env, p, 1, 100), sighting(env, p, 50, 101)],
+        &l,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    check(r.counted == 2 && r.left_out_profile == 1, || {
+        format!("{r:?}")
+    })?;
+    check(tally(state, overflow).await.count == 8, || {
+        "8 left out".into()
+    })?;
+
+    // One closed: room for one more, seen when the open ones are counted again.
+    let closed = miss_key(&batch[0].profile, &batch[0].shape);
+    edit(state, &closed, |v| v["status"] = "closed".into()).await;
+    env.advance(Duration::from_secs(60));
+    let r = record_misses(
+        state,
+        &[sighting(env, p, 60, 102), sighting(env, p, 61, 103)],
+        &l,
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    check(r.created == 1 && r.left_out_profile == 1, || {
+        format!("after closing: {r:?}")
+    })?;
+
+    // One source: two new shapes an hour. Another source and the next hour have room.
+    let p = "acme-sources@1.0";
+    let l = MissLimits {
+        max_open_per_profile: 100,
+        max_new_per_source_per_hour: 2,
+        ..l
+    };
+    env.advance(Duration::from_secs(3_600));
+    let batch: Vec<MissSighting> = (1..=5).map(|n| sighting(env, p, n, n)).collect();
+    let r = record_misses(state, &batch, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 2 && r.left_out_source == 3, || {
+        format!("source limit: {r:?}")
+    })?;
+    let mut other = sighting(env, p, 3, 30);
+    other.source = Some("203.0.113.9".parse().expect("ip"));
+    let r = record_misses(state, &[other], &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 1, || format!("another source: {r:?}"))?;
+    env.advance(Duration::from_secs(3_600));
+    let r = record_misses(state, &[sighting(env, p, 4, 40)], &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 1, || format!("next hour: {r:?}"))?;
+
+    // The collection is bounded as a whole.
+    let p = "acme-full@1.0";
+    let l = MissLimits {
+        max_records: 1,
+        ..l
+    };
+    let r = record_misses(state, &[sighting(env, p, 1, 1)], &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.created == 0 && r.left_out_records == 1, || {
+        format!("record limit: {r:?}")
+    })
+}
+
+async fn writers_and_purge(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
+    let p = "acme-race@1.0";
+    let l = MissLimits {
+        max_open_per_profile: 100,
+        ..limits()
+    };
+    // Four writers, the same 60 events of 3 shapes, at once.
+    let batch: Vec<MissSighting> = (0..60).map(|n| sighting(env, p, n % 3, n)).collect();
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let (state, batch) = (state.clone(), batch.clone());
+        tasks.push(tokio::spawn(async move {
+            record_misses(state.as_ref(), &batch, &l).await
+        }));
+    }
+    let (mut counted, mut duplicates, mut created) = (0, 0, 0);
+    for t in tasks {
+        let r = t
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())?;
+        counted += r.counted;
+        duplicates += r.duplicates;
+        created += r.created;
+    }
+    check(counted == 60 && duplicates == 180 && created == 3, || {
+        format!("writers: {counted} counted, {duplicates} duplicates, {created} created")
+    })?;
+    for (key, _) in records(state.as_ref(), p).await {
+        let n = tally(state.as_ref(), &key).await.count;
+        check(n == 20, || format!("{key}: {n}"))?;
+    }
+
+    // Marks stay for the retention, then go.
+    let state = state.as_ref();
+    let purge = async || {
+        purge_miss_marks(state, &l, 10_000)
+            .await
+            .map_err(|e| e.to_string())
+    };
+    env.advance(Duration::from_secs(7 * 86_400));
+    let early = purge().await?;
+    let r = record_misses(state, &batch, &l)
+        .await
+        .map_err(|e| e.to_string())?;
+    check(r.duplicates == 60, || {
+        format!("within the retention ({early} removed): {r:?}")
+    })?;
+    env.advance(Duration::from_secs(3 * 86_400));
+    let late = purge().await?;
+    check(late >= 60, || format!("{late} removed"))?;
+    check(purge().await? == 0, || "nothing left".into())
+}
+
+/// Everything, on an empty store whose clock is `env`.
+pub async fn suite(state: Arc<dyn StateStore>, env: &TestEnv) -> R {
+    counting(state.as_ref(), env).await?;
+    examples(state.as_ref(), env).await?;
+    writers_and_purge(state.clone(), env).await?;
+    bounds(state.as_ref(), env).await
+}
+
+/// The environment the suite runs on.
+pub fn env() -> Arc<TestEnv> {
+    Arc::new(TestEnv::new(1_800_000_000, 11))
+}
+
+/// As the store takes it.
+pub fn dynamic(env: &Arc<TestEnv>) -> Arc<dyn Env> {
+    env.clone()
+}
