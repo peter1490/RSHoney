@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiPath, Ctx, ListReq, Registrar};
 use crate::authz::{Access, Permission};
+use crate::backend::objects::{BUILT_OBJECTS, BuiltObject, MAX_BUILT_OBJECTS};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::SavedSearchId;
@@ -67,6 +68,7 @@ pub fn register(r: &mut Registrar) {
     });
     r.resource_repository::<SavedSearch>(10_000);
     r.repository::<marks::RecordingObject>(marks::RECORDING_OBJECTS, 1_000_000);
+    r.repository::<BuiltObject>(BUILT_OBJECTS, MAX_BUILT_OBJECTS);
     r.add(
         Op::get("/api/v1/sessions", "searchSessions", READ)
             .summary("Search sessions")

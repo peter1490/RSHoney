@@ -15,8 +15,13 @@
 //!
 //! A raw download is decided by **identifying** the object, never by failing to find a mark
 //! ([`raw`]): a session's manifest, a capture of a remembered session, a package the platform
-//! built. Anything else is served only to who reads clear passwords, and a body of a session
-//! to nobody.
+//! built. Anything else is served only to who reads clear passwords. What the platform built
+//! is registered apart ([`BUILT_OBJECTS`](crate::backend::objects::BUILT_OBJECTS)) from what
+//! was read of recordings
+//! ([`RECORDING_OBJECTS`]), so that nothing an attacker sends can leave no room for it.
+//!
+//! The **headers** of a marked request that are secrets by themselves ([`blank_headers`]) are
+//! not read in its event either, nor searched.
 //!
 //! Everything is decided on what the server read: the manifest (checked against its digest) and
 //! the session's events. A manifest that the session names and that cannot be read, or a
@@ -29,7 +34,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use rsh_base::BoxFuture;
+use rsh_base::{BoxFuture, Env};
 use rsh_core::ports::{ObjectStore, PortError, StoredObject};
 use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
 use rsh_recorder::{ArtifactKind, SessionManifest};
@@ -42,6 +47,7 @@ use super::objects::{ObjectKind, runnable_or_renderable};
 use super::replay::{FrameDirection, FrameOrigin, SourceFrame};
 use crate::app::Ctx;
 use crate::audit::AuditEvent;
+use crate::backend::objects::BuiltObject;
 use crate::authz::{Access, Decision, Permission};
 use crate::error::ApiError;
 use crate::list::filter::Filter;
@@ -117,22 +123,13 @@ impl Withheld {
 }
 
 /// What the server remembers of a recording object, to find its session again from a digest
-/// alone (packet captures, key logs and notes are named by the manifest only), or because it was
-/// built from something marked.
+/// alone (packet captures, key logs and notes are named by the manifest only). Bodies are not
+/// remembered: there are as many as an attacker cares to send.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct RecordingObject {
     /// Sessions whose manifest or lab evidence lists it (at most [`MAX_OWNERS`]).
     #[serde(default)]
     pub sessions: Vec<SessionId>,
-    /// Built from a marked object (an encrypted archive of a marked sample).
-    #[serde(default)]
-    pub marked: bool,
-    /// Built and stored by the platform (an archive, a report, a disclosure package).
-    #[serde(default)]
-    pub built: bool,
-    /// A body a manifest lists: an attacker's bytes, never served raw.
-    #[serde(default)]
-    pub body: bool,
     /// A manifest whose artifacts are all remembered.
     #[serde(default)]
     pub indexed: bool,
@@ -381,42 +378,23 @@ fn index(ctx: &Ctx) -> Result<Arc<dyn Repository<RecordingObject>>, ApiError> {
     ctx.port::<dyn Repository<RecordingObject>>()
 }
 
-/// What to remember about an object.
-#[derive(Clone, Copy, Default)]
-struct Note {
-    session: Option<SessionId>,
-    marked: bool,
-    built: bool,
-    body: bool,
+/// Remembers that `session` lists `sha` (`indexed`: its manifest, with everything it lists
+/// remembered). `false`: not recorded, the collection being full or unavailable. A digest that
+/// is not remembered is not identified, so it is withheld.
+async fn remember(
+    repo: &dyn Repository<RecordingObject>,
+    sha: &Sha256Digest,
+    session: SessionId,
     indexed: bool,
-}
-
-impl Note {
-    fn of(session: SessionId) -> Self {
-        Self {
-            session: Some(session),
-            ..Self::default()
-        }
-    }
-}
-
-/// Remembers `note` about `sha` (flags are only ever added). `false`: not recorded. A digest
-/// that is not remembered is not identified, so it is withheld.
-async fn remember(repo: &dyn Repository<RecordingObject>, sha: &Sha256Digest, note: Note) -> bool {
+) -> bool {
     let key = sha.to_hex();
     let result = async {
         for _ in 0..3 {
             let cur = repo.get(&key).await?;
             let mut next = cur.as_ref().map(|c| c.value.clone()).unwrap_or_default();
-            next.marked |= note.marked;
-            next.built |= note.built;
-            next.body |= note.body;
-            next.indexed |= note.indexed;
-            if let Some(s) = note.session
-                && !next.sessions.contains(&s)
-                && next.sessions.len() < MAX_OWNERS
-            {
-                next.sessions.push(s);
+            next.indexed |= indexed;
+            if !next.sessions.contains(&session) && next.sessions.len() < MAX_OWNERS {
+                next.sessions.push(session);
             }
             let written = match cur {
                 None => repo.insert(&key, next).await.map(|_| ()),
@@ -438,46 +416,88 @@ async fn remember(repo: &dyn Repository<RecordingObject>, sha: &Sha256Digest, no
     })
 }
 
-/// Records that the platform built and stored `sha` (an archive, a report, a package), and
-/// whether it was built from something marked. `false`: not recorded, so the object would be
-/// withheld: the caller must not hand it out.
+/// Records in [`BUILT_OBJECTS`](crate::backend::objects::BUILT_OBJECTS) that the platform built and stored `sha` (an archive, a
+/// report, a package); that it was built from something marked is only ever added. `false`:
+/// not recorded, so the object would be withheld: the caller must not hand it out.
 pub async fn register_built(
-    repo: &dyn Repository<RecordingObject>,
+    repo: &dyn Repository<BuiltObject>,
     sha: &Sha256Digest,
-    marked: bool,
+    record: BuiltObject,
 ) -> bool {
-    remember(
-        repo,
-        sha,
-        Note {
-            built: true,
-            marked,
-            ..Note::default()
-        },
-    )
-    .await
+    let key = sha.to_hex();
+    let result = async {
+        for _ in 0..3 {
+            let written = match repo.get(&key).await? {
+                None => repo.insert(&key, record.clone()).await.map(|_| ()),
+                Some(c) if c.value.marked || !record.marked => return Ok(true),
+                Some(c) => {
+                    let mut next = c.value.clone();
+                    next.marked = true;
+                    repo.update(&key, c.revision, next).await.map(|_| ())
+                }
+            };
+            match written {
+                Ok(()) => return Ok(true),
+                Err(StoreError::AlreadyExists | StoreError::Conflict { .. }) => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok::<bool, StoreError>(false)
+    }
+    .await;
+    result.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "built object not registered");
+        false
+    })
+}
+
+fn built(sha: &Sha256Digest, what: &str, size: u64, at: Timestamp, marked: bool) -> BuiltObject {
+    BuiltObject {
+        what: what.to_owned(),
+        reference: sha.to_hex(),
+        size,
+        built_at: at,
+        marked,
+    }
 }
 
 /// [`register_built`] for a request handler.
-pub async fn mark_built(ctx: &Ctx, sha: &Sha256Digest, marked: bool) -> Result<(), ApiError> {
-    if register_built(index(ctx)?.as_ref(), sha, marked).await {
+pub async fn mark_built(ctx: &Ctx, stored: &StoredObject, marked: bool) -> Result<(), ApiError> {
+    let repo = ctx.port::<dyn Repository<BuiltObject>>()?;
+    let record = built(&stored.sha256, "sample_archive", stored.size, ctx.now(), marked);
+    if register_built(repo.as_ref(), &stored.sha256, record).await {
         Ok(())
     } else {
         Err(ApiError::unavailable().detail("the built object could not be recorded"))
     }
 }
 
+/// What is registered of `sha` as built by the platform.
+async fn registered(ctx: &Ctx, sha: &Sha256Digest) -> Result<Option<BuiltObject>, ApiError> {
+    let repo = ctx.port::<dyn Repository<BuiltObject>>()?;
+    Ok(repo.get(&sha.to_hex()).await?.map(|v| v.value))
+}
+
 /// An [`ObjectStore`] whose writes are the platform's own (the packagers and the report
 /// renderer of a deployment): each is registered as built before it is reported as stored.
 pub struct BuiltStore {
     inner: Arc<dyn ObjectStore>,
-    index: Arc<dyn Repository<RecordingObject>>,
+    registry: Arc<dyn Repository<BuiltObject>>,
+    env: Arc<dyn Env>,
 }
 
 impl BuiltStore {
-    /// Writing to `inner`, registering in `index`.
-    pub fn new(inner: Arc<dyn ObjectStore>, index: Arc<dyn Repository<RecordingObject>>) -> Self {
-        Self { inner, index }
+    /// Writing to `inner`, registering in `registry`.
+    pub fn new(
+        inner: Arc<dyn ObjectStore>,
+        registry: Arc<dyn Repository<BuiltObject>>,
+        env: Arc<dyn Env>,
+    ) -> Self {
+        Self {
+            inner,
+            registry,
+            env,
+        }
     }
 }
 
@@ -485,7 +505,9 @@ impl ObjectStore for BuiltStore {
     fn put<'a>(&'a self, data: Bytes) -> BoxFuture<'a, Result<StoredObject, PortError>> {
         Box::pin(async move {
             let stored = self.inner.put(data).await?;
-            if !register_built(self.index.as_ref(), &stored.sha256, false).await {
+            let now = Timestamp::now(self.env.as_ref());
+            let record = built(&stored.sha256, "package", stored.size, now, false);
+            if !register_built(self.registry.as_ref(), &stored.sha256, record).await {
                 return Err(PortError::Unavailable(
                     "the built object could not be recorded".to_owned(),
                 ));
@@ -535,24 +557,13 @@ async fn marks_of(ctx: &Ctx, record: &SessionRecord, truncated: bool) -> Result<
             .await?
             .is_some_and(|v| v.value.indexed && v.value.sessions.contains(&id));
         if !done {
-            let mut all = remember(repo.as_ref(), &sha, Note::of(id)).await;
+            let mut all = remember(repo.as_ref(), &sha, id, false).await;
             for c in &marks.captures {
-                all &= remember(repo.as_ref(), c, Note::of(id)).await;
-            }
-            for b in &marks.bodies {
-                let note = Note {
-                    body: true,
-                    ..Note::of(id)
-                };
-                all &= remember(repo.as_ref(), b, note).await;
+                all &= remember(repo.as_ref(), c, id, false).await;
             }
             // Only a readable manifest is complete.
             if all && !marks.unreadable {
-                let note = Note {
-                    indexed: true,
-                    ..Note::of(id)
-                };
-                remember(repo.as_ref(), &sha, note).await;
+                remember(repo.as_ref(), &sha, id, true).await;
             }
         }
     }
@@ -573,7 +584,7 @@ pub async fn of_session(ctx: &Ctx, id: SessionId) -> Result<Option<SessionMarks>
             if marks.request(r.transaction).is_some() {
                 let sha = Sha256Digest::of(&r.bytes);
                 marks.objects.insert(sha);
-                remember(repo.as_ref(), &sha, Note::of(id)).await;
+                remember(repo.as_ref(), &sha, id, false).await;
             }
         }
     }
@@ -622,21 +633,21 @@ pub async fn raw(
     kind: Option<ObjectKind>,
     bytes: &[u8],
 ) -> Result<Raw, ApiError> {
-    const BODY: &str = "A body of a recorded session";
+    let built = registered(ctx, sha).await?;
+    if built.as_ref().is_some_and(|b| b.marked) {
+        return Ok(Raw::Reveal(Withheld::Credential));
+    }
+    if built.is_some()
+        || kind == Some(ObjectKind::Package)
+        || is_manifest(ctx, sha, bytes).await?
+    {
+        return Ok(Raw::Open);
+    }
     let known = index(ctx)?
         .get(&sha.to_hex())
         .await?
         .map(|v| v.value)
         .unwrap_or_default();
-    if known.marked {
-        return Ok(Raw::Reveal(Withheld::Credential));
-    }
-    if known.body {
-        return Ok(Raw::Never(BODY.to_owned()));
-    }
-    if known.built || kind == Some(ObjectKind::Package) || is_manifest(ctx, sha, bytes).await? {
-        return Ok(Raw::Open);
-    }
     let mut capture = false;
     for id in known.sessions.into_iter().take(MAX_OWNERS) {
         // A session whose events are gone says nothing.
@@ -644,7 +655,7 @@ pub async fn raw(
             continue;
         };
         if marks.bodies.contains(sha) {
-            return Ok(Raw::Never(BODY.to_owned()));
+            return Ok(Raw::Never("A body of a recorded session".to_owned()));
         }
         if marks.captures.contains(sha) {
             capture = true;
@@ -678,29 +689,36 @@ pub async fn of_sample(
     seen: (Timestamp, Timestamp),
     holder: bool,
 ) -> Result<Option<Withheld>, ApiError> {
+    if registered(ctx, sha).await?.is_some_and(|b| b.marked) {
+        return Ok(Some(Withheld::Credential));
+    }
     let known = index(ctx)?
         .get(&sha.to_hex())
         .await?
         .map(|v| v.value)
         .unwrap_or_default();
-    if known.marked {
-        return Ok(Some(Withheld::Credential));
-    }
     let mut owners = known.sessions;
     for s in seen_in.iter().take(MAX_OWNERS) {
         if !owners.contains(s) {
             owners.push(*s);
         }
     }
+    let mut unread = false;
     for id in owners {
         // Only what is marked counts here: an ordinary file needs no manifest.
-        if let Ok(Some(marks)) = of_session(ctx, id).await
-            && marks.objects.contains(sha)
-        {
-            return Ok(Some(Withheld::Credential));
+        match of_session(ctx, id).await {
+            Ok(Some(marks)) if marks.objects.contains(sha) => {
+                return Ok(Some(Withheld::Credential));
+            }
+            Ok(_) => {}
+            // A session that cannot be read is not a session that marks nothing.
+            Err(e) => {
+                tracing::warn!(error = ?e, "a session naming a captured file cannot be read");
+                unread = true;
+            }
         }
     }
-    if holder {
+    if unread || holder {
         return Ok(Some(Withheld::MarkUnknown));
     }
     let sessions = ctx.port::<dyn SessionStore>()?;

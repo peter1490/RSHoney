@@ -10,8 +10,9 @@ use common::{Harness, relaxed};
 use http::StatusCode;
 use rsh_api::backend::StoreBackend;
 use rsh_api::modules::reports::access::RestrictedObject;
+use rsh_api::modules::sessions::marks::RecordingObject;
 use rsh_api::modules::sharing::opsec::{OpsecInventory, OpsecSnapshot, StaticOpsecInventory};
-use rsh_api::store::Repository;
+use rsh_api::store::{MemoryRepository, Repository};
 use rsh_base::TestEnv;
 use serde_json::{Value, json};
 
@@ -47,6 +48,8 @@ async fn a_file_with_internals_is_restricted_when_it_is_ready() {
         engines
             .install_engines(b)
             .with_port::<dyn OpsecInventory>(inventory)
+            // A full index of recording objects stops no file the platform builds.
+            .with_port::<dyn Repository<RecordingObject>>(Arc::new(MemoryRepository::new(0)))
     })
     .await;
     let dee = h.token("dee", &["admin"]);

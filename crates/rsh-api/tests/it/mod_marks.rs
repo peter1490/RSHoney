@@ -18,12 +18,17 @@ use rsh_api::modules::artifacts::{
     ArtifactCatalog, MemoryArtifactCatalog, MemorySampleVault, SampleVault, StoredArtifact,
 };
 use rsh_api::modules::sessions::evidence::{LabEvidence, MemoryLabEvidence, StoredReference};
-use rsh_api::modules::sessions::model::{MemorySessionStore, record_from_events};
+use rsh_api::modules::sessions::marks::RecordingObject;
+use rsh_api::list::{ListQuery, PageOut};
+use rsh_api::modules::sessions::model::{
+    MemorySessionStore, SessionRecord, SessionStore, SessionSummary, record_from_events,
+};
 use rsh_api::modules::sessions::objects::{ObjectCatalog, ObjectKind, SessionObjectCatalog};
 use rsh_api::modules::sessions::replay::{
     FrameDirection, FrameOrigin, MemoryReplaySource, ReplayKind, ReplaySource, SourceFrame,
 };
-use rsh_base::{ConnInfo, TestEnv};
+use rsh_api::store::{MemoryRepository, Repository, StoreError};
+use rsh_base::{BoxFuture, ConnInfo, TestEnv};
 use rsh_core::event::{Dataset, Event};
 use rsh_core::ports::ObjectStore;
 use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
@@ -70,6 +75,11 @@ fn event(sid: SessionId, capture: Value, db: Value) -> Event {
 /// A session whose request is marked, with its manifest, and a statement that kept a
 /// password in another transaction.
 async fn marked() -> Marked {
+    marked_with(Arc::new(MemoryRepository::new(1_000))).await
+}
+
+/// [`marked`], remembering recording objects in `index`.
+async fn marked_with(index: Arc<MemoryRepository<RecordingObject>>) -> Marked {
     // The catalog's own store is empty: kinds are what is registered, as for the farm's
     // objects in the captures store.
     let catalog = Arc::new(SessionObjectCatalog::new(Arc::new(
@@ -83,7 +93,8 @@ async fn marked() -> Marked {
     let lab = Arc::new(MemoryLabEvidence::default());
     let (c, r, l) = (catalog.clone(), replay.clone(), lab.clone());
     let w = World::new(move |b| {
-        b.with_port::<dyn ObjectCatalog>(c)
+        b.with_port::<dyn Repository<RecordingObject>>(index)
+            .with_port::<dyn ObjectCatalog>(c)
             .with_port::<dyn ReplaySource>(r)
             .with_port::<dyn LabEvidence>(l)
     })
@@ -276,14 +287,12 @@ async fn a_raw_download_serves_only_what_is_identified() {
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
     grant(w, "ivy").await;
-    // A body is an attacker's bytes: never raw, for nobody, marked or not.
-    for token in [&ann, &ivy] {
-        for sha in [m.request, m.plain] {
-            let r = w.h.get(&path(sha), token).await;
-            assert_eq!(r.code(), "policy_violation", "{}", r.text());
-            c.check("downloadObject", &r);
-            assert!(!r.text().contains(PASSWORD));
-        }
+    // A body is not remembered, so nothing identifies it, marked or not.
+    for sha in [m.request, m.plain] {
+        let r = w.h.get(&path(sha), &ann).await;
+        assert_eq!(r.code(), "forbidden", "{}", r.text());
+        c.check("downloadObject", &r);
+        assert!(!r.text().contains(PASSWORD));
     }
     // A capture of a session that holds a credential: with the grant, each time recorded.
     let r = w.h.get(&path(m.notes), &ann).await;
@@ -303,6 +312,12 @@ async fn a_raw_download_serves_only_what_is_identified() {
     assert_eq!(reveals[0]["object"]["id"], m.notes.to_hex());
     assert_eq!(reveals[0]["detail"]["why"], "credential_session");
     assert!(!reveals[0].to_string().contains(PASSWORD));
+    // A body, with the grant: a recorded reveal as well.
+    let r = w.h.get(&path(m.request), &ivy).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let reveals = w.audited("revealCredentialSecret");
+    assert_eq!(reveals.len(), 2, "{reveals:?}");
+    assert_eq!(reveals[1]["detail"]["why"], "owner_unknown");
 }
 
 #[tokio::test]
@@ -345,9 +360,9 @@ async fn a_body_whose_event_was_dropped_is_still_not_served() {
         w.h.get(&format!("/api/v1/sessions/{sid}/custody"), &ann)
             .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
-    for sha in &bodies {
-        let r = w.h.get(&path(*sha), &ann).await;
-        assert_eq!(r.code(), "policy_violation", "{}", r.text());
+    for (sha, code) in [(bodies[0], "forbidden"), (bodies[1], "policy_violation")] {
+        let r = w.h.get(&path(sha), &ann).await;
+        assert_eq!(r.code(), code, "{}", r.text());
         assert!(!r.text().contains("synthetic-secret"));
     }
 }
@@ -673,4 +688,168 @@ async fn newer_sessions_naming_a_captured_file_do_not_clear_its_mark() {
     let href = r.json["href"].as_str().unwrap().to_owned();
     let r = w.h.get(&href, &ann).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+/// A stored sample with nothing marked, catalogued, for an archive.
+async fn plain_sample(catalog: &MemoryArtifactCatalog, vault: &MemorySampleVault) -> Sha256Digest {
+    let sha = vault.put(Bytes::from_static(b"an ordinary dropper")).unwrap();
+    let stored: StoredArtifact = serde_json::from_value(json!({
+        "sha256": sha.to_hex(), "sha1": "0".repeat(40), "md5": "0".repeat(32),
+        "size": 19, "tlsh": null, "file_type": "text", "mime": null, "names": ["f"],
+        "family": null, "family_confidence": null, "capabilities": [],
+        "detonation": "not_submitted", "verdict": null,
+        "first_seen": "2026-01-01T00:00:00Z", "last_seen": "2026-01-01T00:00:00Z",
+        "sightings": 1, "decoys": [], "source_ips": [], "channels": [], "tags": [],
+        "sample_held": true
+    }))
+    .unwrap();
+    catalog.upsert(stored).await.unwrap();
+    sha
+}
+
+#[tokio::test]
+async fn what_an_attacker_sends_does_not_fill_the_index() {
+    let index = Arc::new(MemoryRepository::<RecordingObject>::new(1_000));
+    let m = marked_with(index.clone()).await;
+    let w = &m.w;
+    let ann = w.h.token("ann", &["analyst"]);
+    let env = TestEnv::new(common::START, 91);
+    let sid = SessionId::generate(&env);
+    let bodies: Vec<(String, Vec<u8>)> = (0..40)
+        .map(|i| (format!("request /{i}"), format!("body {i}").into_bytes()))
+        .collect();
+    let bodies: Vec<(&str, &[u8])> = bodies
+        .iter()
+        .map(|(l, b)| (l.as_str(), b.as_slice()))
+        .collect();
+    let (manifest, notes, digests) = sealed(&m, 92, sid, &bodies).await;
+    let e = event(
+        sid,
+        json!({"manifest_sha256": manifest.to_hex()}),
+        Value::Null,
+    );
+    w.store
+        .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+        .unwrap();
+    let custody = format!("/api/v1/sessions/{sid}/custody");
+    assert_eq!(w.h.get(&custody, &ann).await.status, StatusCode::OK);
+    assert_eq!(index.len(), 2, "the manifest and the notes");
+    // A body nothing identifies: closed without the grant, a recorded reveal with it.
+    let r = w.h.get(&path(digests[0]), &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    grant(w, "ivy").await;
+    let ivy = w.h.token("ivy", &["intel"]);
+    let r = w.h.get(&path(digests[0]), &ivy).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let reveals = w.audited("revealCredentialSecret");
+    assert_eq!(reveals[0]["detail"]["why"], "owner_unknown");
+    let r = w.h.get(&path(notes), &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_full_index_fails_no_request() {
+    let catalog = Arc::new(MemoryArtifactCatalog::new(10));
+    let vault = Arc::new(MemorySampleVault::new(1 << 20));
+    let sample = plain_sample(&catalog, &vault).await;
+    let (c, v) = (catalog.clone(), vault.clone());
+    let w = World::new(move |b| {
+        b.with_port::<dyn Repository<RecordingObject>>(Arc::new(MemoryRepository::new(0)))
+            .with_port::<dyn ArtifactCatalog>(c)
+            .with_port::<dyn SampleVault>(v)
+    })
+    .await;
+    let ann = w.h.token("ann", &["analyst"]);
+    let r =
+        w.h.post(
+            &format!("/api/v1/artifacts/{}/archive", sample.to_hex()),
+            &ann,
+            json!({"reason": "Offline analysis for INC-7"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::ACCEPTED, "{}", r.text());
+    let href = r.json["href"].as_str().unwrap().to_owned();
+    let r = w.h.get(&href, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+
+    // A session is still read; its captures stay unidentified until there is room.
+    let m = marked_with(Arc::new(MemoryRepository::new(0))).await;
+    let ann = m.w.h.token("ann", &["analyst"]);
+    let env = TestEnv::new(common::START, 93);
+    let sid = SessionId::generate(&env);
+    let (manifest, notes, _) = sealed(&m, 94, sid, &[]).await;
+    let e = event(
+        sid,
+        json!({"manifest_sha256": manifest.to_hex()}),
+        Value::Null,
+    );
+    m.w.store
+        .insert(record_from_events(sid, vec![(TransactionId::generate(&env), e)]).unwrap())
+        .unwrap();
+    let custody = format!("/api/v1/sessions/{sid}/custody");
+    let r = m.w.h.get(&custody, &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let r = m.w.h.get(&path(notes), &ann).await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+}
+
+/// A session store that names sessions it then cannot read.
+struct Unreadable(Arc<MemorySessionStore>);
+
+impl SessionStore for Unreadable {
+    fn search<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+        self.0.search(query)
+    }
+
+    fn get<'a>(
+        &'a self,
+        _: SessionId,
+        _: usize,
+    ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>> {
+        Box::pin(async { Err(StoreError::Unavailable("events".to_owned())) })
+    }
+
+    fn marked_naming<'a>(
+        &'a self,
+        _: &'a Sha256Digest,
+        _: Timestamp,
+        _: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async { Ok(false) })
+    }
+}
+
+#[tokio::test]
+async fn a_session_that_cannot_be_read_does_not_clear_a_file() {
+    let catalog = Arc::new(MemoryArtifactCatalog::new(10));
+    let vault = Arc::new(MemorySampleVault::new(1 << 20));
+    let sample = plain_sample(&catalog, &vault).await;
+    let env = TestEnv::new(common::START, 95);
+    let mut stored = catalog.get(&sample).await.unwrap().unwrap().value;
+    stored.recent_sightings = serde_json::from_value(json!([
+        {"observed_at": "2026-01-01T00:00:00Z", "channel": "upload",
+         "session_id": SessionId::generate(&env)}
+    ]))
+    .unwrap();
+    catalog.upsert(stored).await.unwrap();
+    let (c, v) = (catalog.clone(), vault.clone());
+    let w = World::new(move |b| {
+        b.with_port::<dyn ArtifactCatalog>(c)
+            .with_port::<dyn SampleVault>(v)
+            .with_port::<dyn SessionStore>(Arc::new(Unreadable(Arc::default())))
+    })
+    .await;
+    let ann = w.h.token("ann", &["analyst"]);
+    let r =
+        w.h.post(
+            &format!("/api/v1/artifacts/{}/archive", sample.to_hex()),
+            &ann,
+            json!({"reason": "Offline analysis for INC-7"}),
+        )
+        .await;
+    assert_eq!(r.code(), "forbidden", "{}", r.text());
+    assert!(r.text().contains("could not be established"), "{}", r.text());
 }

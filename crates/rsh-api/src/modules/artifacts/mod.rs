@@ -644,7 +644,7 @@ async fn archive(
             ApiError::unavailable().detail("the object store is unavailable")
         })?;
     // The platform built it; downloading it asks for the same as making it.
-    marks::mark_built(&ctx, &stored.sha256, marked).await?;
+    marks::mark_built(&ctx, &stored, marked).await?;
     let job = ArchiveJob {
         id,
         sha256: sha,
