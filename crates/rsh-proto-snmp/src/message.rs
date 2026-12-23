@@ -386,7 +386,7 @@ fn decode_varbinds(
         let name = ber::decode_oid(name_t.content(data), name_t.content_start, ctx)?;
         let value_t = inner.read_tlv(ctx)?;
         let value = Value::decode(&value_t, data, ctx)?;
-        inner.finish(ctx, false)?;
+        inner.finish_varbind(ctx)?;
         out.push(VarBind {
             name,
             value,

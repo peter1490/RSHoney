@@ -25,6 +25,9 @@ pub(crate) enum CompiledRule {
         offset_minutes: i16,
         with_zone: bool,
     },
+    Ctime {
+        offset_minutes: i16,
+    },
     Jitter {
         base: i64,
         spread: u32,
@@ -203,6 +206,14 @@ impl DynState {
                     with_zone: *with_zone,
                 }
             }
+            DynamicRule::Ctime { utc_offset_minutes } => {
+                if ty != T::OctetString {
+                    return type_err("ctime");
+                }
+                CompiledRule::Ctime {
+                    offset_minutes: *utc_offset_minutes,
+                }
+            }
             DynamicRule::Jitter { base, spread } => {
                 if !matches!(ty, T::Integer | T::Gauge32 | T::Counter32 | T::Timeticks) {
                     return type_err("jitter");
@@ -314,6 +325,34 @@ pub(crate) fn date_and_time(unix_ms: u64, offset_minutes: i16, with_zone: bool) 
     out
 }
 
+/// C `ctime` text (without the newline) for Unix milliseconds shifted by `offset_minutes`.
+pub(crate) fn ctime(unix_ms: u64, offset_minutes: i16) -> String {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let local_ms = i128::from(unix_ms) + i128::from(offset_minutes) * 60_000;
+    let secs = i64::try_from(local_ms.max(0) / 1000).unwrap_or(i64::MAX);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    // 1970-01-01 was a Thursday.
+    let weekday = DAYS
+        .get(usize::try_from(days.saturating_add(4).rem_euclid(7)).unwrap_or(0))
+        .copied()
+        .unwrap_or("");
+    let month = MONTHS
+        .get(usize::try_from(m.saturating_sub(1)).unwrap_or(0))
+        .copied()
+        .unwrap_or("");
+    format!(
+        "{weekday} {month}{d:>3} {:02}:{:02}:{:02} {y}",
+        sod / 3600,
+        (sod % 3600) / 60,
+        sod % 60
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,6 +364,13 @@ mod tests {
         assert_eq!(v, vec![0x07, 0xEA, 1, 1, 1, 0, 0, 5, b'+', 1, 0]);
         let v = date_and_time(951_782_400_000, 0, false); // 2000-02-29
         assert_eq!(&v[..4], &[0x07, 0xD0, 2, 29]);
+    }
+
+    #[test]
+    fn ctime_known_answers() {
+        assert_eq!(ctime(0, 0), "Thu Jan  1 00:00:00 1970");
+        assert_eq!(ctime(1_767_225_600_500, 60), "Thu Jan  1 01:00:00 2026");
+        assert_eq!(ctime(951_782_400_000, 0), "Tue Feb 29 00:00:00 2000");
     }
 
     #[test]

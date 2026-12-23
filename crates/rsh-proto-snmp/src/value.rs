@@ -228,7 +228,7 @@ impl Value {
                 ctx.note(
                     AnomalyKind::UnexpectedValueType,
                     tlv.start,
-                    ber::Tolerance::Accept,
+                    ctx.opts.unknown_value_type,
                 )?;
                 Value::Other {
                     tag: t,

@@ -68,9 +68,23 @@ pub enum StreamError {
 /// Length of the BER SEQUENCE at the start of `buf`: `Ok(None)` until the header is
 /// complete, `Err(end)` when it is not a definite-length SEQUENCE or exceeds `max`.
 pub fn frame_len(buf: &[u8], max: usize) -> Result<Option<usize>, StreamEnd> {
+    frame_len_with(buf, max, false)
+}
+
+/// [`frame_len`]; with `wait`, nothing is judged before two octets have arrived and an
+/// indefinite length is awaited for ever (`safety.stream.wait_on_unfinished_header`).
+fn frame_len_with(buf: &[u8], max: usize, wait: bool) -> Result<Option<usize>, StreamEnd> {
     let Some(&first) = buf.first() else {
         return Ok(None);
     };
+    if wait && (buf.len() < 2 || (first == 0x30 && buf.get(1) == Some(&0x80))) {
+        // An unfinished header still counts against the bound.
+        return if buf.len() > max {
+            Err(StreamEnd::Oversized)
+        } else {
+            Ok(None)
+        };
+    }
     if first != 0x30 {
         return Err(StreamEnd::Unframeable);
     }
@@ -109,10 +123,11 @@ pub async fn serve_connection(
     env: Arc<dyn Env>,
 ) -> Result<StreamSummary, StreamError> {
     let (bounds, max) = match agent.lock() {
-        Ok(a) => (
-            a.persona().safety.stream,
-            a.persona().limits.max_request_size,
-        ),
+        Ok(a) => {
+            let p = a.persona();
+            let s = p.safety.stream;
+            (s, s.max_request_size.unwrap_or(p.limits.max_request_size))
+        }
         Err(_) => {
             return Ok(StreamSummary {
                 peer: conn.peer,
@@ -141,7 +156,7 @@ pub async fn serve_connection(
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = vec![0u8; 4096];
     loop {
-        match frame_len(&buf, max) {
+        match frame_len_with(&buf, max, bounds.wait_on_unfinished_header) {
             Err(end) => {
                 s.end = end;
                 s.unframed = buf.iter().take(64).copied().collect();

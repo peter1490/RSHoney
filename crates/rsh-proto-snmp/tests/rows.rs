@@ -59,17 +59,20 @@ fn row_persona() -> SnmpPersona {
                 column: NAME,
                 value_type: ValueType::OctetString,
                 required: true,
+                default: None,
             },
             RowColumnDesc {
                 column: LIMIT,
                 value_type: ValueType::Integer,
                 required: false,
+                default: None,
             },
         ],
         max_index_arcs: 2,
         inconsistent_value: err(5, INCONSISTENT),
         wrong_value: err(3, WRONG_VALUE),
         no_creation: err(2, NO_CREATION),
+        unknown_column: None,
     }];
     p
 }

@@ -33,10 +33,11 @@ use crate::message::{
 };
 use crate::oid::Oid;
 use crate::persona::{
-    Access, AccessDenied, Cidr, DelayDesc, Echo, EngineIdDesc, InformHandling, KeyDesc,
-    NegativeBulk, OverBudget, PersonaError, Refusal, ReportChoice, ReportRequestId, SecurityLevel,
-    SendKind, SnmpPersona, TooBigVarbinds, UnknownCommunity, V1Counter64, VersionedError,
-    WriteMode, ZeroRequestId, parse_hex,
+    Access, AccessDenied, BulkInV1, BulkOverflow, Cidr, ConstraintDesc, DelayDesc, Echo,
+    EngineIdDesc, InformHandling, KeyDesc, NegativeBulk, OverBudget, Overflow, PersonaError,
+    Refusal, ReportChoice, ReportRequestId, SecurityLevel, SendKind, SnmpPersona, TooBigVarbinds,
+    UnknownCommunity, V1Counter64, V1ErrorIndex, VersionedError, WriteMode, ZeroRequestId,
+    parse_hex,
 };
 use crate::stats::{DropCounters, DropReason, StatCounter, Stats};
 use crate::store::ObjectStore;
@@ -251,6 +252,8 @@ enum Frame {
         level: SecurityLevel,
         user_name: Bytes,
         context_name: Bytes,
+        /// Empty: this engine's.
+        context_engine_id: Bytes,
     },
 }
 
@@ -264,6 +267,8 @@ enum Class {
 
 /// The PDU part of a response before framing.
 struct PduOut {
+    /// A get-bulk answer longer than this is genErr instead of being trimmed.
+    gen_err_above: Option<usize>,
     pdu_tag: u8,
     rid_tlv: Vec<u8>,
     error_status: i32,
@@ -313,6 +318,23 @@ fn push_bounded<T: PartialEq>(v: &mut Vec<T>, item: T, cap: usize, distinct: boo
         return;
     }
     v.push(item);
+}
+
+/// Whether a constraint of the persona refuses `value` for `name`.
+fn refused_value(constraints: &[ConstraintDesc], name: &Oid, value: &Value) -> bool {
+    constraints
+        .iter()
+        .filter(|c| name.starts_with(&c.oid))
+        .any(|c| match value {
+            Value::Integer(v) => c.integer.is_some_and(|(lo, hi)| *v < lo || *v > hi),
+            Value::OctetString(s) => c.printable && !s.iter().all(|b| (0x20..=0x7E).contains(b)),
+            _ => false,
+        })
+}
+
+/// Remembers the first and the last position of an endOfMibView.
+fn note_end(ended: &mut Option<(usize, usize)>, at: usize) {
+    *ended = Some((ended.map_or(at, |(first, _)| first), at));
 }
 
 fn record(vb: &VarBind) -> VarBindRecord {
@@ -757,6 +779,11 @@ impl SnmpAgent {
             v3_notify.push(notify);
             receivers.push(receiver);
         }
+        // Instances indexed by the engine id the tree was recorded with show this one.
+        let store = v3
+            .as_ref()
+            .and_then(|v| store.reindexed(&v.engine_id))
+            .map_or(store, Arc::new);
         let now = env.monotonic();
         let s = &persona.safety;
         Ok(SnmpAgent {
@@ -1529,7 +1556,11 @@ impl SnmpAgent {
             stream,
             stream_delay: Duration::ZERO,
         };
-        if bytes.len() > self.persona.limits.max_request_size {
+        let max_request = match self.persona.safety.stream.max_request_size {
+            Some(n) if stream => n,
+            _ => self.persona.limits.max_request_size,
+        };
+        if bytes.len() > max_request {
             self.drops.inc(DropReason::OversizeRequest);
             return ctx;
         }
@@ -2009,6 +2040,11 @@ impl SnmpAgent {
             } => Value::OctetString(
                 dynamic::date_and_time(self.dynamic.wall_ms(now), offset_minutes, with_zone).into(),
             ),
+            CompiledRule::Ctime { offset_minutes } => Value::OctetString(
+                dynamic::ctime(self.dynamic.wall_ms(now), offset_minutes)
+                    .into_bytes()
+                    .into(),
+            ),
             CompiledRule::Jitter { base, spread } => {
                 let span = u64::from(spread) * 2 + 1;
                 let off = (self.rand_u64() % span) as i64 - i64::from(spread);
@@ -2079,11 +2115,11 @@ impl SnmpAgent {
                     out.varbinds.push(self.vb(&n, &v));
                 }
                 _ if version == Version::V1 => {
-                    self.stats.inc(StatCounter::SnmpOutNoSuchNames);
                     out.error_status = es::NO_SUCH_NAME;
                     out.error_index = i32::try_from(k + 1).unwrap_or(i32::MAX);
-                    out.varbinds = self.echo_varbinds(&p.varbinds);
-                    return out;
+                    if self.persona.errors.v1_error_index == V1ErrorIndex::First {
+                        break;
+                    }
                 }
                 _ => {
                     let exc = if visible && self.store.is_known_object(arcs, infer) {
@@ -2096,6 +2132,10 @@ impl SnmpAgent {
                     out.varbinds.push(self.vb(&n, &e));
                 }
             }
+        }
+        if version == Version::V1 && out.error_status != 0 {
+            self.stats.inc(StatCounter::SnmpOutNoSuchNames);
+            out.varbinds = self.echo_varbinds(&p.varbinds);
         }
         out
     }
@@ -2141,13 +2181,12 @@ impl SnmpAgent {
                     out.names.push(Oid::from(oid));
                 }
                 None if version == Version::V1 => {
-                    self.stats.inc(StatCounter::SnmpOutNoSuchNames);
                     out.error_status = es::NO_SUCH_NAME;
                     out.error_index = i32::try_from(k + 1).unwrap_or(i32::MAX);
-                    out.varbinds = self.echo_varbinds(&p.varbinds);
                     out.reached_end = true;
-                    out.names.clear();
-                    return out;
+                    if self.persona.errors.v1_error_index == V1ErrorIndex::First {
+                        break;
+                    }
                 }
                 None => {
                     let n = self.echo_name(vb);
@@ -2156,6 +2195,11 @@ impl SnmpAgent {
                     out.reached_end = true;
                 }
             }
+        }
+        if version == Version::V1 && out.error_status != 0 {
+            self.stats.inc(StatCounter::SnmpOutNoSuchNames);
+            out.varbinds = self.echo_varbinds(&p.varbinds);
+            out.names.clear();
         }
         out
     }
@@ -2176,10 +2220,14 @@ impl SnmpAgent {
         let n = usize::try_from(p.non_repeaters().max(0))
             .unwrap_or(0)
             .min(total);
+        let r = total - n;
         let m = usize::try_from(p.max_repetitions().max(0))
             .unwrap_or(0)
             .min(b.max_repetitions_cap as usize);
-        let r = total - n;
+        let m = match b.max_repeater_varbinds {
+            Some(budget) if r > 0 => m.min(budget as usize / r),
+            _ => m,
+        };
         let max_vb = b.max_varbinds as usize;
         let mut out = OpResult {
             error_status: 0,
@@ -2190,6 +2238,8 @@ impl SnmpAgent {
             bulk: Some((n, r)),
         };
         let mut bytes = 0usize;
+        // Position of the last endOfMibView (an SNMPv1 answer cannot carry one).
+        let mut ended_at: Option<(usize, usize)> = None;
         for vb in p.varbinds.iter().take(n) {
             if out.varbinds.len() >= max_vb {
                 break;
@@ -2203,6 +2253,7 @@ impl SnmpAgent {
                 }
                 None => {
                     out.reached_end = true;
+                    note_end(&mut ended_at, out.varbinds.len());
                     let nm = self.echo_name(vb);
                     let e = self.exception(Value::EndOfMibView);
                     self.vb(&nm, &e)
@@ -2223,11 +2274,18 @@ impl SnmpAgent {
                 break;
             }
             let mut all_end = true;
-            for c in cursors.iter_mut() {
+            // The repeaters the end test looks at.
+            let tested = if b.stop_ignores_last_repeater {
+                r.saturating_sub(1).max(1)
+            } else {
+                r
+            };
+            for (k, c) in cursors.iter_mut().enumerate() {
                 if out.varbinds.len() >= max_vb || bytes > size_hint {
                     break 'rows;
                 }
                 let enc = if c.2 {
+                    note_end(&mut ended_at, out.varbinds.len());
                     let nm = match (&c.1, self.persona.encoding.echo.names) {
                         (Some(raw), Echo::Raw) => raw.clone(),
                         _ => self.name_tlv(&c.0),
@@ -2238,7 +2296,7 @@ impl SnmpAgent {
                     let item = self.next_item(&c.0, view, version, src, ctx.now);
                     match item {
                         Some((oid, v)) => {
-                            all_end = false;
+                            all_end &= k >= tested;
                             let nm = self.name_tlv(&oid);
                             out.names.push(Oid::from(oid.clone()));
                             c.0 = oid;
@@ -2248,6 +2306,7 @@ impl SnmpAgent {
                         None => {
                             c.2 = true;
                             out.reached_end = true;
+                            note_end(&mut ended_at, out.varbinds.len());
                             let nm = match (&c.1, self.persona.encoding.echo.names) {
                                 (Some(raw), Echo::Raw) => raw.clone(),
                                 _ => self.name_tlv(&c.0),
@@ -2263,6 +2322,20 @@ impl SnmpAgent {
             if b.stop_when_all_end && all_end {
                 break;
             }
+        }
+        if version == Version::V1
+            && let Some((first, last)) = ended_at
+        {
+            let at = match self.persona.errors.v1_error_index {
+                V1ErrorIndex::First => first,
+                V1ErrorIndex::Last => last,
+            };
+            self.stats.inc(StatCounter::SnmpOutNoSuchNames);
+            out.error_status = es::NO_SUCH_NAME;
+            out.error_index = i32::try_from(at + 1).unwrap_or(i32::MAX);
+            out.varbinds = self.echo_varbinds(&p.varbinds);
+            out.names.clear();
+            out.bulk = None;
         }
         out
     }
@@ -2343,6 +2416,14 @@ impl SnmpAgent {
             reached_end: false,
             bulk: None,
         };
+        if w.empty_set_succeeds && p.varbinds.is_empty() {
+            return (fail(0, 0), true);
+        }
+        if let Some(e) = self.persona.errors.null_set_value
+            && let Some(at) = p.varbinds.iter().position(|v| v.value == Value::Null)
+        {
+            return (fail(err(e), at.saturating_add(1)), false);
+        }
         let write_view = match (grant.access, grant.write_view) {
             (Access::ReadWrite, Some(v)) => v,
             _ => return (fail(err(w.denied), 1), false),
@@ -2362,6 +2443,12 @@ impl SnmpAgent {
             if vb.value.encode_content(&venc).len() > limits.max_value_len {
                 return (fail(err(w.wrong_length), idx), false);
             }
+            let failing = w.fail.iter().find(|f| vb.name.starts_with(&f.oid));
+            if let Some(f) = failing
+                && f.missing
+            {
+                return (fail(err(f.error), idx), false);
+            }
             let row = self
                 .row_of(arcs)
                 .map(|(t, c, i)| (t, c, i.to_vec()))
@@ -2373,6 +2460,13 @@ impl SnmpAgent {
                 let stored_tag = self.store.at(i).map(|r| r.tag).unwrap_or(0);
                 if vb.value.tag() != stored_tag {
                     return (fail(err(w.wrong_type), idx), false);
+                }
+                if refused_value(&w.constraints, &vb.name, &vb.value) {
+                    let e = w.wrong_value.unwrap_or(w.wrong_type);
+                    return (fail(err(e), idx), false);
+                }
+                if let Some(f) = failing {
+                    return (fail(err(f.error), idx), false);
                 }
                 // The RowStatus of a row of the shared tree: only state changes that keep it.
                 if let Some((spec, _, col, _)) = &row
@@ -2393,7 +2487,12 @@ impl SnmpAgent {
                 continue;
             }
             let Some((spec, table, col, index)) = row else {
-                return (fail(err(w.no_such), idx), false);
+                let creatable = w.no_such_in.iter().any(|s| vb.name.starts_with(s));
+                let e = match w.no_such_elsewhere {
+                    Some(e) if !creatable => e,
+                    _ => w.no_such,
+                };
+                return (fail(err(e), idx), false);
             };
             if col == spec.status_column {
                 let Value::Integer(v) = vb.value else {
@@ -2408,10 +2507,15 @@ impl SnmpAgent {
                 continue;
             }
             let Some(c) = spec.columns.iter().find(|c| c.column == col) else {
-                return (fail(err(spec.no_creation), idx), false);
+                let e = spec.unknown_column.unwrap_or(spec.no_creation);
+                return (fail(err(e), idx), false);
             };
             if vb.value.tag() != c.value_type.tag() {
                 return (fail(err(w.wrong_type), idx), false);
+            }
+            if refused_value(&w.constraints, &vb.name, &vb.value) {
+                let e = w.wrong_value.unwrap_or(w.wrong_type);
+                return (fail(err(e), idx), false);
             }
             staged.push(SetCell::Row {
                 table,
@@ -2525,6 +2629,20 @@ impl SnmpAgent {
                     cur
                 }),
             };
+            let mut cells = cells;
+            if current.is_none() && next.is_some() {
+                // Columns the manager left alone take the table's defaults.
+                for c in &spec.columns {
+                    let Some(value) = c.default.as_deref().and_then(|d| parse_hex(d).ok()) else {
+                        continue;
+                    };
+                    if let Some(o) = self.cell_oid(table, c.column, &index)
+                        && !cells.iter().any(|(k, _)| *k == o)
+                    {
+                        cells.push((o, value));
+                    }
+                }
+            }
             match next {
                 Some(st) => changes.push(RowChange::Write {
                     status_oid,
@@ -2643,6 +2761,7 @@ impl SnmpAgent {
                 level,
                 user_name,
                 context_name,
+                context_engine_id,
             } => {
                 let time = self.engine_time(now);
                 let v3 = self.v3.as_ref()?;
@@ -2665,11 +2784,16 @@ impl SnmpAgent {
                     auth: auth.as_ref().map(|(p, k)| (*p, k.as_slice())),
                     privacy: privacy.as_ref().map(|(p, k)| (*p, k.as_slice())),
                 };
+                let named: &[u8] = if context_engine_id.is_empty() {
+                    &engine_id
+                } else {
+                    context_engine_id
+                };
                 self.v3_encode(
                     msg_id_tlv,
                     level.flags(),
                     &seal,
-                    &engine_id,
+                    named,
                     context_name,
                     &pdu_bytes,
                 )
@@ -2686,6 +2810,7 @@ impl SnmpAgent {
         frame: &Frame,
         pdu: &PduOut,
         limit: usize,
+        natural_limit: usize,
         version: Version,
         now: Duration,
     ) -> Option<(Vec<u8>, usize, i32, i32, bool)> {
@@ -2694,6 +2819,25 @@ impl SnmpAgent {
         loop {
             let vbs = pdu.varbinds.get(..count).unwrap_or(&[]);
             let msg = self.encode_frame(frame, pdu, vbs, pdu.error_status, pdu.error_index, now)?;
+            // Larger than the agent itself may send (not merely than the reflection cap).
+            if count == pdu.varbinds.len() && msg.len() > natural_limit {
+                if matches!(frame, Frame::Community { .. })
+                    && self.persona.errors.too_big.community_overflow == Overflow::Silence
+                {
+                    return None;
+                }
+                if pdu.gen_err_above.is_some_and(|max| msg.len() > max) {
+                    self.stats.inc(StatCounter::SnmpOutGenErrs);
+                    let msg = self.encode_frame(frame, pdu, &pdu.echo, es::GEN_ERR, 0, now)?;
+                    return (msg.len() <= limit).then_some((
+                        msg,
+                        pdu.echo.len(),
+                        es::GEN_ERR,
+                        0,
+                        true,
+                    ));
+                }
+            }
             if msg.len() <= limit {
                 let mut final_count = count;
                 if trimmed
@@ -2885,7 +3029,7 @@ impl SnmpAgent {
             natural_limit.min(cap)
         };
         let Some((payload, count, es_out, ei_out, trimmed)) =
-            self.fit(frame, &pdu, limit, version, ctx.now)
+            self.fit(frame, &pdu, limit, natural_limit, version, ctx.now)
         else {
             self.stats.inc(StatCounter::SnmpSilentDrops);
             let reason = if limit < natural_limit {
@@ -2937,6 +3081,15 @@ impl SnmpAgent {
     // -----------------------------------------------------------------------------------------
     // Community messages
     // -----------------------------------------------------------------------------------------
+
+    /// The largest message the agent sends.
+    fn message_limit(&self, stream: bool) -> usize {
+        let l = &self.persona.limits;
+        match l.max_stream_message_size {
+            Some(n) if stream => n,
+            _ => l.max_message_size,
+        }
+    }
 
     fn version_enabled(&self, v: Version) -> bool {
         let vs = &self.persona.versions;
@@ -3076,6 +3229,7 @@ impl SnmpAgent {
                     community: community.clone(),
                 };
                 let pdu = PduOut {
+                    gen_err_above: None,
                     pdu_tag: PduType::Response.tag(),
                     rid_tlv,
                     error_status: es::GEN_ERR,
@@ -3084,7 +3238,7 @@ impl SnmpAgent {
                     echo: Vec::new(),
                     truncatable: None,
                 };
-                let limit = self.persona.limits.max_message_size;
+                let limit = self.message_limit(ctx.stream);
                 let _ = self.respond(ctx, &frame, pdu, version, limit, Class::Response);
                 return;
             }
@@ -3153,7 +3307,8 @@ impl SnmpAgent {
                 return;
             }
             PduType::GetBulk
-                if version == Version::V1 && self.persona.errors.bulk_in_v1 == Refusal::Silence =>
+                if version == Version::V1
+                    && self.persona.errors.bulk_in_v1 == BulkInV1::Silence =>
             {
                 self.stats.inc(StatCounter::SnmpInAsnParseErrs);
                 let o = self.drop_with(DropReason::UnexpectedPdu);
@@ -3180,7 +3335,7 @@ impl SnmpAgent {
             version,
             community: m.community.clone(),
         };
-        let limit = self.persona.limits.max_message_size;
+        let limit = self.message_limit(ctx.stream);
         let echo = self.echo_varbinds(&p.varbinds);
         let rid_tlv = self.rid_tlv(&p);
         let Some(grant) = grant else {
@@ -3195,6 +3350,7 @@ impl SnmpAgent {
                     error_index,
                 } => {
                     let pdu = PduOut {
+                        gen_err_above: None,
                         pdu_tag: PduType::Response.tag(),
                         rid_tlv,
                         error_status,
@@ -3228,24 +3384,29 @@ impl SnmpAgent {
                     Class::Response,
                 )
             }
-            PduType::GetBulk if version == Version::V1 => (
-                OpResult {
-                    error_status: es::GEN_ERR,
-                    error_index: 0,
-                    varbinds: echo.clone(),
-                    names: Vec::new(),
-                    reached_end: false,
-                    bulk: None,
-                },
-                Class::Response,
-            ),
+            PduType::GetBulk
+                if version == Version::V1
+                    && self.persona.errors.bulk_in_v1 != BulkInV1::Process =>
+            {
+                (
+                    OpResult {
+                        error_status: es::GEN_ERR,
+                        error_index: 0,
+                        varbinds: echo.clone(),
+                        names: Vec::new(),
+                        reached_end: false,
+                        bulk: None,
+                    },
+                    Class::Response,
+                )
+            }
             PduType::Set => {
                 self.stats.inc(StatCounter::SnmpInSetRequests);
                 self.stats.add(
                     StatCounter::SnmpInTotalSetVars,
                     u32::try_from(p.varbinds.len()).unwrap_or(u32::MAX),
                 );
-                if grant.access == Access::ReadOnly {
+                if grant.access == Access::ReadOnly && self.persona.writes.count_bad_community_use {
                     self.stats.inc(StatCounter::SnmpInBadCommunityUses);
                 }
                 let (r, accepted) = self.op_set(&p, version, grant, ctx);
@@ -3272,6 +3433,7 @@ impl SnmpAgent {
         let names = result.names.clone();
         let reached_end = result.reached_end;
         let pdu = PduOut {
+            gen_err_above: None,
             pdu_tag: PduType::Response.tag(),
             rid_tlv,
             error_status: result.error_status,
@@ -3470,8 +3632,10 @@ impl SnmpAgent {
             level,
             user_name: usm.user.clone(),
             context_name: Bytes::new(),
+            context_engine_id: Bytes::new(),
         };
         let pdu = PduOut {
+            gen_err_above: None,
             pdu_tag: PduType::Report.tag(),
             rid_tlv,
             error_status: 0,
@@ -3549,6 +3713,18 @@ impl SnmpAgent {
             event(self, ctx, plain_pdu.as_ref(), None, o);
             return;
         }
+        if self
+            .persona
+            .v3
+            .as_ref()
+            .is_some_and(|v| v.enforce_header_ranges)
+            && (msg.msg_max_size < 484 || msg.msg_id < 0)
+        {
+            self.stats.inc(StatCounter::SnmpInvalidMsgs);
+            let o = self.drop_with(DropReason::InvalidHeader);
+            event(self, ctx, plain_pdu.as_ref(), None, o);
+            return;
+        }
         let Some(usm) = msg.usm.clone().filter(|_| msg.security_model == 3) else {
             self.stats.inc(StatCounter::SnmpUnknownSecurityModels);
             let o = self.drop_with(DropReason::UnknownSecurityModel);
@@ -3564,21 +3740,35 @@ impl SnmpAgent {
             plain_pdu.as_ref().map(AnyPdu::pdu_type),
             Some(PduType::Response | PduType::Report | PduType::TrapV1 | PduType::TrapV2)
         );
-        let reportable = msg.flags & flags::REPORTABLE != 0 && confirmed;
-        let plain_rid = match &plain_pdu {
+        // With the privacy flag set the data is an encryptedPDU: nothing in it is read
+        // before decryption, even if it happens to be in clear.
+        let readable = plain_pdu
+            .as_ref()
+            .filter(|_| level != SecurityLevel::AuthPriv);
+        let reportable = confirmed
+            && (msg.flags & flags::REPORTABLE != 0
+                || (reports.ignore_reportable_flag && readable.is_some()));
+        let plain_rid = match readable {
             Some(AnyPdu::Standard(p)) => Some((p.request_id, p.request_id_raw.clone())),
             _ => None,
         };
+        // A trap is recorded here, whatever the security checks then make of it: its
+        // sender, not this engine, is authoritative for it.
+        let count_first = v3desc.count_unreportable_classes;
+        let mut recorded = false;
         if let Some(pdu @ AnyPdu::Standard(p)) = &plain_pdu {
             if p.pdu_type == PduType::TrapV2 {
                 self.notification(ctx, Version::V3, &usm.user, pdu);
                 self.stats.inc(StatCounter::SnmpInTraps);
-                let o = self.drop_with(DropReason::Notification);
-                event(self, ctx, plain_pdu.as_ref(), None, o);
-                return;
+                recorded = true;
             }
-            if matches!(p.pdu_type, PduType::Response | PduType::Report) {
-                let o = self.drop_with(DropReason::UnexpectedPdu);
+            let reason = match p.pdu_type {
+                PduType::TrapV2 => Some(DropReason::Notification),
+                PduType::Response | PduType::Report => Some(DropReason::UnexpectedPdu),
+                _ => None,
+            };
+            if !count_first && let Some(reason) = reason {
+                let o = self.drop_with(reason);
                 event(self, ctx, plain_pdu.as_ref(), None, o);
                 return;
             }
@@ -3767,6 +3957,14 @@ impl SnmpAgent {
                     .ok(),
                     _ => None,
                 };
+                // Nothing to decrypt is a decryption error; a payload that decrypts to
+                // something else than a scopedPDU may be treated differently.
+                let decrypted = decrypted.filter(|_| !ct.is_empty());
+                let garbled = decrypted.is_some();
+                let choice = match reports.garbled_plaintext {
+                    Some(c) if garbled => c,
+                    _ => reports.decryption_error,
+                };
                 let parsed = decrypted.and_then(|pt| {
                     let pt = Bytes::from(pt);
                     let (r, _anoms, _partial) = message::decode_scoped_pdu(
@@ -3778,11 +3976,17 @@ impl SnmpAgent {
                 });
                 match parsed {
                     Some(s) => s,
+                    None if garbled && reports.garbled_plaintext == Some(ReportChoice::Silence) => {
+                        self.stats.inc(StatCounter::SnmpInAsnParseErrs);
+                        let o = self.drop_with(DropReason::ReportSuppressed);
+                        event(self, ctx, None, None, o);
+                        return;
+                    }
                     None => {
                         report(
                             self,
                             ctx,
-                            reports.decryption_error,
+                            choice,
                             StatCounter::UsmStatsDecryptionErrors,
                             None,
                             SecurityLevel::NoAuthNoPriv,
@@ -3823,17 +4027,23 @@ impl SnmpAgent {
             p.pdu_type,
             PduType::Response | PduType::Report | PduType::TrapV2
         ) {
-            if p.pdu_type == PduType::TrapV2 {
-                self.notification(ctx, Version::V3, &usm.user, &pdu);
-            }
-            let o = self.drop_with(DropReason::UnexpectedPdu);
+            let reason = if p.pdu_type == PduType::TrapV2 {
+                if !recorded {
+                    self.notification(ctx, Version::V3, &usm.user, &pdu);
+                }
+                DropReason::Notification
+            } else {
+                DropReason::UnexpectedPdu
+            };
+            let o = self.drop_with(reason);
             event2(self, ctx, o);
             return;
         }
         let rid = Some((p.request_id, p.request_id_raw.clone()));
         let rep_level = SecurityLevel::NoAuthNoPriv;
         // Context engine id and context name.
-        let ce_ok = scoped.context_engine_id.as_ref() == engine_id.as_slice()
+        let ce_ok = v3desc.accept_any_context_engine_id
+            || scoped.context_engine_id.as_ref() == engine_id.as_slice()
             || (scoped.context_engine_id.is_empty() && v3desc.accept_empty_context_engine_id);
         if !ce_ok {
             self.stats.inc(StatCounter::SnmpUnknownPduHandlers);
@@ -3882,11 +4092,16 @@ impl SnmpAgent {
             level,
             user_name: usm.user.clone(),
             context_name: scoped.context_name.clone(),
+            context_engine_id: if v3desc.echo_context_engine_id {
+                scoped.context_engine_id.clone()
+            } else {
+                Bytes::new()
+            },
         };
         let echo = self.echo_varbinds(&p.varbinds);
         let rid_tlv = self.rid_tlv(&p);
         let req_max = usize::try_from(msg.msg_max_size.max(484)).unwrap_or(484);
-        let limit = self.persona.limits.max_message_size.min(req_max);
+        let limit = self.message_limit(ctx.stream).min(req_max);
         // VACM: level below the user's minimum.
         if level < min_level {
             match v3desc.access_denied {
@@ -3894,12 +4109,16 @@ impl SnmpAgent {
                     let o = self.drop_with(DropReason::AccessDenied);
                     event2(self, ctx, o);
                 }
-                AccessDenied::Respond { error_status } => {
+                AccessDenied::Respond {
+                    error_status,
+                    keep_error_index,
+                } => {
                     let pdu_out = PduOut {
+                        gen_err_above: None,
                         pdu_tag: PduType::Response.tag(),
                         rid_tlv,
                         error_status,
-                        error_index: 0,
+                        error_index: if keep_error_index { p.error_index } else { 0 },
                         varbinds: echo.clone(),
                         echo,
                         truncatable: None,
@@ -3965,7 +4184,9 @@ impl SnmpAgent {
         };
         let names = result.names.clone();
         let reached_end = result.reached_end;
+        let gen_err = self.persona.errors.bulk.over_msg_max_size == BulkOverflow::GenErr;
         let pdu_out = PduOut {
+            gen_err_above: result.bulk.and(gen_err.then_some(req_max)),
             pdu_tag: PduType::Response.tag(),
             rid_tlv,
             error_status: result.error_status,

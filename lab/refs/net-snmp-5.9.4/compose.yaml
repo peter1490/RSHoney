@@ -1,0 +1,63 @@
+# Lab reference: Net-SNMP snmpd 5.9.4 as packaged by Debian 13 (snmpd
+# 5.9.4+dfsg-2+deb13u1), built locally from a digest-pinned debian:trixie-slim and the
+# Debian snapshot archive of 2026-11-23 (see Dockerfile). The package's snmpd.conf, plus
+# the lab's communities and v3 users (rshlab.conf, rshlab-users.conf).
+#
+# Instance a (persona northwind): snmpd 10.231.23.10 (161/udp and 161/tcp).
+# Published on 127.0.0.1 only, through the gateway, TCP only:
+#   18230 -> snmpd:161/tcp
+# UDP is not forwarded: UDP is captured from a client container on the lab network
+# (capture/run.sh). Network "lab" is internal (no egress). Start with
+# lab/up.sh net-snmp-5.9.4.
+name: rshlab-net-snmp-5-9-4
+
+services:
+  snmpd:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    build: .
+    image: rshlab/net-snmp:5.9.4-dfsg-2-deb13u1
+    restart: "no"
+    hostname: nwt-mon01
+    domainname: northwind-trading.example
+    networks:
+      lab:
+        ipv4_address: 10.231.23.10
+        aliases: [snmp.northwind-trading.example]
+    healthcheck:
+      # A TCP connection to the agent: no SNMP message, so no counter moves.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/161"]
+      interval: 1h
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+      start_interval: 1s
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18230=snmpd:161"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18230:18230"
+    networks:
+      lab:
+        ipv4_address: 10.231.23.2
+      edge: {}
+    depends_on:
+      snmpd: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.23.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

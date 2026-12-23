@@ -61,6 +61,11 @@ pub enum DynamicRule {
         /// Emit the 11-octet form with the zone (else 8 octets, local time).
         with_zone: bool,
     },
+    /// The decoy's clock as C `ctime` prints it (`Wed Dec 23 20:56:06 2026`).
+    Ctime {
+        /// Offset from UTC in minutes.
+        utc_offset_minutes: i16,
+    },
     /// A value drawn uniformly in `[base - spread, base + spread]` at each read.
     Jitter {
         /// Centre.
@@ -118,8 +123,16 @@ pub struct TreeDescriptor {
     /// Registered objects (scalars and columns) for noSuchInstance classification.
     #[serde(default)]
     pub objects: Vec<Oid>,
+    /// Names that are noSuchInstance themselves while names below them are not (a table
+    /// registered as a whole, say).
+    #[serde(default)]
+    pub exact_objects: Vec<Oid>,
     /// Instances, in any order.
     pub instances: Vec<InstanceDesc>,
+    /// The snmpEngineID, in hex, that identifiers indexed by it were recorded with
+    /// (usmUserTable is). The agent presents those instances under its own engine id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_id: Option<String>,
 }
 
 impl TreeDescriptor {
@@ -187,6 +200,8 @@ pub struct ObjectStore {
     entries: Vec<Entry>,
     rules: Vec<DynamicRule>,
     objects: Vec<Oid>,
+    exact_objects: BTreeSet<Vec<u32>>,
+    engine_id: Vec<u8>,
 }
 
 fn parse_u64(s: &Scalar) -> Option<u64> {
@@ -353,7 +368,66 @@ impl ObjectStore {
         }
         let objects: BTreeSet<Oid> = desc.objects.iter().cloned().collect();
         store.objects = objects.into_iter().collect();
+        store.exact_objects = desc
+            .exact_objects
+            .iter()
+            .map(|o| o.arcs().to_vec())
+            .collect();
+        if let Some(h) = &desc.engine_id {
+            store.engine_id = parse_hex(h).map_err(|e| StoreError::Parse(e.to_string()))?;
+        }
         Ok((store, warnings))
+    }
+
+    /// This store with every identifier that carries the recorded engine id (as a
+    /// length-prefixed index) carrying `engine_id` instead. `None` when there is nothing
+    /// to change.
+    pub(crate) fn reindexed(&self, engine_id: &[u8]) -> Option<ObjectStore> {
+        if self.engine_id.is_empty() || self.engine_id == engine_id {
+            return None;
+        }
+        let index = |id: &[u8]| -> Vec<u32> {
+            std::iter::once(u32::try_from(id.len()).unwrap_or(u32::MAX))
+                .chain(id.iter().map(|&b| u32::from(b)))
+                .collect()
+        };
+        let (from, to) = (index(&self.engine_id), index(engine_id));
+        let mut changed = false;
+        let mut named: Vec<(Vec<u32>, Entry)> = Vec::with_capacity(self.entries.len());
+        for e in &self.entries {
+            let mut name = self.key(e).to_vec();
+            if let Some(at) = name.windows(from.len()).position(|w| w == from) {
+                let mut renamed = name.get(..at)?.to_vec();
+                renamed.extend_from_slice(&to);
+                renamed.extend_from_slice(name.get(at + from.len()..)?);
+                // An identifier that would not fit keeps its recorded form.
+                if u8::try_from(renamed.len()).is_ok() {
+                    name = renamed;
+                    changed = true;
+                }
+            }
+            named.push((name, *e));
+        }
+        if !changed {
+            return None;
+        }
+        named.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = ObjectStore {
+            arcs: Vec::with_capacity(self.arcs.len()),
+            values: self.values.clone(),
+            entries: Vec::with_capacity(named.len()),
+            rules: self.rules.clone(),
+            objects: self.objects.clone(),
+            exact_objects: self.exact_objects.clone(),
+            engine_id: engine_id.to_vec(),
+        };
+        for (name, mut e) in named {
+            e.arc_off = u32::try_from(out.arcs.len()).ok()?;
+            e.arc_len = u8::try_from(name.len()).ok()?;
+            out.arcs.extend_from_slice(&name);
+            out.entries.push(e);
+        }
+        Some(out)
     }
 
     /// Number of instances.
@@ -424,6 +498,9 @@ impl ObjectStore {
     /// Whether a get on `oid` (which has no instance) is noSuchInstance rather than
     /// noSuchObject.
     pub fn is_known_object(&self, oid: &[u32], infer_from_instances: bool) -> bool {
+        if self.exact_objects.contains(oid) {
+            return true;
+        }
         // Declared registration points: any declared object that is a prefix of the name.
         let pos = self.objects.partition_point(|o| o.arcs() <= oid);
         for o in self.objects.get(..pos).unwrap_or(&[]).iter().rev().take(64) {
@@ -512,6 +589,8 @@ mod tests {
             format: TREE_FORMAT.into(),
             source: "test".into(),
             objects: vec![],
+            exact_objects: vec![],
+            engine_id: None,
             instances: vec![
                 inst("1.3.6.1.2.1.2.2.1.2.3", 3),
                 inst("1.3.6.1.2.1.1.1.0", 1),
@@ -541,6 +620,8 @@ mod tests {
             format: TREE_FORMAT.into(),
             source: "test".into(),
             objects: vec![],
+            exact_objects: vec![],
+            engine_id: None,
             instances: vec![inst("1.3.6", 1), inst("1.3.6", 2)],
         };
         assert!(matches!(

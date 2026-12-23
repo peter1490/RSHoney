@@ -64,6 +64,7 @@ All versions below were read from the running software, not from the image tags 
 | `inetutils-telnetd-2.6` | Debian `inetutils-telnetd=2:2.6-3+deb13u3`; BusyBox 1.37.0 telnetd, `busybox:1.37.0-uclibc@sha256:7aa3d3c5…b072` | inetutils 18200; BusyBox 18205 |
 | `dovecot-2.4.1` | Debian Dovecot `1:2.4.1+dfsg1-6+deb13u7` (IMAP and POP3) | mail.northwind-trading.example imap 18210, imaps 18211, pop3 18212, pop3s 18213 |
 | `krb5-kdc-1.21.3` | Debian MIT Kerberos `krb5-kdc=1.21.3-5+deb13u2`, five KDC configurations | kdc01 18220 (TCP); UDP and the other four only on the lab network |
+| `net-snmp-5.9.4` | Debian `snmpd=5.9.4+dfsg-2+deb13u1` | nwt-mon01.northwind-trading.example 18230 (TCP); UDP only on the lab network |
 | `strongswan-6.0.1` | Debian strongSwan `6.0.1-6+deb13u7`, IKEv1 and IKEv2 | network 10.231.24.0/24 only; charon needs `NET_ADMIN` in its own namespace, so it has a `run.sh` instead of a compose file and `lab/up.sh` does not start it |
 
 Full digests are in each `compose.yaml`. The Debian-built images use

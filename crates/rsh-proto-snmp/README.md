@@ -58,8 +58,16 @@ let (names, report) = mib::parse_mibs([("IF-MIB.txt", bytes)], &mib::MibLimits::
 Lower layers are public for tools and tests: `ber` (codec), `message` (v1/v2c/v3 framing),
 `usm` (keys, HMAC, ciphers), `value`, `oid`, `view`, `stats`, `limits`.
 
-`examples/udp_agent.rs` drives the agent from a tokio UDP socket and prints events as JSON:
+`examples/udp_agent.rs` drives the agent from a tokio UDP socket and a TCP listener on the
+same address and prints events as JSON:
 `cargo run --example udp_agent -- <persona.yaml> <tree.yaml> [127.0.0.1:1161]`.
+
+## Captured persona
+
+`tests/fixtures/captured-net-snmp-5.9.4/` is net-snmp `snmpd` 5.9.4+dfsg-2+deb13u1 as Debian
+13 packages it: `persona.yaml`, `tree.yaml` (3133 instances) and the recorded conversation.
+`PROVENANCE.md` there says how it was captured, what was changed and what to edit before
+deploying it. The lab reference and the capture tools are in `lab/refs/net-snmp-5.9.4/`.
 
 ## Modules
 
@@ -96,15 +104,15 @@ range and returns warnings.
 | `unknown_community` | `silence` or `respond {error_status, error_index}`. |
 | `views` | Named views: list of `{subtree, mask (hex or null), included}`. |
 | `encoding` | `lengths` per element (message, pdu, varbind_list, varbind, field, v3 parts): `minimal`, `{at_least: n}` (long form for ≥128), `{always: n}`. `integers` per field: `minimal` or `{min_octets: n}`. `values`: length, integer, unsigned (`leading_zero`, `min_octets`), oid (`empty: zero_length/zero_dot_zero`, `single_arc`). `echo`: `raw` or `reencode` for request id, names, values, msg id. |
-| `decoding` | Tolerance per deviation (`accept`/`reject`): non-minimal length/integer/sub-identifier, zero-length integer/OID, integer overflow, negative unsigned, sub-identifier overflow, NULL with content, trailing and inner trailing bytes; `max_length_octets`, `max_oid_arcs`. |
-| `limits` | `max_message_size` (answers), `max_request_size` (larger requests dropped unread), `max_varbinds`. |
-| `errors` | `too_big` (which varbinds a tooBig carries, v1/v2), `v1_counter64` (`skip`/`send`), `malformed` (`silence`/`gen_err`), `bulk_in_v1`, `bulk` (`max_repetitions_cap`, `max_varbinds`, `stop_when_all_end`, `truncation: varbind/repetition`, `negative: clamp/gen_err/silence`), `missing.infer_from_instances` (noSuchObject vs noSuchInstance), `zero_request_id`. |
-| `writes` | `mode: refuse/overlay`, `writable` subtrees, error codes `{v1, v2}` for `denied`, `refused`, `no_such`, `wrong_type`, `wrong_length`, `overlay_full`. Overlays are per source IP and never touch the shared tree. `rows` (default empty): creatable tables `{entry, status_column, columns: [{column, value_type, required}], max_index_arcs, inconsistent_value, wrong_value, no_creation}`. RowStatus createAndGo, createAndWait, active, notInService and destroy act on the source's overlay; created rows show in gets and walks of that source only. |
+| `decoding` | Tolerance per deviation (`accept`/`reject`): non-minimal length/integer/sub-identifier, zero-length integer/OID, integer overflow, negative unsigned, sub-identifier overflow, NULL with content, trailing and inner trailing bytes, `varbind_trailing_bytes` (a third element in a varbind), `unknown_value_type`; `max_length_octets`, `max_integer_octets`, `max_oid_arcs`. |
+| `limits` | `max_message_size` (answers), `max_request_size` (larger requests dropped unread), `max_varbinds`, `max_stream_message_size` (answers over TCP). |
+| `errors` | `too_big` (which varbinds a tooBig carries, v1/v2; `community_overflow: too_big/silence` for a v1/v2c answer that does not fit a datagram), `v1_counter64` (`skip`/`send`), `malformed` (`silence`/`gen_err`), `bulk_in_v1` (`silence`/`gen_err`/`process`), `bulk` (`max_repetitions_cap`, `max_varbinds`, `stop_when_all_end`, `stop_ignores_last_repeater`, `truncate: varbind/repetition`, `negative: clamp/gen_err/silence`, `max_repeater_varbinds` shared by the repeaters, `over_msg_max_size: truncate/gen_err`), `missing.infer_from_instances` (noSuchObject vs noSuchInstance), `zero_request_id`, `null_set_value`, `v1_error_index` (`first`/`last` failing name). |
+| `writes` | `mode: refuse/overlay`, `writable` subtrees, error codes `{v1, v2}` for `denied`, `refused`, `no_such`, `wrong_type`, `wrong_length`, `wrong_value`, `overlay_full`; `no_such_in` subtrees where a missing instance is `no_such`, `no_such_elsewhere` otherwise; `constraints` (`integer` range, `printable` text); `fail` (names a set fails on with a given error, `missing: true` also without an instance); `empty_set_succeeds`; `count_bad_community_use`. Overlays are per source IP and never touch the shared tree. `rows` (default empty): creatable tables `{entry, status_column, columns: [{column, value_type, required, default}], max_index_arcs, inconsistent_value, wrong_value, no_creation, unknown_column}`. RowStatus createAndGo, createAndWait, active, notInService and destroy act on the source's overlay; created rows show in gets and walks of that source only. |
 | `timing` | `response`, `report`, `set` delay distributions (`fixed {us}`, `uniform {min_us,max_us}`, `empirical {samples_us}`), `per_varbind_us`. |
 | `notifications` | `inform: acknowledge/silence`. Traps are recorded, never answered. `send` (default empty): scheduled notifications `{to, version: v1/v2c/v3, community (v1/v2c), v3: {user, level, context, receiver_engine_id} (v3), kind: trap / {inform: {timeout_ms, retries}}, after_secs, every_secs, count, trap_oid, v1: {enterprise, agent_addr, generic, specific}, varbinds: [{oid, raw}], uptime_instance, trap_oid_instance}`. Varbinds without `raw` take their value from the tree, and are left out when the tree has none. `max_outstanding_informs` defaults to 16. A v3 message takes the protocols and keys of the named `v3.users` entry. A trap is secured for this engine. An inform is secured for the receiver: unless `receiver_engine_id` is set, its engine id is discovered and its clock taken from its reports (RFC 3414 §4), at most 3 extra sendings per inform; each resending has a new msgID. Informs need a pass phrase or a master key (a localized key is bound to one engine). |
-| `v3` | `engine_id` (`{literal: {hex}}` or `{derived: {prefix_hex, octets, seed_fact}}` = prefix ‖ SHA-256("rsh-proto-snmp/engine-id" ‖ fact)[..octets]), `engine_boots`, `engine_time_clock`, `max_message_size`, `time_window_secs`, offered `auth_protocols`/`priv_protocols`, `users` (name, auth/privacy `{protocol, key}` with key `{password}`, `{master: {hex}}`, `{localized: {hex}}` or `from_policy`; `min_level`; views), `contexts`, `accept_empty_context_engine_id`, `reports` (report/silence per case; level of notInTimeWindow reports; request id when unreadable), `access_denied`. |
+| `v3` | `engine_id` (`{literal: {hex}}` or `{derived: {prefix_hex, octets, seed_fact}}` = prefix ‖ SHA-256("rsh-proto-snmp/engine-id" ‖ fact)[..octets]), `engine_boots`, `engine_time_clock`, `max_message_size`, `time_window_secs`, offered `auth_protocols`/`priv_protocols`, `users` (name, auth/privacy `{protocol, key}` with key `{password}`, `{master: {hex}}`, `{localized: {hex}}` or `from_policy`; `min_level`; views), `contexts`, `accept_empty_context_engine_id`, `accept_any_context_engine_id`, `echo_context_engine_id`, `enforce_header_ranges`, `count_unreportable_classes`, `reports` (report/silence per case; `garbled_plaintext`; `ignore_reportable_flag`; level of notInTimeWindow reports; request id when unreadable), `access_denied` (`keep_error_index`). |
 | `stats_initial` | Starting values of statistics counters (snake_case names). |
-| `safety` | `amplification {max_factor, allowance_bytes, allow_exceed}`, `rate {per_source, global, over_budget: silence/{delay: {max_delay_ms}}}`, `max_sources`, `source_idle_secs`, `max_pending`, `overlay {max_sources, max_entries_per_source, max_value_len, ttl_secs}`, `max_walk_samples`, `max_scan_per_request`, `max_event_oids`, `stream {idle_secs, max_connection_secs, max_messages, max_delay_ms}` (SNMP over TCP). |
+| `safety` | `amplification {max_factor, allowance_bytes, allow_exceed}`, `rate {per_source, global, over_budget: silence/{delay: {max_delay_ms}}}`, `max_sources`, `source_idle_secs`, `max_pending`, `overlay {max_sources, max_entries_per_source, max_value_len, ttl_secs}`, `max_walk_samples`, `max_scan_per_request`, `max_event_oids`, `stream {idle_secs, max_connection_secs, max_messages, max_delay_ms}` (SNMP over TCP; also `max_request_size` and `wait_on_unfinished_header`). |
 
 The two fixtures `tests/fixtures/illustrative-*.persona.yaml` exercise every section with
 invented values (they are **not** product profiles).
@@ -128,6 +136,10 @@ Dynamic rules: `uptime {clock}`, `series {series, divisor}`, `template {template
 (`${fact}`, `$$` for `$`), `date_and_time {utc_offset_minutes, with_zone}`,
 `jitter {base, spread}`, `engine_id`, `engine_boots`, `engine_time`, `stat {counter}`.
 Static values are encoded once with the persona's value encoding; `raw` wins over it.
+`exact_objects` lists names that are noSuchInstance themselves while names below them are
+not. `engine_id` (hex, optional) says which engine id the identifiers indexed by it (as
+`usmUserTable` is) were recorded with: the agent presents them under its own. The dynamic
+rule `ctime {utc_offset_minutes}` renders a C `ctime` string.
 
 **Importer**: `import_walk` reads `snmpwalk -On` output (with or without `-Oe`; not `-Ot`,
 which drops the type), and the default output of a walk without MIBs (`iso.3.6.1…`). `import_walk_with_names` also reads textual identifiers
@@ -171,20 +183,37 @@ Credentials are `rsh_base::CapturedCredential`:
 
 ## What is verified, and against what
 
+* **net-snmp 5.9.4 `snmpd` (Debian 13), captured** (`tests/captured_netsnmp.rs`): 877
+  recorded requests and 6 after a restart go into the decoy at the recorded times and every
+  answer is compared element by element (v1, v2c, v3 discovery and each report with its
+  level, get/getnext/getbulk edges, tooBig, sets and their errors, RowStatus on
+  `vacmViewTreeFamilyTable`, malformed BER, TCP, the net-snmp tools' own bytes, a whole
+  walk); 31062 probed names get the same noSuchObject / noSuchInstance / value answer. A
+  second test changes one behaviour of the persona at a time and the replay must notice.
+  The same real clients, run against the reference and the decoy, agree in 44 of 44 cases
+  (`lab/refs/net-snmp-5.9.4/capture/compare.sh`; the normalisations are in `PROVENANCE.md`).
+* **net-snmp 5.9.4 as a notification originator** (`capture/notify.py`): a v2c inform is
+  acknowledged by a Response with its request id whatever its community or error status, a
+  v3 inform only at its own security level and msgID, and the contextEngineID of traps and
+  informs is the sender's engine id. The agent does the same; this was compared by reading
+  the captured exit statuses, not by running both against one receiver.
 * **Codec / USM**: RFC 3414 A.3.1/A.3.2 key localisation, RFC 2104/2202/4231 HMAC,
   NIST SP 800-38A F.3.13/15/17 CFB-AES, FIPS 81 DES-CBC, X.690 §8.19.5 OID example.
 * **net-snmp 5.6.2.1 (installed locally, on an earlier development machine; the test skips
   where the tools are missing)**: full `snmpwalk`/`snmpbulkwalk` over v1, v2c, v3 MD5/DES and
   SHA/AES-128, compared instance by instance with the tree; wrong password refused.
 * **net-snmp 5.9 (container `rsh-proto-snmp-netsnmp:1`, alpine + net-snmp-tools)**: bulk
-  walks with SHA-224/256/384/512 and AES-128/192/256, which confirms the Blumenthal key
-  extension for AES-192/256 matches net-snmp; `snmpset` creating, refusing and destroying
-  rows (it names the persona's error statuses); `snmpset`, `snmpwalk` and an authPriv
-  `snmpbulkwalk` over TCP; and textual walks, with and without MIBs, imported back to the
-  same objects as the numeric walk, through the map `snmptranslate -Tz` prints.
-* **MIB reader against net-snmp** (same container): over the 65 MIB files it ships, all 2636
-  names `snmptranslate -Tz` prints resolve to the same identifiers (36 of them only as
-  `Module::name`, because modules disagree on the bare name).
+  walks with SHA-224/256/384/512 and AES-128/192/256 (Blumenthal key extension);
+  `snmpset` creating, refusing and destroying rows (it names the persona's error statuses);
+  `snmpset`, `snmpwalk` and an authPriv `snmpbulkwalk` over TCP; and textual walks, with
+  and without MIBs, imported back to the same objects as the numeric walk, through the map
+  `snmptranslate -Tz` prints.
+* **net-snmp 5.9.4 client (container `rsh-proto-snmp-client:1`)**: AES-192 and AES-256 with
+  the Reeder key extension (`AES-192-C`, `AES-256-C`), and that the Blumenthal ciphers are
+  refused for those users.
+* **MIB reader against net-snmp** (same container as the 5.9 walks): over the 65 MIB files it
+  ships, all 2636 names `snmptranslate -Tz` prints resolve to the same identifiers (36 of
+  them only as `Module::name`, because modules disagree on the bare name).
 * **net-snmp 5.9.5.2 `snmptrapd` (container `rsh-proto-snmp-trapd:1`)**: decodes the
   scheduled v1 trap, v2c trap and inform and the authPriv (SHA-1, AES-128) v3 trap and
   inform; it answers the discovery, and its acknowledgements settle both informs (Linux
@@ -193,36 +222,45 @@ Credentials are `rsh_base::CapturedCredential`:
 * **RFC 2579** state table of RowStatus (`tests/rows.rs`), RFC 3416 trap and inform layout
   and retries (`tests/notifications.rs`), stream bounds (`tests/stream.rs`).
 * The container tests run only when their image is present.
-* Behaviour against **real devices is not verified**: there is no captured product persona.
-  The fixtures are invented and marked `UNVERIFIED`.
+* The other personas and trees under `tests/fixtures/` are invented and marked `UNVERIFIED`.
+  No network device is captured: net-snmp on Linux is the one captured product.
 
 ## Assumed, not verified
 
-* Reeder (`aes192-reeder`/`aes256-reeder`) and 3DES key derivations follow the drafts as
-  understood; no interoperable peer was available to check them.
-* Second field of the hashcat line is the msgID (tools ignore it, as far as known).
-* Report security levels (notInTimeWindow at authNoPriv, others noAuthNoPriv), and RFC 3412
-  never-report rules for Response/Report/Trap PDUs.
+* The 3DES key derivation follows the draft as understood: net-snmp 5.9.4 offers no 3DES,
+  so there was no peer to check it.
+* The second field of the hashcat line is the msgID (the field is taken to be ignored by
+  the crackers; none was run).
+* In the captured persona: the bounds of 8 length and integer octets are read from
+  net-snmp's `asn1.c`, not all probed, and the 1 MiB bound on TCP answers is the platform's.
+  Only SHA, SHA-256, AES-128 and AES-256 users were put to the reference.
+* RowStatus was observed on `vacmViewTreeFamilyTable` only. Other tables of a descriptor
+  follow RFC 2579 as read, with the persona's error codes.
+* noSuchObject vs noSuchInstance for an imported tree without registration points is
+  inferred from its instances (`missing.infer_from_instances`); the captured tree has the
+  points net-snmp showed.
+
+## Design choices that differ from a real agent
+
+* The reflection cap trims large answers (`safety.amplification`): the captured reference
+  sends up to 64 KiB to any source. Rate limits likewise. In stream mode the cap is skipped,
+  because TCP cannot be spoofed.
+* Some v3 get-bulk requests with a small `msgMaxSize` leave net-snmp 5.9.4 looping; the
+  decoy answers them.
 * `AuthPolicy` futures are polled once (sans-IO); a policy that is not immediately ready
   rejects with reason `policy_not_ready`.
-* noSuchObject vs noSuchInstance inference from declared objects or sibling instances.
-* RowStatus transitions and their error codes follow RFC 2579 as read; each code comes from
-  the persona. Not checked against a real agent, and neither is how a real agent treats a
-  stream. In stream mode the reflection cap is skipped, because TCP cannot be spoofed.
-* A v2c inform is acknowledged by any Response with its request id from the receiver's
-  address; the community of that Response is not checked. A v3 inform needs a Response at its
-  own security level, from the learned engine, with a msgID the agent drew.
-* A notification's contextEngineID is the agent's own engine id (RFC 3413 §3.3).
-* Textual names resolve through the supplied map (the three roots `iso`, `ccitt` and
-  `joint-iso-ccitt` need none); index syntax beyond numeric and quoted strings is not
-  interpreted.
 
 ## Known gaps
 
 * No TSM/DTLS and no proxy forwarding.
+* The captured tree is a snapshot of a container: memory, storage and load figures do not
+  move, and addresses, sockets, processes and packages are those of the lab until edited.
+* `snmpSetSerialNo` and `ipAddressSpinLock`, which net-snmp draws at random when it starts,
+  keep their captured values.
 * The MIB reader takes names only: no types, index clauses or textual conventions. Textual
   indexes other than numbers and quoted strings (for example IMPLIED or display-hinted
-  indexes) therefore stay unresolved and are reported.
+  indexes) therefore stay unresolved and are reported; names resolve through the supplied map
+  (the three roots `iso`, `ccitt` and `joint-iso-ccitt` need none).
 * The stream entry point shares one agent behind a mutex; the integration crate owns the
   listener and limits the number of connections. A client that stops reading is dropped
   (`StreamEnd::WriteStalled`) after `safety.stream.idle_secs`.
@@ -237,4 +275,5 @@ cargo fmt --check
 # optional container peers (about 20 MB each):
 printf 'FROM alpine:3.21\nRUN apk add --no-cache net-snmp-tools\n' | docker build -t rsh-proto-snmp-netsnmp:1 -
 printf 'FROM alpine:3\nRUN apk add --no-cache net-snmp net-snmp-tools\n' | docker build -t rsh-proto-snmp-trapd:1 -
+docker build -t rsh-proto-snmp-client:1 ../../lab/refs/net-snmp-5.9.4/client
 ```

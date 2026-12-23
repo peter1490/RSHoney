@@ -91,6 +91,20 @@ pub struct DecodeOptions {
     pub inner_trailing_bytes: Tolerance,
     /// Largest number of sub-identifiers decoded in one identifier.
     pub max_oid_arcs: usize,
+    /// Integers with more content octets than this are refused whatever
+    /// `integer_overflow` says. `None`: up to 16 significant octets.
+    #[serde(default)]
+    pub max_integer_octets: Option<u8>,
+    /// Further elements inside a variable binding. `None`: as `inner_trailing_bytes`.
+    #[serde(default)]
+    pub varbind_trailing_bytes: Option<Tolerance>,
+    /// A value of a type SNMP does not define (kept as it came when accepted).
+    #[serde(default = "accepted")]
+    pub unknown_value_type: Tolerance,
+}
+
+fn accepted() -> Tolerance {
+    Tolerance::Accept
 }
 
 impl DecodeOptions {
@@ -111,6 +125,9 @@ impl DecodeOptions {
             trailing_bytes: Tolerance::Reject,
             inner_trailing_bytes: Tolerance::Reject,
             max_oid_arcs: crate::oid::SNMP_MAX_ARCS,
+            max_integer_octets: None,
+            varbind_trailing_bytes: None,
+            unknown_value_type: Tolerance::Accept,
         }
     }
 
@@ -130,6 +147,9 @@ impl DecodeOptions {
             trailing_bytes: Tolerance::Accept,
             inner_trailing_bytes: Tolerance::Accept,
             max_oid_arcs: crate::oid::SNMP_MAX_ARCS,
+            max_integer_octets: None,
+            varbind_trailing_bytes: None,
+            unknown_value_type: Tolerance::Accept,
         }
     }
 }
@@ -447,6 +467,18 @@ impl<'a> Cursor<'a> {
         Ok(tlv)
     }
 
+    /// Like [`Cursor::finish`] for the inside of a variable binding.
+    pub fn finish_varbind(&self, ctx: &mut DecodeCtx<'_>) -> Result<(), BerError> {
+        if self.pos < self.end {
+            let tol = ctx
+                .opts
+                .varbind_trailing_bytes
+                .unwrap_or(ctx.opts.inner_trailing_bytes);
+            ctx.note(AnomalyKind::InnerTrailingBytes, self.pos, tol)?;
+        }
+        Ok(())
+    }
+
     /// Checks that the region is exhausted; reports and applies the trailing-bytes rule
     /// otherwise.
     pub fn finish(&self, ctx: &mut DecodeCtx<'_>, outer: bool) -> Result<(), BerError> {
@@ -492,6 +524,13 @@ pub fn decode_integer(
             offset,
             ctx.opts.non_minimal_integer,
         )?;
+    }
+    if ctx
+        .opts
+        .max_integer_octets
+        .is_some_and(|max| content.len() > usize::from(max))
+    {
+        return Err(BerError::TooLarge(offset));
     }
     // Strip redundant sign octets so that long padded encodings of small values still decode.
     let negative = first & 0x80 != 0;
