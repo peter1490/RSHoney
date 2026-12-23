@@ -66,6 +66,9 @@ def read_env():
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 env[k] = v.strip("'")
+    # As compose does: a variable of the shell wins over the file. Otherwise a stack started with
+    # another image tag or bridge would be checked with the wrong ones.
+    env.update((k, v) for k, v in os.environ.items() if v and (k in env or k.startswith("RSH_")))
     return env
 
 
@@ -280,9 +283,15 @@ def attack():
     for protocol, s in sorted(found.items()):
         say(f"API session {s['id']}: {protocol}, decoy {s.get('decoy_id')}, source {s.get('source_ip')}, "
             f"{s.get('credential_count')} credential attempt(s)")
-    alerts = demolib.wait_for(
-        "alerts", lambda: api.get("/api/v1/alerts", limit=50, **{"from": started})["items"], 60, 2)
-    require(alerts, "no alert")
+    drill = {s["id"] for s in found.values()}
+
+    def alerted():
+        # By session, not by time: a repeated drill joins the alerts that are still open.
+        hits = [a for a in api.get("/api/v1/alerts", limit=200)["items"] if drill & set(a.get("sessions") or [])]
+        return hits if drill <= {s for a in hits for s in a["sessions"]} else None
+
+    alerts = demolib.wait_for("alerts", alerted, 60, 2)
+    require(alerts, "no alert names both sessions")
     say("API alerts: " + ", ".join(sorted({a.get("rule_id") or a.get("rule") or a.get("title", "?") for a in alerts})))
 
 

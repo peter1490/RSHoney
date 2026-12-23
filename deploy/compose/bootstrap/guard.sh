@@ -8,8 +8,9 @@
 #
 # Runs in the host's network namespace with NET_ADMIN only. Its own nftables
 # table, independent of Docker's rules: a drop there is final whatever Docker
-# accepts. Re-applied every 30 s (atomic, idempotent); left in place when the
-# service stops, so the farm stays shut in.
+# accepts. Looked at every 30 s and applied again (atomic) when it is missing or
+# changed, so its counts of dropped packets last; left in place when the service
+# stops, so the farm stays shut in.
 #
 # Fail-closed start, also after a reboot: the farm reads its configuration from a
 # volume in memory (compose.yaml, farm-run) that only this script fills, once the
@@ -62,7 +63,14 @@ table inet $TABLE {
 RULES
 }
 
+# The table as nft prints it, without its counts.
+shape() {
+  nft list table inet "$TABLE" 2>/dev/null | sed -E 's/counter packets [0-9]+ bytes [0-9]+/counter/'
+}
+
 apply
+applied="$(shape)"
+[ -n "$applied" ] || { printf 'guard: error: table inet %s is not there after applying it\n' "$TABLE" >&2; exit 1; }
 printf 'guard: table inet %s drops new connections from %s to anything outside it\n' "$TABLE" "$BRIDGE"
 hand_over
 trap 'exit 0' INT TERM
@@ -73,7 +81,12 @@ while :; do
   n=$((n + 1))
   if [ "$n" -ge 15 ]; then
     n=0
-    apply
+    # Only when it is gone or no longer what was applied: applying resets the counts of
+    # dropped packets.
+    if [ "$(shape)" != "$applied" ]; then
+      printf 'guard: table inet %s was missing or changed, applied again\n' "$TABLE"
+      apply
+    fi
   fi
   hand_over
 done

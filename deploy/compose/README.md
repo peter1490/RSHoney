@@ -112,8 +112,10 @@ compilation.
   `rshoney_guard_<bridge>`, that drops every new connection from the farm's
   bridge (`RSH_FARM_BRIDGE`, default `rsh-farm`) to anything else: the
   internet, the host itself, other Docker networks. Connections to the decoys'
-  published ports, and their replies, are not affected. It re-applies the
-  table every 30 s and leaves it in place when it stops. As a second layer, the
+  published ports, and their replies, are not affected. It looks at the table
+  every 30 s, puts it back when it is missing or changed, and leaves it in
+  place when it stops; its counters show how many connections it dropped since
+  the guard last started. As a second layer, the
   network has masquerading off, and the farm's DNS forwarder is an address
   nothing answers on (192.0.2.1): only the farm network's own names resolve,
   so lookups cannot carry data out either.
