@@ -118,6 +118,9 @@ pub enum Dir {
     Server,
 }
 
+/// How long the end of a connection is waited for after a write to it has failed.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// What happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -486,16 +489,19 @@ impl Probe {
         );
     }
 
-    /// Writes raw bytes.
+    /// Writes raw bytes. When the server has closed meanwhile, what it sent before that and
+    /// the close are recorded all the same: whether a write or a read notices first is chance.
     pub async fn send_raw(&mut self, bytes: &[u8]) -> ProbeResult<()> {
-        self.io
-            .write_all(bytes)
-            .await
-            .map_err(|e| ProbeError::Io(e.to_string()))?;
-        self.io
-            .flush()
-            .await
-            .map_err(|e| ProbeError::Io(e.to_string()))
+        let written = match self.io.write_all(bytes).await {
+            Ok(()) => self.io.flush().await,
+            Err(e) => Err(e),
+        };
+        let Err(e) = written else { return Ok(()) };
+        if !self.v_s.is_empty() {
+            let deadline = Instant::now() + CLOSE_WAIT;
+            while let Ok(Some(_)) = self.next_packet(deadline).await {}
+        }
+        Err(ProbeError::Io(e.to_string()))
     }
 
     /// Sends one message as a packet (encrypted once keys are in place).
