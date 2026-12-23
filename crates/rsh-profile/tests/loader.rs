@@ -208,6 +208,47 @@ fn signatures() {
 
 // --- Fidelity gate -----------------------------------------------------------------------------
 
+/// The gate of a bundle holds for one content, named by a digest. It has to be the same in
+/// every program: the lab, which measures, and the node, which refuses what was not measured,
+/// are built with different features of `serde_json`.
+#[test]
+fn published_measurements_apply_to_the_published_content() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+    let mut seen = 0;
+    for product in std::fs::read_dir(&root).expect("profiles") {
+        let product = product.expect("entry").path();
+        if !product.is_dir() {
+            continue;
+        }
+        for version in std::fs::read_dir(product).expect("versions") {
+            let dir = version.expect("entry").path().join("bundle");
+            if !dir.join("profile.yaml").is_file() {
+                continue;
+            }
+            let b = Bundle::load_dir(&dir, &LoadOptions::default()).expect("loads");
+            let at = dir.display();
+            let measured = b.spec().fidelity_gate.measured.as_ref();
+            let recorded = &measured.expect("measured").content_sha256;
+            assert_eq!(recorded, b.content_sha256(), "{at}");
+            seen += 1;
+        }
+    }
+    assert!(seen >= 4, "{seen} published bundles");
+}
+
+#[test]
+fn the_order_of_free_form_keys_does_not_change_the_content() {
+    let digest = |policy: &str| {
+        let profile = replace_in("profile.yaml", "connection_policy:\n", policy);
+        load_edited(&[("profile.yaml", Some(&profile))])
+            .content_sha256()
+            .to_owned()
+    };
+    let one = digest("connection_policy:\n  zz: { b: 1, a: [{ d: 1, c: 2 }] }\n  aa: 1\n");
+    let two = digest("connection_policy:\n  aa: 1\n  zz: { a: [{ c: 2, d: 1 }], b: 1 }\n");
+    assert_eq!(one, two);
+}
+
 #[test]
 fn fidelity_gate() {
     let profile = replace_in(

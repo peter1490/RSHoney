@@ -569,8 +569,10 @@ fn defaults(
     provenance: &IndexMap<String, String>,
     unknown: &[String],
 ) -> Result<Vec<String>, LabError> {
-    let persona = serde_json::to_value(persona)
+    let mut persona = serde_json::to_value(persona)
         .map_err(|e| LabError::Invalid(format!("the persona cannot be read back: {e}")))?;
+    // One order in every program, whatever the features `serde_json` is built with.
+    persona.sort_all_objects();
     // An entry names one field or several before its first colon.
     let named = |path: &str| {
         unknown

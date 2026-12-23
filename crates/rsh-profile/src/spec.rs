@@ -35,6 +35,17 @@ pub fn to_yaml<T: Serialize>(value: &T) -> Result<String, String> {
     String::from_utf8(out).map_err(|e| e.to_string())
 }
 
+/// Free-form JSON with the keys of every object in one order.
+///
+/// `serde_json` keeps the order of the file in a program where any dependency turns on its
+/// `preserve_order` feature, and sorts the keys in the others. The digest a fidelity gate is
+/// bound to covers these values, so a node must not read them in another order than the lab.
+fn sorted_json<'de, D: serde::Deserializer<'de>>(d: D) -> Result<serde_json::Value, D::Error> {
+    let mut value = serde_json::Value::deserialize(d)?;
+    value.sort_all_objects();
+    Ok(value)
+}
+
 fn is_false(b: &bool) -> bool {
     !*b
 }
@@ -64,7 +75,7 @@ pub struct ProfileSpec {
     #[serde(default)]
     pub surfaces: Vec<SurfaceSpec>,
     /// Passed through untouched to the engines (timeouts, limits, keep-alive policy…).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sorted_json")]
     pub connection_policy: serde_json::Value,
     pub fidelity_gate: FidelityGateSpec,
     /// Named encoders usable as template filters (`${req.path | my_html}`).
@@ -150,7 +161,7 @@ pub struct SurfaceSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_persona: Option<String>,
     /// Opaque engine options.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sorted_json")]
     pub options: serde_json::Value,
 }
 
@@ -1157,7 +1168,7 @@ pub struct DigestSpec {
 pub struct ExtSpec {
     /// Registered generator kind.
     pub kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sorted_json")]
     pub params: serde_json::Value,
 }
 
@@ -1942,7 +1953,7 @@ pub enum LineEndingSpec {
 pub struct HandlerRefSpec {
     /// `handlers/<name>.wasm`.
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sorted_json")]
     pub config: serde_json::Value,
 }
 
@@ -2097,7 +2108,7 @@ pub struct HandoffSpec {
     /// Target image, emulator or filesystem name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sorted_json")]
     pub params: serde_json::Value,
 }
 
@@ -2122,7 +2133,7 @@ pub struct SeededSpec {
     pub path: String,
     pub body: BodySpec,
     /// Opaque metadata for the virtual filesystem (mode, owner, times).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "sorted_json")]
     pub metadata: serde_json::Value,
 }
 
