@@ -2,7 +2,7 @@
 //! output.
 
 use crate::option::{IAC, SB, SE, Verb};
-use crate::persona::SubnegIac;
+use crate::persona::{SimpleFraming, SubnegIac};
 
 /// `START_TLS` option number and its `FOLLOWS` sub-command.
 const START_TLS: u8 = 46;
@@ -37,6 +37,12 @@ enum State {
     SbOption,
     SbData,
     SbIac,
+    /// Simple framing: the third byte of a three-byte sequence.
+    Third(u8),
+    /// Simple framing: `IAC SB` seen, the option byte next.
+    SimpleSb,
+    /// Simple framing: the window size bytes still to come.
+    Naws(u8),
 }
 
 /// Resumable decoder. Memory is bounded by `sb_max` plus one input chunk.
@@ -48,6 +54,7 @@ pub(crate) struct Decoder {
     sb_max: usize,
     sb_malformed: bool,
     iac_mode: SubnegIac,
+    framing: Option<SimpleFraming>,
     /// Stop decoding right after `IAC SB START_TLS FOLLOWS IAC SE` (TLS follows).
     pub stop_on_tls_follows: bool,
 }
@@ -62,6 +69,7 @@ impl Decoder {
             sb_max,
             sb_malformed: false,
             iac_mode: SubnegIac::EndAndProcess,
+            framing: None,
             stop_on_tls_follows: false,
         }
     }
@@ -73,8 +81,23 @@ impl Decoder {
     }
 
     /// Whether the decoder is inside a subnegotiation (for end-of-stream reporting).
+    pub fn with_framing(mut self, framing: Option<SimpleFraming>) -> Self {
+        self.framing = framing;
+        self
+    }
+
+    /// Forgets a command of which only part has arrived (not a subnegotiation).
+    pub fn abandon_command(&mut self) {
+        if matches!(self.state, State::Iac | State::Neg(_) | State::Third(_)) {
+            self.state = State::Data;
+        }
+    }
+
     pub fn in_subneg(&self) -> bool {
-        matches!(self.state, State::SbOption | State::SbData | State::SbIac)
+        matches!(
+            self.state,
+            State::SbOption | State::SbData | State::SbIac | State::SimpleSb | State::Naws(_)
+        )
     }
 
     /// Bytes of an unterminated subnegotiation held so far.
@@ -126,6 +149,15 @@ impl Decoder {
                     self.state = State::Data;
                     if b == IAC {
                         data.push(IAC);
+                    } else if let Some(f) = &self.framing {
+                        if f.two_byte_commands.contains(&b) {
+                            flush(&mut data, out);
+                            out.push(Token::Command(b));
+                        } else if b == SB {
+                            self.state = State::SimpleSb;
+                        } else {
+                            self.state = State::Third(b);
+                        }
                     } else if let Some(v) = Verb::from_byte(b) {
                         self.state = State::Neg(v);
                     } else if b == SB {
@@ -133,6 +165,35 @@ impl Decoder {
                     } else {
                         flush(&mut data, out);
                         out.push(Token::Command(b));
+                    }
+                }
+                State::Third(cmd) => {
+                    flush(&mut data, out);
+                    if let Some(v) = Verb::from_byte(cmd) {
+                        out.push(Token::Negotiate(v, b));
+                    }
+                    self.state = State::Data;
+                }
+                State::SimpleSb => {
+                    flush(&mut data, out);
+                    self.sb_option = b;
+                    self.sb_buf.clear();
+                    self.sb_dropped = 0;
+                    let naws = self.framing.as_ref().map_or(0, |f| f.naws_payload);
+                    if b == crate::option::TelnetOption::NAWS.0 && naws > 0 {
+                        self.state = State::Naws(naws);
+                    } else {
+                        // The rest of the subnegotiation is plain input.
+                        self.state = State::Data;
+                    }
+                }
+                State::Naws(left) => {
+                    self.sb_push(b);
+                    if left <= 1 {
+                        self.sb_end(false, out);
+                        self.state = State::Data;
+                    } else {
+                        self.state = State::Naws(left.saturating_sub(1));
                     }
                 }
                 State::Neg(v) => {
@@ -303,5 +364,75 @@ mod tests {
         let mut out = Vec::new();
         subneg_bytes(24, &[1], &mut out);
         assert_eq!(out, [IAC, SB, 24, 1, IAC, SE]);
+    }
+
+    /// The framing of BusyBox telnetd: three bytes for any command it does not know, seven for
+    /// a window size, two for `0xF0` to `0xF9`.
+    #[test]
+    fn simple_framing() {
+        use crate::persona::SimpleFraming;
+        let framing = SimpleFraming {
+            two_byte_commands: (240..=249).collect(),
+            naws_payload: 4,
+        };
+        let mut d = Decoder::new(64).with_framing(Some(framing));
+        let mut out = Vec::new();
+        for c in [
+            &b"a\xff\xffb\xff\xf6c\xff\xfd\x01d"[..],
+            b"\xff\xfa\x1f\x00P\x00\x18e",
+            b"\xff\xfa\x18vt\xff\xfb",
+        ] {
+            let mut at = 0;
+            while at < c.len() {
+                at += d.feed(&c[at..], &mut out).max(1);
+            }
+        }
+        let data: Vec<u8> = out
+            .iter()
+            .filter_map(|t| match t {
+                Token::Data(d) => Some(d.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        // The other subnegotiation's payload is data: only its three bytes are consumed.
+        assert_eq!(data, b"a\xffbcdevt");
+        assert!(out.contains(&Token::Command(246)));
+        // What is left of a command at the end of a read can be forgotten.
+        d.abandon_command();
+        let mut out = Vec::new();
+        d.feed(b"x", &mut out);
+        assert_eq!(out, vec![Token::Data(b"x".to_vec())]);
+    }
+
+    proptest::proptest! {
+        /// Any split of any bytes, in either framing: no panic, and the data never grows.
+        #[test]
+        fn any_split_is_safe(
+            chunks in proptest::collection::vec(proptest::collection::vec(proptest::num::u8::ANY, 0..80), 0..6),
+            simple in proptest::bool::ANY,
+        ) {
+            use crate::persona::SimpleFraming;
+            let framing = simple.then(|| SimpleFraming {
+                two_byte_commands: (240..=249).collect(),
+                naws_payload: 4,
+            });
+            let mut d = Decoder::new(16).with_framing(framing);
+            let total: usize = chunks.iter().map(Vec::len).sum();
+            let mut data = 0;
+            for c in &chunks {
+                let mut at = 0;
+                while at < c.len() {
+                    let mut out = Vec::new();
+                    at += d.feed(&c[at..], &mut out).max(1);
+                    for t in out {
+                        if let Token::Data(x) = t {
+                            data += x.len();
+                        }
+                    }
+                }
+            }
+            proptest::prop_assert!(data <= total);
+        }
     }
 }

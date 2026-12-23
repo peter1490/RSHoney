@@ -2,7 +2,7 @@
 //! timing. Runs on clean data (after `IAC` decoding).
 
 use crate::events::{LineEnd, LineFate};
-use crate::persona::{Echo, InputRules, NonPrintable, OverLong, Terminator};
+use crate::persona::{Echo, InputRules, NonPrintable, OverLong, Terminator, TtyRules};
 
 /// Settings the editor needs, borrowed from the persona.
 #[derive(Clone, Copy)]
@@ -13,11 +13,23 @@ pub(crate) struct EditorConfig<'a> {
     pub line_max: usize,
     pub over_long: &'a OverLong,
     pub max_gaps: usize,
+    /// Whether the newline is echoed when nothing else is.
+    pub newline_without_echo: bool,
+    /// The client performs `BINARY`.
+    pub binary: bool,
 }
 
 impl EditorConfig<'_> {
     fn accepts(&self, t: Terminator) -> bool {
         self.endings.contains(&t)
+    }
+
+    fn tty(&self) -> Option<&TtyRules> {
+        self.input.tty.as_ref()
+    }
+
+    fn echo_control(&self) -> bool {
+        self.tty().is_some_and(|t| t.echo_control)
     }
 }
 
@@ -43,10 +55,26 @@ pub(crate) enum Stop {
     Line(Completed),
     /// The line limit was hit with `over_long: disconnect`.
     Overflow,
+    /// A signal character: the pending line was thrown away.
+    Signal(u8),
+    /// An end-of-file character; `empty` when nothing was typed (since the last one held).
+    Eof { empty: bool, after_hold: bool },
 }
 
 #[derive(Default)]
 pub(crate) struct LineEditor {
+    /// Columns the echo of each byte of `buf` used.
+    widths: Vec<u8>,
+    /// Output column at which the pending line's echo starts (after the prompt).
+    column: u32,
+    /// Columns of the pending line that earlier reads had typed, and so already echoed.
+    earlier_columns: u32,
+    literal: bool,
+    stopped: bool,
+    held_echo: Vec<u8>,
+    held_eof: bool,
+    typed_since_eof: bool,
+    swallow_read: u64,
     buf: Vec<u8>,
     raw: Vec<u8>,
     raw_dropped: usize,
@@ -72,14 +100,39 @@ impl LineEditor {
         self.first_ms.is_some()
     }
 
+    /// Columns the echo of the pending line uses.
+    fn line_columns(&self) -> u32 {
+        self.widths.iter().map(|w| u32::from(*w)).sum()
+    }
+
+    /// The column the next line starts at: a prompt was written.
+    pub fn set_column(&mut self, column: u32) {
+        self.column = column;
+    }
+
+    /// Text echoed outside the line moved the cursor.
+    pub fn advance_column(&mut self, columns: u32) {
+        self.column = self.column.wrapping_add(columns);
+    }
+
+    /// A signal throws the line away, with what of its echo has not been written: the next
+    /// line starts after what earlier reads had echoed.
+    fn flush_signal(&mut self) {
+        let kept = self.earlier_columns.min(self.line_columns());
+        self.advance_column(kept);
+        self.reset();
+    }
+
     fn note_byte(&mut self, b: u8, read: u64, now_ms: u64, cfg: &EditorConfig<'_>) {
         match self.first_ms {
             None => {
+                self.earlier_columns = 0;
                 self.first_ms = Some(now_ms);
                 self.arrivals = 1;
                 self.last_read = read;
             }
             Some(_) if read != self.last_read => {
+                self.earlier_columns = self.line_columns();
                 self.arrivals = self.arrivals.saturating_add(1);
                 if self.gaps.len() < cfg.max_gaps {
                     let gap = now_ms.saturating_sub(self.last_ms);
@@ -105,6 +158,10 @@ impl LineEditor {
             (true, _) => LineFate::Truncated,
         };
         let edited = std::mem::take(&mut self.buf);
+        self.widths.clear();
+        self.column = 0;
+        self.literal = false;
+        self.held_eof = false;
         let binary = self.binary || std::str::from_utf8(&edited).is_err();
         let c = Completed {
             raw: std::mem::take(&mut self.raw),
@@ -141,6 +198,9 @@ impl LineEditor {
     /// Discards the current line (an interrupt).
     pub fn reset(&mut self) {
         self.buf.clear();
+        self.widths.clear();
+        self.literal = false;
+        self.held_eof = false;
         self.raw.clear();
         self.raw_dropped = 0;
         self.pending_cr = false;
@@ -153,26 +213,108 @@ impl LineEditor {
         self.first_ms = None;
     }
 
-    /// Erases the last character (an erase key or `IAC EC`).
-    pub fn erase_char(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
-        if self.buf.pop().is_some() && echo != Echo::None {
-            out.extend_from_slice(&cfg.input.erase_echo.0);
+    /// Columns the echo of `b` uses when it follows what is in the line.
+    fn width_of(&self, b: u8, cfg: &EditorConfig<'_>) -> u8 {
+        if cfg.tty().is_none() {
+            return 1;
+        }
+        let control = b < 0x20 || b == 0x7f;
+        match b {
+            b'\t' => {
+                let col = self.column.wrapping_add(self.line_columns());
+                u8::try_from(8 - col % 8).unwrap_or(8)
+            }
+            _ if control => {
+                if cfg.echo_control() {
+                    2
+                } else {
+                    0
+                }
+            }
+            _ => 1,
         }
     }
 
-    /// Erases the whole line (a kill key or `IAC EL`).
-    pub fn kill_line(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
-        let n = self.buf.len();
-        self.buf.clear();
-        if echo != Echo::None && n > 0 {
-            match &cfg.input.kill_echo {
-                Some(once) => out.extend_from_slice(&once.0),
-                None => {
-                    for _ in 0..n {
-                        out.extend_from_slice(&cfg.input.erase_echo.0);
-                    }
+    /// Writes the echo of one byte of the line.
+    fn echo_byte(b: u8, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        let is_printable = printable(b, cfg.input.high_bytes_printable);
+        match echo {
+            Echo::None => {}
+            Echo::Asterisks => {
+                if is_printable {
+                    out.push(b'*');
                 }
             }
+            Echo::Chars => {
+                if is_printable {
+                    out.push(b);
+                } else if cfg.echo_control() && (b < 0x20 || b == 0x7f) {
+                    out.extend_from_slice(&[b'^', b ^ 0x40]);
+                }
+            }
+        }
+    }
+
+    /// Takes back the columns of the last byte of the line.
+    fn pop_char(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) -> bool {
+        let Some(b) = self.buf.pop() else {
+            return false;
+        };
+        let w = self.widths.pop().unwrap_or(1);
+        if echo != Echo::None {
+            for _ in 0..w {
+                if b == b'\t' && cfg.tty().is_some() {
+                    out.push(8);
+                } else {
+                    out.extend_from_slice(&cfg.input.erase_echo.0);
+                }
+            }
+        }
+        true
+    }
+
+    /// Removes the last character, echoing its columns when echo is on.
+    pub fn erase_char(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        self.pop_char(echo, cfg, out);
+    }
+
+    /// Empties the line, echoing `kill_echo` or one `erase_echo` per column.
+    pub fn kill_line(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        if echo != Echo::None
+            && !self.buf.is_empty()
+            && let Some(once) = &cfg.input.kill_echo
+        {
+            out.extend_from_slice(&once.0);
+            self.buf.clear();
+            self.widths.clear();
+            return;
+        }
+        while self.pop_char(echo, cfg, out) {}
+    }
+
+    /// `VWERASE`: trailing non-word characters, then the word.
+    fn erase_word(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        let mut in_word = false;
+        while let Some(&c) = self.buf.last() {
+            let word = c.is_ascii_alphanumeric() || c == b'_';
+            if word {
+                in_word = true;
+            } else if in_word {
+                break;
+            }
+            self.pop_char(echo, cfg, out);
+        }
+    }
+
+    /// `VREPRINT`: the character, a newline, then the line.
+    fn reprint(&mut self, key: u8, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        if echo == Echo::None {
+            return;
+        }
+        Self::echo_byte(key, echo, cfg, out);
+        out.extend_from_slice(&cfg.input.echo_newline.0);
+        for &b in &self.buf {
+            Self::echo_byte(b, echo, cfg, out);
         }
     }
 
@@ -183,8 +325,11 @@ impl LineEditor {
         cfg: &EditorConfig<'_>,
         out: &mut Vec<u8>,
     ) -> Option<Stop> {
+        self.typed_since_eof = true;
         let is_printable = printable(b, cfg.input.high_bytes_printable);
         if !is_printable {
+            // An escape on its own is what a line-editing key sends, unless the product says
+            // it marks the input as binary.
             if b != 0x1b || cfg.input.escape_marks_binary {
                 self.binary = true;
             }
@@ -197,16 +342,15 @@ impl LineEditor {
             if matches!(cfg.over_long, OverLong::Disconnect { .. }) {
                 return Some(Stop::Overflow);
             }
+            if cfg.input.echo_beyond_limit {
+                Self::echo_byte(b, echo, cfg, out);
+            }
             return None;
         }
+        let w = self.width_of(b, cfg);
+        self.widths.push(w);
         self.buf.push(b);
-        if is_printable {
-            match echo {
-                Echo::Chars => out.push(b),
-                Echo::Asterisks => out.push(b'*'),
-                Echo::None => {}
-            }
-        }
+        Self::echo_byte(b, echo, cfg, out);
         None
     }
 
@@ -217,14 +361,33 @@ impl LineEditor {
         cfg: &EditorConfig<'_>,
         out: &mut Vec<u8>,
     ) -> Stop {
-        if echo != Echo::None || cfg.input.echo_newline_without_echo {
+        if echo != Echo::None || cfg.newline_without_echo {
             out.extend_from_slice(&cfg.input.echo_newline.0);
         }
         Stop::Line(self.finish(end, cfg.over_long))
     }
 
-    /// Feeds data from read number `read` (arrival timing) received at `now_ms`. Returns the
-    /// bytes consumed and what stopped the feed, if anything; echo goes to `out` (unescaped).
+    /// Ends the line at an end-of-file character, as at Enter.
+    pub fn end_by_eof(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) -> Stop {
+        self.end_line(LineEnd::Unterminated, echo, cfg, out)
+    }
+
+    /// Keeps the line, remembering that an end-of-file character was seen.
+    pub fn hold_eof(&mut self) {
+        self.held_eof = true;
+        self.typed_since_eof = false;
+    }
+
+    /// The newline a program writes when it stops reading a line that was not ended.
+    pub fn newline(&mut self, echo: Echo, cfg: &EditorConfig<'_>, out: &mut Vec<u8>) {
+        if echo != Echo::None || cfg.newline_without_echo {
+            out.extend_from_slice(&cfg.input.echo_newline.0);
+        }
+    }
+
+    /// Feeds bytes of one read; stops after the first byte that completes a line.
+    ///
+    /// Returns how many bytes were consumed and what stopped the editor.
     pub fn feed(
         &mut self,
         data: &[u8],
@@ -234,33 +397,97 @@ impl LineEditor {
         cfg: &EditorConfig<'_>,
         out: &mut Vec<u8>,
     ) -> (usize, Option<Stop>) {
-        for (i, &b) in data.iter().enumerate() {
+        let from = out.len();
+        let r = self.feed_inner(data, read, now_ms, echo, cfg, out);
+        if self.stopped {
+            // Output is stopped: what this call echoed waits for the start character.
+            let room = cfg
+                .line_max
+                .saturating_mul(4)
+                .saturating_sub(self.held_echo.len());
+            let new = out.get(from..).unwrap_or_default();
+            self.held_echo
+                .extend_from_slice(new.get(..new.len().min(room)).unwrap_or_default());
+            out.truncate(from);
+        }
+        r
+    }
+
+    fn feed_inner(
+        &mut self,
+        data: &[u8],
+        read: u64,
+        now_ms: u64,
+        echo: Echo,
+        cfg: &EditorConfig<'_>,
+        out: &mut Vec<u8>,
+    ) -> (usize, Option<Stop>) {
+        for (i, &raw) in data.iter().enumerate() {
             let used = i.saturating_add(1);
+            let b = if cfg.input.strip_high_bit_unless_binary && !cfg.binary {
+                raw & 0x7f
+            } else {
+                raw
+            };
             if self.swallow {
                 self.swallow = false;
-                if b == b'\n' || b == 0 {
+                let together = !cfg.input.cr_swallow_same_read_only || read == self.swallow_read;
+                if together && (b == b'\n' || b == 0) {
                     continue;
                 }
             }
             if self.pending_cr {
                 self.pending_cr = false;
                 if b == b'\n' && cfg.accepts(Terminator::Crlf) {
-                    self.note_byte(b, read, now_ms, cfg);
+                    self.note_byte(raw, read, now_ms, cfg);
                     return (used, Some(self.end_line(LineEnd::Crlf, echo, cfg, out)));
                 }
                 if b == 0 && cfg.accepts(Terminator::CrNul) {
-                    self.note_byte(b, read, now_ms, cfg);
+                    self.note_byte(raw, read, now_ms, cfg);
                     return (used, Some(self.end_line(LineEnd::CrNul, echo, cfg, out)));
                 }
-                // The CR was not a terminator: it is an ordinary control character.
                 if let Some(s) = self.add_char(b'\r', echo, cfg, out) {
                     return (used, Some(s));
                 }
             }
-            self.note_byte(b, read, now_ms, cfg);
+            self.note_byte(raw, read, now_ms, cfg);
+            if std::mem::take(&mut self.literal) {
+                if let Some(s) = self.add_char(b, echo, cfg, out) {
+                    return (used, Some(s));
+                }
+                continue;
+            }
+            if let Some(tty) = cfg.tty() {
+                if tty.start.contains(&b) {
+                    self.stopped = false;
+                    out.append(&mut self.held_echo);
+                    continue;
+                }
+                if tty.stop.contains(&b) {
+                    self.stopped = true;
+                    continue;
+                }
+                if tty.signals.iter().any(|s| s.byte == b) {
+                    self.flush_signal();
+                    return (used, Some(Stop::Signal(b)));
+                }
+                if tty.eof.contains(&b) {
+                    let after_hold = self.held_eof && !self.typed_since_eof;
+                    let empty = self.buf.is_empty() || after_hold;
+                    return (used, Some(Stop::Eof { empty, after_hold }));
+                }
+                if tty.literal_next.contains(&b) {
+                    self.literal = true;
+                    if echo == Echo::Chars && tty.echo_control {
+                        out.extend_from_slice(b"^\x08");
+                    }
+                    continue;
+                }
+            }
             if b == b'\r' {
                 if cfg.accepts(Terminator::Cr) {
-                    self.swallow = true;
+                    self.swallow = !(cfg.input.binary_cr_keeps_next && cfg.binary);
+                    self.swallow_read = read;
                     return (used, Some(self.end_line(LineEnd::Cr, echo, cfg, out)));
                 }
                 if cfg.accepts(Terminator::Crlf) || cfg.accepts(Terminator::CrNul) {
@@ -274,6 +501,12 @@ impl LineEditor {
                 continue;
             } else if cfg.input.kill.contains(&b) {
                 self.kill_line(echo, cfg, out);
+                continue;
+            } else if cfg.tty().is_some_and(|t| t.word_erase.contains(&b)) {
+                self.erase_word(echo, cfg, out);
+                continue;
+            } else if cfg.tty().is_some_and(|t| t.reprint.contains(&b)) {
+                self.reprint(b, echo, cfg, out);
                 continue;
             }
             if let Some(s) = self.add_char(b, echo, cfg, out) {
@@ -302,6 +535,12 @@ mod tests {
             high_bytes_printable: true,
             escape_marks_binary: false,
             binary_line_endings: None,
+            tty: None,
+            strip_high_bit_unless_binary: false,
+            cr_swallow_same_read_only: false,
+            binary_cr_keeps_next: false,
+            echo_beyond_limit: false,
+            drop_trailing_nul_per_read: false,
         }
     }
 
@@ -318,6 +557,8 @@ mod tests {
             line_max: max,
             over_long: over,
             max_gaps: 4,
+            newline_without_echo: rules.echo_newline_without_echo,
+            binary: false,
         };
         let mut e = LineEditor::default();
         let mut out = Vec::new();
@@ -342,7 +583,7 @@ mod tests {
     fn line(s: &Stop) -> &Completed {
         match s {
             Stop::Line(c) => c,
-            Stop::Overflow => panic!("overflow"),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -426,5 +667,106 @@ mod tests {
             Echo::Chars,
         );
         assert_eq!(s[0], Stop::Overflow);
+    }
+
+    fn tty_rules() -> InputRules {
+        use crate::persona::{SignalChar, TtyRules};
+        InputRules {
+            line_endings: vec![Terminator::Cr, Terminator::Lf],
+            erase: vec![0x7f],
+            tty: Some(TtyRules {
+                echo_control: true,
+                word_erase: vec![0x17],
+                reprint: vec![0x12],
+                literal_next: vec![0x16],
+                stop: vec![0x13],
+                start: vec![0x11],
+                eof: vec![0x04],
+                signals: vec![SignalChar {
+                    byte: 0x03,
+                    echo: HexBytes(b"^C".to_vec()),
+                }],
+                flush_mark: HexBytes::default(),
+                no_flush: false,
+            }),
+            ..rules(vec![])
+        }
+    }
+
+    fn feed_at(
+        e: &mut LineEditor,
+        rules: &InputRules,
+        column: Option<u32>,
+        read: u64,
+        data: &[u8],
+    ) -> (Option<Stop>, Vec<u8>) {
+        let cfg = EditorConfig {
+            input: rules,
+            endings: &rules.line_endings,
+            line_max: 64,
+            over_long: &OverLong::Truncate,
+            max_gaps: 4,
+            newline_without_echo: false,
+            binary: false,
+        };
+        if let Some(column) = column {
+            e.set_column(column);
+        }
+        let mut out = Vec::new();
+        let (_, stop) = e.feed(data, read, read * 10, Echo::Chars, &cfg, &mut out);
+        (stop, out)
+    }
+
+    /// A tab is erased by as many backspaces as it moved, counted from the column after the
+    /// prompt.
+    #[test]
+    fn tab_erase_counts_from_the_prompt() {
+        let r = tty_rules();
+        for (typed, backspaces) in [(&b"\t"[..], 6), (b"a\t", 5), (b"ab\t", 4), (b"a\tb\t", 7)] {
+            let mut e = LineEditor::default();
+            feed_at(&mut e, &r, Some(18), 1, typed);
+            let (_, out) = feed_at(&mut e, &r, None, 2, b"\x7f");
+            assert_eq!(out, vec![8u8; backspaces], "{typed:?}");
+        }
+    }
+
+    /// After a signal the next line starts after what earlier reads had echoed, and after the
+    /// signal's own echo.
+    #[test]
+    fn signals_move_the_column_by_what_was_written() {
+        let r = tty_rules();
+        let mut e = LineEditor::default();
+        feed_at(&mut e, &r, Some(18), 1, b"ab");
+        let (stop, _) = feed_at(&mut e, &r, None, 2, b"cd\x03");
+        assert_eq!(stop, Some(Stop::Signal(3)));
+        e.advance_column(2);
+        feed_at(&mut e, &r, None, 3, b"\t");
+        let (_, out) = feed_at(&mut e, &r, None, 4, b"\x7f");
+        assert_eq!(out, vec![8u8; 2]);
+    }
+
+    #[test]
+    fn terminal_keys() {
+        let r = tty_rules();
+        let mut e = LineEditor::default();
+        let (_, out) = feed_at(&mut e, &r, Some(0), 1, b"ab\x16\x03\x7f");
+        assert_eq!(out, b"ab^\x08^C\x08 \x08\x08 \x08");
+        let (_, out) = feed_at(&mut e, &r, None, 2, b"\x17");
+        assert_eq!(out, b"\x08 \x08\x08 \x08");
+        // Stopped output is held until the start character.
+        let (_, out) = feed_at(&mut e, &r, None, 3, b"\x13cd");
+        assert!(out.is_empty());
+        let (_, out) = feed_at(&mut e, &r, None, 4, b"\x11e");
+        assert_eq!(out, b"cde");
+        let (_, out) = feed_at(&mut e, &r, None, 5, b"\x12");
+        assert_eq!(out, b"^R\r\ncde");
+        let (stop, _) = feed_at(&mut e, &r, None, 6, b"\x04");
+        assert_eq!(
+            stop,
+            Some(Stop::Eof {
+                empty: false,
+                after_hold: false
+            })
+        );
     }
 }

@@ -157,6 +157,7 @@ fn linemode_persona(slc: SlcAnswer) -> TelnetPersona {
         mode_mask: Some(0x03),
         slc,
         max_answers: 8,
+        defer_slc: false,
     });
     p.validate().expect("persona");
     p

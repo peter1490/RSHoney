@@ -100,6 +100,7 @@ fn all_options() -> TelnetPersona {
         mode_mask: Some(0x1b),
         slc: SlcAnswer::Ack,
         max_answers: 64,
+        defer_slc: false,
     });
     p.negotiation.charset = Some(CharsetRules {
         accept: vec!["UTF-8".into()],
@@ -236,6 +237,66 @@ fn noise() -> impl Strategy<Value = Vec<u8>> {
         Just(vec![0x08, 0x7f, 0x15]),
     ];
     prop::collection::vec(piece, 0..30).prop_map(|v| v.concat())
+}
+
+/// The personas compiled from the lab captures: the terminal keys, the simple framing and the
+/// negotiation rules they turn on.
+fn captured(dir: &str) -> TelnetPersona {
+    let path = format!(
+        "{}/tests/fixtures/{dir}/persona.yaml",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let yaml = std::fs::read_to_string(path).expect("captured persona");
+    serde_yaml_ng::from_str(&yaml).expect("captured persona parses")
+}
+
+/// What a terminal driver reacts to, among Telnet commands and subnegotiations.
+fn terminal_noise() -> impl Strategy<Value = Vec<u8>> {
+    let key = prop_oneof![
+        Just(0u8),
+        Just(3),
+        Just(4),
+        Just(9),
+        Just(10),
+        Just(13),
+        Just(0x11),
+        Just(0x12),
+        Just(0x13),
+        Just(0x15),
+        Just(0x16),
+        Just(0x17),
+        Just(0x1a),
+        Just(0x1c),
+        Just(0x7f),
+        Just(b'a'),
+        Just(b' '),
+        any::<u8>(),
+    ];
+    let piece = prop_oneof![
+        prop::collection::vec(key, 1..40),
+        noise(),
+        (251u8..=254, any::<u8>()).prop_map(|(v, o)| vec![IAC, v, o]),
+        (
+            prop_oneof![Just(31u8), Just(24), Just(34), Just(5)],
+            prop::collection::vec(any::<u8>(), 0..12)
+        )
+            .prop_map(|(o, d)| [vec![IAC, SB, o], d, vec![IAC, SE]].concat()),
+        Just(b"jsmith\r".to_vec()),
+        Just(b"-x\r".to_vec()),
+    ];
+    prop::collection::vec(piece, 0..24).prop_map(|v| v.concat())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 96, ..ProptestConfig::default() })]
+
+    #[test]
+    fn captured_personas_survive_terminal_noise(chunks in prop::collection::vec(terminal_noise(), 0..6), busybox in any::<bool>(), login in any::<bool>()) {
+        let p = captured(if busybox { "captured-busybox-telnetd-1.37.0" } else { "captured-inetutils-telnetd-2.6" });
+        let prefix: &[u8] = if login { b"jsmith\rNorthwind2026!\r" } else { b"" };
+        let (s, events) = run_case(p.clone(), prefix, chunks);
+        check_bounds(&p, &s, &events);
+    }
 }
 
 proptest! {

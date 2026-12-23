@@ -1,0 +1,101 @@
+# Compiled from captures of BusyBox 1.37.0 telnetd with BusyBox login.
+# See PROVENANCE.md for what each value rests on and what is not captured.
+identity:
+  hostname: nwt-cam01
+negotiation:
+  opening:
+    - send:
+        - do: echo
+        - do: naws
+        - will: echo
+        - will: sga
+  options:
+    echo: { local: accept, remote: accept }
+    sga: { local: accept, remote: accept }
+    naws: { local: ignore, remote: accept }
+  unlisted: { local: ignore, remote: ignore }
+  ttype_requests: 0
+  silent: true
+  framing:
+    two_byte_commands: [240, 241, 242, 243, 244, 245, 246, 247, 248, 249]
+    naws_payload: 4
+input:
+  line_endings: [cr, lf]
+  erase: [0x7f]
+  erase_echo: "08 20 08"
+  kill: [0x15]
+  non_printable: keep
+  echo_newline: "0d 0a"
+  cr_swallow_same_read_only: true
+  drop_trailing_nul_per_read: true
+  echo_beyond_limit: true
+  tty:
+    echo_control: true
+    word_erase: [0x17]
+    reprint: [0x12]
+    literal_next: [0x16]
+    stop: [0x13]
+    start: [0x11]
+    eof: [0x04]
+    signals:
+      - { byte: 0x03, echo: "5e43" }
+      - { byte: 0x1a, echo: "5e5a" }
+      - { byte: 0x1c, echo: "5e5c" }
+output:
+  bare_lf: crlf
+  bare_cr: as_is
+login:
+  steps:
+    - prompt: "nwt-cam01 login: "
+      field: username
+      echo: chars
+      eof: { with_text: hold, empty: disconnect, after_hold: disconnect }
+      signals:
+        - { byte: 0x03, action: disconnect }
+        - { byte: 0x1c, action: disconnect }
+    - prompt: "Password: "
+      field: password
+      echo: none
+      newline_without_echo: true
+      eof: { with_text: hold, empty: submit, after_hold: submit }
+      signals:
+        - { byte: 0x03, action: fail }
+        - { byte: 0x1c, action: disconnect }
+  failure: "Login incorrect\r\n"
+  failure_delay_ms: 3000
+  max_attempts: 3
+  restart_from: 0
+  username_from_environ: false
+  empty_username: reprompt
+  max_empty_usernames: 10
+  username_max: 61
+  username_first_word: true
+  echo_requires_will_echo: false
+  discard_typeahead: { username: true, failure: true }
+session:
+  input_mode: line
+  echo: chars
+commands:
+  ayt_raw: "ff ff f1"
+  interrupt_at_login: ignore
+  erase_commands: false
+limits:
+  line_max: 4095
+  over_long: { action: truncate }
+  subneg_max: 4096
+  negotiations_per_option: 256
+  negotiations_total: 4096
+  max_input_bytes: 1048576
+  session_secs: 3600
+  write_timeout_secs: 30
+  backend_queue: 64
+  backend_chunk: 1024
+  max_keystroke_gaps: 256
+  max_line_events: 1000
+  max_anomaly_events: 64
+  held_input_max: 65536
+timeouts:
+  login_secs: 60
+  login_from_prompt: true
+  login_text: "\r\r\nLogin timed out after 60 seconds\r\r\n"
+  idle_secs: 3600

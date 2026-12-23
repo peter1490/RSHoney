@@ -1,0 +1,89 @@
+# Lab reference: GNU inetutils telnetd 2.6 as packaged by Debian 13 (inetutils-telnetd
+# 2:2.6-3+deb13u3, started by inetutils-inetd with /bin/login of util-linux), built locally from a
+# digest-pinned debian:trixie-slim and the Debian snapshot archive of 2026-11-23 (see Dockerfile).
+# A second service of the same project is BusyBox 1.37.0 telnetd (Dockerfile.busybox), what
+# embedded devices run.
+#
+# Instance a (persona northwind): telnet   10.231.20.10 (inetutils), busybox 10.231.20.11
+# Published on 127.0.0.1 only, through the gateway:
+#   18200 -> telnet:23
+#   18205 -> busybox:23
+# Network "lab" is internal (no egress). Start with lab/up.sh inetutils-telnetd-2.6.
+name: rshlab-inetutils-telnetd-2-6
+
+services:
+  telnet:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    build: .
+    image: rshlab/inetutils-telnetd:2.6-3-deb13u3
+    restart: "no"
+    init: true
+    hostname: nwt-term01
+    domainname: northwind-trading.example
+    networks:
+      lab:
+        ipv4_address: 10.231.20.10
+        aliases: [term.northwind-trading.example]
+    healthcheck:
+      # Port 23 is listening; no session is opened (a session would take a pty).
+      test: ["CMD", "bash", "-c", "grep -q ':0017 00000000:0000 0A' /proc/net/tcp /proc/net/tcp6"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+
+  busybox:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    build:
+      context: .
+      dockerfile: Dockerfile.busybox
+    image: rshlab/busybox-telnetd:1.37.0-uclibc
+    restart: "no"
+    init: true
+    hostname: nwt-cam01
+    domainname: northwind-trading.example
+    networks:
+      lab:
+        ipv4_address: 10.231.20.11
+        aliases: [cam.northwind-trading.example]
+    healthcheck:
+      test: ["CMD", "sh", "-c", "grep -q ':0017 00000000:0000 0A' /proc/net/tcp /proc/net/tcp6"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
+      start_period: 60s
+      start_interval: 2s
+
+  gateway:
+    cap_drop: [NET_RAW]
+    ulimits: { core: { soft: 1, hard: 1 } }
+    image: alpine/socat:1.8.1.3@sha256:2443f596b9f49110a2c7de7d55cf64f5398caa1943b9552ff11469afab3137ed
+    entrypoint: ["/bin/sh", "/forward.sh"]
+    restart: "no"
+    environment:
+      FORWARDS: "18200=telnet:23 18205=busybox:23"
+    volumes:
+      - ../_shared/gateway/forward.sh:/forward.sh:ro
+    ports:
+      - "127.0.0.1:18200:18200"
+      - "127.0.0.1:18205:18205"
+    networks:
+      lab:
+        ipv4_address: 10.231.20.2
+      edge: {}
+    depends_on:
+      telnet: { condition: service_healthy }
+      busybox: { condition: service_healthy }
+
+networks:
+  lab:
+    labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" }
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config: [{ subnet: 10.231.20.0/24 }]
+  edge: { labels: { rshlab.checkout: "${RSHLAB_CHECKOUT:-}" } }

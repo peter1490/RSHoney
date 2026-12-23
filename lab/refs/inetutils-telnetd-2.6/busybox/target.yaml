@@ -1,0 +1,29 @@
+# Lab target (inetutils-telnetd-2.6, variant busybox) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh inetutils-telnetd-2.6; see lab/refs/inetutils-telnetd-2.6/README.md.
+ref: inetutils-telnetd-2.6
+variant: busybox
+description: "BusyBox 1.37.0 telnetd with BusyBox login, persona northwind camera (nwt-cam01)"
+product:
+  name: busybox-telnetd
+  version: "1.37.0"
+  image: "rshlab/busybox-telnetd:1.37.0-uclibc (local build, lab/refs/inetutils-telnetd-2.6/Dockerfile.busybox)"
+  base_image: busybox:1.37.0-uclibc@sha256:7aa3d3c53cc1ed823c6a5967ebaac87700a5b0766af45ff599dbca3506c8b072
+  os: "BusyBox (uclibc), container"
+  config: "telnetd -F -l /bin/login"
+  deployment:
+    compose: lab/refs/inetutils-telnetd-2.6/compose.yaml
+    service: busybox
+    network: rshlab-inetutils-telnetd-2-6_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_telnet: busybox:23
+host: nwt-cam01.northwind-trading.example
+services:
+  telnet: { host: "127.0.0.1", port: 18205 }
+facts:
+  hostname: nwt-cam01
+  fqdn: nwt-cam01.northwind-trading.example
+  domain: northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith, mlopez, deploy]
+  user_gecos: ["John Smith", "Maria Lopez", Deployment]
+  addresses: { server: "10.231.20.11", client_seen_by_server: "10.231.20.2" }

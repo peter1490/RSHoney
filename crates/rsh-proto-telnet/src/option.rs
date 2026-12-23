@@ -112,6 +112,7 @@ impl TelnetOption {
     pub const BINARY: Self = Self(0);
     /// `ECHO`.
     pub const ECHO: Self = Self(1);
+    pub const STATUS: Self = Self(5);
     /// `SUPPRESS-GO-AHEAD`.
     pub const SGA: Self = Self(3);
     /// `TERMINAL-TYPE`.
@@ -239,6 +240,13 @@ pub enum Answer {
     Refuse,
     /// Send nothing (some embedded stacks never answer).
     Ignore,
+    /// Answered positively every time and never kept as enabled: the client's `DO` gets
+    /// `WILL`, its `WILL` gets `DO`, again and again (a timing mark). The option's
+    /// `on_*_enabled` items are sent too.
+    Always,
+    /// No answer and no change of state, but the option's `on_*_enabled` items are sent
+    /// each time (a server that reacts to an option without agreeing to it).
+    Silent,
 }
 
 /// Which side of an option.
@@ -353,7 +361,8 @@ impl OptionTable {
                         o.changed = Some(true);
                     }
                     Answer::Refuse => o.reply = Some(negative(side)),
-                    Answer::Ignore => {}
+                    // Handled by the engine before the table is asked.
+                    Answer::Ignore | Answer::Always | Answer::Silent => {}
                 },
                 (QState::Yes, _) => {}
                 (QState::WantNo, false) => {

@@ -1,0 +1,33 @@
+# Lab target (inetutils-telnetd-2.6, variant A) in lab/corpus/FORMAT.md v1 form.
+# Start with lab/up.sh inetutils-telnetd-2.6; see lab/refs/inetutils-telnetd-2.6/README.md.
+# facts: identity-bearing values only (what the variability analysis binds varying bytes to).
+ref: inetutils-telnetd-2.6
+variant: A
+description: "GNU inetutils telnetd 2.6, persona northwind (nwt-term01.northwind-trading.example)"
+product:
+  name: inetutils-telnetd
+  version: "2.6"
+  package: "inetutils-telnetd 2:2.6-3+deb13u3"
+  image: "rshlab/inetutils-telnetd:2.6-3-deb13u3 (local build, lab/refs/inetutils-telnetd-2.6/Dockerfile)"
+  base_image: debian:trixie-20261123-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+  apt_snapshot: "snapshot.debian.org 20261123T000000Z"
+  os: "Debian GNU/Linux 13 (trixie), container"
+  login: "util-linux login 2.41.5 (PAM service \"remote\" absent, so the \"other\" stack applies)"
+  config: "inetd line enabled with update-inetd --enable telnet; tcpd wraps telnetd; syslogd running"
+  deployment:
+    compose: lab/refs/inetutils-telnetd-2.6/compose.yaml
+    service: telnet
+    network: rshlab-inetutils-telnetd-2-6_lab
+    published_via: "socat gateway; the server sees every client as the gateway address"
+    internal_telnet: telnet:23
+host: nwt-term01.northwind-trading.example
+services:
+  telnet: { host: "127.0.0.1", port: 18200 }
+facts:
+  hostname: nwt-term01
+  fqdn: nwt-term01.northwind-trading.example
+  domain: northwind-trading.example
+  organisation: "Northwind Trading Ltd"
+  users: [jsmith, mlopez, deploy]
+  user_gecos: ["John Smith", "Maria Lopez", Deployment]
+  addresses: { server: "10.231.20.10", client_seen_by_server: "10.231.20.2" }

@@ -91,8 +91,9 @@ Attack tools write everything at once and close, or reset. What they sent is sti
 
 ## Persona reference
 
-The fixtures under `tests/fixtures/illustrative-*.yaml` are complete, commented examples. Both
-are invented. Top-level sections:
+Two personas are compiled from captures of real servers (`tests/fixtures/captured-*`, see
+"Verified against a real system"). The fixtures under `tests/fixtures/illustrative-*.yaml` are
+complete, commented examples, both invented. Top-level sections:
 
 | Section | Contents |
 |---|---|
@@ -118,6 +119,28 @@ are invented. Top-level sections:
 | `commands` | `ayt` text; `interrupt_at_login: ignore\|restart\|disconnect`; optional `break_at_login` (absent: as `interrupt_at_login`); `erase_commands` (EC and EL) |
 | `limits` | `line_max`, `over_long: {action: truncate\|discard\|disconnect, text}`, `subneg_max`, `negotiations_per_option`, `negotiations_total` (every control sequence received), `max_input_bytes`, `session_secs`, `write_timeout_secs`, `backend_queue`, `backend_chunk`, `max_keystroke_gaps`, `max_line_events`, `max_anomaly_events`, `held_input_max`, `read_buffer` (default 4096), `close_grace_ms` (default 2000), `close_grace_bytes` (default 262144), `hang_up_ms` (default 100), `unserved_credentials_max` (default 64) |
 | `timeouts` | `login_secs` + `login_text`, `idle_secs` + `idle_text`, `session_idle_secs` + `session_idle_text` |
+
+### Fields a terminal-driver server needs
+
+Every field below has a default that keeps the behaviour without it.
+
+| Field | Meaning |
+|---|---|
+| `negotiation.opening` `await_negotiation: {answers, subnegotiations, max_ms}` | Wait until the client has answered these options (and, for those it agreed to, sent their subnegotiation); no `max_ms`: for ever. |
+| items `when: {local, not_local, remote, not_remote, send}` | Send only in this option state (nesting at most 3). |
+| item `deferred_slc` | The `SLC` acknowledgement held back by `linemode.defer_slc`. |
+| `negotiation.silent` | Never answer a negotiation. |
+| `negotiation.framing: {two_byte_commands, naws_payload}` | The parser of BusyBox `telnetd`: these commands are two bytes, `SB NAWS` takes exactly its payload, everything else consumes three bytes. |
+| `negotiation.ttype_cycle: {known, max_requests}` | Ask for terminal types until a known one or a repeat, as inetutils `telnetd` does. |
+| `negotiation.status: {suffixes}` | Answer `SB STATUS SEND` with the options in force, then these bytes. |
+| `negotiation.linemode.slc: {action: ack_supported}`, `defer_slc` | Acknowledge the client's `SLC` triplets with a level, later. |
+| option `local`/`remote`: `always`, `silent`; `close_on_local_enabled` | Reply each time without changing state; act without replying; `LOGOUT`. |
+| `input.tty: {echo_control, word_erase, reprint, literal_next, stop, start, eof, signals, flush_mark, no_flush}` | A canonical terminal: `^X` echo, column-exact tab erase counted from the prompt, `^W ^R ^V ^S ^Q ^D`, signal keys that flush the line and its echo (with `flush_mark`, e.g. `IAC DM`). |
+| `input.strip_high_bit_unless_binary`, `cr_swallow_same_read_only`, `binary_cr_keeps_next`, `echo_beyond_limit`, `drop_trailing_nul_per_read` | Terminal and server details, each observed on one reference. |
+| step `newline_without_echo`, `extra_newline_at`, `eof: {with_text, empty, after_hold}`, `signals: [{byte, action}]` | What a prompt does with Enter without echo, a line that filled the buffer, `^D` and signal keys. |
+| `login.before_first_prompt`, `failure_delay_spread_pct`, `final_failure`, `at_limit_delay_ms`, `max_empty_usernames`, `username_max`, `username_first_word`, `reject_username_prefix`, `discard_typeahead: {first_prompt, username, failure}` | The dialogue of `login`. Typeahead that is flushed is still recorded, passwords as refused credentials, and never used to log in. |
+| `commands.ayt_raw`, `commands.as_input: [{command, input, send}]` | `IAC AYT` answered with raw bytes; in-band commands that become terminal input. |
+| `timeouts.login_from_prompt` | The login limit runs from the first prompt. |
 
 `LINEMODE` `FORWARDMASK` (RFC 1184 §2.3) is persona data too: an `on_remote_enabled` item of
 `linemode` whose payload is `DO FORWARDMASK` and the mask (`hex: "fd02…"`; an `IAC` in the
@@ -185,59 +208,64 @@ It also carries counters and the end reason.
 
 ## Verified against a real system
 
+**Two reference servers**, built in `lab/refs/inetutils-telnetd-2.6/`, recorded conversation by
+conversation and replayed byte for byte by `tests/captured.rs`, with the captured client
+pauses; waits of the server over 800 ms (failure delays, the 60 s login limit) must be the
+server's too. Each fixture directory has a `PROVENANCE.md`.
+
+| Persona (`tests/fixtures/`) | Server | Replayed |
+|---|---|---|
+| `captured-inetutils-telnetd-2.6` | GNU inetutils `telnetd` 2.6 and util-linux `login`, Debian 13 | 98 scripted conversations, one session of the GNU `telnet` client, 9 `nmap -sV -sC` connections |
+| `captured-busybox-telnetd-1.37.0` | BusyBox 1.37.0 `telnetd` and `login` | 50 of 51 scripted conversations (`early-data` is a race of the real server, see its `PROVENANCE.md`), one client session, 3 nmap connections |
+
+Behaviour of these servers that is in the personas: negotiation order and what each step waits
+for, terminal-type cycling, `STATUS`, `LINEMODE` `MODE`/`SLC` with the GNU client, `BINARY`,
+in-band commands, the terminal driver's editing keys, signals and echo, flushed typeahead,
+login texts, delays, attempt and time limits, and how each takes a `NAWS` that was refused.
+
+Also checked:
+
 - **curl 8.7.1 `telnet://`** (`tests/interop.rs`, skipped when curl or its Telnet support is
-  missing). curl's own initial offers (`WILL/DO BINARY`, `WILL/DO SGA`) are answered by
-  policy. curl answers `SB TTYPE SEND` and `SB NEW-ENVIRON SEND`. `USER` from `NEW-ENVIRON`
-  fills the user-name step. Typed-ahead input is held through the opening. The login, the
-  scripted session and the clean close all work.
-- **GNU inetutils `telnet` 2.5** on a pseudo-terminal (`tests/inetutils.rs`, skipped without
-  it or `python3`). In linemode it offers its `SLC` list, takes the acknowledgement,
-  acknowledges the server's `MODE` and edits lines itself. With `-8` it negotiates `BINARY`
-  and then ends lines with a bare CR, so `binary_line_endings` must include `cr` to serve it.
-- **The same client refuses** `AUTHENTICATION` (`WONT`; this build has none) and
-  `DO FORWARDMASK` (`SB LINEMODE WONT FORWARDMASK`).
-- **The RFC texts** (`tests/options.rs`): `CHARSET`, `LINEMODE` `MODE`/`SLC`/`FORWARDMASK`,
-  `BINARY`, `START_TLS` (with a real TLS handshake, rustls on both ends), `AUTHENTICATION` and
-  `ENCRYPT`. No independent peer has exercised `CHARSET`, `START_TLS`, an authentication
-  exchange, an accepted forward mask or `ENCRYPT`.
-- **No reference server.** In particular, no fixture describes a real product. Both fixtures are
-  invented (`illustrative-heron.yaml`, a Unix-like host; `illustrative-wren.yaml`, a switch)
-  and start with `# UNVERIFIED — not captured from a reference system`.
+  missing).
+- **GNU inetutils `telnet` 2.5** on a pseudo-terminal (`tests/inetutils.rs`, skipped without it
+  or `python3`), in linemode and with `-8`.
+- **The RFC texts** (`tests/options.rs`): `CHARSET`, `LINEMODE`, `BINARY`, `START_TLS` (with a
+  real TLS handshake, rustls on both ends), `AUTHENTICATION` and `ENCRYPT`.
+
+The two `illustrative-*.yaml` fixtures remain invented (`# UNVERIFIED`).
 
 ## Assumed, not verified against a reference system
 
-Each of these is a persona option now; the default keeps the behaviour below, which no
-reference system confirmed.
+What the earlier list of assumptions became:
 
-- **Subnegotiations.** An `IAC x` inside a subnegotiation ends it as malformed and `x` is then
-  processed (`negotiation.subneg_iac`). Subnegotiations for options that are not enabled are
-  parsed, recorded, flagged and used (`subneg_when_disabled`).
-- **Negotiation budget.** Beyond `negotiations_per_option`, negotiation is ignored with no reply
-  (`over_budget`).
-- **Echo.** With `echo_requires_will_echo`, echo needs `WILL ECHO` agreed, in the session too
-  (`session.echo_requires_will_echo`). The newline is echoed only when echo is not `none`
-  (`input.echo_newline_without_echo`). `kill` echoes `erase_echo` once per erased character
-  (`input.kill_echo`).
-- **Line editing.** Bytes ≥ 0x80 are printable (`input.high_bytes_printable`); ESC is kept and
-  does not mark a line as binary (`input.escape_marks_binary`); a discarded over-long login line
-  re-shows the prompt (`login.reprompt_after_discard`).
-- **Login.** `USER` from the environment fills step 0 on the first attempt only
-  (`environ_user_on_retry`), and only if it arrived before the prompt (`environ_user_late`).
-  `BRK` at login acts like `IP` (`commands.break_at_login`).
-- **Output.** A CR at the end of a backend chunk is held until the next byte
-  (`output.hold_cr_across_chunks`).
-- **Implemented from the RFCs, not checked against a reference server:** `CHARSET` answers,
-  `LINEMODE` `MODE`/`SLC` answers, `START_TLS` (draft-altman-telnet-starttls: the client's
-  `FOLLOWS` starts TLS), `BINARY` line endings and unconverted output.
+| Assumption | Now |
+|---|---|
+| `IAC x` in a subnegotiation ends it and `x` is processed | Captured: inetutils answers an `AYT` inside `SB NAWS`. BusyBox takes four payload bytes, whatever they are (`framing`). Other commands inside a subnegotiation: assumed. |
+| Subnegotiations for options not enabled are used | Captured: inetutils ignores a refused `NAWS` (`record_only`), BusyBox uses it (default `use`). Other options: assumed. |
+| Beyond `negotiations_per_option`, no reply | Neither server has a budget (300 `DO 99` got 300 answers); the limit is the honeypot's own. |
+| Echo needs `WILL ECHO` | Captured: inetutils yes, BusyBox echoes even after `DONT ECHO`. |
+| Newline echoed only with echo | Captured: both write it after a password (`newline_without_echo`). |
+| `kill` echoes `erase_echo` per character | Captured: both do, per column. |
+| Bytes >= 0x80 are printable | Captured: inetutils clears the 8th bit unless `BINARY`, BusyBox keeps it. |
+| `USER` from the environment fills the name | Captured: neither does. The behaviour of products that do stays persona data, **assumed**. |
+| `BRK` at login acts like `IP` | Captured: inetutils takes it as the quit key, BusyBox ignores it. |
+| CR at the end of a backend chunk held | **Assumed** (the shell is the backend's). |
+| A discarded over-long login line re-shows the prompt | **Assumed**: neither server discards (both truncate). |
+| `CHARSET`, `START_TLS`, forward mask, `AUTHENTICATION` and `ENCRYPT` exchanges | **Assumed** from the RFCs: neither server offers the first two; no exchange past the first reply was made. |
+| Behaviour after a successful login | **Assumed**: it is the backend's. The captured shells' prompts are test data only. |
 
 ## Known gaps
 
-- **Bounds.** `unserved_credentials_max` and the held lines have no crate test of their own. A client that stays but
-  never reads may see the connection close up to `close_grace_ms` later.
-- **Synch.** TCP urgent data is not visible through `Io`. `IAC DM` is recorded, but the data
-  before it is not discarded.
+- **Urgent data.** inetutils sends its `IAC DM` as TCP urgent data; `Io` has no urgent mark, so
+  only the bytes are the same. Urgent data from a client is read as ordinary data (as the
+  reference does). `IAC DM` is recorded, and the data before it is not discarded.
+- **Races of the real servers** are not emulated: whether BusyBox flushes input sent before its
+  opening (the engine uses it), its echo of a password typed within a millisecond of the prompt,
+  and which of a signal's echo and the data around it survives when both are inside one segment
+  with a subnegotiation.
+- **Time to the first byte** varied from 2 ms to 1 s on the references and is not imitated.
 - **LINEMODE.** The engine keeps editing lines itself whatever mode or forward mask the client
-  acknowledges.
+  acknowledges. When the client offers it unasked early, the reference's `MODE` byte differs.
 - **AUTHENTICATION.** Tokens are recorded, never verified: no Kerberos, SRP or other exchange
   is carried out, and one fixed `REPLY` is all a client gets.
 - **ENCRYPT.** Messages are recorded (`SubnegInfo::Encryption`). There is no key exchange and
@@ -251,5 +279,7 @@ reference system confirmed.
   failure delay runs. A backend that needs longer than the grace for the delivered lines loses
   the report of the ones it had not reached. That the grace values match a real server is not
   verified: they bound the honeypot, they change nothing a client sees.
+- **Bounds.** `unserved_credentials_max` and the held lines have no crate test of their own. A
+  client that stays but never reads may see the connection close up to `close_grace_ms` later.
 - **Back-pressure granularity.** One read (`limits.read_buffer`) can queue a little more than
   `backend_queue` items before back-pressure applies.
