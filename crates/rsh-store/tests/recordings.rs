@@ -1004,6 +1004,43 @@ impl StepGate for Asked {
     }
 }
 
+/// A gate that says a protection waits after so many answers.
+struct Waits(AtomicUsize, usize);
+
+impl StepGate for Waits {
+    fn before_delete(&self, _: Duration) -> BoxFuture<'_, StoreResult<bool>> {
+        Box::pin(async move { Ok(self.0.fetch_add(1, Ordering::SeqCst) < self.1) })
+    }
+}
+
+/// The step stops in the middle of a recording, and nothing may ever come back to it.
+#[tokio::test]
+async fn what_went_before_a_step_stopped_is_in_the_audit_log() {
+    let w = World::new().await;
+    let a = w.record(&["one", "two"], "203.0.113.1").await;
+    w.advance(40);
+    w.list().await;
+    // Three objects looked at, one deleted, then a protection waits.
+    let gate = Waits(0.into(), 4);
+    let jobs = w.jobs();
+    let mut walk = jobs.recording_walk();
+    let mut steps = 0;
+    while gate.0.load(Ordering::SeqCst) <= 4 {
+        jobs.expire_recordings_step(&mut walk, false, &BTreeSet::new(), Some(&gate))
+            .await
+            .unwrap();
+        steps += 1;
+        assert!(steps < 10, "{:?}", walk.report);
+    }
+    assert_eq!(walk.report.objects_deleted, 1, "{:?}", walk.report);
+    assert_eq!(w.audited("retention.recordings.objects_removed").await, 1);
+    // The protection that waited keeps the session: what is left stays, the record stays.
+    w.case(false, &[&a.session]).await;
+    let report = w.expire().await;
+    assert_eq!((report.kept_case, report.deleted), (1, 0), "{report:?}");
+    assert_eq!(w.audited("retention.recordings.objects_removed").await, 1);
+}
+
 /// Many bodies another session sent too: the gate is asked for each, and a step ends after
 /// its share of them.
 #[tokio::test]
@@ -1062,6 +1099,19 @@ async fn an_error_keeps_the_audit_of_what_went() {
     assert!(failed);
     assert_eq!(walk.report.deleted, 2, "{:?}", walk.report);
     assert_eq!(w.audited("retention.recordings.removed").await, 2);
+
+    // And in the middle of a recording: two objects looked at, one deleted, then an error.
+    let gate = Asked(0.into(), 3);
+    let mut walk = jobs.recording_walk();
+    let mut failed = false;
+    while !walk.done() && !failed {
+        failed = jobs
+            .expire_recordings_step(&mut walk, false, &BTreeSet::new(), Some(&gate))
+            .await
+            .is_err();
+    }
+    assert!(failed);
+    assert_eq!(w.audited("retention.recordings.objects_removed").await, 1);
 }
 
 /// One body named by very many sessions: a release still works.

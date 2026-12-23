@@ -1258,12 +1258,47 @@ impl Jobs<'_> {
         })
     }
 
+    /// [`Jobs::remove_objects`], and the audit record of what went when the recording is not
+    /// removed by this call: after an error or a protection that waits, the walk may never
+    /// come back, or may come back to keep the recording.
+    async fn remove_recording(
+        &self,
+        r: &RecordingRow,
+        removal: &Removal<'_>,
+        gate: Option<&dyn StepGate>,
+        counted: &mut Counted,
+        budget: &mut usize,
+        progress: &mut Progress,
+    ) -> StoreResult<Removed> {
+        let end = self
+            .remove_objects(r, removal, gate, counted, budget, progress)
+            .await;
+        if matches!(end, Ok(Removed::Done)) {
+            *progress = Progress::default();
+            return end;
+        }
+        let audited = self.audit_objects(r, progress.objects).await;
+        match &audited {
+            Ok(()) => progress.objects = 0,
+            Err(e) => tracing::warn!(
+                session = %r.session_id, objects = progress.objects, error = %e,
+                "objects removed and not audited"
+            ),
+        }
+        // Only a yield goes on from where it stood.
+        if !matches!(end, Ok(Removed::Yield)) {
+            *progress = Progress::default();
+        }
+        let end = end?;
+        audited.map(|()| end)
+    }
+
     /// Deletes the objects of `r` that nothing else needs, then its rows. Every object is
     /// looked at first; when one has to stay for now, none is deleted. What may still be
     /// needed stays, and when that is for now only, the rows stay with it. The gate is asked
     /// for every object, and `budget` of them are dealt with: a later call goes on from
     /// `progress`.
-    async fn remove_recording(
+    async fn remove_objects(
         &self,
         r: &RecordingRow,
         removal: &Removal<'_>,
@@ -1301,7 +1336,6 @@ impl Jobs<'_> {
                 let verdict = self.verdict(sha, &id, removal).await?;
                 if !progress.deleting {
                     if matches!(verdict, Verdict::Later) {
-                        *progress = Progress::default();
                         return Ok(Removed::Later);
                     }
                     progress.after = Some(sha.clone());
@@ -1367,8 +1401,6 @@ impl Jobs<'_> {
                 };
                 if let Some(failure) = failure {
                     counted.failure = Some(failure);
-                    self.audit_objects(r, progress.objects).await?;
-                    *progress = Progress::default();
                     return Ok(Removed::Later);
                 }
                 progress.after = Some(sha.clone());
@@ -1380,8 +1412,6 @@ impl Jobs<'_> {
             progress.after = None;
         }
         if progress.later {
-            self.audit_objects(r, progress.objects).await?;
-            *progress = Progress::default();
             return Ok(Removed::Later);
         }
         let why = serde_json::json!({
@@ -1389,7 +1419,6 @@ impl Jobs<'_> {
             "objects_deleted": progress.objects,
         });
         self.purge_recording(r, &rows, removal.action, why).await?;
-        *progress = Progress::default();
         Ok(Removed::Done)
     }
 

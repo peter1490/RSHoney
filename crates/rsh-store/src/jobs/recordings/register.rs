@@ -116,7 +116,9 @@ impl Jobs<'_> {
                 listed = false;
             }
             if !listed {
-                looked.files.extend(r.file_digests.iter().cloned());
+                looked
+                    .files
+                    .extend(r.file_digests.iter().map(|d| d.to_ascii_lowercase()));
             }
             if !known && was_recorded(&r) {
                 if r.closed || r.last_seen < quiet {
