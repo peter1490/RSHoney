@@ -20,7 +20,7 @@ pub struct Transition {
 pub struct RetentionPolicy {
     /// Events stay on the fast tier ("hot, interactive") this long.
     pub events_hot_days: u32,
-    /// Events are deleted after this long (13 months), once aggregated.
+    /// Events are deleted after this long (one year), once aggregated.
     pub events_total_days: u32,
     /// ClickHouse volume that events move to after `events_hot_days` (needs a storage policy
     /// with that volume). `None`: no tiering, events stay on the default volume.
@@ -56,16 +56,17 @@ impl Default for RetentionPolicy {
     fn default() -> Self {
         Self {
             events_hot_days: 90,
-            events_total_days: 395,
+            // The project owner set one year for personal data on 23 December 2026.
+            events_total_days: 365,
             events_cold_volume: None,
             internal_events_days: None,
             credentials_days: 90,
             // Assumption: docs/06 §8 says "then aggregated" without a period; five years.
             aggregates_days: Some(1825),
-            source_rollup_days: 395,
+            source_rollup_days: 365,
             captures_days: 30,
-            // Assumption: thirteen months, as the audit log.
-            case_legal_days: 395,
+            // One year from the closure, as the other personal data.
+            case_legal_days: 365,
             audit_min_days: 395,
             staging_days: 1,
             objects_transition: None,
@@ -147,7 +148,10 @@ mod tests {
         let p = RetentionPolicy::default();
         p.validate().unwrap();
         assert_eq!(p.events_hot_days, 90);
-        assert_eq!(p.events_total_days, 395);
+        assert_eq!(p.events_total_days, 365);
+        assert_eq!(p.source_rollup_days, 365);
+        assert_eq!(p.case_legal_days, 365);
+        assert_eq!(p.audit_min_days, 395);
         assert_eq!(p.credentials_days, 90);
         assert_eq!(p.captures_days, 30);
     }

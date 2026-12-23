@@ -31,7 +31,7 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
 /** `case_legal_days` where no retention mock says otherwise. */
-const LEGAL_DAYS = 395;
+const LEGAL_DAYS = 365;
 /** Largest artifact index the mock's file events name. */
 const NAMED_ARTIFACTS = 64;
 

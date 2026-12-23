@@ -588,7 +588,7 @@ async fn a_closure_from_the_tool_is_dated_and_a_reopening_protects_the_evidence_
     assert_eq!(poll(h.app.state()).await.unwrap().failed, 0);
     let r = h.get(&case, &ann).await;
     let at = |name: &str| -> Timestamp { serde_json::from_value(r.json[name].clone()).unwrap() };
-    let legal = Duration::from_secs(395 * 86_400);
+    let legal = Duration::from_secs(365 * 86_400);
     assert_eq!(
         at("retain_until"),
         at("closed_at").checked_add(legal).unwrap(),

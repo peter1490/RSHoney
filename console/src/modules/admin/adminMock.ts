@@ -57,14 +57,14 @@ export const GRANT_MAX_DAYS = 30;
 /** Retention floors (docs/06 §8; `RetentionFloors::default`). */
 export const RETENTION_FLOORS: S.RetentionFloors = {
   events_hot_days: 90,
-  events_total_days: 395,
+  events_total_days: 365,
   credentials_days: 90,
   captures_days: 30,
-  internal_events_days: 395,
-  source_rollup_days: 395,
+  internal_events_days: 365,
+  source_rollup_days: 365,
   aggregates_days: 1825,
   staging_days: 1,
-  case_legal_days: 395,
+  case_legal_days: 365,
 };
 export const AUDIT_MIN_DAYS = 395;
 /** Widest roll-up rebuild, days (`MAX_REBUILD_DAYS`, `admin/pipeline.rs` of the API). */
@@ -75,14 +75,14 @@ const DEFAULT_QUARANTINES = 100;
 /** `RetentionPolicy::default` (crates/rsh-store/src/retention.rs). */
 export const DEFAULT_RETENTION: S.RetentionSettings = {
   events_hot_days: 90,
-  events_total_days: 395,
+  events_total_days: 365,
   events_cold_volume: null,
   internal_events_days: null,
   credentials_days: 90,
   aggregates_days: 1825,
-  source_rollup_days: 395,
+  source_rollup_days: 365,
   captures_days: 30,
-  case_legal_days: 395,
+  case_legal_days: 365,
   audit_min_days: 395,
   staging_days: 1,
   objects_transition: null,
@@ -983,7 +983,7 @@ export function adminMock(ctx: MockContext, audit: AuditTrail): AdminMock {
       recordings,
     };
   };
-  ctx.caseLegalDays = () => retention.value.settings.case_legal_days ?? 395;
+  ctx.caseLegalDays = () => retention.value.settings.case_legal_days ?? 365;
   const retentionView = (): S.RetentionView => ({
     settings: retention.value.settings,
     enforced:

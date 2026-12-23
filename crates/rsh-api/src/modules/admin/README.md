@@ -22,7 +22,7 @@ used to be stubs. Every operation needs `admin.manage`. Status: `complete`.
   never in responses, audit records (names only) or logs. Endpoints refuse user information,
   query strings and fragments; plain settings whose name denotes a secret are refused. Proptest
   `no_secret_ever_comes_back`.
-- **Two people** for any SSO change, retention below the floors (events 90 days hot / 395 in all,
+- **Two people** for any SSO change, retention below the floors (events 90 days hot / 365 in all,
   captures 30, credentials 90) and turning off, disabling, re-pointing or deleting an
   audit-forwarding integration. Requester ≠ approver, people only, execute once (claimed by
   compare-and-set), bound to the object revision (`approval_stale`), expiry from

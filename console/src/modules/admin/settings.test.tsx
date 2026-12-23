@@ -143,7 +143,7 @@ describe('Retention', () => {
       events_total_days: 400,
       credentials_days: 90,
       captures_days: 30,
-      case_legal_days: 395,
+      case_legal_days: 365,
     });
     const answer = await runtime.transport.call('previewRetention', sent as never);
     expect(valueOf(counted, 'Events')).toHaveTextContent(
@@ -217,7 +217,7 @@ describe('Retention', () => {
   it('after a shorter period, shows a count and no deletion', async () => {
     const user = userEvent.setup();
     await retentionPage();
-    await setNumber(/^Events from internal decoys/, '395');
+    await setNumber(/^Events from internal decoys/, '365');
     const dialog = await save();
     expect(dialog).toHaveAccessibleName('Shorten retention?');
     expect(dialog).toHaveTextContent('Getting shorter: Events from internal decoys.');
@@ -355,13 +355,13 @@ describe('Retention', () => {
     const user = userEvent.setup();
     await retentionPage();
     const legal = screen.getByRole('spinbutton', { name: /legal period after closing/ });
-    expect(legal).toHaveValue(395);
-    expect(legal).toHaveAccessibleDescription('Floor 395. Written on a case when it is closed');
+    expect(legal).toHaveValue(365);
+    expect(legal).toHaveAccessibleDescription('Floor 365. Written on a case when it is closed');
     await setNumber(/legal period after closing/, '500');
     let dialog = await save();
     expect(dialog).toHaveTextContent('for cases closed from now on');
     await user.click(within(dialog).getByRole('button', { name: 'Cancel' }));
-    await setNumber(/legal period after closing/, '395');
+    await setNumber(/legal period after closing/, '365');
     await setNumber(/^Staging/, '2');
     dialog = await save();
     expect(dialog).not.toHaveTextContent('closed from now on');
@@ -371,12 +371,12 @@ describe('Retention', () => {
     const runtime = testRuntime({ roles: ['admin'] });
     answerRetention(runtime, (v) => ({
       ...v,
-      settings: { ...v.settings, internal_events_days: 395 },
+      settings: { ...v.settings, internal_events_days: 365 },
     }));
     await retentionPage(runtime);
     await userEvent.setup().clear(screen.getByRole('spinbutton', { name: /internal decoys/ }));
     const dialog = await save();
-    expect(dialog).toHaveTextContent('The count keeps the 395-day period');
+    expect(dialog).toHaveTextContent('The count keeps the 365-day period');
   });
 
   it('says which of the two it is, in words', async () => {
@@ -466,7 +466,7 @@ describe('Which periods get shorter', () => {
   const base = DEFAULT_RETENTION;
 
   it('counts a period that deletes more, an optional one that appears included', () => {
-    expect(shortened(base, { ...base, captures_days: 29, internal_events_days: 395 })).toEqual([
+    expect(shortened(base, { ...base, captures_days: 29, internal_events_days: 365 })).toEqual([
       'Events from internal decoys',
       'Packet captures and payloads',
     ]);

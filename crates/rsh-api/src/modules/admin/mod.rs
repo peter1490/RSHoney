@@ -272,7 +272,7 @@ fn settings_routes(r: &mut Registrar) {
         Op::put("/api/v1/admin/retention", "replaceRetention", MANAGE)
             .summary("Change retention settings")
             .describe(
-                "A period below its floor (events 90 days hot, 395 in all; captures 30; \
+                "A period below its floor (events 90 days hot, 365 in all; captures 30; \
                  credentials 90) answers `approval_required`: request it with \
                  `requestAdminChange` (kind `retention`). The audit log is kept at least 395 \
                  days, always. Revision 0 (`If-Match` of the defaults) until first changed.",

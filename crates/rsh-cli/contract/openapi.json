@@ -26619,7 +26619,7 @@
       },
       "RetentionFloors": {
         "additionalProperties": false,
-        "description": "Floors below which a retention change takes two people.\n\nFrom docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys \"as\nevents\" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives\nno period for the per-source roll-ups, the aggregates, the staging objects and the legal\nperiod of closed cases: their floor is the default in force when nothing is set.",
+        "description": "Floors below which a retention change takes two people.\n\nFrom docs/06 §8: events 90 days hot and one year in all, events of internal decoys \"as\nevents\" (one year), attempted credentials 90 days, packet captures 30 days. The plan gives\nno period for the per-source roll-ups, the aggregates, the staging objects and the legal\nperiod of closed cases: their floor is the default in force when nothing is set.",
         "properties": {
           "aggregates_days": {
             "description": "Aggregates, days.",
@@ -26789,7 +26789,7 @@
             "type": "integer"
           },
           "case_legal_days": {
-            "default": 395,
+            "default": 365,
             "description": "The legal period: evidence of a closed case is kept this long after the closure, days.\nA case records its date when it is closed.",
             "format": "uint32",
             "minimum": 0,
@@ -44039,7 +44039,7 @@
         "x-rsh-implemented": true
       },
       "put": {
-        "description": "A period below its floor (events 90 days hot, 395 in all; captures 30; credentials 90) answers `approval_required`: request it with `requestAdminChange` (kind `retention`). The audit log is kept at least 395 days, always. Revision 0 (`If-Match` of the defaults) until first changed.\n\nRequires `admin.manage` (admin).",
+        "description": "A period below its floor (events 90 days hot, 365 in all; captures 30; credentials 90) answers `approval_required`: request it with `requestAdminChange` (kind `retention`). The audit log is kept at least 395 days, always. Revision 0 (`If-Match` of the defaults) until first changed.\n\nRequires `admin.manage` (admin).",
         "operationId": "replaceRetention",
         "parameters": [
           {

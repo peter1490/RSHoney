@@ -1,7 +1,7 @@
 //! Retention (docs/06 §8) and single sign-on settings, both singletons.
 //!
 //! * **Retention** mirrors `rsh_store::RetentionPolicy` field for field and its validation.
-//!   Lowering a period below the documented floor (docs/06 §8: events 90 days hot and 13 months
+//!   Lowering a period below the documented floor (docs/06 §8: events 90 days hot and one year
 //!   in all, captures 30 days, attempted credentials 90 days) destroys evidence, so it takes two
 //!   people: the direct write answers `approval_required` and the change goes through
 //!   `requestAdminChange` (kind `retention`). The audit log is never kept less than 13 months
@@ -105,12 +105,12 @@ impl Default for RetentionSettings {
     fn default() -> Self {
         Self {
             events_hot_days: 90,
-            events_total_days: 395,
+            events_total_days: 365,
             events_cold_volume: None,
             internal_events_days: None,
             credentials_days: 90,
             aggregates_days: Some(1825),
-            source_rollup_days: 395,
+            source_rollup_days: 365,
             captures_days: 30,
             case_legal_days: legal_days(),
             audit_min_days: AUDIT_MIN_DAYS,
@@ -123,8 +123,8 @@ impl Default for RetentionSettings {
 
 /// Floors below which a retention change takes two people.
 ///
-/// From docs/06 §8: events 90 days hot and 13 months in all, events of internal decoys "as
-/// events" (13 months), attempted credentials 90 days, packet captures 30 days. The plan gives
+/// From docs/06 §8: events 90 days hot and one year in all, events of internal decoys "as
+/// events" (one year), attempted credentials 90 days, packet captures 30 days. The plan gives
 /// no period for the per-source roll-ups, the aggregates, the staging objects and the legal
 /// period of closed cases: their floor is the default in force when nothing is set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -154,14 +154,14 @@ impl Default for RetentionFloors {
     fn default() -> Self {
         Self {
             events_hot_days: 90,
-            events_total_days: 395,
+            events_total_days: 365,
             credentials_days: 90,
             captures_days: 30,
-            internal_events_days: 395,
-            source_rollup_days: 395,
+            internal_events_days: 365,
+            source_rollup_days: 365,
             aggregates_days: 1825,
             staging_days: 1,
-            case_legal_days: 395,
+            case_legal_days: 365,
         }
     }
 }

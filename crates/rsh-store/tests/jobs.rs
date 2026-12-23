@@ -313,7 +313,7 @@ async fn downsample_rebuilds_settled_days_and_expires_old_data() {
         rebuilt.to.duration_since(rebuilt.from).unwrap(),
         Duration::from_secs(7 * 86_400)
     );
-    assert_eq!(report.events_expired, 2, "events past 395 days");
+    assert_eq!(report.events_expired, 2, "events past 365 days");
     assert_eq!(
         report.internal_events_expired, 1,
         "internal events past 30 days"

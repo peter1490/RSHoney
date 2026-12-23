@@ -147,13 +147,13 @@ Defaults, to be set with the privacy review (see [07](07-security-safety-legal.m
 
 | Data | Hot | Then | Notes |
 |---|---|---|---|
-| Events | 90 days, interactive | 13 months, slower tier, then aggregated | Source addresses are personal data in many jurisdictions |
+| Events | 90 days, interactive | 365 days in all, slower tier, then aggregated | Source addresses are personal data in many jurisdictions |
 | Packet captures | 30 days for all sessions | Kept for sessions that are flagged, linked to a case, or above low severity | Largest volume |
 | Bodies and artifacts | Kept, deduplicated by hash | | Small after deduplication |
 | Attempted credentials | 90 days | User names kept in aggregate; passwords deleted | Field-level encryption; restricted role |
 | Internal decoy events | As events | Subject to rules on employee data | Sources are internal hosts and accounts |
 | Audit log | 13 months minimum | | Append-only |
-| Case evidence | Life of the case plus the legal period | | Hash-sealed |
+| Case evidence | Life of the case plus the legal period, 365 days from the closure | | Hash-sealed |
 
 ## 9. Outputs
 

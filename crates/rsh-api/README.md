@@ -378,7 +378,7 @@ because it deletes data; turn it on in one deployment only.
   the move is audited and the alert stops being that case's evidence. So one person can still
   reopen a closed case, move an alert out and close it again: three audited calls.
 - **The legal period.** Closing a case sets `retain_until` = `closed_at` + `case_legal_days`
-  (a retention setting; default and floor 395 days, an assumption: the plan names none). Closing
+  (a retention setting; default and floor 365 days, set by the project owner). Closing
   releases nothing at once. A closed case without a date (closed before this) is kept the legal
   period from its closure. A file linked to any case, however old, is still kept.
 - A legal hold is set by one administrator (`holdCase`, which also puts object-lock holds on the
@@ -386,9 +386,9 @@ because it deletes data; turn it on in one deployment only.
   `legal_hold_release`; a release that fails leaves the case held). An erasure request is stopped
   by a legal hold, not by a case being open.
 
-A period below its floor takes two people. Floors, days: events 90 hot and 395 in all, events of
-internal decoys 395 ("as events"), attempted credentials 90, captures 30, the legal period of
-cases 395 (docs/06 §8). The plan gives no period for the per-source roll-ups (395), the
+A period below its floor takes two people. Floors, days: events 90 hot and 365 in all, events of
+internal decoys 365 ("as events"), attempted credentials 90, captures 30, the legal period of
+cases 365 (docs/06 §8). The plan gives no period for the per-source roll-ups (365), the
 aggregates (1825) and the staging objects (1): their floor is the default in force when nothing
 is set.
 

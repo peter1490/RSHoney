@@ -340,7 +340,7 @@ These are the interpretations, and they are assumptions:
 - One rule for every delete, in the `jobs` module header: older than the stored period, and
   referred to by no case that is open, on legal hold or inside its legal period. A closed case
   is inside it until `retain_until`, or with none set until `closed_at` + `case_legal_days`
-  (default 395: an assumption, the plan names no legal period). A case refers to its items
+  (default 365, set by the project owner). A case refers to its items
   (event ids, content keys, sessions, file digests, alerts, token trips through their evidence)
   and to the alerts that name it in `alerts.case_id` or `alert_details.case_id`, with every
   session of all those alerts. `expiry_preview` counts what the jobs would delete now.

@@ -343,11 +343,11 @@ async fn one_person_cannot_shorten_any_kind_of_data_below_its_floor() {
     let floors = w.h.get(RET, &admin).await.json["floors"].clone();
     for (field, floor) in [
         ("events_hot_days", 90),
-        ("events_total_days", 395),
-        ("internal_events_days", 395),
+        ("events_total_days", 365),
+        ("internal_events_days", 365),
         ("credentials_days", 90),
         ("captures_days", 30),
-        ("source_rollup_days", 395),
+        ("source_rollup_days", 365),
         ("aggregates_days", 1825),
         ("staging_days", 1),
     ] {
@@ -364,7 +364,7 @@ async fn one_person_cannot_shorten_any_kind_of_data_below_its_floor() {
     assert_eq!(w.h.get(RET, &admin).await.json["revision"], 0);
     // At the floor, and kept for good: one person.
     let r = put(&w, &admin, |s| {
-        s["internal_events_days"] = json!(395);
+        s["internal_events_days"] = json!(365);
         s["aggregates_days"] = Value::Null;
     })
     .await;
@@ -471,7 +471,7 @@ async fn a_change_reported_as_failed_changes_nothing() {
     assert_eq!(r.json["status"], "failed", "{}", r.text());
     let r = w.h.get(RET, &ada).await;
     assert_eq!(r.json["revision"], 0, "{}", r.text());
-    assert_eq!(r.json["settings"]["events_total_days"], 395);
+    assert_eq!(r.json["settings"]["events_total_days"], 365);
     // The store was only ever asked for the longer of the two periods, so no rule that
     // deletes sooner reached it; the next pass puts the stored ones back.
     assert!(
@@ -1201,7 +1201,7 @@ async fn closing_a_case_dates_its_evidence_and_releases_nothing() {
     assert_eq!(
         at("retain_until"),
         at("closed_at")
-            .checked_add(Duration::from_secs(395 * 86_400))
+            .checked_add(Duration::from_secs(365 * 86_400))
             .unwrap(),
         "{}",
         r.text()
@@ -2424,7 +2424,7 @@ async fn a_shorter_period_is_counted_first_every_time() {
     w.pass(&lease).await.unwrap();
     assert_eq!(w.events().await, 1);
 
-    let r = put(&w, &admin, |s| s["events_total_days"] = json!(395)).await;
+    let r = put(&w, &admin, |s| s["events_total_days"] = json!(365)).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     for _ in 0..2 {
         let record = w.pass(&lease).await.unwrap();
