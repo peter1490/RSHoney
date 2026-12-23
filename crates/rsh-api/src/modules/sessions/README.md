@@ -55,6 +55,10 @@ evidence was asked, or its manifest downloaded: its manifest and captures are th
 `owner_unknown`). The session detail remembers nothing. The console reads the custody record
 before it offers a capture. What the platform builds is registered apart (`built_object`).
 
+The custody record's audit trail holds the records of the session, of its manifest and of the
+recording's other files (packet capture, key log, notes): a download of the capture is part of
+the chain of custody. Bodies are left out, as their digest names the same bytes in any session.
+
 Session detail links point the capture to `downloadObject` and the bodies to the replay. Refusals
 are audited as `failed` by the framework. Tests: `downloads_never_hand_a_browser_something_to_run`,
 `catalogued_captures_and_samples_are_refused_even_when_they_look_inert`.

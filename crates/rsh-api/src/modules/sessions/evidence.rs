@@ -9,8 +9,9 @@
 //! places it in its decoy's chain (sequence, the predecessor's digest, whether that predecessor
 //! is held and links back), lists the recorded artifacts with whether each is held, and adds
 //! the session's audit trail: every audited action on the session and every download of its
-//! recording (who, what, when, outcome, the record's hash and its predecessor's in the audit
-//! chain). Source addresses and details of those records stay behind `audit.read`; the record
+//! recording, the manifest and its other files but not the bodies, whose digest names the same
+//! bytes in any session (who, what, when, outcome, the record's hash and its predecessor's in
+//! the audit chain). Source addresses and details of those records stay behind `audit.read`; the record
 //! itself needs only `data.read`, and reading it is audited.
 //!
 //! **Lab** (`getSessionLabEvidence`). Responses a reference system gave in the lab to the
@@ -60,6 +61,9 @@ pub const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_CUSTODY_ARTIFACTS: usize = 500;
 /// Most audit records in a custody record.
 pub const MAX_CUSTODY_AUDIT: usize = 500;
+/// Most files of a recording whose audit records a custody record lists (a recorder writes a
+/// packet capture, a key log and notes).
+const MAX_CUSTODY_OBJECTS: usize = 16;
 /// Most reference responses per answer.
 pub const MAX_REFERENCES: usize = 200;
 /// Most lab replays per answer.
@@ -496,10 +500,11 @@ async fn recording(
 }
 
 /// The audit records about `session` and its manifest, oldest first.
+/// The audit records of the session and of `objects`, its recording's own files.
 async fn audit_trail(
     ctx: &Ctx,
     session: SessionId,
-    manifest: Option<Sha256Digest>,
+    objects: &[Sha256Digest],
 ) -> Result<(Vec<AuditRecord>, bool), ApiError> {
     let set = audit_fields();
     let pair = |kind: &str, id: &str| {
@@ -509,8 +514,8 @@ async fn audit_trail(
         )
     };
     let mut any: Vec<Filter> = pair("session", &session.to_string()).into_iter().collect();
-    if let Some(m) = manifest {
-        any.extend(pair("object", &m.to_hex()));
+    for sha in objects {
+        any.extend(pair("object", &sha.to_hex()));
     }
     let Some(seq) = set.get("seq").map(|(i, _)| i) else {
         return Err(ApiError::internal());
@@ -562,7 +567,20 @@ async fn custody(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, 
             a.withheld = marks.object(&a.sha256);
         }
     }
-    let (records, audit_truncated) = audit_trail(&ctx, id, manifest).await?;
+    // The manifest and the files of this recording alone (packet capture, key log, notes):
+    // a body's digest names the same bytes in any session, so its records are not this one's.
+    let objects: Vec<Sha256Digest> = manifest
+        .into_iter()
+        .chain(
+            recording
+                .iter()
+                .flat_map(|r| &r.artifacts)
+                .filter(|a| a.kind != "body")
+                .map(|a| a.sha256)
+                .take(MAX_CUSTODY_OBJECTS),
+        )
+        .collect();
+    let (records, audit_truncated) = audit_trail(&ctx, id, &objects).await?;
     let audit = records
         .into_iter()
         .map(|r| CustodyEvent {
