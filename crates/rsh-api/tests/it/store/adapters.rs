@@ -1223,6 +1223,50 @@ async fn newer_sessions_past_the_sighting_bound_do_not_hide_a_marked_one() {
     assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
 }
 
+#[tokio::test]
+async fn a_file_seen_over_years_is_asked_about_window_by_window() {
+    let env = Arc::new(TestEnv::new(common::START, 43));
+    let backend = StoreBackend::memory(env.clone());
+    let ago =
+        |days: i64| Timestamp::from_unix_seconds(common::START as i64 - days * 86_400).unwrap();
+    let (marked, plain) = (
+        Sha256Digest::of(b"marked long ago"),
+        Sha256Digest::of(b"plain for years"),
+    );
+    let sid = SessionId::generate(env.as_ref() as &dyn Env);
+    let mut e = Event::new(ago(900), Dataset::Http);
+    let mut conn = ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    e.set_conn(&conn);
+    let mut doc = serde_json::to_value(&e).unwrap();
+    doc["file"]["hash"]["sha256"] = json!(marked.to_hex());
+    doc["rshoney"]["request_access"] = json!("credential");
+    let e: Event = serde_json::from_value(doc).unwrap();
+    let tx = TransactionId::generate(env.as_ref() as &dyn Env);
+    common::seed_events(&backend, &record_from_events(sid, vec![(tx, e)]).unwrap());
+
+    let store = backend.sessions();
+    assert!(
+        store
+            .marked_naming(&marked, ago(1000), ago(0))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .marked_naming(&plain, ago(1000), ago(0))
+            .await
+            .unwrap()
+    );
+    // Five windows of the store's longest span; past them nothing is established.
+    assert!(
+        store
+            .marked_naming(&plain, ago(2500), ago(0))
+            .await
+            .is_err()
+    );
+}
+
 /// A session summary that only says when it ran.
 fn session_row(env: &dyn Env, at: Timestamp) -> SessionRow {
     SessionRow {

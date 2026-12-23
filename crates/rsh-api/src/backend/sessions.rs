@@ -59,6 +59,9 @@ const MAX_IN_VALUES: usize = 500;
 /// Clock skew allowed around a session identifier's creation time and the present.
 const SKEW: Duration = Duration::from_secs(3600);
 
+/// Most windows of the events store's longest span asked about one captured file.
+const MAX_MARK_WINDOWS: usize = 5;
+
 /// The event column each summary field of the session catalogue is derived from. A summary
 /// value is the value of one of the session's events (first, last, largest) or the set of all
 /// of them, so "some event matches" is implied by "the summary matches" for equality and
@@ -732,27 +735,42 @@ impl SessionStore for EventSessionStore {
                 value: value.to_owned(),
                 case_insensitive: false,
             };
-            // One row is enough; the digest is not in a column of its own.
-            let q = SearchQuery {
-                range: TimeRange::new(
-                    from.checked_sub(SKEW).unwrap_or(from),
-                    to.checked_add(SKEW).unwrap_or(to),
-                ),
-                filter: EvFilter::And {
-                    filters: vec![
-                        contains(&sha.to_hex()),
-                        EvFilter::Or {
-                            filters: marks::MARK_TEXTS.iter().map(|m| contains(m)).collect(),
-                        },
-                    ],
-                },
-                columns: Some(vec![SESSION_COLUMN.to_owned()]),
-                order: Order::NewestFirst,
-                limit: 1,
-                after: None,
+            let filter = EvFilter::And {
+                filters: vec![
+                    contains(&sha.to_hex()),
+                    EvFilter::Or {
+                        filters: marks::MARK_TEXTS.iter().map(|m| contains(m)).collect(),
+                    },
+                ],
             };
-            let page = self.events.search(&q).await.map_err(store_error)?;
-            Ok(!page.rows.is_empty())
+            // The store searches a bounded span at once: window by window, newest first.
+            let days = u64::from(self.query.max_range_days.max(1));
+            let span = Duration::from_secs(days.saturating_mul(86_400));
+            let oldest = from.checked_sub(SKEW).unwrap_or(from);
+            let mut end = to.checked_add(SKEW).unwrap_or(to);
+            for _ in 0..MAX_MARK_WINDOWS {
+                let start = end.checked_sub(span).map_or(oldest, |t| t.max(oldest));
+                // One row is enough; the digest is not in a column of its own.
+                let q = SearchQuery {
+                    range: TimeRange::new(start, end),
+                    filter: filter.clone(),
+                    columns: Some(vec![SESSION_COLUMN.to_owned()]),
+                    order: Order::NewestFirst,
+                    limit: 1,
+                    after: None,
+                };
+                let page = self.events.search(&q).await.map_err(store_error)?;
+                if !page.rows.is_empty() {
+                    return Ok(true);
+                }
+                if start <= oldest {
+                    return Ok(false);
+                }
+                end = start;
+            }
+            Err(StoreError::Unavailable(
+                "the file was seen over a longer time than is asked about".to_owned(),
+            ))
         })
     }
 
