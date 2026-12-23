@@ -11,12 +11,14 @@ use serde_json::{Value, json};
 
 use crate::config::{Limits, Settings, ToolName};
 use crate::evidence::{
-    CLUSTER_UNTRUSTED, CUSTODY_UNTRUSTED, HUNT_UNTRUSTED, LAB_UNTRUSTED, SHARE_UNTRUSTED,
+    CLUSTER_UNTRUSTED, CUSTODY_UNTRUSTED, HUNT_UNTRUSTED, LAB_UNTRUSTED, MISSES_UNTRUSTED,
+    SHARE_UNTRUSTED,
 };
 use crate::ids::{
     ATTACK_STAGES, AUDIT_OUTCOMES, CLUSTER_OP_KINDS, CLUSTER_OP_STATUSES, HUNT_SUBJECT_KINDS,
-    LAB_COMPARISONS, LAB_REPLAY_STATUSES, PRINCIPAL_KINDS, SEAL_STATUSES, SEVERITIES,
-    SOURCE_CLASSES, TLP_MARKINGS, WITHHELD,
+    LAB_COMPARISONS, LAB_JOB_STATES, LAB_REPLAY_STATUSES, MISS_BASES, MISS_RESOLUTIONS,
+    MISS_STATUSES, PRINCIPAL_KINDS, SEAL_STATUSES, SEVERITIES, SOURCE_CLASSES, TLP_MARKINGS,
+    WITHHELD,
 };
 use crate::output::{FORMAT, REPORT_UNTRUSTED, SEARCH_UNTRUSTED};
 use crate::tools::ERROR_UNTRUSTED;
@@ -26,6 +28,7 @@ const ACTOR_ID: &str = "^act_[0-7][0-9a-hjkmnp-tv-z]{25}$";
 const OPERATION_ID: &str = "^aop_[0-7][0-9a-hjkmnp-tv-z]{25}$";
 const LAB_REPLAY_ID: &str = "^lrp_[0-7][0-9a-hjkmnp-tv-z]{25}$";
 const TRANSACTION_ID: &str = "^txn_[0-7][0-9a-hjkmnp-tv-z]{25}$";
+const MISS_ID: &str = "^mis_[0-7][0-9a-hjkmnp-tv-z]{25}$";
 const SHA256: &str = "^[0-9a-f]{64}$";
 
 fn pattern(p: &str) -> Value {
@@ -288,6 +291,17 @@ fn request_echo(tool: ToolName, limits: &Limits) -> Value {
         ]),
         ToolName::ShareDestinations => object(vec![]),
         ToolName::ClusterOperation => object(vec![("operation_id", pattern(OPERATION_ID))]),
+        ToolName::Misses => object(vec![
+            ("query_given", boolean()),
+            ("sort", nullable(json!({ "type": "string" }))),
+            ("cursor_given", boolean()),
+            (
+                "limit",
+                json!({ "type": "integer", "minimum": 1, "maximum": max_results }),
+            ),
+            ("from", nullable(timestamp())),
+            ("to", nullable(timestamp())),
+        ]),
     }
 }
 
@@ -516,6 +530,61 @@ fn cluster_data() -> Value {
     ])
 }
 
+fn misses_data() -> Value {
+    let proposed = object(vec![
+        ("route_id", u()),
+        ("tier", u()),
+        ("approved", boolean()),
+        ("detail", nullable(u())),
+    ]);
+    let closure = object(vec![
+        ("resolution", nullable(enumeration(MISS_RESOLUTIONS))),
+        ("closed_at", nullable(timestamp())),
+        ("closed_by", u()),
+        ("duplicate_of", nullable(pattern(MISS_ID))),
+        ("fixed_in", nullable(u())),
+        ("note", nullable(u())),
+    ]);
+    let replay = object(vec![
+        ("id", nullable(pattern(LAB_REPLAY_ID))),
+        ("state", nullable(enumeration(LAB_JOB_STATES))),
+        ("queued_at", nullable(timestamp())),
+        ("reference", nullable(u())),
+        ("comparison", nullable(enumeration(LAB_COMPARISONS))),
+    ]);
+    let miss = object(vec![
+        ("id", nullable(pattern(MISS_ID))),
+        ("status", nullable(enumeration(MISS_STATUSES))),
+        ("basis", nullable(enumeration(MISS_BASES))),
+        ("count", count()),
+        ("first_seen", nullable(timestamp())),
+        ("last_seen", nullable(timestamp())),
+        ("profile", u()),
+        ("reason", u()),
+        ("protocol", u()),
+        ("method", nullable(u())),
+        ("target", nullable(u())),
+        ("access", nullable(u())),
+        ("excerpt", nullable(u())),
+        ("request_sha256", nullable(pattern(SHA256))),
+        ("near_route", nullable(u())),
+        ("proposed", nullable(proposed)),
+        ("closure", nullable(closure)),
+        ("decoys", array(u())),
+        ("decoys_omitted", count()),
+        ("sessions", array(pattern(SESSION_ID))),
+        ("sessions_omitted", count()),
+        ("replays", array(replay)),
+        ("replays_omitted", count()),
+    ]);
+    object(vec![
+        ("misses", array(miss)),
+        ("misses_omitted", count()),
+        ("total", nullable(count())),
+        ("next_cursor", nullable(pattern("^([0-9a-f]{2}){1,512}$"))),
+    ])
+}
+
 fn data(tool: ToolName, limits: &Limits) -> Value {
     match tool {
         ToolName::SearchSessions => json!({
@@ -543,6 +612,7 @@ fn data(tool: ToolName, limits: &Limits) -> Value {
         ToolName::HuntQuery => hunt_data(),
         ToolName::ShareDestinations => share_data(),
         ToolName::ClusterOperation => cluster_data(),
+        ToolName::Misses => misses_data(),
     }
 }
 
@@ -558,6 +628,7 @@ pub fn untrusted_fields(tool: ToolName) -> &'static [&'static str] {
         ToolName::HuntQuery => HUNT_UNTRUSTED,
         ToolName::ShareDestinations => SHARE_UNTRUSTED,
         ToolName::ClusterOperation => CLUSTER_UNTRUSTED,
+        ToolName::Misses => MISSES_UNTRUSTED,
     }
 }
 

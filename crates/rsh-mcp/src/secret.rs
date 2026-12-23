@@ -73,15 +73,11 @@ pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, KeyError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let mode = meta.permissions().mode() & 0o7777;
-        if mode & 0o077 != 0 {
-            return Err(KeyError::Permissions(mode));
-        }
-        let owner = meta.uid();
-        let euid = rustix::process::geteuid().as_raw();
-        if owner != euid {
-            return Err(KeyError::Owner { owner, euid });
-        }
+        check_access(
+            meta.permissions().mode() & 0o7777,
+            meta.uid(),
+            rustix::process::geteuid().as_raw(),
+        )?;
     }
     if meta.len() > MAX_KEY_FILE_BYTES {
         return Err(KeyError::Malformed("the file is too large"));
@@ -97,6 +93,19 @@ pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, KeyError> {
             Err(KeyError::Malformed("the file is not UTF-8 text"))
         }
     }
+}
+
+/// Who may read a secret file: its owner alone, and that owner must be the user running this
+/// server (`euid`).
+#[cfg(unix)]
+fn check_access(mode: u32, owner: u32, euid: u32) -> Result<(), KeyError> {
+    if mode & 0o077 != 0 {
+        return Err(KeyError::Permissions(mode));
+    }
+    if owner != euid {
+        return Err(KeyError::Owner { owner, euid });
+    }
+    Ok(())
 }
 
 /// Trims ASCII white space and checks visible ASCII and a length range.
@@ -293,5 +302,29 @@ mod tests {
         assert!(std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).is_ok());
         let k = ApiKey::from_file(&p).ok();
         assert_eq!(k.as_ref().map(ApiKey::expose), Some("rshk_filekey1234"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_owner_running_the_server_may_hold_a_secret() {
+        for mode in [0o400, 0o600, 0o700, 0o4600] {
+            assert!(check_access(mode, 1000, 1000).is_ok(), "{mode:o}");
+        }
+        for mode in [0o640, 0o604, 0o620, 0o610, 0o601, 0o677] {
+            assert!(
+                matches!(check_access(mode, 1000, 1000), Err(KeyError::Permissions(m)) if m == mode),
+                "{mode:o}"
+            );
+        }
+        for (owner, euid) in [(0, 1000), (1001, 1000), (1000, 0)] {
+            assert!(matches!(
+                check_access(0o600, owner, euid),
+                Err(KeyError::Owner { .. })
+            ));
+        }
     }
 }

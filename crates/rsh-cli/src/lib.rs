@@ -18,6 +18,7 @@ pub mod filter;
 pub mod fleet;
 pub mod output;
 pub mod problem;
+mod terminal;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
+use zeroize::Zeroizing;
 
 use crate::cli::{Cli, Global};
 use crate::client::{Client, ClientConfig};
@@ -198,6 +200,35 @@ impl<'a> Ctx<'a> {
         } else {
             Err(CliError::Aborted)
         }
+    }
+
+    /// Asks for a secret on the terminal, without echo. Refused when not on a terminal (name a
+    /// file instead).
+    pub fn prompt_secret(&mut self, prompt: &str) -> Result<Zeroizing<String>, CliError> {
+        use std::io::Read;
+        if !self.env.interactive {
+            return Err(CliError::usage(
+                "cannot ask for a secret: not on a terminal; name a file instead",
+            ));
+        }
+        self.out.note_raw(prompt);
+        self.out.flush();
+        let guard = terminal::EchoOff::new()
+            .map_err(|e| CliError::local(format!("cannot turn echo off: {e}")))?;
+        let mut line = Zeroizing::new(String::new());
+        let mut limited = Read::take(&mut *self.input, credentials::MAX_SECRET_BYTES as u64 + 2);
+        let read = limited.read_line(&mut line);
+        drop(guard);
+        self.out.note("");
+        read.map_err(|e| CliError::local(format!("cannot read the secret: {}", e.kind())))?;
+        let value = Zeroizing::new(credentials::chomp(&line).to_owned());
+        if value.is_empty() {
+            return Err(CliError::usage("an empty secret is not accepted"));
+        }
+        if value.len() > credentials::MAX_SECRET_BYTES {
+            return Err(CliError::usage("the secret is too long"));
+        }
+        Ok(value)
     }
 
     /// Reads `@FILE` or `-` (stdin), at most [`MAX_INPUT_BYTES`].

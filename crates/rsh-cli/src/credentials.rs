@@ -164,6 +164,32 @@ pub fn read_key_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> 
     Ok(Zeroizing::new(s.to_owned()))
 }
 
+/// Longest secret read from a file or a prompt (integration secrets, archive passwords).
+pub const MAX_SECRET_BYTES: usize = 8192;
+
+/// Removes one trailing line end.
+pub(crate) fn chomp(s: &str) -> &str {
+    let s = s.strip_suffix('\n').unwrap_or(s);
+    s.strip_suffix('\r').unwrap_or(s)
+}
+
+/// A secret value from a file checked like a key file (owner only). One trailing line end is
+/// removed; an empty value is refused.
+pub fn read_secret_file(path: &Path) -> Result<Zeroizing<String>, CredentialError> {
+    let raw = read_key_file(path)?;
+    let value = Zeroizing::new(chomp(&raw).to_owned());
+    if value.is_empty() {
+        return Err(CredentialError::Unreadable {
+            path: crate::output::sanitize::sanitize(&path.display().to_string()),
+            reason: "it is empty".to_owned(),
+        });
+    }
+    if value.len() > MAX_SECRET_BYTES {
+        return Err(CredentialError::TooLong);
+    }
+    Ok(value)
+}
+
 #[cfg(unix)]
 fn check_mode(meta: &std::fs::Metadata, shown: &str) -> Result<(), CredentialError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};

@@ -8,7 +8,7 @@ use serde_json::{Map, Value, json};
 
 use super::api::download;
 use super::curated::{get_cmd, list_cmd};
-use super::{Call, fetch_etag, list_query, normalize_etag, print_object, send};
+use super::{Call, fetch_etag, normalize_etag, print_object, send};
 use crate::Ctx;
 use crate::cli::{
     ArtifactsCmd, CampaignsCmd, CasesCmd, CredentialList, CredentialsCmd, DisclosuresCmd,
@@ -314,8 +314,7 @@ pub async fn credentials(ctx: &mut Ctx<'_>, c: CredentialsCmd) -> Result<Exit, C
                 CredentialList::Attempts => "listCredentialAttempts",
                 CredentialList::Matches => "listDirectoryMatches",
             })?;
-            let mut call = Call::new(op);
-            call.query = list_query(&filter);
+            let mut call = Call::new(op).list_args(&filter);
             call.query.retain(|(k, _)| k != "limit");
             call = call.query(
                 "format",
@@ -489,6 +488,7 @@ pub async fn artifacts(ctx: &mut Ctx<'_>, c: ArtifactsCmd) -> Result<Exit, CliEr
         ArtifactsCmd::Ls(l) => list_cmd(ctx, "listArtifacts", &l, ARTIFACT_COLS).await,
         ArtifactsCmd::Get { sha256 } => get_cmd(ctx, "getArtifact", "sha256", &sha256).await,
         ArtifactsCmd::Destinations => super::evidence::destinations(ctx).await,
+        ArtifactsCmd::Archive(a) => super::content::archive(ctx, a).await,
         ArtifactsCmd::Download { sha256, out, force } => {
             let op = ctx.op("downloadObject")?;
             download(ctx, &Call::new(op).path("sha256", &sha256), &out, force).await?;
@@ -546,8 +546,7 @@ pub async fn novelty(ctx: &mut Ctx<'_>, c: NoveltyCmd) -> Result<Exit, CliError>
             include_closed,
         } => {
             let op = ctx.op("listNoveltyCandidates")?;
-            let mut call = Call::new(op);
-            call.query = list_query(&list);
+            let mut call = Call::new(op).list_args(&list);
             if include_closed {
                 call = call.query("include_closed", "true");
             }

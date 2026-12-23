@@ -140,7 +140,14 @@ pub enum Command {
     /// Reports: request, follow, download the rendered output; schedules.
     #[command(subcommand)]
     Reports(ReportsCmd),
-    /// Administration: quarantined pipeline events, roll-up rebuilds.
+    /// Detection-rule drafts (Sigma, Suricata, YARA): write, test, export.
+    #[command(subcommand, name = "rule-drafts")]
+    RuleDrafts(RuleDraftsCmd),
+    /// Saved searches: keep, share and run a filter.
+    #[command(subcommand)]
+    Searches(SearchesCmd),
+    /// Administration: API keys, grants, integrations, retention, quarantined pipeline
+    /// events, roll-up rebuilds.
     #[command(subcommand)]
     Admin(AdminCmd),
 }
@@ -198,7 +205,12 @@ pub struct ApiArgs {
 #[derive(Debug, Clone, Args)]
 pub struct ListArgs {
     /// Filter expression (the API's query language).
-    #[arg(short = 'q', long = "filter", value_name = "QUERY")]
+    #[arg(
+        short = 'q',
+        long = "filter",
+        value_name = "QUERY",
+        allow_hyphen_values = true
+    )]
     pub filter: Option<String>,
     /// Start of the time range (RFC 3339).
     #[arg(long)]
@@ -207,7 +219,7 @@ pub struct ListArgs {
     #[arg(long)]
     pub to: Option<String>,
     /// Sort: comma-separated fields, `-` for descending.
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub sort: Option<String>,
     /// Page size (1-500).
     #[arg(long)]
@@ -740,6 +752,9 @@ pub enum ArtifactsCmd {
         #[arg(long)]
         force: bool,
     },
+    /// Build an encrypted archive of the stored object for safe download (the only way sample
+    /// bytes leave the platform; audited by the API with the reason).
+    Archive(ArchiveArgs),
     /// The established sharing partners (`--destination` of `share`).
     Destinations,
     /// Share an artifact with an integration (CTI platform, sandbox).
@@ -891,6 +906,74 @@ pub enum ActorsCmd {
     Operation {
         /// Request id (`aop_…`, from the queued answer or its `Location`).
         id: String,
+    },
+    /// Merge other actors into this one (it keeps its identifier).
+    Merge {
+        /// The surviving actor.
+        actor: String,
+        /// An actor to merge into it (repeatable).
+        #[arg(long = "with", value_name = "ACTOR", required = true)]
+        with: Vec<String>,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Entity tag (default: read the actor first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Move sources out of an actor into a new one, and keep them apart.
+    Split {
+        /// Actor id.
+        actor: String,
+        /// Source to split out (repeatable).
+        #[arg(long = "source", value_name = "SOURCE", required = true)]
+        sources: Vec<String>,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Name of the new actor.
+        #[arg(long)]
+        name: Option<String>,
+        /// Entity tag (default: read the actor first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Pin two sources together (the second joins this actor) or apart.
+    Pin {
+        /// Actor id.
+        actor: String,
+        /// First source.
+        #[arg(long)]
+        a: String,
+        /// Second source.
+        #[arg(long)]
+        b: String,
+        /// `together` or `apart`.
+        #[arg(long, value_enum)]
+        mode: PinMode,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Entity tag (default: read the actor first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Name or annotate an actor.
+    Annotate {
+        /// Actor id.
+        actor: String,
+        /// New name.
+        #[arg(long, required_unless_present = "note")]
+        name: Option<String>,
+        /// Note to add.
+        #[arg(long)]
+        note: Option<String>,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Entity tag (default: read the actor first).
+        #[arg(long)]
+        if_match: Option<String>,
     },
     /// Undo an operation. Name the operation or queued request id (`aop_…`), never the engine's
     /// `engine_operation`: the workers resolve the request to it.
@@ -1153,6 +1236,14 @@ pub enum ReportsCmd {
     },
     /// List report schedules.
     Schedules(ListArgs),
+    /// Replace a schedule with a whole specification (`NewReportSchedule` JSON).
+    ScheduleReplace(ReplaceArgs),
+    /// Pause a schedule (`enabled: false`).
+    SchedulePause(DeleteArgs),
+    /// Resume a paused schedule.
+    ScheduleResume(DeleteArgs),
+    /// Delete a schedule (the reports it produced stay).
+    ScheduleDelete(DeleteArgs),
     /// Schedule a report for principals of the organisation.
     Schedule {
         /// Name (1–200 characters).
@@ -1191,9 +1282,413 @@ pub enum ReportsCmd {
     },
 }
 
+/// Where a secret that is shown once goes.
+#[derive(Debug, Clone, Args)]
+pub struct SecretOutput {
+    /// Write the token to this new file (mode 0600), ready for `--api-key-file`.
+    #[arg(long, value_name = "PATH", conflicts_with = "reveal")]
+    pub out: Option<PathBuf>,
+    /// Replace an existing --out file.
+    #[arg(long, requires = "out")]
+    pub force: bool,
+    /// Print the whole answer, token included, on stdout.
+    #[arg(long)]
+    pub reveal: bool,
+}
+
+/// `rsh admin api-keys`.
+#[derive(Debug, Subcommand)]
+pub enum ApiKeysCmd {
+    /// List API keys (never their secrets).
+    Ls(ListArgs),
+    /// Show one key.
+    Get {
+        /// Key id.
+        id: String,
+    },
+    /// Create a key. Its token is shown only now: name --out PATH or --reveal.
+    Create {
+        /// Name.
+        #[arg(long)]
+        name: String,
+        /// Role (repeatable): viewer, analyst, intel, detection, deception, admin, auditor.
+        #[arg(long = "role", required = true)]
+        roles: Vec<String>,
+        /// What it is for.
+        #[arg(long)]
+        description: Option<String>,
+        /// Expiry (RFC 3339; default and longest from the API's configuration).
+        #[arg(long)]
+        expires_at: Option<String>,
+        /// Where the token goes.
+        #[command(flatten)]
+        secret: SecretOutput,
+    },
+    /// Revoke a key.
+    Revoke(DeleteArgs),
+}
+
+/// `rsh admin grants`.
+#[derive(Debug, Subcommand)]
+pub enum GrantsCmd {
+    /// List named grants.
+    Ls(ListArgs),
+    /// Show one grant.
+    Get {
+        /// Grant id.
+        id: String,
+    },
+    /// Grant a person a permission that the role matrix gives only with a named grant.
+    Create {
+        /// The person (`user:<subject>`).
+        #[arg(long)]
+        principal: String,
+        /// Permission (for example `credentials.cleartext`).
+        #[arg(long)]
+        permission: String,
+        /// Why.
+        #[arg(long)]
+        reason: String,
+        /// Expiry (RFC 3339).
+        #[arg(long)]
+        expires_at: Option<String>,
+    },
+    /// Revoke a grant.
+    Revoke(DeleteArgs),
+}
+
+/// A specification with secrets read from files.
+#[derive(Debug, Clone, Args)]
+pub struct IntegrationSpecArgs {
+    /// The integration (`IntegrationSpec` JSON): `@FILE` or `-`.
+    #[arg(long, value_name = "@FILE|-")]
+    pub spec: String,
+    /// A secret member, its value from a file readable by you only or from stdin:
+    /// `NAME=@FILE` or `NAME=-` (repeatable; one trailing line end is removed). Secrets are
+    /// never accepted as arguments.
+    #[arg(long = "secret", value_name = "NAME=@FILE|-")]
+    pub secrets: Vec<String>,
+}
+
+/// `rsh admin integrations`.
+#[derive(Debug, Subcommand)]
+pub enum IntegrationsCmd {
+    /// List integrations (secrets are never returned).
+    Ls(ListArgs),
+    /// Show one integration.
+    Get {
+        /// Integration id.
+        id: String,
+    },
+    /// Add an integration.
+    Create(IntegrationSpecArgs),
+    /// Replace an integration. A secret left out is kept.
+    Replace {
+        /// Integration id.
+        id: String,
+        /// The specification and secrets.
+        #[command(flatten)]
+        spec: IntegrationSpecArgs,
+        /// Remove a stored secret (repeatable).
+        #[arg(long = "remove-secret", value_name = "NAME")]
+        remove_secrets: Vec<String>,
+        /// Entity tag (default: read the integration first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Delete an integration.
+    Delete(DeleteArgs),
+}
+
+/// Periods a retention preview can count, in days.
+#[derive(Debug, Clone, Default, Args)]
+pub struct RetentionPeriods {
+    /// Events kept in all.
+    #[arg(long)]
+    pub events_total_days: Option<u32>,
+    /// Raw captures.
+    #[arg(long)]
+    pub captures_days: Option<u32>,
+    /// Captured credentials.
+    #[arg(long)]
+    pub credentials_days: Option<u32>,
+    /// Events from internal sources.
+    #[arg(long)]
+    pub internal_events_days: Option<u32>,
+    /// Evidence of cases under legal hold.
+    #[arg(long)]
+    pub case_legal_days: Option<u32>,
+}
+
+/// `rsh admin retention set`.
+#[derive(Debug, Clone, Args)]
+pub struct RetentionSet {
+    /// The whole settings (`RetentionSettings` JSON): `@FILE` or `-`, instead of the options.
+    #[arg(long, value_name = "@FILE|-", conflicts_with_all = [
+        "events_hot_days", "events_total_days", "captures_days", "credentials_days",
+        "internal_events_days", "case_legal_days", "aggregates_days", "audit_min_days",
+        "source_rollup_days", "staging_days", "downsample_lag_hours",
+    ])]
+    pub spec: Option<String>,
+    /// Events kept hot.
+    #[arg(long)]
+    pub events_hot_days: Option<u32>,
+    /// Events kept in all.
+    #[arg(long)]
+    pub events_total_days: Option<u32>,
+    /// Raw captures.
+    #[arg(long)]
+    pub captures_days: Option<u32>,
+    /// Captured credentials.
+    #[arg(long)]
+    pub credentials_days: Option<u32>,
+    /// Events from internal sources.
+    #[arg(long)]
+    pub internal_events_days: Option<u32>,
+    /// Evidence of cases under legal hold.
+    #[arg(long)]
+    pub case_legal_days: Option<u32>,
+    /// Daily and hourly aggregates.
+    #[arg(long)]
+    pub aggregates_days: Option<u32>,
+    /// Audit log (never less than the API's floor).
+    #[arg(long)]
+    pub audit_min_days: Option<u32>,
+    /// Per-source roll-ups.
+    #[arg(long)]
+    pub source_rollup_days: Option<u32>,
+    /// Staging data.
+    #[arg(long)]
+    pub staging_days: Option<u32>,
+    /// Hours before events are downsampled.
+    #[arg(long)]
+    pub downsample_lag_hours: Option<u32>,
+    /// Entity tag (default: the one of the settings read now).
+    #[arg(long)]
+    pub if_match: Option<String>,
+}
+
+/// `rsh admin retention`.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Subcommand)]
+pub enum RetentionCmd {
+    /// The settings in force, with their floors and the last expiry pass.
+    Show,
+    /// Count what settings would delete now; nothing is changed. Periods left out are those in
+    /// force.
+    Preview(RetentionPeriods),
+    /// Change settings (only the options given change). Shows what would be deleted before
+    /// asking.
+    Set(RetentionSet),
+}
+
+/// `rsh rule-drafts`.
+#[derive(Debug, Subcommand)]
+pub enum RuleDraftsCmd {
+    /// List drafts.
+    Ls(ListArgs),
+    /// Show one draft.
+    Get {
+        /// Draft id.
+        id: String,
+        /// Print only the rendered rule.
+        #[arg(long)]
+        rendered: bool,
+    },
+    /// Draft a rule, from a whole specification or from a session or cluster.
+    Create(RuleDraftSpec),
+    /// Replace a draft with a whole specification (it must be tested again).
+    Replace(ReplaceArgs),
+    /// Delete a draft.
+    Delete(DeleteArgs),
+    /// Test a draft against stored traffic (answers with a job).
+    Test(DeleteArgs),
+    /// Export a tested draft to the rule repository (answers with a job).
+    Export(DeleteArgs),
+    /// Show a test or export job.
+    Job {
+        /// Job id (`djb_…`).
+        id: String,
+    },
+}
+
+/// `rsh rule-drafts create`.
+#[derive(Debug, Clone, Args)]
+pub struct RuleDraftSpec {
+    /// The whole draft (`DraftSpec` JSON): `@FILE` or `-`, instead of the options.
+    #[arg(long, value_name = "@FILE|-", conflicts_with_all = [
+        "format", "name", "description", "severity", "session", "cluster", "attack",
+    ])]
+    pub spec: Option<String>,
+    /// sigma, suricata or yara.
+    #[arg(long, required_unless_present = "spec")]
+    pub format: Option<String>,
+    /// Name.
+    #[arg(long, required_unless_present = "spec")]
+    pub name: Option<String>,
+    /// Description.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// informational, low, medium, high or critical.
+    #[arg(long)]
+    pub severity: Option<String>,
+    /// Session the conditions are derived from and the test counts as true positive.
+    #[arg(long)]
+    pub session: Option<String>,
+    /// Sessions of the payload cluster (repeatable).
+    #[arg(long = "cluster", value_name = "SESSION")]
+    pub cluster: Vec<String>,
+    /// ATT&CK technique (repeatable).
+    #[arg(long = "attack")]
+    pub attack: Vec<String>,
+}
+
+/// `rsh searches`.
+#[derive(Debug, Subcommand)]
+pub enum SearchesCmd {
+    /// List saved searches.
+    Ls(ListArgs),
+    /// Show one saved search.
+    Get {
+        /// Saved search id.
+        id: String,
+    },
+    /// Save a filter of a list.
+    Save {
+        /// Name.
+        #[arg(long)]
+        name: String,
+        /// The list it filters (`searchSessions`, `listAlerts`…).
+        #[arg(long, value_name = "OPERATION", default_value = "searchSessions")]
+        operation: String,
+        /// Filter expression.
+        #[arg(
+            short = 'q',
+            long = "filter",
+            value_name = "QUERY",
+            allow_hyphen_values = true
+        )]
+        filter: String,
+        /// Sort.
+        #[arg(long, allow_hyphen_values = true)]
+        sort: Option<String>,
+        /// Let others see it.
+        #[arg(long)]
+        shared: bool,
+    },
+    /// Change a saved search (only the options given).
+    Update {
+        /// Saved search id.
+        id: String,
+        /// Name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Filter expression.
+        #[arg(
+            short = 'q',
+            long = "filter",
+            value_name = "QUERY",
+            allow_hyphen_values = true
+        )]
+        filter: Option<String>,
+        /// Sort.
+        #[arg(long, allow_hyphen_values = true)]
+        sort: Option<String>,
+        /// `true` or `false`.
+        #[arg(long)]
+        shared: Option<bool>,
+        /// Entity tag (default: read it first).
+        #[arg(long)]
+        if_match: Option<String>,
+    },
+    /// Delete a saved search.
+    Delete(DeleteArgs),
+    /// Run a saved search (the list it names, with its filter and sort).
+    Run {
+        /// Saved search id.
+        id: String,
+        /// Start of the time range (RFC 3339).
+        #[arg(long)]
+        from: Option<String>,
+        /// End of the time range (RFC 3339, exclusive).
+        #[arg(long)]
+        to: Option<String>,
+        /// Page size (1-500).
+        #[arg(long)]
+        limit: Option<u32>,
+        /// Follow `next_cursor` and return every row.
+        #[arg(long)]
+        all: bool,
+        /// With --all: stop after this many rows.
+        #[arg(long, value_name = "N", default_value_t = 100_000)]
+        max_items: usize,
+    },
+}
+
+/// `rsh artifacts archive`.
+#[derive(Debug, Clone, Args)]
+pub struct ArchiveArgs {
+    /// SHA-256 of the artifact.
+    pub sha256: String,
+    /// Why (recorded with the archive).
+    #[arg(long)]
+    pub reason: String,
+    /// Encryption: aes256 or zip_crypto (default: the API's).
+    #[arg(long)]
+    pub encryption: Option<String>,
+    /// Read the password from this file (readable by you only; one trailing line end is
+    /// removed). Without a password option the conventional one of the platform is used.
+    #[arg(long, value_name = "PATH", conflicts_with = "ask_password")]
+    pub password_file: Option<PathBuf>,
+    /// Ask for the password on the terminal (not shown).
+    #[arg(long)]
+    pub ask_password: bool,
+    /// Case it belongs to.
+    #[arg(long = "case")]
+    pub case_id: Option<String>,
+    /// Also download the archive to this file (mode 0600).
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+    /// Replace an existing --out file.
+    #[arg(long, requires = "out")]
+    pub force: bool,
+}
+
+/// Where a pinned pair of sources goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum PinMode {
+    /// The second source joins the actor and stays with the first.
+    Together,
+    /// The two sources are kept in different actors.
+    Apart,
+}
+
+impl PinMode {
+    /// The contract's value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PinMode::Together => "together",
+            PinMode::Apart => "apart",
+        }
+    }
+}
+
 /// `rsh admin`.
 #[derive(Debug, Subcommand)]
 pub enum AdminCmd {
+    /// API keys of automation: list, create (the token is shown once) and revoke. Only a
+    /// person can create one.
+    #[command(subcommand, name = "api-keys")]
+    ApiKeys(ApiKeysCmd),
+    /// Named grants of a permission to a person, with a reason and an expiry.
+    #[command(subcommand)]
+    Grants(GrantsCmd),
+    /// Integrations: SIEM, SOAR, EDR, firewall, CTI, chat, e-mail, ticketing, webhook.
+    #[command(subcommand)]
+    Integrations(IntegrationsCmd),
+    /// Retention periods: show, count what a change would delete, set.
+    #[command(subcommand)]
+    Retention(RetentionCmd),
     /// Events the pipeline quarantined: counts per reason code and the newest events (the
     /// payloads themselves are never served).
     Quarantines {

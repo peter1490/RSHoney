@@ -28,6 +28,38 @@ pub fn is_session_id(s: &str) -> bool {
     platform_id(s, "ses_")
 }
 
+/// Contract `MissId`: `^mis_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
+pub fn is_miss_id(s: &str) -> bool {
+    platform_id(s, "mis_")
+}
+
+/// Contract `DecoyId`: `^dcy_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
+pub fn is_decoy_id(s: &str) -> bool {
+    platform_id(s, "dcy_")
+}
+
+/// Contract `ProfileRef`, `name@version`
+/// (`^[a-z0-9][a-z0-9._-]*@[A-Za-z0-9][A-Za-z0-9._+-]*$`), at most 128 characters.
+pub fn is_profile_ref(s: &str) -> bool {
+    let Some((name, version)) = s.split_once('@') else {
+        return false;
+    };
+    let ok = |part: &str, first: fn(u8) -> bool, rest: fn(u8) -> bool| {
+        part.as_bytes().first().is_some_and(|b| first(*b)) && part.bytes().all(rest)
+    };
+    s.len() <= 128
+        && ok(
+            name,
+            |b| b.is_ascii_lowercase() || b.is_ascii_digit(),
+            |b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'),
+        )
+        && ok(
+            version,
+            |b| b.is_ascii_alphanumeric(),
+            |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'),
+        )
+}
+
 /// Contract `ActorId`: `^act_[0-7][0-9a-hjkmnp-tv-z]{25}$`.
 pub fn is_actor_id(s: &str) -> bool {
     platform_id(s, "act_")
@@ -209,6 +241,21 @@ pub const TLP_MARKINGS: &[&str] = &["clear", "green", "amber", "amber_strict", "
 pub const CLUSTER_OP_STATUSES: &[&str] = &["pending", "applied", "refused"];
 /// Kinds of a `ClusterOperation` (the contract's description of `kind`).
 pub const CLUSTER_OP_KINDS: &[&str] = &["merge", "split", "pin_together", "pin_apart", "undo"];
+
+/// Contract `MissStatus`.
+pub const MISS_STATUSES: &[&str] = &["open", "replaying", "replayed", "closed"];
+/// Contract `MissBasis`: what answered the request that had no exact answer.
+pub const MISS_BASES: &[&str] = &["degraded", "twin", "none"];
+/// Contract `MissResolution`.
+pub const MISS_RESOLUTIONS: &[&str] = &[
+    "fixed",
+    "duplicate",
+    "accepted",
+    "not_reproducible",
+    "wont_fix",
+];
+/// Contract `LabJobState`.
+pub const LAB_JOB_STATES: &[&str] = &["queued", "running", "done", "failed"];
 
 /// The contract's spelling of `s` if it is one of `set`.
 pub fn known(set: &'static [&'static str], s: &str) -> Option<&'static str> {

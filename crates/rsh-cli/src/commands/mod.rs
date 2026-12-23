@@ -2,9 +2,11 @@
 //! check every call against the contract before sending it.
 
 pub mod api;
+pub mod content;
 pub mod curated;
 pub mod evidence;
 pub mod manage;
+pub mod platform;
 pub mod workflows;
 
 use serde::Deserialize;
@@ -53,6 +55,8 @@ pub async fn dispatch(ctx: &mut Ctx<'_>, cmd: Command) -> Result<Exit, CliError>
         Command::Routes(c) => manage::routes(ctx, c).await,
         Command::Maintenance(c) => manage::maintenance(ctx, c).await,
         Command::Reports(c) => manage::reports(ctx, c).await,
+        Command::RuleDrafts(c) => content::rule_drafts(ctx, c).await,
+        Command::Searches(c) => content::searches(ctx, c).await,
         Command::Admin(c) => manage::admin(ctx, c).await,
     }
 }
@@ -85,6 +89,9 @@ pub struct Call {
     pub body: Option<Vec<u8>>,
     /// Check the body against the contract.
     pub check_body: bool,
+    /// The filter `q` was written by the person: its field names are checked against the
+    /// list's published catalog before the request.
+    pub user_filter: bool,
 }
 
 impl Call {
@@ -98,7 +105,15 @@ impl Call {
             if_match: None,
             body: None,
             check_body: true,
+            user_filter: false,
         }
+    }
+
+    /// Sets the query of a list command (filter, range, sort and page size).
+    pub fn list_args(mut self, l: &ListArgs) -> Self {
+        self.query = list_query(l);
+        self.user_filter = l.filter.is_some();
+        self
     }
 
     /// Adds a path parameter.
@@ -230,9 +245,59 @@ impl Call {
     }
 }
 
+/// Checks the field names of a person's filter against the catalog the list publishes
+/// (`getListFields`). The catalog is an aid: when it cannot be read (offline, an older API, a
+/// key that may not read it) the filter goes to the API as written, which judges it.
+pub async fn check_filter_fields(ctx: &mut Ctx<'_>, call: &Call) -> Result<(), CliError> {
+    if !call.user_filter || !call.op.list {
+        return Ok(());
+    }
+    let Some((_, q)) = call.query.iter().find(|(k, _)| k == "q") else {
+        return Ok(());
+    };
+    // A malformed filter is reported by `Call::check`.
+    let Ok(summary) = crate::filter::check(q) else {
+        return Ok(());
+    };
+    if summary.field_terms.is_empty() {
+        return Ok(());
+    }
+    let (Ok(op), Ok(client)) = (ctx.op("getListFields"), ctx.client()) else {
+        return Ok(());
+    };
+    let catalog = Call::new(op).path("operation_id", &call.op.id);
+    if catalog.check(ctx.contract).is_err() {
+        return Ok(());
+    }
+    let Ok(resp) = client.send(&catalog.request()).await else {
+        return Ok(());
+    };
+    #[derive(Deserialize)]
+    struct Catalog {
+        #[serde(default)]
+        fields: Vec<crate::filter::CatalogField>,
+    }
+    let Ok(c) = serde_json::from_slice::<Catalog>(&resp.body) else {
+        return Ok(());
+    };
+    if c.fields.is_empty() {
+        return Ok(());
+    }
+    let problems = crate::filter::check_fields(&summary, &c.fields);
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(CliError::Usage(format!(
+        "the filter does not fit {}:\n  {}",
+        call.op.id,
+        problems.join("\n  ")
+    )))
+}
+
 /// Checks and sends a call; reads the whole body.
 pub async fn send(ctx: &mut Ctx<'_>, call: &Call) -> Result<Response, CliError> {
     call.check(ctx.contract)?;
+    check_filter_fields(ctx, call).await?;
     let client = ctx.client()?;
     Ok(client.send(&call.request()).await?)
 }
@@ -320,6 +385,13 @@ pub async fn fetch_list(
         pages: 0,
         truncated: false,
     };
+    let mut base = base;
+    if base.user_filter {
+        // Once for the whole list, not for every page.
+        base.check(ctx.contract)?;
+        check_filter_fields(ctx, &base).await?;
+        base.user_filter = false;
+    }
     let mut cursor: Option<String> = None;
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     loop {

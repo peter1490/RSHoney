@@ -81,10 +81,18 @@ rsh misses ls | replay ID [--reference R] | close ID --resolution R [--fixed-in 
 rsh artifacts ls|get SHA256 | download SHA256 --out PATH [--force]
 rsh artifacts share SHA256 --destination D --tlp T --reason R [--case C] [--include-sample] [--if-match]
 rsh artifacts destinations
+rsh artifacts archive SHA256 --reason R [--password-file PATH | --ask-password] [--encryption E] [--case C] [--out PATH [--force]]
 rsh novelty ls [--include-closed] | get ID | triage ID --label L [--of X] [--tool T] [--note N] [--if-match]
 rsh novelty example ID --out PATH [--force]
 rsh disclosures ls|get ID | create --body @FILE|-
 rsh actors operations ACTOR [--all] | operation AOP_ID | undo AOP_ID --reason R
+rsh actors merge ID --with ID… --reason R | split ID --source S… --reason R [--name N]
+rsh actors pin ID --a SES --b SES --mode together|apart --reason R | annotate ID [--name N] [--note N] --reason R
+rsh rule-drafts ls|get ID [--rendered] | create --format sigma|suricata|yara --name N [--description D] [--severity S]
+                [--session ID] [--cluster ID]… [--attack T]… | --spec @FILE|-
+rsh rule-drafts replace ID --spec @FILE|- [--if-match] | delete ID | test ID | export ID | job JOB
+rsh searches ls|get ID | save --name N -q FILTER [--operation OP] [--sort S] [--shared]
+rsh searches update ID [--name N] [-q FILTER] [--sort S] [--shared true|false] [--if-match] | delete ID | run ID [--all]
 rsh routes ls|get ID | create --spec @FILE|- | replace ID --spec @FILE|- [--if-match] | delete ID [--if-match]
 rsh routes rate-limit ID --max N --per DUR [--overflow digest|drop] [--exempt-min-severity S] | --clear [--if-match]
 rsh routes digest ID --every DUR [--immediate-min-severity S] [--max-items N] | --clear [--if-match]
@@ -96,8 +104,14 @@ rsh maintenance create --reason R --start T --end T [--decoy D]… [--sensor S]�
 rsh reports ls|get ID | create --kind K [--format html|markdown|json|pdf] [--subject S] [--title T] [--from T] [--to T] [--include-internals]
 rsh reports download ID --out PATH [--force]
 rsh reports schedules | schedule --name N --kind K --cadence daily|weekly|monthly --hour H [--format F]
-                      [--weekday W] [--day-of-month N] [--recipient R]… [--subject S] [--include-internals] [--disabled]
+                      [--weekday W] [--day-of-month N] [--recipient user:S|group:G]… [--subject S] [--include-internals] [--disabled]
+rsh reports schedule-replace ID --spec @FILE|- [--if-match] | schedule-pause ID | schedule-resume ID | schedule-delete ID
 rsh admin quarantines [--code C] [--limit N] | rebuild-rollups --from DAY --to DAY --reason R
+rsh admin api-keys ls|get ID | create --name N --role R… [--description D] [--expires-at T] --out PATH|--reveal | revoke ID
+rsh admin grants ls|get ID | create --principal user:S --permission P --reason R [--expires-at T] | revoke ID
+rsh admin integrations ls|get ID | create --spec @FILE|- [--secret NAME=@FILE|-]… | delete ID
+rsh admin integrations replace ID --spec @FILE|- [--secret NAME=@FILE|-]… [--remove-secret NAME]… [--if-match]
+rsh admin retention show | preview [--credentials-days N …] | set [--credentials-days N …] | set --spec @FILE|-
 ```
 
 Evidence and investigation commands:
@@ -126,6 +140,15 @@ Evidence and investigation commands:
   the output by its SHA-256 through `downloadObject` (digest checked) into the file named by
   `--out`; a name suggested by the server is never used.
 
+Administration and content commands:
+
+- Secrets never travel in arguments. An integration secret is `--secret NAME=@FILE` (a file only
+  its owner can read, one trailing line end removed) or `NAME=-`; an archive password is read
+  from `--password-file` or typed twice with `--ask-password` (terminal echo off); neither has a
+  literal form. A secret left out of `integrations replace` is kept.
+- `api-keys create` shows the token once: `--out PATH` (mode 0600) or `--reveal` is required.
+- `rule-drafts create` takes the options or a whole `DraftSpec` with `--spec`.
+
 Workflow coverage (docs/05 §3): W1 `exploits exposure`, `sessions get`, `feeds add`,
 `cases create`, `alerts link`; W2 `credentials matches|export`; W3 `sessions get`,
 `honeytokens trips`, `cases add-item`; W4 `profiles scorecard`, `campaigns apply`,
@@ -134,7 +157,12 @@ Workflow coverage (docs/05 §3): W1 `exploits exposure`, `sessions get`, `feeds 
 that act in another tool (EDR, SIEM, firewall) are outside `rsh`.
 
 Every `-q` filter is checked against the contract's filter grammar (and its limits: 4096
-bytes, depth 32, 128 terms, 512 bytes and 8 wildcards per value) before it is sent.
+bytes, depth 32, 128 terms, 512 bytes and 8 wildcards per value) before it is sent. When the
+list publishes its fields (`getListFields`), field names, comparators on keyword, text, address
+and boolean fields, and enumerated values are checked too, before the list is asked; when the
+catalog cannot be read (an older API, a refusal, no answer) the filter is sent and the API
+decides. Values beginning with `-` (a negation such as `-credentials:0`, `--sort -started_at`)
+are accepted.
 
 How `rsh api` behaves:
 
@@ -154,10 +182,10 @@ How `rsh api` behaves:
   (`x-rsh-stream`, such as `streamSessions`) print one line per event.
 
 Confirmation: destructive or outward-facing commands (lifecycle changes, kill switches,
-approvals, feed publication, fleet apply, actor undo, every change to notification routes and
-maintenance windows, report schedules, roll-up rebuilds, any non-GET `rsh api` call) ask for a
-typed `yes` on a
-terminal. Off a terminal they need `--yes`; without it they stop with exit 2 before anything is
+approvals, feed publication, fleet apply, actor changes, every change to notification routes and
+maintenance windows, report schedules, roll-up rebuilds, API keys, grants, integrations,
+retention, rule drafts, saved searches, artifact archives, any non-GET `rsh api` call) ask for a
+typed `yes` on a terminal. Off a terminal they need `--yes`; without it they stop with exit 2 before anything is
 sent. Where the API asks for a reason, `--reason` is mandatory: alert close, kill switch,
 approval requests, and fleet apply when it files approvals.
 
@@ -240,13 +268,23 @@ honeytokens: [ { name, kind, placements, campaign, tags, description, state } ] 
   managed as `decoys`. `reason` defaults to `apply --reason`. Approvals the API lists as needed
   are reported as pending (exit 4).
 - Honeytokens are keyed by `name`. `name`, `description`, `campaign`, `tags` and `state`
-  (`active`, `retired`) converge through `updateHoneytoken`; `kind`, `descriptor` and
-  `expires_at` are fixed at creation (a difference is refused), and `placements` are used at
-  creation only. `--prune` retires undeclared tokens instead of deleting them. The minted value
-  in the creation response is dropped, never printed.
+  (`active`, `retired`) converge through `updateHoneytoken`; `kind`, `descriptor`, `expires_at`
+  and `placements` are fixed at creation, and a difference stops the plan (not for a token being
+  retired). Texts and tags are trimmed as the API stores them. `--prune` retires undeclared
+  tokens instead of deleting them. The minted value in the creation response is dropped, never
+  printed.
+- Decoy surfaces without a `transport` are `tcp`, as the API says when read back.
+- Persona account passwords shown as `[redacted]` (a key without `deception.manage`) are never
+  compared, and the plan says how many it could not compare; declaring `[redacted]` as a
+  password is refused. A password member left out is kept; `null` removes it.
+- A retired decoy frees its persona, except that a retired campaign decoy still marks its
+  campaign as applied.
 
 - Each object follows its contract schema. It is keyed by `id` (sensors, personas, decoys;
-  `rsh fleet new-id` prints a fresh one) or by `name` (farm nodes, twin pools).
+  `rsh fleet new-id` prints a fresh one) or by `name` (farm nodes, twin pools). The API takes
+  UUIDv7 identifiers only, although the contract's patterns do not say so: an `id` that is not
+  one is refused before any request. A world's `country` must be two lower-case letters and a
+  persona account needs a `role` (the API's rules).
 - Decoys may not declare `approvals`. Their `lifecycle` is `draft`, `active`, `paused` or
   `retired`; when omitted, nothing about the lifecycle is managed.
 - Unknown members, duplicate keys and schema violations are refused before any request.
@@ -290,75 +328,64 @@ Two-person changes are never worked around:
 
 ## What is verified and what is not
 
-Nothing has been run against a real `rsh-api`. The tests (`cargo test`: 39 unit tests, 59
-integration tests in one binary `tests/it/`) use an in-process HTTP/1.1 server on 127.0.0.1:0.
-That server matches every request to a contract operation and records departures: unknown
-route, undeclared or invalid parameters, missing `If-Match` or bearer credential, body outside
-its schema. Most tests assert that no departures occurred. They cover:
+`cargo test` runs 47 unit tests and 89 integration tests of two kinds in one binary (`tests/it/`).
 
-- the canary key never appearing on stdout, stderr or in `RSH_LOG=trace` logs (subprocess and
-  in process) across success, 401, 5xx, malformed JSON, timeout, refused connection, help, bad
-  flags and refused URLs;
-- key files readable by others being refused;
-- `http://` off loopback being refused before the key is read;
-- redirects not being followed;
-- each change being sent exactly once on 429, 502, 503, 500 without a problem document, 504
-  HTML, a dropped connection, a timeout and a truncated body;
-- read retries following `Retry-After`, and giving up when the server asks for too long a wait;
-- oversized bodies being refused;
-- hostile strings being escaped in tables and kept exact in JSON (numbers verbatim);
-- problem codes mapping to exit codes, with the JSON error line;
-- confirmation being required off a terminal;
-- contract checks that send nothing;
-- secrets needing `--reveal` or `--out` (mode 0600);
-- downloads: digest verified, mismatch discarded, no overwrite;
-- paging with `--all` and a repeating cursor;
-- event streams;
-- fleet: create and converge (idempotent), `If-Match` on replaces, keeping undeclared members,
-  stopping on 412, filing exactly one request for a widening and deferring the lifecycle, a
-  second apply filing nothing, `--reason` required, an unexpected `approval_required` stopping
-  without a workaround, `human_required`, egress requests, prune scope and retire-before-delete,
-  definition validation;
-- proptests: arbitrary raw responses, statuses, headers and bodies through every output mode
-  (no panic, no unsafe character reaches the terminal, no key), arbitrary list rows (safe in
-  tables, exact in JSON), the sanitiser, the JSON re-encoder and problem parsing.
+Against the real API (`tests/it/realapi.rs`, 7 tests): the `rsh-api` router (the server's own
+`serve`) on its in-memory store backend, on 127.0.0.1:0, with API keys minted as for
+development and people signed by a test identity provider. Run are `whoami`; a fleet of every
+kind but campaigns (sensors, farm nodes, twin pools, a profile version, a world, a persona, a
+decoy and a honeytoken) applied and re-planned to "no changes", then changed passwords, sensor
+state and token description applied and converged again, a viewer's plan with hidden passwords,
+and refused placement and bundle changes; API keys (create, use, revoke,
+refused afterwards) and grants; integrations with a secret from a file (never returned) and
+retention preview and set; saved searches, report schedules, a disabled notification route and a
+maintenance window through their lifecycle; rule drafts through create, render, replace and
+delete; filter checks; refusals for objects that do not exist and for a viewer; and that the
+bodies of actor merge, split, pin and the artifact archive pass the API's validation (the
+objects do not exist).
 
-The fleet fake (`tests/it/fake.rs`) reproduces the API behaviour described in the contract and
-the rsh-api README (views, ETags, 428/412, decoy creation rules, `approval_required`,
-lifecycle-only transitions, server defaults). It is not the real API. The fixture
-`tests/fixtures/illustrative-fleet.yaml` is invented (`UNVERIFIED`), using documentation
-addresses only. HTTPS is not exercised by the tests (there are no test certificates); the TLS
-setup mirrors rsh-api's.
+Against an in-process contract server (`tests/it/support`): every request is matched to a
+contract operation and departures are recorded (unknown route, undeclared or invalid
+parameters, missing `If-Match` or bearer credential, body outside its schema). Most tests assert
+that none occurred. These cover the canary key never appearing in output or logs; refused key
+files and URLs; redirects; each change sent exactly once on 429, 5xx, drops and timeouts; read
+retries; oversized bodies; hostile strings; exit codes; confirmation; secrets (`--reveal`,
+`--out`); downloads; paging; streams; the proxy path (CONNECT through a local proxy to a TLS
+peer, `no_proxy`, credentials) and every command group (custody, lab evidence, hunt, share
+destinations, actor operations, routes, maintenance, reports, quarantines, rebuilds, misses,
+the curated administration and content commands, fleet kinds); and proptests over raw
+responses, rows, the sanitiser, the JSON re-encoder, problem parsing and the filter checker.
+
+Not verified: the API's running behaviour that needs workers, a sensor or stored traffic (rule
+draft test and export jobs, actor changes on real actors, building and downloading an archive,
+custody, lab evidence and hunt answers with data, misses with data, roll-up rebuilds,
+campaign application), an identity provider other than the test one, and
+HTTPS to a real server (the proxy test reaches a TLS listener only as far as the client's
+hello). The fixtures `tests/fixtures/illustrative-*` are invented (`UNVERIFIED`), using
+documentation addresses only.
 
 ## Known gaps
 
 - Proxies get Basic credentials only (no NTLM or Kerberos proxies).
-- Filters are checked against the grammar, not against the list's field names (published at
-  run time by `getListFields`): an unknown field is the API's `invalid_filter`. The client also
-  filters the open-approval rows itself.
 - A stream whose idle time exceeds `--timeout` ends with exit 6. Raise `--timeout` for quiet
   live streams.
-- Personas read without `deception.manage` show `[redacted]` honey passwords, so a definition
-  that declares them would differ forever. Declare accounts only with that permission.
-- Fleet assumptions, from the contract text and not checked against a running API: a profile
-  version's list `id` is its `name@version`; campaign decoys carry their campaign in the
-  `rsh.campaign` label; honeytoken names are unique enough to key on (duplicates are refused).
-  Honeytoken placements are not compared after creation (the list does not serve them).
+- The client filters the open-approval rows itself.
+- That campaign decoys carry their campaign in the `rsh.campaign` label comes from the contract
+  text and the fake server; no test applies a campaign to the real API.
+- Honeytokens are keyed by name, which the API does not promise to keep unique: a plan that
+  finds two of one name stops.
 - `rsh misses close` without `--if-match` reads the entity tag from `listMisses` with an
   `id:"…"` filter (the contract has no `getMiss`).
-- Curated commands do not cover administration beyond quarantines and roll-up rebuilds (API
-  keys, grants, integrations, SSO, retention), detection-rule drafts, report schedule changes
-  and deletion, saved searches, artifact archives (their password would be an argument) or
-  actor merge, split and pins: those go through `rsh api`.
-- The embedded contract copy (`contract/openapi.json`) was refreshed from `schemas/` by a byte
-  copy; `rsh api` covers every operation of that copy.
+- About half of the contract's operations have no curated command and go through `rsh api`,
+  among them alert rules, suppressions, webhooks, deliveries, known scanners, SSO settings,
+  two-person admin changes, backups, licences, audit records, feed management and TAXII,
+  credential validity checks, case evidence exports and holds, the fleet's published desired
+  state and node credentials, and the lab queue and corpora.
+- The embedded contract copy (`contract/openapi.json`) is a byte copy of `schemas/openapi.json`;
+  `rsh api` covers every operation of that copy.
 - `routes rate-limit|digest` read the route, change one member of its specification and
   replace it with `If-Match`; members this version of the contract does not know are kept as
   served. `--per`, `--every` and `--duration` are passed as written (the contract's duration
   syntax is checked by the body schema, not by `rsh`).
 - `sessions lab` needs the whole answer in memory (the API caps it at 4 MiB); the response
   bytes are written as data and never opened.
-- The commands added for custody, lab evidence, hunt queries, share destinations, actor
-  operations, routes, maintenance windows, reports, quarantines and roll-up rebuilds, like the
-  earlier new commands, fleet kinds, proxy path and filter checker, have no integration tests
-  yet.

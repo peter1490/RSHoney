@@ -14,7 +14,7 @@ use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Call, fetch_list, list_query, print_list, print_object, send};
+use super::{Call, fetch_list, print_list, print_object, send};
 use crate::Ctx;
 use crate::cli::{ActorsCmd, HuntArgs, HuntText, ListArgs};
 use crate::exit::{CliError, Exit};
@@ -106,7 +106,7 @@ fn decode_b64(what: &str, s: &str) -> Result<Vec<u8>, CliError> {
 
 /// Prints API text line by line: verbatim when a line holds nothing unsafe for a terminal,
 /// escaped otherwise (with a note), so a query can be copied as the API wrote it.
-fn print_text_block(ctx: &mut Ctx<'_>, text: &str) -> Result<(), CliError> {
+pub(crate) fn print_text_block(ctx: &mut Ctx<'_>, text: &str) -> Result<(), CliError> {
     let mut escaped = false;
     for line in text.split('\n') {
         let line = line.strip_suffix('\r').unwrap_or(line);
@@ -692,19 +692,19 @@ pub async fn actors(ctx: &mut Ctx<'_>, c: ActorsCmd) -> Result<Exit, CliError> {
             }
             Ok(Exit::Success)
         }
+        other => super::content::actor_changes(ctx, other).await,
     }
 }
 
 async fn operations(ctx: &mut Ctx<'_>, actor: &str, l: &ListArgs) -> Result<Exit, CliError> {
     let op = ctx.op("listActorOperations")?;
-    let mut call = Call::new(op).path("id", actor);
-    call.query = list_query(l);
+    let call = Call::new(op).path("id", actor).list_args(l);
     let r = fetch_list(ctx, call, l.all, l.max_items).await?;
     print_list(ctx, &r, Some(ACTOR_OP_COLS), l.all)?;
     Ok(Exit::Success)
 }
 
-fn cluster_table(v: &Value) -> Table {
+pub(crate) fn cluster_table(v: &Value) -> Table {
     let mut t = Table::new(["field", "value"]);
     for (label, ptr) in [
         ("id", "/id"),
@@ -727,7 +727,7 @@ fn cluster_table(v: &Value) -> Table {
     t
 }
 
-fn cluster_notes(ctx: &mut Ctx<'_>, v: &Value) {
+pub(crate) fn cluster_notes(ctx: &mut Ctx<'_>, v: &Value) {
     let id = v.get("id").and_then(Value::as_str).unwrap_or("");
     match v.get("status").and_then(Value::as_str) {
         Some("pending") => ctx

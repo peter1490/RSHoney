@@ -1,5 +1,6 @@
 //! Data of the opt-in tools: a session's chain of custody, its lab evidence (reference
-//! responses and replays), SIEM hunt queries, sharing partners and clustering requests.
+//! responses and replays), SIEM hunt queries, sharing partners, clustering requests and the
+//! queue of misses (requests no route answered exactly).
 //!
 //! The rules of [`crate::output`] hold here too: keys come from these types only, identifiers,
 //! digests, timestamps and enumerations are validated (and dropped, counted, when they fail),
@@ -16,8 +17,8 @@ use crate::links::{Links, Page};
 use crate::output::Shrink;
 use crate::sanitize::{TextPolicy, Untrusted, untrusted};
 use crate::wire::{
-    WireClusterOp, WireCustody, WireHunt, WireLab, WireRecording, WireReference, WireReplay,
-    WireShareDestinations,
+    WireClusterOp, WireCustody, WireHunt, WireLab, WireMiss, WireMissPage, WireRecording,
+    WireReference, WireReplay, WireShareDestinations,
 };
 
 /// Drops the second half of `v` (at least one element); returns how many were dropped.
@@ -579,6 +580,143 @@ impl Shrink for ClusterData {
     }
 }
 
+/// Untrusted fields of `misses`.
+pub const MISSES_UNTRUSTED: &[&str] = &[
+    "data.misses[].profile",
+    "data.misses[].reason",
+    "data.misses[].protocol",
+    "data.misses[].method",
+    "data.misses[].target",
+    "data.misses[].access",
+    "data.misses[].excerpt",
+    "data.misses[].near_route",
+    "data.misses[].proposed.route_id",
+    "data.misses[].proposed.tier",
+    "data.misses[].proposed.detail",
+    "data.misses[].closure.closed_by",
+    "data.misses[].closure.fixed_in",
+    "data.misses[].closure.note",
+    "data.misses[].decoys[]",
+    "data.misses[].replays[].reference",
+];
+
+/// A route proposed to answer a miss.
+#[derive(Clone, Debug, Serialize)]
+pub struct ProposedOut {
+    /// Route identifier.
+    pub route_id: Untrusted,
+    /// Tier.
+    pub tier: Untrusted,
+    /// Someone approved it.
+    pub approved: bool,
+    /// Note.
+    pub detail: Option<Untrusted>,
+}
+
+/// How a miss was closed.
+#[derive(Clone, Debug, Serialize)]
+pub struct ClosureOut {
+    /// Resolution (contract enumeration).
+    pub resolution: Option<&'static str>,
+    /// When.
+    pub closed_at: Option<String>,
+    /// Who.
+    pub closed_by: Untrusted,
+    /// The miss this one duplicates (validated).
+    pub duplicate_of: Option<String>,
+    /// Profile version that fixes it.
+    pub fixed_in: Option<Untrusted>,
+    /// Note.
+    pub note: Option<Untrusted>,
+}
+
+/// A lab replay queued for a miss.
+#[derive(Clone, Debug, Serialize)]
+pub struct MissReplayOut {
+    /// Replay identifier (validated).
+    pub id: Option<String>,
+    /// State (contract enumeration).
+    pub state: Option<&'static str>,
+    /// When.
+    pub queued_at: Option<String>,
+    /// Reference system.
+    pub reference: Option<Untrusted>,
+    /// How the reference's answer compared (contract enumeration).
+    pub comparison: Option<&'static str>,
+}
+
+/// One miss: a request shape no route of the profile answered exactly.
+#[derive(Clone, Debug, Serialize)]
+pub struct MissOut {
+    /// Identifier (validated).
+    pub id: Option<String>,
+    /// Status (contract enumeration).
+    pub status: Option<&'static str>,
+    /// What answered it instead (contract enumeration): a degraded answer, a twin, nothing.
+    pub basis: Option<&'static str>,
+    /// Occurrences.
+    pub count: u64,
+    /// First occurrence.
+    pub first_seen: Option<String>,
+    /// Last occurrence.
+    pub last_seen: Option<String>,
+    /// Profile version.
+    pub profile: Untrusted,
+    /// Why there was no exact answer.
+    pub reason: Untrusted,
+    /// Protocol.
+    pub protocol: Untrusted,
+    /// Method.
+    pub method: Option<Untrusted>,
+    /// Target (the API hides parameter values and user information).
+    pub target: Option<Untrusted>,
+    /// Access used.
+    pub access: Option<Untrusted>,
+    /// Printable excerpt.
+    pub excerpt: Option<Untrusted>,
+    /// Digest of the whole request, when the bytes are held.
+    pub request_sha256: Option<String>,
+    /// The closest route of the profile.
+    pub near_route: Option<Untrusted>,
+    /// A route proposed after a replay.
+    pub proposed: Option<ProposedOut>,
+    /// How it was closed.
+    pub closure: Option<ClosureOut>,
+    /// Decoys that saw it (empty when decoy identifiers are omitted).
+    pub decoys: Vec<Untrusted>,
+    /// Decoys left out by limits.
+    pub decoys_omitted: usize,
+    /// Sessions that made it (validated identifiers).
+    pub sessions: Vec<String>,
+    /// Sessions left out by limits.
+    pub sessions_omitted: usize,
+    /// Lab replays queued for it.
+    pub replays: Vec<MissReplayOut>,
+    /// Replays left out by limits.
+    pub replays_omitted: usize,
+}
+
+/// Data of `misses`.
+#[derive(Clone, Debug, Serialize)]
+pub struct MissesData {
+    /// Misses, in the API's order.
+    pub misses: Vec<MissOut>,
+    /// Misses left out by this server's limits.
+    pub misses_omitted: usize,
+    /// Matching misses, when the API knows.
+    pub total: Option<u64>,
+    /// Pass as `cursor` (with the same other arguments) for the next page.
+    pub next_cursor: Option<String>,
+}
+
+impl Shrink for MissesData {
+    fn shrink(&mut self) -> bool {
+        let n = halve(&mut self.misses);
+        self.misses_omitted = self.misses_omitted.saturating_add(n);
+        n > 0
+    }
+}
+
 /// Decoded length of standard base64 text (padding optional), without decoding it.
 fn b64_len(s: &str) -> Option<usize> {
     let s = s.trim_end_matches('=');
@@ -947,6 +1085,100 @@ impl<'a> EvidenceRenderer<'a> {
             destinations_omitted: s.destinations.len().saturating_sub(destinations.len()),
             destinations,
             connector_configured: s.connector_configured,
+        }
+    }
+
+    fn miss(&mut self, m: &WireMiss) -> MissOut {
+        let max = self.limits.max_top;
+        let r = &m.request;
+        let proposed = m.proposed.as_ref().map(|p| ProposedOut {
+            route_id: self.text(&p.route_id),
+            tier: self.text(&p.tier),
+            approved: p.approved,
+            detail: self.opt_text(p.detail.as_deref()),
+        });
+        let closure = m.closure.as_ref().map(|c| ClosureOut {
+            resolution: self.known(ids::MISS_RESOLUTIONS, Some(&c.resolution)),
+            closed_at: self.ts(Some(&c.closed_at)),
+            closed_by: self.text(&c.closed_by),
+            duplicate_of: self.id(c.duplicate_of.as_deref(), ids::is_miss_id),
+            fixed_in: self.opt_text(c.fixed_in.as_deref()),
+            note: self.opt_text(c.note.as_deref()),
+        });
+        let decoys: Vec<Untrusted> = match self.decoys {
+            DecoyIds::Show => m.decoys.iter().take(max).map(|d| self.text(d)).collect(),
+            DecoyIds::Omit => Vec::new(),
+        };
+        let decoys_omitted = match self.decoys {
+            DecoyIds::Show => m.decoys.len().saturating_sub(decoys.len()),
+            DecoyIds::Omit => 0,
+        };
+        let mut sessions = Vec::new();
+        for s in m.sessions.iter().take(max) {
+            if ids::is_session_id(s) {
+                sessions.push(s.clone());
+            } else {
+                self.bad();
+            }
+        }
+        let mut replays = Vec::new();
+        for j in m.replays.iter().take(max) {
+            replays.push(MissReplayOut {
+                id: self.id(Some(&j.id), ids::is_lab_replay_id),
+                state: self.known(ids::LAB_JOB_STATES, Some(&j.state)),
+                queued_at: self.ts(Some(&j.queued_at)),
+                reference: self.opt_text(j.reference.as_deref()),
+                comparison: self.known(
+                    ids::LAB_COMPARISONS,
+                    j.response.as_ref().and_then(|x| x.comparison.as_deref()),
+                ),
+            });
+        }
+        MissOut {
+            id: self.id(Some(&m.id), ids::is_miss_id),
+            status: self.known(ids::MISS_STATUSES, Some(&m.status)),
+            basis: self.known(ids::MISS_BASES, Some(&m.basis)),
+            count: m.count,
+            first_seen: self.ts(Some(&m.first_seen)),
+            last_seen: self.ts(Some(&m.last_seen)),
+            profile: self.text(&m.profile),
+            reason: self.text(&m.reason),
+            protocol: self.text(&r.protocol),
+            method: self.opt_text(r.method.as_deref()),
+            target: self.opt_text(r.target.as_deref()),
+            access: self.opt_text(r.access.as_deref()),
+            excerpt: self.opt_text(r.excerpt.as_deref().filter(|x| !x.is_empty())),
+            request_sha256: self.id(r.request_sha256.as_deref(), ids::is_sha256),
+            near_route: self.opt_text(m.near_route.as_deref()),
+            proposed,
+            closure,
+            decoys,
+            decoys_omitted,
+            sessions_omitted: m.sessions.len().saturating_sub(max),
+            sessions,
+            replays_omitted: m.replays.len().saturating_sub(max),
+            replays,
+        }
+    }
+
+    /// `listMisses`; at most `limit` rows.
+    pub fn misses(&mut self, p: &WireMissPage, limit: usize) -> MissesData {
+        let misses: Vec<MissOut> = p.items.iter().take(limit).map(|m| self.miss(m)).collect();
+        let next_cursor = match p.next_cursor.as_deref() {
+            Some(c) => {
+                let e = ids::encode_cursor(c);
+                if e.is_none() {
+                    self.bad();
+                }
+                e
+            }
+            None => None,
+        };
+        MissesData {
+            misses_omitted: p.items.len().saturating_sub(misses.len()),
+            misses,
+            total: p.total,
+            next_cursor,
         }
     }
 

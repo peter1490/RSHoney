@@ -437,6 +437,142 @@ pub struct WireHuntIndicators {
     pub hashes: Vec<String>,
 }
 
+/// `MissViewPage`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireMissPage {
+    /// Misses.
+    pub items: Vec<WireMiss>,
+    /// Cursor of the next page.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    /// Matching rows, when known.
+    #[serde(default)]
+    pub total: Option<u64>,
+}
+
+/// `MissView`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireMiss {
+    /// `MissId`.
+    pub id: String,
+    /// `MissStatus`.
+    pub status: String,
+    /// `MissBasis`.
+    pub basis: String,
+    /// Occurrences.
+    pub count: u64,
+    /// `Timestamp`.
+    pub first_seen: String,
+    /// `Timestamp`.
+    pub last_seen: String,
+    /// `ProfileRef`.
+    pub profile: String,
+    /// Why there was no exact answer.
+    pub reason: String,
+    /// The request shape.
+    pub request: WireMissRequest,
+    /// The closest route of the profile.
+    #[serde(default)]
+    pub near_route: Option<String>,
+    /// A route proposed to answer it.
+    #[serde(default)]
+    pub proposed: Option<WireProposedRoute>,
+    /// How it was closed.
+    #[serde(default)]
+    pub closure: Option<WireMissClosure>,
+    /// Decoys that saw it.
+    #[serde(default)]
+    pub decoys: Vec<String>,
+    /// Sessions that made it.
+    #[serde(default)]
+    pub sessions: Vec<String>,
+    /// Lab replays queued for it.
+    #[serde(default)]
+    pub replays: Vec<WireLabJob>,
+}
+
+/// `MissRequest`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireMissRequest {
+    /// Protocol.
+    pub protocol: String,
+    /// Method.
+    #[serde(default)]
+    pub method: Option<String>,
+    /// Target.
+    #[serde(default)]
+    pub target: Option<String>,
+    /// Access used.
+    #[serde(default)]
+    pub access: Option<String>,
+    /// Start of the request.
+    #[serde(default)]
+    pub excerpt: Option<String>,
+    /// `Sha256Digest` of the whole request.
+    #[serde(default)]
+    pub request_sha256: Option<String>,
+}
+
+/// `ProposedRoute`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireProposedRoute {
+    /// Route identifier.
+    pub route_id: String,
+    /// Tier.
+    pub tier: String,
+    /// Approved.
+    #[serde(default)]
+    pub approved: bool,
+    /// Note.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// `MissClosure`.
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireMissClosure {
+    /// `MissResolution`.
+    pub resolution: String,
+    /// `Timestamp`.
+    pub closed_at: String,
+    /// Who.
+    pub closed_by: String,
+    /// `MissId`.
+    #[serde(default)]
+    pub duplicate_of: Option<String>,
+    /// `ProfileRef`.
+    #[serde(default)]
+    pub fixed_in: Option<String>,
+    /// Note.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// `LabJob` (the members this server shows).
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireLabJob {
+    /// `LabReplayId`.
+    pub id: String,
+    /// `LabJobState`.
+    pub state: String,
+    /// `Timestamp`.
+    pub queued_at: String,
+    /// Reference system.
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// What the reference answered.
+    #[serde(default)]
+    pub response: Option<WireLabResponse>,
+}
+
+/// `LabResponse` (the members this server shows).
+#[derive(Clone, Debug, Deserialize)]
+pub struct WireLabResponse {
+    /// `LabComparison`.
+    #[serde(default)]
+    pub comparison: Option<String>,
+}
+
 /// `ShareDestinations`.
 #[derive(Clone, Debug, Deserialize)]
 pub struct WireShareDestinations {

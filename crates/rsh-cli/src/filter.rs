@@ -13,8 +13,9 @@
 //! ```
 //!
 //! Limits: 4096 bytes, nesting depth 32, 128 terms, 512 bytes per value, 8 wildcards per value.
-//! Field names are not checked here: each list publishes its own at
-//! `GET /api/v1/fields/{operation_id}`, and the API answers `invalid_filter` for an unknown one.
+//! [`check`] does not judge field names: each list publishes its own at
+//! `GET /api/v1/fields/{operation_id}` ([`check_fields`] compares a filter with that catalog,
+//! and the API judges every filter whatever the client thinks).
 
 use crate::output::sanitize::sanitize_clip;
 
@@ -72,6 +73,32 @@ pub enum FilterError {
     },
 }
 
+/// The comparator written between a field and its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Comparator {
+    /// `field:value`.
+    Eq,
+    /// `field:>value`.
+    Gt,
+    /// `field:>=value`.
+    Ge,
+    /// `field:<value`.
+    Lt,
+    /// `field:<=value`.
+    Le,
+}
+
+/// A `field:value` term.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldTerm {
+    /// Field name.
+    pub field: String,
+    /// Comparator.
+    pub comparator: Comparator,
+    /// The value with its quotes and escapes removed.
+    pub value: String,
+}
+
 /// What a checked expression holds.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilterSummary {
@@ -79,6 +106,8 @@ pub struct FilterSummary {
     pub terms: usize,
     /// Field names used, in order of appearance (duplicates kept).
     pub fields: Vec<String>,
+    /// The `field:value` terms, in order of appearance.
+    pub field_terms: Vec<FieldTerm>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,9 +119,9 @@ enum Tok {
     Not,
     /// `-` directly before a term.
     Minus,
-    /// A term: optional field, the value's offset.
+    /// A term, with its field and value when it names a field.
     Term {
-        field: Option<String>,
+        field: Option<FieldTerm>,
     },
 }
 
@@ -102,6 +131,25 @@ fn is_field_byte(b: u8) -> bool {
 
 fn ends_word(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'(' | b')' | b'"')
+}
+
+/// The text of a quoted value `"…"` starting at `start` and ending before `end`, unescaped.
+/// The value was accepted by [`quoted`] already.
+fn unquote(s: &[u8], start: usize, end: usize) -> String {
+    let inner = s
+        .get(start.saturating_add(1)..end.saturating_sub(1))
+        .unwrap_or_default();
+    let mut out = Vec::with_capacity(inner.len());
+    let mut escaped = false;
+    for b in inner {
+        if !escaped && *b == b'\\' {
+            escaped = true;
+            continue;
+        }
+        escaped = false;
+        out.push(*b);
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Reads a quoted value starting at `i` (the opening quote); returns the offset after it.
@@ -208,17 +256,26 @@ fn tokens(q: &str) -> Result<Vec<(usize, Tok)>, FilterError> {
                         let field =
                             String::from_utf8_lossy(word.get(..k).unwrap_or_default()).into_owned();
                         let mut rest = word.get(k.saturating_add(1)..).unwrap_or_default();
-                        for op in [&b">="[..], b"<=", b">", b"<"] {
+                        let mut comparator = Comparator::Eq;
+                        for (op, c) in [
+                            (&b">="[..], Comparator::Ge),
+                            (b"<=", Comparator::Le),
+                            (b">", Comparator::Gt),
+                            (b"<", Comparator::Lt),
+                        ] {
                             if let Some(r) = rest.strip_prefix(op) {
                                 rest = r;
+                                comparator = c;
                                 break;
                             }
                         }
-                        if rest.is_empty() {
+                        let value = if rest.is_empty() {
                             if s.get(j) == Some(&b'"') {
                                 let (next, len, stars) = quoted(s, j)?;
                                 check_value(j, len, stars)?;
+                                let value = unquote(s, j, next);
                                 j = next;
+                                value
                             } else {
                                 return Err(FilterError::Unexpected {
                                     at: j,
@@ -229,8 +286,18 @@ fn tokens(q: &str) -> Result<Vec<(usize, Tok)>, FilterError> {
                         } else {
                             let stars = rest.iter().filter(|c| **c == b'*').count();
                             check_value(at, rest.len(), stars)?;
-                        }
-                        out.push((at, Tok::Term { field: Some(field) }));
+                            String::from_utf8_lossy(rest).into_owned()
+                        };
+                        out.push((
+                            at,
+                            Tok::Term {
+                                field: Some(FieldTerm {
+                                    field,
+                                    comparator,
+                                    value,
+                                }),
+                            },
+                        ));
                     }
                     _ => {
                         let stars = word.iter().filter(|c| **c == b'*').count();
@@ -343,7 +410,8 @@ impl Parser<'_> {
     fn term(&mut self) -> Result<(), FilterError> {
         if let Some((_, Tok::Term { field })) = self.toks.get(self.pos) {
             if let Some(f) = field {
-                self.summary.fields.push(f.clone());
+                self.summary.fields.push(f.field.clone());
+                self.summary.field_terms.push(f.clone());
             }
             self.summary.terms = self.summary.terms.saturating_add(1);
             if self.summary.terms > MAX_TERMS {
@@ -379,6 +447,86 @@ pub fn check(q: &str) -> Result<FilterSummary, FilterError> {
     Ok(p.summary)
 }
 
+/// A field of a list's published catalog (`getListFields`).
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct CatalogField {
+    /// Name used in `q` and `sort`.
+    pub name: String,
+    /// `keyword`, `text`, `ip`, `number`, `date`, `boolean` (or a type added later).
+    #[serde(rename = "type", default)]
+    pub ty: String,
+    /// The closed set of values, for enumerations.
+    #[serde(default)]
+    pub values: Option<Vec<String>>,
+}
+
+/// Most problems reported at once.
+const MAX_PROBLEMS: usize = 10;
+/// Most field names listed in a message.
+const MAX_LISTED: usize = 40;
+
+/// Compares a checked filter with the catalog of its list, applying the rules the API applies:
+/// the field must exist, comparators are for numbers and dates, and an enumeration or boolean
+/// takes one of its values (`*` and wildcards aside). Types this client does not know are not
+/// judged. Returns the problems, empty when there are none.
+pub fn check_fields(summary: &FilterSummary, catalog: &[CatalogField]) -> Vec<String> {
+    let mut problems: Vec<String> = Vec::new();
+    for t in &summary.field_terms {
+        if problems.len() >= MAX_PROBLEMS {
+            break;
+        }
+        let name = sanitize_clip(&t.field, 64);
+        let Some(field) = catalog.iter().find(|f| f.name == t.field) else {
+            let mut names: Vec<String> = catalog
+                .iter()
+                .take(MAX_LISTED)
+                .map(|f| sanitize_clip(&f.name, 64))
+                .collect();
+            if catalog.len() > MAX_LISTED {
+                names.push("…".to_owned());
+            }
+            let problem = format!(
+                "unknown field `{name}` (this list filters on: {})",
+                names.join(", ")
+            );
+            if !problems.contains(&problem) {
+                problems.push(problem);
+            }
+            continue;
+        };
+        if t.comparator != Comparator::Eq
+            && matches!(field.ty.as_str(), "keyword" | "text" | "ip" | "boolean")
+        {
+            problems.push(format!(
+                "`{name}`: comparators apply to numbers and dates only"
+            ));
+            continue;
+        }
+        if t.value == "*" && t.comparator == Comparator::Eq {
+            continue;
+        }
+        match field.ty.as_str() {
+            "keyword" if !t.value.contains('*') => {
+                if let Some(allowed) = &field.values
+                    && !allowed.iter().any(|v| v.eq_ignore_ascii_case(&t.value))
+                {
+                    let list: Vec<String> = allowed
+                        .iter()
+                        .take(12)
+                        .map(|v| sanitize_clip(v, 40))
+                        .collect();
+                    problems.push(format!("`{name}` expects one of {}", list.join(", ")));
+                }
+            }
+            "boolean" if t.value != "true" && t.value != "false" => {
+                problems.push(format!("`{name}` expects true or false"));
+            }
+            _ => {}
+        }
+    }
+    problems
+}
+
 /// Quotes a value for the filter language (`"` and `\` escaped).
 pub fn quote(v: &str) -> String {
     let mut s = String::with_capacity(v.len().saturating_add(2));
@@ -391,4 +539,90 @@ pub fn quote(v: &str) -> String {
     }
     s.push('"');
     s
+}
+
+#[cfg(test)]
+mod catalog_tests {
+    use super::*;
+
+    fn catalog() -> Vec<CatalogField> {
+        let field = |name: &str, ty: &str, values: Option<&[&str]>| CatalogField {
+            name: name.to_owned(),
+            ty: ty.to_owned(),
+            values: values.map(|v| v.iter().map(|s| (*s).to_owned()).collect()),
+        };
+        vec![
+            field("source.ip", "ip", None),
+            field("severity", "keyword", Some(&["low", "high"])),
+            field("bytes", "number", None),
+            field("interactive", "boolean", None),
+            field("event.action", "keyword", None),
+            field("note", "text", None),
+            field("shape", "polygon", None),
+        ]
+    }
+
+    fn problems(q: &str) -> Vec<String> {
+        match check(q) {
+            Ok(s) => check_fields(&s, &catalog()),
+            Err(e) => panic!("{q}: {e}"),
+        }
+    }
+
+    #[test]
+    fn accepts_what_the_catalog_allows() {
+        for q in [
+            "",
+            "source.ip:198.51.100.0/24",
+            "severity:HIGH",
+            "severity:hi*",
+            "severity:*",
+            "bytes:>=10 AND bytes:<20",
+            "interactive:true",
+            "NOT event.action:login OR note:\"free text\"",
+            // A type added later is not judged.
+            "shape:>3",
+            "free words",
+        ] {
+            assert_eq!(problems(q), Vec::<String>::new(), "{q}");
+        }
+    }
+
+    #[test]
+    fn names_what_it_does_not() {
+        for (q, words) in [
+            ("nosuch:1", "unknown field `nosuch`"),
+            (
+                "severity:>low",
+                "comparators apply to numbers and dates only",
+            ),
+            ("severity:medium", "expects one of low, high"),
+            ("interactive:True", "expects true or false"),
+            ("source.ip:<10.0.0.1", "comparators apply"),
+            ("bytes:1 AND (note:x OR other:y)", "unknown field `other`"),
+        ] {
+            let p = problems(q);
+            assert!(p.iter().any(|m| m.contains(words)), "{q}: {p:?}");
+        }
+    }
+
+    #[test]
+    fn the_report_is_bounded() {
+        let q = (0..50)
+            .map(|i| format!("f{i}:1"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let p = problems(&q);
+        assert_eq!(p.len(), MAX_PROBLEMS);
+        let wide: Vec<CatalogField> = (0..500)
+            .map(|i| CatalogField {
+                name: format!("field{i}"),
+                ty: "keyword".to_owned(),
+                values: None,
+            })
+            .collect();
+        let summary = check("zz:1").map_err(|e| e.to_string());
+        let p = summary.map(|s| check_fields(&s, &wide)).unwrap_or_default();
+        assert!(p.iter().all(|m| m.len() < 4096), "{p:?}");
+    }
 }

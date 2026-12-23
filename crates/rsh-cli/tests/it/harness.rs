@@ -13,8 +13,8 @@ pub const KEY: &str = "rshk-CANARY-q8Zt3vW1xY5nB7mK2pL9";
 
 /// Identifiers that match the contract's patterns.
 pub const ALERT: &str = "alr_0aaaaaaaaaaaaaaaaaaaaaaaaa";
-pub const DECOY: &str = "dcy_0aaaaaaaaaaaaaaaaaaaaaaaaa";
-pub const DECOY2: &str = "dcy_0bbbbbbbbbbbbbbbbbbbbbbbbb";
+pub const DECOY: &str = "dcy_0aaaaaaaaaeaa8aaaaaaaaaaaa";
+pub const DECOY2: &str = "dcy_0bbbbbbbbbebb8bbbbbbbbbbbb";
 pub const APPROVAL: &str = "apv_0aaaaaaaaaaaaaaaaaaaaaaaaa";
 
 /// What a run produced.

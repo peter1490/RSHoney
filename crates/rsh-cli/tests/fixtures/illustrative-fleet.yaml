@@ -3,7 +3,7 @@
 # names only. Object shapes follow schemas/openapi.json; the values are made up.
 version: 1
 sensors:
-  - id: sns_0aaaaaaaaaaaaaaaaaaaaaaaaa
+  - id: sns_0aaaaaaaaaeaa8aaaaaaaaaaaa
     name: edge-1
     group: eu-west
     addresses: [198.51.100.10, 198.51.100.11]
@@ -24,7 +24,7 @@ twin_pools:
     max_session_seconds: 1800
     limits: {vcpus: 1, memory_mib: 512, disk_mib: 2048, bandwidth_kbps: 1024}
 personas:
-  - id: prs_0aaaaaaaaaaaaaaaaaaaaaaaaa
+  - id: prs_0aaaaaaaaaeaa8aaaaaaaaaaaa
     persona: web-1
     host: {hostname: web-1, fqdn: web-1.corp.example}
     os: {family: linux, name: Illustrative Linux, version: "1.0"}
@@ -32,9 +32,9 @@ personas:
     install_date: "2025-01-01T00:00:00Z"
     last_boot: "2026-11-30T06:00:00Z"
 decoys:
-  - id: dcy_0aaaaaaaaaaaaaaaaaaaaaaaaa
+  - id: dcy_0aaaaaaaaaeaa8aaaaaaaaaaaa
     name: web-1
-    persona: prs_0aaaaaaaaaaaaaaaaaaaaaaaaa
+    persona: prs_0aaaaaaaaaeaa8aaaaaaaaaaaa
     profiles:
       - profile: illustrative-web@1.0
         surfaces: [{port: 443, protocol: https}]

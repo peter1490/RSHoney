@@ -78,6 +78,11 @@ impl Kind {
         self.name == "honeytokens"
     }
 
+    /// Whether this is the persona kind (account passwords are hidden from some keys).
+    pub fn is_persona(&self) -> bool {
+        self.name == "personas"
+    }
+
     /// The operations this kind uses.
     pub fn operations(&self) -> impl Iterator<Item = &'static str> {
         [
@@ -330,6 +335,14 @@ pub fn parse(doc: &Value, contract: &Contract) -> Result<Definition, CliError> {
                 problems.push(format!("{}[{i}] must be a mapping", kind.name));
                 continue;
             };
+            let mut spec = spec.clone();
+            if kind.is_honeytoken() {
+                normalise_token(&mut spec);
+            }
+            if kind.is_decoy() {
+                normalise_decoy(&mut spec);
+            }
+            let spec = &spec;
             let declared_key = spec
                 .get(kind.key)
                 .and_then(Value::as_str)
@@ -373,6 +386,13 @@ pub fn parse(doc: &Value, contract: &Contract) -> Result<Definition, CliError> {
                     )),
                 }
             }
+            if kind.is_persona() && super::accounts::has_redacted(spec) {
+                problems.push(format!(
+                    "{at}: an account `password` is `{}`, which is what the API shows to a key \
+                     without `deception.manage`: declare the password or leave the member out",
+                    super::accounts::REDACTED
+                ));
+            }
             if kind.is_profile()
                 && let Some(c) = spec.get("channel").and_then(Value::as_str)
                 && !CHANNELS.contains(&c)
@@ -398,6 +418,14 @@ pub fn parse(doc: &Value, contract: &Contract) -> Result<Definition, CliError> {
                     )),
                 }
             }
+            // The contract's pattern does not say so, but the API takes UUIDv7 only, and
+            // refuses at `apply` after the earlier kinds are already created.
+            if kind.id_prefix.is_some() && kind.key == "id" && is_uuid_v7(key) == Some(false) {
+                problems.push(format!(
+                    "{at}: `id` is not a UUIDv7, the only form the API accepts (take one from \
+                     `rsh fleet new-id`)"
+                ));
+            }
             for e in v.validate(schema, &Value::Object(check)) {
                 problems.push(format!("{at}: {}", sanitize(&e)));
             }
@@ -416,6 +444,63 @@ pub fn parse(doc: &Value, contract: &Contract) -> Result<Definition, CliError> {
             "the fleet definition is invalid:\n  {}",
             problems.join("\n  ")
         )))
+    }
+}
+
+/// Writes a decoy the way the API stores it: a surface without `transport` is served over
+/// `tcp` (the contract's description of the member), and the API says so when read back.
+fn normalise_decoy(spec: &mut Map<String, Value>) {
+    let Some(profiles) = spec.get_mut("profiles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for profile in profiles {
+        let Some(surfaces) = profile.get_mut("surfaces").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for surface in surfaces {
+            if let Some(s) = surface.as_object_mut()
+                && s.get("transport").is_none_or(Value::is_null)
+            {
+                s.insert("transport".into(), json!("tcp"));
+            }
+        }
+    }
+}
+
+/// Writes a honeytoken the way the API stores it (names, texts, tags and placement locations
+/// trimmed; tags without repetition), so that what the API serves compares equal and the name
+/// that keys the token is the one it will have.
+fn normalise_token(spec: &mut Map<String, Value>) {
+    fn trim(v: &mut Value) {
+        if let Value::String(s) = v {
+            let t = s.trim();
+            if t.len() != s.len() {
+                *s = t.to_owned();
+            }
+        }
+    }
+    for k in ["name", "description", "campaign", "descriptor"] {
+        if let Some(v) = spec.get_mut(k) {
+            trim(v);
+        }
+    }
+    if let Some(Value::Array(tags)) = spec.get_mut("tags") {
+        let mut seen: Vec<Value> = Vec::with_capacity(tags.len());
+        for t in tags.drain(..) {
+            let mut t = t;
+            trim(&mut t);
+            if !seen.contains(&t) {
+                seen.push(t);
+            }
+        }
+        *tags = seen;
+    }
+    if let Some(Value::Array(list)) = spec.get_mut("placements") {
+        for p in list {
+            if let Some(location) = p.get_mut("location") {
+                trim(location);
+            }
+        }
     }
 }
 
@@ -516,7 +601,7 @@ pub fn json_schema(contract: &Contract) -> Value {
         }
         o.insert(
             "description".into(),
-            json!("A honeytoken, keyed by `name`. `name`, `description`, `campaign`, `tags` and `state` converge; the other members are fixed at creation. The minted value is never printed by `apply`."),
+            json!("A honeytoken, keyed by `name`. `name`, `description`, `campaign`, `tags` and `state` converge; the other members (`kind`, `descriptor`, `expires_at`, `placements`) are fixed at creation, and a difference stops the plan. The minted value is never printed by `apply`."),
         );
     }
     let mut roots = json!({
@@ -590,9 +675,24 @@ pub fn json_schema(contract: &Contract) -> Value {
     })
 }
 
+const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+
+/// Whether the 26-character suffix of `<prefix>_<suffix>` encodes a version-7, RFC 4122 variant
+/// UUID; `None` when the suffix is not such an encoding at all (the contract's pattern says so).
+fn is_uuid_v7(id: &str) -> Option<bool> {
+    let (_, suffix) = id.split_once('_')?;
+    if suffix.len() != 26 {
+        return None;
+    }
+    let value = suffix.bytes().try_fold(0u128, |v, b| {
+        let digit = ALPHABET.iter().position(|a| *a == b)?;
+        v.checked_mul(32)?.checked_add(u128::try_from(digit).ok()?)
+    })?;
+    Some((value >> 76) & 0xf == 7 && (value >> 62) & 0b11 == 0b10)
+}
+
 /// Lower-case Crockford base32 of a 128-bit value: 26 characters, the first in `0-7`.
 pub fn crockford(v: u128) -> String {
-    const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
     let mut out = String::with_capacity(26);
     for i in (0..26u32).rev() {
         let idx = ((v >> (i * 5)) & 0x1f) as usize;
@@ -640,6 +740,40 @@ mod tests {
         assert_eq!(crockford(0), "0".repeat(26));
         assert_eq!(crockford(u128::MAX), format!("7{}", "z".repeat(25)));
         assert!(new_id("farm node").is_err());
+    }
+
+    #[test]
+    fn only_uuid_v7_identifiers_are_accepted_by_the_api() {
+        let fresh = new_id("decoy").unwrap_or_default();
+        assert_eq!(is_uuid_v7(&fresh), Some(true), "{fresh}");
+        assert_eq!(is_uuid_v7("dcy_0aaaaaaaaaeaa8aaaaaaaaaaaa"), Some(true));
+        // Version 5 (as the API once answered), a wrong variant, and no encoding at all.
+        assert_eq!(is_uuid_v7("dcy_0aaaaaaaaaaaaaaaaaaaaaaaaa"), Some(false));
+        assert_eq!(is_uuid_v7("dcy_0aaaaaaaaaeaacaaaaaaaaaaaa"), Some(false));
+        assert_eq!(is_uuid_v7("dcy_8aaaaaaaaaeaa8aaaaaaaaaaaa"), None);
+        assert_eq!(is_uuid_v7("dcy_short"), None);
+        assert_eq!(is_uuid_v7("noprefix"), None);
+    }
+
+    #[test]
+    fn a_surface_without_a_transport_is_tcp_as_the_api_says_when_read_back() {
+        let spec = json!({"profiles": [
+            {"profile": "a@1", "surfaces": [
+                {"port": 443, "protocol": "https"},
+                {"port": 500, "protocol": "ike", "transport": "udp"},
+                {"port": 80, "protocol": "http", "transport": null},
+                "not an object"
+            ]},
+            {"profile": "b@1"},
+            7
+        ]});
+        let mut spec = spec.as_object().cloned().unwrap_or_default();
+        normalise_decoy(&mut spec);
+        let surfaces = &spec["profiles"][0]["surfaces"];
+        assert_eq!(surfaces[0]["transport"], "tcp");
+        assert_eq!(surfaces[1]["transport"], "udp");
+        assert_eq!(surfaces[2]["transport"], "tcp");
+        assert_eq!(surfaces[3], "not an object");
     }
 
     #[test]

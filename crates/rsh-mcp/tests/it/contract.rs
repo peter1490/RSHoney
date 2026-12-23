@@ -107,7 +107,7 @@ fn tool_schemas_stay_within_the_contract() {
 #[test]
 fn every_request_the_client_can_build_passes_the_contract() {
     use rsh_mcp::time_range::Window;
-    use rsh_mcp::{AssistRequest, SearchParams};
+    use rsh_mcp::{AssistRequest, HuntParams, HuntSubject, MissParams, SearchParams};
     let base = reqwest::Url::parse("http://127.0.0.1:1/").expect("url");
     let w = Window {
         from: "2025-12-31T00:00:00Z".into(),
@@ -115,7 +115,7 @@ fn every_request_the_client_can_build_passes_the_contract() {
     };
     let reqs = [
         AssistRequest::SearchSessions(SearchParams {
-            q: Some("protocol:ssh severity:>=high \"a b\" & ; # ?".into()),
+            q: Some("protocol:ssh credentials:>=1 \"a b\" & ; # ?".into()),
             sort: Some("-started_at,source.ip".into()),
             cursor: Some("abc~=_-.".into()),
             limit: 500,
@@ -124,7 +124,39 @@ fn every_request_the_client_can_build_passes_the_contract() {
         AssistRequest::LookupAddress("2001:db8::1".parse().expect("ip"), w.clone()),
         AssistRequest::LookupAddress("192.0.2.1".parse().expect("ip"), w.clone()),
         AssistRequest::ExploitActivity("rsh:fortios.sslvpn.heap".into(), w.clone()),
-        AssistRequest::GetActor("act_01kc2v4m5d8y7q3w9e6r2t1y0v".into(), w),
+        AssistRequest::GetActor("act_01kc2v4m5d8y7q3w9e6r2t1y0v".into(), w.clone()),
+        AssistRequest::ExploitActivityForProduct(
+            "CVE-2024-3400".into(),
+            w.clone(),
+            "fortios".into(),
+        ),
+        AssistRequest::SessionCustody("ses_01kc2v4m5d8y7q3w9e6r2t1y0v".into()),
+        AssistRequest::SessionLabEvidence("ses_01kc2v4m5d8y7q3w9e6r2t1y0v".into()),
+        AssistRequest::HuntQuery(HuntParams {
+            subject: HuntSubject::Session("ses_01kc2v4m5d8y7q3w9e6r2t1y0v".into()),
+            from: Some(w.from.clone()),
+            to: w.to.clone(),
+        }),
+        AssistRequest::HuntQuery(HuntParams {
+            subject: HuntSubject::Artifact("0".repeat(64)),
+            from: None,
+            to: None,
+        }),
+        AssistRequest::HuntQuery(HuntParams {
+            subject: HuntSubject::DirectoryMatch("m:1a2b".into()),
+            from: None,
+            to: None,
+        }),
+        AssistRequest::ShareDestinations,
+        AssistRequest::ClusterOperation("aop_01kc2v4m5d8y7q3w9e6r2t1y0v".into()),
+        AssistRequest::Misses(MissParams {
+            q: Some("status:open basis:twin \"a b\" & ; # ?".into()),
+            sort: Some("-count".into()),
+            cursor: Some("abc~=_-.".into()),
+            limit: 50,
+            from: Some(w.from.clone()),
+            to: w.to.clone(),
+        }),
     ];
     for r in reqs {
         let u = r.url(&base).expect("url builds");

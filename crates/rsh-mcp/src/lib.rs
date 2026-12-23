@@ -2,7 +2,7 @@
 //!
 //! A Model Context Protocol server exposing **read-only** RSHoney decoy intelligence to a SOC's
 //! AI assistants (docs/05 §5). It is a client of the REST API and nothing else: each tool maps
-//! to one `GET` operation. The four `assist` tools are offered by default; the other five are
+//! to one `GET` operation. The four `assist` tools are offered by default; the other six are
 //! offered only when the operator enables them (`tools.enabled`).
 //!
 //! | Tool | API operation |
@@ -16,6 +16,7 @@
 //! | `hunt_query` (opt-in) | `GET /api/v1/hunt-queries` (`buildHuntQuery`) |
 //! | `share_destinations` (opt-in) | `GET /api/v1/share-destinations` (`listShareDestinations`) |
 //! | `cluster_operation` (opt-in) | `GET /api/v1/cluster-operations/{id}` (`getClusterOperation`) |
+//! | `misses` (opt-in) | `GET /api/v1/misses` (`listMisses`) |
 //!
 //! Most strings the API returns were chosen by attackers. Results are therefore structured:
 //! attacker-controlled values are [`sanitize::Untrusted`] objects (escaped, defanged, truncated
@@ -54,7 +55,7 @@ pub mod time_range;
 pub mod tools;
 pub mod wire;
 
-pub use client::{ApiClient, AssistRequest, HuntParams, HuntSubject, SearchParams};
+pub use client::{ApiClient, AssistRequest, HuntParams, HuntSubject, MissParams, SearchParams};
 pub use config::{
     Config, ConfigError, DecoyIds, EnvSource, HttpSettings, KeySource, ProcessEnv, Settings,
     ToolName,

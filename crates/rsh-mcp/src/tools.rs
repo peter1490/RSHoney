@@ -9,12 +9,12 @@ use rsh_base::Env;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::client::{ApiClient, HuntParams, HuntSubject, SearchParams};
+use crate::client::{ApiClient, HuntParams, HuntSubject, MissParams, SearchParams};
 use crate::config::{Settings, ToolName};
 use crate::error::ToolError;
 use crate::evidence::{
     CLUSTER_UNTRUSTED, CUSTODY_UNTRUSTED, EvidenceRenderer, HUNT_UNTRUSTED, LAB_UNTRUSTED,
-    SHARE_UNTRUSTED,
+    MISSES_UNTRUSTED, SHARE_UNTRUSTED,
 };
 use crate::ids;
 use crate::links::{Links, Page};
@@ -113,7 +113,9 @@ pub fn definition(tool: ToolName, settings: &Settings) -> Tool {
                 "Search sessions recorded by RSHoney decoys (honeypots), newest first, as compact \
                  rows (API operation assistSearchSessions). `query` uses the console's filter \
                  language: `field:value` terms joined by AND (implicit), OR, NOT and parentheses, \
-                 comparisons such as `severity:>=high`, CIDR such as `source.ip:198.51.100.0/24`, \
+                 comparisons on numbers and dates only (`credentials:>=1`, \
+                 `started_at:>=2026-01-01`; for severities write `severity:high OR \
+                 severity:critical`), CIDR such as `source.ip:198.51.100.0/24`, \
                  `*` wildcards. Common fields: source.ip, destination.port, protocol, profile, \
                  vuln, actor, stage, severity, source_class, credentials, started_at; a bare word \
                  searches captured URLs, user agents and commands. To page, pass `cursor` from \
@@ -365,6 +367,55 @@ pub fn definition(tool: ToolName, settings: &Settings) -> Tool {
                 },
             }),
         ),
+        ToolName::Misses => {
+            let (from, to) = optional_time_props();
+            (
+                "Requests the decoys could not answer exactly",
+                format!(
+                    "The miss queue (API operation listMisses): requests that had no exact answer \
+                     in a profile version, aggregated by request shape, with the count, what \
+                     answered instead (a degraded answer, a digital twin or nothing), the \
+                     sessions that made them, the lab replays and any proposed route. A shape \
+                     that many sources send and nothing answers may be a new probe or exploit. \
+                     `query` uses the console's filter language over fields such as status, \
+                     basis, reason, profile, protocol, method, target, count. To page, pass \
+                     `cursor` from the previous result with the same query, sort, from and to.{DATA_NOTE}"
+                ),
+                json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "maxLength": l.max_query_bytes,
+                            "description": "Filter expression (console filter language).",
+                        },
+                        "from": from,
+                        "to": to,
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": l.max_results,
+                            "default": l.default_results,
+                            "description": "Misses to return.",
+                        },
+                        "sort": {
+                            "type": "string",
+                            "maxLength": 128,
+                            "pattern": "^-?[a-z][a-z0-9_.]{0,39}(,-?[a-z][a-z0-9_.]{0,39}){0,2}$",
+                            "description": "Up to 3 comma-separated fields, `-` for descending. \
+                                            Default: the API's order.",
+                        },
+                        "cursor": {
+                            "type": "string",
+                            "maxLength": 1024,
+                            "pattern": "^([0-9a-f]{2}){1,512}$",
+                            "description": "`next_cursor` of the previous page.",
+                        },
+                    },
+                }),
+            )
+        }
     };
     Tool::new(tool.as_str(), description, schema(input))
         .with_title(title)
@@ -424,6 +475,17 @@ struct SearchEcho {
     cursor_given: bool,
     limit: u32,
     from: String,
+    to: Option<String>,
+}
+
+/// Echo of the validated arguments of `misses`.
+#[derive(Serialize)]
+struct MissesEcho {
+    query_given: bool,
+    sort: Option<String>,
+    cursor_given: bool,
+    limit: u32,
+    from: Option<String>,
     to: Option<String>,
 }
 
@@ -528,6 +590,7 @@ impl Tools {
             ToolName::HuntQuery => self.hunt(args).await,
             ToolName::ShareDestinations => self.share(args).await,
             ToolName::ClusterOperation => self.cluster(args).await,
+            ToolName::Misses => self.misses(args).await,
         }
     }
 
@@ -771,6 +834,69 @@ impl Tools {
             },
             data,
             link,
+            invalid,
+            mode,
+        )
+    }
+
+    async fn misses(&self, args: Option<&JsonObject>) -> Result<Value, ToolError> {
+        let l = &self.settings.config.limits;
+        let a = Args::new(args, &["query", "from", "to", "limit", "sort", "cursor"])?;
+        let q = a.str("query", l.max_query_bytes)?;
+        if q.is_some_and(|q| q.chars().any(needs_escape)) {
+            return Err(ToolError::argument(
+                "query",
+                "control, invisible or non-space white-space characters are not accepted",
+            ));
+        }
+        let sort = a.str("sort", 128)?;
+        if sort.is_some_and(|s| !ids::is_sort(s)) {
+            return Err(ToolError::argument("sort", "comma-separated field names"));
+        }
+        let cursor = match a.str("cursor", 1024)? {
+            Some(c) => Some(
+                ids::decode_cursor(c)
+                    .ok_or_else(|| ToolError::argument("cursor", "a `next_cursor` value"))?,
+            ),
+            None => None,
+        };
+        let limit = a
+            .u32("limit", 1, l.max_results)?
+            .unwrap_or(l.default_results);
+        let (from, to) = optional_range(
+            a.str("from", MAX_TIMESTAMP_LEN)?,
+            a.str("to", MAX_TIMESTAMP_LEN)?,
+        )?;
+        let page = self
+            .client
+            .misses(MissParams {
+                q: q.map(str::to_owned),
+                sort: sort.map(str::to_owned),
+                cursor: cursor.clone(),
+                limit,
+                from: from.clone(),
+                to: to.clone(),
+            })
+            .await?;
+        let mut r = self.evidence_renderer();
+        let take = usize::try_from(limit).unwrap_or(usize::MAX);
+        let data = r.misses(&page, take);
+        let summary = misses_summary(&data);
+        let (invalid, mode) = (r.invalid, r.decoy_mode());
+        self.envelope(
+            ToolName::Misses,
+            summary,
+            MISSES_UNTRUSTED,
+            MissesEcho {
+                query_given: q.is_some(),
+                sort: sort.map(str::to_owned),
+                cursor_given: cursor.is_some(),
+                limit,
+                from,
+                to,
+            },
+            data,
+            None,
             invalid,
             mode,
         )
@@ -1193,6 +1319,31 @@ fn hunt_summary(kind: &str, id: &str, d: &crate::evidence::HuntData) -> String {
         i.destination_domains.len(),
         i.urls.len(),
         i.hashes.len(),
+    )
+}
+
+/// Trusted summary of a page of misses: counts and contract enumerations only.
+fn misses_summary(d: &crate::evidence::MissesData) -> String {
+    let n = d.misses.len();
+    let total = d
+        .total
+        .map(|t| format!(" of {t} matching"))
+        .unwrap_or_default();
+    let by =
+        |f: &dyn Fn(&crate::evidence::MissOut) -> bool| d.misses.iter().filter(|m| f(m)).count();
+    let open = by(&|m| m.status == Some("open"));
+    let closed = by(&|m| m.status == Some("closed"));
+    let twin = by(&|m| m.basis == Some("twin"));
+    let degraded = by(&|m| m.basis == Some("degraded"));
+    let none = by(&|m| m.basis == Some("none"));
+    let page = if d.next_cursor.is_some() {
+        "more are available with `cursor`"
+    } else {
+        "this is the last page"
+    };
+    format!(
+        "{n} miss(es) returned{total} ({open} open, {closed} closed; answered instead by a \
+         twin: {twin}, by a degraded answer: {degraded}, not at all: {none}); {page}."
     )
 }
 
