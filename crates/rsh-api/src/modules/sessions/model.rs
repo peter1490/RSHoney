@@ -13,6 +13,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::marks;
 use crate::list::eval::select;
 use crate::list::{FieldSet, FieldType, ListQuery, PageOut};
 use crate::store::StoreError;
@@ -201,6 +202,33 @@ pub trait SessionStore: Send + Sync + 'static {
         id: SessionId,
         max_transactions: usize,
     ) -> BoxFuture<'a, Result<Option<(SessionRecord, bool)>, StoreError>>;
+    /// [`SessionStore::search`] for a caller who may read what is withheld. A search hides,
+    /// from a filter over the text of events (`event.*`, free text), the events that carry a
+    /// mark for their text ([`super::marks::hides_text`]); this one does not. By default the
+    /// same as `search`.
+    fn search_cleartext<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+        self.search(query)
+    }
+    /// Whether one event between `from` and `to` names the object `sha` and carries a mark
+    /// ([`super::marks::MARK_TEXTS`]). Used to decide whether a captured file is withheld, so
+    /// an implementation must not answer from the client's words. By default it cannot be
+    /// asked, and the file is withheld.
+    fn marked_naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        let _ = (sha, from, to);
+        Box::pin(async {
+            Err(StoreError::Unavailable(
+                "this session store cannot be asked about marks".to_owned(),
+            ))
+        })
+    }
     /// The protected credential records and late enrichment of a session, at most `max` of
     /// each (stores that keep none answer empty).
     fn intake<'a>(
@@ -252,26 +280,74 @@ impl MemorySessionStore {
     }
 }
 
+impl MemorySessionStore {
+    fn select_page(&self, query: &ListQuery, hide: bool) -> PageOut<SessionSummary> {
+        let rows = self.rows.read();
+        // A search over the text of events does not look at what is hidden from it.
+        let shown: Vec<Value> = if hide && marks::searches_text(query) {
+            rows.iter()
+                .map(|(_, r, _)| serde_json::to_value(marks::searchable(r)).unwrap_or(Value::Null))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let sel = if shown.is_empty() {
+            select(rows.iter().map(|(id, _, j)| (id.as_str(), j)), query)
+        } else {
+            select(
+                rows.iter()
+                    .zip(&shown)
+                    .map(|((id, _, _), j)| (id.as_str(), j)),
+                query,
+            )
+        };
+        let index: std::collections::HashMap<&str, &SessionRecord> =
+            rows.iter().map(|(id, r, _)| (id.as_str(), r)).collect();
+        PageOut {
+            items: sel
+                .ids
+                .iter()
+                .filter_map(|id| index.get(id.as_str()).map(|r| r.summary.clone()))
+                .collect(),
+            next: sel.next,
+            total: Some(sel.total),
+        }
+    }
+}
+
 impl SessionStore for MemorySessionStore {
+    fn marked_naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        Box::pin(async move {
+            let hex = sha.to_hex();
+            Ok(self.rows.read().iter().any(|(_, r, _)| {
+                r.transactions.iter().any(|t| {
+                    t.event.timestamp >= from
+                        && t.event.timestamp <= to
+                        && serde_json::to_string(&t.event).is_ok_and(|e| {
+                            e.contains(&hex) && marks::MARK_TEXTS.iter().any(|m| e.contains(m))
+                        })
+                })
+            }))
+        })
+    }
+
     fn search<'a>(
         &'a self,
         query: &'a ListQuery,
     ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
-        Box::pin(async move {
-            let rows = self.rows.read();
-            let sel = select(rows.iter().map(|(id, _, j)| (id.as_str(), j)), query);
-            let index: std::collections::HashMap<&str, &SessionRecord> =
-                rows.iter().map(|(id, r, _)| (id.as_str(), r)).collect();
-            Ok(PageOut {
-                items: sel
-                    .ids
-                    .iter()
-                    .filter_map(|id| index.get(id.as_str()).map(|r| r.summary.clone()))
-                    .collect(),
-                next: sel.next,
-                total: Some(sel.total),
-            })
-        })
+        Box::pin(async move { Ok(self.select_page(query, true)) })
+    }
+
+    fn search_cleartext<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+        Box::pin(async move { Ok(self.select_page(query, false)) })
     }
 
     fn get<'a>(
@@ -361,8 +437,10 @@ pub fn record_from_events(
         summary.source_class = summary
             .source_class
             .or_else(|| parse(&v, "/rshoney/attribution/source_class"));
+        // The farm reports the sealed manifest on the connection close.
         summary.capture_sha256 = summary
             .capture_sha256
+            .or_else(|| parse(&v, "/rshoney/capture/manifest_sha256"))
             .or_else(|| parse(&v, "/rshoney/capture/pcap"));
         if let Some(src) = parse::<ResponseSource>(&v, "/rshoney/response/source") {
             sources.insert(src);

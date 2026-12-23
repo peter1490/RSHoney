@@ -1,4 +1,4 @@
-import type { ReplayFrame } from '@/api/schemas';
+import type { ReplayFrame, Withheld } from '@/api/schemas';
 import { fromBase64 } from '@/lib/bytes';
 
 /** Request (client → decoy) and response bytes of one HTTP transaction. */
@@ -7,6 +7,8 @@ export interface FramePair {
   response: Uint8Array | null;
   /** Whether the replay cut either side short. */
   truncated: boolean;
+  /** Why the server withholds a side from this caller (its bytes are then `null`). */
+  withheld?: Withheld;
 }
 
 function decode(frame: ReplayFrame): Uint8Array {
@@ -19,7 +21,8 @@ export function httpFramesByTransaction(frames: readonly ReplayFrame[]): Map<str
   for (const f of frames) {
     if (f.kind !== 'http' || !f.transaction) continue;
     const pair = out.get(f.transaction) ?? { request: null, response: null, truncated: false };
-    if (f.direction === 'client_to_server') pair.request ??= decode(f);
+    if (f.withheld) pair.withheld ??= f.withheld;
+    else if (f.direction === 'client_to_server') pair.request ??= decode(f);
     else pair.response ??= decode(f);
     pair.truncated ||= f.truncated;
     out.set(f.transaction, pair);

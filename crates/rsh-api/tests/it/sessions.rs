@@ -466,6 +466,7 @@ async fn detail_and_evidence() {
         .put(Bytes::from_static(b"\xd4\xc3\xb2\xa1pcap"))
         .await
         .unwrap();
+    common::built(h, stored.sha256).await;
     let path = format!("/api/v1/objects/{}", stored.sha256.to_hex());
     assert_eq!(h.get(&path, &vic).await.status, StatusCode::FORBIDDEN);
     let r = h.get(&path, &ann).await;

@@ -3,7 +3,7 @@
  * for jobs, so a job that nobody has taken is waiting, not running, whatever asked for it.
  */
 
-import type { LabJobKind, LabJobView, LabPresence } from '@/api/schemas';
+import type { LabJobKind, LabJobView, LabPresence, LabWorkerPresence } from '@/api/schemas';
 import { formatRelative, formatTimestamp } from '@/lib/format';
 
 export const LAB_KIND_LABEL: Record<LabJobKind, string> = {
@@ -23,6 +23,16 @@ export function labPresenceText(
   return seen
     ? `A lab worker last called ${formatRelative(seen, now)}. A queued job waits until a worker takes it.`
     : 'No worker with a valid key has called: queued jobs wait until one does.';
+}
+
+/** Whether a lab worker is there now (`getLabPresence`). */
+export function labWorkerText(presence: LabWorkerPresence, now: number): string {
+  const seen = presence.last_seen;
+  if (presence.connected)
+    return `A lab worker is connected${seen ? ` (last called ${formatRelative(seen, now)})` : ''}.`;
+  return seen
+    ? `No lab worker is connected: one last called ${formatRelative(seen, now)}. A queued replay waits until one calls.`
+    : 'No lab worker has called: a queued replay waits until one does.';
 }
 
 export type LabTone = 'neutral' | 'info' | 'success' | 'warning' | 'danger';

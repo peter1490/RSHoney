@@ -574,9 +574,12 @@ deleting what is stored keeps working.
   destination configuration), or when another route has the name. A disabled route is not
   checked against the destinations. An enabled route cannot be written while no worker runs.
 - A disabled route is not an absent one: its destination gets **nothing** until the route is
-  enabled or deleted. When a create or replace leaves every alert destination of the running
-  workers with a disabled route, the answer (accepted) carries `warning`, for the console to
-  show. It is not stored or served again, and nothing is said while no worker reports.
+  enabled or deleted. While every alert destination of the running workers has a disabled
+  route, a write of a route (accepted) and every read of routes carry `warning`, for the
+  console to show. It is computed at each answer, never stored, and nothing is said while no
+  worker reports.
+- `GET /api/v1/lab/presence` (`data.read`) says whether a lab worker is connected and when it
+  was last seen, nothing else. "Connected" means seen within the last five minutes.
 - A suppression or mute takes only the filters known when a rule fires: `rule`, `severity`,
   `source.ip`, `decoy`, `session`, `actor`. Another field or free text is refused.
 - Stored suppressions and windows are accepted whether or not an instance is running: they are

@@ -32,6 +32,7 @@ use super::jobs::{
 use super::rules::AlertRule;
 use crate::app::AppState;
 use crate::ids::DetectionJobId;
+use crate::modules::sessions::marks;
 use crate::store::{Repository, StoreError};
 
 /// Most events one back-test reads.
@@ -151,10 +152,14 @@ impl BacktestSource for EventStoreSource {
                     scan.truncated = true;
                     break;
                 }
+                // A rule under test is not a way to read a statement that holds a credential.
                 let doc = row
                     .event()
                     .ok()
-                    .and_then(|e| serde_json::to_value(e).ok())
+                    .and_then(|mut e| {
+                        marks::without_marked_text(&mut e);
+                        serde_json::to_value(e).ok()
+                    })
                     .filter(Value::is_object);
                 let Some(mut doc) = doc else {
                     scan.unreadable = scan.unreadable.saturating_add(1);

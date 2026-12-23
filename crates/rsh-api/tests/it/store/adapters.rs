@@ -28,7 +28,7 @@ use rsh_core::event::{Dataset, Event, Url, UserAgent};
 use rsh_core::vocab::{AttackStage, Severity};
 use rsh_core::{SessionId, Sha256Digest, Timestamp, TransactionId};
 use rsh_store::state::model::{ApiKey, NamedGrant, ObjectKind, ObjectRecord, Setting, User};
-use rsh_store::state::{Entity, ListQuery as StateQuery, StateStoreExt};
+use rsh_store::state::{Entity, ListQuery as StateQuery, SessionRow, StateStoreExt};
 use serde_json::{Value, json};
 
 fn backend(h: &Harness) -> Arc<StoreBackend> {
@@ -653,7 +653,8 @@ async fn the_download_rule_holds_on_the_buckets() {
         .unwrap()
         .sha256;
     assert_eq!(get(sample).await.code(), "policy_violation");
-    // A recording in the captures bucket: served as an opaque attachment, audited.
+    // A capture that no session is known for: whether it holds a credential cannot be read,
+    // so only who reads clear passwords is given it.
     let pcap = b
         .buckets()
         .captures
@@ -664,6 +665,22 @@ async fn the_download_rule_holds_on_the_buckets() {
         .unwrap()
         .sha256;
     let r = get(pcap).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    assert_eq!(r.json["required_permission"], "credentials.cleartext");
+    let ada = h.token("ada", &["admin"]);
+    let r = h
+        .post(
+            "/api/v1/admin/grants",
+            &ada,
+            json!({"principal": "user:ivy", "permission": "credentials.cleartext", "reason": "INC-3: a capture"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let ivy = h.token("ivy", &["intel"]);
+    let r = h
+        .get(&format!("/api/v1/objects/{}", pcap.to_hex()), &ivy)
+        .await;
+    // Served as an opaque attachment, audited.
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.headers["content-type"], "application/octet-stream");
     let rec = h
@@ -708,6 +725,25 @@ async fn the_download_rule_holds_on_the_buckets() {
         .await
         .unwrap();
     assert_eq!(get(other).await.code(), "policy_violation");
+    // The recording of a session the stores know, its manifest readable and nothing marked:
+    // an analyst is given it.
+    let sid = SessionId::generate(h.env.as_ref() as &dyn Env);
+    let manifest = super::mod_sessions::sealed_manifest(sid).await;
+    let manifest = b.buckets().captures.put(manifest).await.unwrap().sha256;
+    let at = Timestamp::from_unix_seconds(common::START as i64).unwrap();
+    let mut e = Event::new(at, Dataset::Http);
+    let mut conn = ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    e.set_conn(&conn);
+    e.rshoney
+        .capture
+        .get_or_insert_with(Default::default)
+        .extra
+        .insert("manifest_sha256".into(), manifest.to_hex().into());
+    let tx = TransactionId::generate(h.env.as_ref() as &dyn Env);
+    common::seed_events(&b, &record_from_events(sid, vec![(tx, e)]).unwrap());
+    let r = get(manifest).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 }
 
 #[tokio::test]
@@ -1072,4 +1108,217 @@ async fn an_exploit_page_names_the_rules_and_campaigns_about_it() {
         .map(|x| x["vuln"].as_str().unwrap())
         .collect();
     assert_eq!(listed, ["CVE-2026-0001", "CVE-2026-00012"]);
+}
+
+#[tokio::test]
+async fn marked_events_are_asked_about_and_hidden_from_a_search_of_their_text() {
+    let env = Arc::new(TestEnv::new(common::START, 41));
+    let backend = StoreBackend::memory(env.clone());
+    let at = Timestamp::from_unix_seconds(common::START as i64).unwrap();
+    let (marked, plain) = (
+        Sha256Digest::of(b"marked file"),
+        Sha256Digest::of(b"plain file"),
+    );
+    for (file, access, statement) in [
+        (marked, true, "CREATE USER x IDENTIFIED BY 'synthetic'"),
+        (plain, false, "SELECT 1 FROM plain"),
+    ] {
+        let sid = SessionId::generate(env.as_ref() as &dyn Env);
+        let mut e = Event::new(at, Dataset::Http);
+        let mut conn = ConnInfo::for_test();
+        conn.session_id = sid.to_string();
+        e.set_conn(&conn);
+        let mut doc = serde_json::to_value(&e).unwrap();
+        doc["file"]["hash"]["sha256"] = json!(file.to_hex());
+        doc["rshoney"]["db"] = json!({ "statement": statement });
+        if access {
+            doc["rshoney"]["db"]["access"] = json!("credential");
+        }
+        let e: Event = serde_json::from_value(doc).unwrap();
+        let tx = TransactionId::generate(env.as_ref() as &dyn Env);
+        common::seed_events(&backend, &record_from_events(sid, vec![(tx, e)]).unwrap());
+    }
+    let store = backend.sessions();
+    assert!(store.marked_naming(&marked, at, at).await.unwrap());
+    assert!(!store.marked_naming(&plain, at, at).await.unwrap());
+
+    let found = |q: &str| query(q, "-started_at", 10);
+    let guess = found(r#"event.rshoney.db.statement:"*BY 's*""#);
+    assert!(store.search(&guess).await.unwrap().items.is_empty());
+    assert_eq!(store.search_cleartext(&guess).await.unwrap().items.len(), 1);
+    let other = found(r#"event.rshoney.db.statement:"*FROM plain*""#);
+    assert_eq!(store.search(&other).await.unwrap().items.len(), 1);
+}
+
+#[tokio::test]
+async fn newer_sessions_past_the_sighting_bound_do_not_hide_a_marked_one() {
+    use rsh_api::backend::artifacts::MAX_SIGHTINGS;
+
+    let engines = Arc::new(StoreBackend::memory(Arc::new(TestEnv::new(
+        common::START,
+        7,
+    ))));
+    let e = engines.clone();
+    let h = Harness::build_on(engines, relaxed(), move |x| e.install_engines(x)).await;
+    let b = backend(&h);
+    let env = h.env.as_ref() as &dyn Env;
+    let sample = Bytes::from_static(b"a file that carries a password");
+    let put = b.buckets().artifacts.put(sample).await.unwrap().sha256;
+    let object = ObjectRecord {
+        id: rsh_core::ids::Id::generate(env),
+        kind: ObjectKind::Artifact,
+        sha256: put.to_hex(),
+        size: 30,
+        session_id: None,
+        severity: None,
+        flagged: false,
+        legal_hold: false,
+        source_ip: None,
+    };
+    b.shared()
+        .state()
+        .create("system:ingest", &object)
+        .await
+        .unwrap();
+    // Marked ten days back, then named by as many newer sessions as the catalogue reads.
+    let day = 86_400_i64;
+    let start = common::START as i64;
+    for i in 0..=i64::from(MAX_SIGHTINGS) {
+        let sid = SessionId::generate(env);
+        let at = if i == 0 {
+            start - 10 * day
+        } else {
+            start - 5 * day + i
+        };
+        let at = Timestamp::from_unix_seconds(at).unwrap();
+        let mut e = Event::new(at, Dataset::Http);
+        let mut conn = ConnInfo::for_test();
+        conn.session_id = sid.to_string();
+        e.set_conn(&conn);
+        let mut doc = serde_json::to_value(&e).unwrap();
+        doc["file"]["hash"]["sha256"] = json!(put.to_hex());
+        if i == 0 {
+            doc["rshoney"]["request_access"] = json!("credential");
+        }
+        let e: Event = serde_json::from_value(doc).unwrap();
+        let tx = TransactionId::generate(env);
+        let rec = record_from_events(sid, vec![(tx, e)]).unwrap();
+        common::seed_events(&b, &rec);
+        let mut row = session_row(env, at);
+        row.file_digests = vec![put.to_hex()];
+        b.shared()
+            .state()
+            .create("system:ingest", &row)
+            .await
+            .unwrap();
+    }
+    let ann = h.token("ann", &["analyst"]);
+    let r = h
+        .post(
+            &format!("/api/v1/artifacts/{}/archive", put.to_hex()),
+            &ann,
+            json!({"reason": "Offline analysis for INC-7"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+}
+
+#[tokio::test]
+async fn a_file_seen_over_years_is_asked_about_window_by_window() {
+    let env = Arc::new(TestEnv::new(common::START, 43));
+    let backend = StoreBackend::memory(env.clone());
+    let ago =
+        |days: i64| Timestamp::from_unix_seconds(common::START as i64 - days * 86_400).unwrap();
+    let (marked, plain) = (
+        Sha256Digest::of(b"marked long ago"),
+        Sha256Digest::of(b"plain for years"),
+    );
+    let sid = SessionId::generate(env.as_ref() as &dyn Env);
+    let mut e = Event::new(ago(900), Dataset::Http);
+    let mut conn = ConnInfo::for_test();
+    conn.session_id = sid.to_string();
+    e.set_conn(&conn);
+    let mut doc = serde_json::to_value(&e).unwrap();
+    doc["file"]["hash"]["sha256"] = json!(marked.to_hex());
+    doc["rshoney"]["request_access"] = json!("credential");
+    let e: Event = serde_json::from_value(doc).unwrap();
+    let tx = TransactionId::generate(env.as_ref() as &dyn Env);
+    common::seed_events(&backend, &record_from_events(sid, vec![(tx, e)]).unwrap());
+
+    let store = backend.sessions();
+    assert!(
+        store
+            .marked_naming(&marked, ago(1000), ago(0))
+            .await
+            .unwrap()
+    );
+    assert!(
+        !store
+            .marked_naming(&plain, ago(1000), ago(0))
+            .await
+            .unwrap()
+    );
+    // Five windows of the store's longest span; past them nothing is established.
+    assert!(
+        store
+            .marked_naming(&plain, ago(2500), ago(0))
+            .await
+            .is_err()
+    );
+}
+
+/// A session summary that only says when it ran.
+fn session_row(env: &dyn Env, at: Timestamp) -> SessionRow {
+    SessionRow {
+        id: rsh_core::ids::Id::generate(env),
+        version: 1,
+        closed: true,
+        close_reason: None,
+        started_at: at,
+        last_seen: at,
+        duration_ms: 0,
+        decoy_id: None,
+        sensor_id: None,
+        persona: None,
+        profile: None,
+        exposure: None,
+        source_ip: None,
+        source_port: None,
+        asn: None,
+        as_org: None,
+        country: None,
+        destination_ip: None,
+        destination_port: None,
+        transport: Some("tcp".into()),
+        protocol: None,
+        protocols: Vec::new(),
+        event_count: 1,
+        transaction_count: 1,
+        credential_count: 0,
+        credentials_accepted: 0,
+        file_count: 1,
+        command_count: 0,
+        token_trip_count: 0,
+        response_sources: Vec::new(),
+        stage: None,
+        outcome: "probe".into(),
+        vulns: Vec::new(),
+        techniques: Vec::new(),
+        tool: None,
+        source_class: None,
+        actor_ref: None,
+        actor_id: None,
+        severity: None,
+        novelty_max: None,
+        ja3: None,
+        ja4: None,
+        hassh: None,
+        user_agent: None,
+        usernames: Vec::new(),
+        paths: Vec::new(),
+        file_digests: Vec::new(),
+        honey_credential_used: false,
+        capture_sha256: None,
+        detail: json!({}),
+    }
 }

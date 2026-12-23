@@ -22,6 +22,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::marks::{self, Withheld};
 use super::model::{SessionRecord, SessionStore};
 use crate::app::{ApiPath, ApiQuery, Ctx};
 use crate::audit::AuditEvent;
@@ -175,7 +176,16 @@ impl MemoryReplaySource {
                 });
                 continue;
             }
-            let request = match t.request_sha256 {
+            // The whole request where it was kept; older events have only its body.
+            let whole = t
+                .event
+                .rshoney
+                .capture
+                .as_ref()
+                .and_then(|c| c.extra.get("request_sha256"))
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| s.parse::<Sha256Digest>().ok());
+            let request = match whole.or(t.request_sha256) {
                 Some(h) => self.object(&h).await.map(|b| (b, FrameOrigin::Object)),
                 None => None,
             };
@@ -276,8 +286,12 @@ pub struct ReplayFrame {
     pub sha256: Sha256Digest,
     /// The bytes were cut at 64 KiB.
     pub truncated: bool,
-    /// The bytes (standard base64, at most 64 KiB decoded).
+    /// The bytes (standard base64, at most 64 KiB decoded); empty when `withheld`.
     pub data_b64: String,
+    /// The bytes hold, or may hold, a credential and the caller has no
+    /// `credentials.cleartext`: why none of them is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Withheld>,
 }
 
 /// A page of replay frames.
@@ -331,18 +345,37 @@ pub(super) async fn get(
             ApiError::unavailable()
         })?;
     let started = record.summary.started_at;
+    let marks = marks::of_session(&ctx, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session"))?;
+    // Asked once, and only when something is marked.
+    let clear = if page.frames.iter().any(|f| marks.frame(f).is_some()) {
+        marks::cleartext(&ctx).await
+    } else {
+        None
+    };
+    let mut revealed = Vec::new();
     let mut frames = Vec::with_capacity(page.frames.len());
     let mut budget = MAX_PAGE_BYTES;
     let mut cut_early = false;
     let mut index = from;
     for f in page.frames {
-        let keep = f.bytes.len().min(MAX_FRAME_BYTES);
+        let why = marks.frame(&f);
+        let hidden = why.filter(|_| clear.is_none());
+        let keep = if hidden.is_some() {
+            0
+        } else {
+            f.bytes.len().min(MAX_FRAME_BYTES)
+        };
         if keep > budget && !frames.is_empty() {
             cut_early = true;
             break;
         }
         budget = budget.saturating_sub(keep);
         let data = f.bytes.get(..keep).unwrap_or_default();
+        if let (Some(why), Some(_)) = (why, &clear) {
+            revealed.push(json!({"index": index, "why": why}));
+        }
         frames.push(ReplayFrame {
             index,
             at: f.at,
@@ -357,12 +390,16 @@ pub(super) async fn get(
             media_type: FRAME_MEDIA_TYPE.to_owned(),
             length: u64::try_from(f.bytes.len()).unwrap_or(u64::MAX),
             sha256: Sha256Digest::of(&f.bytes),
-            truncated: keep < f.bytes.len(),
+            truncated: hidden.is_none() && keep < f.bytes.len(),
             data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+            withheld: hidden,
         });
         index = index.saturating_add(1);
     }
     let next_from = (page.more || cut_early).then_some(index);
+    if let Some(decision) = clear.as_ref().filter(|_| !revealed.is_empty()) {
+        marks::reveal(&ctx, decision, "session", id, json!({ "replay": revealed })).await?;
+    }
     ctx.audit(AuditEvent::object("session", id).detail(json!({
         "kind": params.kind.map(ReplayKind::as_str),
         "from": from,

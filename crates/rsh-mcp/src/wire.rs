@@ -254,6 +254,9 @@ pub struct WireCustodyArtifact {
     pub truncated: bool,
     /// The object store holds it.
     pub held: bool,
+    /// `Withheld`: why the bytes are not given to the caller.
+    #[serde(default)]
+    pub withheld: Option<String>,
 }
 
 /// `CustodyEvent`.
@@ -363,6 +366,9 @@ pub struct WireReference {
     pub truncated: bool,
     /// The bytes, base64.
     pub data_b64: String,
+    /// `Withheld`: why the bytes and the differences are empty.
+    #[serde(default)]
+    pub withheld: Option<String>,
     /// `LabComparison`.
     #[serde(default)]
     pub comparison: Option<String>,

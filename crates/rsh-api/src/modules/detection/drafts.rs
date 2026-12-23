@@ -405,7 +405,10 @@ pub fn validate_spec(spec: &DraftSpec) -> Result<(), ApiError> {
 pub fn derive_conditions(format: DraftFormat, rec: &SessionRecord) -> Vec<DraftCondition> {
     let mut out = Vec::new();
     for t in &rec.transactions {
-        let doc = serde_json::to_value(&t.event).unwrap_or(Value::Null);
+        // A draft is read by who reads drafts: nothing marked goes into one.
+        let mut event = t.event.clone();
+        crate::modules::sessions::marks::without_marked_text(&mut event);
+        let doc = serde_json::to_value(&event).unwrap_or(Value::Null);
         let path = doc
             .pointer("/url/path")
             .and_then(Value::as_str)

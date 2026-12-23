@@ -52,6 +52,12 @@ export function ActionResultBanner({
             {labPresenceText(result.lab, now)}
           </span>
         )}
+        {(result.refused?.length ?? 0) > 0 && (
+          <span>
+            {result.refused?.length} of its transactions are not replayed:{' '}
+            {[...new Set(result.refused?.map((x) => x.reason))].join('; ')}.
+          </span>
+        )}
         {result.feed_entry && (
           <span>
             Published to the blocking feeds until {formatTimestamp(result.feed_entry.expires_at)}.

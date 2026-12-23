@@ -139,6 +139,7 @@ impl EvidencePackager for StoreEvidencePackager {
                         reference: key.clone(),
                         size,
                         built_at: at,
+                        marked: false,
                     };
                     match self.built.insert(&stored.sha256.to_hex(), record).await {
                         Ok(_) | Err(StoreError::AlreadyExists) => {}

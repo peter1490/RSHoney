@@ -39,6 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::actions::{LabReplayQueue, LabReplayRequest};
+use super::marks::{self, Withheld};
 use super::model::SessionStore;
 use crate::app::{ApiPath, Ctx, Registrar};
 use crate::audit::{AuditEvent, AuditOutcome, AuditRecord, audit_fields};
@@ -212,6 +213,10 @@ pub struct CustodyArtifact {
     pub truncated: bool,
     /// Whether the object store holds it.
     pub held: bool,
+    /// It holds, or may hold, a credential and the caller has no `credentials.cleartext`:
+    /// why `downloadObject` refuses it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Withheld>,
 }
 
 /// The recording of a session and its integrity.
@@ -484,6 +489,7 @@ async fn recording(
             size: a.size,
             truncated: a.truncated,
             held,
+            withheld: None,
         });
     }
     rec
@@ -542,10 +548,20 @@ async fn custody(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, 
         .state
         .port::<RecorderTrust>()
         .unwrap_or_else(|| Arc::new(RecorderTrust::default()));
-    let recording = match manifest {
+    let mut recording = match manifest {
         Some(sha) => Some(recording(objects.as_ref(), &trust, id, sha).await),
         None => None,
     };
+    // Which of them a download would refuse this caller (the marks are computed, and the
+    // captures remembered, for everybody).
+    if let Some(r) = recording.as_mut()
+        && let Some(marks) = marks::of_session(&ctx, id).await?
+        && marks::cleartext(&ctx).await.is_none()
+    {
+        for a in &mut r.artifacts {
+            a.withheld = marks.object(&a.sha256);
+        }
+    }
     let (records, audit_truncated) = audit_trail(&ctx, id, manifest).await?;
     let audit = records
         .into_iter()
@@ -667,8 +683,12 @@ pub struct ReferenceResponse {
     pub sha256: Sha256Digest,
     /// Only the first 64 KiB (or less, within the answer's budget) are in `data_b64`.
     pub truncated: bool,
-    /// The bytes, base64 (decode as data; never render).
+    /// The bytes, base64 (decode as data; never render); empty when `withheld`.
     pub data_b64: String,
+    /// The request it answers holds, or may hold, a credential and the caller has no
+    /// `credentials.cleartext`: why none of the answer, nor of its differences, is here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<Withheld>,
     /// Digest of the decoy's response to the same request.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decoy_response_sha256: Option<Sha256Digest>,
@@ -899,9 +919,10 @@ fn queued(q: LabReplayRequest) -> LabReplayResult {
 
 async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiError> {
     let sessions = ctx.port::<dyn SessionStore>()?;
-    if sessions.get(id, 1).await?.is_none() {
-        return Err(ApiError::not_found("session"));
-    }
+    let (record, _) = sessions
+        .get(id, MAX_REPLAYED_TRANSACTIONS)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session"))?;
     let port = ctx.port::<dyn LabEvidence>()?;
     let mut replays: Vec<LabReplayResult> = port
         .replays(id, MAX_LAB_REPLAYS)
@@ -930,12 +951,73 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
     let stored = port
         .references(id, MAX_REFERENCES.saturating_add(1))
         .await?;
+    let marks = marks::of_session(&ctx, id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("session"))?;
+    let held = |t: TransactionId, bytes: Option<&Bytes>| {
+        marks
+            .request(t)
+            .or_else(|| bytes.and_then(|b| marks.object(&Sha256Digest::of(b))))
+    };
+    let marked_somewhere = stored
+        .iter()
+        .any(|r| held(r.transaction, Some(&r.bytes)).is_some())
+        || replays
+            .iter()
+            .flat_map(|r| &r.transactions)
+            .any(|t| marks.request(t.transaction).is_some());
+    // Asked once, and only when something is marked.
+    let clear = if marked_somewhere {
+        marks::cleartext(&ctx).await
+    } else {
+        None
+    };
+    // A request the lab was not given says why, rather than what the worker could know.
+    for t in replays.iter_mut().flat_map(|r| &mut r.transactions) {
+        if t.comparison.is_none()
+            && t.reference_response_sha256.is_none()
+            && let Some(Err(why)) = record
+                .transactions
+                .iter()
+                .find(|x| x.id == t.transaction)
+                .map(|x| super::actions::whole_request(&x.event))
+        {
+            t.detail = Some(why);
+        }
+    }
+    let mut revealed: Vec<TransactionId> = Vec::new();
+    // What the lab noted of a marked request can quote it.
+    for r in &mut replays {
+        let mut any = None;
+        for t in &mut r.transactions {
+            if let Some(why) = marks.request(t.transaction) {
+                if clear.is_some() {
+                    revealed.push(t.transaction);
+                } else {
+                    t.detail = t.detail.take().map(|_| why.detail().to_owned());
+                    any = Some(why);
+                }
+            }
+        }
+        if let Some(why) = any {
+            r.detail = r.detail.take().map(|_| why.detail().to_owned());
+        }
+    }
     let mut references_truncated = stored.len() > MAX_REFERENCES;
     let mut budget = MAX_LAB_PAGE_BYTES;
     let mut references = Vec::new();
     for r in stored.into_iter().take(MAX_REFERENCES) {
-        let keep = r.bytes.len().min(MAX_REFERENCE_BYTES).min(budget);
-        if keep == 0 && !r.bytes.is_empty() {
+        let why = held(r.transaction, Some(&r.bytes));
+        let hidden = why.filter(|_| clear.is_none());
+        if why.is_some() && clear.is_some() {
+            revealed.push(r.transaction);
+        }
+        let keep = if hidden.is_some() {
+            0
+        } else {
+            r.bytes.len().min(MAX_REFERENCE_BYTES).min(budget)
+        };
+        if keep == 0 && !r.bytes.is_empty() && hidden.is_none() {
             references_truncated = true;
             break;
         }
@@ -953,17 +1035,23 @@ async fn lab(ctx: Ctx, ApiPath(id): ApiPath<SessionId>) -> Result<Response, ApiE
             media_type: super::replay::FRAME_MEDIA_TYPE.to_owned(),
             length,
             sha256: Sha256Digest::of(&r.bytes),
-            truncated: u64::try_from(keep).unwrap_or(u64::MAX) < length,
+            truncated: hidden.is_none() && u64::try_from(keep).unwrap_or(u64::MAX) < length,
             data_b64: base64::engine::general_purpose::STANDARD.encode(data),
+            withheld: hidden,
             decoy_response_sha256: r.decoy_response_sha256,
             comparison: r.comparison,
             differences: r
                 .differences
                 .iter()
-                .take(MAX_DIFFERENCES)
+                .take(if hidden.is_some() { 0 } else { MAX_DIFFERENCES })
                 .map(|d| crate::error::clip(d, 300))
                 .collect(),
         });
+    }
+    if let Some(decision) = clear.as_ref().filter(|_| !revealed.is_empty()) {
+        revealed.sort();
+        revealed.dedup();
+        marks::reveal(&ctx, decision, "session", id, json!({ "lab": revealed })).await?;
     }
     ctx.audit(AuditEvent::object("session", id).detail(json!({
         "lab": true,

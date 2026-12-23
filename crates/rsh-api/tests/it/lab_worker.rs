@@ -146,7 +146,9 @@ async fn a_session(h: &Harness, rows: &[(Option<&str>, Option<&str>)]) -> (Sessi
             doc["network"]["protocol"] = json!("http");
             doc["rshoney"]["decoy"]["profile"] = json!("nginx@1.30.9");
             doc["rshoney"]["capture"] = json!({
-                "request_body_sha256": request,
+                "request_sha256": request,
+                "request_form": "exact",
+                "request_truncated": false,
                 "response_body_sha256": response,
             });
             let e: Event = serde_json::from_value(doc).expect("event shape");
@@ -1744,6 +1746,37 @@ async fn a_session_replay_is_shown_from_the_action_to_its_end() {
     assert_eq!(shown[0]["detail"], "cancelled by user:ann", "{shown}");
     // A finished job no longer carries the request list.
     assert_eq!(fx.jobs(&fx.dee).await[0]["spec"]["requests"], json!([]));
+}
+
+/// Everyone who reads data learns whether a worker is there, and nothing else.
+#[tokio::test]
+async fn presence_says_only_whether_a_worker_is_there() {
+    let fx = setup().await;
+    let c = fx.h.contract();
+    let vic = fx.h.token("vic", &["viewer"]);
+    let presence = async || {
+        let r = fx.h.get("/api/v1/lab/presence", &vic).await;
+        assert_eq!(r.status, 200, "{}", r.text());
+        c.check("getLabPresence", &r);
+        assert_eq!(r.json.as_object().unwrap().len(), 2, "{}", r.text());
+        r.json.clone()
+    };
+    assert_eq!(
+        presence().await,
+        json!({"connected": false, "last_seen": null})
+    );
+    fx.waiting(&fx.token.clone()).await;
+    let seen = presence().await;
+    assert_eq!(seen["connected"], true, "{seen}");
+    assert!(seen["last_seen"].is_string(), "{seen}");
+    fx.h.env.advance(Duration::from_secs(600));
+    let gone = presence().await;
+    assert_eq!(gone["connected"], false, "{gone}");
+    assert_eq!(gone["last_seen"], seen["last_seen"]);
+    let r =
+        fx.h.call(Method::GET, "/api/v1/lab/presence", None, None)
+            .await;
+    assert_eq!(r.status, 401);
 }
 
 /// An upload is counted before it is stored.

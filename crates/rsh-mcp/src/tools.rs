@@ -1117,6 +1117,10 @@ fn custody_summary(id: &str, d: &crate::evidence::CustodyData) -> String {
                 "; {} artifact(s) listed, {held} held",
                 r.artifacts.len()
             ));
+            let withheld = r.artifacts.iter().filter(|a| a.withheld.is_some()).count();
+            if withheld > 0 {
+                s.push_str(&format!("; {withheld} artifact(s) withheld"));
+            }
             if r.manifest_session_id.as_deref().is_some_and(|m| m != id) {
                 s.push_str("; the manifest names ANOTHER session");
             }
@@ -1152,6 +1156,13 @@ fn lab_summary(id: &str, d: &crate::evidence::LabData, include: usize) -> String
     );
     if misbehaved {
         s.push_str("; a reference system misbehaved (a candidate unknown flaw)");
+    }
+    let withheld = d.references.iter().filter(|r| r.withheld.is_some()).count();
+    if withheld > 0 {
+        s.push_str(&format!(
+            "; {withheld} response(s) withheld by the API (they may hold a credential): their \
+             bytes are not available here"
+        ));
     }
     if include == 0 {
         s.push_str("; bytes not included (metadata and digests only)");

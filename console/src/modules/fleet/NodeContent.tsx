@@ -73,37 +73,43 @@ function Troubles({ node }: { node: NodeHealth }) {
 
 /** A node's words for its kill list under which a switch may not be in force on it. */
 const KILL_LIST_TROUBLE: Readonly<Record<string, string>> = {
-  refused: 'It refuses the kill list it is given.',
+  refused:
+    'It refuses the kill list it is given: check desired_state.trusted_keys, the clocks and the node’s log.',
   missing: 'It holds no kill list: none was ever accepted.',
   stale: 'Its kill list is older than it allows.',
-  unsaved: 'It could not store its kill list: a restart would not know it.',
+  unsaved:
+    'It could not store its kill list: a restart would not know it. Check the disk and the permissions of node.state_dir.',
 };
 
+const troubleOf = (word: string): string | null =>
+  Object.hasOwn(KILL_LIST_TROUBLE, word) ? (KILL_LIST_TROUBLE[word] ?? null) : null;
+
 /**
- * A kill list that is refused, missing, stale or unsaved, from what the node said of it and
- * from the health reasons. Silence here is no confirmation: a kill switch page says what each
- * node applies.
+ * A kill list that is refused, missing, stale or unsaved, from the node's own word: the one in
+ * its health (`kill_list_status`), else what a kill switch last heard of it. Silence here is no
+ * confirmation: a kill switch page says what each node applies.
  */
-export function KillListBanner({ name, reasons }: { name: string; reasons: readonly string[] }) {
+export function KillListBanner({ name, status }: { name: string; status?: string | null }) {
   const { standing } = useNodeKillStanding(name);
-  const word = standing?.list_status ?? '';
-  const said = Object.hasOwn(KILL_LIST_TROUBLE, word) ? KILL_LIST_TROUBLE[word] : null;
-  const why = reasons.filter((r) => r.includes('kill list'));
-  if (!said && why.length === 0) return null;
+  const heard = standing?.list_status ?? '';
+  const word = status || heard;
+  const said = status
+    ? status === 'applied'
+      ? null
+      : (troubleOf(status) ?? `It says of its kill list: ${status}.`)
+    : troubleOf(heard);
+  if (!said) return null;
   return (
     <Banner tone="danger" label="Kill list">
       <span>
         <strong>A kill switch may not be in force on this node.</strong>
       </span>
-      {said && (
-        <span>
-          {said}
-          {standing?.reported_at && ` Reported ${formatTimestamp(standing.reported_at)} UTC.`}
-        </span>
-      )}
-      {why.map((r) => (
-        <span key={r}>{r}</span>
-      ))}
+      <span>
+        {said}
+        {word === heard &&
+          standing?.reported_at &&
+          ` Reported ${formatTimestamp(standing.reported_at)} UTC.`}
+      </span>
     </Banner>
   );
 }
@@ -212,8 +218,7 @@ export function NodeContentDetail({ node }: { node: NodeHealth }) {
  * what a person can do about it.
  */
 export function LeavingStanding({ node }: { node: NodeHealth }) {
-  // Only the server's reason tells a removal that was not recorded (`fleet/health.rs`).
-  const unrecorded = node.reasons.some((r) => r.startsWith('its removal was not recorded'));
+  const unrecorded = node.removal_unrecorded === true;
   return (
     <div className={styles.stack}>
       <p style={{ margin: 0 }}>

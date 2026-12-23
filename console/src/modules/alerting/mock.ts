@@ -1223,10 +1223,17 @@ export default defineMock((ctx) => {
       },
 
       // Notification routes
-      listNotificationRoutes: (req) => listPage(req, routes.all().map(served), routeSpec),
+      listNotificationRoutes: (req) => {
+        const warning = silencedWarning();
+        return listPage(
+          req,
+          routes.all().map((v) => ({ ...served(v), ...warning })),
+          routeSpec,
+        );
+      },
       getNotificationRoute: (req) => {
         const v = routes.get(req.path.id, 'route');
-        return { status: 200, body: served(v), etag: v.meta.etag };
+        return { status: 200, body: { ...served(v), ...silencedWarning() }, etag: v.meta.etag };
       },
       createNotificationRoute: (req) => {
         validateRoute(req.body);
