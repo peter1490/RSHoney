@@ -59,6 +59,9 @@ async fn a_file_with_internals_is_restricted_when_it_is_ready() {
         .unwrap()
         .to_owned();
     assert!(restricted.get(&sha).await.unwrap().is_none());
+    // The renderer registers what it builds, so the file is identified: an analyst has it.
+    let r = h.get(&format!("/api/v1/objects/{sha}"), &ann).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
 
     let internal = made(&h, &dee, true).await;
     let sha = internal["status"]["output"]["sha256"]
