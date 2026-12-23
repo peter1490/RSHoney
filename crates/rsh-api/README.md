@@ -92,12 +92,17 @@ thread, one job at a time, at most 64 waiting; jobs and outputs as documents).
 | sharing: `listFeeds`, `listFeedEntries` | API documents, plus `feeds`/`published_indicators` (`origin: pipeline`) | API; publish stage → derived sink |
 | cases: `listCaseEvidenceExports` | API documents (`evidence_export`) | API |
 | assist: four reports and session search | `sessions` rows (as sessions) | derived sink |
+| profiles: `listMisses`, `replayMiss`, `closeMiss` | API documents `miss` and `miss_tally` | derived sink (`Miss`: one record per request shape and profile version, and its counters); the API and the lab write decisions on the record |
+
+A miss is read as its record with its counters (`profiles::counted::CountedMisses`): counting
+changes only `miss_tally`, so the entity tag an analyst holds stays valid while the request keeps
+arriving. Rules for what counts, limits and the closed case: rsh-workers README, "Miss records".
 
 **API-owned entities** (written only by the API, stored as documents, see rsh-store's
 "API-owned configuration" decision): rules and drafts, routes, maintenance windows,
 suppressions, known scanners, cases and items, evidence exports, saved searches, pins, reports
 and schedules, feeds, allow-list, disclosures, artifact shares, validity checks, decoys,
-sensors, personas, profiles and versions, corpora, misses, gate overrides, kill switches,
+sensors, personas, profiles and versions, corpora, gate overrides, kill switches,
 templates, twin pools, worlds, farm nodes, node credentials, API keys, grants, approvals,
 webhooks, integrations, licences, retention, SSO, backups, honeytokens. Typed projections:
 `api_keys`, `named_grants`, `approvals`, `honeytokens`, and (`backend/projected.rs`) `cases`
@@ -803,7 +808,12 @@ cluster descriptor (fixtures written from memory) in the proof.
 - Back-tests: see the detection module (the alert stage's derived view is not rebuilt).
 - Lab: the store adapters hold the job queue and results (`backend/lab.rs`, module
   `profiles::lab`); they need `rsh-lab serve` with a lab worker key. The server sweeps the
-  queue every 30 s. Nothing turns farm misses into `Miss` records yet (`rsh-workers`).
+  queue every 30 s.
+- Misses: only HTTP requests become miss records. A record whose request was stored rebuilt
+  (HTTP/2) or cut has no `request_sha256` and cannot be replayed. `replayMiss` asks for
+  `deception.manage` only, also when the stored request carries the `credential` mark
+  (`request.access`); the bytes go to the lab worker, not to the caller. Old miss records are
+  never purged.
 - Sessions: custody records verify seals only against the keys of `[evidence]
   recorder_keys_file`.
 - Actor merge, split and pins are queued for the clustering engine (`cluster_ops`, `202` and

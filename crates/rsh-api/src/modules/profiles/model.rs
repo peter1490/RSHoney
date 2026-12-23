@@ -641,6 +641,9 @@ pub struct MissRequest {
     /// Raw request bytes in the object store (needed for a replay).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_sha256: Option<Sha256Digest>,
+    /// The access mark of those bytes (`credential`: they may hold one), when they have one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
 }
 
 /// A route the compiler proposes after a replay.

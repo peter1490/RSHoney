@@ -20575,6 +20575,13 @@
         "additionalProperties": false,
         "description": "The request that missed.",
         "properties": {
+          "access": {
+            "description": "The access mark of those bytes (`credential`: they may hold one), when they have one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "excerpt": {
             "default": "",
             "description": "Printable excerpt (escaped).",
