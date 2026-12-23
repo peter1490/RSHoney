@@ -7,10 +7,13 @@
 
 health      every service up and healthy, every one-shot job exited 0
 signin      console page, Dex, both accounts sign in (PKCE, as the console does)
+personas    every decoy answers as the captured product it serves (Apache httpd over HTTP and HTTPS,
+            OpenSSH, vsftpd, Postfix, Redis, PostgreSQL, MySQL)
 attack      an SSH login and an HTTP request on two decoys, then read back through the API
 killswitch  engage on the web decoy through the API, the farm acknowledges, the decoy stops;
             release by two people, the decoy answers again
-bundle      the farm's configuration refuses an unsigned bundle and one signed by another key
+bundle      the farm refuses an unsigned bundle and one signed by another key: that decoy
+            is not served, the others are
 egress      from the farm's network nothing outside it can be reached, and the guard counts it
 failclosed  the farm does not start before the egress rule, after a "reboot" or with a guard
             that cannot install it (the farm is down for about a minute, then restored)
@@ -71,6 +74,11 @@ UI = f"http://127.0.0.1:{ENV['RSH_UI_PORT']}"
 HOST = ENV.get("RSH_DECOY_BIND", "127.0.0.1").replace("0.0.0.0", "127.0.0.1")
 HTTP_PORT = int(ENV["RSH_DECOY_HTTP_PORT"])
 SSH_PORT = int(ENV["RSH_DECOY_SSH_PORT"])
+HTTPS_PORT = int(ENV.get("RSH_DECOY_HTTPS_PORT", "28443"))
+FTP_PORT = int(ENV.get("RSH_DECOY_FTP_PORT", "22121"))
+SMTP_PORT = int(ENV.get("RSH_DECOY_SMTP_PORT", "22525"))
+REDIS_PORT = int(ENV.get("RSH_DECOY_REDIS_PORT", "26379"))
+MYSQL_PORT = int(ENV.get("RSH_DECOY_MYSQL_PORT", "23306"))
 TAG = ENV.get("RSH_IMAGE_TAG", "local")
 BRIDGE = ENV.get("RSH_FARM_BRIDGE", "rsh-farm")
 TABLE = "rshoney_guard_" + re.sub(r"[^A-Za-z0-9_]", "_", BRIDGE)
@@ -190,6 +198,60 @@ def signin():
         say(f"{ENV[f'RSH_{who.upper()}_EMAIL']}: signed in through Dex, API answers; anonymous gets 401")
 
 
+def converse(port, *sends):
+    """What the decoy says first, then after each of `sends`; "" when it says nothing."""
+    out = []
+    try:
+        with socket.create_connection((HOST, port), timeout=5) as s:
+            s.settimeout(5)
+            if not sends or sends[0] is None:
+                out.append(s.recv(4096).decode("latin-1", "replace"))
+            for data in sends:
+                if data is not None:
+                    s.sendall(data)
+                    time.sleep(0.3)
+                    out.append(s.recv(65536).decode("latin-1", "replace"))
+    except OSError as e:
+        out.append(f"<{type(e).__name__}>")
+    return out
+
+
+def personas():
+    """Each answer below is the captured reference's, as its persona or bundle holds it."""
+    for scheme, port in (("http", HTTP_PORT), ("https", HTTPS_PORT)):
+        head = run(["curl", "-sk", "-D", "-", "-o", "/dev/null", "--noproxy", "*", "--max-time", "5",
+                    f"{scheme}://{HOST}:{port}/"], check=False).stdout
+        server = next((x.split(":", 1)[1].strip() for x in head.splitlines() if x.lower().startswith("server:")), "")
+        require(server.startswith("Apache/2.4.72"), f"web-01 over {scheme}: Server {server!r}: {head[:200]!r}")
+        say(f"web-01 {scheme}: {head.splitlines()[0]}, Server: {server}")
+    banner = ssh_banner()
+    require(banner == "SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4", f"jump-01: {banner!r}")
+    say(f"jump-01 ssh: {banner}")
+    ftp = converse(FTP_PORT)[0].strip()
+    require(ftp == "220 (vsFTPd 3.0.5)", f"files-01: {ftp!r}")
+    say(f"files-01 ftp: {ftp}")
+    smtp = converse(SMTP_PORT)[0].strip()
+    require(smtp.startswith("220 ") and "ESMTP Postfix" in smtp, f"mail-01: {smtp!r}")
+    say(f"mail-01 smtp: {smtp}")
+    redis = converse(REDIS_PORT, b"PING\r\n", b"AUTH default Kv-Honey-2026\r\n", b"INFO server\r\n")
+    version = next((x.strip() for x in redis[-1].splitlines() if x.startswith("redis_version:")), "")
+    require(version == "redis_version:8.12.2", f"db-01 redis: {[r[:80] for r in redis]}")
+    say(f"db-01 redis: {redis[0].strip()!r} before AUTH, then {version}")
+    mysql = converse(MYSQL_PORT)[0]
+    require("8.4.13" in mysql, f"db-01 mysql: {mysql[:80]!r}")
+    say("db-01 mysql: the greeting names server version 8.4.13")
+    # PostgreSQL names its version only after a SCRAM login: its own client, on the farm's network.
+    farm = compose("ps", "-q", "farm").stdout.strip()
+    store = compose("ps", "-q", "postgres").stdout.strip()
+    image = run(["docker", "inspect", "--format", "{{.Config.Image}}", store]).stdout.strip()
+    psql = run(["docker", "run", "--rm", "--network", f"container:{farm}", "--user", "65532:65532",
+                "-e", "PGPASSWORD=Tr0ub4dor&3-db", "--entrypoint", "psql", image,
+                "host=127.0.0.1 port=25432 user=dbadmin dbname=postgres sslmode=prefer connect_timeout=5",
+                "-XAtc", "select version()"], check=False)
+    require(psql.stdout.startswith("PostgreSQL 18.7"), f"db-01 postgresql: {(psql.stdout + psql.stderr)[:200]!r}")
+    say(f"db-01 postgresql: {psql.stdout.strip()[:90]}")
+
+
 def attack():
     api = person("admin")
     nonce = "chk" + secrets.token_hex(4)
@@ -278,7 +340,7 @@ def bundle():
 set -u
 cd /tmp
 conf=/run/rsh/guard/farm.yaml
-signed=/run/rsh/bundles/illustrative-gateway@4.2.1
+signed=/run/rsh/bundles/apache-httpd-2.4.72@2.4.72
 report() {
   rsh-farm --config "$2" --check 2>/dev/null >out.json; code=$?
   printf '%s %s %s\n' "$1" "$code" \
@@ -311,7 +373,7 @@ report otherkey otherkey.yaml
     # The running farm: take the signature away, restart it, put it back.
     mounts = json.loads(run(["docker", "inspect", "--format", "{{json .Mounts}}", farm]).stdout)
     volume = next(m["Name"] for m in mounts if m["Destination"] == "/run/rsh/bundles")
-    signature = "/b/illustrative-gateway@4.2.1/signature.yaml"
+    signature = "/b/apache-httpd-2.4.72@2.4.72/signature.yaml"
 
     def in_volume(command, **kw):
         return run(["docker", "run", "--rm", "-i", "--network", "none", "--user", "65532:65532",
@@ -326,8 +388,10 @@ report otherkey otherkey.yaml
         log = run(["docker", "logs", "--since", since, farm])
         refused = [x for x in (log.stdout + log.stderr).splitlines() if "a signature is required" in x]
         require(refused, "the restarted farm does not say it refused the unsigned bundle")
-        require(http_probe() == "000" and not ssh_banner(), "a decoy serves the unsigned bundle")
-        say("running farm restarted on the unsigned bundle: it refuses it, no decoy answers")
+        require(http_probe() == "000", "web-01 serves the unsigned bundle")
+        require(demolib.wait_for("the other decoys", ssh_banner, 30, 1), "jump-01 does not answer")
+        say("running farm restarted on the unsigned bundle: it refuses it, web-01 does not answer, "
+            "jump-01 (its bundle signed) does")
     finally:
         in_volume(f"cat >{signature}", input=saved)
         run(["docker", "restart", farm])
@@ -430,7 +494,7 @@ def failclosed():
     say(f"restored: table {TABLE} there, farm running, web-01 answers {http_probe()}")
 
 
-STEPS = [health, signin, attack, killswitch, bundle, egress, failclosed]
+STEPS = [health, signin, personas, attack, killswitch, bundle, egress, failclosed]
 
 
 def main(argv):

@@ -852,8 +852,10 @@ def check_no_written_secrets() -> None:
             if SECRET_NAME.search(key) and is_literal(value):
                 problems.append(f"compose {name}: a literal {key}")
     for path in sorted((DEPLOY / "compose").rglob("*")):
-        # .env is what setup.sh writes on an operator's machine, ignored by git.
-        if path.is_file() and path.suffix != ".md" and path.name != ".env":
+        # .env is what setup.sh writes on an operator's machine, ignored by git. The accounts
+        # of the decoys' personas are bait, public on purpose.
+        bait = path.is_relative_to(DEPLOY / "compose/catalog/personas")
+        if path.is_file() and path.suffix != ".md" and path.name != ".env" and not bait:
             seen += 1
             problems += [f"{path.relative_to(DEPLOY)}: {f}" for f in text_secrets(path.read_text(errors="replace"))]
     report("no secret is written into a manifest, ConfigMap or compose file", sorted(set(problems)))

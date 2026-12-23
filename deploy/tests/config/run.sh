@@ -83,7 +83,8 @@ fi
 docker run --rm --name "rsh-deploy-config-check-$$" --network none --memory 2g --pids-limit 512 \
   --user 0:0 --cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER \
   --cap-add SETUID --cap-add SETGID --security-opt no-new-privileges \
-  -v "$REPO/deploy:/repo/deploy:ro" -v "$REPO/crates:/repo/crates:ro" -v "$BIN:/bin-rsh:ro" \
+  -v "$REPO/deploy:/repo/deploy:ro" -v "$REPO/crates:/repo/crates:ro" -v "$REPO/profiles:/repo/profiles:ro" \
+  -v "$BIN:/bin-rsh:ro" \
   -v "$work/cloudinit.json:/cloudinit.json:ro" -v "$work/k8s:/k8s-rendered:ro" \
   ${units[@]+"${units[@]}"} --ulimit core=1:1 \
   "$IMAGE" python3 -B /repo/deploy/tests/config/check.py

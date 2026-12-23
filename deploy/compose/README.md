@@ -47,9 +47,10 @@ deploy/compose/check.py            # needs python3, curl, ssh on the host
 ```
 
 It works through the API and Docker: service health, sign-in of both accounts,
-one SSH and one HTTP attack read back through the API, a kill switch engaged,
-acknowledged by the farm and released by two people, refusal of unsigned
-profile bundles, the farm's egress block and its fail-closed start. It stops
+each decoy answering as its captured product, one SSH and one HTTP attack read
+back through the API, a kill switch engaged, acknowledged by the farm and
+released by two people, refusal of unsigned profile bundles, the farm's egress
+block and its fail-closed start. It stops
 the farm for about a minute and raises alerts: run it before exposing decoys.
 `check.py --list` names the steps; give some to run only those. With another
 compose project name, set `COMPOSE_PROJECT_NAME`.
@@ -61,7 +62,7 @@ compose project name, set `COMPOSE_PROJECT_NAME`.
 | `init` | `rshoney/rsh-tools` | One-shot job: fleet signing key, honeytoken keyring, credential keys, local CA and node-gateway certificate, the farm's object-store key and configuration, the profile bundle signing key and the signed bundles ([bootstrap/init.sh](bootstrap/init.sh)) | No network |
 | `storage` | `rustfs/rustfs:1.0.7` | One-shot job: the farm's own object-store user, allowed to write recordings only ([bootstrap/storage.sh](bootstrap/storage.sh)) | – |
 | `migrate` | `rshoney/rsh-tools` | One-shot job: `rsh-api --migrate` (store schemas, buckets), retried while the stores start | – |
-| `seed` | `rshoney/rsh-tools` | One-shot job: registers the profile version, applies the fleet with the exposure `RSH_DECOY_EXPOSURE` and holds back decoys whose exposure waits for approval, publishes the desired state, issues the farm node's credential ([bootstrap/seed.sh](bootstrap/seed.sh)) | – |
+| `seed` | `rshoney/rsh-tools` | One-shot job: registers the profile versions, applies the fleet with the exposure `RSH_DECOY_EXPOSURE` and holds back decoys whose exposure waits for approval, publishes the desired state, issues the farm node's credential ([bootstrap/seed.sh](bootstrap/seed.sh)) | – |
 | `nats` | `nats:2.15.3-alpine` | Event bus (JetStream). Two users: platform, and one for the farm that may only publish under `rsh.farm.>` | platform, farm networks |
 | `clickhouse` | `clickhouse-server:26.8` | Events store. The platform's account holds the grants of [rsh-api](../../crates/rsh-api/README.md) only ([config/clickhouse-users.xml](config/clickhouse-users.xml)) | platform network |
 | `postgres` | `postgres:18.7-alpine` | State store | platform network |
@@ -170,33 +171,48 @@ file.
 ## The decoys
 
 The fleet ([config/fleet.yaml.tmpl](config/fleet.yaml.tmpl)) is the local
-demo's: five decoys on seven protocols, with personas and descriptors from
-`deploy/dev/demo/catalog` and the engines' `tests/fixtures`. The FTP decoy has
-the address `RSH_DECOY_ADDRESS`, the host's address as clients see it, because
-FTP passive mode announces it for data connections. The platform gives every
-decoy an address of its own, so the others keep documentation addresses
-(198.51.100.0/24) that no client connects to.
+demo's: five decoys on seven protocols. Each service answers with what was
+captured from the real product:
 
-**All of it is illustrative (written from memory, marked `UNVERIFIED — not
-captured from a reference system`).** It shows that the platform works end to
-end. It says nothing about whether a decoy is indistinguishable from a real
-product. Real decoys need profiles captured from reference systems with
-`rsh-lab` (docs/03).
+| Decoy | Protocol | Answers as | Container port | Host port (`.env`) |
+|---|---|---|---|---|
+| web-01 | HTTP, HTTPS | Apache httpd 2.4.72 (compiled bundle and TLS behaviour, `profiles/`) | 28080, 28443 | `RSH_DECOY_HTTP_PORT`, `RSH_DECOY_HTTPS_PORT` |
+| jump-01 | SSH | OpenSSH 10.0, Debian 13 package (transport) | 22222 | `RSH_DECOY_SSH_PORT` |
+| files-01 | FTP (+ passive data 28100–28199) | vsftpd 3.0.5, uploads enabled, with its TLS behaviour | 22121 | `RSH_DECOY_FTP_PORT` (`RSH_FTP_DATA_MIN`/`MAX`, same on both sides) |
+| mail-01 | SMTP | Postfix 3.10.13, with its TLS behaviour | 22525 | `RSH_DECOY_SMTP_PORT` |
+| db-01 | Redis, PostgreSQL, MySQL | Redis 8.12.2, PostgreSQL 18.7, MySQL 8.4.13 | 26379, 25432, 23306 | `RSH_DECOY_REDIS_PORT`, `RSH_DECOY_POSTGRES_PORT`, `RSH_DECOY_MYSQL_PORT` |
 
-| Decoy | Protocol | Container port | Host port (`.env`) |
-|---|---|---|---|
-| web-01 | HTTP | 28080 | `RSH_DECOY_HTTP_PORT` |
-| jump-01 | SSH | 22222 | `RSH_DECOY_SSH_PORT` |
-| files-01 | FTP (+ passive data 28100–28199) | 22121 | `RSH_DECOY_FTP_PORT` (`RSH_FTP_DATA_MIN`/`MAX`, same on both sides) |
-| mail-01 | SMTP | 22525 | `RSH_DECOY_SMTP_PORT` |
-| db-01 | Redis, PostgreSQL, MySQL | 26379, 25432, 23306 | `RSH_DECOY_REDIS_PORT`, `RSH_DECOY_POSTGRES_PORT`, `RSH_DECOY_MYSQL_PORT` |
+The descriptors that wire them are in [catalog/services/](catalog/services/),
+the decoys' world personas (names, accounts, site values) in
+[catalog/personas/](catalog/personas/). The captured files are read in place
+from `profiles/` and the engines' `tests/fixtures`.
+
+web-01 is Apache and not nginx for HTTPS: the captured nginx TLS behaviour offers
+HTTP/2, no HTTP/2 persona has been captured, and the farm refuses that pairing.
+
+**Not captured, so still written from memory** (`UNVERIFIED`): the shell behind
+an SSH login and its facts, which do not match the OpenSSH banner; MySQL's TLS
+behaviour; the certificates; every account, host name and site value; the
+farm's bounds on each service.
+
+**No release gate passes**: none of the bundles has been shown to be
+indistinguishable from its reference ([profiles/README](../../profiles/README.md)),
+so `require_gate_pass` stays `false` and the profile versions are registered on
+the `development` channel. What each engine does not reproduce is listed in its
+crate's README. Do not count on a decoy to fool a careful attacker.
+
+The FTP decoy has the address `RSH_DECOY_ADDRESS`, the host's address as
+clients see it, because FTP passive mode announces it for data connections. The
+platform gives every decoy an address of its own, so the others keep
+documentation addresses (198.51.100.0/24) that no client connects to.
 
 To run your own fleet, write a fleet definition in the same format (see
 `rsh fleet` in [crates/rsh-cli](../../crates/rsh-cli/README.md)) and a catalogue
 for it. Then point the `seed` service's `RSH_FLEET_TEMPLATE` and the farm's
-catalogue mounts at them. The decoys' addresses must be keys of the farm's
-`frontend.bind_map` (`config/farm.yaml.tmpl`); give `${RSH_DECOY_ADDRESS}` to
-the decoy whose protocol announces its address (FTP).
+catalogue mounts at them, and list its profile versions in `RSH_PROFILES`. The
+decoys' addresses must be keys of the farm's `frontend.bind_map`
+(`config/farm.yaml.tmpl`); give `${RSH_DECOY_ADDRESS}` to the decoy whose
+protocol announces its address (FTP).
 
 ### Exposing the decoys
 
@@ -362,14 +378,17 @@ $c down -v                     # stop and DELETE every volume (data, keys)
 On 2026-12-23, on macOS arm64 with Docker Desktop (Engine 29.10.2, 8 GB VM),
 images built from the tree of that day:
 
-- `setup.sh`, then `up -d --wait` from empty volumes: healthy in under 20 s
+- `setup.sh`, then `up -d --wait` from empty volumes: healthy in under 30 s
   with the images built. `init`, `migrate`, `storage` and `seed` exit 0; 5
   decoys run. With the volumes kept: 13 s. `down` takes 4 to 6 s and every
   container exits 0, except Dex, which exits 2 on its stop signal.
-- `check.py` passes all its steps on that stack. An HTTP request and a refused
-  SSH login appear in the API as sessions, credential attempts and alerts. A
+- `check.py` passes all its steps on that stack. Each decoy answers as its
+  captured product: `Server: Apache/2.4.72` over HTTP and HTTPS, the OpenSSH,
+  vsftpd and Postfix greetings, Redis `redis_version:8.12.2`, MySQL 8.4.13 in the
+  greeting, and `select version()` after a PostgreSQL login. An HTTP request and
+  a refused SSH login appear in the API as sessions, credential attempts and alerts. A
   kill switch on the web decoy is acknowledged by the farm in 3 s, the decoy
-  stops answering while SSH still answers, self-approval of the release gets
+  stops answering while jump-01 still answers, self-approval of the release gets
   403, and the decoy is back about 5 s after the release.
 - The farm refuses an unsigned bundle and one signed with another key, at
   `--check` and at start. With the signature removed from the volume, the
@@ -529,9 +548,10 @@ Not verified:
   alerts and tells nobody ([Monitoring](#monitoring)); Grafana from `deploy/dev`
   is not included. The farm's and the workers' ops endpoints (metrics, health)
   answer on their compose networks, and are not published.
-- **Illustrative content:** fleet, personas, descriptors, detection rules,
-  honeytoken kinds and the profile bundle come from `deploy/dev/demo` and
-  test fixtures. See [The decoys](#the-decoys).
+- **Partly illustrative content:** the services are captured ([The
+  decoys](#the-decoys) lists what is not); the fleet, the decoys' world,
+  detection rules and honeytoken kinds come from `deploy/dev/demo` or are
+  written here. No profile has passed a release gate.
 - **One reachable address.** A single host has one address that attackers
   see, and the platform gives each decoy its own. Only files-01 has the host's
   address. The others answer on the host's address too (by port) but hold

@@ -1,0 +1,28 @@
+# UNVERIFIED — not captured from a reference system
+#
+# mail-01: the captured Postfix 3.10.13, engine and TLS. Where mail goes and every bound are
+# the deployment's, not observed.
+persona: captured-postfix-3.10.13
+tls:
+  tls_persona: captured-postfix-3.10.13
+  certificate: mail
+delivery:
+  store: illustrative-mailbox
+  store_limits:
+    max_principals: 64
+    append_bytes_per_principal: 4194304
+    folders_per_principal: 64
+    messages_per_folder: 512
+    keywords_per_folder: 32
+    flags_per_message: 16
+    folder_name_max: 255
+  folder: INBOX
+  flags: []
+  domains: [example.test]
+  max_message_bytes: 1048576
+  utc_offset_minutes: 0
+  prepend:
+    - "Return-Path: <{sender}>"
+    - "X-Queue-Id: {queue_id}"
+bridge:
+  event_queue: 1024

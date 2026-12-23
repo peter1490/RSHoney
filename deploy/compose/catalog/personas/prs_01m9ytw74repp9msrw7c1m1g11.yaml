@@ -1,0 +1,42 @@
+# UNVERIFIED — not captured from a reference system
+#
+# World persona of the single-host deployment's decoy `jump-01`: invented names and accounts,
+# kept public on purpose. The service it answers with comes from catalog/services/ and the
+# captured personas those name; the operating system here matches the captured reference.
+persona: jump-01
+host:
+  hostname: jump-01
+  fqdn: jump-01.demo.example.test
+os:
+  family: linux
+  name: Debian GNU/Linux
+  version: "13"
+timezone: UTC
+install_date: 2025-11-02T10:00:00Z
+last_boot: 2026-02-27T08:00:00Z
+certificates:
+  - id: web
+    template: illustrative-chain-rsa
+    subject_cn: localhost
+    subject_alt_names: [localhost, 127.0.0.1]
+    not_before: 2026-01-01T00:00:00Z
+    not_after: 2030-01-01T00:00:00Z
+accounts:
+  - username: admin
+    password: correct-horse
+    role: administrator
+    honey: true
+    services: [ssh]
+  - username: operator
+    password: battery-staple
+    role: user
+    services: [ssh]
+facts:
+  host:
+    name: jump-01
+    boot_time: "2026-02-27T08:00:00Z"
+  files:
+    index_mtime: 1767225600
+  product:
+    version_label: "4.2.1 (build 1187)"
+    ssh_version: "4.2"

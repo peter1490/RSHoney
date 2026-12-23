@@ -1,0 +1,25 @@
+# UNVERIFIED — not captured from a reference system
+#
+# files-01: the captured vsftpd 3.0.5 in its write-enabled variant (uploads are kept as
+# evidence), its file system and its TLS behaviour. The certificate and every bound are the
+# deployment's, not observed.
+persona: captured-vsftpd-3.0.5
+tls:
+  tls_persona: captured-vsftpd-3.0.5
+  certificate: ftp
+filesystem:
+  seed: captured-vsftpd-3.0.5
+  overlay:
+    max_entries: 256
+    max_bytes: 1048576
+    max_file_bytes: 262144
+  max_actors: 64
+data:
+  any_peer: false
+  wait_ms: 30000
+  # Over the whole session.
+  max_listeners: 64
+capture:
+  max_upload_bytes: 262144
+  event_queue: 1024
+  max_details_per_command: 16
