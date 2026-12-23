@@ -1416,13 +1416,25 @@ async fn scenario_config(fx: &Fx, dir: &std::path::Path) -> NodeConfig {
     config
 }
 
+/// Starts a node. A node shut down in this same process may still have a task that lets go of
+/// its event spool a moment later (a process that ended has none): wait for that.
 async fn scenario_node(config: &NodeConfig) -> rsh_farm::node::NodeHandle {
-    let env: Arc<dyn Env> = Arc::new(ScenarioEnv(SystemEnv::new()));
-    let mut options = NodeOptions::new(env);
-    options.ops = false;
-    Node::start(config.clone(), options)
-        .await
-        .expect("node start")
+    let started = tokio::time::Instant::now();
+    loop {
+        let env: Arc<dyn Env> = Arc::new(ScenarioEnv(SystemEnv::new()));
+        let mut options = NodeOptions::new(env);
+        options.ops = false;
+        match Node::start(config.clone(), options).await {
+            Ok(node) => return node,
+            Err(e)
+                if e.to_string().contains("is in use")
+                    && started.elapsed() < Duration::from_secs(10) =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(e) => panic!("node start: {e}"),
+        }
+    }
 }
 
 /// Whether the node's decoy answers a page now.
