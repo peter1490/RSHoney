@@ -254,12 +254,19 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
   over 64 characters `{long}`, and after 16 segments `{more}`. Percent-escapes are written in
   lower case. Case is kept.
 - **Once per event.** Each counted event writes a mark in the same transaction, so redelivery
-  and two worker processes count it once. Marks are kept `seen_retention_days` (8).
+  and two worker processes count it once. Marks are kept `seen_retention_days` (3). A message
+  comes again within minutes (`ack_wait` times `max_deliveries`: 10 minutes at 30 s and 20);
+  the rest is for workers stopped over a weekend with counted messages not yet acknowledged.
+  After a longer stop at most `max_ack_pending` (1 000) of them count twice.
+  `rsh-workers replay` counts no miss, since it could not know what was counted.
 - **Content.** Count, first and last seen (in `miss_tally`, so that counting never changes the
   revision an analyst writes against), the first 32 decoys and the latest 32 sessions, and one
   example request. The example has a `request_sha256` only when the stored bytes are complete
   and are the ones received (not HTTP/2, not cut). An example with the `credential` mark keeps
-  it and says so (`request.access`). The API decides who sees the bytes.
+  it and says so (`request.access`). The API decides who sees the bytes. An example older than
+  `example_retention_days` (30, the captures' period: set it to that period if you change it)
+  gives way to the next one, so that a replay is not offered for bytes that are gone. A miss
+  that is not seen again keeps its example, bytes or not.
 - **No secrets.** The record holds the target and one request line made of it, nothing else of
   the request. In both, masked as `[redacted]`: every query value, whatever its name (split at
   `&` and `;`); all of a part that does not read as `name=value` (a bare string, JSON, `%3D`
@@ -272,7 +279,8 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
   that is where one reads it. Control and direction characters are written out. The events in
   the event store are not changed by this.
 - **A closed miss seen again** is counted and stays closed. Closing is a person's decision. A
-  later profile version has its own records.
+  later profile version has its own records. The `left_out_…` records are the exception: one
+  that counts again is opened again.
 - **Limits** (`store.sinks.mapping.misses.limits`): `max_open_per_profile` 500,
   `max_new_per_source_per_hour` 30, `max_records` 20 000. What is over a limit is counted in
   one record per profile version and limit (reason `left_out_…_limit`, no request bytes) and in
@@ -286,6 +294,14 @@ with `rsh_store::state::misses` into the records `rsh-api` serves as "misses".
   own until misses are closed (the open ones are counted again at most every 30 s).
 - **Cost.** One write per batch of events (150 per transaction). A store error that can pass
   is retried by the sink. Any other is logged and counted in `misses_failed`.
+- **Size.** A mark takes about 360 bytes in PostgreSQL with its indexes (measured on 20 000
+  marks). At 100 misses a second: 3.1 GB written a day, 9 to 12.5 GB held (the marks of the
+  last 3 to 4 days). Old marks are removed at checkpoints, at most every 10 minutes, in passes
+  that go on until none is left. PostgreSQL reuses the space after a vacuum.
+- **What stays.**
+  - Records are never deleted. The retention pass and `erase_source` do not touch them.
+  - They hold personal data: session ids, and the path and parameter names of the example.
+  - `max_records` counts closed records too.
 
 Checkpoints (store and KV backends) are incremental: each stage-lane snapshot is cut into
 content-defined chunks (gear rolling hash, at most `chunk_bytes`) stored once under their
@@ -352,7 +368,7 @@ non-zero if anything fails.
 Replay keys outputs as the live run does, so replaying into the same sinks writes nothing
 twice. It keeps checkpoints in memory and turns ticks off (lane clocks follow the replayed
 events). `--fresh-keys` re-derives keys instead of trusting the `pipeline.key` of
-stored events.
+stored events. A replay counts no miss: see "Miss records".
 
 ### Configuration
 

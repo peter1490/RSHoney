@@ -119,9 +119,27 @@ pub struct DerivedMappingConfig {
     pub misses: MissSettings,
 }
 
-/// Seconds between two removals of old miss marks, and how many one removes.
+/// Seconds between two removals of old miss marks, and how many rows one pass looks for.
 const PURGE_EVERY_SECS: i64 = 600;
 const PURGE_MOST: usize = 100_000;
+
+/// Removes what is old in passes of at most `most` rows, until a pass finds less: the removal
+/// keeps up with the marks written, whatever their rate. It ends, since what is old does not
+/// grow while it runs.
+async fn purge_backlog(
+    state: &dyn StateStore,
+    limits: &MissLimits,
+    most: usize,
+) -> Result<u64, StoreError> {
+    let mut removed = 0_u64;
+    loop {
+        let n = purge_miss_marks(state, limits, most).await?;
+        removed = removed.saturating_add(n);
+        if n == 0 || n < u64::try_from(most).unwrap_or(u64::MAX) {
+            return Ok(removed);
+        }
+    }
+}
 
 /// The miss records (`rsh_store::state::misses`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -321,7 +339,7 @@ impl StoreDerivedSink {
             self.purging.clone(),
         );
         tokio::spawn(async move {
-            if let Err(e) = purge_miss_marks(state.as_ref(), &limits, PURGE_MOST).await {
+            if let Err(e) = purge_backlog(state.as_ref(), &limits, PURGE_MOST).await {
                 tracing::warn!(error = %e, "old miss marks not removed: tried again later");
             }
             running.store(false, Ordering::Release);
@@ -2052,6 +2070,42 @@ mod tests {
     use rsh_base::{Env, TestEnv};
     use rsh_store::actor_state::MemoryCasActorStateStore;
     use rsh_store::state::MemoryStateStore;
+    use rsh_store::state::misses::{MissBasis, MissRequest};
+
+    #[tokio::test]
+    async fn the_purge_goes_on_until_nothing_old_is_left() {
+        let clock = Arc::new(TestEnv::new(1_797_000_000, 7));
+        let env: Arc<dyn Env> = clock.clone();
+        let state = MemoryStateStore::new(env.clone());
+        let limits = MissLimits::default();
+        let sightings: Vec<MissSighting> = (0..5_u8)
+            .map(|n| MissSighting {
+                event: [n; 32],
+                at: rsh_core::Timestamp::now(env.as_ref()),
+                profile: "acme@1.0".parse().unwrap(),
+                shape: [9; 32],
+                reason: "no_route".into(),
+                near_route: None,
+                basis: MissBasis::Degraded,
+                request: MissRequest {
+                    protocol: "http".into(),
+                    method: None,
+                    target: None,
+                    excerpt: String::new(),
+                    request_sha256: None,
+                    access: None,
+                },
+                decoy: None,
+                session: None,
+                source: None,
+            })
+            .collect();
+        record_misses(&state, &sightings, &limits).await.unwrap();
+        clock.advance(std::time::Duration::from_secs(5 * 86_400));
+        // Passes of two rows: five marks take three.
+        assert_eq!(purge_backlog(&state, &limits, 2).await.unwrap(), 5);
+        assert_eq!(purge_backlog(&state, &limits, 2).await.unwrap(), 0);
+    }
 
     fn trip(kind: &str, placement: u32, n: u32) -> Derived {
         Derived::stored(

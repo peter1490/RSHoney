@@ -6,15 +6,18 @@ use crate::support;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::Duration;
 
 use rsh_base::{Env, TestEnv};
-use rsh_core::{Event, Sha256Digest};
+use rsh_core::{Event, Sha256Digest, Timestamp};
 use rsh_store::state::api_records;
 use rsh_store::state::misses::{
     MISS_COLLECTION, MISS_TALLY_COLLECTION, MissBasis, MissSighting, MissTally,
 };
 use rsh_workers::harness::Harness;
 use rsh_workers::misses::sighting;
+use rsh_workers::records::{Derived, DerivedRecord};
+use rsh_workers::sinks::DerivedStore;
 use rsh_workers::sinks::store::{DerivedSinkStats, StoreBackends, StoreSinkSettings, StoreSinks};
 use serde_json::{Value, json};
 
@@ -288,4 +291,34 @@ fn the_settings_are_read_and_checked() {
     let mut bad = StoreSinkSettings::default();
     bad.mapping.misses.limits.max_records = 0;
     assert!(bad.validate().is_err());
+}
+
+/// The workers take the old marks away themselves, at a checkpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checkpoint_removes_the_old_marks() {
+    let env = support::test_env(35);
+    let backends = StoreBackends::memory(env.clone());
+    let sinks = StoreSinks::build(&backends, env.clone(), &settings()).unwrap();
+    let miss = made(&events(), MISSED[0]);
+    let marks = format!(
+        "miss_seen.d{}",
+        miss.at.unix_millis().div_euclid(86_400_000)
+    );
+    let state = backends.state.clone();
+    let left = async || api_records(state.as_ref(), &marks, 10).await.unwrap().len();
+    let record = Derived::published("m/1", DerivedRecord::Miss(Box::new(miss.clone())));
+    sinks.derived.write(&[record]).await.unwrap();
+    assert_eq!(left().await, 1);
+    // A week after the event, its mark is older than what redelivery needs.
+    let now = Timestamp::now(env.as_ref()).unix_millis();
+    let ahead = (miss.at.unix_millis() + 7 * 86_400_000 - now).max(0);
+    env.advance(Duration::from_millis(u64::try_from(ahead).unwrap()));
+    sinks.derived.flush().await.unwrap();
+    for _ in 0..500 {
+        if left().await == 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the mark is still there");
 }
