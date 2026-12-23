@@ -244,7 +244,8 @@ async function main() {
 
   await flow('alert', async () => {
     const page = await as('analyst');
-    await open(page, '/alerting');
+    // Only an open alert can be acknowledged: an earlier run may have taken the newest.
+    await open(page, '/alerting?q=status%3Aopen');
     await openFirstRow(page);
     await page.until('location.pathname.startsWith("/alerting/alerts/")', { what: 'the alert' });
     await page.settle();
