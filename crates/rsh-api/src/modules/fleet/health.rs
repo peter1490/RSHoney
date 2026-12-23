@@ -251,6 +251,24 @@ pub struct NodeHealth {
     /// last heard.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaving: bool,
+    /// The removal of this farm node was not recorded: it is not told to stop, and only
+    /// revoking its credential takes anything from it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removal_unrecorded: bool,
+    /// What the node last said of its kill list, in its own word (`applied`, `refused`,
+    /// `missing`, `stale`, `unsaved`), while that says something about now; absent: nothing
+    /// recent was said. Anything but `applied` means a kill switch may not be in force on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kill_list_status: Option<String>,
+}
+
+/// The word of a kill-list report that is recent enough to say something about now.
+fn kill_word(report: Option<&NodeKillReport>, now: Timestamp) -> Option<String> {
+    report
+        .filter(|k| {
+            now.unix_seconds() - k.reported_at.unix_seconds() < CONTENT_STALE_SECONDS as i64
+        })
+        .map(|k| crate::error::clip(&k.status, 100))
 }
 
 /// Counts.
@@ -731,6 +749,13 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         }
         (status, reasons)
     };
+    let kills: BTreeMap<String, NodeKillReport> = ctx
+        .port::<dyn Repository<NodeKillReport>>()?
+        .scan(SCAN)
+        .await?
+        .into_iter()
+        .map(|(_, v)| (v.value.node.clone(), v.value))
+        .collect();
     for (_, v) in repo_of::<Sensor>(&ctx)?.scan(SCAN).await? {
         let s = v.value.spec;
         if s.state == NodeState::Retired {
@@ -739,6 +764,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
         let id = s.id.to_string();
         let t = snap.nodes.get(&id);
         let (status, reasons) = judge(s.state, t);
+        let kill_list_status = kill_word(kills.get(&format!("sensor:{id}")), now);
         nodes.push(NodeHealth {
             kind: NodeKind::Sensor,
             id,
@@ -751,16 +777,11 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             content: None,
             content_age_seconds: None,
             leaving: false,
+            removal_unrecorded: false,
+            kill_list_status,
         });
     }
     let mut reported = delivery::reports(&ctx).await?;
-    let kills: BTreeMap<String, NodeKillReport> = ctx
-        .port::<dyn Repository<NodeKillReport>>()?
-        .scan(SCAN)
-        .await?
-        .into_iter()
-        .map(|(_, v)| (v.value.node.clone(), v.value))
-        .collect();
     for (_, v) in repo_of::<FarmNode>(&ctx)?.scan(SCAN).await? {
         let n = v.value.spec;
         if n.state == NodeState::Retired {
@@ -813,6 +834,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
                  it is tried again"
                     .to_owned()
             });
+        let kill_list_status = kill_word(kills.get(&format!("farm_node:{}", n.name)), now);
         for why in kill.into_iter().chain(unbuilt) {
             reasons.push(why);
             if matches!(status, NodeHealthStatus::Ok | NodeHealthStatus::Unknown) {
@@ -838,6 +860,8 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             content,
             content_age_seconds: age,
             leaving: false,
+            removal_unrecorded: false,
+            kill_list_status,
         });
     }
     let stale =
@@ -875,6 +899,7 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
                 .saturating_sub(c.reported_at.unix_seconds());
             u64::try_from(age).unwrap_or(0)
         });
+        let kill_list_status = kill_word(l.kill.as_ref(), now);
         nodes.push(NodeHealth {
             kind: NodeKind::FarmNode,
             id: l.node.clone(),
@@ -891,6 +916,8 @@ pub async fn health(ctx: Ctx) -> Result<Json<FleetHealth>, ApiError> {
             content: l.content,
             content_age_seconds: age,
             leaving: true,
+            removal_unrecorded: !recorded,
+            kill_list_status,
         });
     }
     totals.nodes = u64::try_from(nodes.len()).unwrap_or(u64::MAX);

@@ -49,7 +49,9 @@ publishes too.
   does not take what it was given (`desired_state_problems`: `wrong_node`, `unnamed`,
   `bad_signature`, `unreadable`, `outdated`, `too_large`, `not_stored`). Fleet health shows
   each with what to do, also on a `leaving` row; a kill list it refuses or could not store
-  (`refused`, `unsaved`) too. **After this upgrade**, look at fleet health: a node shown
+  (`refused`, `unsaved`) too. A row also says `kill_list_status` (the node's word, while
+  recent) and `removal_unrecorded`, so that no reader has to match the sentences.
+  **After this upgrade**, look at fleet health: a node shown
   refusing was not obeying pauses, withdrawals or stops. A node built before these codes
   says nothing when it refuses, and shows as `unknown` or behind.
 - Replacing a persona that a deployed decoy uses publishes; use is checked again after the

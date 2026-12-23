@@ -1520,6 +1520,9 @@ async fn a_farm_node_says_it_stopped_only_once_that_survives_a_restart() {
         reasons.contains("could not store its kill list"),
         "{reasons}"
     );
+    // The same as members: what the console reads instead of the sentences.
+    assert_eq!(row["kill_list_status"], "unsaved", "{row}");
+    assert!(row.get("removal_unrecorded").is_none(), "{row}");
 
     // Restarted with the disk as it is: it holds what it held, so it is told to stop again.
     node.shutdown().await;
@@ -2915,6 +2918,7 @@ async fn a_deletion_that_is_never_recorded_is_shown() {
         rows[0]["reasons"].to_string().contains("was not recorded"),
         "{rows:?}"
     );
+    assert_eq!(rows[0]["removal_unrecorded"], true, "{}", rows[0]);
 }
 
 // ---------------------------------------------------------------------------------------------
