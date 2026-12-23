@@ -173,10 +173,7 @@ async fn deadlines_are_checked_between_reads_that_are_always_ready() {
         let mut p = ConnPolicy::default();
         p.limits.max_head = 200;
         p.timeouts.header = Some(TimeoutRule::close_after(40));
-        p.timeouts.header_min_rate = Some(MinRate {
-            bytes_per_sec,
-            max_ms,
-        });
+        p.timeouts.header_min_rate = Some(MinRate::new(bytes_per_sec, max_ms));
         p
     };
     let timeout = EndReason::Timeout { phase: Phase::Head };

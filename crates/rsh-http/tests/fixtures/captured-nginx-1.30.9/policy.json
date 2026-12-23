@@ -1,0 +1,64 @@
+{
+  "timeouts": {
+    "initial_idle": {
+      "after_ms": 60000
+    },
+    "keepalive_idle": {
+      "after_ms": 65000
+    },
+    "header": {
+      "after_ms": 60000
+    },
+    "header_start": "accept"
+  },
+  "non_http": {
+    "request_line_rules": {
+      "method": {
+        "classes": [
+          "tchar"
+        ]
+      },
+      "separator": {
+        "bytes": " "
+      },
+      "target": {
+        "classes": [
+          "vchar",
+          "obs_text"
+        ]
+      },
+      "version": {
+        "classes": [
+          "vchar",
+          "obs_text"
+        ]
+      }
+    }
+  },
+  "parse": {
+    "version": {
+      "max_digits": 3,
+      "leading_zeros": false,
+      "major_decides_above": 1
+    }
+  },
+  "interim": {
+    "expect_continue": [
+      {
+        "payload": {
+          "type": "raw",
+          "segments": [
+            {
+              "bytes": "HTTP/1.1 100 Continue\r\n\r\n"
+            }
+          ]
+        }
+      }
+    ],
+    "only_with_body": false,
+    "min_version": {
+      "major": 1,
+      "minor": 1
+    }
+  }
+}

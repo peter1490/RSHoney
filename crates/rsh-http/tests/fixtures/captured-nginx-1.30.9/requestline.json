@@ -1,0 +1,426 @@
+{
+ "product": "nginx",
+ "captured_utc": "2026-12-23T19:22:36Z",
+ "cases": [
+  {
+   "id": "space",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 1380\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nConnection: close\r\nETag: \"69b529dd-564\"\r\nAccept-Ranges: bytes\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "tab-after-method",
+   "send": [
+    [
+     0,
+     [
+      "GET\t/ HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "tab-before-version",
+   "send": [
+    [
+     0,
+     [
+      "GET /\tHTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "tabs",
+   "send": [
+    [
+     0,
+     [
+      "GET\t/\tHTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 6,
+   "first_rx_ms": 6,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "space-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET \t/ HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 5,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "trailing-tab",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\t\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "trailing-space",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1 \r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 1380\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nConnection: close\r\nETag: \"69b529dd-564\"\r\nAccept-Ranges: bytes\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "leading-space",
+   "send": [
+    [
+     0,
+     [
+      " GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "double-space",
+   "send": [
+    [
+     0,
+     [
+      "GET  /  HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 1380\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nConnection: close\r\nETag: \"69b529dd-564\"\r\nAccept-Ranges: bytes\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "tab-in-target",
+   "send": [
+    [
+     0,
+     [
+      "GET /a\tb HTTP/1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-2",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 5,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-3x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/3x\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-9",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/9\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5,
+   "first_rx_ms": 5,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-10",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/10\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-2-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2.0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-2-0x",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/2.0x\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 8,
+   "first_rx_ms": 7,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-10-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/10.0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-300-0",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/300.0\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 4,
+   "first_rx_ms": 4,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-03",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/03\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-01-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/01.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-1-1-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 3,
+   "first_rx_ms": 3,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-dot-1",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/.1\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-9-9",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/9.9\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 2,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 505 HTTP Version Not Supported\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 187\r\nConnection: close\r\n\r\n<html>\r\n<head><title>505 HTTP Version Not Supported</title></head>\r\n<body>\r\n<center><h1>505 HTTP Version Not Supported</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  },
+  {
+   "id": "http-1-10",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.10\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 200 OK\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 1380\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nConnection: close\r\nETag: \"69b529dd-564\"\r\nAccept-Ranges: bytes\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "lower-http-3",
+   "send": [
+    [
+     0,
+     [
+      "GET / http/3\r\nHost: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 1,
+   "first_rx_ms": 1,
+   "rx": "HTTP/1.1 400 Bad Request\r\nServer: nginx/1.30.9\r\nDate: Wed, 23 Dec 2026 19:22:36 GMT\r\nContent-Type: text/html\r\nContent-Length: 157\r\nConnection: close\r\n\r\n<html>\r\n<head><title>400 Bad Request</title></head>\r\n<body>\r\n<center><h1>400 Bad Request</h1></center>\r\n<hr><center>nginx/1.30.9</center>\r\n</body>\r\n</html>\r\n"
+  }
+ ]
+}

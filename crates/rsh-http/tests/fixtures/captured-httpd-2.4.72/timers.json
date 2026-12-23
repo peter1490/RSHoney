@@ -1,0 +1,791 @@
+{
+ "product": "httpd",
+ "captured_utc": "2026-12-23T19:24:32Z",
+ "cases": [
+  {
+   "id": "head-partial-request-line",
+   "send": [
+    [
+     0,
+     [
+      "GET / HT"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20023,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-request-line-and-host",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20126,
+   "first_rx_ms": 20126,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-plus-500-at-1s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      [
+       "X-Fill: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+       5
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 21126,
+   "first_rx_ms": 21126,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-plus-5000-at-1s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      [
+       "X-Fill: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+       50
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 30138,
+   "first_rx_ms": 30138,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-plus-40000-at-1s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      [
+       "X-Fill: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n",
+       8
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 40049,
+   "first_rx_ms": 40047,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:25:59 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-unfinished-line-5000",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n",
+      "X-A: ",
+      [
+       "a",
+       5000
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20056,
+   "first_rx_ms": 20056,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-unfinished-line-5000-then-byte",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n",
+      "X-A: ",
+      [
+       "a",
+       5000
+      ]
+     ]
+    ],
+    [
+     1000,
+     [
+      "b"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 30074,
+   "first_rx_ms": 30074,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:22:42 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-unfinished-request-line-5000",
+   "send": [
+    [
+     0,
+     [
+      "GET /",
+      [
+       "a",
+       5000
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20021,
+   "first_rx_ms": null,
+   "rx": ""
+  },
+  {
+   "id": "head-byte-per-second",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      "a"
+     ]
+    ],
+    [
+     2000,
+     [
+      "a"
+     ]
+    ],
+    [
+     3000,
+     [
+      "a"
+     ]
+    ],
+    [
+     4000,
+     [
+      "a"
+     ]
+    ],
+    [
+     5000,
+     [
+      "a"
+     ]
+    ],
+    [
+     6000,
+     [
+      "a"
+     ]
+    ],
+    [
+     7000,
+     [
+      "a"
+     ]
+    ],
+    [
+     8000,
+     [
+      "a"
+     ]
+    ],
+    [
+     9000,
+     [
+      "a"
+     ]
+    ],
+    [
+     10000,
+     [
+      "a"
+     ]
+    ],
+    [
+     11000,
+     [
+      "a"
+     ]
+    ],
+    [
+     12000,
+     [
+      "a"
+     ]
+    ],
+    [
+     13000,
+     [
+      "a"
+     ]
+    ],
+    [
+     14000,
+     [
+      "a"
+     ]
+    ],
+    [
+     15000,
+     [
+      "a"
+     ]
+    ],
+    [
+     16000,
+     [
+      "a"
+     ]
+    ],
+    [
+     17000,
+     [
+      "a"
+     ]
+    ],
+    [
+     18000,
+     [
+      "a"
+     ]
+    ],
+    [
+     19000,
+     [
+      "a"
+     ]
+    ],
+    [
+     20000,
+     [
+      "a"
+     ]
+    ],
+    [
+     21000,
+     [
+      "a"
+     ]
+    ],
+    [
+     22000,
+     [
+      "a"
+     ]
+    ],
+    [
+     23000,
+     [
+      "a"
+     ]
+    ],
+    [
+     24000,
+     [
+      "a"
+     ]
+    ],
+    [
+     25000,
+     [
+      "a"
+     ]
+    ],
+    [
+     26000,
+     [
+      "a"
+     ]
+    ],
+    [
+     27000,
+     [
+      "a"
+     ]
+    ],
+    [
+     28000,
+     [
+      "a"
+     ]
+    ],
+    [
+     29000,
+     [
+      "a"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 21002,
+   "first_rx_ms": 21002,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:22:43 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-byte-per-1500ms",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n"
+     ]
+    ],
+    [
+     1500,
+     [
+      "a"
+     ]
+    ],
+    [
+     3000,
+     [
+      "a"
+     ]
+    ],
+    [
+     4500,
+     [
+      "a"
+     ]
+    ],
+    [
+     6000,
+     [
+      "a"
+     ]
+    ],
+    [
+     7500,
+     [
+      "a"
+     ]
+    ],
+    [
+     9000,
+     [
+      "a"
+     ]
+    ],
+    [
+     10500,
+     [
+      "a"
+     ]
+    ],
+    [
+     12000,
+     [
+      "a"
+     ]
+    ],
+    [
+     13500,
+     [
+      "a"
+     ]
+    ],
+    [
+     15000,
+     [
+      "a"
+     ]
+    ],
+    [
+     16500,
+     [
+      "a"
+     ]
+    ],
+    [
+     18000,
+     [
+      "a"
+     ]
+    ],
+    [
+     19500,
+     [
+      "a"
+     ]
+    ],
+    [
+     21000,
+     [
+      "a"
+     ]
+    ],
+    [
+     22500,
+     [
+      "a"
+     ]
+    ],
+    [
+     24000,
+     [
+      "a"
+     ]
+    ],
+    [
+     25500,
+     [
+      "a"
+     ]
+    ],
+    [
+     27000,
+     [
+      "a"
+     ]
+    ],
+    [
+     28500,
+     [
+      "a"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20505,
+   "first_rx_ms": 20505,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:02 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-byte-at-19900-end-at-20400",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nX: "
+     ]
+    ],
+    [
+     19900,
+     [
+      "a"
+     ]
+    ],
+    [
+     20400,
+     [
+      "\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20405,
+   "first_rx_ms": 20405,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:02 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-first-byte-at-5s",
+   "send": [
+    [
+     5000,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 25127,
+   "first_rx_ms": 25127,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:07 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "head-second-request-partial-at-2s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n\r\n"
+     ]
+    ],
+    [
+     2000,
+     [
+      "GET / HT"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 22024,
+   "first_rx_ms": 2,
+   "rx": "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 19:23:02 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nETag: \"564-64cf896087140\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1380\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "head-slow-complete-5s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\n"
+     ]
+    ],
+    [
+     5000,
+     [
+      "Host: www.northwind-trading.example\r\nConnection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 5002,
+   "first_rx_ms": 5002,
+   "rx": "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 19:23:03 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nETag: \"564-64cf896087140\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1380\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "head-slowloris-25s",
+   "send": [
+    [
+     0,
+     [
+      "GET / HTTP/1.1\r\nHost: www.northwind-trading.example\r\n"
+     ]
+    ],
+    [
+     25000,
+     [
+      "Connection: close\r\n\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20128,
+   "first_rx_ms": 20128,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:08 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-short",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100\r\n\r\n",
+      "a=1"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20028,
+   "first_rx_ms": 20028,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:12 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-with-head-5000",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100000\r\n\r\n",
+      [
+       "b",
+       5000
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 30031,
+   "first_rx_ms": 30031,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:12 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-750-at-1s",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100000\r\n\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      [
+       "b",
+       750
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 21522,
+   "first_rx_ms": 21522,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:12 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-2000-at-19900",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100000\r\n\r\n"
+     ]
+    ],
+    [
+     19900,
+     [
+      [
+       "b",
+       2000
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 24008,
+   "first_rx_ms": 24008,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:22 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-complete-at-20400",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nConnection: close\r\nContent-Length: 2\r\n\r\n"
+     ]
+    ],
+    [
+     19900,
+     [
+      "a"
+     ]
+    ],
+    [
+     20400,
+     [
+      "b"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20403,
+   "first_rx_ms": 20403,
+   "rx": "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 19:23:24 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nLast-Modified: Sat, 14 Mar 2026 09:26:53 GMT\r\nETag: \"564-64cf896087140\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1380\r\nConnection: close\r\nContent-Type: text/html\r\n\r\n<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>Home | Northwind Trading</title>\n<link rel=\"stylesheet\" href=\"/assets/css/site.css\">\n<link rel=\"icon\" href=\"/favicon.ico\">\n</head>\n<body>\n<header class=\"top\">\n  <a class=\"brand\" href=\"/\"><img src=\"/assets/img/logo.svg\" alt=\"Northwind Trading\" width=\"40\" height=\"40\"> Northwind Trading</a>\n  <nav><a href=\"/\">Home</a> <a href=\"/about.html\">About</a> <a href=\"/contact.html\">Contact</a> <a href=\"/docs/\">Documentation</a> <a href=\"/downloads/\">Downloads</a></nav>\n</header>\n<main>\n<h1>Northwind Trading</h1>\n<p class=\"lead\">Wholesale coffee, tea and dry goods since 1998.</p>\n<table class=\"prices\">\n  <tr><th>Product</th><th>Price (EUR)</th></tr>\n  <tr><td>Arabica Supremo 1kg</td><td>18.40</td></tr>\n  <tr><td>Assam Breakfast 500g</td><td>9.75</td></tr>\n  <tr><td>Sencha Kyoto 250g</td><td>12.10</td></tr>\n  <tr><td>Dried Mango 2kg</td><td>21.30</td></tr>\n</table>\n<p>Questions? Call +44 20 7946 0321 or write to <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a>.</p>\n</main>\n<footer>&copy; Northwind Trading Ltd &middot; London &middot; <a href=\"mailto:webmaster@northwind-trading.example\">webmaster@northwind-trading.example</a></footer>\n<script src=\"/assets/js/site.js\"></script>\n</body>\n</html>\n"
+  },
+  {
+   "id": "body-partial-at-20400",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nConnection: close\r\nContent-Length: 5\r\n\r\n"
+     ]
+    ],
+    [
+     19900,
+     [
+      "a"
+     ]
+    ],
+    [
+     20400,
+     [
+      "b"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 20408,
+   "first_rx_ms": 20405,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:27 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-50000-at-1s-then-silence",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: 100000\r\n\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      [
+       "b",
+       50000
+      ]
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 61062,
+   "first_rx_ms": 61060,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:31 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "body-chunk-framing-counts",
+   "send": [
+    [
+     0,
+     [
+      "POST / HTTP/1.1\r\nHost: www.northwind-trading.example\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+     ]
+    ],
+    [
+     1000,
+     [
+      "1388\r\n",
+      [
+       "c",
+       5000
+      ],
+      "\r\n"
+     ]
+    ]
+   ],
+   "end": "fin",
+   "end_ms": 30044,
+   "first_rx_ms": 30044,
+   "rx": "HTTP/1.1 408 Request Timeout\r\nDate: Wed, 23 Dec 2026 19:23:32 GMT\r\nServer: Apache/2.4.72 (Unix) OpenSSL/3.5.10\r\nContent-Length: 369\r\nConnection: close\r\nContent-Type: text/html; charset=iso-8859-1\r\n\r\n<!DOCTYPE HTML PUBLIC \"-//W3C//DTD HTML 4.01//EN\" \"http://www.w3.org/TR/html4/strict.dtd\">\n<html><head>\n<title>408 Request Timeout</title>\n</head><body>\n<h1>Request Timeout</h1>\n<p>Server timeout waiting for the HTTP request from the client.</p>\n<hr>\n<address>Apache/2.4.72 (Unix) OpenSSL/3.5.10 Server at www.northwind-trading.example Port 80</address>\n</body></html>\n"
+  },
+  {
+   "id": "silent-connection",
+   "send": [],
+   "end": "fin",
+   "end_ms": 51421,
+   "first_rx_ms": null,
+   "rx": ""
+  }
+ ]
+}

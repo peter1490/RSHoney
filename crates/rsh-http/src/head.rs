@@ -78,7 +78,15 @@ impl VersionToken {
         } else {
             self.name == "HTTP"
         };
-        if !name_ok || !self.has_slash || !self.has_dot {
+        if !name_ok || !self.has_slash {
+            return None;
+        }
+        if let Some(above) = syntax.major_decides_above
+            && let Some(major) = deciding_major(self.major.as_slice(), above)
+        {
+            return Some(HttpVersion { major, minor: 0 });
+        }
+        if !self.has_dot {
             return None;
         }
         let number = |digits: &RawBytes, value: Option<u32>| -> Option<u8> {
@@ -96,6 +104,22 @@ impl VersionToken {
             minor: number(&self.minor, self.minor_value)?,
         })
     }
+}
+
+/// The leading digits of `major`, when they start with `1` to `9` and name a number above
+/// `above`, whatever follows them; numbers above 255 read as 255.
+fn deciding_major(major: &[u8], above: u8) -> Option<u8> {
+    if !matches!(major.first(), Some(b'1'..=b'9')) {
+        return None;
+    }
+    let value = major
+        .iter()
+        .take_while(|b| b.is_ascii_digit())
+        .fold(0u8, |acc, &b| {
+            acc.saturating_mul(10)
+                .saturating_add(b.saturating_sub(b'0'))
+        });
+    (value > above).then_some(value)
 }
 
 /// 1 to 9 ASCII digits as a number.

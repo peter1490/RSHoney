@@ -1,0 +1,82 @@
+{
+  "timeouts": {
+    "initial_idle": {
+      "after_ms": 51400
+    },
+    "keepalive_idle": {
+      "after_ms": 5000
+    },
+    "header": {
+      "after_ms": 20000,
+      "on_fire": {
+        "type": "delegate"
+      }
+    },
+    "header_before_request_line": {
+      "type": "close"
+    },
+    "header_min_rate": {
+      "bytes_per_sec": 500,
+      "max_ms": 40000,
+      "min_read_wait_ms": 1000,
+      "max_read_wait_ms": 60000,
+      "hold_back_unterminated_line": true
+    },
+    "body": {
+      "after_ms": 20000,
+      "on_fire": {
+        "type": "delegate"
+      }
+    },
+    "body_min_rate": {
+      "bytes_per_sec": 500,
+      "min_read_wait_ms": 1000,
+      "max_read_wait_ms": 60000
+    }
+  },
+  "non_http": {
+    "request_line_rules": {
+      "method": {
+        "classes": [
+          "tchar"
+        ]
+      },
+      "separator": {
+        "bytes": " "
+      },
+      "repeated_separators": false,
+      "target": {
+        "classes": [
+          "vchar",
+          "obs_text"
+        ]
+      },
+      "version": {
+        "classes": [
+          "vchar",
+          "obs_text"
+        ]
+      },
+      "after_version": {}
+    }
+  },
+  "interim": {
+    "expect_continue": [
+      {
+        "payload": {
+          "type": "raw",
+          "segments": [
+            {
+              "bytes": "HTTP/1.1 100 Continue\r\n\r\n"
+            }
+          ]
+        }
+      }
+    ],
+    "only_with_body": true,
+    "min_version": {
+      "major": 1,
+      "minor": 1
+    }
+  }
+}
