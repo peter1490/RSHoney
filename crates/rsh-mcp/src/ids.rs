@@ -193,6 +193,14 @@ pub const LAB_REPLAY_STATUSES: &[&str] = &["queued", "running", "completed", "fa
 /// Contract `LabComparison`.
 pub const LAB_COMPARISONS: &[&str] =
     &["identical", "different", "no_answer", "misbehaved", "error"];
+/// Contract `Withheld`: why the API gives no bytes.
+pub const WITHHELD: &[&str] = &[
+    "credential",
+    "credential_session",
+    "recording_unreadable",
+    "owner_unknown",
+    "mark_unknown",
+];
 /// Contract `HuntSubjectKind`.
 pub const HUNT_SUBJECT_KINDS: &[&str] = &["session", "artifact", "directory_match"];
 /// Contract `Tlp`.

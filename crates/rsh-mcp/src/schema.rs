@@ -16,7 +16,7 @@ use crate::evidence::{
 use crate::ids::{
     ATTACK_STAGES, AUDIT_OUTCOMES, CLUSTER_OP_KINDS, CLUSTER_OP_STATUSES, HUNT_SUBJECT_KINDS,
     LAB_COMPARISONS, LAB_REPLAY_STATUSES, PRINCIPAL_KINDS, SEAL_STATUSES, SEVERITIES,
-    SOURCE_CLASSES, TLP_MARKINGS,
+    SOURCE_CLASSES, TLP_MARKINGS, WITHHELD,
 };
 use crate::output::{FORMAT, REPORT_UNTRUSTED, SEARCH_UNTRUSTED};
 use crate::tools::ERROR_UNTRUSTED;
@@ -314,6 +314,7 @@ fn custody_data() -> Value {
         ("size", count()),
         ("truncated", boolean()),
         ("held", boolean()),
+        ("withheld", nullable(enumeration(WITHHELD))),
     ]);
     let recording = object(vec![
         ("manifest_sha256", nullable(pattern(SHA256))),
@@ -394,6 +395,7 @@ fn lab_data(limits: &Limits) -> Value {
         ("differences_omitted", count()),
         ("lab_replay", nullable(pattern(LAB_REPLAY_ID))),
         ("patched", nullable(boolean())),
+        ("withheld", nullable(enumeration(WITHHELD))),
         ("captured_bytes", nullable(captured)),
     ]);
     let replayed = object(vec![
