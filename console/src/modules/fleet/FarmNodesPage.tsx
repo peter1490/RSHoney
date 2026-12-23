@@ -386,7 +386,7 @@ export function FarmNodePage() {
         }
       />
       <FleetNav />
-      <KillListBanner name={n.name} reasons={h?.reasons ?? []} />
+      <KillListBanner name={n.name} status={h?.kill_list_status} />
       {going.map((g, i) => (
         <LeavingCards key={i} node={g} />
       ))}

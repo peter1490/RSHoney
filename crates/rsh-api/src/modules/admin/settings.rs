@@ -360,7 +360,13 @@ pub struct RetentionCounts {
     pub credential_records: u64,
     /// Packet captures.
     pub captures: u64,
-    /// A per-run limit stopped before all of them.
+    /// The counts may not be all of it. True when a per-run limit stopped before all of them
+    /// (captures, and credential rows when deleting); and, for a pass that deletes, when some
+    /// captures could not be deleted, nothing was deleted because the event store cannot
+    /// delete safely, a delete was refused, did not finish in time, got no answer or could not
+    /// be confirmed stopped, or the pass was cut short (the settings changed while it ran,
+    /// another process took it over, the server stopped, it failed, or it never recorded its
+    /// end). A pass's `problems` says which, except for a limit or a change of settings.
     #[serde(default)]
     pub more: bool,
 }

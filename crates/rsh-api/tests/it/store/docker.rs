@@ -412,7 +412,21 @@ async fn postgres_and_rustfs() {
         .await
         .unwrap()
         .sha256;
+    // No session is known for it, so only who reads clear passwords is given it.
     let r = get(pcap).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "{}", r.text());
+    let r = h
+        .post(
+            "/api/v1/admin/grants",
+            &ada,
+            json!({"principal": "user:ivy", "permission": "credentials.cleartext", "reason": "INC-3: a capture"}),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.text());
+    let ivy = h.token("ivy", &["intel"]);
+    let r = h
+        .get(&format!("/api/v1/objects/{}", pcap.to_hex()), &ivy)
+        .await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.bytes, b"\xd4\xc3\xb2\xa1\x02\x00\x04\x00rec");
 

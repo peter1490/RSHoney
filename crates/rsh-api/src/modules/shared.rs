@@ -145,9 +145,9 @@ pub trait Resource: Clone + Serialize + DeserializeOwned + Send + Sync + 'static
     fn refused(_ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
     }
-    /// What a creation or replacement just made true that its author should know although it
-    /// is accepted; served as `warning` on that answer only. The type's view declares it.
-    fn written_warning<'a>(&'a self, _ctx: &'a Ctx) -> BoxFuture<'a, Option<String>> {
+    /// What is true of the stored records now that a reader should know although each of them
+    /// was accepted; served as `warning`. The type's view declares it.
+    fn warning(_ctx: &Ctx) -> BoxFuture<'_, Option<String>> {
         Box::pin(async { None })
     }
     /// Refuses deletion while referenced, and does what has to happen before it.
@@ -217,6 +217,7 @@ async fn served<R: Resource>(
 ) -> Vec<Served<R>> {
     let enforced = R::enforced(ctx, &items).await;
     let refused = R::refused(ctx).await;
+    let warning = R::warning(ctx).await;
     items
         .iter()
         .enumerate()
@@ -224,7 +225,7 @@ async fn served<R: Resource>(
             view: view(ctx, id, v),
             enforced: enforced.as_ref().map(|e| e.get(i) == Some(&true)),
             refused: refused.clone(),
-            warning: None,
+            warning: warning.clone(),
         })
         .collect()
 }
@@ -236,32 +237,10 @@ async fn one<R: Resource>(
     key: String,
     v: Versioned<Stored<R>>,
 ) -> Result<Response, ApiError> {
-    answer(ctx, status, key, v, None).await
-}
-
-/// [`one`] for a value just written, with what is worth telling its author.
-async fn written<R: Resource>(
-    ctx: &Ctx,
-    status: StatusCode,
-    key: String,
-    v: Versioned<Stored<R>>,
-) -> Result<Response, ApiError> {
-    let warning = v.value.spec.written_warning(ctx).await;
-    answer(ctx, status, key, v, warning).await
-}
-
-async fn answer<R: Resource>(
-    ctx: &Ctx,
-    status: StatusCode,
-    key: String,
-    v: Versioned<Stored<R>>,
-    warning: Option<String>,
-) -> Result<Response, ApiError> {
-    let mut out = served(ctx, vec![(key, v)])
+    let out = served(ctx, vec![(key, v)])
         .await
         .pop()
         .ok_or_else(ApiError::internal)?;
-    out.warning = warning;
     Ok(tagged(status, &out.view.meta.etag, &out))
 }
 
@@ -354,7 +333,7 @@ pub async fn create_resource<R: Resource>(
     ctx.audit_write(AuditEvent::object(R::KIND, &key).after(&stored))
         .await?;
     let v = repo.insert(&key, stored).await?;
-    written(&ctx, StatusCode::CREATED, key, v).await
+    one(&ctx, StatusCode::CREATED, key, v).await
 }
 
 /// `PUT` one (with `If-Match`).
@@ -365,7 +344,7 @@ pub async fn replace_resource<R: Resource>(
     ApiJson(spec): ApiJson<R>,
 ) -> Result<Response, ApiError> {
     let v = replace_stored::<R>(&ctx, if_match, &key, spec).await?;
-    written(&ctx, StatusCode::OK, key, v).await
+    one(&ctx, StatusCode::OK, key, v).await
 }
 
 /// The write of a `PUT`: checks, audit and compare-and-swap; returns the stored record.

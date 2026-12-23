@@ -178,6 +178,11 @@ export function useSessionLabEvidence(sessionId: string, enabled = true) {
   });
 }
 
+/** Whether a lab worker is connected and when it last called (`getLabPresence`). */
+export function useLabPresence() {
+  return useApiQuery('getLabPresence', undefined, { staleTime: 30_000 });
+}
+
 /** Downloads an evidence link: only the platform's recordings, through `downloadObject`. */
 export function useEvidenceDownload() {
   return useDownloadHref();

@@ -24,7 +24,9 @@ use super::exploits::StoreExploitStats;
 use super::feeds::StorePipelineFeeds;
 use super::fleet_telemetry::StoreFleetTelemetry;
 use super::novelty::StoreNoveltyQueue;
-use super::objects::{BUILT_OBJECTS, BucketObjects, Buckets, BuiltObject, ObjectIndex};
+use super::objects::{
+    BUILT_OBJECTS, BucketObjects, Buckets, BuiltObject, MAX_BUILT_OBJECTS, ObjectIndex,
+};
 use super::overview::{StoreActivity, StoreSignals};
 use super::sessions::EventSessionStore;
 use super::summaries::SummarySessionStore;
@@ -57,6 +59,7 @@ use crate::modules::profiles::model::{DiffReport, Miss, Scorecard};
 use crate::modules::profiles::ports::FidelityLab;
 use crate::modules::sessions::actions::LabReplayQueue;
 use crate::modules::sessions::evidence::LabEvidence;
+use crate::modules::sessions::marks::BuiltStore;
 use crate::modules::sessions::model::SessionStore;
 use crate::modules::shared::Resource as _;
 use crate::modules::sharing::ports::PipelineFeeds;
@@ -468,13 +471,9 @@ impl StoreBackend {
         ))
     }
 
-    /// The registry of the archives the platform built, on the state store.
+    /// The registry of what the platform built, on the state store.
     fn built_objects(&self) -> Arc<dyn Repository<BuiltObject>> {
-        Arc::new(super::docs::DocRepository::new(
-            self.shared.clone(),
-            BUILT_OBJECTS,
-            self.limits.max_collection_scan,
-        ))
+        self.documents(BUILT_OBJECTS, MAX_BUILT_OBJECTS)
     }
 
     /// Injects the library engines a deployment runs, over these stores: `rsh-malware`'s
@@ -501,8 +500,14 @@ impl StoreBackend {
         use crate::modules::sharing::ports::DisclosurePackager;
         use crate::modules::sharing::publish::PublishDisclosurePackager;
         let bucket: Arc<dyn ObjectStore> = self.buckets.artifacts.clone();
-        // Packages the API builds go to the captures bucket, without the expiry tag.
-        let built: Arc<dyn ObjectStore> = self.buckets.captures.clone();
+        // Packages the API builds go to the captures bucket, without the expiry tag, and are
+        // registered as built: what is not identified there is not served.
+        let captures: Arc<dyn ObjectStore> = self.buckets.captures.clone();
+        let built: Arc<dyn ObjectStore> = Arc::new(BuiltStore::new(
+            captures.clone(),
+            self.built_objects(),
+            self.env.clone(),
+        ));
         let index = Arc::new(super::docs::DocRepository::new(
             self.shared.clone(),
             "disclosure_archive",
@@ -526,7 +531,8 @@ impl StoreBackend {
                 index,
             )))
             .with_port::<dyn EvidencePackager>(Arc::new(StoreEvidencePackager::new(
-                built.clone(),
+                // It registers its own exports.
+                captures,
                 Arc::new(super::docs::DocRepository::new(
                     self.shared.clone(),
                     "evidence_package",

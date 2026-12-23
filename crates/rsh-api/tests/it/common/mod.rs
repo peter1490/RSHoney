@@ -294,6 +294,24 @@ impl Drop for Harness {
     }
 }
 
+/// Registers `sha` as a file the platform built, as its packagers and its renderer do.
+pub async fn built(h: &Harness, sha: rsh_core::Sha256Digest) {
+    use rsh_api::backend::objects::BuiltObject;
+    use rsh_api::modules::sessions::marks::register_built;
+    let repo = h
+        .app
+        .port::<dyn rsh_api::store::Repository<BuiltObject>>()
+        .unwrap();
+    let record = BuiltObject {
+        what: "package".to_owned(),
+        reference: sha.to_hex(),
+        size: 0,
+        built_at: rsh_core::Timestamp::from_unix_seconds(START as i64).unwrap(),
+        marked: false,
+    };
+    assert!(register_built(repo.as_ref(), &sha, record).await);
+}
+
 pub fn group(role: &str) -> String {
     format!("rsh-{role}")
 }

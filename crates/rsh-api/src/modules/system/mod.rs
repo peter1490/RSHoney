@@ -1,6 +1,8 @@
 //! Framework routes: health, readiness, the contract, sign-in discovery, `whoami`, the role
 //! matrix and the field catalogs of list endpoints.
 
+use std::time::Duration;
+
 use axum::Json;
 use axum::response::{IntoResponse, Response};
 use http::{HeaderValue, StatusCode, header};
@@ -13,17 +15,21 @@ use crate::app::{ApiPath, AppState, Ctx, Registrar};
 use crate::auth::PrincipalKind;
 use crate::auth::node::NodeRef;
 use crate::auth::secret::{API_KEY_PREFIX, NODE_TOKEN_PREFIX};
-use crate::authz::{Access, MatrixRow, PermissionMode, Role, effective, matrix_rows};
+use crate::authz::{Access, MatrixRow, Permission, PermissionMode, Role, effective, matrix_rows};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::list::FieldDef;
+use crate::modules::profiles::lab::model::LabWorkerKey;
+use crate::modules::profiles::lab::worker_last_seen;
+use crate::store::Repository;
 use axum::extract::State;
 
 /// Module description.
 pub const MODULE: ModuleInfo = ModuleInfo {
     name: "system",
     title: "System",
-    description: "Health, readiness, the API contract, sign-in discovery and the caller's identity.",
+    description: "Health, readiness, the API contract, sign-in discovery, the caller's identity \
+         and whether a lab worker is connected.",
     status: ModuleStatus::Framework,
 };
 
@@ -141,6 +147,35 @@ pub struct FieldCatalog {
     pub time_field: Option<String>,
 }
 
+/// A worker that called this long ago is taken to be gone. A serving worker calls every few
+/// seconds (and renews its job's lease while it works), and its last call is written at most
+/// once a minute.
+const LAB_CONNECTED_WITHIN: Duration = Duration::from_secs(300);
+
+/// Whether a lab worker is there, and nothing else about it.
+#[derive(Serialize, JsonSchema)]
+pub struct LabWorkerPresence {
+    /// A worker whose key still works called in the last five minutes: a queued job is
+    /// taken soon.
+    pub connected: bool,
+    /// When such a worker last called (to the minute); null: never.
+    pub last_seen: Option<Timestamp>,
+}
+
+async fn lab_presence(ctx: Ctx) -> Result<Json<LabWorkerPresence>, ApiError> {
+    let keys = ctx.port::<dyn Repository<LabWorkerKey>>()?;
+    let now = ctx.now();
+    let last_seen = worker_last_seen(keys.as_ref(), now).await?;
+    Ok(Json(LabWorkerPresence {
+        // A time ahead of this server's clock is as recent as it gets.
+        connected: last_seen.is_some_and(|at| {
+            now.duration_since(at)
+                .is_none_or(|d| d <= LAB_CONNECTED_WITHIN)
+        }),
+        last_seen,
+    }))
+}
+
 /// Registers the routes.
 pub fn register(r: &mut Registrar) {
     r.add(
@@ -219,6 +254,21 @@ pub fn register(r: &mut Registrar) {
         .path_param::<String>("operation_id", "Operation id of a list endpoint.")
         .ok::<FieldCatalog>(200, "The catalog."),
         fields,
+    );
+    r.add(
+        Op::get(
+            "/api/v1/lab/presence",
+            "getLabPresence",
+            Access::Permission(Permission::Read),
+        )
+        .summary("Whether a lab worker is connected")
+        .describe(
+            "What a replay or a measurement waits for, for everyone who reads data: whether a \
+             worker is connected and when it last called. Nothing else about workers or jobs \
+             (those are on the lab routes, with their own permissions).",
+        )
+        .ok::<LabWorkerPresence>(200, "The presence."),
+        lab_presence,
     );
 }
 

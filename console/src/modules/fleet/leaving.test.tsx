@@ -139,7 +139,7 @@ describe('A farm node in trouble', () => {
   it('says on its page that a switch may not be in force', async () => {
     renderApp({ path: paths.farmNode('farm-2'), runtime: troubled() });
     const banner = await screen.findByRole('alert', { name: 'Kill list' });
-    await waitFor(() => expect(banner).toHaveTextContent('It refuses the kill list it is given.'));
+    await waitFor(() => expect(banner).toHaveTextContent('It refuses the kill list it is given'));
     expect(banner).toHaveTextContent('A kill switch may not be in force on this node.');
     expect(banner).toHaveTextContent('check desired_state.trusted_keys');
   });
@@ -153,6 +153,12 @@ describe('A farm node in trouble', () => {
     const call = runtime.transport.call.bind(runtime.transport) as unknown as Untyped;
     const altered: Untyped = async (...args) => {
       const res = await call(...args);
+      // The node's health says nothing recent of it: what a switch last heard does.
+      if (args[0] === 'getFleetHealth') {
+        const health = res.body as { nodes: NodeHealth[] };
+        const nodes = health.nodes.map((n) => ({ ...n, kill_list_status: null }));
+        return { ...res, body: { ...health, nodes } };
+      }
       if (args[0] !== 'listKillSwitches') return res;
       const body = res.body as { items: KillSwitch[] };
       const items = body.items.map((k) => ({
@@ -273,17 +279,8 @@ describe('A node that was removed and may still run', () => {
         const res = await call(...args);
         if (args[0] !== 'getFleetHealth' || !unrecorded) return res;
         const body = res.body as { nodes: NodeHealth[] };
-        const nodes = body.nodes.map((n) =>
-          n.leaving
-            ? {
-                ...n,
-                reasons: [
-                  'its removal was not recorded: it is not told to stop. Revoke its credential',
-                  ...n.reasons,
-                ],
-              }
-            : n,
-        );
+        // Said by the member, whatever the sentences are.
+        const nodes = body.nodes.map((n) => (n.leaving ? { ...n, removal_unrecorded: true } : n));
         return { ...res, body: { ...body, nodes } };
       };
       vi.spyOn(runtime.transport, 'call').mockImplementation(

@@ -301,6 +301,24 @@ export function refusedIn(rows: readonly object[]): string | null {
   return null;
 }
 
+/** What the server says of the stored records although it accepted each of them. */
+export function warningIn(rows: readonly object[]): string | null {
+  for (const row of rows) {
+    const warning = (row as { warning?: unknown }).warning;
+    if (typeof warning === 'string' && warning) return warning;
+  }
+  return null;
+}
+
+export function WarningBanner({ warning }: { warning: string | null | undefined }) {
+  if (!warning) return null;
+  return (
+    <Banner tone="warning" label="Warning">
+      <span>{warning}</span>
+    </Banner>
+  );
+}
+
 /**
  * What a change reports of itself. While the engines refuse the configuration it is no plain
  * success: saved here, and not what they run.

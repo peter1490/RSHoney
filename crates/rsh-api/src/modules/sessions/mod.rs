@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod evidence;
 pub mod hunt;
+pub mod marks;
 pub mod model;
 pub mod objects;
 pub mod replay;
@@ -15,12 +16,13 @@ use axum::Json;
 use axum::response::Response;
 use rsh_core::ports::ObjectStore;
 use rsh_core::ports::memory::{MemoryObjectStore, ObjectStoreLimits};
-use rsh_core::{SessionId, Sha256Digest};
+use rsh_core::{SessionId, Sha256Digest, TransactionId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{ApiPath, Ctx, ListReq, Registrar};
 use crate::authz::{Access, Permission};
+use crate::backend::objects::{BUILT_OBJECTS, BuiltObject, MAX_BUILT_OBJECTS};
 use crate::contract::{ModuleInfo, ModuleStatus, Op};
 use crate::error::{ApiError, ErrorCode};
 use crate::ids::SavedSearchId;
@@ -65,6 +67,8 @@ pub fn register(r: &mut Registrar) {
         }
     });
     r.resource_repository::<SavedSearch>(10_000);
+    r.repository::<marks::RecordingObject>(marks::RECORDING_OBJECTS, 1_000_000);
+    r.repository::<BuiltObject>(BUILT_OBJECTS, MAX_BUILT_OBJECTS);
     r.add(
         Op::get("/api/v1/sessions", "searchSessions", READ)
             .summary("Search sessions")
@@ -106,7 +110,10 @@ pub fn register(r: &mut Registrar) {
                  as data in the session replay, or request an encrypted archive from the \
                  artifacts module. Objects of unknown origin that look runnable or renderable \
                  (executables, scripts, HTML, SVG, XML, PDF, WebAssembly) are refused the same \
-                 way.",
+                 way. An object that holds, or may hold, a credential (marked by the farm, a \
+                 capture of a session with a credential, or a recording whose manifest cannot \
+                 be read) is served only to who holds `credentials.cleartext` \
+                 (`forbidden`, `grant_required` otherwise) and audited as a reveal.",
         )
         .path_param::<Sha256Digest>("sha256", "SHA-256 of the object.")
         .ok_media(200, "application/octet-stream", None, "The bytes.")
@@ -120,6 +127,7 @@ pub fn register(r: &mut Registrar) {
             "Starts with `default-src 'none'`: nothing loads or runs.",
         )
         .error(ErrorCode::PolicyViolation)
+        .error(ErrorCode::GrantRequired)
         .audit_read(),
         objects::download,
     );
@@ -280,6 +288,15 @@ fn register_actions(r: &mut Registrar) {
     );
 }
 
+/// A transaction whose text is withheld.
+#[derive(Clone, Debug, Serialize, JsonSchema)]
+pub struct WithheldTransaction {
+    /// Transaction.
+    pub transaction: TransactionId,
+    /// Why.
+    pub reason: marks::Withheld,
+}
+
 /// A session with its transactions.
 #[derive(Serialize, JsonSchema)]
 pub struct SessionDetail {
@@ -290,6 +307,10 @@ pub struct SessionDetail {
     pub transactions: Vec<TransactionRecord>,
     /// More transactions exist than returned.
     pub transactions_truncated: bool,
+    /// Transactions whose text holds a password nothing cut: the statement and command text
+    /// are removed for a caller without `credentials.cleartext`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub withheld: Vec<WithheldTransaction>,
     /// Evidence links.
     pub links: Vec<EvidenceLink>,
     /// Protected credential records of the session (no clear secret), when the store keeps
@@ -323,6 +344,16 @@ fn store(ctx: &Ctx) -> Result<Arc<dyn SessionStore>, ApiError> {
     ctx.port::<dyn SessionStore>()
 }
 
+/// [`session_source`] for a caller who may read what is withheld.
+fn cleartext_source(store: Arc<dyn SessionStore>) -> Arc<dyn ListSource<SessionSummary>> {
+    Arc::new(
+        move |q: ListQuery| -> rsh_base::BoxFuture<'static, Result<PageOut<SessionSummary>, ApiError>> {
+            let store = store.clone();
+            Box::pin(async move { Ok(store.search_cleartext(&q).await?) })
+        },
+    )
+}
+
 /// A list source over the session store.
 pub fn session_source(store: Arc<dyn SessionStore>) -> Arc<dyn ListSource<SessionSummary>> {
     Arc::new(
@@ -334,7 +365,13 @@ pub fn session_source(store: Arc<dyn SessionStore>) -> Arc<dyn ListSource<Sessio
 }
 
 async fn search(ctx: Ctx, ListReq(req): ListReq) -> Result<Response, ApiError> {
-    let source = session_source(store(&ctx)?);
+    let store = store(&ctx)?;
+    // Whoever may read what is withheld searches it too.
+    let source = if marks::cleartext(&ctx).await.is_some() {
+        cleartext_source(store)
+    } else {
+        session_source(store)
+    };
     ctx.list(req, source).await
 }
 
@@ -373,11 +410,62 @@ async fn detail(
     }
     // Bodies are attacker bytes: never a raw download, only data in the replay.
     let replay = format!("/api/v1/sessions/{id}/replay?kind=http");
+    // A statement can keep passwords the farm could not cut, and the secret headers of a
+    // marked request are credentials by themselves: both are read by who may read passwords,
+    // and recorded.
+    let held: Vec<TransactionId> = {
+        let marks = marks::event_marks(&record);
+        record
+            .transactions
+            .iter()
+            .filter(|t| marks.text(t.id))
+            .map(|t| t.id)
+            .collect()
+    };
+    let headers: Vec<TransactionId> = record
+        .transactions
+        .iter()
+        .filter(|t| marks::blank_headers(&mut t.event.clone()))
+        .map(|t| t.id)
+        .collect();
+    let mut withheld = Vec::new();
+    let mut blank = false;
+    if !(held.is_empty() && headers.is_empty()) {
+        match marks::cleartext(&ctx).await {
+            Some(decision) => {
+                marks::reveal(
+                    &ctx,
+                    &decision,
+                    "session",
+                    id,
+                    serde_json::json!({ "statements": held, "headers": headers }),
+                )
+                .await?;
+            }
+            None => {
+                blank = true;
+                withheld = held
+                    .iter()
+                    .map(|t| WithheldTransaction {
+                        transaction: *t,
+                        reason: marks::Withheld::Credential,
+                    })
+                    .collect();
+            }
+        }
+    }
     let transactions = record
         .transactions
         .into_iter()
         .map(|mut t| {
             t.event = t.event.redacted();
+            if withheld.iter().any(|w| w.transaction == t.id) {
+                marks::scrub_event(&mut t.event);
+            }
+            // The text that stands for a header says itself that it is withheld.
+            if blank {
+                marks::blank_headers(&mut t.event);
+            }
             if let Some(h) = t.request_sha256 {
                 links.push(link("request", Some(t.id), h, replay.clone()));
             }
@@ -391,6 +479,7 @@ async fn detail(
         summary: record.summary,
         transactions,
         transactions_truncated: truncated,
+        withheld,
         links,
         credential_records: intake.credential_records,
         enrichment_updates: intake.enrichment_updates,

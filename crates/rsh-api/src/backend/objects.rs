@@ -98,11 +98,11 @@ impl ObjectStore for BucketObjects {
     }
 }
 
-/// An object the platform built and stored (an evidence package), registered under its
-/// SHA-256 so that the catalogue names it a package.
+/// An object the platform built and stored (an evidence package, a report, an archive),
+/// registered under its SHA-256 so that the catalogue names it a package.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuiltObject {
-    /// What built it (`evidence_export`).
+    /// What built it (`evidence_export`, `sample_archive`, `package`).
     pub what: String,
     /// The reference of the thing it was built for.
     pub reference: String,
@@ -110,10 +110,17 @@ pub struct BuiltObject {
     pub size: u64,
     /// When it was built.
     pub built_at: Timestamp,
+    /// Built from something marked (an archive of a marked sample): downloading it takes the
+    /// right to read clear passwords.
+    #[serde(default)]
+    pub marked: bool,
 }
 
 /// The collection of [`BuiltObject`]s, keyed by the hexadecimal SHA-256.
 pub const BUILT_OBJECTS: &str = "built_object";
+
+/// Most registrations of [`BUILT_OBJECTS`]. Only what the platform builds is registered.
+pub const MAX_BUILT_OBJECTS: usize = 1_000_000;
 
 /// What the `objects` table and the buckets say an object is.
 pub struct ObjectIndex {

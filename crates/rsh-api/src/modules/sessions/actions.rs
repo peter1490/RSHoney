@@ -30,11 +30,12 @@ use axum::response::{IntoResponse, Response};
 use http::StatusCode;
 use parking_lot::Mutex;
 use rsh_base::BoxFuture;
+use rsh_core::event::Event;
 use rsh_core::fleet::Decoy;
-use rsh_core::{AttackStage, CaseId, SessionId, Timestamp, TransactionId};
+use rsh_core::{AttackStage, CaseId, SessionId, Sha256Digest, Timestamp, TransactionId};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::SessionAction;
 use super::model::{SessionRecord, SessionStore, TransactionRecord};
@@ -103,6 +104,58 @@ api_enum! {
     }
 }
 
+/// A transaction the lab is not given.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RefusedReplay {
+    /// Transaction.
+    pub transaction: TransactionId,
+    /// Why its request cannot be replayed.
+    pub reason: String,
+}
+
+/// The digest of the whole request of an event, as the client sent it: the only thing the lab
+/// replays. The body alone is not a request.
+pub(super) fn whole_request(event: &Event) -> Result<Sha256Digest, String> {
+    let extra = event.rshoney.capture.as_ref().map(|c| &c.extra);
+    let get = |k: &str| extra.and_then(|e| e.get(k));
+    let Some(sha) = get("request_sha256")
+        .and_then(Value::as_str)
+        .and_then(|s| s.parse::<Sha256Digest>().ok())
+    else {
+        let why = get("request_not_kept")
+            .or_else(|| get("request_body_not_kept"))
+            .and_then(Value::as_str)
+            .and_then(|w| match w {
+                "limit" => Some("it was past the recording's limit"),
+                "budget" => Some("the sensor had no room to store it"),
+                "storage" => Some("the storage failed"),
+                "stopped" => Some("the session was stopped before it was stored"),
+                _ => None,
+            });
+        return Err(match why {
+            Some(why) => format!("no complete request was kept: {why}"),
+            None => "no complete request was kept".into(),
+        });
+    };
+    match get("request_form").and_then(Value::as_str) {
+        Some("exact") => {}
+        Some("rebuilt") => {
+            return Err(
+                "the kept request was rebuilt (HTTP/2 has no such bytes on the wire): \
+                        it is not the client's request"
+                    .into(),
+            );
+        }
+        _ => return Err("the kept request is not marked as the client's exact bytes".into()),
+    }
+    if get("request_truncated").and_then(Value::as_bool) != Some(false) {
+        return Err(
+            "the kept request is truncated: a replay would not be the client's request".into(),
+        );
+    }
+    Ok(sha)
+}
+
 /// The result of an action.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SessionActionResult {
@@ -118,6 +171,10 @@ pub struct SessionActionResult {
     /// `replay_in_lab`: whether a lab worker is there to take it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lab: Option<LabPresence>,
+    /// `replay_in_lab`: chosen transactions that are not replayed, each with why. When none
+    /// can be replayed the call is refused instead (`conflict`, the detail gives the reason).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused: Vec<RefusedReplay>,
     /// `draft_rule`: the draft (see `getRuleDraft`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub draft: Option<RuleDraftId>,
@@ -144,6 +201,7 @@ impl SessionActionResult {
             status,
             lab_replay: None,
             lab: None,
+            refused: Vec::new(),
             draft: None,
             case_id: None,
             feed_entry: None,
@@ -979,7 +1037,7 @@ async fn replay_in_lab(
             format!("{t} is not a transaction of this session"),
         ));
     }
-    let requests = lab_requests(&rec, &transactions);
+    let (requests, refused) = lab_requests(&rec, &transactions);
     let req = LabReplayRequest {
         id: LabReplayId::generate(ctx.env()),
         session: id,
@@ -995,6 +1053,13 @@ async fn replay_in_lab(
     if !queue.available().await.map_err(port_down)? {
         return Err(ApiError::not_configured(LAB_REPLAY));
     }
+    // Nothing to send: say why rather than queue a job that can do nothing.
+    if req.requests.iter().all(|r| r.request_sha256.is_none()) {
+        let why = refused
+            .first()
+            .map_or("the session has no request", |r| r.reason.as_str());
+        return Err(ApiError::new(ErrorCode::Conflict).detail(why));
+    }
     ctx.audit(audit_for(
         action,
         id,
@@ -1005,6 +1070,7 @@ async fn replay_in_lab(
     queue.enqueue(req).await.map_err(port_down)?;
     let mut out = SessionActionResult::new(action, id, ActionStatus::Queued);
     out.lab_replay = Some(rid);
+    out.refused = refused;
     out.lab = Some(LabPresence {
         worker_last_seen: queue.worker_last_seen().await.map_err(port_down)?,
     });
@@ -1012,8 +1078,11 @@ async fn replay_in_lab(
 }
 
 /// What the lab is given of the chosen transactions (empty: all): at most
-/// [`MAX_JOB_REQUESTS`], those whose request was kept first.
-fn lab_requests(rec: &SessionRecord, chosen: &[TransactionId]) -> Vec<LabRequest> {
+/// [`MAX_JOB_REQUESTS`], those that can be replayed first; and why the others cannot.
+fn lab_requests(
+    rec: &SessionRecord,
+    chosen: &[TransactionId],
+) -> (Vec<LabRequest>, Vec<RefusedReplay>) {
     let wanted: BTreeSet<TransactionId> = chosen.iter().copied().collect();
     let mut all: Vec<&TransactionRecord> = rec
         .transactions
@@ -1021,12 +1090,24 @@ fn lab_requests(rec: &SessionRecord, chosen: &[TransactionId]) -> Vec<LabRequest
         .filter(|t| wanted.is_empty() || wanted.contains(&t.id))
         .collect();
     if all.len() > MAX_JOB_REQUESTS {
-        all.sort_by_key(|t| t.request_sha256.is_none());
+        all.sort_by_key(|t| whole_request(&t.event).is_err());
         all.truncate(MAX_JOB_REQUESTS);
         all.sort_by_key(|t| (t.at, t.id));
     }
-    all.into_iter()
+    let mut refused = Vec::new();
+    let requests = all
+        .into_iter()
         .map(|t| {
+            let request_sha256 = match whole_request(&t.event) {
+                Ok(sha) => Some(sha),
+                Err(reason) => {
+                    refused.push(RefusedReplay {
+                        transaction: t.id,
+                        reason,
+                    });
+                    None
+                }
+            };
             let plain = rec.summary.protocol.clone().unwrap_or_default();
             LabRequest {
                 transaction: t.id,
@@ -1035,11 +1116,12 @@ fn lab_requests(rec: &SessionRecord, chosen: &[TransactionId]) -> Vec<LabRequest
                 } else {
                     plain
                 },
-                request_sha256: t.request_sha256,
+                request_sha256,
                 decoy_response_sha256: t.response_sha256,
             }
         })
-        .collect()
+        .collect();
+    (requests, refused)
 }
 
 async fn draft_rule(

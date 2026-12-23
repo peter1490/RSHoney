@@ -670,6 +670,7 @@ const OWN: &[&str] = &[
     "outbox",
     "pending_publication",
     "pin",
+    "recording_object",
     "report",
     "report_job",
     "report_author",

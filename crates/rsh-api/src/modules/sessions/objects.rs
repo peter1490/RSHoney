@@ -14,8 +14,10 @@
 //! * an object of unknown origin whose first bytes look like something an operating system or a
 //!   browser would run or render (PE, ELF, Mach-O, scripts with `#!`, HTML, SVG, XML,
 //!   JavaScript, PDF) is refused the same way;
-//! * recordings (packet captures, key logs, notes) and packages the platform built (encrypted
-//!   archives, reports) are served.
+//! * only what is identified is served to who has `evidence.download` alone ([`marks::raw`]):
+//!   a session's manifest, a capture of a session with nothing marked, a package the platform
+//!   built. Anything else, a body of a session among it, needs `credentials.cleartext` and is
+//!   recorded as a reveal.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,9 +31,11 @@ use rsh_core::Sha256Digest;
 use rsh_core::ports::ObjectStore;
 use serde_json::json;
 
+use super::marks;
 use super::model::{SessionStore, session_fields};
 use crate::app::{ApiPath, Ctx};
 use crate::audit::AuditEvent;
+use crate::authz::Permission;
 use crate::error::{ApiError, ErrorCode};
 use crate::list::ListQuery;
 use crate::macros::api_enum;
@@ -119,9 +123,14 @@ impl ObjectCatalog for SessionObjectCatalog {
                 else {
                     continue;
                 };
+                let hex = sha256.to_hex();
                 let hit = rec.transactions.iter().any(|t| {
                     t.request_sha256.as_ref() == Some(sha256)
                         || t.response_sha256.as_ref() == Some(sha256)
+                        || t.event.rshoney.capture.as_ref().is_some_and(|c| {
+                            c.extra.get("request_sha256").and_then(|v| v.as_str())
+                                == Some(hex.as_str())
+                        })
                 });
                 if hit {
                     return Ok(Some(ObjectKind::CapturedContent));
@@ -226,8 +235,12 @@ pub(super) async fn download(
             tracing::warn!(error = %e, "object catalog unavailable");
             ApiError::unavailable()
         })?;
+    // What the captures bucket alone says is a recording is asked about too: a farm keeps the
+    // files an attacker uploads there.
     let kind = match kind {
-        None if known_artifact(&ctx, &sha).await? => Some(ObjectKind::CapturedContent),
+        None | Some(ObjectKind::Recording) if known_artifact(&ctx, &sha).await? => {
+            Some(ObjectKind::CapturedContent)
+        }
         k => k,
     };
     if kind == Some(ObjectKind::CapturedContent) {
@@ -246,13 +259,25 @@ pub(super) async fn download(
         tracing::error!(sha256 = %sha, "object store returned bytes that do not match the digest");
         return Err(ApiError::internal());
     }
-    if kind.is_none()
-        && let Some(why) = runnable_or_renderable(&bytes)
-    {
-        return Err(refuse(
-            &format!("An object of unknown origin that looks like {why}"),
-            &sha,
-        ));
+    // Only what is identified is served raw. What holds a credential, or may, leaves only for
+    // who may read clear passwords, recorded as a reveal before a byte goes.
+    match marks::raw(&ctx, &sha, kind, &bytes).await? {
+        marks::Raw::Open => {}
+        marks::Raw::Never(what) => return Err(refuse(&what, &sha)),
+        marks::Raw::Reveal(why) => {
+            let decision = ctx
+                .require(Permission::CleartextPasswords)
+                .await
+                .map_err(|e| e.detail(why.detail()))?;
+            marks::reveal(
+                &ctx,
+                &decision,
+                "object",
+                sha.to_hex(),
+                json!({ "why": why, "bytes": bytes.len() }),
+            )
+            .await?;
+        }
     }
     ctx.audit(AuditEvent::object("object", sha.to_hex()).detail(json!({
         "sha256": sha.to_hex(),

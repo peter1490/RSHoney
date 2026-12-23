@@ -43,6 +43,7 @@ use super::store_error;
 use crate::list::eval::select;
 use crate::list::filter::{Cmp, Filter, Predicate};
 use crate::list::{CursorPos, ListQuery, PageOut};
+use crate::modules::sessions::marks;
 use crate::modules::sessions::model::{
     CredentialRecordView, EnrichmentUpdateView, SessionIntake, SessionRecord, SessionStore,
     SessionSummary,
@@ -188,6 +189,11 @@ impl SessionStore for SummarySessionStore {
         query: &'a ListQuery,
     ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
         Box::pin(async move {
+            // The text of events is searched where the events that are hidden from it are
+            // known.
+            if marks::searches_text(query) {
+                return self.events.search(query).await;
+            }
             if self.pipeline_writes().await?
                 && let Some(page) = self.rollup_search(query).await?
             {
@@ -235,6 +241,26 @@ impl SessionStore for SummarySessionStore {
                 (None, None) => None,
             })
         })
+    }
+
+    fn search_cleartext<'a>(
+        &'a self,
+        query: &'a ListQuery,
+    ) -> BoxFuture<'a, Result<PageOut<SessionSummary>, StoreError>> {
+        if marks::searches_text(query) {
+            self.events.search_cleartext(query)
+        } else {
+            self.search(query)
+        }
+    }
+
+    fn marked_naming<'a>(
+        &'a self,
+        sha: &'a Sha256Digest,
+        from: Timestamp,
+        to: Timestamp,
+    ) -> BoxFuture<'a, Result<bool, StoreError>> {
+        self.events.marked_naming(sha, from, to)
     }
 
     fn intake<'a>(
