@@ -1,0 +1,5 @@
+Starting ike-scan 1.9.6 with 1 hosts (http://www.nta-monitor.com/tools/ike-scan/)
+10.231.24.10	Notify message 14 (NO-PROPOSAL-CHOSEN)
+	HDR=(CKY-R=102a097c05ef3ca2, msgid=d4a22d80)
+
+Ending ike-scan 1.9.6: 1 hosts scanned in 0.007 seconds (137.55 hosts/sec).  0 returned handshake; 1 returned notify

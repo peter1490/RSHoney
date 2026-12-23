@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::codec::IkeVersion;
+use crate::codec::{AuthV2, IdV2, IkeVersion};
 use crate::crypto::ikev1::V1Keys;
 use crate::crypto::ikev2::{V2Keys, V2Suite};
 use crate::crypto::{DhGroup, EncrAlg, HashAlg};
@@ -94,12 +94,16 @@ pub(crate) enum Stage {
     V1AwaitAuth,
     /// IKEv1: phase 1 complete, XAUTH or mode-config in progress (see [`XauthState`]).
     V1Xauth,
+    /// IKEv1: phase 1 complete and accepted, kept for probes and deletion.
+    V1Established,
     /// IKEv2: IKE_SA_INIT answered.
     V2Init,
     /// IKEv2: EAP request sent, waiting for the EAP response.
     V2Eap,
     /// IKEv2: waiting for the farm's authorization decision.
     V2AwaitAuth,
+    /// IKEv2: authenticated, kept for later `INFORMATIONAL` requests.
+    V2Established,
 }
 
 /// Amplification accounting for the current request.
@@ -198,6 +202,11 @@ pub(crate) struct V2State {
     pub client_vids: Vec<Vec<u8>>,
     pub client_notifies: Vec<u16>,
     pub fragments: Option<Reassembly>,
+    /// The responder's own identity and `AUTH`, made when the initiator proved the
+    /// configured key (empty otherwise).
+    pub responder_auth: Option<(IdV2, AuthV2)>,
+    /// The `IKE_AUTH` asked for a child SA.
+    pub child_sa_requested: bool,
 }
 
 /// Reassembly of IKEv2 fragments of one message.
@@ -234,6 +243,8 @@ pub(crate) struct Sa {
     pub ticket: Option<u64>,
     pub v1: Option<Box<V1State>>,
     pub v2: Option<Box<V2State>>,
+    /// Authenticated and no longer half-open: see [`SaTable::established`].
+    pub established: bool,
 }
 
 impl Sa {
@@ -373,22 +384,43 @@ impl SaTable {
         if let Some(t) = sa.ticket {
             self.tickets.remove(&t);
         }
+        if !sa.established {
+            if let Some(c) = self.per_source.get_mut(&sa.peer.ip()) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.per_source.remove(&sa.peer.ip());
+                }
+            }
+            if key.version == IkeVersion::V2 {
+                self.v2_count = self.v2_count.saturating_sub(1);
+            }
+        }
+        Some(sa)
+    }
+
+    /// Takes an authenticated exchange out of the half-open counts. It stays in the table.
+    pub(crate) fn established(&mut self, sa: &mut Sa) {
+        if sa.established {
+            return;
+        }
+        sa.established = true;
         if let Some(c) = self.per_source.get_mut(&sa.peer.ip()) {
             *c = c.saturating_sub(1);
             if *c == 0 {
                 self.per_source.remove(&sa.peer.ip());
             }
         }
-        if key.version == IkeVersion::V2 {
+        if sa.key.version == IkeVersion::V2 {
             self.v2_count = self.v2_count.saturating_sub(1);
         }
-        Some(sa)
     }
 
     /// Records that an exchange's peer address changed (NAT-traversal port float). The first
     /// message stays known by the address it came from: that is where it is repeated from.
     pub(crate) fn repoint(&mut self, old: SocketAddr, new: SocketAddr) {
         if old.ip() != new.ip() {
+            // Only addresses of the same host are accepted by the callers, so an
+            // established exchange never gets here.
             if let Some(c) = self.per_source.get_mut(&old.ip()) {
                 *c = c.saturating_sub(1);
                 if *c == 0 {

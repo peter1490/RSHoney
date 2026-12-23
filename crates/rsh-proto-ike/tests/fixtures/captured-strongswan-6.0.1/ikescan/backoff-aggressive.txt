@@ -1,0 +1,25 @@
+Starting ike-scan 1.9.6 with 1 hosts (http://www.nta-monitor.com/tools/ike-scan/)
+10.231.24.10	Aggressive Mode Handshake returned
+	HDR=(CKY-R=cd435900d8efd59b)
+	SA=(Enc=AES KeyLength=256 Hash=SHA1 Group=14:modp2048 Auth=PSK LifeType=Seconds LifeDuration=28800)
+	KeyExchange(256 bytes)
+	Nonce(32 bytes)
+	ID(Type=ID_FQDN, Value=vpn.northwind-trading.example)
+	VID=09002689dfd6b712 (XAUTH)
+	VID=afcad71368a1f1c96b8696fc77570100 (Dead Peer Detection v1.0)
+	Hash(20 bytes)
+
+IKE Backoff Patterns:
+
+IP Address	No.	Recv time		Delta Time
+10.231.24.10	1	1798062970.035879	0.000000
+10.231.24.10	2	1798062974.034777	3.998898
+10.231.24.10	3	1798062981.239220	7.204443
+10.231.24.10	4	1798062994.199633	12.960413
+10.231.24.10	Implementation guess: UNKNOWN
+
+Some IKE implementations found have unknown backoff fingerprints
+If you know the implementation name, and the pattern is reproducible, you
+are encouraged to submit the pattern and implementation details
+through the github repository at https://github.com/royhills/ike-scan
+Ending ike-scan 1.9.6: 1 hosts scanned in 54.286 seconds (0.02 hosts/sec).  1 returned handshake; 0 returned notify

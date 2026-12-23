@@ -9,13 +9,14 @@ use rsh_base::{CapturedCredential, CapturedSecret};
 use zeroize::Zeroizing;
 
 use crate::codec::{
-    self, Anomaly, Body, FragmentV1, Header, IdV1, IkeVersion, Notify, Payload, SaV1, flags, pt,
+    self, Anomaly, Body, Delete, FragmentV1, Header, IdV1, IkeVersion, Notify, Payload, SaV1,
+    flags, pt,
 };
 use crate::crypto::{cipher, dh, ikev1, sigauth};
 use crate::event::{CloseReason, DropReason, IdentitySource, ProtocolAnomaly};
 use crate::persona::{
     MainModePsk, MessageIdRule, NotifySpi, Reaction, ResponseKind, SelectionOrder, SignatureAnswer,
-    SpiChoice, V1Fragmentation, V1NotifySpec, V1Persona, is_v1_psk,
+    SpiChoice, V1DeleteSpec, V1Fragmentation, V1NotifySpec, V1Persona, is_v1_psk,
 };
 
 use super::build::{self, ElemCtx};
@@ -30,6 +31,10 @@ use super::{
 pub(crate) const EXCH_MAIN: u8 = 2;
 pub(crate) const EXCH_AGGRESSIVE: u8 = 4;
 pub(crate) const EXCH_INFO: u8 = 5;
+
+/// Dead peer detection notify types (RFC 3706 §5.3).
+const N_R_U_THERE: u16 = 36136;
+const N_R_U_THERE_ACK: u16 = 36137;
 
 const V1: IkeVersion = IkeVersion::V1;
 
@@ -387,7 +392,7 @@ impl Responder {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
         let h = &req.msg.header;
-        let ik = Self::init_key(req, V1);
+        let ik = self.init_key(req, V1);
         if let Some(k) = self.sas.by_init(&ik)
             && let Some(mut sa) = self.take_sa(&k)
         {
@@ -399,6 +404,10 @@ impl Responder {
                 out.outcome = "duplicate:late".into();
             }
             self.restore_sa(sa);
+            return;
+        }
+        if !self.source_not_blocked(req.peer) {
+            out.outcome = "dropped:source_blocked".into();
             return;
         }
         let enabled = match h.exchange_type {
@@ -422,6 +431,12 @@ impl Responder {
             );
             return;
         }
+        if p1.require_plain_first_message
+            && (h.message_id != 0 || h.flags & flags::V1_ENCRYPTION != 0)
+        {
+            out.outcome = "dropped:first_message_header".into();
+            return;
+        }
         if is_malformed(anomalies) {
             self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
             return;
@@ -434,10 +449,22 @@ impl Responder {
                     payload_type: pt::V1_SA,
                 },
             );
-            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            // Main mode without an SA payload says so as `malformed`.
+            let (reaction, label) = if h.exchange_type == EXCH_MAIN {
+                (&rx.malformed, "malformed")
+            } else {
+                rx.unreadable()
+            };
+            self.react(req, out, reaction, label, ReactExtras::default());
             return;
         };
         self.offer(req, V1);
+        if let Some(reaction) = &rx.wrong_protocol
+            && !client_sa.proposals.iter().any(|p| p.protocol_id == 1)
+        {
+            self.react(req, out, reaction, "wrong_protocol", ReactExtras::default());
+            return;
+        }
         let Some(choice) = select::select_v1(p1, client_sa) else {
             self.react(
                 req,
@@ -560,7 +587,11 @@ impl Responder {
         if let Some((wires, delay)) = self.v1_send(req, out, &mut sa, bytes, ResponseKind::V1MainSa)
         {
             sa.set_last_responses(wires);
-            self.arm_retransmit(&mut sa, req.now.saturating_add(delay));
+            self.arm_retransmit(
+                &mut sa,
+                req.now.saturating_add(delay),
+                ResponseKind::V1MainSa,
+            );
         }
         out.outcome = "main_sa_sent".into();
         self.insert_sa(sa);
@@ -583,7 +614,8 @@ impl Responder {
         let h = &req.msg.header;
         if let Some(t) = missing(req.msg, &[pt::V1_KE, pt::V1_NONCE, pt::V1_ID]) {
             self.protocol_anomaly(req, V1, ProtocolAnomaly::MissingPayload { payload_type: t });
-            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            let (reaction, label) = rx.unreadable();
+            self.react(req, out, reaction, label, ReactExtras::default());
             return;
         }
         let (Some(g_xi), Some(ni_b), Some((idii, idii_b))) = (
@@ -594,6 +626,31 @@ impl Responder {
             self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
             return;
         };
+        if p1.nonce_i_len.is_some_and(|r| !r.contains(ni_b.len())) {
+            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            return;
+        }
+        if p1
+            .aggressive_auth_methods
+            .as_ref()
+            .is_some_and(|m| !m.contains(&choice.suite.auth_method))
+        {
+            match p1.unknown_identity.reaction() {
+                Some(r) => {
+                    self.react(req, out, &r, "unknown_identity", ReactExtras::default());
+                }
+                None => {
+                    self.react(
+                        req,
+                        out,
+                        &rx.no_proposal_chosen,
+                        "no_proposal_chosen",
+                        ReactExtras::default(),
+                    );
+                }
+            }
+            return;
+        }
         let group = choice.suite.group;
         if g_xi.len() != group.public_len() {
             self.protocol_anomaly(
@@ -621,18 +678,18 @@ impl Responder {
             &idii.data,
         );
         self.note_identity(req, &idii.data);
-        let (psk, random_key) = match self.lookup_psk(&p1.psk, &identity) {
-            Some(k) => (k, false),
-            None => match &p1.unknown_identity {
-                crate::persona::UnknownIdentity::RespondWithRandomKey => {
-                    (Zeroizing::new(self.random(32)), true)
-                }
-                crate::persona::UnknownIdentity::React(r) => {
-                    self.react(req, out, r, "unknown_identity", ReactExtras::default());
-                    return;
-                }
-            },
-        };
+        let keys_of_identity = p1.aggressive_psk.as_ref().unwrap_or(&p1.psk);
+        let (psk, random_key) =
+            match self.lookup_psk_typed(keys_of_identity, &identity, idii.id_type) {
+                Some(k) => (k, false),
+                None => match p1.unknown_identity.reaction() {
+                    None => (Zeroizing::new(self.random(32)), true),
+                    Some(r) => {
+                        self.react(req, out, &r, "unknown_identity", ReactExtras::default());
+                        return;
+                    }
+                },
+            };
         if !self.expensive_ok(req.now) {
             self.react(req, out, &rx.overload, "overload", ReactExtras::default());
             return;
@@ -772,7 +829,11 @@ impl Responder {
             self.v1_send(req, out, &mut sa, bytes, ResponseKind::V1Aggressive)
         {
             sa.set_last_responses(wire);
-            self.arm_retransmit(&mut sa, req.now.saturating_add(delay));
+            self.arm_retransmit(
+                &mut sa,
+                req.now.saturating_add(delay),
+                ResponseKind::V1Aggressive,
+            );
         }
         out.outcome = if random_key {
             "aggressive_sent:random_key".into()
@@ -826,6 +887,11 @@ impl Responder {
                 self.refresh(sa, req);
                 self.v1_xauth_other(req, out, sa)
             }
+            (Stage::V1Established, _) => {
+                self.refresh(sa, req);
+                out.outcome = "established".into();
+                true
+            }
             (Stage::V1AwaitAuth, _) => {
                 self.counters.drop(DropReason::OutOfSequence);
                 out.outcome = "awaiting_authorization".into();
@@ -855,13 +921,26 @@ impl Responder {
     ) {
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
+        let (unreadable, unreadable_label) = rx.unreadable();
         if is_malformed(anomalies) {
-            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            self.react(
+                req,
+                out,
+                unreadable,
+                unreadable_label,
+                ReactExtras::default(),
+            );
             return;
         }
         if let Some(t) = missing(req.msg, &[pt::V1_KE, pt::V1_NONCE]) {
             self.protocol_anomaly(req, V1, ProtocolAnomaly::MissingPayload { payload_type: t });
-            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            self.react(
+                req,
+                out,
+                unreadable,
+                unreadable_label,
+                ReactExtras::default(),
+            );
             return;
         }
         let (Some(g_xi), Some(ni_b)) =
@@ -872,6 +951,10 @@ impl Responder {
         let Some(suite) = sa.v1.as_ref().map(|s| s.suite) else {
             return;
         };
+        if p1.nonce_i_len.is_some_and(|r| !r.contains(ni_b.len())) {
+            self.react(req, out, &rx.malformed, "malformed", ReactExtras::default());
+            return;
+        }
         if g_xi.len() != suite.group.public_len() {
             self.protocol_anomaly(
                 req,
@@ -956,7 +1039,7 @@ impl Responder {
         sa.stage = Stage::V1MainKe;
         if let Some((wires, delay)) = self.v1_send(req, out, sa, bytes, ResponseKind::V1MainKe) {
             sa.set_last_responses(wires);
-            self.arm_retransmit(sa, req.now.saturating_add(delay));
+            self.arm_retransmit(sa, req.now.saturating_add(delay), ResponseKind::V1MainKe);
         }
         out.outcome = "main_ke_sent".into();
     }
@@ -1024,6 +1107,21 @@ impl Responder {
                 .unwrap_or_default()
         };
         let no_attempt = attempts.is_empty();
+        if req.msg.encrypted_v1.is_none()
+            && let Some(reaction) = &rx.unencrypted_auth
+            && let Some((_, _, skeyid)) = attempts.first()
+            && let Some(g) = st.shared.as_ref()
+        {
+            st.keys = ikev1::derive(suite.hash, skeyid, g, &phase1_of(sa, &st), suite.encr).ok();
+            if let Some(k) = &st.keys {
+                st.last_block.clone_from(&k.iv);
+            }
+            sa.v1 = Some(st);
+            let dest = Dest::from_req(req);
+            self.v1_keyed_reaction(&dest, sa, reaction, "unencrypted_auth", out, h);
+            self.close(sa, CloseReason::Finished);
+            return false;
+        }
         type Chosen = (
             Option<Zeroizing<Vec<u8>>>,
             Option<Zeroizing<Vec<u8>>>,
@@ -1103,6 +1201,13 @@ impl Responder {
                     }
                     st.keys = keys;
                 }
+                // Nothing was read, so a protected refusal starts from the first phase-1
+                // IV (RFC 2409 §5.7).
+                if st.last_block.is_empty()
+                    && let Some(k) = &st.keys
+                {
+                    st.last_block.clone_from(&k.iv);
+                }
                 Err(())
             }
         };
@@ -1142,6 +1247,15 @@ impl Responder {
                 out,
                 h,
             );
+            if persona
+                .ikev1
+                .as_ref()
+                .is_some_and(|p| p.repeat_after_decryption_failure)
+            {
+                // Forget the message so that a repeat of it is processed again.
+                sa.last_request = Vec::new();
+                return true;
+            }
             self.close(sa, CloseReason::Finished);
             return false;
         };
@@ -1354,10 +1468,65 @@ impl Responder {
             self.close(sa, CloseReason::Deleted);
             return false;
         }
+        // RFC 3706: the protected probe of a peer that proved its key.
+        let probe = payloads
+            .as_ref()
+            .filter(|_| req.msg.encrypted_v1.is_some())
+            .and_then(|p| {
+                p.iter().find_map(|x| match &x.body {
+                    Body::Notify(n) if n.notify_type == N_R_U_THERE => Some(n.clone()),
+                    _ => None,
+                })
+            });
+        if let Some(n) = probe
+            && self.persona.ikev1.as_ref().is_some_and(|p| p.answer_dpd)
+            && sa.v1.as_ref().is_some_and(|st| st.proved)
+        {
+            return self.v1_dpd_ack(req, out, sa, &n);
+        }
         out.outcome = if delete {
             "informational:unprotected_delete".into()
         } else {
             "informational".into()
+        };
+        true
+    }
+
+    /// `R-U-THERE-ACK` with the probe's sequence number.
+    fn v1_dpd_ack(&mut self, req: &Req<'_>, out: &mut Out, sa: &mut Sa, probe: &Notify) -> bool {
+        let spec = V1DpdAck {
+            version: req.msg.header.version,
+            flags: req.msg.header.flags & !flags::V1_ENCRYPTION,
+            payload_header_byte: 0,
+        };
+        let n = Notify {
+            doi: Some(1),
+            protocol_id: 1,
+            notify_type: N_R_U_THERE_ACK,
+            spi: [sa.key.i_spi, sa.key.r_spi].concat(),
+            data: probe.data.clone(),
+        };
+        let info = Informational {
+            version: spec.version,
+            exchange_type: EXCH_INFO,
+            flags: spec.flags,
+            message_id: self.random_message_id(),
+            responder_spi: sa.key.r_spi,
+            payload_header_byte: spec.payload_header_byte,
+        };
+        let bytes = self.v1_encrypted_informational(
+            sa,
+            &info,
+            Payload::new(pt::V1_N, spec.payload_header_byte, Body::Notify(n)),
+        );
+        let sent = bytes.and_then(|b| {
+            let dest = Dest::from_req(req);
+            self.send_to(&dest, out, &mut sa.amp, b, ResponseKind::V1AuthResult)
+        });
+        out.outcome = if sent.is_some() {
+            "dpd_acknowledged".into()
+        } else {
+            "dpd_withheld".into()
         };
         true
     }
@@ -1464,10 +1633,17 @@ impl Responder {
         }
         let persona = Arc::clone(&self.persona);
         let rx = &persona.reactions.v1;
-        let (reaction, label) = if accepted {
-            (&rx.auth_accepted, "auth_accepted")
+        let aggressive = sa.exchange_type == EXCH_AGGRESSIVE;
+        let special = if accepted {
+            &rx.aggressive_accepted
         } else {
-            (&rx.auth_rejected, "auth_rejected")
+            &rx.aggressive_rejected
+        };
+        let (reaction, label) = match special {
+            Some(r) if aggressive && accepted => (r, "aggressive_accepted"),
+            Some(r) if aggressive => (r, "aggressive_rejected"),
+            _ if accepted => (&rx.auth_accepted, "auth_accepted"),
+            _ => (&rx.auth_rejected, "auth_rejected"),
         };
         let header = Header {
             initiator_spi: sa.key.i_spi,
@@ -1487,7 +1663,18 @@ impl Responder {
             i_spi: sa.key.i_spi,
         };
         self.v1_keyed_reaction(&dest, sa, reaction, label, out, &header);
-        false
+        let lifetime = persona
+            .ikev1
+            .as_ref()
+            .and_then(|p| p.established_lifetime_ms)
+            .filter(|_| accepted && sa.v1.as_ref().is_some_and(|st| st.keys.is_some()));
+        let Some(ms) = lifetime else {
+            return false;
+        };
+        sa.stage = Stage::V1Established;
+        sa.expires = now.saturating_add(Duration::from_millis(ms));
+        self.sas.established(sa);
+        true
     }
 
     /// A reaction inside an exchange that may have keys.
@@ -1521,6 +1708,7 @@ impl Responder {
                 build::v2_notify_parts(spec, &hdr, sa.key.r_spi, &ctx, self.env.as_ref())
                     .and_then(|(h, p)| build::plain(h, vec![p]))
             }
+            Reaction::DeleteV1(spec) => self.v1_encrypted_delete(sa, spec),
         };
         match bytes {
             None => out.outcome = format!("reaction:{label}:silence"),
@@ -1537,18 +1725,11 @@ impl Responder {
 
     /// `HDR*, HASH(1), N` protected with the phase-1 keys (RFC 2409 §5.7).
     fn v1_encrypted_notify(&self, sa: &Sa, spec: &V1NotifySpec) -> Option<Vec<u8>> {
-        let p1 = self.persona.ikev1.as_ref()?;
         let st = sa.v1.as_ref()?;
-        let keys = st.keys.as_ref()?;
-        let msg_id = match spec.message_id {
-            MessageIdRule::Random => {
-                u32::from_be_bytes(rsh_base::random_array::<4>(self.env.as_ref()))
-            }
-            MessageIdRule::Zero | MessageIdRule::Echo => 0,
-        };
+        st.keys.as_ref()?;
         let r_spi = match spec.responder_spi {
             SpiChoice::Zero => [0; 8],
-            SpiChoice::Echo | SpiChoice::Generated => sa.key.r_spi,
+            SpiChoice::Echo | SpiChoice::Generated | SpiChoice::EchoOrGenerated => sa.key.r_spi,
         };
         let ctx = ElemCtx {
             peer: Some(sa.peer),
@@ -1567,33 +1748,106 @@ impl Responder {
             },
             data: build::notify_data(&spec.data, &ctx)?,
         };
-        let np = Payload::new(pt::V1_N, spec.payload_header_byte, Body::Notify(n));
-        let (_, n_bytes) = build::encode_chain(vec![np.clone()])?;
-        let hash1 = ikev1::informational_hash(st.suite.hash, &keys.skeyid_a, msg_id, &n_bytes);
+        let msg_id = match spec.message_id {
+            MessageIdRule::Random => self.random_message_id(),
+            MessageIdRule::Zero | MessageIdRule::Echo => 0,
+        };
+        let info = Informational {
+            version: spec.version,
+            exchange_type: spec.exchange_type,
+            flags: spec.flags,
+            message_id: msg_id,
+            responder_spi: r_spi,
+            payload_header_byte: spec.payload_header_byte,
+        };
+        self.v1_encrypted_informational(
+            sa,
+            &info,
+            Payload::new(pt::V1_N, spec.payload_header_byte, Body::Notify(n)),
+        )
+    }
+
+    /// `HDR*, HASH(1), D`: the responder deletes the ISAKMP SA.
+    fn v1_encrypted_delete(&self, sa: &Sa, spec: &V1DeleteSpec) -> Option<Vec<u8>> {
+        let delete = Delete {
+            doi: Some(spec.doi),
+            protocol_id: spec.protocol_id,
+            spi_size: 16,
+            spis: vec![[sa.key.i_spi, sa.key.r_spi].concat()],
+        };
+        let info = Informational {
+            version: spec.version,
+            exchange_type: EXCH_INFO,
+            flags: spec.flags,
+            message_id: self.random_message_id(),
+            responder_spi: sa.key.r_spi,
+            payload_header_byte: spec.payload_header_byte,
+        };
+        self.v1_encrypted_informational(
+            sa,
+            &info,
+            Payload::new(pt::V1_D, spec.payload_header_byte, Body::Delete(delete)),
+        )
+    }
+
+    fn random_message_id(&self) -> u32 {
+        u32::from_be_bytes(rsh_base::random_array::<4>(self.env.as_ref()))
+    }
+
+    /// One payload behind `HASH(1)`, encrypted with the phase-1 keys under its own IV.
+    fn v1_encrypted_informational(
+        &self,
+        sa: &Sa,
+        info: &Informational,
+        payload: Payload,
+    ) -> Option<Vec<u8>> {
+        let p1 = self.persona.ikev1.as_ref()?;
+        let st = sa.v1.as_ref()?;
+        let keys = st.keys.as_ref()?;
+        let (_, bytes) = build::encode_chain(vec![payload.clone()])?;
+        let hash1 =
+            ikev1::informational_hash(st.suite.hash, &keys.skeyid_a, info.message_id, &bytes);
         let hp = Payload::new(
             pt::V1_HASH,
-            spec.payload_header_byte,
+            info.payload_header_byte,
             Body::Hash { data: hash1 },
         );
-        let (first, chain) = build::encode_chain(vec![hp, np])?;
+        let (first, chain) = build::encode_chain(vec![hp, payload])?;
         let block = st.suite.encr.block_len();
-        let iv = ikev1::informational_iv(st.suite.hash, &st.last_block, msg_id, block);
+        let iv = ikev1::informational_iv(st.suite.hash, &st.last_block, info.message_id, block);
         let mut body = build::v1_plaintext(&chain, &p1.padding, block, self.env.as_ref());
         cipher::cbc_encrypt(st.suite.encr, &keys.enc_key, &iv, &mut body).ok()?;
         let header = Header {
             initiator_spi: sa.key.i_spi,
-            responder_spi: r_spi,
+            responder_spi: info.responder_spi,
             next_payload: first,
-            version: spec.version,
-            exchange_type: spec.exchange_type,
-            flags: spec.flags | flags::V1_ENCRYPTION,
-            message_id: msg_id,
+            version: info.version,
+            exchange_type: info.exchange_type,
+            flags: info.flags | flags::V1_ENCRYPTION,
+            message_id: info.message_id,
             length: u32::try_from(body.len().saturating_add(codec::HEADER_LEN)).ok()?,
         };
         let mut m = codec::Message::new(header);
         m.encrypted_v1 = Some(body);
         m.encode().ok()
     }
+}
+
+/// The header fields of a dead-peer-detection answer.
+struct V1DpdAck {
+    version: u8,
+    flags: u8,
+    payload_header_byte: u8,
+}
+
+/// The header of an encrypted informational message.
+struct Informational {
+    version: u8,
+    exchange_type: u8,
+    flags: u8,
+    message_id: u32,
+    responder_spi: [u8; 8],
+    payload_header_byte: u8,
 }
 
 /// The phase-1 values of an exchange in progress.

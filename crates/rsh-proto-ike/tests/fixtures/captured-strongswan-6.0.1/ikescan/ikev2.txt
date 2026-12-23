@@ -1,0 +1,5 @@
+Starting ike-scan 1.9.6 with 1 hosts (http://www.nta-monitor.com/tools/ike-scan/)
+10.231.24.10	Notify message 17 (INVALID_KE_PAYLOAD)
+	HDR=(CKY-R=0000000000000000, IKEv2)
+
+Ending ike-scan 1.9.6: 1 hosts scanned in 0.006 seconds (156.35 hosts/sec).  0 returned handshake; 1 returned notify

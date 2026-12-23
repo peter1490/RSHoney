@@ -28,6 +28,10 @@ where
 pub struct IkePersona {
     /// Name used in logs and events.
     pub name: String,
+    /// Exchange types for which a request with an unknown major version gets
+    /// `reactions.unknown_major_version`. Absent: any.
+    #[serde(default)]
+    pub version_reply_exchanges: Option<Vec<u8>>,
     /// IKEv1 behaviour, or `null` when the product does not answer IKEv1.
     #[serde(deserialize_with = "explicit")]
     pub ikev1: Option<V1Persona>,
@@ -52,6 +56,19 @@ pub struct IkePersona {
     pub duplicate_request: DuplicatePolicy,
     /// Reactions to unacceptable or malformed input.
     pub reactions: Reactions,
+    /// The header's length field is not compared with the datagram, which is parsed to its
+    /// end. Absent: `false`, a mismatch is a malformed message.
+    #[serde(default)]
+    pub ignore_header_length: bool,
+    /// Most half-open exchanges one source address may have before its further first
+    /// messages (both versions) are dropped without an answer. It is checked after the
+    /// IKEv2 cookie demand. Absent: no such limit beyond [`crate::Limits`].
+    #[serde(default)]
+    pub block_half_open_per_source: Option<usize>,
+    /// A repeated first message is recognised whatever source port it comes from, and the
+    /// stored response goes to that port. Absent: `false`, another port is another exchange.
+    #[serde(default)]
+    pub duplicate_first_any_port: bool,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -88,6 +105,8 @@ pub enum SpiChoice {
     Echo,
     /// A freshly generated responder SPI (per [`SpiRule`]).
     Generated,
+    /// The value in the request header, or a generated one when that is zero.
+    EchoOrGenerated,
 }
 
 /// Message identifier to put in a header.
@@ -146,6 +165,26 @@ pub struct PskConfig {
 pub struct PskEntry {
     pub identity: String,
     pub psk: SecretValue,
+    /// Identification type the identity must be given with (IKEv1 aggressive mode, IKEv2).
+    /// Absent: any type.
+    #[serde(default)]
+    pub id_type: Option<u8>,
+    /// `identity` is how the identity must end (`@example.test`). Absent: `false`, the whole
+    /// identity.
+    #[serde(default)]
+    pub suffix: bool,
+}
+
+impl PskEntry {
+    /// Whether this entry is the key of `identity`, given with type `id_type`.
+    pub(crate) fn covers(&self, identity: &str, id_type: Option<u8>) -> bool {
+        let name = if self.suffix {
+            identity.ends_with(&self.identity)
+        } else {
+            identity == self.identity
+        };
+        name && self.id_type.is_none_or(|t| id_type.is_none_or(|u| u == t))
+    }
 }
 
 /// Bytes of padding added to an encrypted message, beyond what alignment requires.
@@ -159,6 +198,10 @@ pub struct PaddingRule {
     /// IKEv1 only: whether the last padding byte holds the padding length (IKEv2 always has a
     /// pad-length byte).
     pub v1_last_byte_is_length: bool,
+    /// IKEv1 only: a plaintext that is already aligned still gets a whole block of padding.
+    /// Absent: `false`, it gets none (implied when the last byte holds the length).
+    #[serde(default)]
+    pub v1_pad_when_aligned: bool,
 }
 
 /// Content of padding bytes.
@@ -179,10 +222,14 @@ pub enum Condition {
     NatT,
     /// The client's first message carried this vendor identifier.
     ClientVendorId(#[serde(with = "hex_bytes")] Vec<u8>),
+    /// The client's first message carried a vendor identifier that starts with these bytes.
+    ClientVendorIdPrefix(#[serde(with = "hex_bytes")] Vec<u8>),
     /// The client's request carried a notification of this type.
     ClientNotify(u16),
     /// The client's request carried a certificate request.
     ClientCertReq,
+    /// The client's `IKE_AUTH` asked for a child SA (it carried an SA payload).
+    ChildSaRequested,
     Not(Box<Condition>),
     All(Vec<Condition>),
     Any(Vec<Condition>),
@@ -271,6 +318,13 @@ impl RetransmitSchedule {
 pub struct Retransmission {
     pub v1: RetransmitSchedule,
     pub v2: RetransmitSchedule,
+    /// The IKEv1 response kinds that are retransmitted. Absent: all of them.
+    #[serde(default)]
+    pub v1_kinds: Option<Vec<ResponseKind>>,
+    /// Of an IKEv1 response made of several datagrams only the last one is retransmitted (a
+    /// repeated request still gets all of them). Absent: `false`, all of them.
+    #[serde(default)]
+    pub v1_last_datagram_only: bool,
 }
 
 /// A delay drawn uniformly in `[min_ms, max_ms]`.
@@ -389,6 +443,21 @@ pub struct V1NatTVariant {
     /// Vendor identifier the responder sends back (by the `nat_t_vendor_id` element).
     #[serde(with = "hex_bytes")]
     pub response_vendor_id: Vec<u8>,
+}
+
+/// An accepted length in bytes, both ends included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LengthRange {
+    pub min: usize,
+    pub max: usize,
+}
+
+impl LengthRange {
+    /// Whether `len` is within the range.
+    pub fn contains(&self, len: usize) -> bool {
+        (self.min..=self.max).contains(&len)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -582,6 +651,40 @@ pub struct V1Persona {
     /// verified (the earlier behaviour).
     #[serde(default)]
     pub main_mode_signature: Option<SignatureAuth>,
+    /// A first message with a non-zero message identifier or the encryption flag gets no
+    /// answer. Absent: `false`, it is processed (or rejected as malformed).
+    #[serde(default)]
+    pub require_plain_first_message: bool,
+    /// Allow group 31 (Curve25519) in IKEv1 transforms: no RFC defines it there, and
+    /// products accept it under its IKEv2 number. Absent: `false`, it is refused at load.
+    #[serde(default)]
+    pub curve25519_group: bool,
+    /// Accepted length of the initiator's nonce; another length is a malformed message.
+    /// Absent: not checked.
+    #[serde(default)]
+    pub nonce_i_len: Option<LengthRange>,
+    /// Authentication methods served in aggressive mode. A selected transform with another
+    /// one is answered like an identity with no key (`unknown_identity`). Absent: every
+    /// method of the transform policies.
+    #[serde(default)]
+    pub aggressive_auth_methods: Option<Vec<u64>>,
+    /// Keys by identity for aggressive mode, in place of `psk` (which main mode, choosing its
+    /// key before the identity is known, still uses). Absent: `psk`.
+    #[serde(default)]
+    pub aggressive_psk: Option<PskConfig>,
+    /// A main-mode authentication message that cannot be decrypted leaves the exchange in
+    /// place, and a repeat of it is answered again (with a fresh message identifier when the
+    /// reaction uses one). Absent: `false`, the exchange is discarded.
+    #[serde(default)]
+    pub repeat_after_decryption_failure: bool,
+    /// Answer a dead-peer-detection probe (RFC 3706 `R-U-THERE`) of a peer that proved its
+    /// key. Absent: `false`, no answer.
+    #[serde(default)]
+    pub answer_dpd: bool,
+    /// After an accepted phase 1 with no XAUTH to follow, the SA stays this long for probes
+    /// and deletion, and no longer counts as half-open. Absent: discarded at once.
+    #[serde(default)]
+    pub established_lifetime_ms: Option<u64>,
 }
 
 /// IKEv1 fragmentation: the vendor extension (payload type 132) that splits a message into
@@ -665,6 +768,9 @@ pub struct V1Xauth {
     /// absent: `false`, such an initiator gets `auth_rejected` at once.
     #[serde(default)]
     pub after_rejected_phase_1: bool,
+    /// Answer to the acknowledgement of a rejected status. Absent: `finally`.
+    #[serde(default)]
+    pub after_rejection: Option<Reaction>,
 }
 
 /// A configuration message of a transaction exchange.
@@ -728,6 +834,20 @@ pub enum UnknownIdentity {
     RespondWithRandomKey,
     /// React per the given entry.
     React(Reaction),
+    /// As `react` with an unencrypted IKEv1 notification, in the form YAML can express
+    /// (`!notify_v1 {...}`; a tagged value cannot sit inside `!react`).
+    NotifyV1(V1NotifySpec),
+}
+
+impl UnknownIdentity {
+    /// The reaction to send; `None` when the exchange goes on with a random key.
+    pub(crate) fn reaction(&self) -> Option<Reaction> {
+        match self {
+            Self::RespondWithRandomKey => None,
+            Self::React(r) => Some(r.clone()),
+            Self::NotifyV1(n) => Some(Reaction::NotifyV1(n.clone())),
+        }
+    }
 }
 
 /// One acceptable IKEv1 phase-1 transform family.
@@ -772,6 +892,12 @@ pub struct V1SaResponse {
     /// Transform number: the client's, or this value.
     pub transform_number: NumberRule,
     pub attributes: V1AttributeRule,
+    /// Domain of interpretation sent; absent: the client's.
+    #[serde(default)]
+    pub doi: Option<u32>,
+    /// Transform identifier sent; absent: the client's.
+    #[serde(default)]
+    pub transform_id: Option<u8>,
 }
 
 /// Situation field rule.
@@ -809,6 +935,36 @@ pub enum V1AttributeRule {
         order: Vec<u16>,
         lifetime: LifetimeRule,
     },
+    /// The transform is written anew from what was understood of it.
+    Canonical(CanonicalTransform),
+}
+
+/// A transform written from the values understood: the listed attribute types in this order,
+/// each at most once, each number in its shortest form (type/value up to 16 bits, four bytes
+/// up to 32) however the client encoded it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalTransform {
+    /// Attribute types in the order sent (11 is the life type and 12 the life duration).
+    pub order: Vec<u16>,
+    /// The lifetime is the client's pair in seconds (life type 1), other kinds are dropped.
+    /// Without one, this duration is sent with life type 1; `null`: neither is sent.
+    #[serde(deserialize_with = "explicit")]
+    pub lifetime_when_absent: Option<u16>,
+    /// Key length added for a cipher whose transform has none.
+    pub key_length_when_absent: Vec<KeyLengthDefault>,
+    /// Authentication method values sent back as they are.
+    pub known_auth_methods: Vec<u64>,
+    /// What any other authentication method is sent back as.
+    pub auth_method_otherwise: u16,
+}
+
+/// The key length assumed for one encryption algorithm.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct KeyLengthDefault {
+    pub cipher: u64,
+    pub bits: u16,
 }
 
 /// Life-duration attribute in a rebuilt transform.
@@ -850,6 +1006,44 @@ pub struct V2Persona {
     /// Reserved field of the key exchange payload sent; absent: zero.
     #[serde(default)]
     pub ke_reserved: u16,
+    /// Accepted length of the initiator's nonce; another length is invalid syntax. Absent:
+    /// not checked.
+    #[serde(default)]
+    pub nonce_i_len: Option<LengthRange>,
+    /// A second SA, KE or nonce payload in `IKE_SA_INIT` is invalid syntax. Absent: `false`,
+    /// the first one counts.
+    #[serde(default)]
+    pub reject_repeated_payloads: bool,
+    /// A proposal with a transform type other than ENCR, PRF, INTEG and KE is unacceptable.
+    /// An additional key exchange (types 6 to 12, RFC 9370) is tolerated when the proposal
+    /// also offers NONE (identifier 0) of that type. Absent: `false`, other types are
+    /// ignored.
+    #[serde(default)]
+    pub reject_other_transform_types: bool,
+    /// An `IKE_SA_INIT` request without the initiator flag, with a non-zero message
+    /// identifier or with a zero initiator SPI gets no answer. Absent: `false`.
+    #[serde(default)]
+    pub require_initial_header: bool,
+    /// Payloads inside an encrypted payload that do not parse are invalid syntax, and an
+    /// unknown one marked critical is refused as such. Absent: `false`, they are only
+    /// reported.
+    #[serde(default)]
+    pub reject_bad_inner_chain: bool,
+    /// Payload types that get an `IKE_SA_INIT` request no answer (a payload that belongs
+    /// inside the encrypted payload, found in the clear). Absent: none.
+    #[serde(default)]
+    pub silent_sa_init_payloads: Vec<u8>,
+    /// Payload types that make an `IKE_SA_INIT` request invalid syntax. Absent: none.
+    #[serde(default)]
+    pub invalid_sa_init_payloads: Vec<u8>,
+    /// A proposal whose transform count is not the number of its transforms is invalid
+    /// syntax. Absent: `false`, the count is only reported.
+    #[serde(default)]
+    pub reject_transform_count_mismatch: bool,
+    /// A Curve25519 value whose shared secret is all zero (a low-order point) is answered
+    /// with that secret. Absent: `false`, the key exchange is refused (RFC 8031).
+    #[serde(default)]
+    pub accept_zero_shared_secret: bool,
 }
 
 /// One acceptable IKEv2 proposal.
@@ -897,8 +1091,12 @@ pub enum TransformOrder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum KeyLengthRule {
+    /// Every attribute of a chosen transform comes back as sent.
     Echo,
+    /// As `echo`, with a key length sent in the long form rewritten short.
     Short,
+    /// Only the key length comes back, as sent; other attributes are dropped.
+    Only,
 }
 
 /// When a cookie is demanded.
@@ -940,6 +1138,34 @@ pub struct CookiePolicy {
     pub accept_previous_secret: bool,
     /// The cookie-demand response (its notify data should be `cookie`).
     pub response: Reaction,
+    /// Also demand a cookie from a source that has this many half-open IKEv2 exchanges.
+    #[serde(default)]
+    pub per_source_at_least: Option<usize>,
+    /// The cookie starts with the time it was made (four bytes, little-endian seconds)
+    /// instead of the secret's version, and expires. Needs `version_id_len: 4`.
+    #[serde(default)]
+    pub time_prefix: Option<CookieTime>,
+    /// Only the cookie's own length of the presented data is compared, whatever follows it.
+    #[serde(default)]
+    pub accept_trailing_bytes: bool,
+    /// The cookie counts only as the first payload of the request.
+    #[serde(default)]
+    pub first_payload_only: bool,
+    /// Demand (and check) the cookie before the payloads are validated, so that a request the
+    /// responder could not use is asked for one too. Absent: `false`, after validation.
+    #[serde(default)]
+    pub before_validation: bool,
+}
+
+/// The clock of a cookie's time prefix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CookieTime {
+    /// Added to the responder's uptime, so that the value looks like a host that has been up
+    /// for a while.
+    pub offset_s: u32,
+    /// Age up to which a cookie is accepted.
+    pub lifetime_s: u32,
 }
 
 /// IKEv2 fragmentation (RFC 7383).
@@ -967,7 +1193,19 @@ pub struct V2AuthPersona {
     /// Answer after the farm's policy rejected the attempt.
     pub on_reject: V2Template,
     /// Answer after the farm's policy accepted it (still a refusal: no child SA is built).
+    ///
+    /// An `identification_r` and `auth_shared_key` pair here is filled in only when the
+    /// initiator proved the configured pre-shared key, with which the responder then signs.
+    /// A template holding `auth_shared_key` is replaced by `on_reject` when it did not.
     pub on_accept: V2Template,
+    /// An `IDr` in `IKE_AUTH` that is not `responder_id` is refused with `on_reject`,
+    /// whatever the key. Absent: `false`, it is only reported.
+    #[serde(default)]
+    pub require_responder_id_match: bool,
+    /// After `on_accept` the IKE SA stays this long, answering `INFORMATIONAL` requests (a
+    /// delete removes it). It then no longer counts as half-open. Absent: discarded at once.
+    #[serde(default)]
+    pub established_lifetime_ms: Option<u64>,
     /// Answer when the client sent no AUTH payload (asks for EAP) and `eap` is `null`.
     pub no_auth_payload: V2Template,
     /// EAP flow when the client asks for EAP, or `null`.
@@ -1049,6 +1287,20 @@ pub enum Reaction {
     /// An IKEv2 message with one notification (encrypted when sent inside an IKE SA that has
     /// keys and `encrypted` is set).
     NotifyV2(V2NotifySpec),
+    /// An IKEv1 informational message that deletes the ISAKMP SA, protected with the
+    /// phase-1 keys (nothing is sent without them).
+    DeleteV1(V1DeleteSpec),
+}
+
+/// IKEv1 deletion of the ISAKMP SA (RFC 2408 §3.15): `HDR*, HASH(1), D`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct V1DeleteSpec {
+    pub version: u8,
+    pub flags: u8,
+    pub payload_header_byte: u8,
+    pub doi: u32,
+    pub protocol_id: u8,
 }
 
 /// IKEv1 notification message.
@@ -1096,6 +1348,10 @@ pub struct V2NotifySpec {
     pub notify_type: u16,
     pub data: NotifyData,
     pub encrypted: bool,
+    /// Also set the initiator flag (0x08) when the request did not carry it: the flag then
+    /// says which side of the SA the responder is. Absent: `flags` as given.
+    #[serde(default)]
+    pub mirror_initiator_flag: bool,
 }
 
 /// Reactions shared by both versions.
@@ -1133,6 +1389,34 @@ pub struct V1Reactions {
     pub auth_accepted: Reaction,
     /// The expensive-work budget is exhausted.
     pub overload: Reaction,
+    /// A required payload is absent from the second main-mode or the first aggressive-mode
+    /// message. Absent: `malformed`.
+    #[serde(default)]
+    pub missing_payload: Option<Reaction>,
+    /// The third main-mode message arrives unencrypted. Absent: it is read as it is.
+    #[serde(default)]
+    pub unencrypted_auth: Option<Reaction>,
+    /// A security association with no ISAKMP proposal (protocol 1). Absent:
+    /// `no_proposal_chosen`.
+    #[serde(default)]
+    pub wrong_protocol: Option<Reaction>,
+    /// A third aggressive-mode message whose hash is wrong, after the farm's policy refused
+    /// it. Absent: `auth_rejected`.
+    #[serde(default)]
+    pub aggressive_rejected: Option<Reaction>,
+    /// A third aggressive-mode message the farm's policy accepted. Absent: `auth_accepted`.
+    #[serde(default)]
+    pub aggressive_accepted: Option<Reaction>,
+}
+
+impl V1Reactions {
+    /// The reaction to a key exchange message that cannot be read, with its name.
+    pub(crate) fn unreadable(&self) -> (&Reaction, &'static str) {
+        match &self.missing_payload {
+            Some(r) => (r, "missing_payload"),
+            None => (&self.malformed, "malformed"),
+        }
+    }
 }
 
 /// IKEv2 reaction table.
@@ -1154,6 +1438,20 @@ pub struct V2Reactions {
     /// Encrypted payload whose checksum does not verify.
     pub integrity_failed: Reaction,
     pub overload: Reaction,
+    /// Key exchange data that is no value of the selected group (wrong length, out of range,
+    /// not on the curve). Absent: `invalid_syntax`.
+    #[serde(default)]
+    pub invalid_key_exchange: Option<Reaction>,
+    /// `CREATE_CHILD_SA` before `IKE_AUTH`, after which the IKE SA is discarded. Absent:
+    /// `unsupported_exchange`, and the SA stays.
+    #[serde(default)]
+    pub early_child_sa: Option<Reaction>,
+    /// `CREATE_CHILD_SA` in an SA kept after `IKE_AUTH`. Absent: `unsupported_exchange`.
+    #[serde(default)]
+    pub established_child_sa: Option<Reaction>,
+    /// An `IKE_AUTH` whose payloads parse but hold no `IDi`. Absent: `invalid_syntax`.
+    #[serde(default)]
+    pub missing_identity: Option<Reaction>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1249,6 +1547,17 @@ impl IkePersona {
         ] {
             check_reaction(&format!("reactions.v1.{name}"), re, ctx)?;
         }
+        for (name, re, ctx) in [
+            ("missing_payload", &v1.missing_payload, Ctx::V1),
+            ("unencrypted_auth", &v1.unencrypted_auth, Ctx::V1Keyed),
+            ("wrong_protocol", &v1.wrong_protocol, Ctx::V1),
+            ("aggressive_rejected", &v1.aggressive_rejected, Ctx::V1Keyed),
+            ("aggressive_accepted", &v1.aggressive_accepted, Ctx::V1Keyed),
+        ] {
+            if let Some(re) = re {
+                check_reaction(&format!("reactions.v1.{name}"), re, ctx)?;
+            }
+        }
         let v2 = &r.v2;
         for (name, re, ctx) in [
             ("unsupported_exchange", &v2.unsupported_exchange, Ctx::V2),
@@ -1266,6 +1575,19 @@ impl IkePersona {
             ("overload", &v2.overload, Ctx::V2Cookie),
         ] {
             check_reaction(&format!("reactions.v2.{name}"), re, ctx)?;
+        }
+        for (name, re, ctx) in [
+            ("invalid_key_exchange", &v2.invalid_key_exchange, Ctx::V2),
+            ("early_child_sa", &v2.early_child_sa, Ctx::V2),
+            ("established_child_sa", &v2.established_child_sa, Ctx::V2),
+            ("missing_identity", &v2.missing_identity, Ctx::V2),
+        ] {
+            if let Some(re) = re {
+                check_reaction(&format!("reactions.v2.{name}"), re, ctx)?;
+            }
+        }
+        if self.block_half_open_per_source == Some(0) {
+            return Err(err("block_half_open_per_source", "must be at least 1"));
         }
         if let Some(v1) = &self.ikev1 {
             v1.validate()?;
@@ -1336,6 +1658,13 @@ enum Ctx {
 fn check_reaction(path: &str, r: &Reaction, ctx: Ctx) -> Result<(), PersonaError> {
     let data = match r {
         Reaction::Silence => return Ok(()),
+        Reaction::DeleteV1(_) => {
+            return if ctx == Ctx::V1Keyed {
+                Ok(())
+            } else {
+                Err(err(path, "a deletion needs the keys of an exchange"))
+            };
+        }
         Reaction::NotifyV1(n) => {
             if n.encrypted && ctx != Ctx::V1Keyed {
                 return Err(err(path, "only post-key reactions can be encrypted"));
@@ -1386,6 +1715,28 @@ impl V1Persona {
         if !(8..=256).contains(&self.nonce_len) {
             return Err(err("ikev1.nonce_len", "must be in 8..=256"));
         }
+        if self.nonce_i_len.is_some_and(|r| r.min > r.max) {
+            return Err(err("ikev1.nonce_i_len", "need min <= max"));
+        }
+        if self
+            .aggressive_auth_methods
+            .as_ref()
+            .is_some_and(|m| m.iter().any(|m| !is_v1_psk(*m)))
+        {
+            return Err(err(
+                "ikev1.aggressive_auth_methods",
+                "aggressive mode needs a responder signature for signature methods",
+            ));
+        }
+        if self
+            .established_lifetime_ms
+            .is_some_and(|ms| ms == 0 || ms > MAX_MS)
+        {
+            return Err(err(
+                "ikev1.established_lifetime_ms",
+                "must be in 1..=600000",
+            ));
+        }
         for (i, t) in self.transforms.iter().enumerate() {
             let p = format!("ikev1.transforms[{i}]");
             if t.transform_ids.is_empty()
@@ -1410,7 +1761,7 @@ impl V1Persona {
                 let ok = u16::try_from(*g)
                     .ok()
                     .and_then(DhGroup::from_id)
-                    .is_some_and(DhGroup::defined_for_ikev1);
+                    .is_some_and(|d| d.defined_for_ikev1() || self.curve25519_group);
                 if !ok {
                     return Err(err(&p, format!("cannot compute group {g}")));
                 }
@@ -1421,7 +1772,7 @@ impl V1Persona {
                 if !psk && !sig {
                     return Err(err(&p, format!("unsupported authentication method {m}")));
                 }
-                if self.aggressive_mode && !psk {
+                if self.aggressive_mode && !psk && self.aggressive_auth_methods.is_none() {
                     return Err(err(
                         &p,
                         "aggressive mode needs a responder signature for signature methods",
@@ -1464,8 +1815,8 @@ impl V1Persona {
                 ));
             }
         }
-        if let UnknownIdentity::React(r) = &self.unknown_identity {
-            check_reaction("ikev1.unknown_identity", r, Ctx::V1)?;
+        if let Some(r) = self.unknown_identity.reaction() {
+            check_reaction("ikev1.unknown_identity", &r, Ctx::V1)?;
         }
         if let Some(f) = &self.fragmentation {
             if f.max_fragments == 0 {
@@ -1552,6 +1903,9 @@ impl V1Persona {
                 }
             }
             check_reaction("ikev1.xauth.finally", &x.finally, Ctx::V1Keyed)?;
+            if let Some(r) = &x.after_rejection {
+                check_reaction("ikev1.xauth.after_rejection", r, Ctx::V1Keyed)?;
+            }
         }
         check_padding("ikev1.padding", &self.padding)
     }
@@ -1562,10 +1916,10 @@ pub(crate) fn is_v1_psk(m: u64) -> bool {
     matches!(m, 1 | 65001 | 65002)
 }
 
-/// IKEv1 signature authentication methods whose keys do not depend on a secret: RSA
+/// IKEv1 signature authentication methods whose keys do not depend on a secret: DSS (2), RSA
 /// signatures (3, XAUTH variants 65005/65006) and ECDSA (9 to 11, RFC 4754).
 pub(crate) fn is_v1_sig(m: u64) -> bool {
-    matches!(m, 3 | 9..=11 | 65005 | 65006)
+    matches!(m, 2 | 3 | 9..=11 | 65005 | 65006)
 }
 
 impl SignatureAuth {
@@ -1660,6 +2014,22 @@ impl V2Persona {
         }
         if c.secret_rotation_s == 0 {
             return Err(err("ikev2.cookies.secret_rotation_s", "must be positive"));
+        }
+        if c.time_prefix.is_some() && c.version_id_len != 4 {
+            return Err(err("ikev2.cookies.time_prefix", "needs version_id_len 4"));
+        }
+        if self.nonce_i_len.is_some_and(|r| r.min > r.max) {
+            return Err(err("ikev2.nonce_i_len", "need min <= max"));
+        }
+        if self
+            .auth
+            .established_lifetime_ms
+            .is_some_and(|ms| ms == 0 || ms > MAX_MS)
+        {
+            return Err(err(
+                "ikev2.auth.established_lifetime_ms",
+                "must be in 1..=600000",
+            ));
         }
         check_reaction("ikev2.cookies.response", &c.response, Ctx::V2Cookie)?;
         if let Reaction::NotifyV2(n) = &c.response

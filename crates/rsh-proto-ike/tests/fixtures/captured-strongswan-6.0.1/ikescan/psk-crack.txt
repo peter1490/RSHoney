@@ -1,0 +1,4 @@
+Starting psk-crack [ike-scan 1.9.6] (http://www.nta-monitor.com/tools/ike-scan/)
+Running in dictionary cracking mode
+key "partners2019" matches SHA1 hash d09e4ae5261ff613c52f95c93803be3efabfeaae
+Ending psk-crack: 3 iterations in 0.000 seconds (250000.00 iterations/sec)

@@ -268,7 +268,7 @@ impl Responder {
             Some((wires, delay)) => {
                 sa.set_last_responses(wires);
                 if retransmit {
-                    self.arm_retransmit(sa, dest.now.saturating_add(delay));
+                    self.arm_retransmit(sa, dest.now.saturating_add(delay), ResponseKind::V1Xauth);
                 } else {
                     self.disarm_retransmit(sa);
                 }
@@ -579,6 +579,20 @@ impl Responder {
                     true
                 } else {
                     sa.v1 = Some(st);
+                    if !accepted && let Some(reaction) = &x.after_rejection {
+                        let dest = Dest::from_req(req);
+                        let header = &req.msg.header;
+                        self.v1_keyed_reaction(
+                            &dest,
+                            sa,
+                            reaction,
+                            "xauth_rejected_ack",
+                            out,
+                            header,
+                        );
+                        self.close(sa, CloseReason::Finished);
+                        return false;
+                    }
                     self.v1_xauth_end(req, out, sa)
                 }
             }

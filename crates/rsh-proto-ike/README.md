@@ -2,7 +2,7 @@
 
 A persona-driven, sans-IO IKEv1/IKEv2 **responder** for RSHoney.
 
-It answers ISAKMP/IKE probes and negotiations exactly as a persona dictates. It records everything an initiator reveals: proposals, vendor IDs, identities, pre-shared-key audit material, XAUTH user names and passwords, EAP identities and configuration requests. It **never establishes a tunnel**: after authentication (and, in IKEv1, the persona's optional XAUTH and mode-config exchange) it sends the persona's refusal and discards all state. No child SA is ever created.
+It answers ISAKMP/IKE probes and negotiations exactly as a persona dictates. It records everything an initiator reveals: proposals, vendor IDs, identities, pre-shared-key audit material, XAUTH user names and passwords, EAP identities and configuration requests. It **never establishes a tunnel**: after authentication (and, in IKEv1, the persona's optional XAUTH and mode-config exchange) it sends the persona's refusal, or, where the persona says the reference keeps the IKE SA, holds it for a bounded time to answer probes and deletion. No child SA is ever created.
 
 The crate never binds a socket. The caller feeds datagrams in and sends what comes out.
 
@@ -60,7 +60,7 @@ It prints events as JSON lines and stops on Ctrl-C.
 
 ## Persona reference (`IkePersona`)
 
-The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, externally tagged enums use tags (`!keyed_hash {…}`, `!notify_v2 {…}`) and unit variants are plain strings (`silence`, `sa`). See `tests/fixtures/illustrative-gateway-{a,b}.yaml` for complete examples. Both are **invented** values.
+The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, externally tagged enums use tags (`!keyed_hash {…}`, `!notify_v2 {…}`) and unit variants are plain strings (`silence`, `sa`). `tests/fixtures/captured-strongswan-6.0.1/persona.yaml` is a **captured** product (see below); `tests/fixtures/illustrative-gateway-{a,b}.yaml` are **invented** values.
 
 | Field | Meaning |
 |---|---|
@@ -134,6 +134,28 @@ The persona is strict serde (`deny_unknown_fields`) and YAML or JSON. In YAML, e
   - an optional EAP flow: `IDr`, `AUTH` and an EAP request, giving the EAP identity, then refusal;
   - `signature` (nullable, default absent: captured, never verified): a `SignatureAuth` that verifies AUTH methods 1 (RSASSA-PKCS1-v1_5, SHA-1 then SHA-2), 9/10/11 (ECDSA P-256/384/521, `r ‖ s`, RFC 4754) and 14 (RFC 7427: PKCS #1 v1.5 with SHA-1/256/384/512, RSASSA-PSS with MGF1, ECDSA with a DER or `r ‖ s` value) with the first X.509 certificate's key. A certificate only counts as an issuer in the chain if its basic constraints make it a CA, its path length allows the certificates below it and its key usage (if any) includes `keyCertSign`; trust anchors are taken as configured. Fields: `trust_anchors` (PEM, several blocks allowed, or hex DER), `check_validity`, `max_chain` (1..=16), and one answer per verdict, `on_valid`, `on_untrusted` (not anchored or out of validity), `on_invalid`, `on_unverifiable` (no certificate, undecodable, algorithm not served), each `policy` (ask the farm with the verdict as `matches_persona_key`), `reject` (send `on_reject` at once) or `accept` (send `on_accept` at once).
 - **Other templates and encryption:** `informational_response`; `padding`.
+
+**Fields that express what a real gateway does** (all optional; absent, the engine behaves as without them):
+
+| Where | Field | Meaning |
+|---|---|---|
+| top | `version_reply_exchanges` | exchange types for which an unknown major version is answered |
+| top | `ignore_header_length`, `duplicate_first_any_port`, `block_half_open_per_source` | header length not checked; a repeated first message recognised from any source port; further first messages of a source with this many half-open SAs dropped |
+| `retransmission` | `v1_kinds`, `v1_last_datagram_only` | which IKEv1 responses are repeated |
+| `ikev1` | `require_plain_first_message`, `nonce_i_len`, `curve25519_group` | first-message and nonce checks; group 31 in IKEv1 |
+| `ikev1` | `aggressive_auth_methods`, `aggressive_psk` | what aggressive mode serves, with its own key table |
+| `ikev1` | `repeat_after_decryption_failure`, `answer_dpd`, `established_lifetime_ms` | behaviour after a failed message 5, DPD acknowledgement, keeping the SA |
+| `ikev1.sa_response` | `doi`, `transform_id`, `attributes: !canonical {…}` | the transform written anew: order, defaults, unknown authentication methods, numbers in their shortest form |
+| `ikev1.psk`, `ikev2.auth.psk` entries | `id_type`, `suffix` | the identification type a key needs; a domain suffix |
+| `ikev1` | `unknown_identity: !notify_v1 {…}`, `xauth.after_rejection`, `padding.v1_pad_when_aligned` | |
+| `ikev2` | `nonce_i_len`, `require_initial_header`, `reject_repeated_payloads`, `reject_other_transform_types`, `reject_transform_count_mismatch`, `reject_bad_inner_chain`, `silent_sa_init_payloads`, `invalid_sa_init_payloads`, `accept_zero_shared_secret` | request checks and their exceptions |
+| `ikev2.sa_response` | `key_length: only` | only the key-length attribute comes back |
+| `ikev2.cookies` | `per_source_at_least`, `time_prefix`, `accept_trailing_bytes`, `first_payload_only`, `before_validation` | cookie demand and format |
+| `ikev2.auth` | `require_responder_id_match`, `established_lifetime_ms` | |
+| conditions | `!client_vendor_id_prefix`, `child_sa_requested` | |
+| reactions | `!delete_v1`, `mirror_initiator_flag`, `responder_spi: echo_or_generated`; v1 `missing_payload`, `unencrypted_auth`, `wrong_protocol`, `aggressive_rejected`, `aggressive_accepted`; v2 `invalid_key_exchange`, `early_child_sa`, `established_child_sa`, `missing_identity` | |
+
+A persona's `auth_shared_key` in `ikev2.auth.on_accept` is sent only when the initiator proved the configured key, and is then made with that key.
 
 `IkePersona::validate()` refuses anything the crate cannot compute or that is inconsistent, for example:
 
@@ -225,7 +247,22 @@ cargo fmt --check
 | `proptests` | Arbitrary and mutated input; no panic, bounded actions and state |
 | `udp` | The reference driver on loopback sockets |
 | `signature` | Certificates built in the test: valid, wrong key, intermediate, chains through a non-CA or beyond a path length, expired, none, garbage, another anchor; method 14 (DER, `r ‖ s`, unknown algorithm); IKEv1 ECDSA's HASH_I; arbitrary certificates and signatures (property); `ke_reserved` |
+| `captured_strongswan` | The captured conversations of strongSwan 6.0.1, replayed and compared (below); changed copies of them never panic |
+| `ikescan` | ike-scan and psk-crack print the same about the engine as about the reference (Linux and Docker; `SKIPPED` otherwise) |
 | `interop` | A real strongSwan initiator (see below) |
+
+## Captured persona: strongSwan 6.0.1 (Debian 13)
+
+`tests/fixtures/captured-strongswan-6.0.1/` holds the persona, 439 captured conversations and the output of ike-scan against the reference; `PROVENANCE.md` there names the capture behind every value, lists the assumed ones and the known differences. The reference is `lab/refs/strongswan-6.0.1/`.
+
+- `cargo test --test captured_strongswan`: the client's datagrams are sent to the engine at the captured times; header fields, payload order, types, critical bits and bodies are compared (SPIs, key exchange values, nonces, NAT detection hashes and cookies masked). Exchanges under keys (IKE_AUTH, main mode, XAUTH, mode-config, aggressive-mode message 3, IKEv1 fragments, DPD answers) are driven by a client that derives the keys of the run. Retransmissions must be due within 100 ms of the reference's.
+- `cargo test --test ikescan`: default, offered-transform, aggressive-mode and IKEv2 probes, `--showbackoff` and `psk-crack`, run in a container on an internal network of the test's own; outputs must be equal after removing addresses, cookies, message identifiers, hashes and times, and backoff delays within 0.5 s. About 90 s. Needs the client image:
+
+```bash
+docker build -t rsh-proto-ike-capture:1 ../../lab/refs/strongswan-6.0.1/client
+```
+
+## strongSwan interop
 
 **strongSwan interop** (`tests/interop.rs`, harness in `tests/swan/`) runs only if the image `rsh-proto-ike-strongswan:1` already exists. The tests never pull or build images. Build it once:
 
@@ -245,24 +282,26 @@ This is alpine 3.22 with strongSwan 5.9.14, about 36 MB. The test passes `tests/
 
 ## Verified vs assumed
 
-**Verified against an independent implementation (strongSwan 5.9.14, `tests/interop.rs`):**
+**Compared with a real system, strongSwan 6.0.1 as a responder** (the captured persona; `tests/captured_strongswan.rs`, `tests/ikescan.rs`): answers to IKE_SA_INIT and main/aggressive-mode offers, error and silence behaviour for malformed, unknown-version and unknown-exchange input, cookies and half-open limits, retransmission times, NAT-T, IKEv2 PSK IKE_AUTH outcomes, IKEv1 main mode, XAUTH, mode-config and aggressive mode, what ike-scan prints and its backoff verdict. The exceptions are listed in the fixtures' `PROVENANCE.md`.
 
-- IKEv2: the DH groups, PRFs, ciphers and integrity algorithms of the table below (all but Brainpool 224/512 and DES, which are not served), SKEYSEED and `prf+`, SK decryption and integrity, PSK AUTH in both directions (the responder's in the EAP flow), signature verification of methods 1, 9, 10, 11 and 14, RFC 7383 fragmentation both ways, cookies, the EAP identity exchange, NAT detection and the non-ESP marker.
-- IKEv1: SKEYID and key expansion, phase-1 IV and CBC, HASH_R (strongSwan accepts it, so the `ike-aggressive-psk` line is built from a correct value), HASH_I, the encrypted informational with HASH(1), signature verification of method 3 and of ECDSA 9 to 11, XAUTH and mode-config, vendor fragmentation both ways, main-mode key trial, the RFC 3947 and draft-02 NAT-T variants.
+**Verified against an independent implementation (strongSwan 5.9.14 as an initiator, `tests/interop.rs`):**
+
+- IKEv2: the DH groups, PRFs, ciphers and integrity algorithms of the table above (all but Brainpool 224/512 and DES, which are not served), SKEYSEED and `prf+`, SK decryption and integrity, PSK AUTH in both directions (the responder's in the EAP flow), signature verification of methods 1, 9, 10, 11 and 14, RFC 7383 fragmentation both ways, cookies, the EAP identity exchange, NAT detection and the non-ESP marker.
+- IKEv1: SKEYID and key expansion, phase-1 IV and CBC, HASH_R, HASH_I, the encrypted informational with HASH(1), signature verification of method 3 and of ECDSA 9 to 11, XAUTH and mode-config, vendor fragmentation both ways, main-mode key trial, the RFC 3947 and draft-02 NAT-T variants.
 
 **Verified against published vectors:** X25519 (RFC 7748). The MODP KATs come from the RFC 2409/3526 primes, computed independently offline.
 
 **Assumed, not verified:**
 
-- **Personas:** every persona value. No product was captured; the fixtures are illustrative.
-- **Other initiators:** only strongSwan was used. In particular the IKEv1 ECDSA form (HASH_I computed with the curve's hash and signed without hashing again) is strongSwan's; other implementations may differ.
-- **Audit formats:** whether `psk-crack` (ike-scan) accepts the aggressive-mode line was not run against that tool. The `$ikev2-psk$` format is this crate's own.
+- **Illustrative personas:** every value of `illustrative-gateway-{a,b}`. Only strongSwan 6.0.1 was captured.
+- **Other initiators:** only strongSwan and ike-scan were used. In particular the IKEv1 ECDSA form (HASH_I computed with the curve's hash and signed without hashing again) is strongSwan's; other implementations may differ.
+- **Audit formats:** `psk-crack` recovers the key from the aggressive-mode hash ike-scan collects from the engine; it was not fed the line in this crate's telemetry. The `$ikev2-psk$` format is this crate's own.
 - **XAUTH RSA methods (65005/65006)** were not driven by a real initiator; IKEv2 method 1 with a SHA-2 `DigestInfo` neither (strongSwan used SHA-1).
 - **Derivations** of the cookie and responder SPI only need to be self-consistent.
-- **Timing:** retransmission and delay behaviour against real gateway timing.
 
 ## Known gaps
 
+- **Against the captured strongSwan:** AES-CCM, AES-GCM with 8- and 12-byte tags, Camellia and groups 30 and 32 are not computed (offers of only these are refused); the responder holds no private key, so certificate authentication is always refused; no child SA is created; the responder answers dead peer detection and does not start it.
 - **IKEv1 coverage:**
   - DSS (method 2) and the RSA-encryption methods (4, 5) are not verified;
   - a persona cannot accept signature methods and aggressive mode at once (the responder would have to sign in AM2), so enabling main-mode signatures turns aggressive-mode PSK capture off for that persona;

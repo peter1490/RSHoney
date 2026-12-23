@@ -1174,6 +1174,7 @@ pub fn xauth_persona(default_key: &str) -> IkePersona {
         )),
         finally,
         after_rejected_phase_1: false,
+        after_rejection: None,
     });
     p.validate().expect("xauth persona");
     p

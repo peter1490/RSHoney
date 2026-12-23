@@ -1,0 +1,13 @@
+# name, then the ike-scan arguments (tab separated). Run by
+# lab/refs/strongswan-6.0.1/capture/ikescan.sh against the reference and by tests/ikescan.rs
+# against the engine; each case starts from a source (or a responder) with no half-open SA.
+default	-M
+offer-aes256	-M --trans=7/256,2,1,14
+offer-3des	-M --trans=5,2,1,14
+offer-refused	-M --trans=7/256,1,1,2
+aggressive	-M --aggressive --id=northwind-partners --idtype=11 --trans=7/256,2,1,14 --dhgroup=14
+aggressive-unknown-id	-M --aggressive --id=nobody --idtype=11 --trans=7/256,2,1,14 --dhgroup=14
+ikev2	-M --ikev2
+backoff-default	-M --showbackoff=30
+backoff-main	-M --showbackoff=30 --trans=7/256,2,1,14
+backoff-aggressive	-M --showbackoff=30 --aggressive --id=northwind-partners --idtype=11 --trans=7/256,2,1,14 --dhgroup=14
