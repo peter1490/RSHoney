@@ -12,19 +12,24 @@ Two rules drive every decision (the full plan is in [`docs/`](docs/README.md)):
 
 ## Status
 
-Development build. Everything binds to loopback in development; read [Safety](#safety) before exposing a decoy.
+Development build of 23 December 2026. Everything binds to loopback in development; read
+[Safety](#safety) before exposing a decoy. No performance or load test has been run on this
+state of the code, and nothing here has been run on production infrastructure.
 
 | Area | State |
 |---|---|
 | Protocol engines | 17 services attached to the farm: HTTP (1.x and 2, with TLS), SSH, Telnet, FTP, SMTP, IMAP, POP3, SMB, RDP, LDAP, Kerberos, MySQL, PostgreSQL, TDS, Redis, IKE, SNMP. Each is tested with unit, integration and property tests on hostile input |
-| Verified against a real system | HTTP profiles compiled from captures and gated on bytes and timing ([results](profiles/README.md)): **nginx 1.30.9 and 1.28.3** (157 plain-TCP probes of the core set), **Apache httpd 2.4.72** (core set and 233 class probes), **WordPress 7.2.0** (the 13 plain-HTTP probes only). Engines with a persona captured from the real server and an offline byte-for-byte replay test: **vsftpd 3.0.5** (73 lab probes, 57 conversations, curl, Python `ftplib`), **PostgreSQL 18.7** (161 scenarios; 58 of 60 lab probes, the two differences are random SCRAM values), **MySQL 8.4.13** (48 of 50 lab probes; Oracle's client 18 of 19 actions), **Redis 8.12.2** (75 of 85 lab probes, no replication emulation yet). Captured personas for **OpenSSH 10.0p1, Postfix 3.10.13, OpenLDAP 2.6.10 and Samba 4.22.11** are in the tree; their comparison on the current code is in progress. Each crate's README lists what is still assumed |
-| Not verified | **TLS**: no TLS persona is captured from a real server yet, so probes over TLS are neither compiled nor gated (229 of the 242 WordPress probes, 19 of the core HTTP set). **Timing** of the stream engines, and scanner-tool and fingerprint parity for most services. Every persona named `illustrative-*` is written from memory and marked `UNVERIFIED`. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have |
+| HTTP profiles | Compiled from captures of the real servers and replayed against them, TLS included ([results](profiles/README.md)): **nginx 1.30.9 and 1.28.3**, **Apache httpd 2.4.72**, **WordPress 7.2.0**. Nearly every captured answer is byte-exact (1590 of 1590 for nginx, 1585 of 1590 for Apache). **No profile passes its release gate**: requests nobody captured are often answered differently (34 of 53 held-out requests right for nginx, 26 of 53 for Apache), one of JARM's ten hellos differs, and timing, scanner tools and honeypot detectors are not measured. A farm that requires the gate refuses these profiles |
+| Engines with a captured persona | Compared byte for byte with recordings of the real server; the differences that remain are listed in each crate's tests or README: **OpenSSH 10.0p1, Postfix 3.10.13, OpenLDAP 2.6.10, Samba 4.22.11, Redis 8.12.2, vsftpd 3.0.5, PostgreSQL 18.7, MySQL 8.4.13**. The farm serves all eight |
+| Not verified | Telnet, IMAP, POP3, RDP, Kerberos, TDS, IKE and SNMP have no captured persona: every persona named `illustrative-*` is written from memory and marked `UNVERIFIED`. **Timing** of every service. Commercial and Windows products (IIS, Exchange, FortiGate, SQL Server, Windows SMB and RDP) need licensed reference systems that the lab does not have |
 | Farm | Desired state from the API, listeners, session pipeline, replica and twin hand-over, kill switches, tunnel front end for edge sensors, default-deny egress |
+| Captured passwords | A password an attacker sends is kept in credential events only; other events carry a cut text, and raw objects that still hold it are marked. [What is not covered yet](crates/rsh-farm/README.md) |
 | Data pipeline | Farm → NATS JetStream → workers → ClickHouse, PostgreSQL and S3 → API. Proven end to end on real back ends by an integration test |
-| Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server |
-| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with seven decoy services, a scripted attack and checks through the API: 29 pass, 2 known gaps, 1 needs the console's dependencies ([how to run](deploy/dev/README.md)) |
-| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained and only signed profiles served; `check.py` proves sign-in, capture, kill switch and containment on the running stack ([limits](deploy/compose/README.md)); tested on Docker Desktop (arm64) only. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
-| CI | GitHub Actions on every push: rustfmt, clippy, tests on x86_64 and aarch64, console, dependency audit and licences, SBOM, images |
+| Retention | Personal data is deleted by class and day across the stores, with legal holds and an audit record ([settings](crates/rsh-api/README.md)). It only reports until `[retention] apply` is set. The default period, 395 days, is a proposal: legal has to set it |
+| Back office | REST API ([contract](schemas/openapi.json)), console, `rsh` command line, MCP server. The console is tested against a mock of the contract, not against a running API |
+| End to end | `deploy/dev/demo`: the stack, API, pipeline and farm on loopback with decoy services, a scripted attack and checks through the API ([how to run](deploy/dev/README.md)) |
+| Deployment | `deploy/compose`: the whole platform on one Docker host for a pilot or a lab, with the farm contained ([limits](deploy/compose/README.md)); tested on Docker Desktop (arm64) only. `deploy/dev`: development stack. Kubernetes, OpenTofu and Ansible material for the zoned deployment is written and linted, not yet run against real infrastructure |
+| CI | GitHub Actions on every push: rustfmt, clippy, tests on x86_64 and aarch64, console, dependency audit and licences, SBOM, images. Performance tests are left out |
 
 ## Layout
 
