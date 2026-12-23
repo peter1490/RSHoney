@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/tls-observation@1",
   "tool": "rsh-lab 0.1.0",
-  "observed_at": "2026-12-22T01:35:41Z",
+  "observed_at": "2026-12-23T20:51:27Z",
   "sni": "ftp.northwind-trading.example",
   "starttls": "ftp",
   "versions": [
@@ -48,6 +48,9 @@
         "type": 0
       },
       {
+        "type": 1
+      },
+      {
         "type": 11,
         "data": "03000102"
       },
@@ -76,7 +79,12 @@
       "description": 40
     },
     "unoffered_extensions": null,
-    "empty_extensions_block": null
+    "empty_extensions_block": null,
+    "no_extensions_hello": {
+      "kind": "alert",
+      "level": 2,
+      "description": 40
+    }
   },
   "tls13_hello": [
     {
@@ -116,6 +124,11 @@
       "kind": "alert",
       "level": 2,
       "description": 120
+    },
+    "no_overlap_before_retry": {
+      "kind": "alert",
+      "level": 2,
+      "description": 120
     }
   },
   "names": {
@@ -134,6 +147,11 @@
       "level": 2,
       "description": 70
     },
+    "ssl3_hello": {
+      "kind": "alert",
+      "level": 2,
+      "description": 40
+    },
     "inappropriate_fallback": {
       "kind": "alert",
       "level": 2,
@@ -141,7 +159,28 @@
     },
     "not_tls": {
       "kind": "other",
-      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n500 OOPS: p"
+      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+    },
+    "not_tls_head": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+    },
+    "not_tls_post": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+    },
+    "not_tls_options": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+    },
+    "not_tls_garbage": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00010B:SSL routines::wrong version number\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303130423a53534c20726f7574696e65733a3a77726f6e672076657273696f6e206e756d6265720d0a"
     },
     "sslv2_hello": {
       "kind": "alert",
@@ -188,10 +227,45 @@
       "level": 2,
       "description": 10
     },
+    "alert_before_hello": {
+      "kind": "alert",
+      "level": 2,
+      "description": 10
+    },
     "missing_extension": {
       "kind": "alert",
       "level": 2,
       "description": 109
+    },
+    "not_tls_put": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+    },
+    "not_tls_delete": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00009C:SSL routines::http request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a"
+    },
+    "not_tls_connect": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00009B:SSL routines::https proxy request\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303039423a53534c20726f7574696e65733a3a68747470732070726f787920726571756573740d0a"
+    },
+    "unlisted_key_share": {
+      "kind": "alert",
+      "level": 2,
+      "description": 47
+    },
+    "unlisted_key_share_after": {
+      "kind": "alert",
+      "level": 2,
+      "description": 47
+    },
+    "unknown_record_type": {
+      "kind": "alert",
+      "level": 2,
+      "description": 10
     }
   },
   "sessions": {
@@ -208,7 +282,8 @@
     "tls13_resumption": true,
     "tls13_tickets_on_resumption": 1,
     "tls13_other_name": true,
-    "tls13_chain_bounded": null
+    "tls13_chain_bounded": null,
+    "ticket_key_name_len": 16
   },
   "framing": {
     "tls12_coalesced": false,
@@ -218,17 +293,142 @@
     "compat_ccs": "always"
   },
   "certificates": [
-    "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"
+    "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"
   ],
   "unknown": [
+    "encrypted_extensions: max_fragment_length is not probed over TLS 1.3",
     "reactions.bad_record_mac: not probed",
     "reactions.bad_key_exchange: not probed",
     "reactions.bad_finished: not probed",
-    "reactions.timeout: not probed",
     "sessions.tls13_ticket_use: a ticket was not offered twice",
     "sessions.tls13_ticket_age_tolerance_ms: not probed",
     "sessions.tls13_session_lifetime: learning it takes 1.5 ticket lifetimes (lifetime_wait)",
     "records.max_fragment: the flights seen were too small to show it",
     "post_handshake: renegotiation and heartbeats are not probed"
-  ]
+  ],
+  "jarm": {
+    "hash": "00000000000000000000000000000000000000000000000000000000000000",
+    "answers": [
+      "|||",
+      "|||",
+      "|||",
+      "|||",
+      "|||",
+      "|||",
+      "|||",
+      "|||",
+      "|||",
+      "|||"
+    ]
+  },
+  "trailers": {
+    "unsupported_version": "500 OOPS: error:0A000102:SSL routines::unsupported protocol\r\n",
+    "ssl3_hello": "500 OOPS: error:0A00018C:SSL routines::version too low\r\n",
+    "hello_without_extensions": "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n",
+    "hello_empty_extensions_block": "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n",
+    "alpn.on_no_overlap": "500 OOPS: error:0A0000EB:SSL routines::no application protocol\r\n",
+    "sslv2_hello": "500 OOPS: error:0A000102:SSL routines::unsupported protocol\r\n",
+    "malformed_hello": "500 OOPS: error:0A00009F:SSL routines::length mismatch\r\n",
+    "no_common_cipher": "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n",
+    "no_common_group": "500 OOPS: error:0A000065:SSL routines::no suitable key share\r\n",
+    "no_common_signature": "500 OOPS: error:0A000065:SSL routines::no suitable key share\r\n",
+    "no_null_compression": "500 OOPS: error:0A000156:SSL routines::required compression algorithm missing\r\n",
+    "unexpected_message": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
+    "record_overflow": "500 OOPS: error:0A000092:SSL routines::data length too long\r\n",
+    "bad_record": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
+    "alert_before_hello": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
+    "missing_extension": "500 OOPS: error:0A000070:SSL routines::missing sigalgs extension\r\n",
+    "unlisted_key_share": "500 OOPS: error:0A00006C:SSL routines::bad key share\r\n",
+    "unlisted_key_share_after": "500 OOPS: error:0A00006C:SSL routines::bad key share\r\n",
+    "unknown_record_type": "500 OOPS: error:0A0000F5:SSL routines::unexpected record\r\n"
+  },
+  "peer_alerts": {
+    "0": {
+      "kind": "other",
+      "start": "500 OOPS: error:00000000:lib(0)::reason(0)\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a"
+    },
+    "40": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000410:SSL routines::ssl/tls alert handshake f",
+      "data": "353030204f4f50533a206572726f723a30413030303431303a53534c20726f7574696e65733a3a73736c2f746c7320616c6572742068616e647368616b65206661696c7572650d0a"
+    },
+    "42": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000412:SSL routines::ssl/tls alert bad certifi",
+      "data": "353030204f4f50533a206572726f723a30413030303431323a53534c20726f7574696e65733a3a73736c2f746c7320616c657274206261642063657274696669636174650d0a"
+    },
+    "43": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000413:SSL routines::ssl/tls alert unsupported",
+      "data": "353030204f4f50533a206572726f723a30413030303431333a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420756e737570706f727465642063657274696669636174650d0a"
+    },
+    "44": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000414:SSL routines::ssl/tls alert certificate",
+      "data": "353030204f4f50533a206572726f723a30413030303431343a53534c20726f7574696e65733a3a73736c2f746c7320616c657274206365727469666963617465207265766f6b65640d0a"
+    },
+    "45": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000415:SSL routines::ssl/tls alert certificate",
+      "data": "353030204f4f50533a206572726f723a30413030303431353a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420636572746966696361746520657870697265640d0a"
+    },
+    "46": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000416:SSL routines::ssl/tls alert certificate",
+      "data": "353030204f4f50533a206572726f723a30413030303431363a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420636572746966696361746520756e6b6e6f776e0d0a"
+    },
+    "48": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000418:SSL routines::tlsv1 alert unknown ca\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303431383a53534c20726f7574696e65733a3a746c73763120616c65727420756e6b6e6f776e2063610d0a"
+    },
+    "49": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000419:SSL routines::tlsv1 alert access denied",
+      "data": "353030204f4f50533a206572726f723a30413030303431393a53534c20726f7574696e65733a3a746c73763120616c657274206163636573732064656e6965640d0a"
+    },
+    "50": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A00041A:SSL routines::tlsv1 alert decode error\\r",
+      "data": "353030204f4f50533a206572726f723a30413030303431413a53534c20726f7574696e65733a3a746c73763120616c657274206465636f6465206572726f720d0a"
+    },
+    "80": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000438:SSL routines::tlsv1 alert internal erro",
+      "data": "353030204f4f50533a206572726f723a30413030303433383a53534c20726f7574696e65733a3a746c73763120616c65727420696e7465726e616c206572726f720d0a"
+    },
+    "90": {
+      "kind": "other",
+      "start": "500 OOPS: error:0A000442:SSL routines::tlsv1 alert user cancelle",
+      "data": "353030204f4f50533a206572726f723a30413030303434323a53534c20726f7574696e65733a3a746c73763120616c65727420757365722063616e63656c6c65640d0a"
+    }
+  },
+  "timeouts": {
+    "waited_s": 400,
+    "silent": {
+      "closed_after_s": 300,
+      "answer": {
+        "kind": "other",
+        "start": "500 OOPS: error:00000000:lib(0)::reason(0)\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a"
+      }
+    },
+    "partial": {
+      "closed_after_s": 300,
+      "answer": {
+        "kind": "other",
+        "start": "500 OOPS: error:00000000:lib(0)::reason(0)\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a"
+      }
+    },
+    "trickle": {
+      "closed_after_s": 300,
+      "answer": {
+        "kind": "other",
+        "start": "500 OOPS: error:00000000:lib(0)::reason(0)\\r\\n",
+        "data": "353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a"
+      }
+    }
+  }
 }

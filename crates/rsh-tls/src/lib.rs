@@ -49,6 +49,8 @@ pub mod describe;
 pub mod error;
 mod ffdhe;
 #[cfg(test)]
+mod fidelity_tests;
+#[cfg(test)]
 mod golden_tests;
 pub mod hello;
 mod hexser;
@@ -85,7 +87,9 @@ pub use error::{TlsError, TlsErrorKind};
 pub use hello::{ClientHelloInfo, HelloAnomaly, HelloError, KeyShareEntry, RawExtension};
 pub use identity::{CertifiedKey, IdentityEntry, ServerIdentity};
 pub use keys::{KeyError, KeyKind, PrivateKey};
-pub use persona::{ExtensionRule, PersonaError, PersonaWarning, Reaction, TlsPersona};
+pub use persona::{
+    ExtensionRule, PeerAlertReaction, PersonaError, PersonaWarning, Reaction, TlsPersona,
+};
 pub use server::{AcceptOptions, HandshakeInfo, accept, accept_shared, accept_with};
 pub use session::SessionCache;
 pub use stream::{RenegotiationEvent, RenegotiationOutcome, TlsStream};

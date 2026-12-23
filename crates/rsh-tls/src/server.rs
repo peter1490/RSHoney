@@ -380,6 +380,11 @@ async fn run<S: rsh_base::Io>(
         return tls12::handshake(conn, identity, &ch, message, version, cache).await;
     }
     if b1 != 3 || !(content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&b0) {
+        // A record header of a type TLS does not define still states a version, and an alert
+        // answering it carries it, as one answering any first record does.
+        if b1 == 3 && b2 <= 4 {
+            conn.client_record_version = Some(u16::from_be_bytes([b1, b2]));
+        }
         return Err(Fail::react(
             TlsErrorKind::NotTls,
             not_tls_reaction(persona, &conn.rbuf),
@@ -432,9 +437,16 @@ async fn run<S: rsh_base::Io>(
 /// The version for a first ClientHello, after the checks that do not depend on it.
 fn choose_version(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<u16, Fail> {
     let version = neg::select_version(persona, ch).ok_or_else(|| {
+        let rules = &persona.reactions;
+        let ssl3 =
+            ch.legacy_version.0 <= 0x0300 && ch.supported_versions.iter().all(|v| v.0 <= 0x0300);
         Fail::react(
             TlsErrorKind::UnsupportedVersion,
-            &persona.reactions.unsupported_version,
+            rules
+                .ssl3_hello
+                .as_ref()
+                .filter(|_| ssl3)
+                .unwrap_or(&rules.unsupported_version),
         )
     })?;
     if neg::is_inappropriate_fallback(persona, ch, version) {

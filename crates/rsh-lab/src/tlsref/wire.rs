@@ -24,6 +24,8 @@ const MAX_EXCHANGE: usize = 256 << 10;
 const MAX_ANSWER: usize = 16_384;
 /// Most records and handshake messages looked at.
 const MAX_ITEMS: usize = 256;
+/// Longest text after an alert kept.
+const MAX_TRAILER: usize = 1024;
 
 /// Record content types.
 pub(crate) const CCS: u8 = 20;
@@ -105,6 +107,15 @@ pub(crate) fn alpn_body(protocols: &[&str]) -> Vec<u8> {
 impl Hello {
     /// The handshake message.
     pub fn message(&self, env: &dyn Env) -> Vec<u8> {
+        self.encode(env, true)
+    }
+
+    /// The handshake message with no extensions block at all, not even an empty one.
+    pub fn message_without_block(&self, env: &dyn Env) -> Vec<u8> {
+        self.encode(env, false)
+    }
+
+    fn encode(&self, env: &dyn Env, block: bool) -> Vec<u8> {
         let mut body = self.legacy_version.to_be_bytes().to_vec();
         let mut random = [0u8; 32];
         env.fill_random(&mut random);
@@ -123,7 +134,9 @@ impl Hello {
                 e
             })
             .collect();
-        body.extend_from_slice(&vec16(&exts));
+        if block {
+            body.extend_from_slice(&vec16(&exts));
+        }
         let mut msg = vec![1u8];
         let len = u32::try_from(body.len()).unwrap_or(u32::MAX).to_be_bytes();
         msg.extend_from_slice(len.get(1..).unwrap_or(&[]));
@@ -312,6 +325,111 @@ pub(crate) async fn exchange(
     waits: Waits,
 ) -> Result<Exchange, LabError> {
     let mut stream = connect(addr, waits).await?;
+    Ok(send_and_read(&mut stream, bytes, waits).await)
+}
+
+/// Sends `first` on a new connection, reads the answer, sends `second` and returns what came
+/// after it. `None` when `first` drew nothing, or the connection was closed with it.
+pub(crate) async fn exchange_after(
+    addr: SocketAddr,
+    first: &[u8],
+    second: &[u8],
+    waits: Waits,
+) -> Result<Option<Exchange>, LabError> {
+    let mut stream = connect(addr, waits).await?;
+    let flight = send_and_read(&mut stream, first, waits).await;
+    if flight.data.is_empty() || flight.closed {
+        return Ok(None);
+    }
+    Ok(Some(send_and_read(&mut stream, second, waits).await))
+}
+
+/// How long a server waited on a handshake it was not given, and what it said then.
+pub(crate) struct Waited {
+    /// Time until the server closed. `None`: still open at the end.
+    pub closed_after: Option<Duration>,
+    pub answer: Exchange,
+}
+
+/// Connects, sends `prefix` and then one byte of `drip` every `every`, and waits up to `wait`
+/// for the server to close. Never completes a handshake.
+pub(crate) async fn patience(
+    addr: SocketAddr,
+    prefix: &[u8],
+    drip: &[u8],
+    every: Duration,
+    wait: Duration,
+    waits: Waits,
+) -> Result<Waited, LabError> {
+    let stream = connect(addr, waits).await?;
+    let start = tokio::time::Instant::now();
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (prefix, drip) = (prefix.to_vec(), drip.to_vec());
+    let sending = tokio::spawn(async move {
+        if writer.write_all(&prefix).await.is_ok() {
+            for byte in drip {
+                tokio::time::sleep(every).await;
+                if writer.write_all(&[byte]).await.is_err() {
+                    break;
+                }
+            }
+        }
+        // The client stays: only the server ends the connection.
+        std::future::pending::<()>().await;
+    });
+    let mut out = Exchange::default();
+    let mut buf = vec![0u8; 4096];
+    let deadline = start + wait;
+    let mut closed_after = None;
+    while out.data.len() < MAX_ANSWER {
+        match tokio::time::timeout_at(deadline, reader.read(&mut buf)).await {
+            Err(_) => break,
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                out.closed = true;
+                closed_after = Some(start.elapsed());
+                break;
+            }
+            Ok(Ok(n)) => {
+                out.reads = out.reads.saturating_add(1);
+                out.data.extend_from_slice(buf.get(..n).unwrap_or_default());
+            }
+        }
+    }
+    sending.abort();
+    Ok(Waited {
+        closed_after,
+        answer: out,
+    })
+}
+
+/// The text a server writes in the clear after its alert record, up to the first line end
+/// (later lines come from a second process in some servers, in some connections only).
+pub(crate) fn trailer(x: &Exchange) -> Option<String> {
+    let mut end = 0usize;
+    let mut alerted = false;
+    for (kind, _, body) in records(&x.data) {
+        end = end.saturating_add(5).saturating_add(body.len());
+        if kind == ALERT {
+            alerted = true;
+            break;
+        }
+    }
+    let rest = x.data.get(end..).filter(|_| alerted)?;
+    if rest.is_empty() || matches!(rest, [20..=24, 3, ..]) {
+        return None;
+    }
+    let line = rest
+        .iter()
+        .position(|&b| b == b'\n')
+        .and_then(|i| rest.get(..=i))
+        .unwrap_or(rest);
+    std::str::from_utf8(line)
+        .ok()
+        .filter(|l| l.len() <= MAX_TRAILER)
+        .map(str::to_owned)
+}
+
+async fn send_and_read(stream: &mut TcpStream, bytes: &[u8], waits: Waits) -> Exchange {
     let mut out = Exchange::default();
     if stream.write_all(bytes).await.is_err() {
         out.closed = true;
@@ -336,7 +454,7 @@ pub(crate) async fn exchange(
             }
         }
     }
-    Ok(out)
+    out
 }
 
 /// The plaintext part of the server's answer.
@@ -581,9 +699,45 @@ mod tests {
         assert!(matches!(reply(&x), Reply::Other { .. }));
     }
 
+    /// The bytes vsftpd 3.0.5 sent after `AUTH TLS` to a hello naming no suite it has, and
+    /// a second line as one connection in several had.
+    #[test]
+    fn the_text_after_an_alert_is_read_to_its_first_line_end() {
+        let mut data = record(ALERT, 0x0303, &[2, 40]);
+        data.extend_from_slice(b"500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n");
+        data.extend_from_slice(b"500 OOPS: priv_sock_get_cmd\r\n");
+        let x = Exchange {
+            data,
+            closed: true,
+            reads: 1,
+        };
+        assert_eq!(
+            trailer(&x).as_deref(),
+            Some("500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n")
+        );
+        for data in [
+            record(ALERT, 0x0303, &[2, 40]),
+            [
+                record(ALERT, 0x0303, &[1, 0]),
+                record(ALERT, 0x0303, &[2, 40]),
+            ]
+            .concat(),
+            b"500 OOPS: no alert\r\n".to_vec(),
+            record(HANDSHAKE, 0x0303, &[14, 0, 0, 0]),
+        ] {
+            let x = Exchange {
+                data,
+                closed: true,
+                reads: 1,
+            };
+            assert_eq!(trailer(&x), None);
+        }
+    }
+
     proptest! {
         #[test]
         fn never_panics(data in prop::collection::vec(any::<u8>(), 0..512)) {
+            let _ = trailer(&Exchange { data: data.clone(), closed: false, reads: 0 });
             let _ = reply(&Exchange { data: data.clone(), closed: false, reads: 0 });
             let mut records_like = record(HANDSHAKE, 0x0303, &data);
             records_like.extend_from_slice(&data);

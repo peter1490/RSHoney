@@ -1,5 +1,5 @@
 name: openldap-2.6.10
-description: Compiled by rsh-lab from the TLS behaviour observed for "ldap.northwind-trading.example" on 2026-12-22T01:38:57Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "ldap.northwind-trading.example" on 2026-12-23T20:53:21Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -40,11 +40,13 @@ signature_schemes:
 - rsa_pkcs1_sha384
 - rsa_pkcs1_sha512
 signature_preference: server
-tls12_missing_signature_algorithms: refuse
+tls12_missing_signature_algorithms: refuse_handshake
 dhe: null
 server_hello:
   tls12_extensions:
   - type: renegotiation_info
+    when: if_offered
+  - type: max_fragment_length
     when: if_offered
   - type: ec_point_formats
     when: if_offered
@@ -98,6 +100,8 @@ sessions:
   tls13_ticket_lifetime: 7200
   tls13_ticket_nonce_len: 8
   ticket_len: 208
+  tls12_ticket_len: 176
+  ticket_key_name_len: 16
   tls12_session_id_resumption: true
   tls12_ticket_resumption: true
   tls12_renew_ticket_on_resumption: false
@@ -189,7 +193,7 @@ reactions:
   bad_record:
     action: alert
     level: 2
-    description: unexpected_message
+    description: decode_error
     linger_ms: 0
   record_overflow:
     action: alert
@@ -233,8 +237,43 @@ reactions:
     level: 2
     description: handshake_failure
     linger_ms: 0
+  first_record_unknown_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  unknown_record_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  alert_before_hello:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  hello_without_extensions:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  hello_empty_extensions_block:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  ssl3_hello:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  unlisted_key_share:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
 limits:
-  handshake_timeout_ms: 15000
+  handshake_timeout_ms: 460000
   max_record_len: 18432
   max_handshake_message: 65536
   max_handshake_records: 512

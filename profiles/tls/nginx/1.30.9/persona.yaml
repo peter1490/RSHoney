@@ -1,5 +1,5 @@
 name: nginx-1.30.9
-description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-22T15:51:28Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-23T20:47:45Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -52,7 +52,7 @@ signature_schemes:
 - rsa_pkcs1_sha384
 - rsa_pkcs1_sha512
 signature_preference: client
-tls12_missing_signature_algorithms: refuse
+tls12_missing_signature_algorithms: refuse_handshake
 dhe: null
 server_hello:
   tls12_extensions:
@@ -116,6 +116,7 @@ alpn:
     level: 2
     description: no_application_protocol
     linger_ms: 0
+  before_hello_retry: true
 sni:
   on_unknown:
     action: continue
@@ -127,6 +128,8 @@ sessions:
   tls13_ticket_lifetime: 300
   tls13_ticket_nonce_len: 8
   ticket_len: 256
+  tls12_ticket_len: 224
+  ticket_key_name_len: 16
   tls12_session_id_resumption: false
   tls12_ticket_resumption: true
   tls12_renew_ticket_on_resumption: false
@@ -279,8 +282,37 @@ reactions:
       action: respond
       data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e33302e390d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203235350d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a
       linger_ms: 0
+  unknown_record_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  alert_before_hello:
+    action: respond
+    data: 485454502f312e31203430302042616420526571756573740d0a5365727665723a206e67696e782f312e33302e390d0a446174653a207b687474705f646174657d0d0a436f6e74656e742d547970653a20746578742f68746d6c0d0a436f6e74656e742d4c656e6774683a203135370d0a436f6e6e656374696f6e3a20636c6f73650d0a0d0a3c68746d6c3e0d0a3c686561643e3c7469746c653e3430302042616420526571756573743c2f7469746c653e3c2f686561643e0d0a3c626f64793e0d0a3c63656e7465723e3c68313e3430302042616420526571756573743c2f68313e3c2f63656e7465723e0d0a3c68723e3c63656e7465723e6e67696e782f312e33302e393c2f63656e7465723e0d0a3c2f626f64793e0d0a3c2f68746d6c3e0d0a
+    linger_ms: 0
+  hello_without_extensions:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  hello_empty_extensions_block:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  ssl3_hello:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  unlisted_key_share:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
 limits:
-  handshake_timeout_ms: 15000
+  handshake_timeout_ms: 60000
   max_record_len: 18432
   max_handshake_message: 65536
   max_handshake_records: 512

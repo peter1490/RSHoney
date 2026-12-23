@@ -342,6 +342,7 @@ async fn resumption_negotiates_alpn_afresh() {
         level: 2,
         description: AlertDescription(120),
         linger_ms: 0,
+        then_text: None,
     };
     let server = Server::new(persona);
     let hello = |protocols: &[&str]| Hello::tls12(&[SUITE]).set(alpn(protocols));

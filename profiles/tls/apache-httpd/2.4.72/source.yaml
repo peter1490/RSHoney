@@ -2,6 +2,11 @@
 reference: lab/refs/httpd-2.4.72
 variant: a
 image: "httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175"
-address: "127.0.0.1:18041"   # the lab gateway, byte for byte
-observed_at: "2026-12-22T15:32:35Z"
+address: "127.0.0.1:28041"   # a socat gateway like the lab's, byte for byte
+observed_at: "2026-12-23T20:53:38Z"
 tool: "rsh-lab 0.1.0"
+command: "rsh-lab tls --addr 127.0.0.1:28041 --sni www.northwind-trading.example --name apache-httpd-2.4.72 --lifetime-wait 400 --out profiles/tls/apache-httpd/2.4.72"
+instance: "a private container of the same image and configuration files, behind the same socat gateway, on another loopback port"
+platform: x86_64   # the capture of 2026-12-22 was taken on arm64
+changes_from_the_arm64_capture:   # besides what new probes added, and the lab's own certificate
+  - "missing_signature_algorithms is refuse_handshake: a new probe shows static-RSA suites refused too"

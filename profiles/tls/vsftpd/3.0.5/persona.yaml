@@ -1,5 +1,5 @@
 name: vsftpd-3.0.5
-description: Compiled by rsh-lab from the TLS behaviour observed for "ftp.northwind-trading.example" on 2026-12-22T01:35:41Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "ftp.northwind-trading.example" on 2026-12-23T20:51:27Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -28,6 +28,8 @@ server_hello:
   - type: renegotiation_info
     when: if_offered
   - type: server_name
+    when: if_offered
+  - type: max_fragment_length
     when: if_offered
   - type: ec_point_formats
     when: if_offered
@@ -77,6 +79,8 @@ alpn:
     level: 2
     description: no_application_protocol
     linger_ms: 0
+    then_text: "500 OOPS: error:0A0000EB:SSL routines::no application protocol\r\n"
+  before_hello_retry: true
 sni:
   on_unknown:
     action: continue
@@ -88,6 +92,8 @@ sessions:
   tls13_ticket_lifetime: 604800
   tls13_ticket_nonce_len: 8
   ticket_len: 256
+  tls12_ticket_len: 208
+  ticket_key_name_len: 16
   tls12_session_id_resumption: false
   tls12_ticket_resumption: true
   tls12_renew_ticket_on_resumption: false
@@ -125,42 +131,51 @@ post_handshake:
   hello_request: null
 reactions:
   not_tls:
-    action: close
+    action: respond
+    data: 353030204f4f50533a206572726f723a30413030303130423a53534c20726f7574696e65733a3a77726f6e672076657273696f6e206e756d6265720d0a
+    linger_ms: 0
   sslv2_hello:
     action: alert
     level: 2
     description: protocol_version
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000102:SSL routines::unsupported protocol\r\n"
   malformed_hello:
     action: alert
     level: 2
     description: decode_error
     linger_ms: 0
+    then_text: "500 OOPS: error:0A00009F:SSL routines::length mismatch\r\n"
   unsupported_version:
     action: alert
     level: 2
     description: protocol_version
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000102:SSL routines::unsupported protocol\r\n"
   no_common_cipher:
     action: alert
     level: 2
     description: handshake_failure
     linger_ms: 0
+    then_text: "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n"
   no_common_group:
     action: alert
     level: 2
     description: handshake_failure
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000065:SSL routines::no suitable key share\r\n"
   no_common_signature:
     action: alert
     level: 2
     description: handshake_failure
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000065:SSL routines::no suitable key share\r\n"
   no_null_compression:
     action: alert
     level: 2
     description: illegal_parameter
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000156:SSL routines::required compression algorithm missing\r\n"
   inappropriate_fallback:
     action: alert
     level: 2
@@ -171,21 +186,24 @@ reactions:
     level: 2
     description: missing_extension
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000070:SSL routines::missing sigalgs extension\r\n"
   unexpected_message:
     action: alert
     level: 2
     description: unexpected_message
     linger_ms: 0
+    then_text: "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n"
   bad_record:
     action: alert
     level: 2
-    description: unexpected_message
+    description: decode_error
     linger_ms: 0
   record_overflow:
     action: alert
     level: 2
     description: record_overflow
     linger_ms: 0
+    then_text: "500 OOPS: error:0A000092:SSL routines::data length too long\r\n"
   bad_record_mac:
     action: alert
     level: 2
@@ -217,14 +235,149 @@ reactions:
     description: internal_error
     linger_ms: 0
   timeout:
-    action: close
+    action: respond
+    data: 353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a
+    linger_ms: 0
   renegotiation_info_mismatch:
     action: alert
     level: 2
     description: handshake_failure
     linger_ms: 0
+  not_tls_prefixed:
+  - prefixes:
+    - 'GET '
+    - 'HEAD '
+    - 'POST '
+    - OPTIO
+    - 'PUT '
+    - DELET
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303039433a53534c20726f7574696e65733a3a6874747020726571756573740d0a
+      linger_ms: 0
+  - prefixes:
+    - CONNE
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303039423a53534c20726f7574696e65733a3a68747470732070726f787920726571756573740d0a
+      linger_ms: 0
+  first_record_unknown_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n"
+  unknown_record_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000F5:SSL routines::unexpected record\r\n"
+  alert_before_hello:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n"
+  hello_without_extensions:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n"
+  hello_empty_extensions_block:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A0000C1:SSL routines::no shared cipher\r\n"
+  ssl3_hello:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00018C:SSL routines::version too low\r\n"
+  unlisted_key_share:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+    then_text: "500 OOPS: error:0A00006C:SSL routines::bad key share\r\n"
+  peer_alert:
+  - descriptions:
+    - close_notify
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30303030303030303a6c69622830293a3a726561736f6e2830290d0a
+      linger_ms: 0
+  - descriptions:
+    - handshake_failure
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431303a53534c20726f7574696e65733a3a73736c2f746c7320616c6572742068616e647368616b65206661696c7572650d0a
+      linger_ms: 0
+  - descriptions:
+    - bad_certificate
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431323a53534c20726f7574696e65733a3a73736c2f746c7320616c657274206261642063657274696669636174650d0a
+      linger_ms: 0
+  - descriptions:
+    - unsupported_certificate
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431333a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420756e737570706f727465642063657274696669636174650d0a
+      linger_ms: 0
+  - descriptions:
+    - certificate_revoked
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431343a53534c20726f7574696e65733a3a73736c2f746c7320616c657274206365727469666963617465207265766f6b65640d0a
+      linger_ms: 0
+  - descriptions:
+    - certificate_expired
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431353a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420636572746966696361746520657870697265640d0a
+      linger_ms: 0
+  - descriptions:
+    - certificate_unknown
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431363a53534c20726f7574696e65733a3a73736c2f746c7320616c65727420636572746966696361746520756e6b6e6f776e0d0a
+      linger_ms: 0
+  - descriptions:
+    - unknown_ca
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431383a53534c20726f7574696e65733a3a746c73763120616c65727420756e6b6e6f776e2063610d0a
+      linger_ms: 0
+  - descriptions:
+    - access_denied
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431393a53534c20726f7574696e65733a3a746c73763120616c657274206163636573732064656e6965640d0a
+      linger_ms: 0
+  - descriptions:
+    - decode_error
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303431413a53534c20726f7574696e65733a3a746c73763120616c657274206465636f6465206572726f720d0a
+      linger_ms: 0
+  - descriptions:
+    - internal_error
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303433383a53534c20726f7574696e65733a3a746c73763120616c65727420696e7465726e616c206572726f720d0a
+      linger_ms: 0
+  - descriptions:
+    - user_canceled
+    reaction:
+      action: respond
+      data: 353030204f4f50533a206572726f723a30413030303434323a53534c20726f7574696e65733a3a746c73763120616c65727420757365722063616e63656c6c65640d0a
+      linger_ms: 0
 limits:
-  handshake_timeout_ms: 15000
+  handshake_timeout_ms: 300000
   max_record_len: 18432
   max_handshake_message: 65536
   max_handshake_records: 512

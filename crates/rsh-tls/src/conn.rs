@@ -102,6 +102,8 @@ pub(crate) struct Conn<'a, S> {
     pub client_hello: Option<Box<ClientHelloInfo>>,
     pub client_hello_raw: Option<Vec<u8>>,
     eof: bool,
+    /// The client has sent at least one byte.
+    heard: bool,
 }
 
 impl<'a, S: rsh_base::Io> Conn<'a, S> {
@@ -131,6 +133,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             client_hello: None,
             client_hello_raw: None,
             eof: false,
+            heard: false,
         }
     }
 
@@ -169,13 +172,27 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
         )
     }
 
+    /// Until when the next bytes of the client may be waited for: the handshake's deadline,
+    /// or sooner when the persona bounds the silence before the first byte or between reads.
+    fn read_deadline(&self) -> Instant {
+        let limits = &self.persona.limits;
+        let silence = if self.heard {
+            limits.handshake_idle_timeout_ms
+        } else {
+            limits
+                .first_byte_timeout_ms
+                .or(limits.handshake_idle_timeout_ms)
+        };
+        silence.map_or(self.deadline, |ms| deadline_after(ms).min(self.deadline))
+    }
+
     /// Reads more bytes from the socket into `rbuf`. Returns false on EOF.
     async fn fill(&mut self) -> Result<bool, Fail> {
         if self.eof {
             return Ok(false);
         }
         let mut tmp = [0u8; 8192];
-        let n = match tokio::time::timeout_at(self.deadline, self.io.read(&mut tmp)).await {
+        let n = match tokio::time::timeout_at(self.read_deadline(), self.io.read(&mut tmp)).await {
             Err(_) => {
                 return Err(Fail::react(
                     TlsErrorKind::Timeout,
@@ -193,6 +210,7 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             self.eof = true;
             return Ok(false);
         }
+        self.heard = true;
         let got = tmp.get(..n).unwrap_or(&[]);
         self.rbuf.extend_from_slice(got);
         let cap = usize::try_from(self.persona.limits.max_captured_bytes).unwrap_or(usize::MAX);
@@ -439,10 +457,20 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             }
             return Ok(());
         }
-        Err(Fail::silent(TlsErrorKind::PeerAlert {
-            level: lvl,
-            description: AlertDescription(desc),
-        }))
+        let answer = self
+            .reactions()
+            .peer_alert
+            .iter()
+            .find(|r| r.descriptions.contains(&AlertDescription(desc)))
+            .map(|r| r.reaction.clone())
+            .filter(|r| *r != Reaction::Continue);
+        Err(Fail {
+            kind: TlsErrorKind::PeerAlert {
+                level: lvl,
+                description: AlertDescription(desc),
+            },
+            reaction: answer,
+        })
     }
 
     pub(crate) fn unexpected(&self, content_type: u8, handshake_type: Option<u8>) -> Fail {
@@ -580,16 +608,26 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
                 level: lvl,
                 description,
                 linger_ms,
+                then_text,
             } => {
                 self.pending_hs.clear();
                 self.out.clear();
-                if let Ok(rec) = self.seal(content::ALERT, &[*lvl, description.0]) {
+                if let Ok(mut rec) = self.seal(content::ALERT, &[*lvl, description.0]) {
+                    if let Some(text) = then_text {
+                        rec.extend(render_response(
+                            text.as_bytes(),
+                            rsh_base::unix_seconds(self.env),
+                        ));
+                    }
                     let fut = async {
                         let _ = self.io.write_all(&rec).await;
                         let _ = self.io.flush().await;
                     };
                     let _ = tokio::time::timeout(Duration::from_secs(5), fut).await;
                     self.alert_sent = Some((*lvl, *description));
+                }
+                if then_text.is_some() {
+                    self.discard_arrived().await;
                 }
                 self.drain_for((*linger_ms).min(max_hang)).await;
             }

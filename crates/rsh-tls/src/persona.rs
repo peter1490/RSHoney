@@ -458,6 +458,17 @@ pub struct AlpnRules {
     /// The client offered ALPN but no protocol overlaps. `continue` omits the extension.
     #[serde(default = "continue_")]
     pub on_no_overlap: Reaction,
+    /// In TLS 1.3, `on_no_overlap` applies to the first ClientHello even when a
+    /// HelloRetryRequest is due, so no retry is sent to a client that will be refused
+    /// (OpenSSL runs its ALPN callback before it writes anything). Unset: the protocol is
+    /// chosen after the retry.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub before_hello_retry: bool,
+    /// Answered when the client offers ALPN and none of its protocols is accepted, although
+    /// the client did not offer it (Apache's mod_ssl answers `http/1.1`). `on_no_overlap`
+    /// must then be `continue`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<String>,
 }
 
 impl Default for AlpnRules {
@@ -466,6 +477,8 @@ impl Default for AlpnRules {
             protocols: Vec::new(),
             preference: Preference::Server,
             on_no_overlap: Reaction::Continue,
+            before_hello_retry: false,
+            fallback: None,
         }
     }
 }
@@ -803,6 +816,7 @@ fn no_renegotiation() -> Reaction {
         level: level::WARNING,
         description: AlertDescription(100),
         linger_ms: 0,
+        then_text: None,
     }
 }
 
@@ -847,6 +861,13 @@ pub enum Reaction {
         /// Keep the connection open this long after the alert before closing.
         #[serde(default)]
         linger_ms: u64,
+        /// Bytes written in the clear, outside any TLS record, after a fatal alert that ends the
+        /// handshake, at most [`MAX_RESPONSE_LEN`]: what a server does that reports its TLS
+        /// library's error on the plain connection (vsftpd's `500 OOPS:` line). `{http_date}`
+        /// is replaced as in `respond`. Ignored where the alert is a warning the handshake
+        /// survives, and after the handshake.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then_text: Option<String>,
     },
     /// Close the connection without sending anything.
     Close,
@@ -863,7 +884,8 @@ pub enum Reaction {
     /// Write these bytes as they are, outside any TLS record, and close: what a server does
     /// that answers a plain HTTP request on its TLS port. Only for conditions met before the
     /// ClientHello (`not_tls`, `not_tls_prefixed`, `first_record_unknown_type`,
-    /// `sslv2_hello`, `alert_before_hello`). Exactly one of `data` and `text`, at most
+    /// `sslv2_hello`, `alert_before_hello`), for `timeout` and for `peer_alert`, where no
+    /// alert of the server's own is due. Exactly one of `data` and `text`, at most
     /// [`MAX_RESPONSE_LEN`] bytes. Every `{http_date}` in them is replaced by the current
     /// time as an HTTP `Date` value (RFC 9110 §5.6.7, always 29 bytes).
     Respond {
@@ -911,7 +933,30 @@ impl Reaction {
             level: level::FATAL,
             description: AlertDescription(description),
             linger_ms: 0,
+            then_text: None,
         }
+    }
+}
+
+/// What the server does after an alert of the client that ends the handshake.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerAlertReaction {
+    /// Alert descriptions that select this rule (`close_notify` is one).
+    pub descriptions: Vec<AlertDescription>,
+    /// What the server then does. `continue` closes without an answer, as no rule does.
+    pub reaction: Reaction,
+}
+
+fn check_then_text(name: &str, reaction: &Reaction, problems: &mut Vec<String>) {
+    if let Reaction::Alert {
+        then_text: Some(t), ..
+    } = reaction
+        && !(1..=MAX_RESPONSE_LEN).contains(&t.len())
+    {
+        problems.push(format!(
+            "{name}: then_text must be 1..={MAX_RESPONSE_LEN} bytes"
+        ));
     }
 }
 
@@ -1046,6 +1091,19 @@ pub struct Reactions {
     /// A `Finished` whose `verify_data` has the wrong length. Unset: `bad_finished`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_length: Option<Reaction>,
+    /// A hello offering at most SSL 3.0 (OpenSSL answers it with `handshake_failure`, other
+    /// refused versions with `protocol_version`). Unset: `unsupported_version`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssl3_hello: Option<Reaction>,
+    /// TLS 1.3: a `key_share` entry for a group the ClientHello does not list in
+    /// `supported_groups`, whether or not another entry can be used (as OpenSSL 3.5 does, so
+    /// that the GREASE probes of JARM fail). Unset or `continue`: such an entry is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unlisted_key_share: Option<Reaction>,
+    /// An alert of the client that ends the handshake, by its description; the first matching
+    /// rule wins. No matching rule: the connection is closed without an answer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peer_alert: Vec<PeerAlertReaction>,
 }
 
 impl Reactions {
@@ -1098,6 +1156,9 @@ impl Default for Reactions {
             tls13_empty_handshake_record: None,
             tls13_user_canceled: None,
             finished_length: None,
+            unlisted_key_share: None,
+            peer_alert: Vec::new(),
+            ssl3_hello: None,
         }
     }
 }
@@ -1146,6 +1207,15 @@ pub struct Limits {
     /// The whole handshake must complete within this time.
     #[serde(default = "d_handshake_timeout")]
     pub handshake_timeout_ms: u64,
+    /// Longest silence before the client's first byte, within `handshake_timeout_ms`. Unset:
+    /// `handshake_idle_timeout_ms`, if that is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_byte_timeout_ms: Option<u64>,
+    /// Longest silence between two arrivals of the client's handshake bytes, within
+    /// `handshake_timeout_ms`: what a server has whose timeout restarts with every read.
+    /// Unset: no bound of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handshake_idle_timeout_ms: Option<u64>,
     /// Largest record body accepted (ciphertext), at most 18432.
     #[serde(default = "d_max_record")]
     pub max_record_len: u16,
@@ -1185,6 +1255,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             handshake_timeout_ms: d_handshake_timeout(),
+            first_byte_timeout_ms: None,
+            handshake_idle_timeout_ms: None,
             max_record_len: d_max_record(),
             max_handshake_message: d_max_hs(),
             max_handshake_records: d_max_records(),
@@ -1438,6 +1510,20 @@ impl TlsPersona {
                 problems.push(format!("{name} must be within 64..=16384"));
             }
         }
+        for (name, v) in [
+            (
+                "limits.first_byte_timeout_ms",
+                self.limits.first_byte_timeout_ms,
+            ),
+            (
+                "limits.handshake_idle_timeout_ms",
+                self.limits.handshake_idle_timeout_ms,
+            ),
+        ] {
+            if v == Some(0) {
+                problems.push(format!("{name} must be positive when set"));
+            }
+        }
         if self.limits.max_record_len < 64 || self.limits.max_record_len > 18_432 {
             problems.push("limits.max_record_len must be within 64..=18432".to_owned());
         }
@@ -1495,6 +1581,17 @@ impl TlsPersona {
         }
         self.check_tickets(&mut problems);
         self.check_reactions(&mut problems);
+        if let Some(fallback) = &self.alpn.fallback {
+            if fallback.is_empty() || fallback.len() > 255 {
+                problems.push("alpn.fallback must be 1..=255 bytes".into());
+            }
+            if self.alpn.protocols.is_empty() {
+                problems.push("alpn.fallback needs alpn.protocols".into());
+            }
+            if self.alpn.on_no_overlap != Reaction::Continue {
+                problems.push("alpn.fallback needs alpn.on_no_overlap to be continue".into());
+            }
+        }
         for p in &self.alpn.protocols {
             if p.is_empty() || p.len() > 255 {
                 problems.push(format!("alpn protocol {p:?} must be 1..=255 bytes"));
@@ -1545,10 +1642,18 @@ impl TlsPersona {
 
     fn check_reactions(&self, problems: &mut Vec<String>) {
         let r = &self.reactions;
+        // Where `respond` may stand: no alert of the server's own is due there.
         let mut before_hello: Vec<(&str, &Reaction)> = vec![
             ("reactions.not_tls", &r.not_tls),
             ("reactions.sslv2_hello", &r.sslv2_hello),
+            ("reactions.timeout", &r.timeout),
         ];
+        for rule in &r.peer_alert {
+            before_hello.push(("reactions.peer_alert", &rule.reaction));
+            if rule.descriptions.is_empty() {
+                problems.push("reactions.peer_alert: a rule names no alert".to_owned());
+            }
+        }
         before_hello.extend(
             [
                 (
@@ -1573,7 +1678,8 @@ impl TlsPersona {
                 ));
             }
         }
-        for (name, reaction) in before_hello {
+        for (name, reaction) in &before_hello {
+            check_then_text(name, reaction, problems);
             if let Reaction::Respond { data, text, .. } = reaction {
                 let len = match (data, text) {
                     (Some(d), None) => d.len(),
@@ -1611,7 +1717,6 @@ impl TlsPersona {
             ("reactions.bad_psk", &r.bad_psk),
             ("reactions.bad_psk_binder", &r.bad_psk_binder),
             ("reactions.unimplemented", &r.unimplemented),
-            ("reactions.timeout", &r.timeout),
             (
                 "reactions.renegotiation_info_mismatch",
                 &r.renegotiation_info_mismatch,
@@ -1650,11 +1755,14 @@ impl TlsPersona {
                 ("reactions.tls13_user_canceled", &r.tls13_user_canceled),
                 ("reactions.finished_length", &r.finished_length),
                 ("reactions.empty_cipher_list", &r.empty_cipher_list),
+                ("reactions.unlisted_key_share", &r.unlisted_key_share),
+                ("reactions.ssl3_hello", &r.ssl3_hello),
             ]
             .into_iter()
             .filter_map(|(n, r)| Some((n, r.as_ref()?))),
         );
         for (name, reaction) in later {
+            check_then_text(name, reaction, problems);
             if matches!(reaction, Reaction::Respond { .. }) {
                 problems.push(format!(
                     "{name}: respond writes outside TLS records and is only for conditions met \

@@ -155,6 +155,9 @@ pub(crate) fn pick_alpn(
     };
     let mut warning = None;
     if pick.is_none() {
+        if let Some(fallback) = &rules.fallback {
+            return Ok((Some(fallback.as_bytes().to_vec()), None));
+        }
         warning = reaction_outcome(&rules.on_no_overlap, TlsErrorKind::NoAlpnOverlap)?;
     }
     Ok((pick, warning))

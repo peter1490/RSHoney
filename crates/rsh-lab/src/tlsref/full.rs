@@ -26,6 +26,8 @@ use crate::error::LabError;
 
 /// Most bytes of one connection kept for reading back.
 const WIRE_CAP: usize = 1 << 20;
+/// Bytes of a ticket kept to find what all of a server's tickets begin with.
+pub(crate) const TICKET_HEAD: usize = 48;
 /// Most tickets remembered.
 const MAX_TICKETS: usize = 16;
 /// Most certificates and extensions read from one message.
@@ -103,6 +105,8 @@ pub(crate) struct Ticket {
     /// TLS 1.3 only.
     pub nonce_len: u8,
     pub len: u16,
+    /// Its first bytes, zeros past its end.
+    pub head: [u8; TICKET_HEAD],
 }
 
 /// What one complete handshake showed.
@@ -284,11 +288,17 @@ fn ticket(body: &[u8], tls13: bool) -> Option<Ticket> {
     } else {
         0
     };
-    let len = u16::try_from(c.vec(2)?.len()).ok()?;
+    let value = c.vec(2)?;
+    let len = u16::try_from(value.len()).ok()?;
+    let mut head = [0u8; TICKET_HEAD];
+    for (to, from) in head.iter_mut().zip(value) {
+        *to = *from;
+    }
     Some(Ticket {
         lifetime,
         nonce_len,
         len,
+        head,
     })
 }
 

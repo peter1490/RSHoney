@@ -166,6 +166,22 @@ fn check_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
     Ok(())
 }
 
+/// `reactions.unlisted_key_share`.
+fn check_key_shares(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+    match &persona.reactions.unlisted_key_share {
+        Some(reaction)
+            if *reaction != Reaction::Continue
+                && ch
+                    .key_shares
+                    .iter()
+                    .any(|k| !ch.supported_groups.contains(&k.group)) =>
+        {
+            Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn want_compat_ccs(persona: &TlsPersona, ch: &ClientHelloInfo) -> bool {
     match persona.records.tls13_compat_ccs {
         CompatCcs::Never => false,
@@ -227,6 +243,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             &persona.reactions.no_common_cipher,
         )
     })?;
+    check_key_shares(persona, &first)?;
     let hash = suite.prf;
     let mut ch = first;
     let mut ch_raw = conn.client_hello_raw.clone().unwrap_or_default();
@@ -243,6 +260,11 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             ));
         }
         GroupDecision::Retry(g) => {
+            // A persona that would refuse the hello's protocols refuses them now; a warning
+            // is left for the flight after the retry.
+            if persona.alpn.before_hello_retry {
+                neg::pick_alpn(persona, &ch)?;
+            }
             // Transcript restarts with message_hash(ClientHello1).
             let h1 = hash.hash(&ch_raw);
             let mut synthetic = vec![hs::MESSAGE_HASH, 0, 0];
@@ -313,6 +335,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             conn.client_hello_raw = Some(raw2.clone());
             ends_its_record(conn)?;
             check_hello(persona, &ch2)?;
+            check_key_shares(persona, &ch2)?;
             let bad = || {
                 Fail::react(
                     TlsErrorKind::BadKeyExchange,

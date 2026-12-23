@@ -3,5 +3,9 @@ reference: lab/refs/nginx-1.28.3
 variant: a
 image: "nginx:1.28.3-alpine@sha256:a8b39bd9cf0f83869a2162827a0caf6137ddf759d50a171451b335cecc87d236"
 address: "127.0.0.1:18021"   # the lab gateway, byte for byte
-observed_at: "2026-12-22T15:52:48Z"
+observed_at: "2026-12-23T20:47:45Z"
 tool: "rsh-lab 0.1.0"
+command: "rsh-lab tls --addr 127.0.0.1:18021 --sni www.northwind-trading.example --name nginx-1.28.3 --lifetime-wait 400 --out profiles/tls/nginx/1.28.3"
+platform: x86_64   # the capture of 2026-12-22 was taken on arm64
+changes_from_the_arm64_capture:   # besides what new probes added, and the lab's own certificate
+  - "missing_signature_algorithms is refuse_handshake: a new probe shows static-RSA suites refused too"

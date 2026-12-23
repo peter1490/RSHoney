@@ -1,5 +1,5 @@
 name: apache-httpd-2.4.72
-description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-22T15:32:35Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-23T20:53:38Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -67,7 +67,7 @@ signature_schemes:
 - rsa_pkcs1_sha384
 - rsa_pkcs1_sha512
 signature_preference: server
-tls12_missing_signature_algorithms: refuse
+tls12_missing_signature_algorithms: refuse_handshake
 dhe:
   params:
     mode: explicit
@@ -133,6 +133,7 @@ alpn:
   preference: server
   on_no_overlap:
     action: continue
+  fallback: http/1.1
 sni:
   on_unknown:
     action: continue
@@ -144,6 +145,8 @@ sessions:
   tls13_ticket_lifetime: 300
   tls13_ticket_nonce_len: 8
   ticket_len: 272
+  tls12_ticket_len: 240
+  ticket_key_name_len: 16
   tls12_session_id_resumption: true
   tls12_ticket_resumption: true
   tls12_renew_ticket_on_resumption: false
@@ -235,7 +238,7 @@ reactions:
   bad_record:
     action: alert
     level: 2
-    description: unexpected_message
+    description: decode_error
     linger_ms: 0
   record_overflow:
     action: alert
@@ -285,12 +288,51 @@ reactions:
     - 'HEAD '
     - 'POST '
     - OPTIO
+    - 'PUT '
+    - DELET
     reaction:
       action: respond
       data: 485454502f312e31203430302042616420526571756573740d0a446174653a207b687474705f646174657d0d0a5365727665723a204170616368652f322e342e37322028556e697829204f70656e53534c2f332e352e31300d0a436f6e74656e742d4c656e6774683a203531310d0a436f6e6e656374696f6e3a20636c6f73650d0a436f6e74656e742d547970653a20746578742f68746d6c3b20636861727365743d69736f2d383835392d310d0a0d0a3c21444f43545950452048544d4c205055424c494320222d2f2f5733432f2f4454442048544d4c20342e30312f2f454e222022687474703a2f2f7777772e77332e6f72672f54522f68746d6c342f7374726963742e647464223e0a3c68746d6c3e3c686561643e0a3c7469746c653e3430302042616420526571756573743c2f7469746c653e0a3c2f686561643e3c626f64793e0a3c68313e42616420526571756573743c2f68313e0a3c703e596f75722062726f777365722073656e7420612072657175657374207468617420746869732073657276657220636f756c64206e6f7420756e6465727374616e642e3c6272202f3e0a526561736f6e3a20596f7527726520737065616b696e6720706c61696e204854545020746f20616e2053534c2d656e61626c65642073657276657220706f72742e3c6272202f3e0a20496e7374656164207573652074686520485454505320736368656d6520746f2061636365737320746869732055524c2c20706c656173652e3c6272202f3e0a3c2f703e0a3c68723e0a3c616464726573733e4170616368652f322e342e37322028556e697829204f70656e53534c2f332e352e313020536572766572206174207777772e6e6f72746877696e642d74726164696e672e6578616d706c6520506f7274203434333c2f616464726573733e0a3c2f626f64793e3c2f68746d6c3e0a
       linger_ms: 0
+  first_record_unknown_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  unknown_record_type:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  alert_before_hello:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  hello_without_extensions:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  hello_empty_extensions_block:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  ssl3_hello:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  unlisted_key_share:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
 limits:
-  handshake_timeout_ms: 15000
+  handshake_timeout_ms: 460000
+  first_byte_timeout_ms: 92000
+  handshake_idle_timeout_ms: 60000
   max_record_len: 18432
   max_handshake_message: 65536
   max_handshake_records: 512

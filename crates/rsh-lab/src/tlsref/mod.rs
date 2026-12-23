@@ -8,7 +8,10 @@
 
 pub mod certificate;
 pub mod compile;
+mod extras;
 mod full;
+#[cfg(test)]
+mod replay_tests;
 mod wire;
 
 use std::net::SocketAddr;
@@ -25,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::LabError;
+pub use extras::{JarmSeen, Patience, Timeouts};
 use full::{Client, Handshake};
 pub use wire::Reply;
 pub(crate) use wire::flight_shape;
@@ -87,6 +91,10 @@ pub struct ObserveOptions {
     /// Longest the observer may wait to learn whether a chain of TLS 1.3 tickets outlives
     /// the ticket lifetime (needs 1.5 lifetimes). Zero: not asked, listed as unknown.
     pub lifetime_wait: Duration,
+    /// Longest the observer may wait for a server to give up on a handshake it is not given
+    /// (nothing, a few bytes, or a byte a second). `None`: `lifetime_wait`. Zero: not asked,
+    /// listed as unknown.
+    pub handshake_wait: Option<Duration>,
     /// Asked for on every connection before the handshake. `None`: TLS from the first byte.
     pub starttls: Option<StartTls>,
     /// What every ordinary hello offers in ALPN: what a client of the protocol would. Empty:
@@ -104,6 +112,7 @@ impl ObserveOptions {
             timeout: Duration::from_secs(5),
             idle: Duration::from_millis(500),
             lifetime_wait: Duration::ZERO,
+            handshake_wait: None,
             starttls: None,
             alpn: vec!["h2".into(), "http/1.1".into()],
             alpn_asked: ["h2", "http/1.1", "http/1.0", "http/0.9"]
@@ -186,6 +195,10 @@ pub struct LegacyHello {
     pub unoffered_extensions: Option<Vec<u16>>,
     /// With no extension offered and none sent: the block is sent empty rather than left out.
     pub empty_extensions_block: Option<bool>,
+    /// The answer to a hello without an extensions block at all (`bare_hello` sends an empty
+    /// one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_extensions_hello: Option<Reply>,
 }
 
 /// HelloRetryRequest.
@@ -216,6 +229,13 @@ pub struct Alpn {
     pub protocols: Vec<String>,
     pub preference: Option<Order>,
     pub no_overlap: Option<Reply>,
+    /// The same, to a TLS 1.3 hello without a key share, which would otherwise be asked to
+    /// retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_overlap_before_retry: Option<Reply>,
+    /// Protocol a TLS 1.2 ServerHello named although the client did not offer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_overlap_selected: Option<String>,
 }
 
 /// Server names.
@@ -248,6 +268,10 @@ pub struct Sessions {
     /// The chain of tickets ends with the lifetime of the first, counted from the full
     /// handshake (only with `lifetime_wait`).
     pub tls13_chain_bounded: Option<bool>,
+    /// Bytes at the start of every ticket that were the same in tickets of separate
+    /// handshakes (an OpenSSL ticket's key name), when at least 8 were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_key_name_len: Option<u8>,
 }
 
 /// Record framing of the server's first flight.
@@ -304,6 +328,20 @@ pub struct TlsObservation {
     pub certificates: Vec<String>,
     /// What the observation could not settle, and why.
     pub unknown: Vec<String>,
+    /// The answers to the ten JARM hellos, and the JARM they make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jarm: Option<JarmSeen>,
+    /// Text the server wrote in the clear after an alert, by the name of the probe that drew
+    /// it (as in `reactions`, or `alpn.on_no_overlap` and `sni.on_unknown`).
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub trailers: IndexMap<String, String>,
+    /// What followed an alert sent by the client after the server's TLS 1.2 flight, by the
+    /// alert's description.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pub peer_alerts: IndexMap<String, Reply>,
+    /// How long the server waits for a handshake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeouts: Option<Timeouts>,
 }
 
 struct Prober {
@@ -551,6 +589,7 @@ pub async fn observe(
     }
     let mut unknown: Vec<String> = Vec::new();
     let mut reactions = IndexMap::new();
+    let mut trailers = IndexMap::new();
 
     // Versions.
     let mut versions = Vec::new();
@@ -560,7 +599,7 @@ pub async fn observe(
     if has13 {
         versions.push("tls1.3".to_owned());
     } else {
-        refused = Some(a.reply);
+        refused = Some((a.reply, wire::trailer(&a.x)));
     }
     let mut legacy = None;
     for (code, name) in [(0x0303, "tls1.2"), (0x0302, "tls1.1"), (0x0301, "tls1.0")] {
@@ -569,7 +608,7 @@ pub async fn observe(
             versions.push(name.to_owned());
             legacy.get_or_insert((code, name));
         } else {
-            refused = Some(a.reply);
+            refused = Some((a.reply, wire::trailer(&a.x)));
         }
     }
     if versions.is_empty() {
@@ -579,9 +618,23 @@ pub async fn observe(
         )));
     }
     let ssl3 = p.send(&p.legacy(0x0300, LEGACY_SUITES)).await?;
-    if let Some(r) = refused.or_else(|| ssl3.hello("ssl3.0").is_none().then(|| ssl3.reply.clone()))
-    {
+    if let Some((r, text)) = refused.or_else(|| {
+        ssl3.hello("ssl3.0")
+            .is_none()
+            .then(|| (ssl3.reply.clone(), wire::trailer(&ssl3.x)))
+    }) {
         reactions.insert("unsupported_version".to_owned(), r);
+        trailers.extend(text.map(|t| ("unsupported_version".to_owned(), t)));
+    }
+    // SSL 3.0, where refused otherwise than the other versions are.
+    if ssl3.hello("ssl3.0").is_none() {
+        let text = wire::trailer(&ssl3.x);
+        if reactions.get("unsupported_version") != Some(&ssl3.reply)
+            || trailers.get("unsupported_version") != text.as_ref()
+        {
+            reactions.insert("ssl3_hello".to_owned(), ssl3.reply.clone());
+            trailers.extend(text.map(|t| ("ssl3_hello".to_owned(), t)));
+        }
     }
 
     // TLS 1.3 suites.
@@ -624,8 +677,7 @@ pub async fn observe(
         .values
         .iter()
         .map(|s| s.0)
-        .filter(|s| (0xc000..=0xc0ff).contains(s) && !(0xc09c..=0xc09f).contains(s) || *s >= 0xcca8)
-        .filter(|s| *s != 0xccaa)
+        .filter(|s| extras::is_ecdhe(*s))
         .collect();
 
     // Groups and HelloRetryRequest.
@@ -774,6 +826,21 @@ pub async fn observe(
             Some(_) => Some("first_supported".to_owned()),
             None => Some("refuse".to_owned()),
         };
+        // A suite that signs nothing needs no signature algorithm, unless the server refuses
+        // such a hello altogether.
+        let unsigned: Vec<u16> = legacy_suites
+            .values
+            .iter()
+            .map(|s| s.0)
+            .filter(|s| extras::is_static_rsa(*s))
+            .collect();
+        if missing_sigalgs.as_deref() == Some("refuse") && !unsigned.is_empty() {
+            let mut h = p.legacy(0x0303, &unsigned);
+            h.remove(13);
+            if p.send(&h).await?.hello("tls1.2").is_none() {
+                missing_sigalgs = Some("refuse_handshake".to_owned());
+            }
+        }
     } else {
         unknown.push(
             "signature_schemes: read from a TLS 1.2 ECDHE key exchange, which this server \
@@ -848,7 +915,14 @@ pub async fn observe(
             .map(|sh| session_id(sh, &sent_session_id(&message)));
         let mut h = p.legacy(code, LEGACY_SUITES);
         h.extensions.clear();
+        let message = h.message_without_block(env.as_ref());
+        let a = p
+            .raw(&wire::record(wire::HANDSHAKE, h.record_version, &message))
+            .await?;
+        legacy_hello.no_extensions_hello = Some(a.reply.clone());
+        extras::note_trailer(&mut trailers, "hello_without_extensions", &a.x);
         let a = p.send(&h).await?;
+        extras::note_trailer(&mut trailers, "hello_empty_extensions_block", &a.x);
         legacy_hello.bare_hello = Some(a.reply.clone());
         legacy_hello.unoffered_extensions = a
             .hello(name)
@@ -911,10 +985,14 @@ pub async fn observe(
     };
     let mut h = base(&p);
     h.set(16, alpn_body(&[UNKNOWN_PROTOCOL]));
-    let no_overlap = p.send(&h).await?.reply;
+    let a = p.send(&h).await?;
+    extras::note_trailer(&mut trailers, "alpn.on_no_overlap", &a.x);
+    let no_overlap_selected = a.hello("tls1.2").and_then(|h| h.alpn.clone());
+    let no_overlap = a.reply;
     let mut h = base(&p);
     h.set(0, sni_body(UNKNOWN_NAME));
     let a = p.send(&h).await?;
+    extras::note_trailer(&mut trailers, "sni.on_unknown", &a.x);
     let names = Names {
         unknown: a.reply.clone(),
         acked,
@@ -1014,34 +1092,77 @@ pub async fn observe(
         wire::record(wire::HANDSHAKE, 0x0301, &vec![0u8; 18_688]),
     ));
     probes.push(("bad_record", wire::record(99, 0x0301, &[0u8; 8])));
+    probes.push((
+        "alert_before_hello",
+        wire::record(wire::ALERT, 0x0301, &[2, 40]),
+    ));
     if has13 {
         let mut h = p.tls13(TLS13_SUITES, GROUPS, Some(0x001d));
         h.remove(13);
         probes.push(("missing_extension", h.record(env_ref)));
     }
     for (name, bytes) in probes {
-        reactions.insert(name.to_owned(), p.raw(&bytes).await?.reply);
+        let mut a = p.raw(&bytes).await?;
+        // A server that rejects a record from its header closes with the body unread, and the
+        // reset that follows sometimes overtakes its alert.
+        for _ in 0..extras::LOST_ALERT_RETRIES {
+            if name != "record_overflow" || !matches!(a.reply, Reply::Closed) {
+                break;
+            }
+            a = p.raw(&bytes).await?;
+        }
+        extras::note_trailer(&mut trailers, name, &a.x);
+        reactions.insert(name.to_owned(), a.reply);
     }
-    for r in [
-        "bad_record_mac",
-        "bad_key_exchange",
-        "bad_finished",
-        "timeout",
-    ] {
+    // Where a request is answered otherwise than bytes that are none, the methods the TLS
+    // library tells apart from the others are asked too.
+    if extras::tells_requests_apart(reactions.get("not_tls_garbage"), reactions.get("not_tls")) {
+        for (name, request) in [
+            ("not_tls_put", &b"PUT / HTTP/1.0\r\n\r\n"[..]),
+            ("not_tls_delete", b"DELETE / HTTP/1.0\r\n\r\n"),
+            ("not_tls_connect", b"CONNECT site:443 HTTP/1.0\r\n\r\n"),
+        ] {
+            reactions.insert(name.to_owned(), p.raw(request).await?.reply);
+        }
+    }
+    if has13 {
+        extras::key_shares(&p, &mut reactions, &mut trailers).await?;
+    }
+    for r in ["bad_record_mac", "bad_key_exchange", "bad_finished"] {
         unknown.push(format!("reactions.{r}: not probed"));
     }
+
+    let mut peer_alerts = IndexMap::new();
+    if versions.iter().any(|v| v == "tls1.2") {
+        extras::after_flight(&p, &mut reactions, &mut trailers, &mut peer_alerts).await?;
+    } else {
+        unknown.push(
+            "reactions.unknown_record_type, reactions.peer_alert: probed after a TLS 1.2 \
+             flight, which this server does not send"
+                .into(),
+        );
+    }
+    let jarm = Some(extras::jarm(&p).await?);
 
     // Complete handshakes: ALPN, encrypted parts, tickets, resumption.
     let mut alpn = Alpn {
         no_overlap: Some(no_overlap),
+        no_overlap_selected,
         ..Alpn::default()
     };
+    if has13 {
+        let mut h = p.tls13(TLS13_SUITES, GROUPS, None);
+        h.set(16, alpn_body(&[UNKNOWN_PROTOCOL]));
+        alpn.no_overlap_before_retry = Some(p.send(&h).await?.reply);
+    }
     let both: Vec<&str> = [("1.3", "tls1.3"), ("1.2", "tls1.2")]
         .iter()
         .filter(|(_, n)| versions.iter().any(|v| v == n))
         .map(|(v, _)| *v)
         .collect();
     let mut sessions = Sessions::default();
+    // The first ticket of each version, to compare with tickets of other handshakes.
+    let mut first_tickets: Vec<(u16, full::Ticket)> = Vec::new();
     let mut encrypted_extensions = None;
     if both.is_empty() {
         unknown
@@ -1085,6 +1206,7 @@ pub async fn observe(
         match full {
             Some(h) => {
                 record_full13(&h, &mut sessions, &mut framing);
+                first_tickets.extend(h.tickets.first().map(|t| (0x0304u16, *t)));
                 certificates.clone_from(&h.certificates);
                 encrypted_extensions = h.encrypted_extensions.map(|list| {
                     list.into_iter()
@@ -1129,6 +1251,7 @@ pub async fn observe(
                     certificates.clone_from(&h.certificates);
                 }
                 let ticket = h.tickets.first().copied();
+                first_tickets.extend(ticket.map(|t| (0x0303u16, t)));
                 sessions.tls12_ticket_lifetime_hint = ticket.map(|t| t.lifetime);
                 sessions.tls12_ticket_len = ticket.map(|t| t.len);
                 let again = client
@@ -1163,6 +1286,8 @@ pub async fn observe(
             None => unknown.push("sessions (TLS 1.2): the complete handshake failed".into()),
         }
     }
+    sessions.ticket_key_name_len =
+        extras::key_name_len(addr, opts, env.clone(), waits, &usual, &first_tickets).await?;
     if sessions.tls13_resumption == Some(true) {
         unknown.push("sessions.tls13_ticket_use: a ticket was not offered twice".into());
         unknown.push("sessions.tls13_ticket_age_tolerance_ms: not probed".into());
@@ -1176,6 +1301,17 @@ pub async fn observe(
     }
     unknown.push("records.max_fragment: the flights seen were too small to show it".into());
     unknown.push("post_handshake: renegotiation and heartbeats are not probed".into());
+    let wait = opts.handshake_wait.unwrap_or(opts.lifetime_wait);
+    let timeouts = if wait.is_zero() {
+        unknown.push(
+            "limits.handshake_timeout_ms, limits.first_byte_timeout_ms, \
+             limits.handshake_idle_timeout_ms, reactions.timeout: not waited for"
+                .into(),
+        );
+        None
+    } else {
+        Some(extras::timeouts(&p, wait).await?)
+    };
 
     let engine = base64::engine::general_purpose::STANDARD;
     Ok(TlsObservation {
@@ -1205,6 +1341,10 @@ pub async fn observe(
         framing,
         certificates: certificates.iter().map(|c| engine.encode(c)).collect(),
         unknown,
+        jarm,
+        trailers,
+        peer_alerts,
+        timeouts,
     })
 }
 
@@ -1308,9 +1448,12 @@ fn shapes(o: &TlsObservation) -> Vec<String> {
 /// shape, under `certificates`. A field neither side observed is equal by absence: read
 /// `unknown` too.
 pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Difference> {
+    let mut candidate_times = candidate.clone();
+    extras::align_timeouts(reference, &mut candidate_times);
+    let candidate = &candidate_times;
     let value = |o: &TlsObservation| {
         let mut o = o.clone();
-        for reply in o.reactions.values_mut() {
+        for reply in o.reactions.values_mut().chain(o.peer_alerts.values_mut()) {
             // A plain HTTP answer carries the time it was given: compare what precedes it.
             if let Reply::Other { start, data } = reply {
                 if let Some(at) = start.find("Date: ") {
