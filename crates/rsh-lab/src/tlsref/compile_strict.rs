@@ -4,6 +4,10 @@
 use serde_json::{Value, json};
 
 use super::compile::{Build, plain_answer, respond};
+use super::established::{
+    CLOSE_NOTIFY, EMPTY_HANDSHAKE, FINISHED_SHORT, KEY_UPDATE, NO_RENEGOTIATION, RECORD_VERSION,
+    UPDATE_AT_ONCE, UPDATE_WITH_DATA, USER_CANCELED,
+};
 use super::strict::{PROTECTED, Strict};
 use super::wire::Reply;
 use super::{Extension, Order, TlsObservation, extras};
@@ -56,6 +60,7 @@ pub(super) fn strictness(b: &mut Build, obs: &TlsObservation) {
     plain_faults(b, s);
     sslv2(b, obs, s);
     after_flight(b, s);
+    established_connection(b, s);
     negotiation(b, obs, s);
     groups(b, obs, s);
     if s.certificate_requested == Some(true) {
@@ -516,6 +521,16 @@ fn hellos(b: &mut Build, s: &Strict) {
         "oversized_message",
         "a handshake header naming 16 MiB",
     );
+    // Its own rule only where it is told from any other malformed hello.
+    if let Some(reply @ (Reply::Alert { .. } | Reply::Closed)) = s.replies.get("empty_hello")
+        && let Some(r) = b.reaction("reactions.short_hello", "empty_hello", reply, false)
+        && b.persona
+            .get("reactions")
+            .and_then(|m| m.get("malformed_hello"))
+            != Some(&r)
+    {
+        b.put("reactions", "short_hello", r, "a ClientHello of no bytes");
+    }
 }
 
 /// An SSL 2.0 framed hello refused at version 1.2 otherwise than at version 1.0, where the
@@ -610,6 +625,105 @@ fn after_flight(b: &mut Build, s: &Strict) {
         "bad_key_share",
         "a P-256 key share that is no point of the curve",
     );
+}
+
+/// What a connection does once its handshake is complete, and the longest hello taken.
+fn established_connection(b: &mut Build, s: &Strict) {
+    if let Some(longest) = s.longest_hello {
+        b.put(
+            "limits",
+            "max_handshake_message",
+            json!(longest),
+            "the longest ClientHello a header may announce without being refused at once (the \
+             engine holds every handshake message to it)",
+        );
+    }
+    refusal(
+        b,
+        s,
+        "finished_length",
+        FINISHED_SHORT,
+        "a Finished one byte short",
+    );
+    // Both are ignored by a server still waiting.
+    for (field, probe, from) in [
+        (
+            "tls13_user_canceled",
+            USER_CANCELED,
+            "a user_canceled warning after the TLS 1.3 handshake",
+        ),
+        (
+            "tls13_empty_handshake_record",
+            EMPTY_HANDSHAKE,
+            "a protected handshake record with no content after the TLS 1.3 handshake",
+        ),
+    ] {
+        if s.replies.get(probe) == Some(&Reply::Silent) {
+            b.put("reactions", field, json!({"action": "continue"}), from);
+        } else {
+            refusal(b, s, field, probe, from);
+        }
+    }
+    match s.replies.get(CLOSE_NOTIFY) {
+        None => {}
+        Some(Reply::Alert { description: 0, .. }) => b.put(
+            "post_handshake",
+            "reply_close_notify",
+            json!(true),
+            "close_notify after the handshake was answered with one",
+        ),
+        Some(Reply::Closed | Reply::Silent) => b.put(
+            "post_handshake",
+            "reply_close_notify",
+            json!(false),
+            "close_notify after the handshake drew none",
+        ),
+        Some(_) => b.unknown.push(
+            "post_handshake.reply_close_notify: close_notify drew another alert, which a persona \
+             cannot express"
+                .into(),
+        ),
+    }
+    match s.replies.get(KEY_UPDATE) {
+        Some(Reply::Other { start, .. }) if start == UPDATE_WITH_DATA => b.put(
+            "post_handshake",
+            "key_update_reply",
+            json!("with_next_write"),
+            "KeyUpdate(update_requested) was answered with the next data and not before",
+        ),
+        // The engine's default.
+        Some(Reply::Other { start, .. }) if start == UPDATE_AT_ONCE => {}
+        None => {}
+        Some(_) => b.unknown.push(
+            "post_handshake.key_update_reply: no KeyUpdate answered one that asked for it".into(),
+        ),
+    }
+    // A server still there ignored the warning, as the engine does when nothing is said.
+    if matches!(
+        s.replies.get(NO_RENEGOTIATION),
+        Some(Reply::Alert { .. } | Reply::Closed)
+    ) {
+        refusal(
+            b,
+            s,
+            "warning_no_renegotiation",
+            NO_RENEGOTIATION,
+            "a no_renegotiation warning after the TLS 1.2 handshake that nothing asked for",
+        );
+    }
+    // A server still there took the record.
+    if matches!(
+        s.replies.get(RECORD_VERSION),
+        Some(Reply::Alert { .. } | Reply::Closed)
+    ) {
+        refusal(
+            b,
+            s,
+            "established_record_version",
+            RECORD_VERSION,
+            "a record of another version after the TLS 1.2 handshake",
+        );
+    }
 }
 
 fn negotiation(b: &mut Build, obs: &TlsObservation, s: &Strict) {

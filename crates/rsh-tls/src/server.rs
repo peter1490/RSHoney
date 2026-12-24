@@ -452,21 +452,27 @@ async fn run<S: rsh_base::Io>(
         let message = record.get(2..).unwrap_or(&[]);
         // There is no record header: what is answered before a version is chosen carries the
         // hello's, or 0x0303 when that is none a record can have.
-        let claimed = message
+        let stated = message
             .get(1..3)
             .and_then(|v| v.try_into().ok())
-            .map(u16::from_be_bytes);
-        conn.hello_version = claimed.filter(|v| (0x0300..=0x0303).contains(v));
-        conn.client_record_version = Some(
-            claimed
-                .filter(|v| (0x0300..=0x0303).contains(v))
-                .unwrap_or(0x0303),
-        );
-        let ch = ClientHelloInfo::parse_sslv2(message).map_err(|reason| {
+            .map(u16::from_be_bytes)
+            .filter(|v| (0x0300..=0x0303).contains(v));
+        conn.client_record_version = Some(stated.unwrap_or(0x0303));
+        // As for a hello in records: one that is not taken apart states no version.
+        conn.hello_version = persona
+            .records
+            .unread_hello_alert_version
+            .map(|v| v.0)
+            .or(stated);
+        let ch = ClientHelloInfo::parse_sslv2(message).map_err(|refused| {
+            if refused.taken_apart {
+                conn.hello_version = stated;
+            }
             // The cipher spec length follows the type and the version.
             let no_suites = message.get(3..5) == Some(&[0, 0]);
-            malformed(persona, reason, no_suites)
+            malformed(persona, refused.reason, no_suites)
         })?;
+        conn.hello_version = stated;
         check_framing(persona, &ch)?;
         conn.client_hello = Some(Box::new(ch.clone()));
         let version = choose_version(persona, &ch)?;
@@ -532,13 +538,28 @@ async fn run<S: rsh_base::Io>(
     conn.client_hello_raw = Some(raw.clone());
     let record_version = conn.client_record_version.unwrap_or(0);
     let body = raw.get(4..).unwrap_or(&[]);
-    conn.hello_version = body
-        .get(..2)
-        .and_then(|v| v.try_into().ok())
-        .map(u16::from_be_bytes);
-    let ch = parse_hello(persona, body, record_version)?;
+    // What an alert states from here on under `RecordVersionRule::ClientHello`: the hello's
+    // version, once it has been taken apart. A header cannot state more than TLS 1.2.
+    let stated = match body.get(..2) {
+        Some(&[major, minor]) => Some(u16::from_be_bytes([major, minor]).min(0x0303)),
+        _ => None,
+    };
+    // Where the persona names no version for an unread hello, the hello's serves at once.
+    if conn.hello_version.is_none() {
+        conn.hello_version = stated;
+    }
+    let ch = match parse_hello(persona, body, record_version) {
+        Ok(ch) => ch,
+        Err((fail, taken_apart)) => {
+            if taken_apart {
+                conn.hello_version = stated.or(conn.hello_version);
+            }
+            return Err(fail);
+        }
+    };
     conn.client_hello = Some(Box::new(ch.clone()));
     check_framing(persona, &ch)?;
+    conn.hello_version = stated.or(conn.hello_version);
 
     let version = choose_version(persona, &ch)?;
     check_oddities(conn, &ch, version)?;
@@ -641,16 +662,27 @@ fn malformed(persona: &TlsPersona, reason: HelloError, no_suites: bool) -> Fail 
     Fail::react(TlsErrorKind::MalformedHello { reason }, reaction)
 }
 
-/// Parses a ClientHello body as the persona reads it, first or after a HelloRetryRequest.
+/// Parses a ClientHello body as the persona reads it, first or after a HelloRetryRequest. A
+/// refusal says whether the hello had been taken apart ([`Refused::taken_apart`]).
 pub(crate) fn parse_hello(
     persona: &TlsPersona,
     body: &[u8],
     record_version: u16,
-) -> Result<ClientHelloInfo, Fail> {
+) -> Result<ClientHelloInfo, (Fail, bool)> {
     let recognised = (persona.reactions.duplicate_unknown_extension == Some(Reaction::Continue))
         .then_some(persona.recognised_extensions.as_slice());
-    ClientHelloInfo::parse_with(body, record_version, recognised)
-        .map_err(|reason| malformed(persona, reason, lists_no_suite(body)))
+    ClientHelloInfo::parse_with(body, record_version, recognised).map_err(|refused| {
+        let fail = match &persona.reactions.short_hello {
+            Some(reaction) if body.len() < 2 => Fail::react(
+                TlsErrorKind::MalformedHello {
+                    reason: refused.reason,
+                },
+                reaction,
+            ),
+            _ => malformed(persona, refused.reason, lists_no_suite(body)),
+        };
+        (fail, refused.taken_apart)
+    })
 }
 
 /// `reactions.trailing_hello_bytes` and `reactions.refused_extension`: what is wrong with the

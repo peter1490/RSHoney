@@ -604,6 +604,23 @@ impl Default for SniRules {
     }
 }
 
+/// When the answer to `KeyUpdate(update_requested)` goes out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyUpdateReply {
+    /// As soon as the request is read.
+    #[default]
+    AtOnce,
+    /// Before the next data the server writes (OpenSSL).
+    WithNextWrite,
+}
+
+impl KeyUpdateReply {
+    fn is_at_once(&self) -> bool {
+        *self == Self::AtOnce
+    }
+}
+
 /// When the `server_name` extension is acknowledged.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -611,7 +628,8 @@ pub enum SniAck {
     /// Only when the name matched an identity entry.
     #[default]
     Matched,
-    /// Whenever the client sent a name.
+    /// Whenever the client sent a name, one with a space or bytes beyond printable ASCII
+    /// included (not one with a NUL).
     Any,
 }
 
@@ -900,9 +918,13 @@ pub struct PostHandshakeRules {
     /// Heartbeat requests (content type 24).
     #[serde(default)]
     pub heartbeat: HeartbeatRule,
-    /// Answer the client's `close_notify` with our own.
+    /// Answer the client's `close_notify` with our own. False: a client that has ended its
+    /// side, by `close_notify` or without, is sent none, on shutdown either.
     #[serde(default = "yes")]
     pub reply_close_notify: bool,
+    /// When a `KeyUpdate` that asks for one of ours is answered (TLS 1.3).
+    #[serde(default, skip_serializing_if = "KeyUpdateReply::is_at_once")]
+    pub key_update_reply: KeyUpdateReply,
     /// Ask the client, once per connection, to renegotiate (TLS ≤ 1.2). Sent only if the
     /// handshake bound the connection (RFC 5746) or `client_renegotiation` is `any`, and
     /// within `limits.max_renegotiations`; the renegotiation it causes is performed whatever
@@ -918,6 +940,7 @@ impl Default for PostHandshakeRules {
             client_renegotiation: RenegotiationPolicy::default(),
             heartbeat: HeartbeatRule::default(),
             reply_close_notify: true,
+            key_update_reply: KeyUpdateReply::default(),
             hello_request: None,
         }
     }
@@ -1203,6 +1226,9 @@ pub struct Reactions {
     /// `malformed_hello`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_cipher_list: Option<Reaction>,
+    /// A ClientHello of fewer than the two bytes of its version. Unset: `malformed_hello`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub short_hello: Option<Reaction>,
     /// First bytes that are no TLS record and begin with one of the rule's prefixes get that
     /// rule's reaction instead of `not_tls`; the first matching rule wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1350,6 +1376,14 @@ pub struct Reactions {
     /// chosen it. Unset or `continue`: accepted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_version_change: Option<Reaction>,
+    /// The same for a protected record after a TLS ≤ 1.2 handshake. Unset or `continue`: the
+    /// version is not compared, and the record is opened with the one its header names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established_record_version: Option<Reaction>,
+    /// TLS ≤ 1.2: a warning-level `no_renegotiation` alert after the handshake when no
+    /// renegotiation was asked for. Unset or `continue`: ignored, as other warnings are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning_no_renegotiation: Option<Reaction>,
 }
 
 impl Reactions {
@@ -1388,6 +1422,7 @@ impl Default for Reactions {
             timeout: r_close(),
             renegotiation_info_mismatch: r_handshake_failure(),
             empty_cipher_list: None,
+            short_hello: None,
             not_tls_prefixed: Vec::new(),
             first_record_unknown_type: None,
             unknown_record_type: None,
@@ -1426,6 +1461,8 @@ impl Default for Reactions {
             malformed_alert: None,
             unknown_alert_level: None,
             record_version_change: None,
+            established_record_version: None,
+            warning_no_renegotiation: None,
         }
     }
 }
@@ -2138,6 +2175,7 @@ impl TlsPersona {
                 ),
                 ("reactions.tls13_user_canceled", &r.tls13_user_canceled),
                 ("reactions.finished_length", &r.finished_length),
+                ("reactions.short_hello", &r.short_hello),
                 ("reactions.empty_cipher_list", &r.empty_cipher_list),
                 ("reactions.unlisted_key_share", &r.unlisted_key_share),
                 ("reactions.ssl3_hello", &r.ssl3_hello),
@@ -2159,6 +2197,14 @@ impl TlsPersona {
                 ("reactions.malformed_alert", &r.malformed_alert),
                 ("reactions.unknown_alert_level", &r.unknown_alert_level),
                 ("reactions.record_version_change", &r.record_version_change),
+                (
+                    "reactions.established_record_version",
+                    &r.established_record_version,
+                ),
+                (
+                    "reactions.warning_no_renegotiation",
+                    &r.warning_no_renegotiation,
+                ),
             ]
             .into_iter()
             .filter_map(|(n, r)| Some((n, r.as_ref()?))),

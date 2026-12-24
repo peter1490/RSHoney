@@ -35,6 +35,9 @@ pub(crate) struct StoredSession {
     pub ticket13: Option<Ticket13>,
     /// Unix time the session was created, from the environment.
     pub created: u64,
+    /// The `max_fragment_length` code the server acknowledged: it belongs to the session
+    /// (RFC 6066 §4), whatever the hello that resumes it offers.
+    pub max_fragment: Option<u8>,
     /// SNI of the original handshake (RFC 6066 §3: resumption requires the same name).
     pub sni: Option<String>,
 }
@@ -238,6 +241,7 @@ mod tests {
             ems: true,
             ticket13: None,
             created: 0,
+            max_fragment: None,
             sni: Some("a".repeat(sni_len)),
         }
     }

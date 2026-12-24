@@ -307,6 +307,8 @@ pub(crate) struct Peer<S> {
     /// An SSL 2.0-compatible ClientHello message to send instead of the next hello's
     /// encoding; the hello passed with it must describe the same offer.
     pub sslv2: Option<Vec<u8>>,
+    /// The application traffic secrets of a TLS 1.3 connection, the client's first.
+    app13: Option<(u16, Vec<u8>, Vec<u8>)>,
 }
 
 /// What a TLS 1.3 handshake does wrong, for the record-boundary and key tests.
@@ -373,6 +375,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
             faults: Faults13::default(),
             faults12: Faults12::default(),
             sslv2: None,
+            app13: None,
+        }
+    }
+
+    /// Moves the client's write keys (or its read keys) on, as a `KeyUpdate` does.
+    pub(crate) fn update_keys(&mut self, write: bool) {
+        let (suite, client, server) = self.app13.as_mut().expect("a TLS 1.3 connection");
+        let info = suites::lookup(*suite).expect("suite");
+        let secret = if write { client } else { server };
+        let len = info.prf.output_len();
+        *secret = hkdf_expand_label(info.prf, secret, b"traffic upd", &[], len);
+        let state = traffic_state(info.prf, info.bulk, secret).expect("keys");
+        if write {
+            self.write = state;
+        } else {
+            self.read = state;
         }
     }
 
@@ -959,6 +977,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Peer<S> {
         transcript.extend(&fin);
         self.write = state(&app.client)?;
         self.read = state(&app.server)?;
+        self.app13 = Some((suite.code, app.client.clone(), app.server.clone()));
         // Resumption master secret (RFC 8446 §7.1).
         let derived = derive_secret(hash, &hs_secret, b"derived", &hash.hash(&[]));
         let master = hkdf_extract(hash, &derived, &vec![0u8; hash.output_len()]);

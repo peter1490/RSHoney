@@ -2,8 +2,10 @@
 reference: lab/refs/phpmyadmin-5.2.3
 variant: a
 image: "phpmyadmin:5.2.3-apache@sha256:71ef851deb993e6afa458affe78990e7326cd5fdd5fae2d283121a0d5d26fc65, with mod_ssl enabled and lab/refs/phpmyadmin-5.2.3/conf/tls.conf (the image serves plain HTTP only)"
-address: "127.0.0.1:18311"   # the lab gateway, byte for byte
-observed_at: "2026-12-24T01:51:24Z"
+address: "127.0.0.1:29108"   # a second copy of the reference (same image and configuration files) behind the lab's gateway script
+observed_at: "2026-12-24T20:01:23Z"
 tool: "rsh-lab 0.1.0"
-command: "rsh-lab tls --addr 127.0.0.1:18311 --sni db.northwind-trading.example --name phpmyadmin-5.2.3 --lifetime-wait 400 --out profiles/tls/phpmyadmin/5.2.3"
+command: "rsh-lab tls --addr 127.0.0.1:29108 --sni db.northwind-trading.example --name phpmyadmin-5.2.3 --lifetime-wait 400 --out <directory>"   # its four files were then copied here
 platform: x86_64
+retake_for_after_the_handshake_2026-12-24:   # later the same day, against the same images
+  - "added by new probes: what follows a complete handshake (a Finished a byte short, user_canceled, an empty handshake record, KeyUpdate, close_notify, a no_renegotiation warning, a record of another version), server_name with a space, the longest ClientHello a header may announce, and a ClientHello of no bytes"

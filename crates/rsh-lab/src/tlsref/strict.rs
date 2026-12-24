@@ -10,7 +10,10 @@ use rsh_tls::probe::{ClientShare, FirstFlight, read_first_flight};
 use serde::{Deserialize, Serialize};
 
 use super::wire::{self, Exchange, Hello, Reply, list16, sni_body, vec16};
-use super::{Extension, LEGACY_SUITES, MAX_FRAGMENT_LENGTH, Order, Prober, TLS13_SUITES, extras};
+use super::{
+    Answer, Extension, LEGACY_SUITES, MAX_FRAGMENT_LENGTH, Order, Prober, TLS13_SUITES,
+    established, extras,
+};
 use crate::error::LabError;
 
 /// Elliptic-curve groups a TLS 1.2 key exchange can use.
@@ -54,6 +57,13 @@ pub struct Strict {
     /// A `server_name` whose host name is empty was acknowledged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub empty_name_acknowledged: Option<bool>,
+    /// The same for a host name with a space in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unprintable_name_acknowledged: Option<bool>,
+    /// The longest ClientHello that a header may announce without being refused at once.
+    /// Absent where the longest a header can name was waited for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub longest_hello: Option<u32>,
     /// The extension types a second copy of which was refused, asked only where a second copy
     /// of an unknown type passed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,7 +167,7 @@ fn any_share(group: u16, env: &dyn Env) -> Option<Vec<u8>> {
 
 impl Prober {
     /// A TLS 1.3 hello offering `groups` with the shares `entries`.
-    fn shares(&self, groups: &[u16], entries: &[Vec<u8>]) -> Hello {
+    pub(super) fn shares(&self, groups: &[u16], entries: &[Vec<u8>]) -> Hello {
         let mut h = self.tls13(TLS13_SUITES, groups, None);
         let list: Vec<u8> = entries.iter().flatten().copied().collect();
         h.set(51, vec16(&list));
@@ -217,7 +227,43 @@ pub(super) async fn observe(
                 .into(),
         );
     }
+    out.longest_hello = longest_hello(p).await?;
+    established::observe(p, seen, &mut out).await?;
     Ok(out)
+}
+
+/// Whether a header announcing a ClientHello of `length` bytes is refused before any of them
+/// arrives.
+async fn refused_at(p: &Prober, length: u32) -> Result<bool, LabError> {
+    let mut start = vec![1];
+    start.extend_from_slice(length.to_be_bytes().get(1..).unwrap_or(&[0; 3]));
+    start.extend_from_slice(&[3, 3]);
+    let waited = wire::patience(
+        p.addr,
+        &wire::record(wire::HANDSHAKE, 0x0301, &start),
+        &[],
+        p.waits.idle,
+        p.waits.idle.saturating_mul(2),
+        p.waits,
+    )
+    .await?;
+    Ok(waited.closed_after.is_some() || !waited.answer.data.is_empty())
+}
+
+async fn longest_hello(p: &Prober) -> Result<Option<u32>, LabError> {
+    let (mut taken, mut refused) = (1u32 << 10, (1u32 << 24) - 1);
+    if !refused_at(p, refused).await? || refused_at(p, taken).await? {
+        return Ok(None);
+    }
+    while refused.saturating_sub(taken) > 1 {
+        let middle = taken.midpoint(refused);
+        if refused_at(p, middle).await? {
+            refused = middle;
+        } else {
+            taken = middle;
+        }
+    }
+    Ok(Some(taken))
 }
 
 async fn ask(p: &Prober, out: &mut Strict, name: &str, bytes: &[u8]) -> Result<(), LabError> {
@@ -265,6 +311,11 @@ async fn plain(p: &Prober, out: &mut Strict) -> Result<(), LabError> {
         (
             "oversized_message",
             wire::record(wire::HANDSHAKE, 0x0301, &[1, 0xff, 0xff, 0xff, 0]),
+        ),
+        // Too short even for its version.
+        (
+            "empty_hello",
+            wire::record(wire::HANDSHAKE, 0x0301, &[1, 0, 0, 0]),
         ),
     ] {
         ask(p, out, name, &bytes).await?;
@@ -426,12 +477,15 @@ async fn negotiation(
     }
     let mut h = p.legacy(code, LEGACY_SUITES);
     h.set(0, vec16(&[0, 0, 0]));
-    let a = p.send(&h).await?;
-    out.empty_name_acknowledged = a
-        .flight
-        .server_hello
-        .as_ref()
-        .map(|sh| sh.extensions.iter().any(|e| e.ext_type.0 == 0));
+    let named = |a: &Answer| {
+        a.flight
+            .server_hello
+            .as_ref()
+            .map(|sh| sh.extensions.iter().any(|e| e.ext_type.0 == 0))
+    };
+    out.empty_name_acknowledged = named(&p.send(&h).await?);
+    h.set(0, sni_body("no such host"));
+    out.unprintable_name_acknowledged = named(&p.send(&h).await?);
     // The same, at version 1.2, in SSL 2.0 framing: RSA suites and a 16-byte challenge.
     let mut sslv2 = vec![0x80, 0x25, 1, 3, 3, 0, 0x0c, 0, 0, 0, 0x10];
     for suite in [[0u8, 0, 0x2f], [0, 0, 0x35], [0, 0, 0x9c], [0, 0, 0x9d]] {

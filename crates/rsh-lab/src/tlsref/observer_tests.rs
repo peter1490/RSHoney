@@ -111,7 +111,11 @@ async fn serve(persona: TlsPersona) -> SocketAddr {
                     accept_with(stream, &persona, &identity, env.as_ref(), &options).await
                 {
                     let mut buf = [0u8; 256];
-                    while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                    while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {
+                        if tls.write_all(b"\r\n").await.is_err() || tls.flush().await.is_err() {
+                            break;
+                        }
+                    }
                     let _ = tls.shutdown().await;
                 }
             });
@@ -280,6 +284,69 @@ async fn what_the_observer_asks_one_question_at_a_time_is_observed_and_compiled_
         fields.iter().all(|f| *f == "certificates"),
         "{differences:#?}"
     );
+}
+
+/// What a connection does after its handshake, and the longest hello taken: asked of a
+/// server that differs from the engine's defaults in each, and of one that does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_follows_a_handshake_is_observed_and_compiled_back() {
+    let env: Arc<dyn Env> = Arc::new(SystemEnv::new());
+    for particular in [true, false] {
+        let mut p = serde_json::to_value(persona(true)).unwrap();
+        let alert = |d: u8| serde_json::json!({"action": "alert", "description": d});
+        if particular {
+            p["post_handshake"]["reply_close_notify"] = false.into();
+            p["post_handshake"]["key_update_reply"] = "with_next_write".into();
+            p["reactions"]["tls13_user_canceled"] = serde_json::json!({"action": "continue"});
+            p["reactions"]["tls13_empty_handshake_record"] = alert(10);
+            p["reactions"]["finished_length"] = alert(50);
+            p["reactions"]["warning_no_renegotiation"] = alert(40);
+            p["reactions"]["established_record_version"] = alert(70);
+            p["reactions"]["short_hello"] = alert(47);
+            p["limits"]["max_handshake_message"] = 100_000.into();
+        }
+        let reference: TlsPersona = serde_json::from_value(p).unwrap();
+        reference.validate().unwrap();
+        let addr = serve(reference.clone()).await;
+        let opts = options();
+        let o = observe(addr, &opts, env.clone()).await.unwrap();
+        let compiled = compile::compile(&o, "illustrative-compiled").unwrap();
+        let c = &compiled.persona;
+        assert_eq!(
+            c.post_handshake.reply_close_notify,
+            reference.post_handshake.reply_close_notify
+        );
+        assert_eq!(
+            c.post_handshake.key_update_reply,
+            reference.post_handshake.key_update_reply
+        );
+        let (got, want) = (&c.reactions, &reference.reactions);
+        assert_eq!(got.warning_no_renegotiation, want.warning_no_renegotiation);
+        assert_eq!(got.short_hello, want.short_hello);
+        assert_eq!(
+            got.established_record_version,
+            want.established_record_version
+        );
+        assert_eq!(
+            c.limits.max_handshake_message,
+            reference.limits.max_handshake_message
+        );
+        if particular {
+            assert_eq!(got.tls13_user_canceled, want.tls13_user_canceled);
+            assert_eq!(
+                got.tls13_empty_handshake_record,
+                want.tls13_empty_handshake_record
+            );
+            assert_eq!(got.finished_length, want.finished_length);
+        }
+        // Whatever was not set is compiled to what the engine does without it.
+        let (_, differences) = compile::check(c, &o, &opts, env.clone()).await.unwrap();
+        let fields: Vec<&str> = differences.iter().map(|d| d.field.as_str()).collect();
+        assert!(
+            fields.iter().all(|f| *f == "certificates"),
+            "particular {particular}: {differences:#?}"
+        );
+    }
 }
 
 /// An observation made before a question was asked says nothing about its answer.

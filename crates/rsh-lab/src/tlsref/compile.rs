@@ -478,12 +478,19 @@ fn timeouts(b: &mut Build, t: &Timeouts) {
         ));
         return;
     }
+    // Plain bytes are one answer when their first reply is (see [`first_reply`]).
     let reaction = match answers.first() {
         None => Some(json!({"action": "close"})),
-        Some(first) if answers.iter().all(|a| a == first) => match plain_answer(first) {
-            Some(bytes) => Some(respond(&bytes)),
-            None => b.reaction("reactions.timeout", "timeout", first, false),
-        },
+        Some(first)
+            if answers.iter().all(|a| {
+                a == first || plain_answer(a).is_some_and(|x| plain_answer(first) == Some(x))
+            }) =>
+        {
+            match plain_answer(first) {
+                Some(bytes) => Some(respond(&bytes)),
+                None => b.reaction("reactions.timeout", "timeout", first, false),
+            }
+        }
         Some(_) => {
             b.unknown
                 .push("reactions.timeout: the answers on giving up differed".into());
@@ -1186,7 +1193,13 @@ pub async fn check(
                     accept_with(stream, &persona, &identity, env.as_ref(), &options).await
                 {
                     let mut buf = [0u8; 1024];
-                    while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {}
+                    // Whatever is sent is answered, as a service behind TLS answers: some
+                    // probes look at what comes before the answer.
+                    while matches!(tls.read(&mut buf).await, Ok(n) if n > 0) {
+                        if tls.write_all(b"\r\n").await.is_err() || tls.flush().await.is_err() {
+                            break;
+                        }
+                    }
                     let _ = tls.shutdown().await;
                 }
             });

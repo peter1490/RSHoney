@@ -20,7 +20,8 @@ use crate::hexser;
 use crate::identity::ServerIdentity;
 use crate::negotiate as neg;
 use crate::persona::{
-    HeartbeatRule, PostHandshakeRules, Reaction, Reactions, RenegotiationPolicy, TlsPersona,
+    HeartbeatRule, KeyUpdateReply, PostHandshakeRules, Reaction, Reactions, RenegotiationPolicy,
+    TlsPersona,
 };
 use crate::record::{DirState, RecordError};
 use crate::server::{Established, Tls13Keys};
@@ -209,6 +210,10 @@ pub struct TlsStream<S> {
     drbg: Drbg,
     read_closed: bool,
     write_closed: bool,
+    /// The peer has ended its side, by `close_notify` or by the end of its stream.
+    peer_ended: bool,
+    /// The peer asked for new keys: the `KeyUpdate` goes before the next data written.
+    key_update_due: bool,
     failed: Option<String>,
     warnings: u32,
     empty: u32,
@@ -301,6 +306,8 @@ impl<S: rsh_base::Io> TlsStream<S> {
             drbg,
             read_closed: false,
             write_closed: false,
+            peer_ended: false,
+            key_update_due: false,
             failed: None,
             warnings: 0,
             empty: 0,
@@ -383,6 +390,14 @@ impl<S> TlsStream<S> {
         };
         let len = usize::from(u16::from_be_bytes([l0, l1]));
         let known = (content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype);
+        // Judged by the header, before the type and before the record is opened.
+        let version = u16::from_be_bytes([vmaj, vmin]);
+        if self.version <= 0x0303 && version != self.version {
+            self.rule(
+                &self.reactions.established_record_version,
+                "record version changed",
+            )?;
+        }
         if !known || vmaj != 3 {
             if vmaj == 3 {
                 self.rule(&self.reactions.unknown_record_type, "unknown record type")?;
@@ -410,7 +425,6 @@ impl<S> TlsStream<S> {
         if self.version >= 0x0304 && ctype != content::APPLICATION_DATA {
             self.rule(&self.reactions.tls13_plaintext_record, "unprotected record")?;
         }
-        let version = u16::from_be_bytes([vmaj, vmin]);
         let (inner, data) = match self.read.open_record(ctype, version, body) {
             Ok(v) => v,
             Err(RecordError::BadMac) => {
@@ -498,14 +512,21 @@ impl<S> TlsStream<S> {
         if *desc == 0 {
             self.abandon_renegotiation("close_notify during the renegotiation");
             self.read_closed = true;
+            self.peer_ended = true;
             if self.rules.reply_close_notify && !self.write_closed {
                 self.write_closed = true;
                 let _ = self.seal(content::ALERT, &[level::WARNING, 0]);
             }
             return Ok(());
         }
-        // no_renegotiation: the client declines our HelloRequest.
+        // no_renegotiation: the client declines our HelloRequest, or says so unasked.
         if *lvl == level::WARNING && *desc == 100 {
+            if self.version < 0x0304 && !self.reneg.requested {
+                self.rule(
+                    &self.reactions.warning_no_renegotiation,
+                    "unsolicited no_renegotiation",
+                )?;
+            }
             self.reneg.requested = false;
         }
         let mut ignored = *lvl == level::WARNING && self.version < 0x0304;
@@ -588,6 +609,25 @@ impl<S> TlsStream<S> {
         }
     }
 
+    /// Sends a due `KeyUpdate` and moves the write keys on.
+    fn send_key_update(&mut self) -> Result<(), StreamFail> {
+        if !std::mem::take(&mut self.key_update_due) {
+            return Ok(());
+        }
+        let failed = || StreamFail {
+            message: "key update failed".to_owned(),
+            alert: Some((level::FATAL, 80)),
+        };
+        self.seal(content::HANDSHAKE, &[hs::KEY_UPDATE, 0, 0, 1, 0])
+            .map_err(|_| failed())?;
+        let keys = self.tls13.as_mut().ok_or_else(failed)?;
+        let len = keys.hash.output_len();
+        keys.server_secret =
+            hkdf_expand_label(keys.hash, &keys.server_secret, b"traffic upd", &[], len);
+        self.write = traffic_state(keys.hash, keys.bulk, &keys.server_secret).ok_or_else(failed)?;
+        Ok(())
+    }
+
     fn on_handshake(&mut self, typ: u8, msg: Vec<u8>) -> Result<(), StreamFail> {
         let unexpected = self.reactions.unexpected_message.clone();
         let body = msg.get(4..).unwrap_or(&[]);
@@ -626,25 +666,9 @@ impl<S> TlsStream<S> {
                 }
             }
             if request && !self.write_closed {
-                let msg = [hs::KEY_UPDATE, 0, 0, 1, 0];
-                if self.seal(content::HANDSHAKE, &msg).is_err() {
-                    return Err(StreamFail {
-                        message: "key update failed".to_owned(),
-                        alert: Some((2, 80)),
-                    });
-                }
-                if let Some(keys) = self.tls13.as_mut() {
-                    keys.server_secret =
-                        hkdf_expand_label(keys.hash, &keys.server_secret, b"traffic upd", &[], len);
-                    match traffic_state(hash, bulk, &keys.server_secret) {
-                        Some(s) => self.write = s,
-                        None => {
-                            return Err(StreamFail {
-                                message: "key update failed".to_owned(),
-                                alert: Some((2, 80)),
-                            });
-                        }
-                    }
+                self.key_update_due = true;
+                if self.rules.key_update_reply == KeyUpdateReply::AtOnce {
+                    self.send_key_update()?;
                 }
             }
             return Ok(());
@@ -935,6 +959,12 @@ impl<S> TlsStream<S> {
                 }
                 Out::SetRead(s) => self.read = s,
                 Out::Flush => self.pack_pending()?,
+                Out::FragmentLength(code) => {
+                    if let Some(limit) = code.map(crate::negotiate::max_fragment_size) {
+                        self.hs_fragment = self.hs_fragment.min(limit);
+                        self.max_fragment = self.max_fragment.min(limit);
+                    }
+                }
             }
         }
         self.pack_pending()
@@ -1079,6 +1109,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<S> {
                 // EOF without close_notify (truncation); report end of stream.
                 this.abandon_renegotiation("connection closed during the renegotiation");
                 this.read_closed = true;
+                this.peer_ended = true;
                 return Poll::Ready(Ok(()));
             }
             this.rbuf.extend_from_slice(rb.filled());
@@ -1107,6 +1138,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(this.max_fragment);
+        if let Err(f) = this.send_key_update() {
+            return Poll::Ready(Err(this.fail(f, cx)));
+        }
         if this
             .seal(content::APPLICATION_DATA, buf.get(..n).unwrap_or(&[]))
             .is_err()
@@ -1128,7 +1162,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
         if !this.write_closed {
             this.abandon_renegotiation("closed by the server during the renegotiation");
             this.write_closed = true;
-            let _ = this.seal(content::ALERT, &[level::WARNING, 0]);
+            // A server that does not answer a close_notify sends none afterwards either.
+            if this.rules.reply_close_notify || !this.peer_ended {
+                let _ = this.seal(content::ALERT, &[level::WARNING, 0]);
+            }
         }
         ready!(this.poll_drain(cx, Side::Write, false))?;
         this.writers.register(Side::Write, cx.waker());

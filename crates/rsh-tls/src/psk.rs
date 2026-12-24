@@ -143,6 +143,8 @@ pub(crate) struct Accepted {
     pub psk: Vec<u8>,
     /// When the full handshake behind this ticket was, Unix milliseconds.
     pub origin_ms: u64,
+    /// The `max_fragment_length` code of the session the ticket stands for.
+    pub max_fragment: Option<u8>,
 }
 
 /// What [`select`] looks at.
@@ -265,6 +267,7 @@ pub(crate) fn select(offer: &Offer<'_>) -> Result<Option<Accepted>, Fail> {
             index: u16::try_from(index).map_err(|_| bad())?,
             psk: session.master,
             origin_ms: ticket.origin_ms,
+            max_fragment: session.max_fragment,
         }));
     }
     Ok(None)

@@ -1,5 +1,5 @@
 name: nginx-1.28.3
-description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-24T14:48:03Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "www.northwind-trading.example" on 2026-12-24T19:55:29Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -224,7 +224,8 @@ post_handshake:
     linger_ms: 0
   client_renegotiation: refuse
   heartbeat: ignore
-  reply_close_notify: true
+  reply_close_notify: false
+  key_update_reply: with_next_write
   hello_request: null
 reactions:
   not_tls:
@@ -368,6 +369,18 @@ reactions:
     action: continue
   tls13_plaintext_alert:
     action: continue
+  tls13_empty_handshake_record:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  tls13_user_canceled:
+    action: continue
+  finished_length:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
   ssl3_hello:
     action: alert
     level: 2
@@ -494,10 +507,20 @@ reactions:
     level: 2
     description: protocol_version
     linger_ms: 0
+  established_record_version:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  warning_no_renegotiation:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
 limits:
   handshake_timeout_ms: 60000
   max_record_len: 18432
-  max_handshake_message: 65536
+  max_handshake_message: 131396
   max_handshake_records: 512
   max_empty_records: 32
   max_warning_alerts: 32

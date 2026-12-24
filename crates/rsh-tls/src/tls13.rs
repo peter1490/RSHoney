@@ -1,6 +1,8 @@
 //! TLS 1.3 server handshake (RFC 8446): (EC)DHE, optional HelloRetryRequest, and PSK
 //! resumption (`psk_dhe_ke`) when the persona asks for it. 0-RTT is refused.
 
+use std::collections::HashSet;
+
 use crate::codec::{Writer, handshake_message};
 use crate::codes::ExtensionType;
 use crate::codes::{content, ext, hs};
@@ -103,7 +105,7 @@ pub(crate) fn traffic_state(hash: HashAlg, bulk: Bulk, secret: &[u8]) -> Option<
     })
 }
 
-enum GroupDecision {
+pub(crate) enum GroupDecision {
     /// Use the client's share for this group.
     Share(u16),
     /// Ask for this group with a HelloRetryRequest.
@@ -111,7 +113,7 @@ enum GroupDecision {
     None,
 }
 
-fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
+pub(crate) fn decide_group(persona: &TlsPersona, ch: &ClientHelloInfo) -> GroupDecision {
     if !persona.group_tuples.is_empty() {
         return decide_by_tuples(persona, ch);
     }
@@ -207,16 +209,16 @@ fn check_hello(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
 }
 
 /// `reactions.unlisted_key_share`.
-fn check_key_shares(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
+pub(crate) fn check_key_shares(persona: &TlsPersona, ch: &ClientHelloInfo) -> Result<(), Fail> {
     match &persona.reactions.unlisted_key_share {
-        Some(reaction)
-            if *reaction != Reaction::Continue
-                && ch
-                    .key_shares
-                    .iter()
-                    .any(|k| !ch.supported_groups.contains(&k.group)) =>
-        {
-            Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction))
+        Some(reaction) if *reaction != Reaction::Continue => {
+            // Both lists are the client's: a set, so that the work is their sum.
+            let listed: HashSet<u16> = ch.supported_groups.iter().map(|g| g.0).collect();
+            if ch.key_shares.iter().all(|k| listed.contains(&k.group.0)) {
+                Ok(())
+            } else {
+                Err(Fail::react(TlsErrorKind::BadKeyExchange, reaction))
+            }
         }
         _ => Ok(()),
     }
@@ -382,7 +384,8 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
             };
             let record_version = conn.client_record_version.unwrap_or(0x0301);
             let ch2 =
-                crate::server::parse_hello(persona, raw2.get(4..).unwrap_or(&[]), record_version)?;
+                crate::server::parse_hello(persona, raw2.get(4..).unwrap_or(&[]), record_version)
+                    .map_err(|(fail, _)| fail)?;
             conn.early_data_budget = 0;
             conn.client_hello = Some(Box::new(ch2.clone()));
             conn.client_hello_raw = Some(raw2.clone());
@@ -529,17 +532,25 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
         .as_ref()
         .and(persona.encrypted_extensions_resumption.as_deref())
         .unwrap_or(&persona.encrypted_extensions);
-    let mfl = neg::max_fragment_code(&ch).filter(|_| {
-        ee_rules
-            .iter()
-            .any(|r| r.ext_type.0 == ext::MAX_FRAGMENT_LENGTH)
-    });
+    // A resumed session keeps the length it was made with: the hello's counts for nothing.
+    let carried = resumption.as_ref().map(|r| r.max_fragment);
+    let mfl = carried
+        .unwrap_or_else(|| neg::max_fragment_code(&ch))
+        .filter(|_| {
+            ee_rules
+                .iter()
+                .any(|r| r.ext_type.0 == ext::MAX_FRAGMENT_LENGTH)
+        });
+    if carried.is_some() {
+        conn.resume_fragment_length(mfl);
+    }
     let rsl = neg::client_record_size_limit(&ch).filter(|_| {
         ee_rules
             .iter()
             .any(|r| r.ext_type.0 == ext::RECORD_SIZE_LIMIT)
     });
-    let ee_exts = neg::build_extensions(ee_rules, &ch, |rule| {
+    let carried_type = carried.flatten().map(|_| ext::MAX_FRAGMENT_LENGTH);
+    let ee_exts = neg::build_extensions_carrying(ee_rules, &ch, carried_type, |rule| {
         let data = rule.data.clone();
         match rule.ext_type.0 {
             ext::SERVER_NAME => neg::acknowledges_name(persona, &ch, sni_matched).then(Vec::new),
@@ -799,6 +810,7 @@ pub(crate) async fn handshake<S: rsh_base::Io>(
                         origin_ms,
                     }),
                     created: rsh_base::unix_seconds(env),
+                    max_fragment: mfl,
                     sni: ch.sni.clone(),
                 },
             );

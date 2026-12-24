@@ -68,6 +68,9 @@ ServerHelloSummary::{parse, extension_types, ja3s_string, ja3s, ja4s};
 
 // JARM-style probes (lab and tests).
 probe::{jarm_style_probes, build_client_hello, probe_result, jarm_style_raw};
+// A TLS 1.3 observer client for the lab: it reads the server's flight and hands over the keys,
+// so that what follows can be sent wrongly on purpose.
+probe::{ClientShare, read_first_flight, read_flight_keys, ClientKeys};
 
 // Capabilities, for the profile compiler.
 implemented_versions(), implemented_cipher_suites(), implemented_groups();
@@ -108,12 +111,12 @@ fixtures in `tests/fixtures/` are worked examples.
 | `encrypted_extensions`, `omit_supported_groups_if_preferred` | TLS 1.3 EncryptedExtensions set and order; the flag leaves `supported_groups` out when the negotiated group is the first of the list that would be sent (off) |
 | `hello_retry` | `enabled`, `prefer_server_group`, `cookie_len`, HRR extension order |
 | `alpn` | `protocols`, `preference`, `on_no_overlap` (reaction or `continue`), `fallback` (answered when the client offers none of `protocols`, although it was not offered; `on_no_overlap` must be `continue`), `before_hello_retry` (`on_no_overlap` applies before a HelloRetryRequest; default off: after the retry) |
-| `sni` | `on_unknown` (reaction or `continue`), `ack: matched\|any`, `ack_empty_name` (acknowledge a host name of no bytes; off) |
+| `sni` | `on_unknown` (reaction or `continue`), `ack: matched\|any` (`any`: every name, one with a space or bytes beyond ASCII included; a name with a NUL is none), `ack_empty_name` (acknowledge a host name of no bytes; off) |
 | `sessions` | TLS 1.2 tickets and lifetime hint; TLS 1.3 ticket count, lifetime, nonce length; `ticket_len` (both versions), `tls12_ticket_len` (TLS ≤ 1.2; unset: `ticket_len`), `ticket_key_name_len` (0–32, default 0: the leading bytes that are one value for all of this server's tickets, derived from its default private key; OpenSSL's are 16). A ticket needs 16 random bytes after the name. Resumption needs a `SessionCache` from the caller. TLS 1.2: `tls12_session_id_resumption`, `tls12_ticket_resumption`, `tls12_renew_ticket_on_resumption`, `tls12_session_lifetime` (s, 0 = until evicted), `ems_mismatch` (RFC 7627 §5.3: `continue` = full handshake, or a reaction), `tls12_resume_under_other_name` (off); needs the same version and an offered suite. TLS 1.3 (see below): `tls13_psk_resumption` (off), `tls13_ticket_use: reusable\|single_use`, `tls13_ticket_age_tolerance_ms` (unset: the client's reported age is not compared), `tls13_ticket_count_on_resumption` (unset: `tls13_ticket_count`), `tls13_session_lifetime` (s from the full handshake; unset: the ticket lifetime; 0: no total), `tls13_resume_under_other_name` (off), `tls13_resumption_lifetime_remaining` (a ticket issued on resumption says how long the session has left, as OpenSSL 3.5 does; off: the full `tls13_ticket_lifetime`) |
 | `encrypted_extensions_resumption` | EncryptedExtensions of a resumed TLS 1.3 handshake (unset: `encrypted_extensions`) |
 | `records` | `max_fragment`, `handshake_fragment`, `coalesce_handshake`, `single_write_flight`, `initial_record_version`, `gcm_explicit_nonce: sequence\|random`, `tls13_compat_ccs: never\|always\|if_client_session_id`. `initial_record_version: {mode: negotiated\|client_record\|fixed\|client_hello}` (`client_hello`: the negotiated version, before that the hello's, before a hello the record's), `first_ccs_alert_version`, `unread_hello_alert_version` (under `client_hello`: an alert about a first message whose hello was never read; unset: the record's) |
 | `downgrade` | `sentinel` (RFC 8446 DOWNGRD), `honor_fallback_scsv` |
-| `post_handshake` | `client_renegotiation: refuse\|secure\|any` (TLS ≤ 1.2; `secure` needs the RFC 5746 binding of the previous handshake), `renegotiation` (reaction when refused; default warning `no_renegotiation`), `hello_request: {after_client_bytes}` (server-initiated renegotiation, see below), `heartbeat: ignore\|respond`, `reply_close_notify` |
+| `post_handshake` | `client_renegotiation: refuse\|secure\|any` (TLS ≤ 1.2; `secure` needs the RFC 5746 binding of the previous handshake), `renegotiation` (reaction when refused; default warning `no_renegotiation`), `hello_request: {after_client_bytes}` (server-initiated renegotiation, see below), `heartbeat: ignore\|respond`, `reply_close_notify` (off: a client that has ended its side, by `close_notify` or without, is sent none), `key_update_reply: at_once\|with_next_write` (TLS 1.3: when a `KeyUpdate` asking for one of ours is answered) |
 | `reactions.*` | For each abnormal condition (`not_tls`, `sslv2_hello`, `malformed_hello`, `unsupported_version`, `no_common_cipher`, `no_common_group`, `no_common_signature`, `no_null_compression`, `inappropriate_fallback`, `missing_extension`, `renegotiation_info_mismatch` (RFC 5746 binding wrong or SCSV in a renegotiation; default `handshake_failure`), `unexpected_message`, `bad_record`, `record_overflow`, `bad_record_mac`, `bad_key_exchange`, `bad_finished`, `bad_psk` (default `illegal_parameter`), `bad_psk_binder` (default `decrypt_error`), `unimplemented`, `timeout`): `{action: alert, level, description, linger_ms, then_text}`, `{action: close}`, `{action: hang, max_ms}` or `{action: continue}`. `then_text` (at most 16 KiB, `{http_date}` replaced) is written in the clear after a fatal alert that ends a handshake, as vsftpd writes its `500 OOPS` line. More conditions, unset by default, are under "Reactions that are unset by default" |
 | `limits.*` | Handshake timeout (`handshake_timeout_ms`), the wait for the first byte and for each later read (`first_byte_timeout_ms`, `handshake_idle_timeout_ms`; unset: only the total), record and message sizes, record counts, empty and warning-alert floods, captured bytes, early-data skip budget, hang cap, `max_renegotiations` (16), `max_queued_output` (64 KiB of unsent replies; then the peer is not read until it takes them) |
 
@@ -150,6 +153,7 @@ The last column is what OpenSSL did, at its default security level, in the compa
 | `unanswered_heartbeat` | A heartbeat record that is not answered | ignored | alert 10 |
 | `hello_without_extensions`, `hello_empty_extensions_block` | TLS ≤ 1.2 first hello with no extensions block, or an empty one | served | alert 40 (served below security level 1) |
 | `empty_cipher_list` | A hello listing no suite | `malformed_hello` | 3.0: alert 47; 3.5: alert 50 |
+| `short_hello` | A ClientHello of fewer than the two bytes of its version | `malformed_hello` | 3.5: alert 50, under another reason than other malformed hellos (vsftpd quotes it) |
 | `finished_length` | A Finished of the wrong length | `bad_finished` | alert 50 |
 | `tls13_repeated_ccs` | A second compatibility ChangeCipherSpec (`continue`: accepted, up to `limits.max_empty_records` in all) | `unexpected_message` | continue (32 in all) |
 | `tls13_bad_ccs` | A ChangeCipherSpec whose body is not `01` | `unexpected_message` | 3.0: alert 47; 3.5: alert 10 |
@@ -170,7 +174,9 @@ The last column is what OpenSSL did, at its default security level, in the compa
 | `server_name_list`, `server_name_value` | A name of another type or two names; a NUL byte or more than 255 bytes | first name counts; unknown name | alerts 47 or 50, 112 |
 | `oversized_message` | A handshake header declaring more than `limits.max_handshake_message` | `bad_record` | alert 47 |
 | `malformed_alert`, `unknown_alert_level` | An alert not two bytes long; a level other than 1 or 2 | `bad_record`; read as fatal | alerts 50, 47 |
-| `record_version_change` | TLS ≤ 1.2: a record of another version than the negotiated one | accepted (a major version other than 3: `bad_record`) | alert 70 |
+| `record_version_change` | TLS ≤ 1.2, during the handshake: a record of another version than the negotiated one, judged by its header before it is opened | accepted (a major version other than 3: `bad_record`) | alert 70 |
+| `established_record_version` | The same after the handshake | accepted (a major version other than 3: `bad_record`) | 3.5: alert 70 (the lab's references) |
+| `warning_no_renegotiation` | TLS ≤ 1.2, after the handshake: a `no_renegotiation` warning that nothing asked for | ignored, like other warnings | 3.5: alert 40 (the lab's references) |
 | `refused_extension` | A type of `refused_extensions` in a hello | ignored | 3.5: `use_srtp`, alert 47 |
 | `second_hello_violation`, `second_hello_without_versions` | TLS 1.3, after a HelloRetryRequest: `early_data` or other than one share; no `supported_versions` offering 1.3. The rules for a first hello's bodies apply to the second too | accepted; `bad_key_exchange` | 3.5: alerts 47, 70 |
 | `empty_server_name`, `malformed_status_request` | A `server_name` with no body; a `status_request` that does not parse | read as no name; ignored | 3.5: alert 50 |
@@ -315,8 +321,9 @@ it shows that the server does what we read the RFC to say, not that a real clien
 | What the lab's references do around a handshake (text after alerts, answers to the client's alerts, unlisted key shares, SSL 3.0 hellos, ALPN quirks, time limits) | Implemented (persona) | `rsh-lab tls` against seven references; `src/fidelity_tests.rs` |
 | DHE-DSS, SSLv2 and SSLv3 as protocols, SEED, IDEA, RC4, PSK and SRP suites, brainpool groups, Ed25519/RSA-PSS certificates, `psk_ke` and external PSKs, 0-RTT, client certificates | **Refused.** Skipped at selection with a validation warning (suites, groups, schemes), rejected by validation (extensions), or ignored in favour of a full handshake (PSKs). Never accepted by accident. | — |
 
-Tests (`cargo test`, 249 in all): unit, known-answer, scripted scenario and reaction tests
-and the comparisons with OpenSSL (161), rustls interop (14), OpenSSL/curl interop (9 basic,
+Tests (`cargo test`, 266 in all): unit, known-answer, scripted scenario and reaction tests,
+bounds on the work one ClientHello can cause (`src/cost_tests.rs`) and the comparisons with
+OpenSSL (178), rustls interop (14), OpenSSL/curl interop (9 basic,
 23 features, 4 algorithms), Node interop (5), JARM-style determinism and persona reflection
 (8), certificate factory (8), and hostile input (17, including proptest over arbitrary and
 mutated hellos and records, flood and size limits, timeout and hang caps). The OpenSSL, curl
@@ -376,7 +383,10 @@ Apache 2.4.72, WordPress 7.2.0 (Apache 2.4.71), Postfix 3.10.13 and OpenLDAP 2.6
 observed differs** besides the certificate's own key and values; vsftpd 3.0.5 differs in one
 field, the `CertificateRequest` it sends. That covers the ten hellos of JARM (each persona's
 JARM is its reference's), what follows an alert of either side, and the handshake's time
-limits.
+limits. phpMyAdmin 5.2.3 (Apache) was taken the same way and nothing differs either. Tomcat
+11.0.30 (JSSE) was taken earlier, with an observer that asked nothing after the handshake: its
+persona sets none of the fields for that, and its `check.json` lists the 39 fields that
+differed then, ClientHellos refused there and served here among them.
 
 What the references do that needed a persona field:
 
@@ -403,11 +413,17 @@ What the references do that needed a persona field:
 | A ticket issued on TLS 1.3 resumption lives as long as the session has left | `sessions.tls13_resumption_lifetime_remaining` | nginx (the others showed no change 2 s later, or gave no ticket to compare) |
 | Anonymous suites with a DH group by cipher strength (1024 bits to 128, 3072 above) | `dhe.anonymous` | Postfix |
 | TLS 1.2 ticket shorter than the 1.3 one, both starting with the server's 16-byte key name | `sessions.tls12_ticket_len`, `ticket_key_name_len: 16` | all but WordPress, which keeps sessions in a cache |
-| `max_fragment_length` splits the handshake records and is echoed in EncryptedExtensions | engine; `reactions.invalid_max_fragment_length` | all |
+| `max_fragment_length` splits the handshake records and is echoed in EncryptedExtensions; a resumed session keeps the length it was made with, whatever the new hello asks, and says nothing of one it was made without | engine; `reactions.invalid_max_fragment_length` | all (resumption: seen by hand on nginx 1.30.9 and Postfix) |
 | `supported_groups` in EncryptedExtensions only when the chosen group is not the preferred one | `omit_supported_groups_if_preferred` | all |
 | Groups chosen by tuple, within one by the client's shares or the server's order | `group_tuples`, `equal_group_preference` | all but vsftpd (one curve) |
 | Which alert record version a broken first message gets | `records.initial_record_version`, `first_ccs_alert_version`, `unread_hello_alert_version` | all |
 | Who reads a connection (nginx: by the first byte), and plain requests by method | `reactions.first_byte`, `http_methods` | nginx, Apache |
+| After the handshake: a `Finished` a byte short alert 50; TLS 1.3 `user_canceled` ignored, an empty handshake record alert 10 | `reactions.finished_length`, `tls13_user_canceled`, `tls13_empty_handshake_record` | all |
+| A `KeyUpdate` asking for one is answered ahead of the next data, not at once | `post_handshake.key_update_reply: with_next_write` | all |
+| `close_notify` not answered | `post_handshake.reply_close_notify: false` | nginx, Postfix, vsftpd |
+| TLS 1.2, after the handshake: a `no_renegotiation` warning alert 40, a record of another version alert 70 | `reactions.warning_no_renegotiation`, `established_record_version` | all |
+| `server_name` acknowledged for a name with a space | `sni.ack: any` | nginx, vsftpd |
+| A ClientHello announced at up to 131396 bytes (the longest one there can be) is waited for, a longer one refused | `limits.max_handshake_message: 131396` | all |
 
 Which of these a persona carries is in its `persona.yaml`, and why in its `provenance.json`.
 
@@ -466,6 +482,59 @@ Known to differ, from a wider set of hellos and first bytes than the observer's 
   measured against `s_server`, not against these seven. Heartbeats after a finished handshake
   are not asked either; by hand, the references answered alert 10 and closed, as the engine
   does under `unanswered_heartbeat`.
+
+The rest were seen with scripted hellos and records sent by hand to nginx 1.30.9 and Postfix
+3.10.13, some to the other references too; "reference" below means those.
+
+**First messages.**
+
+- A hello of SSL 3.0 to TLS 1.1 that is broken in its body (an odd suite list, an extension
+  that does not parse): the reference refuses the version (alert 70, or 40 for SSL 3.0), the
+  engine the fault (alert 50). Postfix serves a TLS 1.0 hello whose `signature_algorithms` or
+  `key_share` do not parse, which it does not read below TLS 1.2; the engine refuses it.
+- A TLS 1.2 hello with a malformed `key_share` is served by the references and refused here
+  (alert 50); one with a malformed `supported_versions` draws alert 70 there, 50 here.
+- nginx answers a malformed `server_name` in a hello below TLS 1.2 with an alert in a record
+  of version 0x0303; the persona, like Apache and Postfix, uses the hello's.
+- SSL 2.0 framing: a hello with no suites or an odd list draws alert 70 (40 for SSL 3.0) from
+  the reference, 50 here; a version 0x0400 is refused there (alert 70) and here either
+  refused with another alert or, under the Postfix persona, served.
+
+**Resumption offers.**
+
+- A `pre_shared_key` whose binder list is of another length than its identity list, or a
+  binder of a wrong length, for an identity that is not usable: the reference does a full
+  handshake, the engine alert 47.
+- A non-empty `early_data` in a ClientHello: alert 50 there, served here.
+- `pre_shared_key` not last in a hello that negotiates TLS 1.2: alert 47 there, 40 here.
+
+**After a HelloRetryRequest.** A ChangeCipherSpec between two fragments of the second hello,
+a record of version 0x0400 and a warning alert are passed over by the references and refused
+here; bytes that are no record are waited on there, refused with alert 50 here.
+
+**TLS 1.2, around and after the handshake.**
+
+- An alert, warning or fatal, between the client's ChangeCipherSpec and its Finished, or
+  another message behind the Finished in its record: alert 10 there; read or ignored here.
+- With encrypt-then-MAC, a record too short or unprotected, a Finished in the clear or sent
+  without a ChangeCipherSpec: alert 50 (10 for the last) there, 20 (47) here.
+- After the handshake: an alert of one or three bytes (alert 10 there, 50 here), one of level
+  3 (alert 47 there; closed here), an unprotected ChangeCipherSpec (20, or 50 with
+  encrypt-then-MAC, there; 10 here) and forty empty application records (10, 50).
+
+**TLS 1.3, around and after the handshake.**
+
+- A ChangeCipherSpec between two parts of the Finished (the reference waits, we close), a
+  protected record of version 0x0301, the Finished or one after the handshake (alert 50
+  there, accepted here), and a ChangeCipherSpec inside protection (refused there, waited
+  past here).
+- A `KeyUpdate` with another value or length: alert 47 there, 50 here. Three that ask for one
+  with nothing sent in between: the reference sends one of its own at once, we wait for the
+  next data.
+- A ClientHello under the application keys, an alert of one byte or in the clear, a record of
+  zeros, forty empty records and bytes that are no record: alert 10 there, 50 here. An empty
+  alert record: alert 10 there, ignored here. A record announced over the limit: alert 22 at
+  once there, waited for here.
 
 ## Known gaps and follow-ups
 

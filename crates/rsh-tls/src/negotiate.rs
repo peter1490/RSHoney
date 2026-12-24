@@ -15,7 +15,9 @@ use crate::persona::{
 use crate::suites::{self, Auth, Kx, SuiteInfo};
 use crate::{codes, kx};
 
-/// Orders the intersection of `ours` and `theirs` by whoever has preference.
+/// Orders the intersection of `ours` and `theirs` by whoever has preference. The result is no
+/// longer than `ours`, however often `theirs` repeats a value: what is done with each value of
+/// it, going through the client's lists again included, stays in proportion to the hello.
 pub(crate) fn ordered_common(ours: &[u16], theirs: &[u16], pref: Preference) -> Vec<u16> {
     match pref {
         Preference::Server => ours
@@ -23,11 +25,15 @@ pub(crate) fn ordered_common(ours: &[u16], theirs: &[u16], pref: Preference) -> 
             .copied()
             .filter(|v| theirs.contains(v))
             .collect(),
-        Preference::Client => theirs
-            .iter()
-            .copied()
-            .filter(|v| ours.contains(v))
-            .collect(),
+        Preference::Client => {
+            let mut common = Vec::new();
+            for v in theirs {
+                if ours.contains(v) && !common.contains(v) {
+                    common.push(*v);
+                }
+            }
+            common
+        }
     }
 }
 
@@ -185,7 +191,8 @@ fn common_groups_with(
 pub(crate) fn acknowledges_name(persona: &TlsPersona, ch: &ClientHelloInfo, matched: bool) -> bool {
     let named = match persona.sni.ack {
         SniAck::Matched => matched,
-        SniAck::Any => ch.sni.is_some(),
+        // Also a name no identity can carry: a space, a control byte or bytes beyond ASCII.
+        SniAck::Any => ch.sni.is_some() || ch.oddities.sni_unprintable,
     };
     named || (persona.sni.ack_empty_name && ch.oddities.sni_empty)
 }
@@ -445,12 +452,23 @@ pub(crate) fn offered(ch: &ClientHelloInfo, t: u16) -> bool {
 pub(crate) fn build_extensions(
     rules: &[ExtensionRule],
     ch: &ClientHelloInfo,
+    body: impl FnMut(&ExtensionRule) -> Option<Vec<u8>>,
+) -> Vec<(u16, Vec<u8>)> {
+    build_extensions_carrying(rules, ch, None, body)
+}
+
+/// [`build_extensions`] for a resumed handshake: the type `carried` over from the session
+/// counts as offered, whatever the hello says.
+pub(crate) fn build_extensions_carrying(
+    rules: &[ExtensionRule],
+    ch: &ClientHelloInfo,
+    carried: Option<u16>,
     mut body: impl FnMut(&ExtensionRule) -> Option<Vec<u8>>,
 ) -> Vec<(u16, Vec<u8>)> {
     let mut out = Vec::new();
     for rule in rules {
         let t = rule.ext_type.0;
-        if rule.when == When::IfOffered && !offered(ch, t) {
+        if rule.when == When::IfOffered && !offered(ch, t) && carried != Some(t) {
             continue;
         }
         if let Some(b) = body(rule) {

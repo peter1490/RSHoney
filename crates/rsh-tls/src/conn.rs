@@ -266,14 +266,16 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             let version = u16::from_be_bytes([vmaj, vmin]);
             let len = usize::from(u16::from_be_bytes([l0, l1]));
             let known = (content::CHANGE_CIPHER_SPEC..=content::HEARTBEAT).contains(&ctype);
+            // Judged by the header, before the type and before the record is opened.
+            if self.version.is_some_and(|v| v <= 0x0303 && version != v) {
+                self.rule(
+                    &self.reactions().record_version_change,
+                    "record version changed",
+                )?;
+            }
             if !known || vmaj != 3 {
                 if vmaj == 3 {
                     self.rule(&self.reactions().unknown_record_type, "unknown record type")?;
-                } else if known && self.version.is_some_and(|v| v <= 0x0303) {
-                    self.rule(
-                        &self.reactions().record_version_change,
-                        "record version changed",
-                    )?;
                 }
                 return Err(self.bad_record("invalid record header"));
             }
@@ -344,15 +346,6 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             let judged_ccs = tls13
                 && inner == content::CHANGE_CIPHER_SPEC
                 && self.reactions().tls13_bad_ccs.is_some();
-            if let Some(version_now) = self.version
-                && version_now <= 0x0303
-                && version != version_now
-            {
-                self.rule(
-                    &self.reactions().record_version_change,
-                    "record version changed",
-                )?;
-            }
             let judged_alert =
                 inner == content::ALERT && self.reactions().malformed_alert.is_some();
             if data.is_empty() && inner != content::APPLICATION_DATA && !judged_ccs && !judged_alert
@@ -554,6 +547,11 @@ impl<'a, S: rsh_base::Io> Conn<'a, S> {
             .map(neg::max_fragment_size);
         self.record_size_limit =
             neg::client_record_size_limit(ch).filter(|_| listed(ext::RECORD_SIZE_LIMIT));
+    }
+
+    /// Keeps to the fragment length of a resumed session in place of the hello's.
+    pub(crate) fn resume_fragment_length(&mut self, code: Option<u8>) {
+        self.max_fragment_length = code.map(neg::max_fragment_size);
     }
 
     /// Largest handshake plaintext of one record, protected or not.

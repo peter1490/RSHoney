@@ -1,5 +1,5 @@
 name: phpmyadmin-5.2.3
-description: Compiled by rsh-lab from the TLS behaviour observed for "db.northwind-trading.example" on 2026-12-24T01:51:24Z.
+description: Compiled by rsh-lab from the TLS behaviour observed for "db.northwind-trading.example" on 2026-12-24T20:01:23Z.
 versions:
 - TLSv1.3
 - TLSv1.2
@@ -59,6 +59,18 @@ groups:
 - ffdhe2048
 - ffdhe3072
 group_preference: server
+group_tuples:
+- - X25519MLKEM768
+- - x25519
+  - secp256r1
+- - secp384r1
+  - secp521r1
+  - x448
+- - ffdhe2048
+  - ffdhe3072
+equal_group_preference: client
+tls12_certificate_needs_signature: true
+omit_supported_groups_if_preferred: true
 signature_schemes:
 - rsa_pss_rsae_sha256
 - rsa_pss_rsae_sha384
@@ -66,8 +78,10 @@ signature_schemes:
 - rsa_pkcs1_sha256
 - rsa_pkcs1_sha384
 - rsa_pkcs1_sha512
+- rsa_pkcs1_sha224
 signature_preference: client
 tls12_missing_signature_algorithms: refuse_handshake
+tls12_missing_supported_groups: no_ecdhe
 dhe:
   params:
     mode: explicit
@@ -77,6 +91,36 @@ dhe:
   on_no_common_ffdhe: skip_dhe
   pad_public_value: true
   exponent_bits: 0
+recognised_extensions:
+- server_name
+- max_fragment_length
+- status_request
+- supported_groups
+- ec_point_formats
+- '0x000c'
+- signature_algorithms
+- application_layer_protocol_negotiation
+- signed_certificate_timestamp
+- '0x0013'
+- '0x0014'
+- padding
+- encrypt_then_mac
+- extended_master_secret
+- compress_certificate
+- session_ticket
+- pre_shared_key
+- early_data
+- supported_versions
+- cookie
+- psk_key_exchange_modes
+- certificate_authorities
+- post_handshake_auth
+- signature_algorithms_cert
+- key_share
+- next_protocol_negotiation
+- renegotiation_info
+refused_extensions:
+- '0x000e'
 server_hello:
   tls12_extensions:
   - type: renegotiation_info
@@ -89,6 +133,8 @@ server_hello:
     when: if_offered
     data: '03000102'
   - type: application_layer_protocol_negotiation
+    when: if_offered
+  - type: encrypt_then_mac
     when: if_offered
   - type: extended_master_secret
     when: if_offered
@@ -105,9 +151,21 @@ server_hello:
     length: 32
   session_id_with_ticket: null
   empty_extensions_block: omit
-  tls12_resumption_extensions: null
+  tls12_resumption_extensions:
+  - type: renegotiation_info
+    when: if_offered
+  - type: max_fragment_length
+    when: if_offered
+  - type: application_layer_protocol_negotiation
+    when: if_offered
+  - type: encrypt_then_mac
+    when: if_offered
+  - type: extended_master_secret
+    when: if_offered
 encrypted_extensions:
 - type: server_name
+  when: if_offered
+- type: max_fragment_length
   when: if_offered
 - type: supported_groups
   when: if_offered
@@ -160,8 +218,10 @@ records:
   handshake_fragment: 16384
   coalesce_handshake: false
   single_write_flight: true
+  first_ccs_alert_version: TLSv1.2
+  unread_hello_alert_version: TLSv1.2
   initial_record_version:
-    mode: negotiated
+    mode: client_hello
   gcm_explicit_nonce: sequence
   tls13_compat_ccs: always
 downgrade:
@@ -176,15 +236,13 @@ post_handshake:
   client_renegotiation: refuse
   heartbeat: ignore
   reply_close_notify: true
+  key_update_reply: with_next_write
   hello_request: null
 reactions:
   not_tls:
     action: close
   sslv2_hello:
-    action: alert
-    level: 2
-    description: protocol_version
-    linger_ms: 0
+    action: continue
   malformed_hello:
     action: alert
     level: 2
@@ -304,6 +362,11 @@ reactions:
     level: 2
     description: unexpected_message
     linger_ms: 0
+  unanswered_heartbeat:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
   hello_without_extensions:
     action: alert
     level: 2
@@ -313,6 +376,22 @@ reactions:
     action: alert
     level: 2
     description: handshake_failure
+    linger_ms: 0
+  tls13_repeated_ccs:
+    action: continue
+  tls13_plaintext_alert:
+    action: continue
+  tls13_empty_handshake_record:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  tls13_user_canceled:
+    action: continue
+  finished_length:
+    action: alert
+    level: 2
+    description: decode_error
     linger_ms: 0
   ssl3_hello:
     action: alert
@@ -324,12 +403,118 @@ reactions:
     level: 2
     description: illegal_parameter
     linger_ms: 0
+  invalid_max_fragment_length:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  http_methods:
+    named:
+    - methods:
+      - PATCH
+      - TRACE
+      reaction:
+        action: respond
+        data: 485454502f312e31203430302042616420526571756573740d0a446174653a207b687474705f646174657d0d0a5365727665723a204170616368652f322e342e3732202844656269616e290d0a436f6e74656e742d4c656e6774683a203439370d0a436f6e6e656374696f6e3a20636c6f73650d0a436f6e74656e742d547970653a20746578742f68746d6c3b20636861727365743d69736f2d383835392d310d0a0d0a3c21444f43545950452048544d4c205055424c494320222d2f2f5733432f2f4454442048544d4c20342e30312f2f454e222022687474703a2f2f7777772e77332e6f72672f54522f68746d6c342f7374726963742e647464223e0a3c68746d6c3e3c686561643e0a3c7469746c653e3430302042616420526571756573743c2f7469746c653e0a3c2f686561643e3c626f64793e0a3c68313e42616420526571756573743c2f68313e0a3c703e596f75722062726f777365722073656e7420612072657175657374207468617420746869732073657276657220636f756c64206e6f7420756e6465727374616e642e3c6272202f3e0a526561736f6e3a20596f7527726520737065616b696e6720706c61696e204854545020746f20616e2053534c2d656e61626c65642073657276657220706f72742e3c6272202f3e0a20496e7374656164207573652074686520485454505320736368656d6520746f2061636365737320746869732055524c2c20706c656173652e3c6272202f3e0a3c2f703e0a3c68723e0a3c616464726573733e4170616368652f322e342e3732202844656269616e29205365727665722061742064622e6e6f72746877696e642d74726164696e672e6578616d706c6520506f7274203434333c2f616464726573733e0a3c2f626f64793e3c2f68746d6c3e0a
+        linger_ms: 0
+  duplicate_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  duplicate_unknown_extension:
+    action: continue
+  refused_extension:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  empty_server_name:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  malformed_status_request:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  tls12_pre_shared_key:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
+  rsa_premaster_length:
+    action: alert
+    level: 2
+    description: decrypt_error
+    linger_ms: 0
+  second_hello_violation:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  second_hello_without_versions:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  trailing_hello_bytes:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  empty_extension_list:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  server_name_list:
+    action: alert
+    level: 2
+    description: decode_error
+    linger_ms: 0
+  server_name_value:
+    action: alert
+    level: 2
+    description: unrecognized_name
+    linger_ms: 0
+  oversized_message:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  malformed_alert:
+    action: alert
+    level: 2
+    description: unexpected_message
+    linger_ms: 0
+  unknown_alert_level:
+    action: alert
+    level: 2
+    description: illegal_parameter
+    linger_ms: 0
+  record_version_change:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  established_record_version:
+    action: alert
+    level: 2
+    description: protocol_version
+    linger_ms: 0
+  warning_no_renegotiation:
+    action: alert
+    level: 2
+    description: handshake_failure
+    linger_ms: 0
 limits:
   handshake_timeout_ms: 460000
   first_byte_timeout_ms: 332000
   handshake_idle_timeout_ms: 300000
   max_record_len: 18432
-  max_handshake_message: 65536
+  max_handshake_message: 131396
   max_handshake_records: 512
   max_empty_records: 32
   max_warning_alerts: 32

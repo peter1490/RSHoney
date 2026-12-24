@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/tls-observation@1",
   "tool": "rsh-lab 0.1.0",
-  "observed_at": "2026-12-24T14:51:38Z",
+  "observed_at": "2026-12-24T20:19:21Z",
   "sni": "ftp.northwind-trading.example",
   "starttls": "ftp",
   "versions": [
@@ -371,7 +371,7 @@
     "42": {
       "kind": "other",
       "start": "500 OOPS: error:0A000412:SSL routines::ssl/tls alert bad certifi",
-      "data": "353030204f4f50533a206572726f723a30413030303431323a53534c20726f7574696e65733a3a73736c2f746c7320616c657274206261642063657274696669636174650d0a353030204f4f50533a20"
+      "data": "353030204f4f50533a206572726f723a30413030303431323a53534c20726f7574696e65733a3a73736c2f746c7320616c657274206261642063657274696669636174650d0a"
     },
     "43": {
       "kind": "other",
@@ -395,8 +395,8 @@
     },
     "48": {
       "kind": "other",
-      "start": "500 OOPS: error:0A000418:SSL routines::tlsv1 alert unknown ca\\r\\n5",
-      "data": "353030204f4f50533a206572726f723a30413030303431383a53534c20726f7574696e65733a3a746c73763120616c65727420756e6b6e6f776e2063610d0a353030204f4f50533a20"
+      "start": "500 OOPS: error:0A000418:SSL routines::tlsv1 alert unknown ca\\r\\n",
+      "data": "353030204f4f50533a206572726f723a30413030303431383a53534c20726f7574696e65733a3a746c73763120616c65727420756e6b6e6f776e2063610d0a"
     },
     "49": {
       "kind": "other",
@@ -507,6 +507,11 @@
         "kind": "alert",
         "level": 2,
         "description": 47
+      },
+      "empty_hello": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
       },
       "duplicate_extension": {
         "kind": "alert",
@@ -639,6 +644,36 @@
         "kind": "alert",
         "level": 2,
         "description": 47
+      },
+      "established_finished_short": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "established_user_canceled": {
+        "kind": "silent"
+      },
+      "established_empty_handshake_record": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "established_close_notify": {
+        "kind": "closed"
+      },
+      "established_key_update": {
+        "kind": "other",
+        "start": "a KeyUpdate before the next data"
+      },
+      "established_no_renegotiation": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "established_record_version": {
+        "kind": "alert",
+        "level": 2,
+        "description": 70
       }
     },
     "alert_versions": {
@@ -646,6 +681,7 @@
       "first_ccs": 771,
       "first_application_data": 770,
       "oversized_message": 771,
+      "empty_hello": 771,
       "duplicate_extension": 771,
       "empty_extension_list": 771,
       "server_name_other_type": 771,
@@ -676,6 +712,7 @@
       "first_ccs": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
       "first_application_data": "500 OOPS: error:0A0000F4:SSL routines::unexpected message\r\n",
       "oversized_message": "500 OOPS: error:0A000098:SSL routines::excessive message size\r\n",
+      "empty_hello": "500 OOPS: error:0A0000A0:SSL routines::length too short\r\n",
       "duplicate_extension": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
       "empty_extension_list": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
       "server_name_other_type": "500 OOPS: error:0A00006E:SSL routines::bad extension\r\n",
@@ -702,6 +739,8 @@
       "bad_key_share": "500 OOPS: error:0800006B:elliptic curve routines::point is not on curve\r\n"
     },
     "empty_name_acknowledged": true,
+    "unprintable_name_acknowledged": true,
+    "longest_hello": 131396,
     "recognised_extensions": [
       0,
       1,

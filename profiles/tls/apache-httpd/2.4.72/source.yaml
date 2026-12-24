@@ -2,10 +2,10 @@
 reference: lab/refs/httpd-2.4.72
 variant: a
 image: "httpd:2.4.72-alpine@sha256:d56f7c9ec6781bb0b96170115dab2dc88bebfa6e24122594622af19877fc3175"
-address: "127.0.0.1:39103"   # a second copy of the reference (same image and configuration files) behind the lab's gateway script
-observed_at: "2026-12-24T14:53:56Z"
+address: "127.0.0.1:29103"   # a second copy of the reference (same image and configuration files) behind the lab's gateway script
+observed_at: "2026-12-24T20:01:23Z"
 tool: "rsh-lab 0.1.0"
-command: "rsh-lab tls --addr 127.0.0.1:39103 --sni www.northwind-trading.example --name apache-httpd-2.4.72 --lifetime-wait 400 --out <directory>"   # its four files were then copied here
+command: "rsh-lab tls --addr 127.0.0.1:29103 --sni www.northwind-trading.example --name apache-httpd-2.4.72 --lifetime-wait 400 --out <directory>"   # its four files were then copied here
 instance: "a private container of the same image and configuration files, behind the same socat gateway, on another loopback port"
 platform: x86_64   # the capture of 2026-12-22 was taken on arm64
 changes_from_the_arm64_capture:   # besides what new probes added, and the lab's own certificate
@@ -14,3 +14,5 @@ retake_of_2026-12-24:   # against the capture of 2026-12-23, on the same platfor
   - "only new probes add values (the strict section, rsa_pkcs1_sha224); nothing observed before reads otherwise"
 retake_with_further_probes_2026-12-24:   # later the same day, against the same images
   - "added by new probes: resumed and CBC ServerHello lists, heartbeat after the flight, the hello after a HelloRetryRequest, extension types refused or not repeatable, malformed server_name and status_request"
+retake_for_after_the_handshake_2026-12-24:   # later the same day, against the same images
+  - "added by new probes: what follows a complete handshake (a Finished a byte short, user_canceled, an empty handshake record, KeyUpdate, close_notify, a no_renegotiation warning, a record of another version), server_name with a space, the longest ClientHello a header may announce, and a ClientHello of no bytes"

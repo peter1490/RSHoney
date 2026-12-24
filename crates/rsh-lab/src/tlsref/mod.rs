@@ -9,6 +9,7 @@
 pub mod certificate;
 pub mod compile;
 mod compile_strict;
+mod established;
 mod extras;
 mod full;
 #[cfg(test)]
@@ -1742,6 +1743,12 @@ pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Di
             if theirs.empty_name_acknowledged.is_none() {
                 s.empty_name_acknowledged = None;
             }
+            if theirs.unprintable_name_acknowledged.is_none() {
+                s.unprintable_name_acknowledged = None;
+            }
+            if theirs.longest_hello.is_none() {
+                s.longest_hello = None;
+            }
             if theirs.shares_over_list.is_none() {
                 s.shares_over_list = None;
             }
@@ -1750,11 +1757,17 @@ pub fn compare(reference: &TlsObservation, candidate: &TlsObservation) -> Vec<Di
             }
         }
         let strict = o.strict.iter_mut().flat_map(|s| s.replies.values_mut());
+        let gave_up = o
+            .timeouts
+            .iter_mut()
+            .flat_map(|t| [&mut t.silent, &mut t.partial, &mut t.trickle])
+            .filter_map(|p| p.answer.as_mut());
         for reply in o
             .reactions
             .values_mut()
             .chain(o.peer_alerts.values_mut())
             .chain(strict)
+            .chain(gave_up)
         {
             // A plain HTTP answer carries the time it was given: compare what precedes it.
             if let Reply::Other { start, data } = reply {

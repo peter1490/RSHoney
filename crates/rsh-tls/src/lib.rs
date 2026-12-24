@@ -44,6 +44,8 @@ pub mod cert;
 mod codec;
 pub mod codes;
 mod conn;
+#[cfg(test)]
+mod cost_tests;
 mod crypto;
 pub mod describe;
 pub mod error;

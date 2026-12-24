@@ -72,6 +72,8 @@ pub(crate) enum Out {
     SetRead(DirState),
     /// Send everything queued.
     Flush,
+    /// The `max_fragment_length` of a resumed session, for what follows.
+    FragmentLength(Option<u8>),
 }
 
 /// The machine's answer to one message.
@@ -113,6 +115,8 @@ struct Hello {
     secure_reneg: bool,
     server_hello_raw: Vec<u8>,
     max_fragment: usize,
+    /// The `max_fragment_length` code acknowledged, kept with the session.
+    max_fragment_code: Option<u8>,
     group: Option<u16>,
     sig_scheme: Option<u16>,
     resumed: bool,
@@ -362,9 +366,10 @@ fn sh_extensions(
     persona: &TlsPersona,
     rules: &[ExtensionRule],
     ch: &ClientHelloInfo,
+    carried: Option<u16>,
     f: &ShFacts<'_>,
 ) -> Vec<(u16, Vec<u8>)> {
-    neg::build_extensions(rules, ch, |rule| {
+    neg::build_extensions_carrying(rules, ch, carried, |rule| {
         let t = rule.ext_type.0;
         let data = rule.data.clone();
         match t {
@@ -569,7 +574,7 @@ impl Server12 {
             renegotiation_info: renegotiation_info_body(ctx, secure_reneg),
             sct_list: cert.sct_list.as_deref(),
         };
-        let exts = sh_extensions(persona, rules, ch, &facts);
+        let exts = sh_extensions(persona, rules, ch, None, &facts);
         let server_hello =
             server_hello_message(persona, version, &random, &session_id, suite.code, &exts)?;
         let mut transcript = ch_raw.to_vec();
@@ -748,6 +753,7 @@ impl Server12 {
             secure_reneg,
             server_hello_raw: server_hello,
             max_fragment: max_fragment(persona, mfl, rsl),
+            max_fragment_code: mfl,
             group,
             sig_scheme,
             resumed: false,
@@ -793,7 +799,12 @@ impl Server12 {
             && persona.sessions.tls12_renew_ticket_on_resumption
             && listed(ext::SESSION_TICKET)
             && ch.has_extension(ext::SESSION_TICKET);
-        let (mfl, rsl) = fragment_limits(rules, ch);
+        let (_, rsl) = fragment_limits(rules, ch);
+        // A resumed session keeps the length it was made with: the hello's counts for nothing.
+        let mfl = sess
+            .max_fragment
+            .filter(|_| listed(ext::MAX_FRAGMENT_LENGTH));
+        outs.push(Out::FragmentLength(mfl));
         // Negotiated anew by each handshake (RFC 7366 §3), not part of the session.
         let etm = negotiates_etm(listed(ext::ENCRYPT_THEN_MAC), ch, suite);
         // Session-ID resumption repeats the ID; ticket resumption echoes the client's
@@ -812,7 +823,8 @@ impl Server12 {
             renegotiation_info: renegotiation_info_body(ctx, secure_reneg),
             sct_list: None,
         };
-        let exts = sh_extensions(persona, rules, ch, &facts);
+        let carried = mfl.map(|_| ext::MAX_FRAGMENT_LENGTH);
+        let exts = sh_extensions(persona, rules, ch, carried, &facts);
         let server_hello =
             server_hello_message(persona, version, &random, &session_id, suite.code, &exts)?;
         let mut transcript = ch_raw.to_vec();
@@ -873,6 +885,7 @@ impl Server12 {
             secure_reneg,
             server_hello_raw: server_hello,
             max_fragment: max_fragment(persona, mfl, rsl),
+            max_fragment_code: mfl,
             group: None,
             sig_scheme: None,
             resumed: true,
@@ -1143,6 +1156,7 @@ impl Server12 {
             created: hello
                 .created
                 .unwrap_or_else(|| rsh_base::unix_seconds(ctx.env)),
+            max_fragment: hello.max_fragment_code,
             sni: hello.sni.clone(),
         };
         if rules.tls12_session_id_resumption
@@ -1200,6 +1214,7 @@ async fn apply<S: rsh_base::Io>(conn: &mut Conn<'_, S>, outs: Vec<Out>) -> Resul
             Out::SetWrite(s) => conn.set_write(s)?,
             Out::SetRead(s) => conn.read = s,
             Out::Flush => conn.flush().await?,
+            Out::FragmentLength(code) => conn.resume_fragment_length(code),
         }
     }
     Ok(())

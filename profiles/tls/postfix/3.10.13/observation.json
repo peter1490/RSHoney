@@ -1,7 +1,7 @@
 {
   "schema": "rsh-lab/tls-observation@1",
   "tool": "rsh-lab 0.1.0",
-  "observed_at": "2026-12-24T14:54:08Z",
+  "observed_at": "2026-12-24T20:01:47Z",
   "sni": "mail.northwind-trading.example",
   "starttls": "smtp",
   "versions": [
@@ -481,6 +481,11 @@
         "level": 2,
         "description": 47
       },
+      "empty_hello": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
       "duplicate_extension": {
         "kind": "alert",
         "level": 2,
@@ -623,6 +628,36 @@
         "kind": "alert",
         "level": 2,
         "description": 47
+      },
+      "established_finished_short": {
+        "kind": "alert",
+        "level": 2,
+        "description": 50
+      },
+      "established_user_canceled": {
+        "kind": "silent"
+      },
+      "established_empty_handshake_record": {
+        "kind": "alert",
+        "level": 2,
+        "description": 10
+      },
+      "established_close_notify": {
+        "kind": "closed"
+      },
+      "established_key_update": {
+        "kind": "other",
+        "start": "a KeyUpdate before the next data"
+      },
+      "established_no_renegotiation": {
+        "kind": "alert",
+        "level": 2,
+        "description": 40
+      },
+      "established_record_version": {
+        "kind": "alert",
+        "level": 2,
+        "description": 70
       }
     },
     "alert_versions": {
@@ -630,6 +665,7 @@
       "first_ccs": 771,
       "first_application_data": 770,
       "oversized_message": 771,
+      "empty_hello": 771,
       "duplicate_extension": 771,
       "empty_extension_list": 771,
       "server_name_other_type": 771,
@@ -657,6 +693,8 @@
       "bad_key_share": 771
     },
     "empty_name_acknowledged": false,
+    "unprintable_name_acknowledged": false,
+    "longest_hello": 131396,
     "recognised_extensions": [
       0,
       1,
